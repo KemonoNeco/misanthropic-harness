@@ -637,6 +637,8 @@ impl Tool for Grep {
             }
             if total == 0 {
                 out += "No matches found.\n";
+            } else if a.only_matches && a.output_mode == Mode::Content && total > a.offset && out.is_empty() {
+                out += "[The pattern matches, but only empty text.]\n";
             } else if total <= a.offset {
                 out = format!("[No results after offset {}.]\n", a.offset);
             }

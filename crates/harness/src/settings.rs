@@ -172,7 +172,13 @@ fn covers(r: &Rule, tool: &str) -> bool {
     let runs = r.name == "Bash" && tool == "Monitor";
     let serves = server_of(&r.name).is_some_and(|s| server_of(tool).is_some_and(|t| t.eq_ignore_ascii_case(s)))
         && r.name.matches("__").count() == 1;
-    r.tool.is_match(tool) || reads || edits || runs || serves
+    is_named(r, tool) || reads || edits || runs || serves
+}
+
+/// Whether a rule names this tool. One for the resources of MCP servers also counts for folders of them.
+fn is_named(r: &Rule, tool: &str) -> bool {
+    let folder = tool == "ReadMcpResourceDirTool" && matches!(r.name.as_str(), "ListMcpResourcesTool" | "ReadMcpResourceTool");
+    folder || r.tool.is_match(tool)
 }
 
 /// The server in names such as `mcp__server__tool`.
@@ -279,11 +285,13 @@ impl Settings {
 
     /// The same rules for another project folder. Patterns without a full path count there too. Deny and ask rules also
     /// keep their meaning in the old folder. But a worktree lies in the old folder's `.claude`, and a rule about all of
-    /// that is not meant for the files in the worktree. Made again for the new folder, it covers what it should.
+    /// that is not meant for the files in the worktree. Made again for the new folder, it covers what it should. A
+    /// worktree in another place has no such excuse.
     pub fn moved(&self, project: &Path) -> Result<Settings, String> {
         let new = PathBuf::from(fold(&display(project)));
+        let usual = new.starts_with(fold(&display(&self.project.join(".claude").join("worktrees"))));
         let keep = |r: &mut Rule| {
-            if !r.fixed.starts_with(&new) && r.pattern.as_ref().is_some_and(|p| p.is_match(&new)) {
+            if usual && !r.fixed.starts_with(&new) && r.pattern.as_ref().is_some_and(|p| p.is_match(&new)) {
                 r.not_in = Some(new.clone());
             }
         };
@@ -318,7 +326,7 @@ impl Settings {
 
     /// Deny wins over ask, and ask over allow. For `names`, see `Plan`.
     pub fn decide(&self, tool: &str, on: &Subject, names: &[String]) -> Decision {
-        let named = |r: &Rule, n: &String| r.tool.is_match(tool) && r.pattern.as_ref().is_some_and(|p| p.is_match(fold(n)));
+        let named = |r: &Rule, n: &String| is_named(r, tool) && r.pattern.as_ref().is_some_and(|p| p.is_match(fold(n)));
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
                 covers(r, tool) && matches_any(r, on) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
@@ -403,6 +411,7 @@ impl Settings {
     fn quick(&self, project: &str, text: &str, folders: &mut Folders) -> Vec<String> {
         let text = if cfg!(windows) { text.replace('\\', "/") } else { text.into() };
         let bytes = text.as_bytes();
+        let mut other = None;
         let full = match text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) {
             Some(rest) => match &self.home {
                 Some(home) => home.join(rest.trim_start_matches('/')),
@@ -415,6 +424,8 @@ impl Settings {
                 && bytes[1].is_ascii_alphabetic()
                 && matches!(bytes.get(2), None | Some(b'/')) =>
             {
+                // For PowerShell it is a folder of the project's drive.
+                other = Some(clean(&self.project.join(&text)));
                 format!("{}:/{}", &text[1..2], text[2..].trim_start_matches('/')).into()
             }
             None if is_network(&text) || text.contains('\0') => return vec![],
@@ -435,7 +446,7 @@ impl Settings {
         };
         let named = clean(&full);
         let real = folders.follow(&self.project, &named);
-        [Some(named), real].into_iter().flatten().map(|p| fold(&display(&p))).collect()
+        [Some(named), real, other].into_iter().flatten().map(|p| fold(&display(&p))).collect()
     }
 
     /// Whether a rule keeps this tool from some files, whichever they are.

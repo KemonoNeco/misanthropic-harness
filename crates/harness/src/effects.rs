@@ -4,7 +4,7 @@
 //! spec/COVERAGE.md). It leans towards reporting too much, which only leads to a question that shows the exact command.
 //! `GitCommit` is different: without git-ai it is a refusal, so it is only reported where git would really commit.
 
-use crate::guard::{hosts, is_here};
+use crate::guard::{host_of, is_here};
 use misan_gate::XEffect;
 use std::collections::HashSet;
 
@@ -188,6 +188,9 @@ const TAKE_FILES: &[&str] = &[
     "mv", "nano", "nl", "od", "open", "paste", "readlink", "realpath", "rg", "rm", "rmdir", "rsync", "scp", "sed",
     "sha1sum", "sha256sum", "shred", "sort", "source", "split", "stat", "strings", "tac", "tail", "tar", "tee", "touch",
     "tree", "uniq", "unlink", "unzip", "vi", "vim", "wc", "xxd", "zcat", "zip",
+    // A loop over files, and what PowerShell and cmd have for single files.
+    "for", "dd", "copy", "copy-item", "cpi", "del", "gc", "get-content", "move", "move-item", "remove-item", "select-string",
+    "sls", "type",
 ];
 /// Programs that take another command as text.
 const TAKE_SCRIPTS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs"];
@@ -211,6 +214,12 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
                     }
                 }
             }
+            // `bash name` runs that file, and `curl -T name` sends it.
+            if at > 0 && TAKE_SCRIPTS.contains(&program(&words[at - 1]).to_lowercase().as_str()) {
+                found.extend(parts(&words[at]));
+            }
+            let sent = words.windows(2).filter(|w| matches!(w[0].as_str(), "-T" | "--upload-file"));
+            found.extend(sent.flat_map(|w| parts(&w[1])));
             if TAKE_FILES.contains(&name.as_str()) {
                 found.extend(arguments(&name, &words[at + 1..]).flat_map(parts));
             }
@@ -377,65 +386,117 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
     found
 }
 
-/// Whether a command seems to send something to another computer.
-pub fn sends(text: &str) -> bool {
-    let sure = !text.contains(['$', '`', '(', '{']);
-    tokens(text, '\\').iter().any(|words| names_far(words) || (sends_with(words) && !(sure && stays_here(words))))
-}
-
-/// The same for the files that a command names. A program that sends nothing, such as grep, may name an address and a file.
-pub fn sends_files(text: &str) -> bool {
-    const HARMLESS: &[&str] = &[
-        "[", "cat", "cd", "cp", "cut", "diff", "echo", "egrep", "export", "false", "fgrep", "grep", "head", "jq", "less", "ls",
-        "mkdir", "more", "mv", "printf", "rg", "sed", "set", "sort", "source", ".", "tail", "tee", "test", "touch", "tr", "true",
-        "uniq", "wc", "add-content", "get-content", "out-file", "select-string", "set-content", "write-host", "write-output",
-    ];
-    // Of git's commands, these stay on this computer whatever their arguments are.
-    const LOCAL_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status", "tag"];
-    let harmless = |words: &[Token]| {
-        let words: Vec<_> = words.iter().map(|t| t.text.clone()).collect();
-        let at = starts(&words) - 1;
-        let name = program(&words[at]).to_lowercase();
-        HARMLESS.contains(&name.as_str())
-            || (name == "git" && words.get(at + 1).is_some_and(|c| LOCAL_GIT.contains(&c.as_str())))
-    };
-    let sure = !text.contains(['$', '`', '(', '{']);
-    let all = tokens(text, '\\');
-    all.iter().any(|w| (names_far(w) && !harmless(w)) || (sends_with(w) && !(sure && stays_here(w))))
-}
-
-/// Whether these words hold an address with `://` that is not on this computer.
-fn names_far(words: &[Token]) -> bool {
-    let far = |t: &str| t.match_indices("://").any(|(at, _)| !is_here(&crate::guard::host_of(&t[at + 3..])));
-    words.iter().any(|t| far(&t.text))
-}
-
-/// Whether any of these words is a program that sends, also within a longer text.
-fn sends_with(words: &[Token]) -> bool {
+/// Whether any part of a command may send something: a program that does, or an address.
+fn may_send(text: &str) -> bool {
     const SENDERS: &[&str] = &[
         "curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod", "ssh", "scp", "sftp", "rsync", "ftp", "nc",
         "ncat", "telnet", "send-mailmessage",
     ];
-    let split = |c: char| c.is_whitespace() || ends(c) || matches!(c, '\'' | '"');
-    let sender = |w: &str| SENDERS.contains(&program(w).to_lowercase().as_str());
-    words.iter().any(|t| t.text.split(split).any(sender))
+    text.contains("://") || commands(text).iter().flatten().any(|w| SENDERS.contains(&program(w)))
 }
 
-/// Whether a web request goes to this computer only: every host in it is this one, and nothing leads it elsewhere.
+/// Whether a command seems to send something to another computer.
+pub fn sends(text: &str) -> bool {
+    may_send(text) && !excused(text, |words| !names_far(words) && is_harmless(words))
+}
+
+/// The same for the files that a command names. A program that sends nothing, such as grep, may name an address and a file.
+pub fn sends_files(text: &str) -> bool {
+    may_send(text) && !excused(text, is_harmless)
+}
+
+/// Whether a command that may send something surely doesn't. Only what is fully understood is excused, since a mistake
+/// here would hide from the user that a key leaves.
+fn excused(text: &str, harmless: impl Fn(&[Token]) -> bool) -> bool {
+    // What a shell would still change, what the two shells read differently, and settings that lead requests elsewhere.
+    let plain = text.replace("\\\r\n", " ").replace("\\\n", " ");
+    if !plain.is_ascii() || plain.contains(['$', '`', '(', '{', '^', '\\']) || plain.to_lowercase().contains("proxy") {
+        return false;
+    }
+    let all = tokens(&plain, '\\');
+    // Another program could get the address through a pipe or a file.
+    let far = all.iter().any(|w| names_far(w));
+    all.iter().all(|w| {
+        let quiet = !far && !has_sender(w) && !w.iter().any(|t| t.text.contains("://"));
+        quiet || stays_here(w) || (!has_sender(w) && harmless(w))
+    })
+}
+
+/// Whether a command is of a program that sends nothing, whatever its arguments are.
+fn is_harmless(words: &[Token]) -> bool {
+    const HARMLESS: &[&str] = &[
+        "[", "cat", "cd", "cp", "cut", "diff", "echo", "egrep", "false", "fgrep", "grep", "head", "jq", "less", "ls", "mkdir",
+        "more", "mv", "printf", "rg", "sed", "sort", "tail", "tee", "test", "touch", "tr", "true", "uniq", "wc", "add-content",
+        "get-content", "out-file", "select-string", "set-content", "write-host", "write-output",
+    ];
+    // Of git's commands, these stay on this computer whatever their arguments are.
+    const LOCAL_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status", "tag"];
+    // As it is written, since `./test` is a program of the project.
+    let Some(name) = words.first().map(|t| t.text.to_lowercase()) else { return true };
+    match name.as_str() {
+        "git" => words.get(1).is_some_and(|c| LOCAL_GIT.contains(&c.text.as_str())),
+        // With more words, it runs a script with arguments.
+        "." | "source" => words.len() == 2,
+        name => HARMLESS.contains(&name),
+    }
+}
+
+/// Whether these words hold an address with `://` that is not on this computer.
+fn names_far(words: &[Token]) -> bool {
+    let far = |t: &str| t.match_indices("://").any(|(at, _)| !is_here(&host_of(&t[at + 3..])));
+    words.iter().any(|t| far(&t.text))
+}
+
+/// Whether any of these words is a program that sends, also within a longer text.
+fn has_sender(words: &[Token]) -> bool {
+    let split = |c: char| c.is_whitespace() || ends(c) || matches!(c, '\'' | '"');
+    words.iter().any(|t| t.text.split(split).any(|w| !w.is_empty() && may_send(w) && !w.contains("://")))
+}
+
+/// Whether this is curl with only options that are known here, and only addresses on this computer.
 fn stays_here(words: &[Token]) -> bool {
-    const WEB: &[&str] = &["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"];
-    let is_web = |t: &Token| WEB.contains(&program(&t.text).to_lowercase().as_str());
-    let leads = |t: &Token| {
-        let long = ["--proxy", "--preproxy", "--socks", "--config", "--connect-to", "--resolve", "-proxy"];
-        let short = t.text.starts_with('-') && !t.text.starts_with("--") && t.text.contains(['x', 'K']);
-        short || long.iter().any(|l| t.text.to_lowercase().starts_with(l))
-    };
-    let others: Vec<_> = words.iter().filter(|t| !is_web(t)).collect();
-    let named: Vec<_> = others.iter().flat_map(|t| hosts(&t.text, true)).collect();
-    others.len() + 1 == words.len()
-        && !others.iter().any(|t| leads(t) || sends_with(std::slice::from_ref(*t)))
-        && !named.is_empty()
-        && named.iter().all(|h| is_here(h))
+    // Those that take a value, and those that don't. Not -L, since an answer could then lead elsewhere.
+    const VALUE: &[&str] = &[
+        "--data", "--data-ascii", "--data-binary", "--data-raw", "--data-urlencode", "--form", "--form-string", "--header",
+        "--json", "--max-time", "--output", "--request", "--retry", "--upload-file", "--user", "--write-out",
+    ];
+    const FLAG: &[&str] = &["--fail", "--get", "--head", "--include", "--insecure", "--show-error", "--silent", "--verbose"];
+    let mut words = words.iter().filter(|t| !t.file).map(|t| t.text.as_str());
+    if words.next() != Some("curl") {
+        return false;
+    }
+    let mut hosts = 0;
+    while let Some(word) = words.next() {
+        if let Some(name) = word.strip_prefix("--") {
+            let known = |list: &[&str], n: &str| list.contains(&n);
+            let (option, value) = name.split_once('=').map_or((word, false), |(n, _)| (&word[..n.len() + 2], true));
+            if known(VALUE, option) {
+                if !value {
+                    words.next();
+                }
+            } else if value || !known(FLAG, option) {
+                return false;
+            }
+        } else if let Some(letters) = word.strip_prefix('-').filter(|l| !l.is_empty()) {
+            let rest = letters.trim_start_matches(|c| "sSfikvGI".contains(c));
+            match rest.chars().next() {
+                None => {}
+                Some(c) if "dFHXoumTw".contains(c) => {
+                    if rest.len() == 1 {
+                        words.next();
+                    }
+                }
+                Some(_) => return false,
+            }
+        } else {
+            let address = ["http://", "https://"].iter().find_map(|s| word.strip_prefix(s)).unwrap_or(word);
+            if !is_here(&host_of(address)) {
+                return false;
+            }
+            hosts += 1;
+        }
+    }
+    hosts > 0
 }
 
 fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {

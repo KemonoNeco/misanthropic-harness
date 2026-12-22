@@ -774,3 +774,34 @@ async fn read_gives_more_at_once_when_asked_to() {
     let all = r.call("Read", json!({"file_path": "a.txt", "allow_large": true})).await.unwrap().text;
     assert!(all.len() < 510_000 && all.contains("More lines follow"), "{}", all.len());
 }
+
+#[tokio::test]
+async fn a_pdf_that_draws_itself_does_not_end_the_program() {
+    let mut r = Rig::new();
+    let text = String::from_utf8(pdf(1)).unwrap();
+    // The page draws a part that draws itself, and has a parent that is its own. The library finds the objects again
+    // without the table of places.
+    let form = "<</Type/XObject/Subtype/Form/BBox[0 0 9 9]/Length 5>>stream\n/F Do\nendstream";
+    let own = text.replace("/Resources<<", "/Resources<</XObject<</F 9 0 R>>").replace("BT /F1", "/F Do BT /F1");
+    let old = own.find("<</Length ").unwrap();
+    let len = own[own.find("stream\n").unwrap() + 7..own.find("\nendstream").unwrap()].len();
+    let end = old + own[old..].find(">>").unwrap();
+    let own = format!("{}<</Length {len}{}", &own[..old], &own[end..]);
+    let own = own.replacen("xref\n0 6\n", &format!("9 0 obj\n{form}\nendobj\nxref\n0 6\n"), 1);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&own)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+    let long = text.replace("/Count 1/MediaBox[0 0 300 300]", "/Count 1/Parent 2 0 R");
+    std::fs::write(r.root.join("b.pdf"), rebuilt(&long)).unwrap();
+    let out = r.call("Read", json!({"file_path": "b.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+}
+
+/// The same PDF with a right table of where its objects are.
+fn rebuilt(text: &str) -> String {
+    let body = &text[..text.rfind("xref\n0 ").unwrap()];
+    let place = |n: usize| body.find(&format!("\n{n} 0 obj")).map(|at| at + 1);
+    let row = |n| place(n).map_or("0000000000 65535 f \n".into(), |at| format!("{at:010} 00000 n \n"));
+    let rows: String = (0..10).map(row).collect();
+    format!("{body}xref\n0 10\n{rows}trailer<</Size 10/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n", body.len())
+}

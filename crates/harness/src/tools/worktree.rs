@@ -86,7 +86,41 @@ fn existing(project: &Path, path: &str) -> Result<(PathBuf, String, String), Str
 
 /// Where the session's project lies in a worktree, with links followed.
 fn project_in(root: &Path, prefix: &str) -> Result<PathBuf, String> {
-    root.join(prefix).canonicalize().map_err(|_| format!("{prefix} is not committed yet, so a worktree would not have it."))
+    let missing = |_| format!("{prefix} is not committed yet, so a worktree would not have it.");
+    let path = root.join(prefix).canonicalize().map_err(missing)?;
+    if !root.canonicalize().is_ok_and(|r| path.starts_with(r)) {
+        return Err(format!("{prefix} is a link in that worktree, which leads out of it."));
+    }
+    Ok(path)
+}
+
+/// What the user is asked before the session goes into a worktree that is there.
+fn asks(path: &Path) -> String {
+    format!("Go into the worktree folder {}. Files in it can then be changed without a question.", display(path))
+}
+
+/// Makes a worktree with a new branch. If that fails, only what this call made is removed: git can leave a part behind,
+/// for example if a hook fails.
+fn add(project: &Path, root: &Path, branch: &str) -> Result<(), String> {
+    let place = display(root);
+    let here = fold(&format!("worktree {place}"));
+    let listed = |list: &str| {
+        let entry = list.split("\n\n").find(|w| w.lines().next().is_some_and(|l| fold(l) == here));
+        entry.map(|e| e.lines().any(|l| l.strip_prefix("branch refs/heads/") == Some(branch)))
+    };
+    // Git may still know a worktree whose folder is away.
+    let known = listed(&git(project, &["worktree", "list", "--porcelain"])?).is_some();
+    if known || root.symlink_metadata().is_ok() {
+        return Err(format!("There is a worktree or folder at {place} already. Take another name, or go into it with path."));
+    }
+    // Only one of two sessions can make the branch, so whoever did owns all that follows.
+    git(project, &["branch", "--no-track", branch, "HEAD"])?;
+    git(project, &["worktree", "add", &place, branch]).map(|_| ()).inspect_err(|_| {
+        if git(project, &["worktree", "list", "--porcelain"]).is_ok_and(|l| listed(&l) == Some(true)) {
+            let _ = git(project, &["worktree", "remove", "--force", &place]);
+        }
+        let _ = git(project, &["branch", "-D", branch]);
+    })
 }
 
 impl EnterWorktree {
@@ -124,7 +158,7 @@ impl Tool for EnterWorktree {
         let mut plan = Plan { effects: vec![XEffect::OnRequestOnly], ..Access::Outside.into() };
         if let Some(path) = &a.path {
             let (root, ..) = existing(project, path)?;
-            plan.says = Some(format!("Go into the worktree {}. Files in it can then be changed.", display(&root)));
+            plan.says = Some(asks(&project_in(&root, &git(project, &["rev-parse", "--show-prefix"])?)?));
         }
         let Some(name) = a.name else { return Ok(plan) };
         let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_');
@@ -146,6 +180,9 @@ impl Tool for EnterWorktree {
                 if let Some(path) = &a.path {
                     let (root, branch, base) = existing(&project, path)?;
                     let path = project_in(&root, &prefix)?;
+                    if job.says() != Some(asks(&path).as_str()) {
+                        return Err("The path came to lead somewhere else before this was allowed. Look where it leads now.".into());
+                    }
                     let made = made(&root).map_err(|e| format!("The worktree can't be read: {e}."))?;
                     job.move_to(Some(&path))?;
                     let tasks = jobs.number();
@@ -159,19 +196,7 @@ impl Tool for EnterWorktree {
                 let name = a.name.unwrap_or_else(made_up);
                 let root = project.join(".claude").join("worktrees").join(&name);
                 let branch = format!("worktree-{name}");
-                let full = format!("refs/heads/{branch}");
-                let had_branch = git(&project, &["rev-parse", "--verify", "--quiet", &full]).is_ok();
-                let had_folder = root.symlink_metadata().is_ok();
-                if let Err(e) = git(&project, &["worktree", "add", "-b", &branch, &display(&root), "HEAD"]) {
-                    // Git can leave a part behind, for example if a hook fails. Only what was not there before goes.
-                    if !had_folder {
-                        let _ = git(&project, &["worktree", "remove", "--force", &display(&root)]);
-                    }
-                    if !had_branch {
-                        let _ = git(&project, &["branch", "-D", &branch]);
-                    }
-                    return Err(e);
-                }
+                add(&project, &root, &branch)?;
                 let moved = || {
                     let path = project_in(&root, &prefix)?;
                     // With links followed, as git lists it.

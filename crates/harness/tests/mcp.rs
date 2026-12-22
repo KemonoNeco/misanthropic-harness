@@ -663,3 +663,14 @@ async fn a_folder_of_resources_can_be_listed_if_the_server_can() {
     let r = results(stand_in("s", "normal"), &[load()]).await;
     assert!(!r[0].text.contains("You can call"), "{}", r[0].text);
 }
+
+#[tokio::test]
+async fn a_rule_that_closes_resources_closes_their_folders_too() {
+    for rule in ["ListMcpResourcesTool", "ReadMcpResourceTool(s)"] {
+        let load = calls(&[("ToolSearch", json!({"query": "select:ReadMcpResourceDirTool"}))]);
+        let list = calls(&[("ReadMcpResourceDirTool", json!({"server": "s", "uri": "test://dir"}))]);
+        let rules = |s: Settings| allow_all(s).deny(rule).unwrap();
+        let r = set(vec![stand_in("s", "folders")], rules, vec![load, list, says("done")]).await.say().await;
+        assert!(r[1].error && r[1].text.contains("don't allow"), "{rule}: {}", r[1].text);
+    }
+}

@@ -123,8 +123,8 @@ impl TaskStop {
         let a: StopArgs = args("TaskStop", input)?;
         let running = self.1.running();
         let agent = format!("agent {}", a.task_id.trim());
-        let is_it = |(id, what): &&(u64, String)| id.to_string() == a.task_id.trim() || *what == agent;
-        let id = running.iter().find(is_it).map(|(id, _)| *id);
+        let by_number = running.iter().find(|(id, _)| id.to_string() == a.task_id.trim());
+        let id = by_number.or_else(|| running.iter().find(|(_, what)| *what == agent)).map(|(id, _)| *id);
         id.ok_or_else(|| {
             let all: Vec<_> = running.iter().map(|(id, what)| format!("{id} ({what})")).collect();
             let all = if all.is_empty() { "none".into() } else { all.join(", ") };

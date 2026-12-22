@@ -451,3 +451,45 @@ async fn a_worktree_gets_a_name_if_the_call_has_none() {
     let r = s.turn(vec![("EnterWorktree", json!({}))]).await;
     assert!(!r[0].error && r[0].text.contains("on branch worktree-work-"), "{}", r[0].text);
 }
+
+#[tokio::test]
+async fn a_worktree_whose_folder_is_away_stays_known_to_git() {
+    let mut s = set("").await;
+    let dir = s.dir.path().to_path_buf();
+    git(&dir, &["worktree", "add", "-q", "--detach", ".claude/worktrees/t"]);
+    std::fs::rename(s.tree(), dir.join("away")).unwrap();
+    let r = s.turn(vec![enter()]).await;
+    assert!(r[0].error && r[0].text.contains("already"), "{}", r[0].text);
+    assert_eq!(git(&dir, &["worktree", "list"]).lines().count(), 2);
+    assert_eq!(git(&dir, &["branch", "--list", "worktree-t"]), "");
+}
+
+#[tokio::test]
+async fn going_into_a_worktree_opens_nothing_that_a_rule_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/a.txt"), "a").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-qm", "a"]);
+    let root = dir.path().join("sub");
+    let (closed, linked) = (root.join("trees/x"), dir.path().join("y"));
+    git(dir.path(), &["worktree", "add", "-q", "--detach", &display(&closed)]);
+    git(dir.path(), &["worktree", "add", "-q", "--detach", &display(&linked)]);
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::remove_dir_all(linked.join("sub")).unwrap();
+    link(&linked.join("sub"), &other);
+    let (user, model) = (Arc::new(Script::default()), Arc::new(Fake::default()));
+    let settings = Settings::new(&root).unwrap().deny("Edit(trees/**)").unwrap();
+    let mut c = Config::new(model.clone(), settings, user.clone());
+    c.skills.clear();
+    c.hold_back.clear();
+    let agent = start(c).await.unwrap();
+    let mut s = Set { dir, user, model, agent };
+    let go = |p: &Path| ("EnterWorktree", json!({"path": display(p)}));
+    let r = s.turn(vec![go(&linked)]).await;
+    assert!(r[0].error && r[0].text.contains("leads out"), "{}", r[0].text);
+    let r = s.turn(vec![go(&closed), write("new.txt")]).await;
+    assert!(!r[0].error && r[1].error && !closed.join("sub/new.txt").exists(), "{} {}", r[0].text, r[1].text);
+}

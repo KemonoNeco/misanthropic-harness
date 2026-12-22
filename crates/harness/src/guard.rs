@@ -346,6 +346,10 @@ impl Job {
             _ => &NONE,
         }
     }
+    /// What the question said about this call in plain words.
+    pub(crate) fn says(&self) -> Option<&str> {
+        self.plan.says.as_deref()
+    }
     /// The text for another agent, exactly as it was checked.
     pub fn hands_over(&self) -> Option<&str> {
         self.plan.hands_over.as_deref()
@@ -1097,7 +1101,7 @@ fn in_name(c: char) -> bool {
 /// The hosts that a text names, in lower case: those of addresses with `://`, and words such as `evil.test/take`,
 /// `me@evil.test` or `evil.test`. With `all`, also words that are more likely a file, such as `main.rs`, and `box:80`.
 /// Parts of a path, such as `src/evil.test`, don't count. Those that only show once escapes are resolved come last.
-pub(crate) fn hosts(text: &str, all: bool) -> Vec<String> {
+fn hosts(text: &str, all: bool) -> Vec<String> {
     let mut found = hosts_as_written(text, all);
     found.extend(unescaped(text).iter().flat_map(|t| hosts_as_written(t, all)));
     found
