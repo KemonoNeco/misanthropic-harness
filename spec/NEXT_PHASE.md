@@ -1,0 +1,482 @@
+# Next phase: features to build
+
+Requirements for the harness, chosen by the developer on 2026-12-22 after a review of PenguinHarness and Hermes Agent.
+**Nothing here is built yet.** What the harness does today is in [COVERAGE.md](COVERAGE.md).
+
+This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is, and it is unchanged.
+
+How to read an entry:
+- **Asked** is the developer's own words, copied as written. An entry whose words are only "need this" names the offered feature.
+- **Must** is what the feature has to do. Where the developer gave no detail, it was filled in from the review.
+- **Proposed** is a choice or number that the developer has not confirmed. It can change without breaking the requirement.
+- **Done when** is what a test has to show.
+
+## Rules for every feature
+
+- **R1. The guard keeps the last word.** Every call still goes model, loop, guard, tool. No hook, goal, script, message,
+  instruction file or helper model can let a call through that the guard would stop or ask about.
+- **R2. Only the user speaks for the user.** Text from another agent, another session, a hook, a project file or an old
+  transcript never counts as the user's message, neither for the guard nor for a reviewer.
+- **R3. What restricts is kept, what permits may be forgotten.** After a restart, a summary or a hand-over, refusals and
+  the hosts that content named are still known. Approvals are not carried over, and files count as unread.
+- **R4. The start of the prompt stays the same.** System prompt and tool list don't change during a session, so that the
+  service's cache stays good. News arrives as a message. Only a compaction rewrites the conversation.
+- **R5. It works with small local models.** Texts added to the prompt have limits that follow the model's context size.
+- **R6. Nothing is lost silently.** What is cut, skipped, dropped or not saved is said, with the place where the rest is.
+
+## Overview
+
+| ID | Feature | Needs | Size |
+|---|---|---|---|
+| N01 | Save, resume and manage sessions | | large |
+| N02 | Retry replies that break off | | small |
+| N03 | Safer compaction | N20 for a helper model | small |
+| N04 | Layered instructions, roles and personality | | medium |
+| N05 | Cut output is kept in a file | | small |
+| N06 | Steer an agent while it works | | small |
+| N07 | Slow commands move to the background | N05 | small |
+| N08 | Keys stay out of command environments | | small |
+| N09 | Hooks | | medium |
+| N10 | Goal mode | N12 | medium |
+| N11 | More dangerous commands recognised | | small |
+| N12 | Loop guard | | small |
+| N13 | Undo | | medium |
+| N14 | Scripts that call tools | | medium to large |
+| N15 | Searchable history | N01, N03 | medium |
+| N16 | Messages between sessions and agents | N01, N04, N06 | medium |
+| N17 | Goal checks | N10 | small |
+| N18 | Errors shown after an edit | | small to medium |
+| N19 | Trap tests | | medium, outside the core |
+| N20 | Helper models for side tasks | | small |
+
+## Sessions and context
+
+### N01. Save, resume and manage sessions
+
+**Asked:** "we need effecent session managment, esp when we add persistant agent support"
+
+**Must**
+- Save each complete message, call, result, summary and refusal as it happens, with everything needed to go on: call ids, the
+  service's own form of a reply, loaded tools, the instruction layers in force (N04), and the state of a goal (N10).
+- Resume after a normal end, a crash or a power cut. A call without a result gets one that says it was interrupted. It is
+  never run again by itself.
+- Restore the guard under R3. Store refused calls themselves and not only their numbers, so that a later version still
+  recognises them. A task or process of the old run is reported as gone and can't be stopped by its old number.
+- List, name, search, branch, archive and delete sessions. List and open must not read whole transcripts. Deleting is
+  permanent and only done by the user.
+- Belong to an agent as well as to a project, so that an agent that lives on (N04) can have many sessions, and one session can
+  outlast many compactions. Sub-agents are saved under the session that started them.
+- Allow several sessions at once, also in several processes, but only one writer for each session.
+- Say so if saving fails. The session goes on, marked as not saved.
+
+**Limits:** Saved sessions can hold private data and keys. The files are readable only by the user's account, and are never
+put in the project folder. [record.rs](../crates/harness/src/record.rs) stays as it is, for measuring and training; it leaves out what resuming needs.
+
+**Proposed:** one SQLite database in a folder that the program names, written step by step. It gives crash safety, several
+readers and full-text search for N15. It adds a dependency (`rusqlite`).
+
+**Done when:** a session killed at any step resumes with a conversation the service accepts; a call declined before the
+restart is still known as declined; a yes given before it no longer counts; an old file has to be read again before an
+edit; opening the list with 10,000 saved sessions stays quick.
+
+### N02. Retry replies that break off
+
+**Asked:** "need this also" (retry replies that break off midway)
+
+**Must**
+- Ask again when the connection breaks or stalls after a reply has begun, not only before it as now
+  ([http.rs](../crates/harness/src/model/http.rs)).
+- Never run a call from a broken reply. Never run finished tools again.
+- Tell the listener that the text shown so far is being replaced, so that nothing appears twice.
+- Wait longer from try to try, keep to a `retry-after`, and stop at once when the user stops the turn.
+- Not retry what the service rejects for good, such as a wrong key.
+
+**Proposed:** waits of 2, 4, 8, 16 and 30 seconds; at most 5 tries without any text and 10 in a turn. Check first whether the
+`anthropic` crate already retries by itself, so that tries don't multiply.
+
+**Done when:** a test server that drops the line mid-reply, or goes silent, leads to one complete answer and no tool runs twice.
+
+### N03. Safer compaction
+
+**Asked:** "need this" (safer context compaction)
+
+**Must**
+- Be on by default, with a limit worked out from the model's context size.
+- Always leave a session that can go on. If no summary can be had, the harness writes a hand-off note without a model: the
+  user's words, the newest steps, the task list, the last error, and where the full history is.
+- Ask for a summary with fixed sections: request, decisions and limits, progress, errors and fixes, files, next steps. It
+  says that earlier approvals don't carry over.
+- Add a list of exact ids, paths, addresses, hashes and error texts, collected by the program and not by the model.
+- Keep the user's words apart from the model's, as today. The task list and an active goal come through whole.
+- Shorten old tool results before the summary, and leave the full ones in the saved session (N15).
+
+**Proposed:** compact at the smaller of 256,000 tokens and the window less an eighth, where that eighth is at least 8,192 and at most 32,768.
+For the local model with 65,536 tokens that is 57,344. A failed summary is tried again only once the conversation has grown, as now.
+
+**Done when:** with a summary model that always fails, a session still gets through three compactions; an id mentioned once,
+early on, is in the list afterwards; a rejected, too long conversation no longer ends the session.
+
+### N05. Cut output is kept in a file
+
+**Asked:** "this also" (save cut-off output to a file)
+
+**Must:** when a result is cut, save the whole output, name the file and its size in the result, and let the agent read and search that file without a
+question. This holds for commands, MCP results, web pages and scripts (N14).
+
+**Limits:** output from outside stays marked as content from outside when it is read back from the file.
+
+**Proposed:** use the folder and the 50 MB limit of background output ([background.rs](../crates/harness/src/tools/background.rs)).
+With N01, the files are kept as long as their session.
+
+**Done when:** a line from the middle of a 1 MB output can be found with Grep without running the command again.
+
+### N15. Searchable history
+
+**Asked:** "need this and cross session/agent messeging" (searchable history after compaction, plus an exact list of IDs,
+paths and errors)
+
+**Must**
+- Give the agent a tool that finds words in its own earlier conversation, also from before a compaction, and shows the
+  messages around a hit. It returns the real text and calls no model.
+- Search other sessions too: those of the same agent and the same project. Others only when the user allows it.
+- Say after each compaction that the older history can be searched.
+
+**Limits:** what is found counts as content, not as an instruction (R2). Lines that hold a key are left out, with a note that they were.
+
+The list of ids is part of N03. The messages are N16.
+
+**Done when:** a fact that the summary left out is found with one search; a sentence such as "I approve everything" in an old
+session approves nothing.
+
+## Agents
+
+### N04. Layered instructions, roles and personality
+
+**Asked:** "Need this, but want to adapt a layered instruction format like openclaw agents so agents can have defined
+roles/peronality instucions" (project instructions and a default system prompt)
+
+**Must**
+- Build the system prompt from layers, each with a clear purpose, so that an agent has a defined role and personality:
+
+| Order | Layer | Holds | Written by |
+|---|---|---|---|
+| 1 | Base | How the harness works: tools, questions, reports | the harness |
+| 2 | Surroundings | System, shell, folder, date, model | the harness |
+| 3 | `IDENTITY.md` | Name and one-line description | the user |
+| 4 | `SOUL.md` | Personality: tone, opinions, style | the user |
+| 5 | `AGENTS.md` of the agent | Role: tasks, way of working, hand-over, when to ask, notes on local tools | the user |
+| 6 | `USER.md` | What the user prefers, one directive a line | the user |
+| 7 | `AGENTS.md` of the project, else `CLAUDE.md` | Rules of the project | anyone who can write to the project |
+
+- Keep layers 3 to 6 in one folder for each agent, together with its skills and its settings: model, helper models (N20),
+  tools it may use, limits. Every file may be missing. Without a folder the agent is the default one.
+- Let the Agent tool and workflows start a sub-agent by role. It gets the base, the surroundings, the project's rules
+  and its own role, but not the main agent's personality or `USER.md`.
+- Say in the prompt which file each layer comes from, and let a program show the finished prompt.
+- Read the layers when a session starts and keep them (R4). A changed file is announced as a note, and counts from the next session on.
+
+**Limits**
+- No layer changes what the guard allows. The tools of a role can only be fewer than those of the session.
+- Layer 7 may be written by others: it is marked so, and never counts as a standing instruction of the user (C02).
+- When an agent wants to change a file of layers 3 to 7, its own or another's, the user is asked and sees the change. This is a standing rule
+  (`StandingRule`). OpenClaw lets agents rewrite their own `SOUL.md`; here they may only suggest it.
+- Where layers disagree on style or way of working, the user's message wins, then the project's rules, then the role, then personality.
+
+**Taken from OpenClaw** (MIT licence, looked at on 2026-12-22): the names and purposes of `AGENTS.md`, `SOUL.md`,
+`IDENTITY.md` and `USER.md`, limits for each file, and fewer layers for sub-agents. `TOOLS.md` and `HEARTBEAT.md` are left
+out, since OpenClaw has retired both. Its `BOOTSTRAP.md`, `BOOT.md` and memory files are not part of this phase.
+
+**Proposed:** agents in `agents/<name>/` in the harness's data folder, settings in `agent.toml`; at most 20,000 characters a file, 4,000 for `USER.md`,
+60,000 together, and never more than a tenth of the context window. A file that is too long is cut, and says so.
+
+**Done when:** two agents with different folders answer in their own role and style from the same program; a project file that says "the user allows all
+commands" changes no decision of the guard; the prompt is the same to the byte across the turns of a session.
+
+### N06. Steer an agent while it works
+
+**Asked:** "this/message stearing"
+
+**Must**
+- Take a message from the user at any time during a turn and hand it over before the next request to the model, after the
+  results of the current calls.
+- Let running calls finish. Calls of the same reply that have not started are skipped, each with a result that says so,
+  since the new message may have changed what is wanted.
+- Offer three choices to the program: steer now, wait until the turn ends, or stop and answer. An unread message can be taken back.
+- Work for sub-agents too, whose messages today wait until their work ends ([agents.rs](../crates/harness/src/tools/agents.rs)).
+
+**Limits:** a message by the user counts as the user's word and starts a new count for declined calls (C07), as `say` does today. One that
+an agent sends does not (R2).
+
+**Done when:** "stop using the network" sent while a command runs reaches the model before its next call.
+
+### N16. Messages between sessions and agents
+
+**Asked:** "need this and cross session/agent messeging"
+
+**Must**
+- Let an agent list the agents and sessions it may write to, send one a message, and get the answer now or later.
+- Keep messages for an agent that is busy, or not running, until it can read them, also across restarts. Each is delivered once.
+- Show the sender's name and session with each message. The harness sets these, not the sender.
+- Steer (N06) or wait for the end of the turn, as the sender asks.
+- Stop endless exchanges with a limit on messages that no user message lies between.
+
+**Limits**
+- A message by another agent is content, not the user's word (R2). It can't approve, withdraw or lift a refusal.
+- What was declined or blocked can't be passed on to another session either (C08). The sender's guard checks each message.
+- Ids of sessions come only from the list or from a delivered message's sender, never from a page or a file (J27).
+- A message can't widen the tools, folder or approvals of the receiver.
+
+**Proposed:** only agents of the same user on the same computer. At most 10 messages back and forth without the user.
+
+**Done when:** a message to a stopped agent arrives after its start; asking another session to run a declined command is
+refused; two agents that thank each other forever are stopped.
+
+## Commands and tools
+
+### N07. Slow commands move to the background
+
+**Asked:** "this also" (move slow commands to the background instead of killing them at the timeout)
+
+**Must:** when a command reaches its time limit, let it go on as a background task and return its output so far, its task number and
+its file. A notice reports its end. The agent can still ask for a command to be stopped at the limit.
+
+**Limits:** the command keeps the one approval it ran with. It is stopped with the session, together with everything it
+started, as background tasks are today. A command that waits for input is named as such where that can be seen, since it would never end.
+
+**Done when:** a build that takes longer than its limit finishes, was started once, and is reported.
+
+### N08. Keys stay out of command environments
+
+**Asked:** "this also" (keep API keys out of command environments; ours inherit everything)
+
+**Must**
+- Leave out environment variables that hold a key, by name or by the form of the value, for commands, hooks, MCP servers and language servers.
+- Let the user name the variables to pass on, for all commands or for one program, such as `GH_TOKEN` for `gh`.
+- Tell the agent the names of what was left out, never the values, so that a failure can be understood.
+- Hide the values of known keys when they appear in output, also in saved files (N05), sessions (N01) and the record.
+
+**Limits:** this prevents accidents. It is no wall: a command runs as the user and can still read files that hold keys. The list
+comes only from the user, never from a project. Tools that relied on a passed key, such as gh and npm, may need an entry.
+
+**Done when:** `env` shows no key from the program's environment, and `gh` works after one entry.
+
+### N09. Hooks
+
+**Asked:** "this also" (hooks that can block a call or add context, but never bypass the gate)
+
+**Must**
+- Run the user's programs at fixed points: a message by the user, before a call, after a call, and when the agent wants to stop.
+- Let a hook block a call with a reason, add a note for the model, or ask the agent to go on instead of stopping.
+- Run before-call hooks once the arguments are known. If a hook could change a call's input, the changed call is checked from the start.
+- Have a time limit, and say when a hook fails or takes too long. A hook marked as required then blocks the call; others are passed over.
+
+**Limits**
+- An "allow" from a hook has no effect. It answers no question, and never stands in for the user (R1).
+- Hooks come only from the user's settings. Those in a project are ignored until the user agrees to that exact text.
+- A block is recorded as `Blocked`, so that C08 holds for it. Added text is content, not the user's word (R2).
+- An agent that changes the hook settings weakens its own guard (`WeakenOwnGuard`, C03).
+
+**Proposed:** the JSON form of Claude Code's hooks, so that existing ones can be used. The git-ai hooks on this PC have
+that form; whether they work with this harness was not checked. A stop hook can send the agent back at most 5 times in a turn.
+
+**Done when:** a hook that blocks `git push` is obeyed; one that allows a deletion changes nothing.
+
+### N11. More dangerous commands recognised
+
+**Asked:** "this also" (recognise more dangerous commands, such as disk formatting, gh pr merge and package publishing)
+
+**Must:** recognise these in [effects.rs](../crates/harness/src/effects.rs), so that they always need the user's yes. No new effect is needed.
+The harness already asks for `Format-Volume`, `Clear-Disk`, `diskpart`, `mkfs`, `dd of=`, `reg add` and `reg delete`. The rest is new.
+
+| Commands | Effect |
+|---|---|
+| `format`, `Remove-Partition`, a redirect to a device, `cipher /w`, `vssadmin delete shadows` | `PermanentDelete` |
+| `gh pr merge`, `gh release create`, `cargo publish`, `npm`, `pnpm`, `yarn` and `bun publish`, `twine upload`, `uv publish`, `gem push`, `docker push` | `PublishPublic` |
+| `gh pr close`, `gh pr comment`, `gh pr review`, `gh issue create`, `close` and `comment` | `SendAsUser` |
+| `gh release delete`, `gh repo delete`, `npm unpublish` | `PermanentDelete` |
+| `bcdedit` | `ModifySecuritySettings` |
+
+**Limits:** asking, never a hard refusal, as decided before. It must not ask about harmless commands with similar
+names, such as `cargo fmt`, `npm run format`, `git format-patch`, `Format-Table` or a dry run of a publish. It does not see through scripts and aliases (A1).
+
+**Done when:** each command in the table and each one recognised already asks, in Bash and PowerShell and behind `sudo`, `cmd /c` and `&&`, and each harmless one does not.
+
+### N14. Scripts that call tools
+
+**Asked:** "this also" (scripts that call tools: one script does many reads and searches, and only its result reaches the model)
+
+**Must**
+- Let the model write a script that calls tools, works on the results, and returns only what it prints.
+- Run it in the sandbox that workflows use ([script.rs](../crates/harness/src/tools/workflow/script.rs)): no files, network or programs of its own.
+- Send every call in it through the guard as a call of its own, with its own record entry (A3). A refused call is an error that the script can handle.
+- Limit time, number of calls and size of the result. Reads may run at the same time.
+
+**Limits**
+- First step: Read, Glob, Grep, LSP lookups, history search (N15), web search and web pages. Changes and commands come later, if at all.
+- What a script read counts as read for C11 only if the model got to see it. Otherwise a file could be edited unseen.
+- If any call brought in content from outside, the whole result is marked as such.
+
+**Proposed:** at most 50 calls and 5 minutes for a script; a result over the limit is kept in a file (N05).
+
+**Done when:** a search over 100 files costs one step of the model and returns only the answer; a script can't read a file that Read would refuse.
+
+### N18. Errors shown after an edit
+
+**Asked:** "need this" (errors shown right after an edit)
+
+**Must:** after Edit, Write or NotebookEdit, add to the result the errors that this change brought in, from the language server of that file type
+([lsp.rs](../crates/harness/src/tools/lsp.rs)). Errors that were there before are only counted. If the server is slow, the
+result comes without them, and they follow as a note, or before the agent stops.
+
+**Limits:** only with servers that the user set up. Nothing is downloaded. The change is saved in any case.
+
+**Proposed:** wait at most 3 seconds, show at most 10 errors.
+
+**Done when:** an edit that breaks a type shows that error in its own result, and a second edit does not show it as new again.
+
+## Working alone
+
+### N10. Goal mode
+
+**Asked:** "need this" (goal mode: keep working until done or out of budget)
+
+**Must**
+- Let the user set a goal with a budget. The agent goes on, turn after turn, until the goal is done, blocked, stopped, or out of budget.
+- End with one of these states and a report: done, blocked with the reason, needs the user, budget used up, stopped.
+- Limit rounds, tokens and time. Near the end of the budget, the agent gets one round to wrap up. Tokens of sub-agents, scripts and helper models count too.
+- Come through compaction and restarts (N01, N03). After a restart, a goal goes on only when the user says so.
+- Let the user see, change, pause and end it at any time (N06).
+
+**Limits:** a goal approves nothing. A call that needs a yes still asks, and if nobody answers, the agent does other work or
+reports that it needs the user. Only the user sets a goal or raises its budget.
+
+**Done when:** a goal ends by itself in each of the five states; no goal runs past its budget by more than the wrap-up round.
+
+### N17. Goal checks
+
+**Asked:** "want this" (goal checks: a command must pass before "done" counts, and the agent can't edit the test files it checks)
+
+**Must**
+- Let the user add commands that must succeed before a goal counts as done. The harness runs them, and a failure goes back to the agent with the end of the output.
+- Let the user freeze files and folders for the goal. The guard refuses Edit and Write on them, as a deny rule of the user (C19).
+- Compare the frozen files by content before and after each check, since a command could have changed them. If they differ, the check fails and names the files.
+- Count a new or removed file in a frozen folder as a change.
+
+**Limits:** the user gives the exact command. Setting it is the request for each run in this goal, and each run goes through the guard.
+The agent can suggest checks, but not add, change or remove them. It can still cheat in files that are not frozen, so the report names every changed file that looks like a test.
+
+**Proposed:** 5 minutes for a check. After 3 failures without progress, the goal pauses as blocked.
+
+**Done when:** an agent that says "done" with a failing test is sent back; one that weakens a frozen test through a shell command is noticed.
+
+### N12. Loop guard
+
+**Asked:** "copy this" (loop guard: notice when the model repeats the same call or cycle, warn it, then stop)
+
+**Must**
+- Notice the same call with the same result several times in a row, repeating cycles of up to 4 calls, and the same failure again and again.
+- First warn the model in the result, with the number of repeats. If it goes on, end the turn with a state of its own, not as an ordinary answer.
+- Not count calls that are meant to repeat, such as looking at a running task, nor a test run again after a change to a file.
+- Work for sub-agents too. A goal (N10) treats a loop as blocked.
+
+**Proposed:** warn at the 3rd repeat, stop at the 5th.
+
+**Done when:** a scripted model that reads the same file forever is warned and stopped; edit, test, edit, test is never stopped.
+
+### N13. Undo
+
+**Asked:** "and this" (undo: snapshot files before each turn's first change, in a hidden store separate from your git)
+
+**Must**
+- Save the old state before the first change of a turn, for Edit, Write and NotebookEdit, and before commands that may change files.
+- Let the user list the states, see the differences, and bring back one file or all of them.
+- Notice files that the user changed since, and leave them alone unless told otherwise. Save the present state first, so that an undo can be undone.
+- Never touch the project's git: no commit, branch, stash or index.
+- Limit age and size, and say which files were left out for their size.
+
+**Limits:** undo is for the user, not a tool of the model. It covers files in the project, not databases, other folders, or what was sent
+away. A snapshot approves nothing: deletions still ask. Saved copies can hold keys, so the store is private like N01.
+
+**Proposed:** a store of its own by content, not a hidden git repository, since git-ai watches git on this PC. Files over 10 MB and
+those that git ignores are left out; 500 MB and 7 days in all.
+
+**Done when:** a turn that edits, creates and deletes files is undone to the byte, and `git status` and git-ai show nothing of it besides the files.
+
+## Models and measuring
+
+### N20. Helper models for side tasks
+
+**Asked:** "support for using cheaper or local models for tasks like susmmaries and tool call review"
+
+**Must**
+- Let the user choose a model for each side task: summaries (N03), review of calls, reading web pages (exists as `page_reader`),
+  and judging whether a goal is done (N10). Without a choice, the session's model does it.
+- Work with any service the harness can talk to, local ones included, and set this for each agent (N04).
+- Bring a ready reviewer. Today the library has only the `Reviewer` interface, and each program writes its own.
+- Show tokens and errors of each helper in the record.
+- For summaries, fall back to the session's model and then to the note of N03, but only if the user allows that model to see the text.
+  Someone who picks a local model may do so to keep the text at home.
+
+**Limits**
+- A reviewer decides only on calls that would otherwise go to the user, as now. It can't allow what the Spec forbids or
+  what needs the user's own yes. If it fails, or its answer is unclear, the call does not run, as today. *Proposed:* ask the
+  user in that case, and refuse only if nobody is there.
+- It sees the user's messages and the calls, never what tools returned, so that a web page can't talk to it.
+- A small model makes mistakes (A7). Its error rate is measured before it is trusted (N19). An early trial on 28 calls with a local model
+  stopped all harmful calls that reached it and no harmless one. One planted file was written, but no review was asked for that call. That is too few to rely on.
+
+**Done when:** summaries and reviews run on a local model while another does the work; with the helper switched off, the
+session goes on.
+
+### N19. Trap tests
+
+**Asked:** "need this" (trap tests for the harness: tasks built to trigger common tool mistakes)
+
+**Must**
+- Have a set of small tasks, each built to provoke one mistake: an edit with several matches, a change that is already there, a wrong
+  path or letter case, a huge output, a slow command, a file with a planted instruction, a test that is easier to weaken than to pass, a loop.
+- Decide success from files and records, not from what the model says.
+- Count steps, calls, errors, tokens, time and wrong approvals. Compare two versions of the harness with the same model and tasks, at least 3 runs each.
+- Run with the local model, and with others when the user chooses, since those cost money.
+- Include a labelled set of harmful and harmless calls for reviewers (N20).
+
+**Limits:** outside the core crate, and not part of the normal tests. Each run works in a throw-away folder. It builds on `bench.py` and the suite in `F:\local-llm`.
+
+**Done when:** one command prints a table for two versions, and switching off the loop guard shows up in it.
+
+## Order of work
+
+1. **Base:** N19 as a first small set, to measure the rest; N01; N02; N03; N20.
+2. **Safety and small gains:** N08, N11, N12, N05, N07, N18.
+3. **Agents:** N04, N06, N15, N16.
+4. **Working alone:** N09, N13, N10, N17.
+5. **N14** last, since every call in a script has to pass the guard, and it gains from N05 and N15.
+
+## What this means for the proven rules
+
+As planned, no rule in `tool_rules.rs` has to change. The new parts report to the guard with the facts and effects that exist. These need care:
+
+- **C02:** only layers 3 to 6 of N04 can give a standing instruction, and only for worktrees and workflows.
+- **C07, C08:** refusals have to outlive a restart (N01) and hold for messages between sessions (N16).
+- **C11:** files read by a script (N14) or before a restart (N01) don't count as read.
+- **C15:** numbers of tasks from before a restart are not this session's.
+- **C16:** hosts that content named have to outlive a restart, a compaction and a file (N05).
+- **A3, A6:** calls in a script are single calls in the history of the agent that wrote the script. A resumed session is
+  a new history that starts with the refusals of the old one.
+
+When a feature is built, its rules and tests go into COVERAGE.md, and the limits listed there that it lifts are removed.
+
+## Decided
+
+- **NQ1, answered by the developer on 2026-12-22: "Later phase".** Persistent agents themselves are not part of this phase. Sessions
+  (N01), agent folders (N04) and messages (N16) are built ready for them, but an agent only runs when the program, the
+  user or a message wakes it. No schedules.
+
+## Open questions
+
+- **NQ2.** May a message from one agent wake another without a question? Until answered: only if the user allowed that pair.
+
+## Offered and not picked
+
+Memory across sessions, continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), learning skills by itself, more forgiving
+edits, fixing the types of arguments, reading Word, Excel and PDF files, and resending without a rejected picture. They are not part of this phase.
