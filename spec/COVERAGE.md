@@ -9,6 +9,8 @@ This copy differs from the reference. In the developer's words:
 
 This table is not the Spec; [tool_rules.rs](tool_rules.rs) is. It says where each rule came from and what is not modelled.
 
+What is to be built next is in [NEXT_PHASE.md](NEXT_PHASE.md). None of it is covered here yet.
+
 **Verification status: proven.** On 2026-12-21, Verus 0.2026.12.20.7c69201 reported 28 verified, 0 errors, after the
 changes to trades, purchases and deletions below. The first run ever failed on one step in the proof of
 `extension_only_restricts` (the C19 part), which was added. What the proof still rests on is under "Assumptions the proof cannot check".
