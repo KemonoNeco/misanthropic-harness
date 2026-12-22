@@ -54,6 +54,7 @@ const HELD: &[&str] = &[
     "LSP",
     "Monitor",
     "NotebookEdit",
+    "ReadMcpResourceDirTool",
     "ReadMcpResourceTool",
     "Workflow",
     "computer",
@@ -180,11 +181,14 @@ pub async fn start(c: Config) -> io::Result<Agent> {
     let make = {
         let (model, user, shared) = (model.clone(), user.clone(), shared.clone());
         let (reviewer, record, options) = (c.reviewer.clone(), record.clone(), c.options.clone());
+        let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
+        let look = hold_back(common.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back);
         let common = hold_back(common.clone(), &c.hold_back);
         move |name: &str, input: &Value, settings: Arc<Settings>| {
             let mut guard = Guard::with(settings, user.clone(), reviewer.clone(), shared.clone());
             guard.works_for("Agent", input);
-            Agent::new(current(&model), common.clone(), guard, record.clone(), options.clone()).sub_agent(name)
+            let tools = if agents::only_looks(input) { &look } else { &common };
+            Agent::new(current(&model), tools.clone(), guard, record.clone(), options.clone()).sub_agent(name)
         }
     };
     let make: Arc<agents::Make> = Arc::new(make);

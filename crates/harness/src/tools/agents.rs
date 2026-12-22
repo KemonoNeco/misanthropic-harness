@@ -5,7 +5,6 @@ use super::*;
 use crate::agent::{Agent, Ended};
 use crate::model::stopped;
 use crate::settings::{display, Settings};
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -168,9 +167,13 @@ struct AgentArgs {
     name: Option<String>,
     #[serde(default)]
     run_in_background: bool,
-    /// Models that know Claude Code send this. There is only one kind of agent here.
-    #[serde(default, rename = "subagent_type")]
-    _kind: IgnoredAny,
+    /// Models that know Claude Code send this. Not in the schema.
+    subagent_type: Option<String>,
+}
+
+/// Whether the call is for one of Claude Code's agents that only look, which don't get the tools that change files.
+pub fn only_looks(input: &Value) -> bool {
+    input["subagent_type"].as_str().is_some_and(|k| ["explore", "plan"].contains(&k.to_lowercase().as_str()))
 }
 
 impl AgentTool {
@@ -203,6 +206,11 @@ impl Tool for AgentTool {
         let a: AgentArgs = args("Agent", input)?;
         if a.prompt.trim().is_empty() {
             return Err("prompt is empty.".into());
+        }
+        const KINDS: [&str; 4] = ["general-purpose", "claude", "Explore", "Plan"];
+        if let Some(k) = a.subagent_type.filter(|k| !KINDS.iter().any(|known| k.eq_ignore_ascii_case(known))) {
+            let why = if k == "fork" { " An agent here never knows this conversation, so put all it needs into prompt." } else { "" };
+            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", KINDS.join(", ")));
         }
         if let Some(n) = a.name.filter(|n| n.trim().is_empty() || self.1.current().all.contains_key(n)) {
             return Err(format!("The name {n:?} is empty or taken. Use SendMessage to go on with an agent."));
@@ -250,6 +258,9 @@ pub struct SendMessage(Spec, Arc<Team>);
 struct SendArgs {
     to: String,
     message: String,
+    /// For the display in Claude Code.
+    #[serde(default, rename = "summary")]
+    _summary: serde::de::IgnoredAny,
 }
 
 impl SendMessage {

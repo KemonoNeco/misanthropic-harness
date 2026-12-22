@@ -85,6 +85,9 @@ pub struct Pick {
     pub label: String,
     #[serde(default)]
     pub description: String,
+    /// What the user can look at to compare, such as a sketch or some code. Not in the schema, like `header`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }
 
 /// The way to the user.

@@ -11,6 +11,8 @@ use std::io::{self, Read as _, Seek as _, Write as _};
 const LINES: usize = 2000;
 const LINE_BYTES: usize = 2000;
 const TOTAL_BYTES: usize = 100_000;
+/// The same when the model asked for a large part.
+const LARGE_BYTES: usize = 500_000;
 
 /// Larger files are for other tools. Text of this size is far more than a model can hold.
 const LARGEST: u64 = 64 * 1024 * 1024;
@@ -154,13 +156,17 @@ struct ReadArgs {
     file_path: String,
     offset: Option<usize>,
     limit: Option<usize>,
+    pages: Option<String>,
+    /// More than the usual limits at once. Claude Code's models send it, but it is not in the schema.
+    #[serde(default)]
+    allow_large: bool,
 }
 
 impl Read {
     pub fn new() -> Read {
         Read(Spec {
             name: "Read".into(),
-            description: "Reads a text file, picture (png, jpg, gif, webp) or notebook (.ipynb). Lines come back \
+            description: "Reads a text file, picture (png, jpg, gif, webp), notebook (.ipynb) or the text of a PDF. Lines come back \
                           numbered from 1, up to 2000 at a time."
                 .into(),
             schema: json!({
@@ -168,7 +174,8 @@ impl Read {
                 "properties": {
                     "file_path": {"type": "string", "description": "Absolute, or relative to the project"},
                     "offset": {"type": "integer", "description": "Line to start from"},
-                    "limit": {"type": "integer", "description": "Number of lines"}
+                    "limit": {"type": "integer", "description": "Number of lines"},
+                    "pages": {"type": "string", "description": "Of a PDF, such as 3 or 1-5. At most 20"}
                 },
                 "required": ["file_path"],
                 "additionalProperties": false
@@ -186,6 +193,7 @@ impl Tool for Read {
     }
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: ReadArgs = args("Read", input)?;
+        a.pages.as_deref().map_or(Ok(()), pdf::check)?;
         Ok(Access::Read(one(project, &a.file_path)?).into())
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
@@ -203,7 +211,12 @@ impl Tool for Read {
                     Err(e) => Output::error(format!("{e} {REPLACE}")),
                 };
             }
-            let mut text = match as_text(path, bytes) {
+            let is_pdf = pdf::is_one(&bytes);
+            if a.pages.is_some() && !is_pdf {
+                return Output::error("pages is only for PDF files. Use offset and limit.");
+            }
+            let content = if is_pdf { pdf::text(&bytes, a.pages.as_deref()) } else { as_text(path, bytes) };
+            let mut text = match content {
                 Ok(t) => t,
                 Err(e) => return Output::error(e),
             };
@@ -217,10 +230,11 @@ impl Tool for Read {
                 }
             }
             let start = a.offset.unwrap_or(1).max(1);
-            let limit = a.limit.unwrap_or(LINES).min(LINES);
+            let (most, room) = if a.allow_large { (usize::MAX, LARGE_BYTES) } else { (LINES, TOTAL_BYTES) };
+            let limit = a.limit.unwrap_or(most).min(most);
             let mut lines = text.lines().enumerate().skip(start - 1).peekable();
             let mut shown = 0;
-            while let Some((i, line)) = lines.next_if(|_| shown < limit && out.len() < TOTAL_BYTES) {
+            while let Some((i, line)) = lines.next_if(|_| shown < limit && out.len() < room) {
                 let short = cut(line, LINE_BYTES);
                 let _ = writeln!(out, "{}\t{short}{}", i + 1, if short.len() < line.len() { " [line cut]" } else { "" });
                 shown += 1;

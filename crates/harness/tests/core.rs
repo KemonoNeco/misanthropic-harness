@@ -740,3 +740,81 @@ fn a_task_that_starts_while_the_program_ends_blocks_nothing() {
     });
     assert_eq!(wait.recv_timeout(Duration::from_secs(5)), Ok(0));
 }
+
+#[tokio::test]
+async fn agents_that_only_look_get_no_tools_that_change_files() {
+    #[derive(Default)]
+    struct Sees(Mutex<Vec<(String, Vec<String>)>>, Mutex<Vec<Result<Reply, ModelError>>>);
+    impl Model for Sees {
+        fn name(&self) -> &str {
+            "sees"
+        }
+        fn reply<'a>(
+            &'a self,
+            r: Request<'a>,
+            _: &'a mut Heard<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Reply, ModelError>> {
+            let Some(Message::User(first)) = r.messages.first() else { panic!("no message") };
+            let tools = r.tools.iter().map(|t| format!("{} {}", t.name, t.description)).collect();
+            self.0.lock().unwrap().push((first.clone(), tools));
+            let next = if first == "go" { self.1.lock().unwrap().pop() } else { None };
+            Box::pin(async move { next.unwrap_or_else(|| says("ok")) })
+        }
+    }
+    let one = |kind: &str| ("Agent", json!({"description": "d", "prompt": kind, "subagent_type": kind}));
+    let model = Arc::new(Sees::default());
+    model.1.lock().unwrap().push(calls(&[one("Explore"), one("plan"), one("general-purpose"), one("fork"), one("reviewer")]));
+    let dir = tempfile::tempdir().unwrap();
+    let user = Arc::new(Script::default());
+    let mut agent = session::start(Config::new(model.clone(), Settings::new(dir.path()).unwrap(), user)).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    let seen = model.0.lock().unwrap();
+    let tools = |who: &str| seen.iter().find(|(w, _)| w == who).map(|(_, t)| t.join("\n"));
+    for who in ["Explore", "plan"] {
+        let t = tools(who).unwrap();
+        assert!(t.contains("Read ") && !t.contains("Write ") && !t.contains("Edit ") && !t.contains("NotebookEdit"), "{t}");
+    }
+    let t = tools("general-purpose").unwrap();
+    assert!(t.contains("Write ") && t.contains("NotebookEdit"), "{t}");
+    assert!(tools("fork").is_none() && tools("reviewer").is_none());
+}
+
+#[tokio::test]
+async fn an_agent_can_be_stopped_by_its_name() {
+    let stop = |id: &str| calls(&[("TaskStop", json!({ "task_id": id }))]);
+    let mut c = crew(vec![calls(&[task("a", "wait", true)]), stop("b"), stop("a"), stop("a")], |c| c).await;
+    let r = c.go().await;
+    assert!(r[1].error && r[1].text.contains("agent a"), "{}", r[1].text);
+    assert!(!r[2].error && r[2].text.contains("agent a"), "{}", r[2].text);
+    assert!(r[3].error, "{}", r[3].text);
+}
+
+#[tokio::test]
+async fn a_word_with_a_plus_must_be_in_the_name_of_a_tool() {
+    let find = |q: &str| calls(&[("ToolSearch", json!({ "query": q }))]);
+    let r = crew(vec![find("+worktree leaves"), find("worktree"), find("+nothing worktree")], |c| c).await.go().await;
+    let first = r[0].text.lines().nth(1).unwrap();
+    assert!(first.starts_with("ExitWorktree") && !r[0].text.contains("Workflow:"), "{}", r[0].text);
+    assert!(r[1].text.contains("EnterWorktree"), "{}", r[1].text);
+    assert_eq!(r[2].text, "No tool matches.");
+}
+
+#[tokio::test]
+async fn what_claude_codes_models_send_along_does_no_harm() {
+    let option = |l: &str| json!({"label": l, "description": "d", "preview": "[ sketch ]"});
+    let ask = |more: Value| {
+        let mut input = json!({"questions": [{"question": "Which?", "header": "h", "options": [option("a"), option("b")]}]});
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("AskUserQuestion", input)
+    };
+    let list = vec![
+        calls(&[task("a", "p", false)]),
+        calls(&[("SendMessage", json!({"to": "a", "message": "m", "summary": "s"}))]),
+        calls(&[ask(json!({"metadata": {"source": "x"}}))]),
+        calls(&[ask(json!({"answers": {"Which?": "a"}}))]),
+    ];
+    let r = crew(list, |c| c).await.go().await;
+    assert!(!r[1].error, "{}", r[1].text);
+    assert!(r[2].text.contains("Nobody is there"), "{}", r[2].text);
+    assert!(r[3].error && r[3].text.contains("answers"), "only the user can answer: {}", r[3].text);
+}

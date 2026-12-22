@@ -384,6 +384,9 @@ struct SearchArgs {
     allowed_domains: Vec<String>,
     #[serde(default)]
     blocked_domains: Vec<String>,
+    /// Claude Code's models send this. How thorough a search is depends on the service here.
+    #[serde(default, rename = "mode")]
+    _mode: serde::de::IgnoredAny,
 }
 
 impl WebSearch {

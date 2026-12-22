@@ -701,3 +701,76 @@ async fn null_stands_for_an_argument_that_is_not_given() {
     let e = r.call("Grep", json!({"pattern": null})).await.unwrap_err();
     assert!(e.message.contains("missing field `pattern`"), "{}", e.message);
 }
+
+#[tokio::test]
+async fn grep_can_show_only_the_matches() {
+    let mut r = Rig::new();
+    r.put("a.rs", "x id=1 id=22\nnone\nid=3\n");
+    let c = json!({"pattern": "id=\\d+", "output_mode": "content", "-o": true, "-C": 1});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.rs:1:id=1\na.rs:1:id=22\na.rs:3:id=3\n");
+    r.put("b.txt", "one\ntwo\nthree\n");
+    let c = json!({"pattern": "o\\nthr", "path": "b.txt", "output_mode": "content", "-o": true, "multiline": true});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "b.txt:2:o\nb.txt:3:thr\n");
+}
+
+/// A PDF with a line of text on each page.
+fn pdf(pages: usize) -> Vec<u8> {
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let mut parts = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        format!("<</Type/Pages/Kids[{kids}]/Count {pages}/MediaBox[0 0 300 300]>>"),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".into(),
+    ];
+    for i in 1..=pages {
+        let text = format!("BT /F1 12 Tf 20 200 Td (Words of page {i}.) Tj ET");
+        parts.push(format!("<</Type/Page/Parent 2 0 R/Contents {} 0 R/Resources<</Font<</F1 3 0 R>>>>>>", 3 + 2 * i));
+        parts.push(format!("<</Length {}>>stream\n{text}\nendstream", text.len()));
+    }
+    let (mut all, mut places) = (String::from("%PDF-1.4\n"), vec![]);
+    for (i, p) in parts.iter().enumerate() {
+        places.push(all.len());
+        all += &format!("{} 0 obj\n{p}\nendobj\n", i + 1);
+    }
+    let start = all.len();
+    all += &format!("xref\n0 {}\n0000000000 65535 f \n", parts.len() + 1);
+    places.iter().for_each(|p| all += &format!("{p:010} 00000 n \n"));
+    all += &format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n", parts.len() + 1);
+    all.into_bytes()
+}
+
+#[tokio::test]
+async fn read_shows_the_text_of_a_pdf_by_pages() {
+    let mut r = Rig::new();
+    std::fs::write(r.root.join("a.pdf"), pdf(2)).unwrap();
+    std::fs::write(r.root.join("long.pdf"), pdf(12)).unwrap();
+    std::fs::write(r.root.join("bad.pdf"), "%PDF-1.4\nnothing").unwrap();
+    r.put("a.txt", "x");
+    let mut read = async |file: &str, pages: Option<&str>| {
+        match r.call("Read", json!({"file_path": file, "pages": pages})).await {
+            Ok(o) => (o.error, o.text),
+            Err(e) => (true, e.message),
+        }
+    };
+    let (error, text) = read("a.pdf", None).await;
+    assert!(!error && text.contains("[Page 1 of 2]") && text.contains("Words of page 2."), "{text}");
+    let (error, text) = read("long.pdf", Some("3-4")).await;
+    assert!(!error && text.contains("page 3.") && text.contains("page 4.") && !text.contains("page 5."), "{text}");
+    for (file, pages, says) in [
+        ("long.pdf", None, "12 pages"), ("long.pdf", Some("13"), "only 12"), ("long.pdf", Some("1-21"), "at most 20"),
+        ("long.pdf", Some("4-3"), "range"), ("a.txt", Some("1"), "only for PDF"), ("bad.pdf", None, "can't be read"),
+    ] {
+        let (error, text) = read(file, pages).await;
+        assert!(error && text.contains(says), "{file} {pages:?}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn read_gives_more_at_once_when_asked_to() {
+    let mut r = Rig::new();
+    r.put("a.txt", &"line\n".repeat(3000));
+    let all = r.call("Read", json!({"file_path": "a.txt", "allow_large": true})).await.unwrap().text;
+    assert!(all.contains("3000\tline") && !all.contains("More lines"));
+    r.put("a.txt", &"a longer line\n".repeat(100_000));
+    let all = r.call("Read", json!({"file_path": "a.txt", "allow_large": true})).await.unwrap().text;
+    assert!(all.len() < 510_000 && all.contains("More lines follow"), "{}", all.len());
+}

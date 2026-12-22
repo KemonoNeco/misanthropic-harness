@@ -17,6 +17,23 @@ pub struct Finding {
     pub category: Option<String>,
     pub severity: Option<Severity>,
     pub verdict: Option<Verdict>,
+    // Claude Code's models can send these too. They are not in the schema.
+    /// The summary in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_summary: Option<String>,
+    /// What became of it, if fixes were made since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<Outcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Fixed,
+    Skipped,
+    NoChangeNeeded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Deserialize, Serialize)]

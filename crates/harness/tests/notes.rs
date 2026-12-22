@@ -573,6 +573,9 @@ async fn findings_reach_the_program_that_asked_for_them() {
         category: Some("correctness".into()),
         severity: Some(Severity::PreExisting),
         verdict: Some(Verdict::Confirmed),
+        short_summary: None,
+        outcome: None,
+        branch: None,
     };
     assert_eq!(got[0][0], first);
     assert_eq!(got[0][1].severity, None);

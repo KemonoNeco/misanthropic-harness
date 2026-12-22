@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod lsp;
 pub mod mcp;
 pub mod notebook;
+mod pdf;
 mod picture;
 pub mod search;
 pub mod shell;
