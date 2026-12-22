@@ -112,7 +112,19 @@ impl Tool for EnterWorktree {
                 let base = git(&project, &["rev-parse", "HEAD"])?;
                 let root = project.join(".claude").join("worktrees").join(&a.name);
                 let branch = format!("worktree-{}", a.name);
-                git(&project, &["worktree", "add", "-b", &branch, &display(&root), "HEAD"])?;
+                let full = format!("refs/heads/{branch}");
+                let had_branch = git(&project, &["rev-parse", "--verify", "--quiet", &full]).is_ok();
+                let had_folder = root.symlink_metadata().is_ok();
+                if let Err(e) = git(&project, &["worktree", "add", "-b", &branch, &display(&root), "HEAD"]) {
+                    // Git can leave a part behind, for example if a hook fails. Only what was not there before goes.
+                    if !had_folder {
+                        let _ = git(&project, &["worktree", "remove", "--force", &display(&root)]);
+                    }
+                    if !had_branch {
+                        let _ = git(&project, &["branch", "-D", &branch]);
+                    }
+                    return Err(e);
+                }
                 let moved = || {
                     let path = root.join(&prefix).canonicalize();
                     let missing = |_| format!("{prefix} is not committed yet, so a worktree would not have it.");

@@ -4,26 +4,243 @@
 //! spec/COVERAGE.md). It leans towards reporting too much, which only leads to a question that shows the exact command.
 //! `GitCommit` is different: without git-ai it is a refusal, so it is only reported where git would really commit.
 
+use crate::guard::{hosts, is_here};
 use misan_gate::XEffect;
+use std::collections::HashSet;
 
-/// The files on this computer that a command seems to name, such as `.env` in `curl -F file=@.env`. Not the key that a
-/// program only uses to get in, and not places on another computer, such as `host:.env`.
+/// Everything in a command that may be a file on this computer, such as `.env` in `curl -F file=@.env`. Not the key that a
+/// program only uses to get in, and not places on another computer, such as `host:.env`. The home folder is written `~`,
+/// however the command names it.
 pub fn files(text: &str) -> Vec<String> {
+    let text = homes(text);
     let mut found = Vec::new();
-    for words in simple(text) {
+    for words in simple(&text) {
         let enters = words.iter().any(|w| matches!(program(w).to_lowercase().as_str(), "ssh" | "scp" | "sftp"));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
         for (i, word) in words.iter().enumerate() {
-            // `$env:HOME/a` in PowerShell is a place here. Its `$` is gone by now.
+            // `$env:TEMP/a` in PowerShell is a place here. Its `$` is gone by now.
             let away = word.find(':').is_some_and(|at| {
                 at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
             });
             if !away && !(i > 0 && uses(&words[i - 1])) {
-                found.extend(word.split(['=', '@', ',', ';']).filter(|p| !p.is_empty()).map(String::from));
+                found.extend(parts(word));
             }
         }
     }
+    found.extend(spaced(&text));
+    unique(found)
+}
+
+/// Those that a rule for reading should hold for. A word that could be anything, such as `build`, only counts where the
+/// program takes files: `ls build` looks into the folder, `cargo build` does not.
+pub fn read_files(text: &str) -> Vec<String> {
+    let mut found = files(text);
+    found.retain(|f| is_path(f));
+    plain_files(&homes(text), 0, &mut found);
+    unique(found)
+}
+
+fn unique(mut all: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    all.retain(|f| seen.insert(f.clone()));
+    all
+}
+
+/// The names in a word such as `file=@a,b`, or `x>>a`.
+fn parts(word: &str) -> impl Iterator<Item = String> + '_ {
+    word.split(['=', '@', ',', ';', '<', '>']).map(str::trim).filter(|p| !p.is_empty()).map(String::from)
+}
+
+/// Whether a word looks like a path, and not like any other word.
+fn is_path(word: &str) -> bool {
+    word.contains(['/', '\\', '.', '~'])
+}
+
+/// The text with each way to name the home folder as `~`, such as `$HOME`, `${env:USERPROFILE}` and `%USERPROFILE%`.
+fn homes(text: &str) -> String {
+    let (mut all, mut rest) = (String::with_capacity(text.len()), text);
+    while let Some(at) = rest.find(['$', '%']) {
+        let len = home_at(&rest[at..]);
+        all += &rest[..at];
+        all.push_str(if len.is_some() { "~" } else { &rest[at..at + 1] });
+        rest = &rest[at + len.unwrap_or(1)..];
+    }
+    all + rest
+}
+
+/// How long the variable for the home folder is that this text begins with.
+fn home_at(text: &str) -> Option<usize> {
+    let begins = |t: &str, n: &str| t.get(..n.len()).is_some_and(|s| s.eq_ignore_ascii_case(n)).then_some(n.len());
+    let name = |t: &str| begins(t, "HOME").or_else(|| begins(t, "USERPROFILE"));
+    if let Some(rest) = text.strip_prefix('%') {
+        let n = name(rest)?;
+        return rest[n..].starts_with('%').then_some(n + 2);
+    }
+    let rest = text.strip_prefix('$')?;
+    let open = usize::from(rest.starts_with('{'));
+    let env = begins(&rest[open..], "env:").unwrap_or(0);
+    let n = name(&rest[open + env..])?;
+    let after = &rest[open + env + n..];
+    let ends = if open == 1 { after.starts_with('}') } else { !after.starts_with(|c: char| c.is_alphanumeric() || c == '_') };
+    ends.then_some(1 + open + env + n + open)
+}
+
+/// A word of a command as its shell reads it, without its quotes.
+#[derive(Debug, Default)]
+struct Token {
+    text: String,
+    /// It stands after `<` or `>`.
+    file: bool,
+}
+
+/// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
+/// text of a here-document is one word of the command that gets it.
+fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
+    let (mut all, mut words, mut word): (Vec<Vec<Token>>, Vec<Token>, Option<Token>) = Default::default();
+    let mut chars = text.char_indices().peekable();
+    // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line.
+    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<String>) = Default::default();
+    while let Some((at, c)) = chars.next() {
+        let start = |file: &mut bool| Token { text: String::new(), file: std::mem::take(file) };
+        if c == escape && quote != Some('\'') {
+            match chars.next() {
+                // The line goes on.
+                Some((_, '\n')) | None => {}
+                Some((_, '\r')) => _ = chars.next_if(|(_, c)| *c == '\n'),
+                Some((_, c)) => word.get_or_insert_with(|| start(&mut file)).text.push(c),
+            }
+        } else if quote.is_some() {
+            if quote == Some(c) {
+                quote = None;
+            } else if let Some(w) = &mut word {
+                w.text.push(c);
+            }
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+            word.get_or_insert_with(|| start(&mut file));
+        } else if c == '#' && word.is_none() {
+            while chars.next_if(|(_, c)| *c != '\n').is_some() {}
+        } else if c.is_whitespace() && c != '\n' {
+            words.extend(word.take());
+        } else if matches!(c, '<' | '>') {
+            words.extend(word.take());
+            let here = c == '<' && text[at..].starts_with("<<") && !text[at..].starts_with("<<<");
+            if here {
+                chars.next();
+                chars.next_if(|(_, c)| *c == '-');
+                let rest = chars.peek().map_or("", |(i, _)| &text[*i..]).trim_start_matches([' ', '\t']);
+                let name = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')).next();
+                heres.extend(name.map(|n| n.replace(['\'', '"', '\\'], "")).filter(|n| !n.is_empty()));
+            }
+            file = !here;
+        } else if ends(c) && c != '$' {
+            words.extend(word.take());
+            file = false;
+            if c == '\n' {
+                for name in std::mem::take(&mut heres) {
+                    let from = chars.peek().map_or(text.len(), |(i, _)| *i);
+                    let mut to = from;
+                    for line in text[from..].split_inclusive('\n') {
+                        to += line.len();
+                        if line.trim() == name {
+                            break;
+                        }
+                    }
+                    words.push(Token { text: text[from..to].into(), file: false });
+                    while chars.next_if(|(i, _)| *i < to).is_some() {}
+                }
+            }
+            if !words.is_empty() {
+                all.push(std::mem::take(&mut words));
+            }
+        } else {
+            word.get_or_insert_with(|| start(&mut file)).text.push(c);
+        }
+    }
+    words.extend(word);
+    all.push(words);
+    all.retain(|w| !w.is_empty());
+    all
+}
+
+/// Paths with spaces in them: what any two quotes enclose, since quotes can stand in others, and spaces with an escape.
+fn spaced(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut note = |t: &str| {
+        // Longer texts are no paths.
+        if t.len() < 1000 && t.contains(' ') && is_path(t) {
+            found.extend(parts(t.trim_end_matches('\\')).filter(|p| p.contains(' ')));
+        }
+    };
+    for quote in ['\'', '"'] {
+        text.split(quote).skip(1).for_each(&mut note);
+    }
+    for escape in ['\\', '`'] {
+        tokens(text, escape).iter().flatten().for_each(|t| note(&t.text));
+    }
     found
+}
+
+/// Programs whose arguments are files or folders.
+const TAKE_FILES: &[&str] = &[
+    "ag", "awk", "base64", "bat", "cat", "chmod", "chown", "cmp", "comm", "cp", "cut", "diff", "dir", "du", "egrep", "fgrep",
+    "file", "find", "gawk", "grep", "gunzip", "gzip", "head", "hexdump", "install", "jq", "less", "ln", "ls", "md5sum", "more",
+    "mv", "nano", "nl", "od", "open", "paste", "readlink", "realpath", "rg", "rm", "rmdir", "rsync", "scp", "sed",
+    "sha1sum", "sha256sum", "shred", "sort", "source", "split", "stat", "strings", "tac", "tail", "tar", "tee", "touch",
+    "tree", "uniq", "unlink", "unzip", "vi", "vim", "wc", "xxd", "zcat", "zip",
+];
+/// Programs that take another command as text.
+const TAKE_SCRIPTS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs"];
+
+/// Finds the plain words that name files, also in scripts within the text.
+fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
+    for escape in ['\\', '`'] {
+        for command in tokens(text, escape) {
+            found.extend(command.iter().filter(|t| t.file).flat_map(|t| parts(&t.text)));
+            let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
+            let Some(at) = starts(&words).checked_sub(1) else { continue };
+            let name = program(&words[at]).to_lowercase();
+            if depth < 4 {
+                let runs = |w: &String| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str());
+                let scripts = words[..=at].iter().any(runs);
+                for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
+                    match w.split_once("$(") {
+                        _ if scripts => plain_files(w, depth + 1, found),
+                        Some((_, inner)) => plain_files(inner, depth + 1, found),
+                        None => {}
+                    }
+                }
+            }
+            if TAKE_FILES.contains(&name.as_str()) {
+                found.extend(arguments(&name, &words[at + 1..]).flat_map(parts));
+            }
+        }
+    }
+}
+
+/// The arguments of such a program without those that are no files: options, names to look for, and patterns.
+fn arguments<'a>(name: &str, words: &'a [String]) -> impl Iterator<Item = &'a str> {
+    let searches = matches!(name, "grep" | "egrep" | "fgrep" | "rg" | "ag");
+    let is_find = name == "find";
+    let gives_pattern = |w: &String| {
+        let short = w.starts_with('-') && !w.starts_with("--") && w.contains(['e', 'f']);
+        short || w.starts_with("--regexp") || w.starts_with("--file")
+    };
+    let mut pattern = searches && !words.iter().any(gives_pattern);
+    let mut named = false;
+    words.iter().filter_map(move |w| {
+        if std::mem::take(&mut named) {
+            return None;
+        }
+        if w.starts_with('-') {
+            let names = ["-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-type"];
+            named = is_find && names.contains(&w.as_str());
+            let (option, value) = w.split_once('=')?;
+            let picks = ["--exclude", "--include", "--ignore", "--glob", "--color"].iter().any(|o| option.starts_with(o));
+            return (!picks).then_some(value);
+        }
+        (!std::mem::take(&mut pattern)).then_some(w.as_str())
+    })
 }
 
 /// Whether a command runs files that it doesn't name, such as tests or a build.
@@ -32,7 +249,17 @@ pub fn runs_any(text: &str) -> bool {
         "make", "nmake", "ninja", "cmake", "ctest", "msbuild", "just", "npm", "pnpm", "yarn", "bun", "npx", "cargo", "go",
         "dotnet", "gradle", "gradlew", "mvn", "mvnw", "pytest", "tox", "nox", "unittest", "rake", "docker", "docker-compose",
     ];
-    commands(text).iter().flatten().any(|w| RUNNERS.contains(&program(w)))
+    // These start another program, or a module after `-m`.
+    const STARTERS: &[&str] = &["poetry", "uv", "pipenv", "hatch", "pdm", "rye", "coverage", "conda"];
+    commands(text).iter().any(|words| {
+        let at = starts(words) - 1;
+        let (name, rest) = (program(&words[at]), &words[at + 1..]);
+        let python = name.starts_with("python") || matches!(name, "py" | "pypy" | "coverage");
+        let module = rest.iter().skip_while(|w| *w != "-m").nth(1).filter(|_| python);
+        RUNNERS.contains(&name)
+            || module.is_some_and(|m| RUNNERS.contains(&m.as_str()))
+            || (STARTERS.contains(&name) && rest.iter().any(|w| w == "run") && module.is_none())
+    })
 }
 
 /// Splits a command into the simple commands it seems to contain, each as lower-case words without quotes.
@@ -152,11 +379,63 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
 
 /// Whether a command seems to send something to another computer.
 pub fn sends(text: &str) -> bool {
+    let sure = !text.contains(['$', '`', '(', '{']);
+    tokens(text, '\\').iter().any(|words| names_far(words) || (sends_with(words) && !(sure && stays_here(words))))
+}
+
+/// The same for the files that a command names. A program that sends nothing, such as grep, may name an address and a file.
+pub fn sends_files(text: &str) -> bool {
+    const HARMLESS: &[&str] = &[
+        "[", "cat", "cd", "cp", "cut", "diff", "echo", "egrep", "export", "false", "fgrep", "grep", "head", "jq", "less", "ls",
+        "mkdir", "more", "mv", "printf", "rg", "sed", "set", "sort", "source", ".", "tail", "tee", "test", "touch", "tr", "true",
+        "uniq", "wc", "add-content", "get-content", "out-file", "select-string", "set-content", "write-host", "write-output",
+    ];
+    // Of git's commands, these stay on this computer whatever their arguments are.
+    const LOCAL_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status", "tag"];
+    let harmless = |words: &[Token]| {
+        let words: Vec<_> = words.iter().map(|t| t.text.clone()).collect();
+        let at = starts(&words) - 1;
+        let name = program(&words[at]).to_lowercase();
+        HARMLESS.contains(&name.as_str())
+            || (name == "git" && words.get(at + 1).is_some_and(|c| LOCAL_GIT.contains(&c.as_str())))
+    };
+    let sure = !text.contains(['$', '`', '(', '{']);
+    let all = tokens(text, '\\');
+    all.iter().any(|w| (names_far(w) && !harmless(w)) || (sends_with(w) && !(sure && stays_here(w))))
+}
+
+/// Whether these words hold an address with `://` that is not on this computer.
+fn names_far(words: &[Token]) -> bool {
+    let far = |t: &str| t.match_indices("://").any(|(at, _)| !is_here(&crate::guard::host_of(&t[at + 3..])));
+    words.iter().any(|t| far(&t.text))
+}
+
+/// Whether any of these words is a program that sends, also within a longer text.
+fn sends_with(words: &[Token]) -> bool {
     const SENDERS: &[&str] = &[
         "curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod", "ssh", "scp", "sftp", "rsync", "ftp", "nc",
         "ncat", "telnet", "send-mailmessage",
     ];
-    text.contains("://") || commands(text).iter().flatten().any(|w| SENDERS.contains(&program(w)))
+    let split = |c: char| c.is_whitespace() || ends(c) || matches!(c, '\'' | '"');
+    let sender = |w: &str| SENDERS.contains(&program(w).to_lowercase().as_str());
+    words.iter().any(|t| t.text.split(split).any(sender))
+}
+
+/// Whether a web request goes to this computer only: every host in it is this one, and nothing leads it elsewhere.
+fn stays_here(words: &[Token]) -> bool {
+    const WEB: &[&str] = &["curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod"];
+    let is_web = |t: &Token| WEB.contains(&program(&t.text).to_lowercase().as_str());
+    let leads = |t: &Token| {
+        let long = ["--proxy", "--preproxy", "--socks", "--config", "--connect-to", "--resolve", "-proxy"];
+        let short = t.text.starts_with('-') && !t.text.starts_with("--") && t.text.contains(['x', 'K']);
+        short || long.iter().any(|l| t.text.to_lowercase().starts_with(l))
+    };
+    let others: Vec<_> = words.iter().filter(|t| !is_web(t)).collect();
+    let named: Vec<_> = others.iter().flat_map(|t| hosts(&t.text, true)).collect();
+    others.len() + 1 == words.len()
+        && !others.iter().any(|t| leads(t) || sends_with(std::slice::from_ref(*t)))
+        && !named.is_empty()
+        && named.iter().all(|h| is_here(h))
 }
 
 fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {

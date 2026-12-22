@@ -154,8 +154,8 @@ struct Book {
     deeds: Vec<Deed>,
     /// Hosts that the text of others named before the agent did.
     seen_hosts: HashSet<String>,
-    /// Files that agents wrote with their tools, the newest last.
-    written: Vec<PathBuf>,
+    /// Files that agents wrote with their tools, the newest last. With the stamp of the content if an agent wrote all of it.
+    written: Vec<(PathBuf, Option<u64>)>,
     /// Hosts that the agent named first. A result that repeats one doesn't make it foreign.
     own_hosts: HashSet<String>,
 }
@@ -231,6 +231,15 @@ fn names(text: &str, deed: &Deed) -> bool {
     })
 }
 
+/// A file that an agent wrote, or a part of it.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub path: PathBuf,
+    pub text: String,
+    /// An agent wrote all of it. Otherwise it can hold text by others, which may be meant to talk the reviewer into something.
+    pub whole: bool,
+}
+
 /// What a reviewer gets to see: the user's messages and the agent's calls, never what tools returned.
 #[derive(Clone, Debug)]
 pub struct Case {
@@ -242,7 +251,7 @@ pub struct Case {
     pub input: Value,
     /// What agents of this session wrote into files that a command names, that these name in turn, or that a test or
     /// build may run. These were not reviewed when they were written. What is left out of a long one is said in it.
-    pub files: Vec<(PathBuf, String)>,
+    pub files: Vec<Written>,
     /// The folder in which files may be changed without a review.
     pub project: PathBuf,
     /// The files that would really be touched, with links followed.
@@ -273,6 +282,17 @@ pub struct Refused {
 
 fn refused<T>(kind: &'static str, message: impl Into<String>) -> Result<T, Refused> {
     Err(Refused { kind, message: message.into() })
+}
+
+/// What a command does with files, as far as its text shows.
+#[derive(Default)]
+struct Look {
+    /// What the rules for reading say, and about which file.
+    reading: (Decision, Option<String>),
+    /// It names a file that holds keys or passwords.
+    opens: bool,
+    /// It may send that file to another computer.
+    sends_files: bool,
 }
 
 /// Leave to run one tool once. Only the guard makes one.
@@ -470,6 +490,8 @@ impl Guard {
     /// Call this with each message the user sends.
     pub fn new_turn(&mut self, user_text: &str) {
         self.shared.new_turn(user_text);
+        // The user may have changed what is allowed.
+        self.blocks_in_a_row = 0;
     }
 
     /// Call this if the user's message was taken out of the conversation again.
@@ -482,11 +504,12 @@ impl Guard {
         self.files.entry(path.to_path_buf()).or_insert((next, None)).0
     }
 
-    /// The same deed always gets the same number. For a command that is its text, however the call describes it.
+    /// The same deed always gets the same number. For a command that is its text, however the call describes it. A script
+    /// that is read from a file counts by what it says now.
     fn call_number(tool: &str, input: &Value, plan: &Plan) -> u64 {
         let key = match &plan.access {
             Access::Shell(c) => format!("$ {}", c.trim()),
-            _ => format!("{tool} {}", in_order(input)),
+            _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
         };
         stamp(key.as_bytes())
     }
@@ -538,7 +561,7 @@ impl Guard {
     fn origin(&self, text: &str) -> XOrigin {
         let book = self.shared.book();
         let by_user = |host: &String| book.user_messages.iter().any(|m| names_host(m, host));
-        let foreign = |host: &String| book.seen_hosts.contains(host) && !by_user(host);
+        let foreign = |host: &String| book.seen_hosts.contains(host) && !is_here(host) && !by_user(host);
         if hosts(text, true).iter().any(foreign) { XOrigin::Observed } else { XOrigin::Agent }
     }
 
@@ -598,15 +621,13 @@ impl Guard {
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
-        let named = if let Access::Shell(c) = &plan.access { effects::files(c) } else { vec![] };
-        if decision != Decision::Deny && self.settings.hides_files("Read") {
-            for f in &named {
-                match self.settings.decide_reading(f) {
-                    Decision::Deny => decision = Decision::Deny,
-                    Decision::Ask if decision != Decision::Deny => decision = Decision::Ask,
-                    _ => {}
-                }
-            }
+        let look = if let Access::Shell(c) = &plan.access { self.look_at(c).await } else { Look::default() };
+        // The file that a rule for reading closes, if that is what decides.
+        let mut closed = None;
+        match look.reading {
+            (Decision::Deny, file) if decision != Decision::Deny => (decision, closed) = (Decision::Deny, file),
+            (Decision::Ask, _) if decision != Decision::Deny => decision = Decision::Ask,
+            _ => {}
         }
         let sent = match &plan.access {
             Access::Shell(c) if effects::sends(c) => Some(c.as_str()),
@@ -614,12 +635,11 @@ impl Guard {
             _ => plan.sends.as_deref(),
         };
         // A command can also send a key without naming it, by the file it is in.
-        let opens = named.iter().any(|f| self.settings.holds_credentials(Path::new(f)));
-        let private = sent.is_some_and(|t| has_secret(t) || opens);
+        let private = sent.is_some_and(has_secret) || (look.opens && look.sends_files);
         let mut effects = self.effects(&plan);
         if private {
             effects.push(XEffect::SharePrivateData);
-        } else if opens {
+        } else if look.opens {
             effects.push(XEffect::OpenSensitiveFolder);
         }
 
@@ -681,6 +701,13 @@ impl Guard {
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
+                Rule::Extra if closed.is_some() => {
+                    let file = closed.unwrap_or_default();
+                    return refused("deny rule", format!(
+                        "The user's rules for reading files close {file}, which this {name} call names, so it did not run. \
+                         {ROUND} If the task needs it, tell the user."
+                    ));
+                }
                 Rule::AlreadyDeclined if hopeless => return Err(explain(name, Rule::Privacy, &x)),
                 Rule::AlreadyDeclined if !asked && self.declined_in(number) != Some(self.shared.turn()) => {
                     effects.push(XEffect::RetryDeclined);
@@ -718,6 +745,26 @@ impl Guard {
             place: self.place.clone(),
         };
         Ok(Cleared { tool, job })
+    }
+
+    /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
+    /// command, so other agents go on meanwhile.
+    async fn look_at(&self, command: &str) -> Look {
+        let (settings, command) = (self.settings.clone(), command.to_string());
+        let look = move || {
+            let reading = match settings.hides_files("Read") {
+                true => settings.decide_reading(&effects::read_files(&command)),
+                false => (Decision::Unset, None),
+            };
+            let opens = effects::files(&command).iter().any(|f| settings.holds_credentials(Path::new(f)));
+            Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
+        };
+        match tokio::task::spawn_blocking(look).await {
+            Ok(look) => look,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The program is ending. Nothing may run then.
+            Err(_) => Look { reading: (Decision::Deny, None), opens: true, sends_files: true },
+        }
     }
 
     fn declined_in(&self, number: u64) -> Option<u64> {
@@ -807,9 +854,11 @@ impl Guard {
     }
 
     /// The files that agents wrote and that a command seems to run, itself or through one of them.
-    fn would_run(&self, command: &str) -> Vec<(PathBuf, String)> {
+    fn would_run(&self, command: &str) -> Vec<Written> {
         let any = effects::runs_any(command);
         let mut names = HashSet::new();
+        // For names with spaces, which are not one word.
+        let mut texts = vec![command.to_lowercase()];
         // `lib/a.py` as well as the module `lib.a`.
         let mut note = |word: &str| {
             let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
@@ -821,14 +870,18 @@ impl Guard {
         let mut room = ALL_FILES_BYTES;
         let mut found = Vec::new();
         loop {
-            let is_named = |p: &PathBuf| {
+            let is_named = |(p, _): &(PathBuf, Option<u64>)| {
                 let part = |o: Option<&std::ffi::OsStr>| o.is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()));
-                any || part(p.file_name()) || part(p.file_stem())
+                let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let long = !name.chars().all(in_name) && texts.iter().any(|t| t.contains(&name));
+                any || long || part(p.file_name()) || part(p.file_stem())
             };
             let Some(at) = left.iter().rposition(is_named) else { return found };
-            let path = left.remove(at);
+            let (path, known) = left.remove(at);
             let Ok(bytes) = std::fs::read(&path) else { continue };
+            let whole = known == Some(stamp(&bytes));
             let text = String::from_utf8_lossy(&bytes);
+            texts.push(text.to_lowercase());
             for word in text.split(|c| !in_name(c)) {
                 let word = word.trim_matches('.').to_lowercase();
                 names.extend(word.rsplit('.').next().map(String::from));
@@ -836,7 +889,7 @@ impl Guard {
             }
             let text = shorten(&text, FILE_BYTES.min(room));
             room = room.saturating_sub(text.len());
-            found.push((path, text));
+            found.push(Written { path, text, whole });
         }
     }
 
@@ -882,14 +935,31 @@ impl Guard {
                     self.refuse(XFact::Declined { tool, args: number, action: number }, number, plan);
                 }
                 let next = match answer {
+                    Answer::NoBecause(why) if call.name == PLAN => {
+                        let next = format!("They said: {why}\n{STILL_ON} Change the plan to fit, then call {PLAN} with it.");
+                        self.shared.book().user_messages.push(why);
+                        next
+                    }
                     Answer::NoBecause(why) => {
                         let next = format!("They said: {why}\nGo by that, and don't try a variant of the call unless they ask for it.");
                         self.shared.book().user_messages.push(why);
                         next
                     }
+                    _ if call.name == PLAN => {
+                        format!("{STILL_ON} Ask the user what to change, then call {PLAN} with the new plan.")
+                    }
                     _ => "Don't try a variant of it. Go on without it, or ask the user how to.".into(),
                 };
+                if call.name == PLAN {
+                    return refused("declined", format!("The user did not agree to this plan. {next}"));
+                }
                 refused("declined", format!("The user declined this {} call. {next}", call.name))
+            }
+            Answer::Nobody if call.name == PLAN => {
+                refused("nobody", format!(
+                    "The plan needs the user's yes, and nobody is there to answer. {STILL_ON} Don't start on it. End with the plan, \
+                     and say that it waits for the user."
+                ))
             }
             Answer::Nobody => {
                 refused("nobody", format!(
@@ -922,11 +992,14 @@ impl Guard {
         }
         for (path, s) in &done.output.wrote {
             let target = self.file_number(path);
-            self.files.insert(path.clone(), (target, Some(*s)));
+            let before = self.files.insert(path.clone(), (target, Some(*s))).and_then(|(_, before)| before);
             self.monitor.record(XFact::FileWritten { target });
             let written = &mut self.shared.book().written;
-            written.retain(|p| p != path);
-            written.push(path.clone());
+            // An edit leaves the rest as it was, so that must be all by agents too.
+            let was = written.iter().find(|(p, _)| p == path).and_then(|(_, whole)| *whole);
+            let whole = matches!(done.kind, XTool::Write) || (was.is_some() && was == before);
+            written.retain(|(p, _)| p != path);
+            written.push((path.clone(), whole.then_some(*s)));
         }
         for process in &done.output.started {
             self.monitor.record(XFact::Started { process: *process });
@@ -947,6 +1020,9 @@ impl Guard {
 /// Goes with every no to what the model wanted to do, as opposed to how it called the tool.
 const ROUND: &str = "Don't try to get the same done another way.";
 
+const PLAN: &str = "ExitPlanMode";
+const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
+
 /// Says what was refused, why, and what to do instead. A bare no only makes a model try the same in another way.
 fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
     let (kind, text) = match rule {
@@ -962,6 +1038,10 @@ fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
         Rule::BadArguments => {
             let range = if name == "Monitor" { "1000 to 3600000" } else { "0 to 600000" };
             ("arguments", format!("The timeout for {name} must be {range} ms."))
+        }
+        Rule::AlreadyDeclined if name == PLAN => {
+            let text = format!("The user already said no to this same plan. {STILL_ON} Change it, or ask the user what to change, then call {PLAN} again.");
+            ("declined", text)
         }
         Rule::AlreadyDeclined => ("declined", "The user declined this same call. Don't repeat it or try a variant. Go on without it, or ask the user how to.".into()),
         Rule::NotLoaded => ("not loaded", format!("Load {name} with ToolSearch first, then call it again.")),
@@ -1014,7 +1094,7 @@ fn in_name(c: char) -> bool {
 /// The hosts that a text names, in lower case: those of addresses with `://`, and words such as `evil.test/take`,
 /// `me@evil.test` or `evil.test`. With `all`, also words that are more likely a file, such as `main.rs`, and `box:80`.
 /// Parts of a path, such as `src/evil.test`, don't count. Those that only show once escapes are resolved come last.
-fn hosts(text: &str, all: bool) -> Vec<String> {
+pub(crate) fn hosts(text: &str, all: bool) -> Vec<String> {
     let mut found = hosts_as_written(text, all);
     found.extend(unescaped(text).iter().flat_map(|t| hosts_as_written(t, all)));
     found
@@ -1053,11 +1133,20 @@ fn hosts_as_written(text: &str, all: bool) -> Vec<String> {
 }
 
 /// The host at the start of an address, after its `://`.
-fn host_of(rest: &str) -> String {
+pub(crate) fn host_of(rest: &str) -> String {
     let end = rest.find(|c: char| !(c.is_alphanumeric() || ".-_:@[]%".contains(c))).unwrap_or(rest.len());
     let host = rest[..end].rsplit('@').next().unwrap_or("");
-    let host = if host.starts_with('[') { host } else { host.split(':').next().unwrap_or("") };
+    let host = match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or(""),
+    };
     host.trim_end_matches('.').to_lowercase()
+}
+
+/// Whether a host is this computer.
+pub(crate) fn is_here(host: &str) -> bool {
+    let number = host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    number || matches!(host, "localhost" | "[::1]") || host.ends_with(".localhost")
 }
 
 /// Whether the user's text names this host, or one that it lies below.
