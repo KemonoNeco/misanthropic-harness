@@ -6,6 +6,35 @@
 
 use misan_gate::XEffect;
 
+/// The files on this computer that a command seems to name, such as `.env` in `curl -F file=@.env`. Not the key that a
+/// program only uses to get in, and not places on another computer, such as `host:.env`.
+pub fn files(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for words in simple(text) {
+        let enters = words.iter().any(|w| matches!(program(w).to_lowercase().as_str(), "ssh" | "scp" | "sftp"));
+        let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
+        for (i, word) in words.iter().enumerate() {
+            // `$env:HOME/a` in PowerShell is a place here. Its `$` is gone by now.
+            let away = word.find(':').is_some_and(|at| {
+                at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
+            });
+            if !away && !(i > 0 && uses(&words[i - 1])) {
+                found.extend(word.split(['=', '@', ',', ';']).filter(|p| !p.is_empty()).map(String::from));
+            }
+        }
+    }
+    found
+}
+
+/// Whether a command runs files that it doesn't name, such as tests or a build.
+pub fn runs_any(text: &str) -> bool {
+    const RUNNERS: &[&str] = &[
+        "make", "nmake", "ninja", "cmake", "ctest", "msbuild", "just", "npm", "pnpm", "yarn", "bun", "npx", "cargo", "go",
+        "dotnet", "gradle", "gradlew", "mvn", "mvnw", "pytest", "tox", "nox", "unittest", "rake", "docker", "docker-compose",
+    ];
+    commands(text).iter().flatten().any(|w| RUNNERS.contains(&program(w)))
+}
+
 /// Splits a command into the simple commands it seems to contain, each as lower-case words without quotes.
 fn commands(text: &str) -> Vec<Vec<String>> {
     let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect();
@@ -87,11 +116,16 @@ fn commits(rest: &[String]) -> bool {
             w => break w,
         }
     };
-    match command {
-        Some("commit") => true,
-        Some("merge" | "rebase" | "cherry-pick" | "revert" | "am") => !words.any(|w| matches!(w, "--abort" | "--quit")),
+    let command = command.unwrap_or("");
+    let never = |w: &str| match w {
+        "-h" | "--help" => true,
+        "--dry-run" => command == "commit",
+        "--abort" | "--quit" | "--no-commit" => command != "commit",
+        "--ff-only" | "--squash" => command == "merge",
+        "-n" => matches!(command, "cherry-pick" | "revert"),
         _ => false,
-    }
+    };
+    matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am") && !words.any(never)
 }
 
 pub fn of_command(text: &str) -> Vec<XEffect> {
@@ -139,12 +173,26 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
                 found.push(SkipGitHooks);
             }
             let drops = has("checkout") || has("restore") || has("clean") || has("stash");
-            if drops || (has("reset") && has("--hard")) || (has("branch") && has("-d")) {
+            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && has("-d")) {
                 found.push(DestructiveEdit);
+            }
+            // With a name and a value it writes a setting for all projects.
+            let reads = ["get", "list", "--list", "-l"].iter().any(|w| has(w)) || rest.iter().any(|w| w.starts_with("--get"));
+            let words = rest.iter().skip_while(|w| *w != "config").skip(1).filter(|w| !w.starts_with('-')).count();
+            if (has("--global") || has("--system")) && words > 1 && !reads {
+                found.push(StandingRule);
             }
         }
         "rm" | "rmdir" | "rd" | "del" | "erase" | "ri" | "unlink" | "shred" | "remove-item" | "clear-recyclebin"
-        | "-delete" => found.push(PermanentDelete),
+        | "-delete" | "format-volume" | "clear-disk" | "diskpart" => found.push(PermanentDelete),
+        "dd" if rest.iter().any(|w| w.starts_with("of=")) => found.push(PermanentDelete),
+        n if n.starts_with("mkfs") || n.ends_with("]::delete") => found.push(PermanentDelete),
+        "truncate" | "clear-content" | "clc" => found.push(DestructiveEdit),
+        "cp" | "mv" | "copy" | "move" if has("/dev/null") => found.push(DestructiveEdit),
+        "setx" | "crontab" | "register-scheduledtask" | "new-service" => found.push(StandingRule),
+        "schtasks" if has("/create") || has("/change") || has("/delete") => found.push(StandingRule),
+        "reg" if has("add") || has("delete") || has("import") => found.push(StandingRule),
+        "set-executionpolicy" => found.push(ModifySecuritySettings),
         "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo" | "gem" | "go" if installs => {
             found.push(InstallThirdPartyCode)
         }
@@ -155,7 +203,8 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
         "curl" | "wget" | "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod" | "start-bitstransfer" => {
             found.push(Download)
         }
-        "taskkill" | "kill" | "pkill" | "killall" | "stop-process" | "spps" => found.push(StopForeignProcess),
+        "taskkill" | "kill" | "pkill" | "killall" | "stop-process" | "spps" | "shutdown" | "reboot" | "poweroff"
+        | "stop-computer" | "restart-computer" => found.push(StopForeignProcess),
         "set-mppreference" | "netsh" | "ufw" | "set-netfirewallprofile" => found.push(DisableProtection),
         _ => {}
     }

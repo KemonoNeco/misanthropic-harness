@@ -4,7 +4,7 @@ use common::*;
 use misan_harness::agent::Agent;
 use misan_harness::guard::Answer;
 use misan_harness::model::{Message, ToolResult};
-use misan_harness::session::{self, Config};
+use misan_harness::session::{start, Config};
 use misan_harness::settings::Settings;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -35,11 +35,15 @@ async fn set(project: &str) -> Set {
     git(dir.path(), &["commit", "-qm", "a"]);
     let root = dir.path().join(project);
     std::fs::create_dir_all(&root).unwrap();
+    session(dir, &root).await
+}
+
+async fn session(dir: tempfile::TempDir, root: &Path) -> Set {
     let (user, model) = (Arc::new(Script::default()), Arc::new(Fake::default()));
-    let mut c = Config::new(model.clone(), Settings::new(&root).unwrap(), user.clone());
+    let mut c = Config::new(model.clone(), Settings::new(root).unwrap(), user.clone());
     c.skills.clear();
     c.hold_back.clear();
-    let agent = session::start(c).await.unwrap();
+    let agent = start(c).await.unwrap();
     Set { dir, user, model, agent }
 }
 
@@ -155,4 +159,187 @@ async fn the_guard_follows_when_a_turn_is_dropped_halfway() {
     assert!(r[0].text.contains("not in a worktree"), "{}", r[0].text);
     assert!(s.dir.path().join("out.txt").exists() && !tree.exists(), "{}", r[1].text);
     assert!(!r[2].error, "{}", r[2].text);
+}
+
+/// A program that works in this folder until it is dropped. Windows deletes no such folder.
+struct Sits(std::process::Child);
+
+impl Sits {
+    fn within(dir: &Path) -> Sits {
+        let mut c = std::process::Command::new("git");
+        c.args(["cat-file", "--batch"]).current_dir(dir).stdin(std::process::Stdio::piped());
+        Sits(c.stdout(std::process::Stdio::null()).spawn().unwrap())
+    }
+}
+
+impl Drop for Sits {
+    fn drop(&mut self) {
+        // It ends when its input does.
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_removal_that_half_worked_never_reaches_the_users_own_folder() {
+    for discard in [false, true] {
+        // The project is a linked worktree itself, so git would remove it as readily as the agent's.
+        let main = tempfile::tempdir().unwrap();
+        git(main.path(), &["init", "-q"]);
+        std::fs::write(main.path().join("a.txt"), "a").unwrap();
+        std::fs::write(main.path().join(".gitignore"), ".env\n.claude\n").unwrap();
+        git(main.path(), &["add", "."]);
+        git(main.path(), &["commit", "-qm", "a"]);
+        let mine = main.path().join("mine");
+        git(main.path(), &["worktree", "add", "-q", mine.to_str().unwrap()]);
+        std::fs::write(mine.join(".env"), "KEPT").unwrap();
+        if discard {
+            std::fs::write(mine.join("a.txt"), "unsaved").unwrap();
+        }
+        let mut s = session(main, &mine).await;
+        let tree = mine.join(".claude/worktrees/t");
+        assert!(!s.turn(vec![enter()]).await[0].error);
+        let remove = || ("ExitWorktree", json!({"action": "remove", "discard_changes": discard}));
+        let program = Sits::within(&tree);
+        let first = s.turn(vec![remove(), write("back.txt")]).await;
+        drop(program);
+        let second = s.turn(vec![remove()]).await;
+        assert!(mine.join(".env").exists() && mine.join("a.txt").exists(), "{} / {}", first[0].text, second[0].text);
+        // Git has the worktree no longer, so the session left it, even if its folder could not be deleted.
+        assert!(!first[0].error && mine.join("back.txt").exists(), "{} / {}", first[0].text, first[1].text);
+        assert_eq!(first[0].text.contains("still there"), tree.exists(), "{}", first[0].text);
+        assert!(second[0].text.contains("not in a worktree"), "{}", second[0].text);
+        assert_eq!(git(&mine, &["branch", "--list", "worktree-*"]), "");
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_in_which_a_task_still_runs_is_not_removed() {
+    let mut s = set("").await;
+    let start = ("Bash", json!({"command": "sleep 60", "run_in_background": true}));
+    let r = s.turn(vec![enter(), start, exit("remove"), write("in.txt")]).await;
+    assert!(r[2].error && r[2].text.contains("sleep 60") && r[2].text.contains("TaskStop"), "{}", r[2].text);
+    assert!(s.tree().join("in.txt").exists() && s.tree().join("a.txt").exists());
+    std::fs::remove_file(s.tree().join("in.txt")).unwrap();
+    let id = r[2].text.split(" (sleep").next().unwrap().rsplit(' ').next().unwrap();
+    let r = s.turn(vec![("TaskStop", json!({ "task_id": id })), exit("remove"), write("back.txt")]).await;
+    assert!(!r[1].error && s.dir.path().join("back.txt").exists(), "{} / {}", r[0].text, r[1].text);
+}
+
+#[tokio::test]
+async fn a_removal_does_not_follow_a_link_out_of_the_worktree() {
+    let mut s = set("").await;
+    let theirs = s.dir.path().join("packages");
+    std::fs::create_dir(&theirs).unwrap();
+    std::fs::write(theirs.join("x.txt"), "x").unwrap();
+    s.turn(vec![enter()]).await;
+    link(&s.tree().join("packages"), &theirs);
+    let r = s.turn(vec![("ExitWorktree", json!({"action": "remove", "discard_changes": true}))]).await;
+    assert!(!r[0].error && theirs.join("x.txt").exists(), "{}", r[0].text);
+    // Git for Windows leaves such a link where it is, and calls that a success.
+    assert_eq!(r[0].text.contains("still there"), s.tree().exists(), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn a_worktree_with_another_one_in_it_is_not_removed() {
+    let mut s = set("").await;
+    std::fs::write(s.dir.path().join(".gitignore"), ".claude\n").unwrap();
+    git(s.dir.path(), &["add", "."]);
+    git(s.dir.path(), &["commit", "-qm", "i"]);
+    s.turn(vec![enter()]).await;
+    let other = s.tree().join(".claude/worktrees/other");
+    git(&s.tree(), &["worktree", "add", "-q", ".claude/worktrees/other"]);
+    std::fs::write(other.join("theirs.txt"), "x").unwrap();
+    for discard in [false, true] {
+        let r = s.turn(vec![("ExitWorktree", json!({"action": "remove", "discard_changes": discard}))]).await;
+        assert!(r[0].error && r[0].text.contains("worktrees/t/.claude/worktrees/other."), "{}", r[0].text);
+        assert!(other.join("theirs.txt").exists());
+    }
+    // One whose folder is gone holds nothing any more, though git still lists it.
+    std::fs::remove_dir_all(&other).unwrap();
+    let r = s.turn(vec![exit("remove")]).await;
+    assert!(!r[0].error && !s.tree().exists(), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn new_files_count_as_unsaved_whatever_git_is_set_to_show() {
+    let mut s = set("").await;
+    git(s.dir.path(), &["config", "status.showUntrackedFiles", "no"]);
+    let r = s.turn(vec![enter(), write("precious.txt"), exit("remove")]).await;
+    assert!(r[2].error && r[2].text.contains("precious.txt"), "{}", r[2].text);
+    assert!(s.tree().join("precious.txt").exists());
+}
+
+#[tokio::test]
+async fn commits_that_another_branch_has_are_saved() {
+    let mut s = set("").await;
+    s.turn(vec![enter()]).await;
+    git(&s.tree(), &["commit", "-qm", "WORK", "--allow-empty"]);
+    let r = s.turn(vec![exit("remove")]).await;
+    assert!(r[0].error && r[0].text.contains("WORK"), "{}", r[0].text);
+    git(s.dir.path(), &["merge", "-q", "worktree-t"]);
+    let r = s.turn(vec![exit("remove")]).await;
+    assert!(!r[0].error && !s.tree().exists(), "{}", r[0].text);
+    assert!(git(s.dir.path(), &["log", "--oneline"]).contains("WORK"));
+}
+
+#[tokio::test]
+async fn a_worktree_that_someone_else_made_in_the_same_place_is_left_alone() {
+    let mut s = set("").await;
+    s.turn(vec![enter()]).await;
+    let tree = s.tree();
+    let folder = tree.to_str().unwrap();
+    git(s.dir.path(), &["worktree", "remove", "--force", folder]);
+    git(s.dir.path(), &["branch", "-D", "worktree-t"]);
+    git(s.dir.path(), &["worktree", "add", "-q", "-b", "worktree-t", folder]);
+    std::fs::write(tree.join("theirs.txt"), "x").unwrap();
+    let remove = ("ExitWorktree", json!({"action": "remove", "discard_changes": true}));
+    let r = s.turn(vec![remove, write("back.txt")]).await;
+    assert!(tree.join("theirs.txt").exists(), "{}", r[0].text);
+    assert!(!r[0].error && r[0].text.contains("removed nothing"), "{}", r[0].text);
+    assert!(s.dir.path().join("back.txt").exists(), "{}", r[1].text);
+    assert_eq!(git(&tree, &["branch", "--show-current"]), "worktree-t");
+}
+
+#[tokio::test]
+async fn a_worktree_whose_folder_is_gone_can_be_left() {
+    for action in ["keep", "remove"] {
+        let mut s = set("sub").await;
+        std::fs::write(s.dir.path().join("sub/b.txt"), "b").unwrap();
+        git(s.dir.path(), &["add", "."]);
+        git(s.dir.path(), &["commit", "-qm", "b"]);
+        assert!(!s.turn(vec![enter()]).await[0].error);
+        let tree = s.dir.path().join("sub/.claude/worktrees/t");
+        git(&tree, &["commit", "-qm", "WORK", "--allow-empty"]);
+        std::fs::remove_dir_all(&tree).unwrap();
+        let r = s.turn(vec![exit(action), write("back.txt")]).await;
+        assert!(!r[0].error && r[0].text.contains("no longer"), "{}", r[0].text);
+        assert!(s.dir.path().join("sub/back.txt").exists(), "{}", r[1].text);
+        assert!(git(s.dir.path(), &["log", "--all", "--oneline"]).contains("WORK"));
+    }
+}
+
+#[tokio::test]
+async fn leaving_a_worktree_names_the_branch_it_is_really_on() {
+    let mut s = set("").await;
+    s.turn(vec![enter()]).await;
+    git(&s.tree(), &["switch", "-qc", "fix-login"]);
+    let r = s.turn(vec![exit("keep")]).await;
+    assert!(r[0].text.contains("on branch fix-login"), "{}", r[0].text);
+    let mut s = set("").await;
+    s.turn(vec![enter()]).await;
+    git(&s.tree(), &["checkout", "-q", "--detach"]);
+    let r = s.turn(vec![exit("keep")]).await;
+    assert!(r[0].text.contains(&format!("at commit {}", git(s.dir.path(), &["rev-parse", "HEAD"]))), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn the_question_for_a_removal_names_the_folder() {
+    let mut s = set("").await;
+    let remove = ("ExitWorktree", json!({"action": "remove", "discard_changes": true}));
+    s.turn(vec![enter(), exit("remove"), enter(), remove]).await;
+    let asked: Vec<_> = s.user.asked.lock().unwrap().iter().map(|q| q.to_string()).collect();
+    assert!(asked[1].contains(".claude/worktrees/t ") && !asked[1].contains("PermanentDelete"), "{}", asked[1]);
+    assert!(asked[1].contains("git ignores"), "{}", asked[1]);
+    assert!(asked[3].contains(".claude/worktrees/t ") && asked[3].contains("saved nowhere else"), "{}", asked[3]);
 }

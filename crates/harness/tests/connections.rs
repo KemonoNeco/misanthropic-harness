@@ -1,4 +1,6 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
+#[cfg(feature = "claude")]
+mod common;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
 use misan_harness::tools::Spec;
@@ -230,6 +232,57 @@ async fn cut_off_and_refused_replies_say_so() {
     assert!(matches!(ask(&m, &hi).await.0.unwrap().stop, Stop::Refused(_)));
 }
 
+/// By then the status has said that all is well, so only the error itself tells what is wrong.
+#[tokio::test]
+async fn an_error_inside_the_stream_is_told_apart_like_a_status() {
+    let failed = |e: Value| json!({"type": "response.failed", "response": {"error": e}});
+    let cases = [
+        (failed(json!({"code": "context_length_exceeded", "message": "too long"})), ErrorKind::Rejected),
+        (json!({"type": "error", "code": "context_length_exceeded", "message": "too long"}), ErrorKind::Rejected),
+        (json!({"error": {"type": "invalid_request_error", "code": null, "message": "no"}}), ErrorKind::Rejected),
+        (json!({"error": {"code": 400, "type": "exceed_context_size_error", "message": "no"}}), ErrorKind::Rejected),
+        // LiteLLM sends the status as text.
+        (json!({"error": {"code": "400", "type": "None", "message": "too long"}}), ErrorKind::Rejected),
+        (json!({"error": {"code": 401, "message": "no"}}), ErrorKind::Auth),
+        (json!({"error": {"code": 429, "message": "slow down"}}), ErrorKind::RateLimit),
+        (failed(json!({"code": "rate_limit_exceeded", "message": "slow down"})), ErrorKind::RateLimit),
+        (failed(json!({"code": "server_error", "message": "broke"})), ErrorKind::Service),
+        (json!({"error": {"code": 502, "message": "broke"}}), ErrorKind::Service),
+        (json!({"error": {"code": 7, "message": "broke"}}), ErrorKind::Service),
+        (json!({"error": "broke"}), ErrorKind::Service),
+    ];
+    let s = server(cases.iter().map(|(e, _)| (200, events(std::slice::from_ref(e)))).collect()).await;
+    for (sent, want) in cases {
+        let e = ask(&Http::new(Api::Responses, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!(e.kind, want, "{sent}");
+    }
+}
+
+#[tokio::test]
+async fn names_that_a_model_made_up_fit_when_they_go_back() {
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let item = json!({"type": "function_call", "call_id": "c9", "name": "functions.Read", "arguments": "{}"});
+    let own = events(&[json!({"type": "response.completed", "response": {"output": [item]}})]);
+    let s = server(vec![(200, CHAT_OK.into()), (200, own), (200, done)]).await;
+    let call = |id: &str, name: &str| ToolCall { id: id.into(), name: name.into(), input: json!({}) };
+    let calls = vec![call("a", "functions.Read"), call("b", &"n".repeat(65)), call("c", "Read"), call("d", "")];
+    let mut talk = vec![Message::User("hi".into()), Message::Assistant(Reply { calls, ..Reply::default() })];
+    ask(&Http::new(Api::ChatCompletions, &s.url, "m"), &talk).await.0.unwrap();
+    // Also one that the service itself let through.
+    let m = Http::new(Api::Responses, &s.url, "m");
+    talk.push(Message::Assistant(ask(&m, &talk).await.0.unwrap()));
+    ask(&m, &talk).await.0.unwrap();
+    let got = s.got.lock().unwrap();
+    let chat = got[0].1["messages"][2]["tool_calls"].as_array().unwrap().iter().map(|c| c["function"]["name"].clone());
+    let input = got[2].1["input"].as_array().unwrap().iter().filter(|i| i["type"] == "function_call");
+    let names: Vec<_> = chat.chain(input.map(|i| i["name"].clone())).collect();
+    assert_eq!(names.len(), 9, "{names:?}");
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let fits = |n: &str| (1..=64).contains(&n.len()) && n.chars().all(plain);
+    assert!(names.iter().all(|n| fits(n.as_str().unwrap())), "{names:?}");
+    assert_eq!((&names[2], &names[6]), (&json!("Read"), &json!("Read")));
+}
+
 #[cfg(feature = "claude")]
 #[tokio::test]
 async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
@@ -382,10 +435,7 @@ async fn the_time_to_the_first_part_starts_at_content() {
 fn the_mcp_example_answers_every_call_and_passes_pictures_on() {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    let name = format!("examples/mcp{}", std::env::consts::EXE_SUFFIX);
-    let me = std::env::current_exe().unwrap();
-    let path = me.ancestors().map(|a| a.join(&name)).find(|p| p.exists());
-    let path = path.expect("cargo build -p misan-harness --example mcp builds it");
+    let path = common::example("mcp");
     let (project, record) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let picture = project.path().join("dot.png");
     image::RgbImage::new(2, 2).save(&picture).unwrap();
@@ -500,6 +550,26 @@ async fn extra_fields_go_along_and_reasoning_goes_back_to_the_same_model_only() 
     assert!(got[2].1["messages"][2].get("reasoning_content").is_none());
 }
 
+/// Ollama, OpenRouter and newer versions of vLLM.
+#[tokio::test]
+async fn reasoning_goes_back_under_the_name_it_came_with() {
+    let first = events(&[
+        chat(json!({"role": "assistant", "content": "", "reasoning": "h"}), Value::Null),
+        chat(json!({"reasoning": "m"}), Value::Null),
+        chat(json!({"tool_calls": [{"id": "c1", "function": {"name": "Read"}}]}), json!("tool_calls")),
+    ]);
+    let only_thought = events(&[chat(json!({"reasoning": "hm"}), json!("stop"))]);
+    let s = server(vec![(200, first), (200, only_thought)]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "one");
+    let r = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
+    let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![] };
+    let talk = [Message::User("hi".into()), Message::Assistant(r), Message::Results(vec![result])];
+    assert!(ask(&m, &talk).await.0.unwrap().first.is_some(), "thinking is a part of the reply too");
+    let sent = s.got.lock().unwrap()[1].1["messages"][2].clone();
+    assert_eq!(sent["reasoning"], "hm", "{sent}");
+    assert!(sent.get("reasoning_content").is_none(), "{sent}");
+}
+
 #[tokio::test]
 async fn words_of_another_service_go_to_a_responses_service() {
     let done = events(&[json!({"type": "response.completed", "response": {"output": [],
@@ -561,6 +631,105 @@ mod claude {
         let r = m.reply(r, &mut |t: &str| heard.push_str(t)).await?;
         assert_eq!(heard, r.text);
         Ok(r)
+    }
+
+    /// A reply that thinks and then calls a tool.
+    fn thinks(signature: &str, call: &str, name: &str, input: Value, tokens: u64) -> Vec<(String, Value)> {
+        let mut all = reply("", "tool_use");
+        all[0].1["message"]["usage"]["input_tokens"] = json!(tokens);
+        let tool = json!({"type": "tool_use", "id": call, "name": name, "input": {}});
+        let input = json!({"type": "input_json_delta", "partial_json": input.to_string()});
+        let thinking = json!({"type": "thinking", "thinking": "", "signature": ""});
+        let blocks = [(thinking, json!({"type": "signature_delta", "signature": signature})), (tool, input)];
+        let blocks = blocks.into_iter().enumerate().flat_map(|(i, (block, delta))| {
+            [
+                ev(json!({"type": "content_block_start", "index": i, "content_block": block})),
+                ev(json!({"type": "content_block_delta", "index": i, "delta": delta})),
+                ev(json!({"type": "content_block_stop", "index": i})),
+            ]
+        });
+        all.splice(1..4, blocks);
+        all
+    }
+
+    /// The signatures of the thinking in a request.
+    fn signatures(sent: &Value) -> Vec<String> {
+        let blocks = sent["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_array()).flatten();
+        blocks.filter_map(|b| b["signature"].as_str().map(String::from)).collect()
+    }
+
+    /// The service rejects a thinking block after anything else than what it was made after.
+    #[tokio::test]
+    async fn thinking_goes_back_only_after_what_it_was_made_after() {
+        let api = MockHttpClient::new();
+        let (m, other) = (Claude::new(api.client(), "m"), Claude::new(api.client(), "other"));
+        let few = [tool()];
+        let more = [tool(), Spec::new("New", "Is new.", json!({"type": "object"}))];
+        async fn next(m: &Claude, system: &str, tools: &[Spec], messages: &[Message]) -> Message {
+            let r = Request { system, tools, messages, max_output: None };
+            Message::Assistant(m.reply(r, &mut |_: &str| {}).await.unwrap())
+        }
+        let last = || signatures(&api.last_request().json());
+        for n in 1..=12 {
+            api.push_events(thinks(&format!("S{n}"), &format!("t{n}"), "Read", json!({}), 1));
+        }
+        let mut talk = vec![Message::User("hi".into())];
+        for n in 1..=2 {
+            talk.extend([next(&m, "", &few, &talk).await, answered(&format!("t{n}"))]);
+        }
+        assert_eq!(last(), ["S1"]);
+        // A tool is loaded in the middle of the work. What was said and called stays.
+        talk.extend([next(&m, "", &more, &talk).await, answered("t3")]);
+        assert_eq!(last(), [""; 0]);
+        let sent = api.last_request().json()["messages"].clone();
+        assert_eq!(sent[1]["content"], json!([{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]));
+        assert_eq!(sent[2]["content"][0]["tool_use_id"], "t1");
+        talk.extend([next(&m, "", &more, &talk).await, answered("t4")]);
+        assert_eq!(last(), ["S3"], "what came after the change counts again");
+        // Another model works for a while.
+        talk.extend([next(&other, "", &more, &talk).await, answered("t5")]);
+        assert_eq!(last(), [""; 0]);
+        next(&other, "", &more, &talk).await;
+        assert_eq!(last(), ["S5"]);
+        next(&m, "", &more, &talk).await;
+        assert_eq!(last(), ["S3", "S4"]);
+        // An earlier result is cut, for this request only.
+        let mut cut = talk.clone();
+        let Message::Results(r) = &mut cut[6] else { panic!() };
+        r[0].text = "cut".into();
+        next(&m, "", &more, &cut).await;
+        assert_eq!(last(), ["S3"]);
+        next(&m, "", &more, &talk).await;
+        assert_eq!(last(), ["S3", "S4"]);
+        next(&m, "Be brief.", &more, &talk).await;
+        assert_eq!(last(), [""; 0]);
+    }
+
+    /// Whatever the session does to a conversation, no request holds thinking that no longer fits.
+    #[tokio::test]
+    async fn a_session_that_loads_a_tool_or_sums_up_sends_no_stale_thinking() {
+        use misan_harness::{session, settings::Settings};
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::new(2, 2).save(dir.path().join("dot.png")).unwrap();
+        let api = MockHttpClient::new();
+        api.push_events(thinks("S1", "t1", "ToolSearch", json!({"query": "select:NotebookEdit"}), 1));
+        api.push_events(thinks("S2", "t2", "Read", json!({"file_path": "dot.png"}), 1));
+        api.push_events(thinks("S3", "t3", "Glob", json!({"pattern": "*"}), 9000));
+        api.push_events(reply("SUMMARY", "end_turn"));
+        api.push_events(reply("done", "end_turn"));
+        let model = Arc::new(Claude::new(api.client(), "m"));
+        let settings = Settings::new(dir.path()).unwrap();
+        let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
+        config.skills.clear();
+        config.options.compact_at = Some(5000);
+        let mut agent = session::start(config).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        let sent: Vec<_> = api.requests().iter().map(|r| r.json()).collect();
+        let offers = |r: &Value| r["tools"].as_array().unwrap().iter().any(|t| t["name"] == "NotebookEdit");
+        assert!(!offers(&sent[0]) && offers(&sent[1]));
+        assert!(sent[2].to_string().contains("image/png") && sent[3].to_string().contains("pictures were left out"));
+        let kept: Vec<_> = sent.iter().map(signatures).collect();
+        assert_eq!(kept, [vec![], vec![], vec!["S2".to_string()], vec!["S2".into()], vec![]]);
     }
 
     #[tokio::test]

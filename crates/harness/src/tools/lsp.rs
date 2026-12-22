@@ -252,12 +252,6 @@ fn uri(path: &Path) -> Result<String, String> {
     Ok(url.into())
 }
 
-/// A file's text as editors show it.
-fn text_of(path: &Path) -> Result<String, String> {
-    let text = load(path)?;
-    Ok(text.strip_prefix('\u{feff}').map(Into::into).unwrap_or(text))
-}
-
 /// The files a server knows from now on, and the messages that tell it.
 type News = (Vec<Doc>, Vec<Vec<u8>>);
 
@@ -268,7 +262,7 @@ fn catch_up(mut docs: Vec<Doc>, path: PathBuf, language: String, text: String) -
     let close = |d: &Doc| tell("didClose", json!({"textDocument": {"uri": d.uri}}));
     let known = docs.iter().position(|d| d.path == path);
     docs.retain_mut(|d| {
-        let now = if d.path == path { Ok(text.clone()) } else { text_of(&d.path) };
+        let now = if d.path == path { Ok(text.clone()) } else { load(&d.path) };
         let Ok(now) = now else {
             news.push(close(d));
             return false;
@@ -786,7 +780,7 @@ impl View {
     /// The character's number and the text of a line, if the file can be read.
     fn line(&mut self, path: &Path, h: &Hit) -> Option<(usize, String)> {
         if self.text.as_ref().is_none_or(|(p, _)| p != path) {
-            self.text = Some((path.into(), text_of(path).unwrap_or_default()));
+            self.text = Some((path.into(), load(path).unwrap_or_default()));
         }
         let line = self.text.as_ref()?.1.lines().nth(h.line)?;
         let mut units = 0;
@@ -863,7 +857,7 @@ async fn answer(servers: &Servers, a: Args, n: usize, language: String, job: &Jo
     let (operation, query) = (a.operation, a.query.unwrap_or_default());
     let (mut text, mut place) = (String::new(), None);
     if let Some(f) = file.clone() {
-        text = aside(move || text_of(&f)).await??;
+        text = aside(move || load(&f)).await??;
         if !matches!(operation, DocumentSymbol | WorkspaceSymbol) {
             place = Some(Place::new(&text, a.line.unwrap_or(1), a.character.unwrap_or(1))?);
         }

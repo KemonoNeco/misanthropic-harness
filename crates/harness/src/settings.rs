@@ -9,8 +9,9 @@ use std::path::{Component, Path, PathBuf};
 /// `computer(left_click)` or `mcp__server__*`. `Read` also covers Glob, Grep, LSP and Skill. `Edit` also covers Write and
 /// NotebookEdit. `Bash` also covers Monitor. `mcp__server` stands for all of its tools.
 ///
-/// A path counts from the project folder, from the home folder after `~/`, or is a full path. A name without a slash
-/// counts in every folder. A folder stands for everything in it.
+/// A path counts from the project folder, from the home folder after `~/`, or is a full path. On Unix a full path
+/// starts with two slashes, such as `//etc/x`, since `/x` counts from the project. A name without a slash counts in
+/// every folder of the project, but not outside it. A folder stands for everything in it.
 #[derive(Clone, Debug)]
 struct Rule {
     text: String,
@@ -30,6 +31,8 @@ pub struct Paths {
     real: Vec<PathBuf>,
     /// As the call named them, as full paths.
     named: Vec<PathBuf>,
+    /// The same as the call wrote them.
+    texts: Vec<String>,
 }
 
 impl Paths {
@@ -39,13 +42,14 @@ impl Paths {
             let (real, named) = resolve(project, t)?;
             all.real.push(real);
             all.named.push(named);
+            all.texts.push(t.into());
         }
         Ok(all)
     }
 
     /// The project folder itself.
     pub fn project(project: &Path) -> Paths {
-        Paths { real: vec![project.into()], named: vec![project.into()] }
+        Paths { real: vec![project.into()], named: vec![project.into()], texts: vec![] }
     }
 
     pub fn real(&self) -> &[PathBuf] {
@@ -55,6 +59,12 @@ impl Paths {
     /// Whether each path still leads where it led when this was made.
     pub fn still_lead_there(&self) -> bool {
         self.real.iter().zip(&self.named).all(|(real, named)| follow(named).is_ok_and(|now| now == *real))
+    }
+
+    /// Every way in which a text is likely to name them: in full, from the project, and as the call wrote them.
+    pub fn spellings(&self, project: &Path) -> Vec<String> {
+        let below = self.both().filter_map(|p| p.strip_prefix(project).ok());
+        self.both().map(PathBuf::as_path).chain(below).map(display).chain(self.texts.iter().cloned()).collect()
     }
 
     fn both(&self) -> impl Iterator<Item = &PathBuf> {
@@ -126,7 +136,7 @@ fn glob(text: &str, slashes: bool) -> Result<GlobMatcher, String> {
 }
 
 /// Text for matching. Windows ignores letter case, also of letters that patterns don't know a lower case for.
-fn fold(text: &str) -> String {
+pub(crate) fn fold(text: &str) -> String {
     if cfg!(windows) { text.to_lowercase() } else { text.into() }
 }
 
@@ -211,7 +221,9 @@ impl Settings {
                 }
             }
             Some(p) => {
-                let p = p.strip_prefix("domain:").unwrap_or(p);
+                // Letter case never counts in the name of a host.
+                let host = p.strip_prefix("domain:").or((name == "WebFetch").then_some(p)).map(str::to_lowercase);
+                let p = host.as_deref().unwrap_or(p);
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
                 for g in [Some(p), alone].into_iter().flatten() {
                     set.add(glob(&fold(g), false)?.glob().clone());
@@ -351,7 +363,8 @@ impl Settings {
         paths.both().any(|p| self.is_sensitive(p))
     }
 
-    fn holds_credentials(&self, path: &Path) -> bool {
+    /// Whether this is a file or folder that programs keep keys and passwords in, by its name.
+    pub fn holds_credentials(&self, path: &Path) -> bool {
         let path = self.inside(path);
         let names: Vec<_> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
         let env = names.last().is_some_and(|n| {
@@ -360,6 +373,18 @@ impl Settings {
         });
         let same = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
         env || has_part(path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
+    }
+
+    /// What the rules for reading say about a file that a command names.
+    pub fn decide_reading(&self, file: &str) -> Decision {
+        let Ok(paths) = Paths::of(&self.project, [file]) else { return Decision::Unset };
+        let on = Subject::Paths(&paths);
+        let any = |rules: &[Rule]| rules.iter().any(|r| r.pattern.is_some() && covers(r, "Read") && matches_any(r, &on));
+        match () {
+            _ if any(&self.deny) => Decision::Deny,
+            _ if any(&self.ask) => Decision::Ask,
+            _ => Decision::Unset,
+        }
     }
 
     /// Whether a rule keeps this tool from some files, whichever they are.
@@ -371,7 +396,8 @@ impl Settings {
     /// for the root holds below it too; denied and other guarded places stay out.
     pub fn may_search(&self, tool: &str, root: &Paths, relative: &Path) -> bool {
         let below = |r: &PathBuf| if relative.as_os_str().is_empty() { r.clone() } else { r.join(relative) };
-        let here = Paths { real: root.real.iter().map(below).collect(), named: root.named.iter().map(below).collect() };
+        let (real, named) = (root.real.iter().map(below).collect(), root.named.iter().map(below).collect());
+        let here = Paths { real, named, texts: vec![] };
         let (on, at_root) = (Subject::Paths(&here), Subject::Paths(root));
         let denied = self.deny.iter().any(|r| covers(r, tool) && matches_any(r, &on));
         let asks = |r: &Rule| covers(r, tool) && matches_any(r, &on) && !matches_any(r, &at_root);

@@ -483,3 +483,114 @@ async fn huge_files_are_not_loaded() {
     let o = r.read("big.txt").await;
     assert!(o.error && o.text.contains("too large"), "{}", &o.text[..o.text.len().min(200)]);
 }
+
+#[tokio::test]
+async fn transparent_parts_of_a_picture_do_not_turn_black() {
+    use base64::prelude::{Engine, BASE64_STANDARD};
+    let mut r = Rig::new();
+    // Black on a clear ground, and noise, so that even as a new PNG it is too large.
+    let mut seed = 1u32;
+    let pixels = image::RgbaImage::from_fn(1400, 1400, |x, _| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let [a, b, c, _] = seed.to_le_bytes();
+        match x {
+            0..200 => image::Rgba([0, 0, 0, 0]),
+            200..400 => image::Rgba([0, 0, 0, 255]),
+            _ => image::Rgba([a, b, c, 255]),
+        }
+    });
+    pixels.save(r.root.join("a.png")).unwrap();
+    let out = r.read("a.png").await;
+    assert!(out.text.contains("image/jpeg") && out.text.contains("grey"), "{}", out.text);
+    let new = BASE64_STANDARD.decode(out.images[0].data.as_bytes()).unwrap();
+    let new = image::load_from_memory(&new).unwrap().to_rgb8();
+    let (clear, black) = (new.get_pixel(100, 700).0[0], new.get_pixel(300, 700).0[0]);
+    assert!(clear.abs_diff(128) < 10 && black < 10, "clear {clear}, black {black}");
+}
+
+#[tokio::test]
+async fn grep_searches_a_named_file_with_zero_bytes_and_counts_the_others() {
+    let mut r = Rig::new();
+    r.put("log.txt", "needle one\nmore\n\0\nneedle two\n");
+    r.put("a.txt", "needle\n");
+    let c = json!({"pattern": "needle", "path": "log.txt", "output_mode": "content"});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "log.txt:1:needle one\nlog.txt:4:needle two\n");
+    for mode in ["files_with_matches", "content", "count"] {
+        let out = search(&mut r, "Grep", json!({"pattern": "two|needle$", "output_mode": mode})).await.text;
+        assert!(out.starts_with("a.txt") && out.contains("1 file with zero bytes"), "{mode}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn grep_offset_and_head_limit_count_the_same_thing() {
+    let mut r = Rig::new();
+    let text: String = (1..=10).map(|i| format!("before\nhit{i}\nafter\ngap\n")).collect();
+    r.put("a.txt", &text);
+    for offset in [2, 6] {
+        let c = json!({"pattern": "hit", "output_mode": "content", "context": 1, "head_limit": 2, "offset": offset});
+        let out = search(&mut r, "Grep", c).await.text;
+        let hits: Vec<_> = out.lines().filter_map(|l| l.split_once(":hit")).map(|(_, n)| n).collect();
+        assert_eq!(hits, [(offset + 1).to_string(), (offset + 2).to_string()], "{out}");
+        let first = format!("a.txt-{}-before\n", offset * 4 + 1);
+        assert!(out.contains(&first), "the first match keeps its context: {out}");
+    }
+    let c = json!({"pattern": "hit", "output_mode": "content", "context": 1, "offset": 10});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "[No results after offset 10.]\n");
+}
+
+#[tokio::test]
+async fn grep_takes_a_head_limit_of_zero_as_none() {
+    let mut r = Rig::new();
+    r.put("a.txt", &"hit\n".repeat(300));
+    r.put("b.txt", "hit\n");
+    let c = json!({"pattern": "hit", "head_limit": 0});
+    let out = search(&mut r, "Grep", c).await.text;
+    assert!(out.lines().count() == 2 && !out.contains('['), "{out}");
+    let c = json!({"pattern": "hit", "head_limit": 0, "output_mode": "content"});
+    assert_eq!(search(&mut r, "Grep", c).await.text.lines().count(), 301);
+}
+
+#[tokio::test]
+async fn patterns_with_needless_parts_work_and_dot_dot_is_explained() {
+    let mut r = Rig::new();
+    r.put("src/a.rs", "x\n");
+    for pattern in ["src/./*.rs", "src//*.rs", "./src/.//*.rs"] {
+        assert_eq!(search(&mut r, "Glob", json!({ "pattern": pattern })).await.text, "src/a.rs\n", "{pattern}");
+    }
+    for pattern in ["../src/*.rs", "src/../src/*.rs", "{../lib,src}/*.rs", "{src,..}/*.rs"] {
+        let grep = json!({"pattern": "x", "glob": pattern});
+        for (tool, input) in [("Glob", json!({ "pattern": pattern })), ("Grep", grep)] {
+            let out = search(&mut r, tool, input).await;
+            assert!(out.error && out.text.contains("as path"), "{tool} {pattern}: {}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_mark_of_a_utf8_file_is_hidden_and_kept() {
+    let mut r = Rig::new();
+    let p = r.put("a.ps1", "\u{feff}'é'\r\n");
+    assert_eq!(r.read("a.ps1").await.text, "1\t'é'\n");
+    let out = r.call("Edit", json!({"file_path": p, "old_string": "'é'", "new_string": "'ä'"})).await.unwrap();
+    assert!(!out.error, "{}", out.text);
+    assert_eq!(r.text("a.ps1"), "\u{feff}'ä'\r\n");
+    for content in ["'ü'", "\u{feff}'ü'"] {
+        assert!(!r.call("Write", json!({"file_path": p, "content": content})).await.unwrap().error);
+        assert_eq!(r.text("a.ps1"), "\u{feff}'ü'");
+    }
+}
+
+#[tokio::test]
+async fn a_file_with_unix_line_ends_keeps_them() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "a\nb\n");
+    r.read("a.txt").await;
+    let c = json!({"file_path": p, "old_string": "a\nb", "new_string": "a\r\nb"});
+    let out = r.call("Edit", c).await.unwrap();
+    assert!(out.error && out.text.contains("line ends"), "{}", out.text);
+    let c = json!({"file_path": p, "old_string": "a\r\nb", "new_string": "c\r\nd"});
+    assert!(!r.call("Edit", c).await.unwrap().error);
+    assert_eq!(r.text("a.txt"), "c\nd\n");
+}

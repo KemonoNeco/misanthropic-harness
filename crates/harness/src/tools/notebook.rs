@@ -124,8 +124,9 @@ impl<'a> Notebook<'a> {
         };
         let cells = cells.iter().enumerate().map(cell).collect::<Result<_, _>>()?;
 
-        // What stands before the first key shows how lines are set.
-        let head = &text[..text.find('"').unwrap_or(0)];
+        // What stands between the opening brace and the first key shows how lines are set.
+        let head = text.trim_start().strip_prefix('{').unwrap_or("");
+        let head = &head[..head.find('"').unwrap_or(0)];
         let newline = if head.contains("\r\n") { "\r\n" } else if head.contains('\n') { "\n" } else { "" };
         let indent = head.rsplit_once('\n').map_or("", |(_, i)| i);
         let gap = if text[..place(top.0[0].1.get()).start].ends_with(' ') { " " } else { "" };

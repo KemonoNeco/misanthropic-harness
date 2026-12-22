@@ -1,21 +1,45 @@
 //! Working in a separate copy of the repository. Both tools ask the user first (C02, on request only).
 
 use super::*;
-use crate::settings::{display, native};
+use crate::settings::{display, fold, native};
 use serde::Deserialize;
 use serde_json::json;
 use std::process::{Command, Stdio};
+use std::time::SystemTime;
 
 /// The worktree that the agent is in.
 pub struct Tree {
     original: PathBuf,
+    /// The folder that git made for it. No other folder is ever removed.
+    root: PathBuf,
+    made: SystemTime,
+    /// The project in it, which is a folder below `root` if the original is one of its repository.
     path: PathBuf,
     branch: String,
     /// The commit that the branch started from.
     base: String,
+    /// Background tasks that started here have a higher number.
+    tasks: u64,
+}
+
+/// When git tied this folder to its repository. A worktree that is made in the same place later has another time.
+fn made(root: &Path) -> std::io::Result<SystemTime> {
+    std::fs::metadata(root.join(".git"))?.modified()
 }
 
 impl Tree {
+    /// The commit and the branch that git has for this worktree now. `None` if git lists it no longer, if its folder is
+    /// gone, or if another worktree has taken its place.
+    fn listed(&self) -> Result<Option<(String, Option<String>)>, String> {
+        let list = git(&self.original, &["worktree", "list", "--porcelain"])?;
+        let here = fold(&format!("worktree {}", display(&self.root)));
+        let mut lines = list.lines().skip_while(|l| fold(l) != here).skip(1).take_while(|l| !l.is_empty());
+        let commit = lines.next().and_then(|l| l.strip_prefix("HEAD ")).map(String::from);
+        let branch = lines.next().and_then(|l| l.strip_prefix("branch refs/heads/")).map(String::from);
+        let same = made(&self.root).is_ok_and(|m| m == self.made);
+        Ok(commit.filter(|_| same).map(|c| (c, branch)))
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -34,7 +58,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("git: {}", text(&out.stderr))) }
 }
 
-pub struct EnterWorktree(Spec, Place);
+pub struct EnterWorktree(Spec, Place, Arc<jobs::Jobs>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,7 +67,7 @@ struct EnterArgs {
 }
 
 impl EnterWorktree {
-    pub fn new(place: Place) -> EnterWorktree {
+    pub fn new(place: Place, jobs: Arc<jobs::Jobs>) -> EnterWorktree {
         let schema = json!({
             "type": "object",
             "properties": {"name": {"type": "string", "description": "Letters, digits, dots, dashes and underscores"}},
@@ -52,7 +76,7 @@ impl EnterWorktree {
         });
         let text = "Makes a git worktree with a branch of its own and moves this session into it. Only when the user or \
                     the project's instructions ask for a worktree.";
-        EnterWorktree(Spec::new("EnterWorktree", text, schema), place)
+        EnterWorktree(Spec::new("EnterWorktree", text, schema), place, jobs)
     }
 }
 
@@ -79,7 +103,7 @@ impl Tool for EnterWorktree {
         Ok(Plan { effects: vec![XEffect::OnRequestOnly], ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let place = self.1.clone();
+        let (place, jobs) = (self.1.clone(), self.2.clone());
         blocking(move || {
             let enter = || -> Result<Tree, String> {
                 let a: EnterArgs = args("EnterWorktree", job.input())?;
@@ -89,10 +113,20 @@ impl Tool for EnterWorktree {
                 let root = project.join(".claude").join("worktrees").join(&a.name);
                 let branch = format!("worktree-{}", a.name);
                 git(&project, &["worktree", "add", "-b", &branch, &display(&root), "HEAD"])?;
-                let path = root.join(&prefix).canonicalize();
-                let moved = path.map_err(|_| format!("{prefix} is not committed yet, so a worktree would not have it."));
-                match moved.and_then(|path| job.move_to(Some(&path)).map(|_| path)) {
-                    Ok(path) => Ok(Tree { original: project, path, branch, base }),
+                let moved = || {
+                    let path = root.join(&prefix).canonicalize();
+                    let missing = |_| format!("{prefix} is not committed yet, so a worktree would not have it.");
+                    let path = path.map_err(missing)?;
+                    // With links followed, as git lists it.
+                    let real = root.canonicalize().and_then(|r| Ok((made(&r)?, r)));
+                    let (made, root) = real.map_err(|e| format!("The new worktree can't be read: {e}."))?;
+                    job.move_to(Some(&path))?;
+                    Ok((root, made, path))
+                };
+                match moved() {
+                    Ok((root, made, path)) => {
+                        Ok(Tree { original: project, root, made, path, branch, base, tasks: jobs.number() })
+                    }
                     Err(e) => {
                         git(&project, &["worktree", "remove", "--force", &display(&root)])?;
                         git(&project, &["branch", "-D", &branch])?;
@@ -115,7 +149,7 @@ impl Tool for EnterWorktree {
     }
 }
 
-pub struct ExitWorktree(Spec, Place, Arc<lsp::Servers>);
+pub struct ExitWorktree(Spec, Place, Arc<jobs::Jobs>, Arc<lsp::Servers>);
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -133,7 +167,7 @@ struct ExitArgs {
 }
 
 impl ExitWorktree {
-    pub fn new(place: Place, servers: Arc<lsp::Servers>) -> ExitWorktree {
+    pub fn new(place: Place, jobs: Arc<jobs::Jobs>, servers: Arc<lsp::Servers>) -> ExitWorktree {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -145,7 +179,7 @@ impl ExitWorktree {
         });
         let text = "Leaves the worktree made by EnterWorktree and goes back to the project. keep leaves it on disk; \
                     remove deletes it and its branch.";
-        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, servers)
+        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, jobs, servers)
     }
 }
 
@@ -155,33 +189,74 @@ impl Tool for ExitWorktree {
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let a: ExitArgs = args("ExitWorktree", input)?;
-        if lock(&self.1).is_none() {
-            return Err("This session is not in a worktree.".into());
-        }
-        let discards = a.action == Action::Remove && a.discard_changes;
+        let place = lock(&self.1);
+        let t = place.as_ref().ok_or("This session is not in a worktree.")?;
+        let removes = a.action == Action::Remove;
+        let discards = removes && a.discard_changes;
+        let says = removes.then(|| {
+            let work = if discards { "with work that is saved nowhere else" } else { "if its work is saved elsewhere" };
+            let (root, branch) = (display(&t.root), &t.branch);
+            format!("Delete the worktree {root} and its branch {branch}, {work}. Files that git ignores go too.")
+        });
         let mut effects = vec![XEffect::OnRequestOnly];
         if discards {
             effects.push(XEffect::PermanentDelete);
         }
-        Ok(Plan { effects, discards, ..Access::Outside.into() })
+        Ok(Plan { effects, discards, says, ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (place, servers) = (self.1.clone(), self.2.clone());
+        let (place, jobs, servers) = (self.1.clone(), self.2.clone(), self.3.clone());
         blocking(move || {
             let Ok(a) = args::<ExitArgs>("ExitWorktree", job.input()) else { return Output::error("Wrong arguments.") };
             let mut place = lock(&place);
             let Some(t) = place.as_ref() else { return Output::error("This session is not in a worktree.") };
             let leave = || -> Result<String, String> {
+                let root = display(&t.root);
                 if a.action == Action::Keep {
-                    return Ok(format!("Left the worktree. It is still at {} on branch {}.", display(&t.path), t.branch));
+                    return Ok(match t.listed() {
+                        Ok(Some((_, Some(b)))) => format!("Left the worktree. It is still at {root} on branch {b}."),
+                        Ok(Some((c, None))) => format!("Left the worktree. It is still at {root} at commit {c}."),
+                        Ok(None) => format!("Left the worktree, which is no longer at {root}."),
+                        Err(e) => format!("Left the worktree {root}. {e}"),
+                    });
                 }
-                let root = git(&t.path, &["rev-parse", "--show-toplevel"])?;
+                let Some((commit, _)) = t.listed()? else {
+                    return Ok(format!(
+                        "Left the worktree, but removed nothing, since it is no longer at {root}. Its branch {} may \
+                         still be there.",
+                        t.branch
+                    ));
+                };
+                let tasks = jobs.running().into_iter().filter(|(id, _)| *id > t.tasks);
+                let tasks: Vec<_> = tasks.map(|(id, what)| format!("{id} ({what})")).collect();
+                if !tasks.is_empty() {
+                    return Err(format!(
+                        "Not removed: tasks that started in the worktree still run: {}. Stop them with TaskStop, or \
+                         keep the worktree.",
+                        tasks.join(", ")
+                    ));
+                }
+                // Git would delete them with the folder, and does not count their files as changes if it ignores them.
+                let list = git(&t.original, &["worktree", "list", "--porcelain"])?;
+                let within = fold(&format!("worktree {root}/"));
+                let others = list.lines().filter(|l| fold(l).starts_with(&within)).filter_map(|l| l.split_once(' '));
+                let others: Vec<_> = others.map(|(_, p)| p).filter(|p| Path::new(p).exists()).collect();
+                if !others.is_empty() {
+                    return Err(format!(
+                        "Not removed: other worktrees are in it: {}. Remove them first, or keep the worktree.",
+                        others.join(", ")
+                    ));
+                }
                 if !a.discard_changes {
-                    let files = git(&t.path, &["status", "--porcelain"])?;
-                    // The branch goes too, and HEAD may have left it. It is missing if the agent renamed it.
-                    let branch = format!("refs/heads/{}", t.branch);
-                    let list = ["log", "--oneline", "--ignore-missing", "HEAD", &branch, "--not", &t.base, "--"];
-                    let commits = git(&t.path, &list)?;
+                    // Whatever the settings of the repository hide.
+                    let all = ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"];
+                    let files = git(&t.root, &all)?;
+                    // The branch goes too, and HEAD may have left it. It is missing if the agent renamed it. What other
+                    // branches hold stays.
+                    let (branch, but) = (format!("refs/heads/{}", t.branch), format!("--exclude={}", t.branch));
+                    let work = ["log", "--oneline", "--ignore-missing", &commit, &branch];
+                    let saved = ["--not", &but, "--branches", "--remotes", "--tags", &t.base, "--"];
+                    let commits = git(&t.original, &[&work[..], &saved].concat())?;
                     if !files.is_empty() || !commits.is_empty() {
                         return Err(format!(
                             "Not removed: this work is not saved anywhere else. Set discard_changes to delete it, or keep \
@@ -190,12 +265,20 @@ impl Tool for ExitWorktree {
                     }
                 }
                 // Windows does not delete a folder that a program works in.
-                servers.leave(&t.path);
-                git(&t.original, &["worktree", "remove", "--force", &root])?;
-                // The folder is gone, so the session leaves it whatever happens to the branch.
+                servers.leave(&t.root);
+                let failed = git(&t.original, &["worktree", "remove", "--force", &root]).err();
+                if failed.is_some() && t.listed()?.is_some() {
+                    return Err(failed.unwrap_or_default());
+                }
+                // What is left is no worktree any more: git commands in it would act on the project's repository. So
+                // the session leaves it, whatever happens to the branch.
+                let rest = match t.root.exists() {
+                    true => format!(" A part of its folder is still there. {}", failed.unwrap_or_default()),
+                    false => String::new(),
+                };
                 Ok(match git(&t.original, &["branch", "-D", &t.branch]) {
-                    Ok(_) => "Removed the worktree and its branch.".into(),
-                    Err(e) => format!("Removed the worktree, but not the branch {}: {e}", t.branch),
+                    Ok(_) => format!("Removed the worktree and its branch.{rest}"),
+                    Err(e) => format!("Removed the worktree, but not the branch {}: {e}{rest}", t.branch),
                 })
             };
             let left = leave().and_then(|text| job.move_to(None).map(|_| text));

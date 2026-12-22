@@ -7,6 +7,7 @@ use super::*;
 use crate::secrets::has_secret;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures::future::join_all;
+use percent_encoding::percent_decode_str;
 use process_wrap::tokio::*;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
@@ -38,8 +39,10 @@ const TEXT: usize = 100_000;
 /// Pictures of one call, and their bytes as base64 together.
 const PICTURES: usize = 10;
 const PICTURE_BYTES: usize = 5_000_000;
-/// Bytes kept from the end of what a server's process writes to its error output, and of any error message.
+/// Bytes shown from the end of what a server's process writes to its error output, and of any error message.
 const WORDS: usize = 2000;
+/// Bytes kept of that output, more than are shown, so that a key is whole when it is hidden.
+const KEPT: usize = 4 * WORDS;
 /// The longest tool name that all model services take.
 const NAME: usize = 64;
 
@@ -113,7 +116,11 @@ impl Server {
                     let query = u.query().unwrap_or_default().split('&');
                     let written = query.filter_map(|p| p.split_once('=')).map(|(_, v)| v);
                     let path = u.path_segments().into_iter().flatten();
-                    values.extend(u.query().into_iter().chain(written).chain(path).chain(u.password()).map(String::from));
+                    let login = [u.username()].into_iter().chain(u.password());
+                    values.extend(u.query().into_iter().chain(written).chain(path).chain(login).map(String::from));
+                    let read = |v: &String| percent_decode_str(v).decode_utf8_lossy().into_owned();
+                    let decoded: Vec<String> = values.iter().map(read).collect();
+                    values.extend(decoded);
                 }
                 headers
             }
@@ -136,6 +143,10 @@ struct Private {
 }
 
 impl Private {
+    fn hide(&self, text: String) -> String {
+        self.values.iter().fold(text, |text, p| text.replace(p, "[hidden]"))
+    }
+
     /// Takes out what must stay private, and cuts what is too long.
     fn clean(&self, mut text: String) -> String {
         if let Some(origin) = &self.origin {
@@ -148,9 +159,7 @@ impl Private {
             }
             text = short;
         }
-        for p in &self.values {
-            text = text.replace(p, "[hidden]");
-        }
+        text = self.hide(text);
         if has_secret(&text) {
             return "[left out, since it holds a key or password]".into();
         }
@@ -208,7 +217,7 @@ impl Process {
             while let Ok(n @ 1..) = err.read(&mut buf).await {
                 to.send_modify(|all| {
                     all.extend_from_slice(&buf[..n]);
-                    all.drain(..all.len().saturating_sub(WORDS));
+                    all.drain(..all.len().saturating_sub(KEPT));
                 });
             }
         });
@@ -217,10 +226,18 @@ impl Process {
 }
 
 /// What a process that ended had to say about it.
-async fn last_words(mut words: watch::Receiver<Vec<u8>>) -> String {
+async fn last_words(mut words: watch::Receiver<Vec<u8>>, private: &Private) -> String {
     let _ = timeout(Duration::from_millis(500), async { while words.changed().await.is_ok() {} }).await;
-    let text = String::from_utf8_lossy(&words.borrow()).trim().to_string();
-    if text.is_empty() { text } else { format!(" Its last words: {text}") }
+    let all = words.borrow();
+    // Keys are hidden before the end is taken, so that no part of one is left.
+    let text = private.hide(String::from_utf8_lossy(&all).trim().into());
+    let from = text.ceil_char_boundary(text.len().saturating_sub(WORDS));
+    let mut end = &text[from..];
+    // Where something was cut off, the first word may be the rest of a key.
+    if from > 0 || all.len() >= KEPT {
+        end = end.split_once(char::is_whitespace).map_or("", |(_, rest)| rest);
+    }
+    if end.is_empty() { String::new() } else { format!(" Its last words, not from the user: {end}") }
 }
 
 type Service = RunningService<RoleClient, wire::ClientConfig>;
@@ -247,10 +264,21 @@ fn chain(e: &(dyn Error + 'static)) -> String {
     text
 }
 
+/// JSON for the model, with the line breaks and tabs of its texts as they are. Written as `\n`, one before an address
+/// would read as part of it, and the guard would not know that a server named it.
+fn json_text(v: &Value) -> String {
+    let real = |s: &str| s.replace(r"\n", "\n").replace(r"\t", "\t").replace(r"\r", "\r");
+    // What stands between two written backslashes can't end inside an escape.
+    v.to_string().split(r"\\").map(real).collect::<Vec<_>>().join(r"\\")
+}
+
 /// Stands before what a server says, which the model must not take for the user's words.
 fn whose(server: &str) -> String {
     format!("From the MCP server {server}, not from the user:")
 }
+
+/// Stands before an error, which can hold what the server wrote.
+const ERROR: &str = "The error, not from the user:\n";
 
 /// Follows a server that moved to another path, but never takes the user's headers to another host.
 fn web_client() -> Result<reqwest::Client, String> {
@@ -313,13 +341,14 @@ async fn greet(s: &Server, project: &Path, how: ClientLifecycleMode) -> Result<(
     };
     use ClientInitializeError::{ConnectionClosed, JsonRpcError, TransportError};
     let refused = matches!(e, JsonRpcError(_));
+    let failed = |error: String| format!("the greeting failed. {ERROR}{error}");
     let why = match (&e, process) {
-        (JsonRpcError(e), _) => format!("it answered: {}", e.message),
+        (JsonRpcError(e), _) => failed(e.message.to_string()),
         (ConnectionClosed(_) | TransportError { .. }, Some(p)) => {
-            format!("it stopped while it started.{}", last_words(p.words.clone()).await)
+            format!("it stopped while it started.{}", last_words(p.words.clone(), &s.private()).await)
         }
-        (TransportError { error, .. }, _) => chain(error.error.as_ref()),
-        (e, _) => chain(e),
+        (TransportError { error, .. }, _) => failed(chain(error.error.as_ref())),
+        (e, _) => failed(chain(e)),
     };
     Err(NoStart { refused, why })
 }
@@ -348,22 +377,22 @@ impl Connection {
     async fn why(&self, e: ServiceError) -> String {
         let text = match (&e, &self.process) {
             (ServiceError::McpError(e), _) => {
-                let data = e.data.as_ref().map(|d| format!(" {d}")).unwrap_or_default();
+                let data = e.data.as_ref().map(|d| format!(" {}", json_text(d))).unwrap_or_default();
                 format!("{}\n{}{data}", whose(&self.name), e.message)
             }
             (ServiceError::TransportClosed | ServiceError::TransportSend(_), Some(p)) => format!(
                 "The MCP server {} has stopped, so its tools don't work any more in this session. What it was working \
                  on may be half done.{}",
                 self.name,
-                last_words(p.words.clone()).await
+                last_words(p.words.clone(), &self.private).await
             ),
-            (ServiceError::TransportSend(e), _) => {
-                format!("The MCP server {} could not be reached: {}", self.name, chain(e.error.as_ref()))
-            }
             (ServiceError::ResponseTooLarge { max_line_length }, _) => {
                 format!("The answer was larger than {max_line_length} bytes. Ask for less.")
             }
-            (e, _) => format!("The MCP server {} did not give a usable answer: {}", self.name, chain(e)),
+            (e, _) => {
+                let error = if let ServiceError::TransportSend(e) = e { chain(e.error.as_ref()) } else { chain(e) };
+                format!("The call to the MCP server {} failed. {ERROR}{error}", self.name)
+            }
         };
         self.private.clean(text)
     }
@@ -486,7 +515,7 @@ fn schema(t: &wire::Tool) -> Value {
     }
     if !rules.is_empty() {
         let own = schema["description"].as_str().map(|d| format!("{d} ")).unwrap_or_default();
-        schema["description"] = format!("{own}The arguments must also fit: {}", Value::from(rules)).into();
+        schema["description"] = format!("{own}The arguments must also fit: {}", json_text(&rules.into())).into();
     }
     schema
 }
@@ -528,8 +557,8 @@ impl Tool for McpTool {
                     answer.block(block);
                 }
                 // Servers should repeat this as text, so it only counts when they didn't.
-                if let (true, Some(v)) = (r.content.is_empty(), &r.structured_content) {
-                    answer.text(&v.to_string());
+                if let (true, Some(v)) = (answer.is_empty(), &r.structured_content) {
+                    answer.text(&json_text(v));
                 }
                 answer.done(r.is_error == Some(true))
             })
@@ -559,6 +588,9 @@ struct Answer {
 
 impl Answer {
     fn text(&mut self, t: &str) {
+        if t.trim().is_empty() {
+            return;
+        }
         let text = &mut self.out.text;
         if !text.is_empty() && text.len() < TEXT {
             text.push('\n');
@@ -613,11 +645,17 @@ impl Answer {
         }
     }
 
+    /// Whether the server said nothing so far.
+    fn is_empty(&self) -> bool {
+        self.out.text.len() == self.marks && self.out.images.is_empty()
+    }
+
     fn done(self, error: bool) -> Output {
+        let empty = self.is_empty();
         let mut out = Output { error, ..self.out };
         if self.left_out > 0 {
             out.text += &format!("\n[{} bytes left out. Ask for less at a time to see them.]", self.left_out);
-        } else if out.text.len() == self.marks && out.images.is_empty() {
+        } else if empty {
             out.text += "\n[No output]";
         }
         out
@@ -694,7 +732,7 @@ impl Tool for ListResources {
                             let line = json!({
                                 "server": c.name, "uri": r.uri, "name": r.name, "type": r.mime_type, "about": about
                             });
-                            answer.text(&line.to_string());
+                            answer.text(&json_text(&line).replace(char::is_control, " "));
                         });
                     }
                 }
@@ -725,9 +763,9 @@ impl ReadResource {
         ReadResource(Spec::new("ReadMcpResourceTool", text, schema), servers)
     }
 
-    fn what(&self, input: &Value) -> Result<(Vec<Arc<Connection>>, String), String> {
+    fn what(&self, input: &Value) -> Result<(Arc<Connection>, String), String> {
         let a: ReadArgs = args("ReadMcpResourceTool", input)?;
-        Ok((pick(&self.1, Some(&a.server))?, a.uri))
+        Ok((pick(&self.1, Some(&a.server))?.remove(0), a.uri))
     }
 }
 
@@ -736,29 +774,24 @@ impl Tool for ReadResource {
         &self.0
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        let names = self.what(input)?.0.iter().map(|c| c.name.clone()).collect();
+        let names = vec![self.what(input)?.0.name.clone()];
         Ok(Plan { names, ..outside(input) })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let what = self.what(job.input());
         Box::pin(async move {
-            let (servers, uri) = match what {
+            let (c, uri) = match what {
                 Ok(w) => w,
                 Err(e) => return Output::error(e),
             };
-            let mut read = vec![];
-            for c in servers {
-                match c.wait(c.service.read_resource(ReadResourceRequestParams::new(uri.clone()))).await {
-                    Ok(r) => read.push((c.name.clone(), r.contents)),
-                    Err(e) => return Output::error(e),
-                }
-            }
+            let r = match c.wait(c.service.read_resource(ReadResourceRequestParams::new(uri))).await {
+                Ok(r) => r,
+                Err(e) => return Output::error(e),
+            };
             blocking(move || {
                 let mut answer = Answer::default();
-                for (server, contents) in read {
-                    answer.says(&server);
-                    contents.iter().for_each(|r| answer.resource(r));
-                }
+                answer.says(&c.name);
+                r.contents.iter().for_each(|r| answer.resource(r));
                 answer.done(false)
             })
             .await

@@ -126,3 +126,35 @@ pub fn calls(list: &[(&str, Value)]) -> Result<Reply, ModelError> {
         .collect();
     Ok(Reply { calls, stop: Stop::Tools, ..Reply::default() })
 }
+
+/// Makes a link to a folder, as any user can on Windows.
+pub fn link(from: &Path, to: &Path) {
+    #[cfg(windows)]
+    let ok = {
+        let mut c = std::process::Command::new("cmd");
+        // It takes slashes for options.
+        c.args(["/C", "mklink", "/J"]).args([from, to].map(|p| p.components().collect::<PathBuf>()));
+        c.output().unwrap().status.success()
+    };
+    #[cfg(unix)]
+    let ok = std::os::unix::fs::symlink(to, from).is_ok();
+    assert!(ok);
+}
+
+/// The path of an example, built first: `cargo test --test x` builds none, and an old one would say nothing about the
+/// code as it is now.
+pub fn example(name: &'static str) -> String {
+    static BUILT: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).parent().unwrap();
+    let mut built = BUILT.lock().unwrap();
+    if !built.contains(&name) {
+        let mut build = std::process::Command::new(env!("CARGO"));
+        build.args(["build", "-q", "-p", "misan-harness", "--example", name, "--target-dir"]).arg(target);
+        if cfg!(feature = "claude") {
+            build.args(["--features", "claude"]);
+        }
+        assert!(build.status().unwrap().success());
+        built.push(name);
+    }
+    target.join(format!("debug/examples/{name}{}", std::env::consts::EXE_SUFFIX)).to_str().unwrap().into()
+}

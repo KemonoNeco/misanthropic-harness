@@ -5,6 +5,7 @@ use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam
 use anthropic::{ApiErrorKind, CallError, StreamError};
 use serde_json::json;
 use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 const FORMAT: &str = "claude";
@@ -26,14 +27,26 @@ impl Claude {
         self
     }
 
-    fn body(&self, r: &Request) -> Value {
+    /// The request, and a stamp of all that its reply comes after.
+    fn body(&self, r: &Request) -> (Value, u64) {
+        let tool = |t: &Spec| {
+            json!({"name": t.name, "description": t.description, "input_schema": t.schema,
+                "eager_input_streaming": true})
+        };
+        let tools: Value = r.tools.iter().map(tool).collect();
+        // The service rejects a request with a thinking block, unless the system prompt, the tools and all messages
+        // before it, their thinking aside, are the same as when it was made. So one that no longer fits stays out. Its
+        // option to do that by itself needs a beta and a way of thinking that not every model takes.
+        let mut before = DefaultHasher::new();
+        (r.system, tools.to_string()).hash(&mut before);
         // The service takes no id twice. `used` holds those sent so far, and `open` those of the last calls, each as
         // (own id, id sent), so that the results name what was sent.
         let mut used = HashSet::new();
         let mut open: Vec<(&str, String)> = Vec::new();
         let mut messages = Vec::new();
         for (at, m) in r.messages.iter().enumerate() {
-            messages.push(match m {
+            let mut whole = None;
+            let message = match m {
                 Message::User(t) if t.trim().is_empty() => json!({"role": "user", "content": "[Empty message]"}),
                 Message::User(t) => json!({"role": "user", "content": t}),
                 Message::Note(t) => json!({"role": "user", "content": note_text(t)}),
@@ -63,13 +76,16 @@ impl Claude {
                 Message::Assistant(r) => {
                     open.clear();
                     match same(r, FORMAT, &self.model) {
-                        // It goes back as it came, so its results keep the service's own ids.
+                        // Its results keep the service's own ids.
                         Some(native) => {
                             for c in &r.calls {
                                 used.insert(c.id.clone());
                                 open.push((&c.id, c.id.clone()));
                             }
-                            native.clone()
+                            whole = (native["after"] == before.finish()).then(|| native["message"].clone());
+                            let thinks = |b: &Value| b["type"] == "thinking" || b["type"] == "redacted_thinking";
+                            let blocks = native["message"]["content"].as_array().into_iter().flatten();
+                            assistant(blocks.filter(|b| !thinks(b)).cloned().collect())
                         }
                         None => {
                             let mut blocks = Vec::new();
@@ -90,17 +106,15 @@ impl Claude {
                         }
                     }
                 }
-            });
+            };
+            message.to_string().hash(&mut before);
+            messages.push(whole.unwrap_or(message));
         }
-        let tool = |t: &Spec| {
-            json!({"name": t.name, "description": t.description, "input_schema": t.schema,
-                "eager_input_streaming": true})
-        };
         let mut body = json!({
             "model": self.model,
             "max_tokens": r.max_output.unwrap_or(32_000),
             "cache_control": {"type": "ephemeral"},
-            "tools": r.tools.iter().map(tool).collect::<Vec<_>>(),
+            "tools": tools,
             "messages": messages,
         });
         if !r.system.is_empty() {
@@ -109,19 +123,8 @@ impl Claude {
         if let Some(e) = self.effort {
             body["output_config"] = json!({ "effort": e });
         }
-        body
+        (body, before.finish())
     }
-}
-
-/// Other services, and models that make a tool up, give ids and names that this one does not take.
-fn safe(id: &str) -> String {
-    let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    if !id.is_empty() && id.len() <= 128 && id.chars().all(fits) {
-        return id.into();
-    }
-    // Short enough to stay within 128 with the number behind it, which keeps different ones apart.
-    let plain: String = id.chars().take(100).map(|c| if fits(c) { c } else { '_' }).collect();
-    format!("{plain}_{:x}", crate::guard::stamp(id.as_bytes()))
 }
 
 /// A message by the model. The service takes none without content.
@@ -177,7 +180,8 @@ impl Model for Claude {
         Box::pin(async move {
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
-            let params: MessageCreateParams = serde_json::from_value(self.body(&r)).map_err(rejected)?;
+            let (body, after) = self.body(&r);
+            let params: MessageCreateParams = serde_json::from_value(body).map_err(rejected)?;
             let call = self.client.messages().create_stream(params).accumulate();
             let mut stream = call.await.map_err(call_failed)?;
             let mut first = None;
@@ -216,11 +220,12 @@ impl Model for Claude {
                 output: count(Some(m.usage.output_tokens)),
             };
             let text = m.text();
-            let mut value = serde_json::to_value(MessageParam::from(m)).map_err(rejected)?;
+            let mut message = serde_json::to_value(MessageParam::from(m)).map_err(rejected)?;
             // With the blank text taken out, nothing may be left.
-            if value["content"].as_array().is_some_and(Vec::is_empty) {
-                value = assistant(Vec::new());
+            if message["content"].as_array().is_some_and(Vec::is_empty) {
+                message = assistant(Vec::new());
             }
+            let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT, model: self.model.clone(), value });
             Ok(Reply { text, calls, stop, usage, first, native })
         })

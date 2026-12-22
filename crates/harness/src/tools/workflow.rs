@@ -277,14 +277,20 @@ impl Tool for Workflow {
         let text = a.as_ref().ok().and_then(|a| Some(job.hands_over()?.strip_suffix(&a.words())?.to_string()));
         let started = (|| {
             let text = text.ok_or("Wrong arguments.")?;
-            let script::Meta { name, description } = script::check(&text)?;
+            // Not `check`, which compiles the script again and can take too long after the user's yes.
+            let script::Meta { name, description } = script::about(&text)?;
+            let a = a?;
+            // The model need not have read the file, so its addresses are from content.
+            if a.script_path.is_some() {
+                self.shared.saw(&text);
+            }
             let id = self.jobs.number();
             let settings = job.shared_settings();
             let (make, slots) = (self.make.clone(), self.slots.clone());
             let shared = self.shared.clone();
             let crew = Crew { make, settings, name: format!("{name} {id}").into(), slots, shared };
             let (notices, what) = (self.notices.clone(), format!("workflow {name}: {}", cut(&description, 100)));
-            let work = lead(crew, text, a?.args.map(|v| v.to_string()));
+            let work = lead(crew, text, a.args.map(|v| v.to_string()));
             self.jobs.start(id, what, async move {
                 let end = work.await;
                 notices.send(format!("Workflow {name} (task {id}) {end}"));

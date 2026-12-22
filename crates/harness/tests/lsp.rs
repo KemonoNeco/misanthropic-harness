@@ -14,10 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn stand_in() -> String {
-    let me = std::env::current_exe().unwrap();
-    let name = format!("examples/lsp_stand_in{}", std::env::consts::EXE_SUFFIX);
-    let path = me.ancestors().map(|a| a.join(&name)).find(|p| p.exists());
-    path.expect("first run: cargo build -p misan-harness --example lsp_stand_in").to_str().unwrap().into()
+    example("lsp_stand_in")
 }
 
 fn server(log: &Path, mode: &str, more: &[&str]) -> Server {
@@ -164,12 +161,13 @@ async fn an_empty_answer_says_where_the_place_is_and_whether_to_try_again() {
     s.at("goToDefinition", "main.toy", 3, 1).await;
     assert_eq!(s.got_calls("textDocument/definition").len(), asked + 1, "only a new server is asked again");
 
-    let mut s = Set::with("busy", |s| s, |s| Server { timeout_ms: 1000, ..s });
+    // The time also covers the start of the server, so it is long. The first call starts it and is answered at once.
+    let mut s = Set::with("busy", |s| s, |s| Server { timeout_ms: 6000, ..s });
     s.rig.put("main.toy", MAIN);
-    let out = s.at("goToDefinition", "main.toy", 3, 1).await;
-    assert!(!out.error && out.text.contains("still indexing"), "{}", out.text);
     let out = s.at("goToDefinition", "main.toy", 1, 5).await;
     assert!(out.text.starts_with("main.toy:1:5: def run()\n") && out.text.contains("still indexing"), "{}", out.text);
+    let out = s.at("goToDefinition", "main.toy", 3, 1).await;
+    assert!(!out.error && out.text.contains("still indexing"), "{}", out.text);
 }
 
 #[tokio::test]

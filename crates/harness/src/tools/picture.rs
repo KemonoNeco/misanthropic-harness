@@ -5,7 +5,7 @@ use base64::prelude::{Engine, BASE64_STANDARD};
 use image::codecs::jpeg::JpegEncoder;
 use image::imageops::FilterType;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage, Rgba, RgbaImage};
 use std::io::Cursor;
 
 /// Services refuse pictures of more than 5 MB, counted as the base64 text that is sent, which is a third longer.
@@ -41,10 +41,16 @@ pub fn show(bytes: &[u8], format: ImageFormat) -> Result<(Image, String), String
         size += &format!(", scaled down to {}x{}", picture.width(), picture.height());
     }
     let new = encode(&picture, format);
+    let clear = picture.color().has_alpha();
     // The file itself may be the smaller one.
     let as_it_is = bytes.len() <= BYTES && w.max(h) <= SIDE;
     match new {
-        Some((new, to)) if !as_it_is || new.len() < bytes.len() => Ok(image(&new, to, size)),
+        Some((new, to)) if !as_it_is || new.len() < bytes.len() => {
+            if clear && to == ImageFormat::Jpeg {
+                size += ", any transparent parts in grey";
+            }
+            Ok(image(&new, to, size))
+        }
         _ if as_it_is => Ok(image(bytes, format, size)),
         _ => Err("The picture is too large, and could not be made smaller.".into()),
     }
@@ -77,7 +83,7 @@ fn encode(picture: &DynamicImage, from: ImageFormat) -> Option<(Vec<u8>, ImageFo
     if from != ImageFormat::Jpeg && picture.write_to(&mut to, ImageFormat::Png).is_ok() && to.get_ref().len() <= SMALL {
         return Some((to.into_inner(), ImageFormat::Png));
     }
-    let picture = picture.to_rgb8();
+    let picture = opaque(picture);
     let jpeg = |quality| {
         let mut to = Vec::new();
         JpegEncoder::new_with_quality(&mut to, quality).encode_image(&picture).ok()?;
@@ -85,4 +91,14 @@ fn encode(picture: &DynamicImage, from: ImageFormat) -> Option<(Vec<u8>, ImageFo
     };
     let new = jpeg(85).filter(|new| new.len() <= SMALL).or_else(|| jpeg(50))?;
     (new.len() <= BYTES).then_some((new, ImageFormat::Jpeg))
+}
+
+/// JPEG has no transparency. What shows through is grey, on which both dark and light drawings can be seen.
+fn opaque(picture: &DynamicImage) -> RgbImage {
+    if !picture.color().has_alpha() {
+        return picture.to_rgb8();
+    }
+    let mut flat = RgbaImage::from_pixel(picture.width(), picture.height(), Rgba([128, 128, 128, 255]));
+    image::imageops::overlay(&mut flat, &picture.to_rgba8(), 0, 0);
+    DynamicImage::ImageRgba8(flat).into_rgb8()
 }

@@ -15,6 +15,9 @@ const TOTAL_BYTES: usize = 100_000;
 /// Larger files are for other tools. Text of this size is far more than a model can hold.
 const LARGEST: u64 = 64 * 1024 * 1024;
 
+/// The mark that some programs on Windows put before UTF-8 text.
+const MARK: char = '\u{feff}';
+
 /// For a file that can't be shown. Without this the model would try Write, which wants it read first.
 const REPLACE: &str = "Write can't replace a file that can't be read; remove it with a command first.";
 
@@ -51,7 +54,8 @@ fn utf16(start: &[u8]) -> Option<bool> {
 
 fn as_text(path: &Path, bytes: Vec<u8>) -> Result<String, String> {
     let text = match utf16(&bytes) {
-        None => String::from_utf8(bytes).ok(),
+        // The mark can't be seen, so the model gets the text without it. Saving puts it back.
+        None => String::from_utf8(bytes).ok().map(|t| t.strip_prefix(MARK).map(String::from).unwrap_or(t)),
         Some(big) => {
             let unit = if big { u16::from_be_bytes } else { u16::from_le_bytes };
             let (pairs, odd) = bytes[2..].as_chunks::<2>();
@@ -66,15 +70,18 @@ pub(super) fn load(path: &Path) -> Result<String, String> {
     as_text(path, load_bytes(path)?)
 }
 
-/// The bytes for a text. A file that is UTF-16 stays so.
+/// The bytes for a text. A file that is UTF-16 stays so, and one with a mark keeps it.
 fn encoded(path: &Path, text: &str) -> Vec<u8> {
     let mut start = Vec::new();
     // A new file has no start, and is UTF-8.
-    let _ = File::open(path).and_then(|f| f.take(2).read_to_end(&mut start));
-    let Some(big) = utf16(&start) else { return text.into() };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let _ = File::open(path).and_then(|f| f.take(3).read_to_end(&mut start));
+    let bare = text.strip_prefix(MARK).unwrap_or(text);
+    let Some(big) = utf16(&start) else {
+        let marked = start == MARK.to_string().as_bytes();
+        return if marked { format!("{MARK}{bare}").into_bytes() } else { text.into() };
+    };
     let unit = if big { u16::to_be_bytes } else { u16::to_le_bytes };
-    std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(unit).collect()
+    std::iter::once(0xfeff).chain(bare.encode_utf16()).flat_map(unit).collect()
 }
 
 /// A new file is written beside its place and then moved there, so that a failure never leaves half a file. So is an
@@ -347,6 +354,9 @@ impl Tool for Edit {
             if text.contains("\r\n") && (all_crlf || !text.contains(&old)) {
                 old = old.replace("\r\n", "\n").replace('\n', "\r\n");
                 new = new.replace("\r\n", "\n").replace('\n', "\r\n");
+            } else if !text.contains("\r\n") && text.contains('\n') {
+                old = old.replace("\r\n", "\n");
+                new = new.replace("\r\n", "\n");
             }
             if old == new {
                 return Output::error(

@@ -172,10 +172,13 @@ impl ToolSearch {
         ToolSearch { spec: Spec::new("ToolSearch", text, schema), held }
     }
 
-    fn find(&self, a: &SearchArgs) -> Vec<&(Spec, XTool)> {
+    /// The tools, and the names that none has.
+    fn find<'a>(&self, a: &'a SearchArgs) -> (Vec<&(Spec, XTool)>, Vec<&'a str>) {
         if let Some(names) = a.query.strip_prefix("select:") {
-            let names: Vec<_> = names.split(',').map(str::trim).collect();
-            return self.held.iter().filter(|(s, _)| names.contains(&s.name.as_str())).collect();
+            let mut names: Vec<_> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
+            let found: Vec<_> = self.held.iter().filter(|(s, _)| names.contains(&s.name.as_str())).collect();
+            names.retain(|n| found.iter().all(|(s, _)| s.name != *n));
+            return (found, names);
         }
         let query = a.query.to_lowercase();
         let score = |s: &Spec| -> usize {
@@ -184,7 +187,7 @@ impl ToolSearch {
         };
         let mut hits: Vec<_> = self.held.iter().map(|t| (score(&t.0), t)).filter(|(n, _)| *n > 0).collect();
         hits.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
-        hits.into_iter().take(a.max_results.unwrap_or(5).max(1)).map(|(_, t)| t).collect()
+        (hits.into_iter().take(a.max_results.unwrap_or(5).max(1)).map(|(_, t)| t).collect(), vec![])
     }
 }
 
@@ -200,9 +203,12 @@ impl Tool for ToolSearch {
         let out = match args::<SearchArgs>("ToolSearch", job.input()) {
             Err(e) => Output::error(e),
             Ok(a) => match self.find(&a) {
-                f if f.is_empty() => Output::ok("No tool matches."),
-                f => {
-                    let text = f.iter().map(|(s, _)| format!("{}: {}\n", s.name, s.description)).collect::<String>();
+                (f, _) if f.is_empty() => Output::ok("No tool matches."),
+                (f, missing) => {
+                    let mut text: String = f.iter().map(|(s, _)| format!("{}: {}\n", s.name, s.description)).collect();
+                    if !missing.is_empty() {
+                        text += &format!("Not among the tools to load: {}", missing.join(", "));
+                    }
                     let loaded = f.iter().map(|(s, k)| (s.name.clone(), *k)).collect();
                     Output { loaded, ..Output::ok(format!("You can call these from your next step on:\n{text}")) }
                 }

@@ -25,8 +25,9 @@ pub struct Config {
     pub record: Recorder,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
-    /// each time a tool is loaded, the service can't use its cache for the next request, and the whole conversation
-    /// costs its full price once more. So hold back only what most conversations never need.
+    /// each time a tool is loaded, the service can't use its cache for the next request, the whole conversation costs
+    /// its full price once more, and Claude loses its reasoning so far. So hold back only what most conversations never
+    /// need.
     pub hold_back: Vec<String>,
     /// Folders with skills. Of several with the same name, the first counts. Default: `.claude/skills` in the home
     /// folder and in the project.
@@ -202,8 +203,8 @@ pub async fn start(c: Config) -> io::Result<Agent> {
         Arc::new(talk::EnterPlanMode::new(shared.clone())),
         Arc::new(talk::ExitPlanMode::new(shared.clone())),
         Arc::new(talk::AskUserQuestion::new(user.clone())),
-        Arc::new(worktree::EnterWorktree::new(place.clone())),
-        Arc::new(worktree::ExitWorktree::new(place.clone(), servers)),
+        Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone())),
+        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers)),
         Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone())),
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));

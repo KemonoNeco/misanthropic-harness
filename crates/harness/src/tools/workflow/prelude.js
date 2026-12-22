@@ -2,6 +2,8 @@
 ((start, note, end, args) => {
   const text = v => String(v).toWellFormed()
   const why = e => {
+    // The engine throws this when it has no room left even for the error.
+    if (e === null) return 'it threw null, which happens when a script needs more than 64 MB'
     try {
       const line = /script:(\d+)/.exec(e?.stack)
       return text(e) + (line ? ` (line ${line[1]})` : '')

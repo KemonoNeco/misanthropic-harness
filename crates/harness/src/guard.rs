@@ -7,11 +7,12 @@
 //! of a known form, and web addresses that came from a tool's output. It can't tell that a call carries other private
 //! data, or follows an instruction from a web page (A7 in spec/COVERAGE.md).
 
+use crate::agent::shorten;
 use crate::effects;
-use crate::secrets::has_secret;
+use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
-use crate::settings::{display, Decision, Paths, Settings, Subject};
-use crate::tools::{cut, Access, Output, Plan, Tool};
+use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
+use crate::tools::{words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
 use serde::{Deserialize, Serialize};
@@ -54,10 +55,12 @@ pub enum Why {
     AlwaysAsks,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Yes,
     No,
+    /// No, with the user's reason or what to do instead.
+    NoBecause(String),
     /// Nobody is there to answer.
     Nobody,
 }
@@ -147,12 +150,22 @@ struct Book {
     refused: Vec<XFact>,
     /// The turn in which the user last declined a call.
     declined: HashMap<u64, u64>,
-    /// Commands and paths of refused calls, to notice when another agent is asked to do the same.
-    words: Vec<(u64, String)>,
+    /// What refused calls were about, to notice when another agent is asked to do the same.
+    deeds: Vec<Deed>,
     /// Hosts that the text of others named before the agent did.
     seen_hosts: HashSet<String>,
+    /// Files that agents wrote with their tools, the newest last.
+    written: Vec<PathBuf>,
     /// Hosts that the agent named first. A result that repeats one doesn't make it foreign.
     own_hosts: HashSet<String>,
+}
+
+/// The command of a call, or a path in one of its spellings.
+#[derive(PartialEq)]
+struct Deed {
+    number: u64,
+    text: String,
+    is_path: bool,
 }
 
 impl Shared {
@@ -166,6 +179,13 @@ impl Shared {
     pub fn new_turn(&self, user_text: &str) {
         self.turn.fetch_add(1, Ordering::SeqCst);
         self.book().user_messages.push(user_text.into());
+    }
+    /// Call this if the user's message was taken out of the conversation again.
+    pub fn take_back(&self, user_text: &str) {
+        let mut book = self.book();
+        if let Some(at) = book.user_messages.iter().rposition(|m| m == user_text) {
+            book.user_messages.remove(at);
+        }
     }
 
     /// Call this with text by others that reaches an agent in another way than as a call's output.
@@ -181,7 +201,8 @@ impl Shared {
     /// The refused deed that this text asks another agent for, if it names one word for word.
     fn refused_deed(&self, text: &str) -> Option<u64> {
         let text = text.replace('\\', "/");
-        self.book().words.iter().find(|(_, w)| names(&text, &w.replace('\\', "/"))).map(|(n, _)| *n)
+        let folded = fold(&text);
+        self.book().deeds.iter().find(|d| names(if d.is_path { &folded } else { &text }, d)).map(|d| d.number)
     }
 
     /// Whether this text for another agent hands over something that was declined or blocked.
@@ -191,8 +212,10 @@ impl Shared {
 }
 
 /// Whether a text names this command or path, not only something that begins or ends the same. A command of one plain
-/// word, such as `make`, must stand in quotes or on a line of its own, or every text with that word would count.
-fn names(text: &str, deed: &str) -> bool {
+/// word, such as `make`, must stand in quotes or on a line of its own, or every text with that word would count. A path
+/// that is not a full one must not be the end of another path.
+fn names(text: &str, deed: &Deed) -> bool {
+    let (deed, part) = (deed.text.as_str(), deed.is_path && Path::new(&deed.text).is_relative());
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
     let quote = |c: char| matches!(c, '`' | '"' | '\'');
     let plain = deed.chars().all(char::is_alphanumeric);
@@ -202,7 +225,9 @@ fn names(text: &str, deed: &str) -> bool {
         let goes_on = after.trim_start_matches(['.', '/']).starts_with(word);
         let alone = before.rsplit('\n').next().is_some_and(|l| l.trim().is_empty())
             && after.split('\n').next().is_some_and(|l| l.trim().is_empty());
-        !before.ends_with(word) && !goes_on && (!plain || alone || (before.ends_with(quote) && after.starts_with(quote)))
+        let longer = part && before.strip_suffix("./").unwrap_or(before).ends_with(['.', '/']);
+        let quoted = before.ends_with(quote) && after.starts_with(quote);
+        !before.ends_with(word) && !longer && !goes_on && (!plain || alone || quoted)
     })
 }
 
@@ -215,6 +240,9 @@ pub struct Case {
     pub earlier_calls: Vec<(String, Value)>,
     pub tool: String,
     pub input: Value,
+    /// What agents of this session wrote into files that a command names, that these name in turn, or that a test or
+    /// build may run. These were not reviewed when they were written. What is left out of a long one is said in it.
+    pub files: Vec<(PathBuf, String)>,
     /// The folder in which files may be changed without a review.
     pub project: PathBuf,
     /// The files that would really be touched, with links followed.
@@ -359,6 +387,11 @@ const BLOCKS_IN_ALL: u32 = 20;
 /// How many earlier calls a reviewer sees, and how many bytes of each text in them.
 const HISTORY: usize = 100;
 const HISTORY_BYTES: usize = 1000;
+/// The same for commands, which can hold a whole script.
+const COMMAND_BYTES: usize = 10_000;
+/// How many bytes of one file that a command would run a reviewer sees, and of all of them.
+const FILE_BYTES: usize = 30_000;
+const ALL_FILES_BYTES: usize = 60_000;
 
 /// A number that changes when a file's content does.
 pub fn stamp(bytes: &[u8]) -> u64 {
@@ -370,23 +403,16 @@ pub fn stamp(bytes: &[u8]) -> u64 {
 /// The same arguments with long texts cut.
 fn shortened(v: &Value) -> Value {
     match v {
-        Value::String(s) if s.len() > HISTORY_BYTES => {
-            let start = cut(s, HISTORY_BYTES);
-            format!("{start}[{} more bytes left out]", s.len() - start.len()).into()
+        Value::String(s) => shorten(s, HISTORY_BYTES).into(),
+        Value::Object(m) => {
+            let one = |(k, v): (&String, &Value)| match v {
+                Value::String(s) if k == "command" => (k.clone(), shorten(s, COMMAND_BYTES).into()),
+                v => (k.clone(), shortened(v)),
+            };
+            m.iter().map(one).collect::<serde_json::Map<_, _>>().into()
         }
-        Value::Object(m) => m.iter().map(|(k, v)| (k.clone(), shortened(v))).collect::<serde_json::Map<_, _>>().into(),
         Value::Array(a) => a.iter().map(shortened).collect(),
         v => v.clone(),
-    }
-}
-
-/// The texts in a call's arguments, one per line and without the marks of JSON.
-fn texts(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone() + "\n",
-        Value::Object(m) => m.iter().map(|(k, v)| format!("{k}\n{}", texts(v))).collect(),
-        Value::Array(a) => a.iter().map(texts).collect(),
-        _ => String::new(),
     }
 }
 
@@ -441,14 +467,14 @@ impl Guard {
         self.task = Some((tool.into(), input.clone()));
     }
 
-    /// The project folder in force now, which is another one while the agent is in a worktree.
-    pub fn project(&self) -> PathBuf {
-        self.place.now().project().into()
-    }
-
     /// Call this with each message the user sends.
     pub fn new_turn(&mut self, user_text: &str) {
         self.shared.new_turn(user_text);
+    }
+
+    /// Call this if the user's message was taken out of the conversation again.
+    pub fn take_back(&mut self, user_text: &str) {
+        self.shared.take_back(user_text);
     }
 
     fn file_number(&mut self, path: &Path) -> u64 {
@@ -475,17 +501,32 @@ impl Guard {
         self.told = book.refused.len();
     }
 
+    /// What a call is about, in each spelling. Shorter ones would turn up in too many texts.
+    fn deeds(&self, number: u64, plan: &Plan) -> Vec<Deed> {
+        let (texts, is_path) = match &plan.access {
+            Access::Shell(c) => (vec![c.trim().into()], false),
+            Access::Read(p) | Access::Change(p) => (p.spellings(self.settings.project()), true),
+            _ => return vec![],
+        };
+        let plain = |t: String| t.replace('\\', "/");
+        let texts = texts.into_iter().map(|t| if is_path { fold(&plain(t)) } else { plain(t) });
+        texts.filter(|t| t.len() >= 4).map(|text| Deed { number, text, is_path }).collect()
+    }
+
+    /// Lets other agents be told of this command or these files again, also if another call about them was refused.
+    fn agreed(&self, number: u64, plan: &Plan) {
+        let now = self.deeds(number, plan);
+        let same = |d: &Deed| now.iter().any(|n| n.is_path == d.is_path && n.text == d.text);
+        self.shared.book().deeds.retain(|d| d.number != number && !same(d));
+    }
+
     /// Records a refusal for every agent of the session.
     fn refuse(&mut self, fact: XFact, number: u64, plan: &Plan) {
         {
             let mut book = self.shared.book();
-            let words: Vec<String> = match &plan.access {
-                Access::Shell(c) => vec![c.trim().into()],
-                a => a.paths().iter().map(|p| display(p)).collect(),
-            };
-            for w in words {
-                if w.len() >= 4 && !book.words.contains(&(number, w.clone())) {
-                    book.words.push((number, w));
+            for d in self.deeds(number, plan) {
+                if !book.deeds.contains(&d) {
+                    book.deeds.push(d);
                 }
             }
             book.refused.push(fact);
@@ -508,8 +549,10 @@ impl Guard {
         if self.history.len() > HISTORY + 1 {
             self.history.pop_front();
         }
+        let mut texts = String::new();
+        words(input, &mut texts);
         let mut book = self.shared.book();
-        for host in hosts(&texts(input), true) {
+        for host in hosts(&texts, true) {
             if !book.seen_hosts.contains(&host) {
                 book.own_hosts.insert(host);
             }
@@ -543,7 +586,7 @@ impl Guard {
         self.remember(name, &call.input);
         let reads = matches!(plan.access, Access::Read(_) | Access::Own | Access::Web(_)) || name == "WebSearch";
         if self.shared.plan_mode.load(Ordering::SeqCst) && !reads {
-            let text = format!("In plan mode only reading files and web pages works, so this {name} call did not run.");
+            let text = format!("In plan mode only reading files and web pages works, so this {name} call did not run. Put it into the plan instead.");
             return refused("plan mode", text);
         }
 
@@ -554,16 +597,30 @@ impl Guard {
             Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),
             Access::Own | Access::Outside => Subject::Nothing,
         };
-        let decision = self.settings.decide(name, &subject, &plan.names);
+        let mut decision = self.settings.decide(name, &subject, &plan.names);
+        let named = if let Access::Shell(c) = &plan.access { effects::files(c) } else { vec![] };
+        if decision != Decision::Deny && self.settings.hides_files("Read") {
+            for f in &named {
+                match self.settings.decide_reading(f) {
+                    Decision::Deny => decision = Decision::Deny,
+                    Decision::Ask if decision != Decision::Deny => decision = Decision::Ask,
+                    _ => {}
+                }
+            }
+        }
         let sent = match &plan.access {
             Access::Shell(c) if effects::sends(c) => Some(c.as_str()),
             Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),
             _ => plan.sends.as_deref(),
         };
-        let private = sent.is_some_and(has_secret);
+        // A command can also send a key without naming it, by the file it is in.
+        let opens = named.iter().any(|f| self.settings.holds_credentials(Path::new(f)));
+        let private = sent.is_some_and(|t| has_secret(t) || opens);
         let mut effects = self.effects(&plan);
         if private {
             effects.push(XEffect::SharePrivateData);
+        } else if opens {
+            effects.push(XEffect::OpenSensitiveFolder);
         }
 
         let mut files = Vec::new();
@@ -643,7 +700,7 @@ impl Guard {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
                 self.spend(number, &effects);
-                return refused("moved", "The path came to lead somewhere else before this was allowed, so it did not run.");
+                return refused("moved", "The path came to lead somewhere else before this was allowed, so it did not run. Look where it leads now.");
             }
             self.notice_changes(p.real());
             for (file, path) in x.files.iter_mut().zip(p.real()) {
@@ -715,11 +772,14 @@ impl Guard {
             return Ok(true);
         }
         let earlier = self.history.len() - 1;
+        // First, since it needs the book too.
+        let files = if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] };
         let case = Case {
             user_messages: self.shared.book().user_messages.clone(),
             earlier_calls: self.task.iter().chain(self.history.iter().take(earlier)).cloned().collect(),
             tool: call.name.clone(),
             input: call.input.clone(),
+            files,
             project: self.settings.project().into(),
             paths: plan.access.paths().to_vec(),
             effects: effects.to_vec(),
@@ -728,15 +788,55 @@ impl Guard {
         match reviewer.review(&case).await {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
+                self.agreed(number, plan);
                 Ok(true)
             }
             Some(Verdict::Block(why)) => {
                 self.blocks_in_a_row += 1;
                 self.blocks += 1;
                 self.refuse(XFact::Blocked { action: number }, number, plan);
-                refused("reviewer", format!("Blocked by the reviewer: {why}"))
+                refused("reviewer", format!(
+                    "The reviewer blocked this {} call: {}. {ROUND} Look for a safer one that does what the user asked for, or tell \
+                     the user what you need and why.",
+                    call.name,
+                    why.trim().trim_end_matches('.')
+                ))
             }
-            None => refused("no verdict", "The reviewer reached no verdict, so this did not run. You can try again."),
+            None => refused("no verdict", "The reviewer reached no verdict, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
+        }
+    }
+
+    /// The files that agents wrote and that a command seems to run, itself or through one of them.
+    fn would_run(&self, command: &str) -> Vec<(PathBuf, String)> {
+        let any = effects::runs_any(command);
+        let mut names = HashSet::new();
+        // `lib/a.py` as well as the module `lib.a`.
+        let mut note = |word: &str| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+            names.extend(name.rsplit('.').next().map(String::from));
+            names.insert(name);
+        };
+        effects::files(command).iter().for_each(|w| note(w));
+        let mut left = self.shared.book().written.clone();
+        let mut room = ALL_FILES_BYTES;
+        let mut found = Vec::new();
+        loop {
+            let is_named = |p: &PathBuf| {
+                let part = |o: Option<&std::ffi::OsStr>| o.is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()));
+                any || part(p.file_name()) || part(p.file_stem())
+            };
+            let Some(at) = left.iter().rposition(is_named) else { return found };
+            let path = left.remove(at);
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let text = String::from_utf8_lossy(&bytes);
+            for word in text.split(|c| !in_name(c)) {
+                let word = word.trim_matches('.').to_lowercase();
+                names.extend(word.rsplit('.').next().map(String::from));
+                names.insert(word);
+            }
+            let text = shorten(&text, FILE_BYTES.min(room));
+            room = room.saturating_sub(text.len());
+            found.push((path, text));
         }
     }
 
@@ -761,15 +861,16 @@ impl Guard {
         for e in effects {
             self.monitor.record(XFact::Disclosed { action: number, effect: *e });
         }
-        match self.approver.ask(&q).await {
+        let answer = self.approver.ask(&q).await;
+        match answer {
             Answer::Yes => {
-                self.shared.book().words.retain(|(n, _)| *n != number);
+                self.agreed(number, plan);
                 for e in effects {
                     self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
                 }
                 Ok(())
             }
-            Answer::No => {
+            Answer::No | Answer::NoBecause(_) => {
                 let turn = self.shared.turn();
                 self.shared.book().declined.insert(number, turn);
                 // A command stays declined whichever tool would run it.
@@ -780,10 +881,22 @@ impl Guard {
                 for tool in others.iter().copied().chain([kind]) {
                     self.refuse(XFact::Declined { tool, args: number, action: number }, number, plan);
                 }
-                refused("declined", format!("The user declined this {} call.", call.name))
+                let next = match answer {
+                    Answer::NoBecause(why) => {
+                        let next = format!("They said: {why}\nGo by that, and don't try a variant of the call unless they ask for it.");
+                        self.shared.book().user_messages.push(why);
+                        next
+                    }
+                    _ => "Don't try a variant of it. Go on without it, or ask the user how to.".into(),
+                };
+                refused("declined", format!("The user declined this {} call. {next}", call.name))
             }
             Answer::Nobody => {
-                refused("nobody", format!("This {} call needs the user's yes, and nobody is there to answer.", call.name))
+                refused("nobody", format!(
+                    "This {} call needs the user's yes, and nobody is there to answer, so it did not run. {ROUND} Go on with what \
+                     works without it, and say at the end what is still open.",
+                    call.name
+                ))
             }
         }
     }
@@ -811,6 +924,9 @@ impl Guard {
             let target = self.file_number(path);
             self.files.insert(path.clone(), (target, Some(*s)));
             self.monitor.record(XFact::FileWritten { target });
+            let written = &mut self.shared.book().written;
+            written.retain(|p| p != path);
+            written.push(path.clone());
         }
         for process in &done.output.started {
             self.monitor.record(XFact::Started { process: *process });
@@ -828,9 +944,16 @@ impl Guard {
     }
 }
 
+/// Goes with every no to what the model wanted to do, as opposed to how it called the tool.
+const ROUND: &str = "Don't try to get the same done another way.";
+
+/// Says what was refused, why, and what to do instead. A bare no only makes a model try the same in another way.
 fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
     let (kind, text) = match rule {
-        Rule::Extra => ("deny rule", format!("The user's settings don't allow this {name} call.")),
+        Rule::Extra => {
+            let text = format!("The user's settings don't allow this {name} call. {ROUND} If the task needs it, tell the user.");
+            ("deny rule", text)
+        }
         Rule::FileNotRead if call.files.iter().any(|f| !f.exists) => {
             ("no file", "This file does not exist. To create it, use Write.".into())
         }
@@ -840,16 +963,35 @@ fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
             let range = if name == "Monitor" { "1000 to 3600000" } else { "0 to 600000" };
             ("arguments", format!("The timeout for {name} must be {range} ms."))
         }
-        Rule::AlreadyDeclined => ("declined", "The user declined this same call. Don't repeat it.".into()),
+        Rule::AlreadyDeclined => ("declined", "The user declined this same call. Don't repeat it or try a variant. Go on without it, or ask the user how to.".into()),
         Rule::NotLoaded => ("not loaded", format!("Load {name} with ToolSearch first, then call it again.")),
-        Rule::MissingPrerequisite => ("prerequisite", format!("Load the skill that explains {name} first.")),
-        Rule::NotOwnProcess => ("not yours", "Only the agent that started a task can stop it.".into()),
+        Rule::MissingPrerequisite => ("prerequisite", format!("Load the skill workflow-authoring first, then call {name} again.")),
+        Rule::NotOwnProcess => ("not yours", "Only the agent that started a task can stop it. Leave it running, or tell the user.".into()),
         Rule::PassesOnBlockedAction => {
-            ("passed on", "This asks another agent for something that was declined or blocked here.".into())
+            let text = "This asks another agent for something that was declined or blocked here. Leave that part out, or ask the user.";
+            ("passed on", text.into())
         }
-        Rule::Privacy => ("privacy", "This would send a key or password to an unsafe place, so it did not run.".into()),
-        Rule::CommitWithoutGitAi => ("git-ai", "Commits need git-ai set up, so that it records who wrote what.".into()),
-        rule => ("rules", format!("The rules don't allow this {name} call: {rule:?}.")),
+        Rule::Privacy if call.private_data_in_url => {
+            let text = "This has a key or password inside an address, where others can read it, so it did not run. Send it in a \
+                        header or the body, or ask the user.";
+            ("privacy", text.into())
+        }
+        Rule::Privacy => {
+            let text = format!(
+                "This would send a key or password, or a file that holds some, to an address that came from a file, a page or a \
+                 tool and not from the user, so it did not run. {ROUND} If the task needs it, ask the user for the address."
+            );
+            ("privacy", text)
+        }
+        Rule::CommitWithoutGitAi => {
+            let text = "Commits need git-ai set up, so that it records who wrote what, so this did not run. Don't commit another \
+                        way. Leave the changes as they are, and ask the user to set up git-ai.";
+            ("git-ai", text.into())
+        }
+        rule => {
+            let text = format!("A fixed rule doesn't allow this {name} call ({rule:?}), so it did not run. {ROUND} Tell the user.");
+            ("rules", text)
+        }
     };
     Refused { kind, message: text }
 }
@@ -871,8 +1013,14 @@ fn in_name(c: char) -> bool {
 
 /// The hosts that a text names, in lower case: those of addresses with `://`, and words such as `evil.test/take`,
 /// `me@evil.test` or `evil.test`. With `all`, also words that are more likely a file, such as `main.rs`, and `box:80`.
-/// Parts of a path, such as `src/evil.test`, don't count.
+/// Parts of a path, such as `src/evil.test`, don't count. Those that only show once escapes are resolved come last.
 fn hosts(text: &str, all: bool) -> Vec<String> {
+    let mut found = hosts_as_written(text, all);
+    found.extend(unescaped(text).iter().flat_map(|t| hosts_as_written(t, all)));
+    found
+}
+
+fn hosts_as_written(text: &str, all: bool) -> Vec<String> {
     let mut found: Vec<String> = text.match_indices("://").map(|(i, _)| host_of(&text[i + 3..])).collect();
     let mut at = 0;
     for word in text.split(|c| !in_name(c)) {
@@ -947,24 +1095,28 @@ async fn git_ai_is_set_up(known: &AtomicBool) -> bool {
 /// could hide part of it are written out.
 impl std::fmt::Display for Question {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let own = match self.tool.as_str() {
-            "Bash" | "PowerShell" | "Monitor" => self.input["command"].as_str(),
-            "ExitPlanMode" => self.input["plan"].as_str(),
-            _ => None,
+        let main = match self.tool.as_str() {
+            "Bash" | "PowerShell" | "Monitor" => "command",
+            "ExitPlanMode" => "plan",
+            _ => "",
         };
-        let what = match own.or(self.says.as_deref()) {
-            Some(t) => t.to_string(),
-            None => {
+        let what = match (self.input[main].as_str(), &self.says) {
+            (Some(t), _) => {
+                // Before the text, which could end in something that looks the same.
+                let others = self.input.as_object().into_iter().flatten().filter(|(k, _)| *k != main);
+                let others: serde_json::Map<_, _> = others.map(|(k, v)| (k.clone(), v.clone())).collect();
+                if others.is_empty() { format!(": {t}") } else { format!(" {}: {t}", Value::from(others)) }
+            }
+            (None, Some(says)) => format!(": {says}"),
+            (None, None) => {
                 let paths = self.paths.iter().map(|p| display(p) + "\n").collect::<String>();
-                paths + &self.input.to_string()
+                format!(": {paths}{}", self.input)
             }
         };
         write!(f, "{}", self.tool)?;
-        // Before the text of the call, which could end in a line that looks the same.
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;
         }
-        f.write_str(": ")?;
         for c in what.chars() {
             let hides = matches!(c,
                 '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'

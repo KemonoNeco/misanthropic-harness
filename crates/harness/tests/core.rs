@@ -246,6 +246,18 @@ async fn held_back_tools_work_only_after_tool_search() {
 }
 
 #[tokio::test]
+async fn tool_search_says_which_names_it_did_not_find() {
+    let search = |q: &str| ("ToolSearch", json!({"query": q}));
+    let list = [search("select:NotebookEdit, Nope,enterworktree,"), search("select:NotebookEdit")];
+    let mut s = set(vec![calls(&list), says("done")]).await;
+    say(&mut s).await;
+    let r = all_results(&s.model);
+    let last = r[0].text.lines().last().unwrap();
+    assert!(r[0].text.contains("NotebookEdit: ") && last.ends_with(": Nope, enterworktree"), "{}", r[0].text);
+    assert!(!r[0].error && !r[1].text.contains("Not "), "{}", r[1].text);
+}
+
+#[tokio::test]
 async fn an_agent_is_not_asked_to_do_what_was_declined() {
     let task = |p: &str| ("Agent", json!({"description": "d", "prompt": p}));
     let mut s = set(vec![
@@ -700,7 +712,7 @@ async fn an_address_from_a_skills_description_does_not_count_as_the_users_wish()
     })
     .await;
     let r = s.go().await;
-    assert!(r[0].error && r[0].text.contains("unsafe place"), "{}", r[0].text);
+    assert!(r[0].error && r[0].text.contains("not from the user"), "{}", r[0].text);
 }
 
 /// The tests switch this on through another library, so they would not notice if the harness itself lacked it.

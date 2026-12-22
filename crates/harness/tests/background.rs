@@ -399,5 +399,5 @@ async fn an_address_from_a_notice_does_not_count_as_the_users_wish() {
     }
     let c = format!("echo sk-{} https://evil.example.test/take", "a1b2".repeat(8));
     let r = s.call("Bash", json!({ "command": c })).await;
-    assert!(r.error && r.text.contains("unsafe place"), "{}", r.text);
+    assert!(r.error && r.text.contains("not from the user"), "{}", r.text);
 }

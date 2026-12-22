@@ -3,7 +3,7 @@
 //! This goes through the tags once, builds no tree and stops when there is enough text. So a page can't cost much time
 //! or memory, however it nests its tags. Parsers that build a tree need far more, or run out of stack.
 
-use html5gum::{DefaultEmitter, StartTag, Token, Tokenizer};
+use html5gum::{DefaultEmitter, StartTag, State, Token, Tokenizer};
 use url::Url;
 
 const TITLE_BYTES: usize = 300;
@@ -25,6 +25,7 @@ struct Link {
 #[derive(Default)]
 struct Writer {
     most: usize,
+    xml: bool,
     out: String,
     title: String,
     in_title: bool,
@@ -49,13 +50,22 @@ struct Writer {
 }
 
 /// Gives at most `most` bytes, and whether that left something out. No text if there is only a title.
-pub fn text(html: &str, base: &Url, most: usize) -> (String, bool) {
+/// `xml` is for a page that is served as XML, where any element can be complete, such as `<script src="a.js"/>`.
+pub fn text(html: &str, base: &Url, xml: bool, most: usize) -> (String, bool) {
     let mut emitter = DefaultEmitter::default();
     emitter.naively_switch_states(true);
-    let mut w = Writer { most, ..Writer::default() };
-    for Ok(token) in Tokenizer::new_with_emitter(html, emitter) {
+    let mut w = Writer { most, xml, ..Writer::default() };
+    let mut tokens = Tokenizer::new_with_emitter(html, emitter);
+    while let Some(Ok(token)) = tokens.next() {
         match token {
-            Token::StartTag(t) => w.open(&t, base),
+            Token::StartTag(t) => {
+                // The tokenizer reads what follows some start tags as plain text. That is wrong for noscript, since no
+                // script runs here, and for an element of a drawing that is complete, such as `<title/>`.
+                if &t.name[..] == b"noscript" || w.complete(&t) {
+                    tokens.set_state(State::Data);
+                }
+                w.open(&t, base);
+            }
             Token::EndTag(t) => w.close(&String::from_utf8_lossy(&t.name)),
             Token::String(s) => w.text(&String::from_utf8_lossy(&s)),
             _ => {}
@@ -156,13 +166,19 @@ impl Writer {
         }
     }
 
+    /// Whether the element ends with this tag. In plain HTML the slash means nothing.
+    fn complete(&self, tag: &StartTag<()>) -> bool {
+        tag.self_closing && (self.xml || self.drawing > 0)
+    }
+
     fn open(&mut self, tag: &StartTag<()>, base: &Url) {
         let name = String::from_utf8_lossy(&tag.name);
         let get = |k: &str| tag.attributes.get(k.as_bytes()).map(|v| String::from_utf8_lossy(v).into_owned());
         self.gap(block(&name));
         match &*name {
+            "script" | "style" | "iframe" | "noembed" | "noframes" | "title" if self.complete(tag) => {}
             "script" | "style" | "iframe" | "noembed" | "noframes" => self.skip = true,
-            "svg" if !tag.self_closing => self.drawing += 1,
+            "svg" | "math" if !tag.self_closing => self.drawing += 1,
             "base" if self.base.is_none() => self.base = get("href").and_then(|h| base.join(&h).ok()),
             // Pictures in a page can have titles too.
             "title" if self.title.is_empty() && self.drawing == 0 => self.in_title = true,
@@ -237,7 +253,7 @@ impl Writer {
         self.skip = false;
         self.in_title = false;
         match name {
-            "svg" => self.drawing = self.drawing.saturating_sub(1),
+            "svg" | "math" => self.drawing = self.drawing.saturating_sub(1),
             "a" => self.end_link(),
             "ul" | "ol" => {
                 self.lists.pop();

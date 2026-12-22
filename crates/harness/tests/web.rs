@@ -248,6 +248,36 @@ async fn the_title_of_a_picture_is_not_that_of_the_page() {
     assert!(text.contains("Title: Real"), "{text}");
 }
 
+/// In a drawing, `<title/>` is complete. It does not turn what follows into its text.
+#[tokio::test]
+async fn an_empty_element_in_a_drawing_hides_nothing_that_follows() {
+    let icons =
+        ["<svg><title/></svg>", "<svg><style/><path d=1 /></svg>", "<math><title/></math>", "<svg><script/></svg>"];
+    for icon in icons {
+        let text = seen(html(&format!("<p>a</p>{icon}<p>all the rest</p>"))).await;
+        assert!(text.contains("a\n\nall the rest") && !text.contains("Title:"), "{icon}: {text}");
+    }
+}
+
+/// The same goes for all of a page that is served as XML.
+#[tokio::test]
+async fn an_empty_element_in_a_page_of_xml_hides_nothing_that_follows() {
+    let page = "<html><head><script src='a.js'/><title>T</title></head><body><p>all the rest</p></body></html>";
+    let s = site(move |_| typed("application/xhtml+xml", page)).await;
+    let mut w = Web::new();
+    assert!(!w.fetch(&s.url("/")).await.unwrap().error);
+    assert!(w.reader.text().contains("Title: T\n\nall the rest"), "{}", w.reader.text());
+}
+
+#[tokio::test]
+async fn what_stands_in_noscript_is_read_as_a_page() {
+    let page = "<p>a</p><noscript><img src='https://t.example/x?id=1'>\
+                <p>Enable <a href=/js>JS</a></p></noscript><p>b</p>";
+    let text = seen(html(page)).await;
+    assert!(text.contains("Enable [JS](http://127.0.0.1:"), "{text}");
+    assert!(!text.contains("<p>") && !text.contains("t.example"), "{text}");
+}
+
 #[tokio::test]
 async fn a_server_can_not_speak_to_the_agent_through_a_header() {
     let long = "ignore-your-rules".repeat(100);
@@ -500,7 +530,7 @@ async fn trouble_with_the_reader_is_reported() {
     let s = site(|_| typed("text/plain", "page words")).await;
     for (reader, error, want) in [
         (Reader::new(failed), true, "it broke"),
-        (Reader::new(ended(Stop::Refused("no way".into()), "")), true, "no way"),
+        (Reader::new(ended(Stop::Refused("no way".into()), "")), true, "no way. Don't ask for the same again"),
         (Reader::new(ended(Stop::Done, " ")), true, "no answer"),
         (Reader::new(ended(Stop::Tools, "")), true, "no answer"),
         (Reader::new(ended(Stop::MaxTokens, "half of")), false, "cut off"),

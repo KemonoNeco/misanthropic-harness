@@ -3,6 +3,7 @@
 use super::jobs::{Jobs, Notices};
 use super::*;
 use crate::agent::{Agent, Ended};
+use crate::model::stopped;
 use crate::settings::{display, Settings};
 use serde::de::IgnoredAny;
 use serde::Deserialize;
@@ -49,8 +50,8 @@ struct Member {
 pub(super) fn report(end: Result<Ended, crate::model::ModelError>) -> (String, bool) {
     match end {
         Ok(Ended::Answer(t)) => (t, false),
-        Ok(Ended::Refused(why)) => (format!("The model refused: {why}"), true),
-        Ok(Ended::CutOff) => ("The answer was too long and got cut off.".into(), true),
+        Ok(Ended::Refused(why)) => (stopped("this agent's last reply", &why), true),
+        Ok(Ended::CutOff) => ("Its answer was too long and got cut off. Ask for less at a time.".into(), true),
         Ok(Ended::StepLimit) => ("It reached its limit of steps before it was done.".into(), true),
         Err(e) => (format!("It stopped on an error. {e}"), true),
     }

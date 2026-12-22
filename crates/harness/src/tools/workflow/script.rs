@@ -95,7 +95,14 @@ fn eval<'js, T: rquickjs::FromJs<'js>>(c: &Ctx<'js>, file: &str, text: String) -
 }
 
 fn tell(e: CaughtError) -> String {
-    let CaughtError::Exception(e) = e else { return e.to_string() };
+    let e = match e {
+        CaughtError::Exception(e) => e,
+        // The same as in `prelude.js`, for when no function of the script runs.
+        CaughtError::Value(v) if v.is_null() => {
+            return format!("it threw null, which happens when a script needs more than {} MB", MEMORY >> 20)
+        }
+        e => return e.to_string(),
+    };
     let stack = e.stack().unwrap_or_default();
     let digits = |s: &str| s.chars().take_while(char::is_ascii_digit).collect::<String>();
     let line = stack.split_once("script:").map(|(_, rest)| digits(rest));
@@ -304,12 +311,18 @@ fn compile(script: &str) -> Result<(), String> {
     })
 }
 
-/// Reads what a script says about itself and checks its syntax. Nothing of the script runs.
-pub fn check(script: &str) -> Result<Meta, String> {
+/// Reads what a script says about itself. Nothing of the script runs.
+pub fn about(script: &str) -> Result<Meta, String> {
     let meta = serde_json::from_value::<Meta>(meta(script)?).map_err(|e| format!("{START}. Its meta: {e}."))?;
     if meta.name.trim().is_empty() || meta.name.len() > 80 || meta.name.contains(char::is_control) {
         return Err("The name in meta must be a short text of one line.".into());
     }
+    Ok(meta)
+}
+
+/// `about`, after a check of the script's syntax. Nothing of it runs here either.
+pub fn check(script: &str) -> Result<Meta, String> {
+    let meta = about(script)?;
     let (done, compiled) = mpsc::channel();
     let text = script.to_string();
     let thread = std::thread::Builder::new().name("check".into()).stack_size(THREAD_STACK);
@@ -409,9 +422,11 @@ fn drive(
         hooks.get::<_, Function>("watch")?.call::<_, ()>((script,))?;
         Ok(Persistent::save(c, hooks))
     };
+    // The engine's own words. Errors of agents and of the script start with `Error: `.
+    let full = |e: &str| e.trim_start_matches("InternalError: ").starts_with("out of memory");
     let failed = |e: String| match e {
         _ if clock.is_over() => too_long(),
-        e if e.contains("out of memory") => format!("{e}. The most is {} MB", MEMORY >> 20),
+        e if full(&e) => format!("{e}. The most is {} MB", MEMORY >> 20),
         e => e,
     };
     let hooks = context.with(|c| set_up(&c).catch(&c).map_err(tell)).map_err(failed)?;

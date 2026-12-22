@@ -3,7 +3,7 @@ use crate::settings::{display, Settings};
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkMatch};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
 use ignore::types::{Types, TypesBuilder};
 use serde::Deserialize;
 use serde_json::json;
@@ -103,10 +103,12 @@ fn pattern(text: &str, root: &Path) -> Result<(GlobMatcher, bool), String> {
             .and_then(|r| r.strip_prefix('/'))
             .ok_or("The pattern is a full path to another folder. Give that folder as path.")?;
     }
-    while let Some(r) = rest.strip_prefix("./") {
-        rest = r;
+    // Nothing above the folder is searched, and paths have no "." or empty parts to match.
+    if rest.split(['/', '{', ',', '}']).any(|p| p == "..") {
+        return Err("The pattern can't have \"..\". Give the folder it leads to as path.".into());
     }
-    Ok((matcher(rest)?, plain.contains('/')))
+    let parts: Vec<_> = rest.split('/').filter(|p| !matches!(*p, "" | ".")).collect();
+    Ok((matcher(&parts.join("/"))?, plain.contains('/')))
 }
 
 /// `*.rs` finds files in any folder; a pattern with a slash is matched against the whole relative path.
@@ -285,7 +287,7 @@ impl Grep {
                     "path": {"type": "string", "description": "File or folder. Default: the project"},
                     "glob": {"type": "string", "description": "Only files that match, such as *.rs"},
                     "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"],
-                                    "description": "Default: files_with_matches"},
+                                    "description": "Default: files_with_matches. count gives the matches in each file"},
                     "-i": {"type": "boolean", "description": "Ignore case"},
                     "context": {"type": "integer", "description": "Lines to show around each match"},
                     "multiline": {"type": "boolean", "description": "Let a match span lines"},
@@ -315,23 +317,21 @@ struct Lines<'a> {
     mode: Mode,
     re: &'a RegexMatcher,
     until: &'a Until,
-    /// Lines of the result that are still to be left out, for `offset`.
+    /// Matches, or in the other modes files, that are still to be left out, for `offset`.
     skip: &'a mut usize,
     out: &'a mut String,
     room: usize,
     hits: usize,
     /// Matches were left out.
     full: bool,
+    /// A zero byte ended the search of the file.
+    binary: bool,
 }
 
 impl Lines<'_> {
     fn line(&mut self, sep: char, number: Option<u64>, bytes: &[u8]) {
         let first = number.unwrap_or(0);
         for (i, l) in String::from_utf8_lossy(bytes).lines().enumerate() {
-            if *self.skip > 0 {
-                *self.skip -= 1;
-                continue;
-            }
             // One match can be the whole file.
             if self.out.len() > TEXT {
                 self.full = true;
@@ -355,17 +355,26 @@ impl Sink for Lines<'_> {
                 self.full = true;
                 return Ok(false);
             }
-            self.line(':', m.line_number(), m.bytes());
+            if *self.skip > 0 {
+                *self.skip -= 1;
+            } else {
+                self.line(':', m.line_number(), m.bytes());
+            }
         }
         self.hits += 1;
         Ok(self.mode != Mode::FilesWithMatches)
     }
 
     fn context(&mut self, _: &Searcher, c: &SinkContext) -> io::Result<bool> {
-        if self.mode == Mode::Content {
+        if self.mode == Mode::Content && *self.skip == 0 {
             self.line('-', c.line_number(), c.bytes());
         }
         Ok(true)
+    }
+
+    fn finish(&mut self, _: &Searcher, f: &SinkFinish) -> io::Result<()> {
+        self.binary = f.binary_byte_offset().is_some();
+        Ok(())
     }
 }
 
@@ -412,7 +421,8 @@ impl Tool for Grep {
             };
             let around = a.around.or(a.context).unwrap_or(0);
             let mut searcher = SearcherBuilder::new()
-                .binary_detection(BinaryDetection::quit(0))
+                // A file that was named is searched whatever it holds. Among many, a zero byte marks a binary one.
+                .binary_detection(if root.is_file() { BinaryDetection::none() } else { BinaryDetection::quit(0) })
                 .line_number(true)
                 .line_terminator(LineTerminator::crlf())
                 .multi_line(a.multiline)
@@ -420,9 +430,13 @@ impl Tool for Grep {
                 .before_context(a.before.unwrap_or(around).min(50))
                 .after_context(a.after.unwrap_or(around).min(50))
                 .build();
-            let limit = a.head_limit.unwrap_or(MATCHES).max(1).saturating_add(a.offset);
+            // 0 is no limit, as in Claude Code.
+            let limit = match a.head_limit {
+                Some(0) => usize::MAX,
+                n => n.unwrap_or(MATCHES).saturating_add(a.offset),
+            };
             let (mut out, mut skip, mut total) = (String::new(), a.offset, 0);
-            let (mut stopped, mut unsearched) = (false, 0);
+            let (mut stopped, mut unsearched, mut binary) = (false, 0, 0);
             for path in walk(job.named_paths(), "Grep", job.settings(), until) {
                 if only.as_ref().is_some_and(|(m, whole)| !fits(m, *whole, relative(root, &path)))
                     || kind.as_ref().is_some_and(|k| k.matched(&path, false).is_ignore())
@@ -444,11 +458,13 @@ impl Tool for Grep {
                     room: limit - total,
                     hits: 0,
                     full: false,
+                    binary: false,
                 };
                 let searched = std::fs::File::open(&path)
                     .and_then(|file| searcher.search_reader(&re, Watched(file, until), &mut sink));
                 let (hits, full) = (sink.hits, sink.full);
                 stopped |= full;
+                binary += usize::from(sink.binary);
                 unsearched += usize::from(searched.is_err() && !until.cut());
                 if hits == 0 {
                     continue;
@@ -468,7 +484,8 @@ impl Tool for Grep {
             }
             if total == 0 {
                 out += "No matches found.\n";
-            } else if out.is_empty() {
+            } else if total <= a.offset {
+                // What stands there is at most context of the last match left out.
                 out = format!("[No results after offset {}.]\n", a.offset);
             }
             if stopped {
@@ -477,6 +494,11 @@ impl Tool for Grep {
             if unsearched > 0 {
                 let files = if unsearched == 1 { "file" } else { "files" };
                 out += &format!("[{unsearched} {files} could not be searched: unreadable, or too large for this search.]\n");
+            }
+            if binary > 0 {
+                let files = if binary == 1 { "file" } else { "files" };
+                let how = "To search one, give it as path.";
+                out += &format!("[{binary} {files} with zero bytes not searched in full. {how}]\n");
             }
             if until.cut() {
                 out += LATE;

@@ -59,8 +59,8 @@ Agents share the project folder. Don't let two of them change the same file at t
 - `Date.now()`, `new Date()` without arguments and `Math.random()` throw. Pass such values in `args`.
 - A script that computes for more than 3 seconds without waiting for an agent, or that needs more than 64 MB, ends
   with an error.
-- Results over 50,000 bytes are cut, log lines over 500 and errors over 2,000. Return what matters, or let an agent
-  write the rest to a file.
+- Results over 50,000 bytes are cut, log lines over 500 and errors over 2,000. After 10,000 bytes the log takes no
+  more lines. Return what matters, or let an agent write the rest to a file.
 - When the script ends, agents that still work are stopped, so `await` them all.
 
 TaskStop with the task number stops the script and its agents.

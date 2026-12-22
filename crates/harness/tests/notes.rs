@@ -611,6 +611,9 @@ async fn odd_notebooks_do_no_harm() {
         r#"{"cells":[{"id":"a","id":"b","source":"x","source":"y","cell_type":"raw"}],"nbformat":4,"nbformat_minor":99999999999}"#,
         r#" { "nbformat" : 4 , "cells" : [ { "id" : "a" } , { "id" : "b" } ] } "#,
         "{\n\"cells\": [\n{\"id\": \"a\"}\n]\n, \"nbformat\": 4, \"nbformat_minor\": 5}",
+        "\n{\"nbformat\":4,\"cells\":[{\"id\":\"a\",\"source\":\"x\",\"cell_type\":\"code\"}]}",
+        "\r\n\r\n  {\"nbformat\":4,\"cells\":[{\"id\":\"a\"}]}",
+        "\u{feff}{\"nbformat\":4,\"cells\":[{\"id\":\"a\"}]}",
     ];
     for book in odd {
         for input in [

@@ -139,8 +139,10 @@ impl Shell {
     pub fn powershell() -> Option<Shell> {
         let root = std::env::var_os("SystemRoot")?;
         let path = Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-        let description = "Runs a Windows PowerShell 5.1 command in the project folder and waits for it. \
-                           Each call starts afresh: folder changes and variables don't carry over.";
+        // The settings that are put before the command leave no room for what must stand first.
+        let description = "Runs a Windows PowerShell 5.1 command in the project folder and waits for it and everything \
+                           it started. Each call starts afresh: folder changes and variables don't carry over. Don't \
+                           begin with using or param; param works inside & { }.";
         let program = path.is_file().then_some(Program { path, is_bash: false })?;
         Some(Shell::new("PowerShell", XTool::PowerShell, description, program))
     }

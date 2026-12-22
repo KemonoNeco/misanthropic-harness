@@ -94,12 +94,9 @@ impl Http {
                     // Before the cut, or a part of the key could be left at the end.
                     let text = self.hide_key(r.text().await.unwrap_or_default());
                     let text = format!("{status}: {}", &text[..text.floor_char_boundary(1000)]);
-                    match status {
-                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return self.fail(ErrorKind::Auth, text),
-                        StatusCode::TOO_MANY_REQUESTS => (ErrorKind::RateLimit, text),
-                        StatusCode::REQUEST_TIMEOUT => (ErrorKind::Service, text),
-                        s if s.is_server_error() => (ErrorKind::Service, text),
-                        _ => return self.fail(ErrorKind::Rejected, text),
+                    match kind(status) {
+                        k @ (ErrorKind::Auth | ErrorKind::Rejected) => return self.fail(k, text),
+                        k => (k, text),
                     }
                 }
                 Err(e) if e.is_connect() => (ErrorKind::Connection, format!("Can't reach {}: {e}", self.url)),
@@ -112,6 +109,33 @@ impl Http {
             wait *= 2;
         }
         unreachable!("the last try returns")
+    }
+}
+
+fn kind(status: StatusCode) -> ErrorKind {
+    match status {
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::Auth,
+        StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimit,
+        StatusCode::REQUEST_TIMEOUT => ErrorKind::Service,
+        s if s.is_server_error() => ErrorKind::Service,
+        _ => ErrorKind::Rejected,
+    }
+}
+
+/// The same for an error that came after a status of 200. Some services give the status as its code, a
+/// number or text, others a word.
+fn kind_in_stream(error: &Value) -> ErrorKind {
+    let status = error["code"].to_string().trim_matches('"').parse::<StatusCode>().ok();
+    if let Some(s) = status.filter(|s| s.is_client_error() || s.is_server_error()) {
+        return kind(s);
+    }
+    let is = |word: &str| error["code"] == word || error["type"] == word;
+    if ["context_length_exceeded", "invalid_request_error", "invalid_prompt"].into_iter().any(is) {
+        ErrorKind::Rejected
+    } else if is("rate_limit_exceeded") {
+        ErrorKind::RateLimit
+    } else {
+        ErrorKind::Service
     }
 }
 
@@ -147,7 +171,8 @@ impl Model for Http {
                     let error = v.get("error").filter(|e| !e.is_null()).or_else(|| v["response"].get("error"));
                     let failed = matches!(v["type"].as_str(), Some("error" | "response.failed"));
                     if failed || error.is_some_and(|e| !e.is_null()) {
-                        return self.fail(ErrorKind::Service, error.unwrap_or(&v).to_string());
+                        let error = error.unwrap_or(&v);
+                        return self.fail(kind_in_stream(error), error.to_string());
                     }
                     if has_content(self.api, &v) {
                         first.get_or_insert_with(|| start.elapsed());
@@ -187,8 +212,8 @@ fn has_content(api: Api, v: &Value) -> bool {
         }
         Api::ChatCompletions => {
             let delta = &v["choices"][0]["delta"];
-            let said = |f: &&str| delta[*f].as_str().is_some_and(|t| !t.is_empty());
-            ["content", "reasoning_content", "refusal"].iter().any(said) || full(&delta["tool_calls"])
+            let said = |f: &str| delta[f].as_str().is_some_and(|t| !t.is_empty());
+            said("content") || said("refusal") || chat::REASONING.into_iter().any(said) || full(&delta["tool_calls"])
         }
     }
 }
@@ -276,10 +301,11 @@ mod responses {
                     };
                     json!({"type": "function_call_output", "call_id": r.id, "output": output})
                 })),
-                // Arguments that are not JSON would be refused with every later request, so they don't go back.
+                // Arguments that are not JSON, and names that a model made up, could be refused with every later
+                // request, so they don't go back as they are.
                 Message::Assistant(r) => match same(r, FORMAT, model)
                     .and_then(Value::as_array)
-                    .filter(|_| r.calls.iter().all(|c| c.input.is_object()))
+                    .filter(|_| r.calls.iter().all(|c| c.input.is_object() && safe(&c.name) == c.name))
                 {
                     // The service keeps nothing, so reasoning is only of use to it when it sent the content along.
                     Some(items) => input.extend(
@@ -290,7 +316,8 @@ mod responses {
                             input.push(json!({"role": "assistant", "content": r.text}));
                         }
                         input.extend(r.calls.iter().map(|c| {
-                            json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": input_text(&c.input)})
+                            let (name, arguments) = (safe(&c.name), input_text(&c.input));
+                            json!({"type": "function_call", "call_id": c.id, "name": name, "arguments": arguments})
                         }));
                     }
                 },
@@ -369,6 +396,9 @@ mod chat {
     use super::*;
 
     const FORMAT: &str = "chat";
+    /// What services call the model's reasoning. DeepSeek and older versions of vLLM use the first name, Ollama,
+    /// OpenRouter and newer versions of vLLM the second. Some send both, with the same text.
+    pub const REASONING: [&str; 2] = ["reasoning_content", "reasoning"];
 
     pub fn body(model: &str, r: &Request) -> Value {
         let mut messages = Vec::new();
@@ -397,13 +427,13 @@ mod chat {
                     if !r.calls.is_empty() {
                         let call = |c: &ToolCall| {
                             json!({"id": c.id, "type": "function",
-                                "function": {"name": c.name, "arguments": input_text(&c.input)}})
+                                "function": {"name": safe(&c.name), "arguments": input_text(&c.input)}})
                         };
                         out["tool_calls"] = r.calls.iter().map(call).collect();
                     }
                     // Some models need their own reasoning back to go on after a tool call.
-                    if let Some(reasoning) = same(r, FORMAT, model) {
-                        out["reasoning_content"] = reasoning.clone();
+                    if let Some(Value::Object(reasoning)) = same(r, FORMAT, model) {
+                        out.as_object_mut().expect("made above").extend(reasoning.clone());
                     }
                     messages.push(out);
                 }
@@ -429,6 +459,8 @@ mod chat {
     pub struct State {
         text: String,
         reasoning: String,
+        /// Its name.
+        field: &'static str,
         refusal: String,
         /// Position, id, name and arguments of each call.
         calls: Vec<(u64, String, String, String)>,
@@ -451,7 +483,11 @@ mod chat {
                 self.text.push_str(t);
                 heard(t);
             }
-            self.reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
+            let part = |f: &'static str| delta[f].as_str().filter(|t| !t.is_empty()).map(|t| (f, t));
+            if let Some((field, t)) = REASONING.into_iter().find_map(part) {
+                self.reasoning.push_str(t);
+                self.field = field;
+            }
             self.refusal.push_str(delta["refusal"].as_str().unwrap_or(""));
             for c in delta["tool_calls"].as_array().into_iter().flatten() {
                 let (id, name) = (c["id"].as_str().unwrap_or(""), c["function"]["name"].as_str().unwrap_or(""));
@@ -508,7 +544,7 @@ mod chat {
             let native = (!self.reasoning.is_empty()).then(|| Native {
                 format: FORMAT,
                 model: model.into(),
-                value: Value::String(self.reasoning),
+                value: json!({self.field: self.reasoning}),
             });
             Some(Reply { text: self.text, calls, stop, usage: self.usage, first: None, native })
         }

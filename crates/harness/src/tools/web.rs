@@ -4,7 +4,7 @@
 //! the answer, so the text of a page can't call tools or fill the agent's context.
 
 use super::*;
-use crate::model::{Message, Model, Request, Stop};
+use crate::model::{stopped, Message, Model, Request, Stop};
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use reqwest::header;
 use serde::Deserialize;
@@ -138,7 +138,7 @@ async fn read(mut r: reqwest::Response, at: Url) -> Result<Page, String> {
     let content_type = get(header::CONTENT_TYPE);
     let (kind, rest) = content_type.split_once(';').unwrap_or((&content_type, ""));
     let (kind, label) = (kind.trim().to_string(), label(rest, "charset="));
-    if !kind.is_empty() && !is_text(&kind) && kind != "application/xhtml+xml" {
+    if !kind.is_empty() && !is_text(&kind) {
         let kind = named(&kind).unwrap_or("of an unknown kind");
         return Err(format!("{at} is {kind}. WebFetch only reads web pages, text, JSON and XML."));
     }
@@ -184,7 +184,7 @@ fn page(body: &[u8], cut: bool, kind: &str, label_sent: Option<&'static Encoding
     // This goes by the byte order mark first, if there is one.
     let text = encoding.decode(body).0;
     let (text, more) = if html {
-        html::text(&text, at, TEXT_BYTES)
+        html::text(&text, at, kind.ends_with("xml"), TEXT_BYTES)
     } else {
         let short = super::cut(&text, TEXT_BYTES);
         (short.to_string(), short.len() < text.len())
@@ -230,7 +230,7 @@ async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String) 
         Err(_) => return Err("The page was loaded, but the model that reads it took too long.".into()),
     };
     if let Stop::Refused(why) = reply.stop {
-        return Err(format!("The page was loaded, but the model that reads it refused: {why}"));
+        return Err(stopped("the model that read this page", &why));
     }
     if reply.text.trim().is_empty() {
         return Err("The page was loaded, but the model that reads it gave no answer.".into());

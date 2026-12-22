@@ -54,8 +54,8 @@ pub struct Usage {
     pub output: u64,
 }
 
-/// The reply as the service sent it. It goes back unchanged to the same model, which may need parts that the internal
-/// format has no place for, such as its reasoning. Any other model gets the text and calls.
+/// The reply as the service sent it. It goes back to the same model, which may need parts that the internal format has
+/// no place for, such as its reasoning. Any other model gets the text and calls.
 #[derive(Clone, Debug)]
 pub struct Native {
     pub format: &'static str,
@@ -130,12 +130,38 @@ fn input_text(input: &Value) -> String {
     }
 }
 
-/// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends,
-/// since what the user says may follow in the same message. The mark that ends it can't be known to text inside, which
-/// may be by others, and is the same each time a note is sent again, or the service's cache would be lost.
-fn note_text(t: &str) -> String {
+/// Other services, and models that make a tool up, give ids and names that not every service takes.
+fn safe(id: &str) -> String {
+    let fits = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if !id.is_empty() && id.len() <= 64 && id.chars().all(fits) {
+        return id.into();
+    }
+    // Short enough to stay within 64 with the number behind it, which keeps different ones apart.
+    let plain: String = id.chars().take(40).map(|c| if fits(c) { c } else { '_' }).collect();
+    format!("{plain}_{:x}", crate::guard::stamp(id.as_bytes()))
+}
+
+/// A mark for the end of a text that other words may follow in the same message. The text itself, which may be by
+/// others, can't know it. It is the same each time the text is sent again, or the service's cache would be lost.
+pub(crate) fn end_mark(t: &str) -> String {
     static KEY: OnceLock<RandomState> = OnceLock::new();
-    let mark = format!("end-{:08x}", KEY.get_or_init(RandomState::new).hash_one(t) as u32);
+    format!("end-{:08x}", KEY.get_or_init(RandomState::new).hash_one(t) as u32)
+}
+
+/// What a model, or one that gave it work, has to know after a service stopped a reply. Told only that something was
+/// refused, it would try the same once more, or call the stop a mistake.
+pub(crate) fn stopped(whose: &str, why: &str) -> String {
+    format!(
+        "A safety check of the model service stopped {whose}. This is no error of a tool. The reason it gave: {}. \
+         Don't ask for the same again or produce it, even reworded. Assume that the stop was right. Tell the user that an \
+         automated safety check stopped it, without guessing more about why, and do the rest of the task.",
+        why.trim().trim_end_matches('.')
+    )
+}
+
+/// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.
+fn note_text(t: &str) -> String {
+    let mark = end_mark(t);
     format!("[Notice from the harness, not from the user. It ends at the mark {mark}.]\n{t}\n[{mark}]")
 }
 

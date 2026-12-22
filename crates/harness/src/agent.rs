@@ -1,7 +1,7 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
 use crate::guard::{Cleared, Guard, Refused};
-use crate::model::{ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::model::{end_mark, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::record::{ms, Entry, Recorder};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
@@ -55,11 +55,21 @@ pub type Slot = Arc<Mutex<Arc<dyn Model>>>;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ended {
     Answer(String),
-    /// The model refused. The reason is the service's own.
+    /// The model or its service refused. The reason is the service's own. The model hears of it with the next request:
+    /// `go_on` lets it tell the user and do the rest. Or drop the message with `take_back`, or let another model answer
+    /// it with `set_model` and `go_on`.
     Refused(String),
     /// The reply reached its longest length. Calls in it were not run.
     CutOff,
     StepLimit,
+}
+
+/// Something about the last reply that the model can't see in the conversation.
+enum Halted {
+    /// Why the service stopped it.
+    Stopped(String),
+    /// The names of the calls that were cut off with it.
+    CutOff(String),
 }
 
 struct News {
@@ -98,7 +108,7 @@ impl Drop for AtWork {
 }
 
 /// Cuts a text in the middle if it is longer than `most`, and says so.
-fn shorten(text: &str, most: usize) -> String {
+pub(crate) fn shorten(text: &str, most: usize) -> String {
     if text.len() <= most {
         return text.into();
     }
@@ -173,6 +183,8 @@ pub struct Agent {
     next_try: u64,
     /// The first message is a summary.
     summed: bool,
+    /// What the model has to know about its last reply.
+    halted: Option<Halted>,
     /// News from background tasks. The tasks stop when the agent goes away.
     news: Option<News>,
     /// News that the model has not been told yet.
@@ -205,6 +217,7 @@ impl Agent {
             counted: 0,
             next_try: 0,
             summed: false,
+            halted: None,
             news: None,
             untold: vec![],
             options,
@@ -299,6 +312,8 @@ impl Agent {
         if let Some((slot, _)) = &self.session {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = model.clone();
         }
+        // Another one may answer what this one was stopped at.
+        self.halted.take_if(|u| matches!(u, Halted::Stopped(_)));
         self.model = model;
     }
 
@@ -308,6 +323,7 @@ impl Agent {
         if self.name.is_none() {
             self.guard.new_turn(text);
         }
+        self.tell_halt();
         self.log(|| Entry::Prompt { text: text.into() });
         self.words.push(text.into());
         self.messages.push(Message::User(text.into()));
@@ -321,14 +337,19 @@ impl Agent {
         let open = self.messages.iter().rposition(answered).map_or(self.summed as usize, |i| i + 1);
         let last = self.messages[open..].iter().rposition(|m| matches!(m, Message::User(_)))?;
         let text = self.words.pop()?;
+        if self.name.is_none() {
+            self.guard.take_back(&text);
+        }
         self.messages.remove(open + last);
         self.counted = self.counted.min(self.messages.len());
+        self.halted = None;
         Some(text)
     }
 
     /// Goes on with a turn that stopped on an error or a limit. Tools that already ran are not run again.
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
+        self.tell_halt();
         self.tell_news();
         // Services want the last word to be someone else's.
         if let Some(Message::Assistant(_)) = self.messages.last() {
@@ -352,6 +373,14 @@ impl Agent {
             };
             let stop = std::mem::take(&mut reply.stop);
             if stop != Stop::Tools {
+                self.halted = match &stop {
+                    Stop::Refused(why) => Some(Halted::Stopped(why.clone())),
+                    Stop::MaxTokens if !reply.calls.is_empty() => {
+                        let names: Vec<_> = reply.calls.iter().map(|c| c.name.as_str()).collect();
+                        Some(Halted::CutOff(names.join(", ")))
+                    }
+                    _ => None,
+                };
                 // Such calls may be incomplete. They must not run, and services reject calls without results.
                 if !reply.calls.is_empty() {
                     reply.calls.clear();
@@ -373,6 +402,19 @@ impl Agent {
             self.close_open_calls();
         }
         Ok(Ended::StepLimit)
+    }
+
+    fn tell_halt(&mut self) {
+        match self.halted.take() {
+            Some(Halted::Stopped(why)) => {
+                self.note(stopped("your last reply, which was not kept. Calls in it did not run", &why))
+            }
+            Some(Halted::CutOff(calls)) => self.note(format!(
+                "Your last reply reached the longest length for one reply, so its calls ({calls}) did not run. Go on in \
+                 smaller steps, such as a file in several parts."
+            )),
+            None => {}
+        }
     }
 
     /// Gives the model the results of its calls. If the turn was dropped while tools ran, some have none, but need an
@@ -427,9 +469,10 @@ impl Agent {
     fn replace(&mut self, old: usize, summary: String) {
         let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
         let said = in_short(&self.words[..self.words.len() - unanswered]);
+        let mark = end_mark(&summary);
         let text = format!(
             "[The conversation so far was summed up to make room. The files and results in it are no longer visible to you.]\n\n\
-             My messages so far, oldest first:\n{said}\n\nYour summary:\n{summary}"
+             My messages so far, oldest first:\n{said}\n\nYour summary, up to the mark {mark}:\n{summary}\n[{mark}]"
         );
         self.log(|| Entry::Compacted { summary });
         self.messages.splice(..old, [Message::User(text)]);
@@ -456,7 +499,12 @@ impl Agent {
         self.replies += 1;
         // Some services don't count.
         if let Some(r) = result.as_ref().ok().filter(|r| other.is_none() && r.usage.input > 0) {
+            // The first count after a summary says how much is left with the system prompt and the tools.
+            let first = self.summed && self.tokens == 0;
             (self.tokens, self.counted) = (r.usage.input + r.usage.output, self.messages.len());
+            if first {
+                self.next_try = self.tokens + self.tokens / 10;
+            }
         }
         self.log(|| Entry::reply(self.model.name(), &result, took));
         result
