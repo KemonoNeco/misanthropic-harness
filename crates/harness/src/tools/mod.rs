@@ -228,9 +228,13 @@ pub fn kind_of(name: &str) -> XTool {
     }
 }
 
-/// Reads the arguments, or says what is wrong with them.
+/// Reads the arguments, or says what is wrong with them. Models write null for arguments they don't use.
 pub fn args<T: DeserializeOwned>(name: &str, input: &Value) -> Result<T, String> {
-    T::deserialize(input).map_err(|e| format!("Wrong arguments for {name}: {e}."))
+    let mut given = input.clone();
+    if let Value::Object(o) = &mut given {
+        o.retain(|_, v| !v.is_null());
+    }
+    T::deserialize(given).map_err(|e| format!("Wrong arguments for {name}: {e}."))
 }
 
 /// Runs work that blocks on a thread made for that.

@@ -31,7 +31,8 @@ give its path as `scriptPath`.
 
 ## Functions
 
-- `await agent(prompt, {label, schema})` runs an agent and gives its report as text. It throws if the agent fails.
+- `await agent(prompt, {label, schema})` runs an agent and gives its report as text. It throws if the agent fails or,
+  without `schema`, ends without a report.
   `label` is a short name. With `schema`, a JSON Schema of an object, it gives the object, or null if the agent gave
   none that has the required properties.
 - `await parallel([() => agent('...'), () => agent('...')])` runs functions at the same time and gives their results in
@@ -59,8 +60,8 @@ Agents share the project folder. Don't let two of them change the same file at t
 - `Date.now()`, `new Date()` without arguments and `Math.random()` throw. Pass such values in `args`.
 - A script that computes for more than 3 seconds without waiting for an agent, or that needs more than 64 MB, ends
   with an error.
-- Results over 50,000 bytes are cut, log lines over 500 and errors over 2,000. After 10,000 bytes the log takes no
-  more lines. Return what matters, or let an agent write the rest to a file.
+- Results over 50,000 bytes are cut, log lines over 500 and errors over 2,000, also in the log line about a function
+  that failed. After 10,000 bytes the log takes no more lines. Return what matters, or let an agent write the rest to a file.
 - When the script ends, agents that still work are stopped, so `await` them all.
 
 TaskStop with the task number stops the script and its agents.

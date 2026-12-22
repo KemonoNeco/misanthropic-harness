@@ -33,7 +33,7 @@ impl Claude {
             json!({"name": t.name, "description": t.description, "input_schema": t.schema,
                 "eager_input_streaming": true})
         };
-        let tools: Value = r.tools.iter().map(tool).collect();
+        let mut tools: Value = r.tools.iter().map(tool).collect();
         // The service rejects a request with a thinking block, unless the system prompt, the tools and all messages
         // before it, their thinking aside, are the same as when it was made. So one that no longer fits stays out. Its
         // option to do that by itself needs a beta and a way of thinking that not every model takes.
@@ -113,13 +113,20 @@ impl Claude {
         let mut body = json!({
             "model": self.model,
             "max_tokens": r.max_output.unwrap_or(32_000),
-            "cache_control": {"type": "ephemeral"},
-            "tools": tools,
             "messages": messages,
         });
-        if !r.system.is_empty() {
-            body["system"] = json!(r.system);
+        // One cache mark after the tools and the system prompt, which other agents share, and one that the service sets
+        // at the end. A single question without tools, such as about a page, is not sent again and needs none there.
+        let mark = json!({"type": "ephemeral"});
+        if !r.system.trim().is_empty() {
+            body["system"] = json!([{"type": "text", "text": r.system, "cache_control": mark}]);
+        } else if let Some(last) = tools.as_array_mut().and_then(|t| t.last_mut()) {
+            last["cache_control"] = mark.clone();
         }
+        if !r.tools.is_empty() || r.messages.len() > 1 {
+            body["cache_control"] = mark;
+        }
+        body["tools"] = tools;
         if let Some(e) = self.effort {
             body["output_config"] = json!({ "effort": e });
         }

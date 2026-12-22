@@ -3,14 +3,14 @@ use crate::settings::{display, Settings};
 use globset::{GlobBuilder, GlobMatcher};
 use grep_matcher::{LineTerminator, Matcher};
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
-use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkFinish, SinkMatch};
+use grep_searcher::{BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkFinish, SinkMatch};
 use ignore::types::{Types, TypesBuilder};
 use serde::Deserialize;
 use serde_json::json;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 const FILES: usize = 100;
@@ -116,21 +116,98 @@ fn fits(m: &GlobMatcher, whole: bool, rel: &Path) -> bool {
     m.is_match(rel) || (!whole && rel.file_name().is_some_and(|n| m.is_match(n)))
 }
 
-/// Files under `root` that git would not ignore and that the user's rules let a search see.
-fn walk(at: &Paths, tool: &'static str, settings: &Settings, until: &Until) -> impl Iterator<Item = PathBuf> {
-    let (rules, at, until) = (settings.clone(), at.clone(), until.clone());
+/// One pattern of a `glob`. With a ! in front it leaves files out.
+struct Part {
+    m: GlobMatcher,
+    whole: bool,
+    out: bool,
+}
+
+impl Part {
+    fn new(text: &str, root: &Path) -> Result<Part, String> {
+        let (text, out) = match text.strip_prefix('!') {
+            // A folder that is named with a slash behind it is left out wherever it is.
+            Some(rest) => (rest.trim_end_matches('/'), true),
+            None => (text, false),
+        };
+        let (m, whole) = pattern(text, root)?;
+        Ok(Part { m, whole, out })
+    }
+
+    fn fits(&self, rel: &Path) -> bool {
+        if !self.out {
+            return fits(&self.m, self.whole, rel);
+        }
+        // Leaving out a folder leaves out what is in it. A full path is a named file, whose folders don't count.
+        let folders = if rel.is_absolute() { 1 } else { usize::MAX };
+        rel.ancestors().take(folders).any(|a| fits(&self.m, self.whole, a))
+    }
+}
+
+/// As in ripgrep, the last part that fits decides. A file that none fits passes if all of them only leave out.
+fn lets(parts: &[Part], rel: &Path) -> bool {
+    match parts.iter().rev().find(|p| p.fits(rel)) {
+        Some(p) => !p.out,
+        None => parts.iter().all(|p| p.out),
+    }
+}
+
+/// The patterns in Grep's `glob`. Spaces, and commas outside braces, separate them. A full path stays whole, since the
+/// names of its folders may have both.
+fn split(glob: &str) -> Vec<&str> {
+    if Path::new(glob.trim_start_matches('!')).has_root() {
+        return vec![glob];
+    }
+    let mut depth = 0usize;
+    let ends = |c: char| {
+        match c {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c.is_whitespace() || (c == ',' && depth == 0)
+    };
+    glob.split(ends).filter(|p| !p.is_empty()).collect()
+}
+
+/// Files under `root` that git would not ignore and that the user's rules let a search see. `closed` counts the files
+/// and folders that the rules turned down.
+fn walk(
+    at: &Paths,
+    tool: &'static str,
+    settings: &Settings,
+    until: &Until,
+    closed: &Arc<AtomicUsize>,
+) -> impl Iterator<Item = PathBuf> {
+    let (rules, at, until, closed) = (settings.clone(), at.clone(), until.clone(), closed.clone());
     let root = at.real()[0].clone();
     ignore::WalkBuilder::new(&root)
         .hidden(false)
         .filter_entry(move |e| {
-            let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
-            e.depth() == 0 || (e.file_name() != ".git" && rules.may_search(tool, &at, rel))
+            if e.depth() == 0 || e.file_name() == ".git" {
+                return e.depth() == 0;
+            }
+            let may = rules.may_search(tool, &at, e.path().strip_prefix(&root).unwrap_or(e.path()));
+            if !may {
+                closed.fetch_add(1, Ordering::Relaxed);
+            }
+            may
         })
         .build()
         .take_while(move |_| !until.over())
         .filter_map(Result::ok)
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(|e| e.into_path())
+}
+
+/// Tells the model that there is more than it got to see, without giving names.
+fn left_closed(closed: &AtomicUsize) -> String {
+    let (what, why, one) = match closed.load(Ordering::Relaxed) {
+        0 => return String::new(),
+        1 => ("1 file or folder", "it holds credentials, or the user's rules close it", "it"),
+        n => (&*format!("{n} files or folders"), "they hold credentials, or the user's rules close them", "one"),
+    };
+    format!("[{what} left out: {why}. Reading {one} by its path may ask the user.]\n")
 }
 
 fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
@@ -197,14 +274,14 @@ impl Tool for Glob {
             if !root.exists() {
                 return missing(root);
             }
-            let (m, whole) = match pattern(&a.pattern, root) {
-                Ok(p) => p,
+            let only = match Part::new(&a.pattern, root) {
+                Ok(p) => [p],
                 Err(e) => return Output::error(e),
             };
             // Only the newest are kept, however many there are. The oldest of them is on top.
-            let (mut newest, mut left) = (BinaryHeap::new(), 0);
-            for p in walk(job.named_paths(), "Glob", job.settings(), until) {
-                if fits(&m, whole, relative(root, &p)) {
+            let (mut newest, mut left, closed) = (BinaryHeap::new(), 0, Arc::default());
+            for p in walk(job.named_paths(), "Glob", job.settings(), until, &closed) {
+                if lets(&only, relative(root, &p)) {
                     let changed = p.metadata().and_then(|d| d.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
                     newest.push(Reverse((changed, p)));
                     if newest.len() > FILES {
@@ -218,10 +295,18 @@ impl Tool for Glob {
             if left > 0 {
                 out += &format!("[{left} older files left out. Use a narrower pattern.]\n");
             }
+            let closed = left_closed(&closed);
+            if out.is_empty() && !until.cut() {
+                out = "No files found.".into();
+                if !closed.is_empty() {
+                    out.push('\n');
+                }
+            }
+            out += &closed;
             if until.cut() {
                 out += LATE;
             }
-            Output::ok(if out.is_empty() { "No files found.".into() } else { out })
+            Output::ok(out)
         })
     }
 }
@@ -285,13 +370,17 @@ impl Grep {
                 "properties": {
                     "pattern": {"type": "string"},
                     "path": {"type": "string", "description": "File or folder. Default: the project"},
-                    "glob": {"type": "string", "description": "Only files that match, such as *.rs"},
+                    "glob": {"type": "string",
+                             "description": "Only files that match, such as *.rs. Separate several with spaces or \
+                                             commas. !*.min.js leaves files out"},
                     "output_mode": {"type": "string", "enum": ["files_with_matches", "content", "count"],
                                     "description": "Default: files_with_matches. count gives the matches in each file"},
                     "-i": {"type": "boolean", "description": "Ignore case"},
                     "context": {"type": "integer", "description": "Lines to show around each match"},
                     "multiline": {"type": "boolean", "description": "Let a match span lines"},
-                    "head_limit": {"type": "integer", "description": "Most results to return. Default: 250"}
+                    "head_limit": {"type": "integer",
+                                   "description": "Most results to return. Default: 250. With multiline, matches on \
+                                                   neighbouring lines are shown together, even past this"}
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -322,6 +411,10 @@ struct Lines<'a> {
     out: &'a mut String,
     room: usize,
     hits: usize,
+    /// A match of this file was shown.
+    shown: bool,
+    /// Context lines that are shown only if the match after them is.
+    held: Vec<(Option<u64>, Vec<u8>)>,
     /// Matches were left out.
     full: bool,
     /// A zero byte ended the search of the file.
@@ -341,33 +434,63 @@ impl Lines<'_> {
             self.out.push_str(&format!("{}{sep}{n}{sep}{l}\n", self.name));
         }
     }
+
+    /// How many matches the searcher handed over. With multiline, those on neighbouring lines come as one block.
+    fn count(&self, searcher: &Searcher, m: &SinkMatch) -> usize {
+        if !searcher.multi_line() {
+            return 1;
+        }
+        let (block, mut n) = (m.bytes_range_in_buffer(), 0);
+        let found = self.re.find_iter_at(m.buffer(), block.start, |found| {
+            let inside = found.start() < block.end;
+            n += usize::from(inside);
+            inside
+        });
+        // The searcher found one in this block, whatever a second look says.
+        found.map_or(1, |()| n.max(1))
+    }
 }
 
 impl Sink for Lines<'_> {
     type Error = io::Error;
 
-    fn matched(&mut self, _: &Searcher, m: &SinkMatch) -> io::Result<bool> {
+    fn matched(&mut self, searcher: &Searcher, m: &SinkMatch) -> io::Result<bool> {
         if self.until.over() {
             return Ok(false);
         }
+        let found = self.count(searcher, m);
         if self.mode == Mode::Content {
-            if self.hits == self.room || self.out.len() > TEXT {
+            if self.hits >= self.room || self.out.len() > TEXT {
                 self.full = true;
                 return Ok(false);
             }
-            if *self.skip > 0 {
-                *self.skip -= 1;
+            if *self.skip >= found {
+                *self.skip -= found;
+                self.held.clear();
             } else {
+                // A block is not split: it is shown whole if any of it belongs to this page.
+                *self.skip = 0;
+                self.shown = true;
+                let first = m.line_number().unwrap_or(0);
+                for (n, bytes) in std::mem::take(&mut self.held) {
+                    if n.unwrap_or(0) + searcher.before_context() as u64 >= first {
+                        self.line('-', n, &bytes);
+                    }
+                }
                 self.line(':', m.line_number(), m.bytes());
             }
         }
-        self.hits += 1;
+        self.hits += found;
         Ok(self.mode != Mode::FilesWithMatches)
     }
 
     fn context(&mut self, _: &Searcher, c: &SinkContext) -> io::Result<bool> {
-        if self.mode == Mode::Content && *self.skip == 0 {
-            self.line('-', c.line_number(), c.bytes());
+        if self.mode == Mode::Content {
+            if *c.kind() == SinkContextKind::After && self.shown {
+                self.line('-', c.line_number(), c.bytes());
+            } else {
+                self.held.push((c.line_number(), c.bytes().to_vec()));
+            }
         }
         Ok(true)
     }
@@ -387,7 +510,9 @@ impl Tool for Grep {
     }
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: GrepArgs = args("Grep", input)?;
-        a.glob.as_deref().map(matcher).transpose()?;
+        for part in a.glob.as_deref().map_or(vec![], split) {
+            matcher(part.strip_prefix('!').unwrap_or(part))?;
+        }
         types(a.kind.as_deref())?;
         Ok(root(project, &a.path)?.into())
     }
@@ -411,7 +536,8 @@ impl Tool for Grep {
                 }
                 Err(e) => return Output::error(format!("The pattern is not a valid regular expression: {e}")),
             };
-            let only = match a.glob.as_deref().map(|g| pattern(g, root)).transpose() {
+            let parts = a.glob.as_deref().map_or(vec![], split);
+            let only = match parts.into_iter().map(|p| Part::new(p, root)).collect::<Result<Vec<_>, _>>() {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };
@@ -437,8 +563,9 @@ impl Tool for Grep {
             };
             let (mut out, mut skip, mut total) = (String::new(), a.offset, 0);
             let (mut stopped, mut unsearched, mut binary) = (false, 0, 0);
-            for path in walk(job.named_paths(), "Grep", job.settings(), until) {
-                if only.as_ref().is_some_and(|(m, whole)| !fits(m, *whole, relative(root, &path)))
+            let closed = Arc::default();
+            for path in walk(job.named_paths(), "Grep", job.settings(), until, &closed) {
+                if !lets(&only, relative(root, &path))
                     || kind.as_ref().is_some_and(|k| k.matched(&path, false).is_ignore())
                 {
                     continue;
@@ -457,6 +584,8 @@ impl Tool for Grep {
                     out: &mut out,
                     room: limit - total,
                     hits: 0,
+                    shown: false,
+                    held: vec![],
                     full: false,
                     binary: false,
                 };
@@ -485,7 +614,6 @@ impl Tool for Grep {
             if total == 0 {
                 out += "No matches found.\n";
             } else if total <= a.offset {
-                // What stands there is at most context of the last match left out.
                 out = format!("[No results after offset {}.]\n", a.offset);
             }
             if stopped {
@@ -500,6 +628,7 @@ impl Tool for Grep {
                 let how = "To search one, give it as path.";
                 out += &format!("[{binary} {files} with zero bytes not searched in full. {how}]\n");
             }
+            out += &left_closed(&closed);
             if until.cut() {
                 out += LATE;
             }
@@ -522,8 +651,9 @@ mod tests {
         std::fs::write(dir.path().join("a"), "x").unwrap();
         let (at, settings) = (Paths::project(dir.path()), Settings::new(dir.path()).unwrap());
         let (late, early) = (until(Duration::ZERO), until(TIME));
-        assert_eq!(walk(&at, "Grep", &settings, &early).count(), 1);
-        assert_eq!(walk(&at, "Grep", &settings, &late).count(), 0);
+        let closed = Arc::default();
+        assert_eq!(walk(&at, "Grep", &settings, &early, &closed).count(), 1);
+        assert_eq!(walk(&at, "Grep", &settings, &late, &closed).count(), 0);
         assert!(io::Read::read(&mut Watched(&b"x"[..], &early), &mut [0; 1]).is_ok());
         assert!(io::Read::read(&mut Watched(&b"x"[..], &late), &mut [0; 1]).is_err());
         assert!(late.cut() && !early.cut());

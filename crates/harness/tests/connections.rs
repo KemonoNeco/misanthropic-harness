@@ -705,6 +705,45 @@ mod claude {
         assert_eq!(last(), [""; 0]);
     }
 
+    /// Agents with the same tools and system prompt share that part of the cache, whatever their tasks are.
+    #[tokio::test]
+    async fn the_fixed_part_has_a_cache_mark_of_its_own() {
+        let body = events(&reply("ok", "end_turn").into_iter().map(|(_, v)| v).collect::<Vec<_>>());
+        let s = server(vec![(200, body); 5]).await;
+        let client = anthropic::Client::builder().api_key("test").base_url(s.url.trim_end_matches("/v1"));
+        let m = Claude::new(client.build().unwrap(), "m");
+        let tools = [tool(), Spec::new("Last", "Is last.", json!({"type": "object"}))];
+        let user = |t: &str| Message::User(t.into());
+        let talk = [user("a"), Message::Assistant(says_ok()), user("b")];
+        for (system, tools, messages) in [
+            ("Be brief.", &tools[..], &talk[..1]),
+            ("", &tools[..], &talk[..1]),
+            (" ", &tools[..], &talk[..1]),
+            ("Read it.", &[], &talk[..1]),
+            ("Read it.", &[], &talk[..]),
+        ] {
+            m.reply(Request { system, tools, messages, max_output: None }, &mut |_: &str| {}).await.unwrap();
+        }
+        let sent: Vec<Value> = s.got.lock().unwrap().iter().map(|(_, body)| body.clone()).collect();
+        let mark = json!({"type": "ephemeral"});
+        let marks = |v: &Value| v.to_string().matches("cache_control").count();
+        let block = |t: &str| json!([{"type": "text", "text": t, "cache_control": mark}]);
+
+        assert_eq!((&sent[0]["system"], &sent[0]["cache_control"]), (&block("Be brief."), &mark));
+        assert_eq!((marks(&sent[0]), marks(&sent[0]["tools"])), (2, 0));
+        for r in &sent[1..3] {
+            assert!(r.get("system").is_none(), "the service takes no empty text: {r}");
+            assert_eq!((&r["tools"][1]["cache_control"], &r["cache_control"], marks(r)), (&mark, &mark, 2));
+        }
+        // A single question, such as about a page, is never sent again. A conversation is, even without tools.
+        assert_eq!((&sent[3]["system"], marks(&sent[3])), (&block("Read it."), 1));
+        assert_eq!((&sent[4]["cache_control"], marks(&sent[4])), (&mark, 2));
+    }
+
+    fn says_ok() -> Reply {
+        Reply { text: "ok".into(), ..Reply::default() }
+    }
+
     /// Whatever the session does to a conversation, no request holds thinking that no longer fits.
     #[tokio::test]
     async fn a_session_that_loads_a_tool_or_sums_up_sends_no_stale_thinking() {

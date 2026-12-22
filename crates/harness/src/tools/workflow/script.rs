@@ -27,6 +27,8 @@ const LABEL_BYTES: usize = 1_000;
 const SCHEMA_BYTES: usize = 20_000;
 const LOG_BYTES: usize = 10_000;
 const LOG_LINE: usize = 500;
+/// How much of an error is told, also in the log, which in `parallel` and `pipeline` is the only place for it.
+pub const ERROR_BYTES: usize = 2_000;
 /// How deep lists and objects in `meta` may be nested.
 const DEPTH: u32 = 32;
 const START: &str = "The script must start with: export const meta = {name: '...', description: '...'}";
@@ -340,9 +342,9 @@ struct Log {
 }
 
 impl Log {
-    fn add(&mut self, line: &str) {
+    fn add(&mut self, line: &str, most: usize) {
         if self.text.len() < LOG_BYTES {
-            self.text.push_str(&super::shortened(line, LOG_LINE));
+            self.text.push_str(&super::shortened(line, most));
             self.text.push('\n');
         } else {
             self.left_out += 1;
@@ -401,14 +403,17 @@ fn drive(
                 return Err(Exception::throw_message(&c, &format!("{why}. Let the agent read long texts from a file")));
             }
             if n.get() == AGENTS {
-                return Err(Exception::throw_message(&c, &format!("a script can start {AGENTS} agents, and it did")));
+                let why = format!("a script can start {AGENTS} agents, and it did. Give each agent more of the work");
+                return Err(Exception::throw_message(&c, &why));
             }
             n.set(n.get() + 1);
             let _ = to.send(Event::Agent(Ask { id: n.get(), prompt, label, schema }));
             Ok(n.get())
         };
         let log = log.clone();
-        let note = move |line: String| log.borrow_mut().add(&line);
+        let note = move |line: String, error: bool| {
+            log.borrow_mut().add(&line, if error { ERROR_BYTES } else { LOG_LINE })
+        };
         let to = ended.clone();
         let end = move |fine: bool, text: String| to.set(Some(if fine { Ok(text) } else { Err(text) }));
         let prelude: Function = eval(c, "harness", include_str!("prelude.js").into())?;

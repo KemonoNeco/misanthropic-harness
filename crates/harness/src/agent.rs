@@ -64,12 +64,33 @@ pub enum Ended {
     StepLimit,
 }
 
-/// Something about the last reply that the model can't see in the conversation.
-enum Halted {
-    /// Why the service stopped it.
-    Stopped(String),
-    /// The names of the calls that were cut off with it.
-    CutOff(String),
+/// Something about a reply that the model can't see in the conversation.
+struct Halted {
+    /// What the model is told.
+    text: String,
+    /// The service stopped the reply. Else it was cut off.
+    stopped: bool,
+}
+
+impl Halted {
+    fn new(reply: &Reply, stop: &Stop) -> Option<Halted> {
+        let text = match stop {
+            Stop::Refused(why) => stopped("your last reply, which was not kept. Calls in it did not run", why),
+            Stop::MaxTokens if !reply.calls.is_empty() => {
+                let names: Vec<_> = reply.calls.iter().map(|c| c.name.as_str()).collect();
+                format!(
+                    "Your last reply reached the longest length for one reply, so its calls ({}) did not run. Go on in \
+                     smaller steps, such as a file in several parts.",
+                    names.join(", ")
+                )
+            }
+            Stop::MaxTokens if reply.text.trim().is_empty() => "Your last reply reached the longest length for one reply \
+                before it said anything. Think less, and go on in smaller steps."
+                .into(),
+            _ => return None,
+        };
+        Some(Halted { text, stopped: matches!(stop, Stop::Refused(_)) })
+    }
 }
 
 struct News {
@@ -185,6 +206,8 @@ pub struct Agent {
     summed: bool,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
+    /// What it was told of that. It stands in the conversation as notices.
+    told: Vec<Halted>,
     /// News from background tasks. The tasks stop when the agent goes away.
     news: Option<News>,
     /// News that the model has not been told yet.
@@ -218,6 +241,7 @@ impl Agent {
             next_try: 0,
             summed: false,
             halted: None,
+            told: vec![],
             news: None,
             untold: vec![],
             options,
@@ -313,7 +337,8 @@ impl Agent {
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = model.clone();
         }
         // Another one may answer what this one was stopped at.
-        self.halted.take_if(|u| matches!(u, Halted::Stopped(_)));
+        self.halted.take_if(|h| h.stopped);
+        self.untell(self.unanswered(), |h| h.stopped);
         self.model = model;
     }
 
@@ -333,17 +358,38 @@ impl Agent {
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
     /// rejects, because it is too long for example: every later request would hold it too.
     pub fn take_back(&mut self) -> Option<String> {
-        let answered = |m: &Message| matches!(m, Message::Assistant(_) | Message::Results(_));
-        let open = self.messages.iter().rposition(answered).map_or(self.summed as usize, |i| i + 1);
-        let last = self.messages[open..].iter().rposition(|m| matches!(m, Message::User(_)))?;
+        let open = self.unanswered();
+        let last = open + self.messages[open..].iter().rposition(|m| matches!(m, Message::User(_)))?;
         let text = self.words.pop()?;
         if self.name.is_none() {
             self.guard.take_back(&text);
         }
-        self.messages.remove(open + last);
-        self.counted = self.counted.min(self.messages.len());
+        // A notice before the message is about an earlier one.
+        self.untell(last, |_| true);
+        self.leave_out(last);
         self.halted = None;
         Some(text)
+    }
+
+    /// Where the part of the conversation starts that nothing answered yet.
+    fn unanswered(&self) -> usize {
+        let answered = |m: &Message| matches!(m, Message::Assistant(_) | Message::Results(_));
+        self.messages.iter().rposition(answered).map_or(self.summed as usize, |i| i + 1)
+    }
+
+    /// Takes notices about halted replies out of the conversation, from a message on that nothing answered yet.
+    fn untell(&mut self, from: usize, which: impl Fn(&Halted) -> bool) {
+        for at in (from..self.messages.len()).rev() {
+            let Message::Note(text) = &self.messages[at] else { continue };
+            if self.told.iter().any(|h| which(h) && h.text == *text) {
+                self.leave_out(at);
+            }
+        }
+    }
+
+    fn leave_out(&mut self, at: usize) {
+        self.messages.remove(at);
+        self.counted -= (at < self.counted) as usize;
     }
 
     /// Goes on with a turn that stopped on an error or a limit. Tools that already ran are not run again.
@@ -373,21 +419,14 @@ impl Agent {
             };
             let stop = std::mem::take(&mut reply.stop);
             if stop != Stop::Tools {
-                self.halted = match &stop {
-                    Stop::Refused(why) => Some(Halted::Stopped(why.clone())),
-                    Stop::MaxTokens if !reply.calls.is_empty() => {
-                        let names: Vec<_> = reply.calls.iter().map(|c| c.name.as_str()).collect();
-                        Some(Halted::CutOff(names.join(", ")))
-                    }
-                    _ => None,
-                };
+                self.halted = Halted::new(&reply, &stop);
                 // Such calls may be incomplete. They must not run, and services reject calls without results.
                 if !reply.calls.is_empty() {
                     reply.calls.clear();
                     reply.native = None;
                 }
                 let text = reply.text.clone();
-                if !matches!(stop, Stop::Refused(_)) && !text.is_empty() {
+                if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
                     self.messages.push(Message::Assistant(reply));
                 }
                 return Ok(match stop {
@@ -405,15 +444,9 @@ impl Agent {
     }
 
     fn tell_halt(&mut self) {
-        match self.halted.take() {
-            Some(Halted::Stopped(why)) => {
-                self.note(stopped("your last reply, which was not kept. Calls in it did not run", &why))
-            }
-            Some(Halted::CutOff(calls)) => self.note(format!(
-                "Your last reply reached the longest length for one reply, so its calls ({calls}) did not run. Go on in \
-                 smaller steps, such as a file in several parts."
-            )),
-            None => {}
+        if let Some(h) = self.halted.take() {
+            self.note(h.text.clone());
+            self.told.push(h);
         }
     }
 

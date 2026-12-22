@@ -628,7 +628,7 @@ async fn no_end_of_a_key_is_shown_where_the_last_words_are_cut() {
     assert!(notes.contains("more more") && !notes.contains("0123456789") && notes.len() < 2500, "{notes}");
 }
 
-/// Written as `\n`, a line break would read as part of the address after it, which then would not be noticed.
+/// The guard resolves escapes, so an address after a line break is noticed however the text around it is written.
 #[tokio::test]
 async fn an_address_after_a_line_break_in_a_list_or_in_data_is_noticed() {
     let key = format!("ghp_{}", "a1B2".repeat(9));

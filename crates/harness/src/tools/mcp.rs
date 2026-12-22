@@ -264,8 +264,8 @@ fn chain(e: &(dyn Error + 'static)) -> String {
     text
 }
 
-/// JSON for the model, with the line breaks and tabs of its texts as they are. Written as `\n`, one before an address
-/// would read as part of it, and the guard would not know that a server named it.
+/// JSON for the model, with the line breaks and tabs of its texts as they are, so that code and other text in data stay
+/// readable. The guard resolves escapes, so it sees the addresses in either form.
 fn json_text(v: &Value) -> String {
     let real = |s: &str| s.replace(r"\n", "\n").replace(r"\t", "\t").replace(r"\r", "\r");
     // What stands between two written backslashes can't end inside an escape.

@@ -187,6 +187,75 @@ async fn a_stop_is_not_told_to_another_model_or_without_its_message() {
     assert!(!format!("{:?}", s.model.sent.lock().unwrap()).contains("safety check"));
 }
 
+/// The same after the model was told: nothing answered that notice, so it can still go.
+#[tokio::test]
+async fn a_stop_that_was_told_goes_with_its_model_or_its_message() {
+    let mut s = set(vec![says("hello"), stopped("policy"), stopped("policy"), says("fine")]);
+    s.agent.say("hi", &mut |_| {}).await.unwrap();
+    s.agent.say("the task", &mut |_| {}).await.unwrap();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(last(&s).contains("safety check"));
+    s.agent.set_model(s.model.clone());
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(last(&s).contains("the task") && !last(&s).contains("safety check"), "{}", last(&s));
+
+    let cut = Reply { stop: Stop::MaxTokens, ..calls(&[("Glob", json!({}))]).unwrap() };
+    let mut s = set(vec![stopped("policy"), Ok(cut), stopped("policy"), says("fine")]);
+    s.agent.say("the task", &mut |_| {}).await.unwrap();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(last(&s).contains("safety check") && last(&s).contains("longest length"));
+    assert_eq!(s.agent.take_back().as_deref(), Some("the task"));
+    s.agent.say("another", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    assert!(matches!(&sent[3][..], [Message::User(t)] if t == "another"), "{:?}", sent[3]);
+}
+
+#[tokio::test]
+async fn taking_back_a_later_message_keeps_the_reason_for_an_earlier_stop() {
+    let mut s = set(vec![stopped("first"), stopped("second"), stopped("third"), says("fine")]);
+    s.agent.say("the task", &mut |_| {}).await.unwrap();
+    s.agent.say("next", &mut |_| {}).await.unwrap();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert_eq!(s.agent.take_back().as_deref(), Some("next"));
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    let [Message::User(t), Message::Note(n)] = &sent[3][..] else { panic!("{:?}", sent[3]) };
+    assert!(t == "the task" && n.contains("first"), "{t}: {n}");
+}
+
+/// What goes was counted, and what came after it was not.
+#[tokio::test]
+async fn a_stop_that_goes_does_not_hide_the_size_of_what_came_later() {
+    let lost = Err(ModelError { kind: ErrorKind::Connection, message: "lost".into() });
+    let stop = || used(stopped("policy"), 10);
+    let mut s = set(vec![used(says("hello"), 10), stop(), stop(), lost, says("SUMMARY"), says("fine")]);
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("hi", &mut |_| {}).await.unwrap();
+    s.agent.say("the task", &mut |_| {}).await.unwrap();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    s.agent.options.compact_at = None;
+    s.agent.say(&"long ".repeat(9000), &mut |_| {}).await.unwrap_err();
+    s.agent.options.compact_at = Some(5000);
+    s.agent.set_model(s.model.clone());
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(asks_for_summary(&s.model.sent.lock().unwrap()[4]));
+}
+
+/// Else the next request would be the same as the last, and be as likely to end in the same way.
+#[tokio::test]
+async fn a_model_that_only_thought_until_the_longest_length_hears_of_it() {
+    for text in ["", " \n"] {
+        let cut = Reply { stop: Stop::MaxTokens, ..says(text).unwrap() };
+        let mut s = set(vec![Ok(cut), says("done")]);
+        assert_eq!(s.agent.say("the task", &mut |_| {}).await.unwrap(), Ended::CutOff);
+        s.agent.go_on(&mut |_| {}).await.unwrap();
+        let sent = s.model.sent.lock().unwrap();
+        let [Message::User(_), Message::Note(n)] = &sent[1][..] else { panic!("{:?}", sent[1]) };
+        assert!(n.contains("longest length") && n.contains("Think less") && n.contains("smaller steps"), "{n}");
+    }
+}
+
 /// Else it would send the same call again, at the same length.
 #[tokio::test]
 async fn a_model_whose_call_was_cut_off_hears_that_it_did_not_run() {

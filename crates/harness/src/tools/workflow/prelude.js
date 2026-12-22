@@ -24,7 +24,7 @@
     need(schema === undefined || isObject, 'the schema of agent must be a JSON Schema of an object')
     const id = start(text(prompt), text(label), schema && text(JSON.stringify(schema)))
     const result = await new Promise((yes, no) => waiting.set(id, [yes, no]))
-    if (result === null) note(`Agent ${label || id} gave no object that fits the schema, so its result is null.`)
+    if (result === null) note(`Agent ${label || id} gave no object that fits the schema, so its result is null.`, false)
     return result
   }
 
@@ -32,7 +32,7 @@
     try {
       return await f()
     } catch (e) {
-      note(`A function in ${where} failed, so its result is null: ${why(e)}`)
+      note(`A function in ${where} failed, so its result is null: ${why(e)}`, true)
       return null
     }
   }
@@ -124,8 +124,8 @@
     agent,
     parallel,
     pipeline,
-    phase: title => note(`== ${text(title)}`),
-    log: line => note(text(line)),
+    phase: title => note(`== ${text(title)}`, false),
+    log: line => note(text(line), false),
     args: args === undefined ? undefined : JSON.parse(args),
   })
 

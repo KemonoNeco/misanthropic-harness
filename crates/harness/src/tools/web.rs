@@ -69,6 +69,10 @@ fn check(mut url: Url) -> Result<Url, String> {
         url.set_scheme("https").map_err(|()| "The address can't be loaded with https.")?;
     }
     url.set_fragment(None);
+    // Left as it is in a query, a backtick would end the address for the guard, which looks for keys in it.
+    if let Some(query) = url.query().filter(|q| q.contains('`')).map(|q| q.replace('`', "%60")) {
+        url.set_query(Some(&query));
+    }
     Ok(url)
 }
 
@@ -217,6 +221,12 @@ impl Kept {
     }
 }
 
+/// What the reader wrote, which a page can steer: behind a mark, and only so much of it. Says too if some is left.
+fn marked(text: &str) -> (String, bool) {
+    let short = cut(text, ANSWER_BYTES);
+    (format!("From the web page, not from the user:\n{short}"), short.len() < text.len())
+}
+
 async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String) -> Result<String, String> {
     // The page can't know this mark, so it can't pretend to end before it does.
     let mark = format!("page-{:016x}", RandomState::new().build_hasher().finish());
@@ -230,14 +240,17 @@ async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String) 
         Err(_) => return Err("The page was loaded, but the model that reads it took too long.".into()),
     };
     if let Stop::Refused(why) = reply.stop {
-        return Err(stopped("the model that read this page", &why));
+        // Its words come last, so that nothing of ours can be taken for theirs or theirs for ours.
+        let ours = stopped("the model that read this page", "it follows below");
+        let (theirs, more) = marked(&why);
+        let left = if more { "\n[The rest was left out.]" } else { "" };
+        return Err(format!("{ours}\n{theirs}{left}"));
     }
     if reply.text.trim().is_empty() {
         return Err("The page was loaded, but the model that reads it gave no answer.".into());
     }
-    let short = cut(&reply.text, ANSWER_BYTES);
-    let mut out = format!("From the web page, not from the user:\n{short}");
-    if short.len() < reply.text.len() || reply.stop == Stop::MaxTokens {
+    let (mut out, more) = marked(&reply.text);
+    if more || reply.stop == Stop::MaxTokens {
         out += "\n[The answer was cut off. Ask for less at a time.]";
     }
     if page.cut {
@@ -292,14 +305,6 @@ impl WebFetch {
     }
 }
 
-/// The address and the same without escapes, where the guard looks for keys. `None` when there are no escapes.
-fn without_escapes(url: &Url) -> Option<String> {
-    let plain = percent_encoding::percent_decode_str(url.as_str()).decode_utf8_lossy();
-    // It must stay one word, so that a key in it still counts as part of an address.
-    let word = plain.replace(|c: char| c.is_whitespace() || "'\"`<>".contains(c), "/");
-    (plain != url.as_str()).then(|| format!("{url} {word}"))
-}
-
 impl Tool for WebFetch {
     fn spec(&self) -> &Spec {
         &self.spec
@@ -313,7 +318,7 @@ impl Tool for WebFetch {
             return Err("prompt is empty. Say what you want to know from the page.".into());
         }
         let url = address(&a.url)?;
-        Ok(Plan { sends: without_escapes(&url), ..Access::Web(url.into()).into() })
+        Ok(Access::Web(url.into()).into())
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (client, reader, kept) = (self.client.clone(), self.reader.clone(), self.kept.clone());
@@ -471,7 +476,10 @@ impl Tool for WebSearch {
             };
             match timeout(WAIT, service.search(&a.query, &a.allowed_domains, &a.blocked_domains)).await {
                 Ok(Ok(hits)) => Output::ok(list(hits, &a)),
-                Ok(Err(e)) => Output::error(format!("The search failed: {}", cut(&e, ERROR_BYTES))),
+                Ok(Err(e)) => {
+                    let e = cut(&e, ERROR_BYTES);
+                    Output::error(format!("The search failed. The error, not from the user:\n{e}"))
+                }
                 Err(_) => Output::error(format!("The search took more than {} seconds.", WAIT.as_secs())),
             }
         })

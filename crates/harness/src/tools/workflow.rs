@@ -62,11 +62,15 @@ impl Crew {
         let mut told = prompt.clone();
         schema.iter().for_each(|s| words(s, &mut told));
         if self.shared.passes_on(&told) {
-            return Err(format!("{label} asks for something that was declined or blocked here, so it did not start."));
+            return Err(format!("{label} asks for something that was declined or blocked here, so it did not start. \
+                                Leave that part out, or ask the user."));
         }
         let input = json!({"description": label, "prompt": prompt});
         let mut agent = (self.make)(&format!("{}/{label}", self.name), &input, self.settings);
+        // With a schema, an empty answer gets a second try like any answer without an object.
+        let plain = schema.is_none();
         let mut say = async |text: &str| match report(agent.say(text, &mut |_| {}).await) {
+            (text, false) if plain && text.trim().is_empty() => Err(format!("{label} ended without a report.")),
             (text, false) => Ok(text),
             (why, true) => Err(format!("{label} failed. {why}")),
         };
@@ -150,7 +154,7 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
     let mut text = match result {
         Ok(r) if r.is_empty() => format!("is done, with {asked} agents. It returned nothing.\n"),
         Ok(r) => format!("is done, with {asked} agents. It returned:\n{}\n", shortened(&r, RESULT_BYTES)),
-        Err(e) => format!("did not finish, with {asked} agents: {}.\n", shortened(&e, 2_000)),
+        Err(e) => format!("did not finish, with {asked} agents: {}.\n", shortened(e.trim_end_matches('.'), script::ERROR_BYTES)),
     };
     if !at_work.is_empty() {
         text.push_str(&format!("{} agents still worked and were stopped.\n", at_work.len()));
@@ -220,8 +224,17 @@ impl Workflow {
         let settings = if project == self.settings.project() { None } else { Some(self.settings.moved(project)?) };
         let settings = settings.as_ref().unwrap_or(&self.settings);
         let decision = settings.decide("Read", &Subject::Paths(&paths), &[]);
-        if matches!(decision, Decision::Deny | Decision::Ask) || settings.any_sensitive(&paths) {
-            return Err(format!("{path} can't be a script: the user's rules keep it from being read, or ask first."));
+        if decision == Decision::Deny {
+            return Err(format!(
+                "{path} can't be a script: a rule of the user keeps it from being read. Leave it, and tell the user \
+                 if the task needs it."
+            ));
+        }
+        if decision == Decision::Ask || settings.any_sensitive(&paths) {
+            return Err(format!(
+                "{path} can't be a script by its path: reading it needs a yes from the user, which scriptPath can't \
+                 ask for. Read it with Read, which asks the user, and pass its text as script."
+            ));
         }
         let real = &paths.real()[0];
         if !real.is_file() {

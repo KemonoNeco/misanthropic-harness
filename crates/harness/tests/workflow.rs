@@ -425,6 +425,11 @@ async fn a_script_file_must_be_one_that_may_be_read() {
     s.go().await;
     let errors: Vec<_> = s.results()[2..].iter().map(|r| r.error).collect();
     assert_eq!(errors, [true, true, true, false], "{:?}", s.results());
+    let r = s.results();
+    assert!(r[2].text.contains("tell the user") && !r[2].text.contains("Read it"), "{}", r[2].text);
+    for asks in &r[3..5] {
+        assert!(asks.text.contains("Read it with Read") && asks.text.contains("as script"), "{}", asks.text);
+    }
     assert!(s.outcome().await.contains("from a file"));
     assert_eq!(s.user.count(), 1);
 }
@@ -501,6 +506,7 @@ async fn what_each_agent_is_told_is_checked_too() {
     s.go().await;
     let note = s.outcome().await;
     assert_eq!(note.matches("declined or blocked").count(), 2, "{note}");
+    assert_eq!(note.matches("Leave that part out, or ask the user.").count(), 2, "{note}");
     assert!(!note.contains("<Run") && !note.contains("<Do it"), "{note}");
 }
 
@@ -626,6 +632,37 @@ async fn an_agent_that_fails_is_an_error_in_the_script() {
     });
     let note = run("return await agent('x')", None, agents).await;
     assert!(note.contains("did not finish") && note.contains("policy") && note.contains("even reworded"), "{note}");
+    assert!(!note.contains(".."), "one period at the end of a sentence: {note}");
+}
+
+/// In parallel and pipeline the log is the only place that shows a failure.
+#[tokio::test]
+async fn the_log_tells_all_of_why_an_agent_failed() {
+    for body in [
+        "return await parallel([() => agent('x', {label: 'review src/main.rs'})])",
+        "return await pipeline(['x'], x => agent(x, {label: 'review src/main.rs'}))",
+    ] {
+        let agents: Agents = Box::new(|_| {
+            let stop = Stop::Refused("a long reason ".repeat(40));
+            Box::pin(async move { Ok(Reply { stop, ..Reply::default() }) })
+        });
+        let note = run(body, None, agents).await;
+        assert!(note.contains("do the rest of the task") && !note.contains("left out"), "{note}");
+    }
+}
+
+#[tokio::test]
+async fn an_agent_that_ends_without_a_report_has_failed() {
+    for said in ["", " \n "] {
+        let body = "return await parallel([() => agent('x')])";
+        let note = run(body, None, at_once(move |_| said.into())).await;
+        assert!(note.contains("[null]") && note.contains("agent 1 ended without a report"), "{note}");
+        let note = run("return await agent('x')", None, at_once(move |_| said.into())).await;
+        assert!(note.contains("did not finish") && note.contains("ended without a report"), "{note}");
+        // With a schema it gets its second try, and then there is no object.
+        let note = run("return await agent('x', {schema: {type: 'object'}})", None, at_once(move |_| said.into())).await;
+        assert!(note.contains("is done") && note.contains("null"), "{note}");
+    }
 }
 
 #[tokio::test]
@@ -778,7 +815,7 @@ async fn long_results_and_logs_are_cut_and_say_so() {
 async fn at_most_200_agents_work_in_one_script() {
     let body = "let n = 0; try { for (;;) { await agent('x'); n++ } } catch (e) { return n + ': ' + e.message }";
     let note = run(body, None, echo()).await;
-    assert!(note.contains("200: "), "{note}");
+    assert!(note.contains("200: ") && note.contains("Give each agent more of the work"), "{note}");
 }
 
 /// Counts agents at work, and up when one goes away.

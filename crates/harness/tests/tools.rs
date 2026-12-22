@@ -594,3 +594,110 @@ async fn a_file_with_unix_line_ends_keeps_them() {
     assert!(!r.call("Edit", c).await.unwrap().error);
     assert_eq!(r.text("a.txt"), "c\nd\n");
 }
+
+/// `use a` to `use d` on lines 1 to 4, a function on line 5 and `use e` on line 6.
+const USES: &str = "use a;\nuse b;\nuse c;\nuse d;\nfn x() {}\nuse e;\n";
+
+#[tokio::test]
+async fn grep_counts_every_match_of_a_block_in_multiline_mode() {
+    let mut r = Rig::new();
+    r.put("a.rs", USES);
+    r.put("b.rs", "use f; use g;\n");
+    for (path, count) in [("a.rs", "a.rs:5\n"), ("b.rs", "b.rs:2\n")] {
+        let c = json!({"pattern": "use\\s+\\w+;", "multiline": true, "output_mode": "count", "path": path});
+        assert_eq!(search(&mut r, "Grep", c).await.text, count);
+    }
+}
+
+#[tokio::test]
+async fn grep_pages_multiline_matches_and_keeps_a_block_whole() {
+    let mut r = Rig::new();
+    r.put("a.rs", USES);
+    let page = |offset: usize, limit: usize| {
+        json!({"pattern": "use\\s+\\w+;", "multiline": true, "output_mode": "content", "path": "a.rs",
+               "offset": offset, "head_limit": limit})
+    };
+    let block = "a.rs:1:use a;\na.rs:2:use b;\na.rs:3:use c;\na.rs:4:use d;\n";
+    let stopped = "[Stopped at the limit. There may be more matches.]\n";
+    // The block is not split, and what follows it is left for later.
+    assert_eq!(search(&mut r, "Grep", page(0, 2)).await.text, format!("{block}{stopped}"));
+    assert_eq!(search(&mut r, "Grep", page(1, 2)).await.text, format!("{block}{stopped}"));
+    assert_eq!(search(&mut r, "Grep", page(4, 2)).await.text, "a.rs:6:use e;\n");
+    assert_eq!(search(&mut r, "Grep", page(5, 2)).await.text, "[No results after offset 5.]\n");
+}
+
+#[tokio::test]
+async fn grep_takes_several_globs_and_globs_that_leave_out() {
+    let mut r = Rig::new();
+    for name in ["src/a.rs", "lib/b.rs", "y.js", "z.min.js"] {
+        r.put(name, "use\n");
+    }
+    for (glob, found) in [
+        ("!*.min.js", vec!["lib/b.rs", "src/a.rs", "y.js"]),
+        ("*.js,*.rs", vec!["lib/b.rs", "src/a.rs", "y.js", "z.min.js"]),
+        ("*.js *.rs", vec!["lib/b.rs", "src/a.rs", "y.js", "z.min.js"]),
+        ("*.js, !*.min.js", vec!["y.js"]),
+        ("*.{js,rs} !lib", vec!["src/a.rs", "y.js", "z.min.js"]),
+        ("!src/** !lib/", vec!["y.js", "z.min.js"]),
+    ] {
+        let out = search(&mut r, "Grep", json!({"pattern": "use", "glob": glob})).await.text;
+        let mut files: Vec<_> = out.lines().collect();
+        files.sort();
+        assert_eq!(files, found, "{glob}");
+    }
+    let out = search(&mut r, "Glob", json!({"pattern": "!*.js"})).await.text;
+    assert!(out.contains("a.rs") && out.contains("b.rs") && !out.contains(".js"), "{out}");
+}
+
+#[tokio::test]
+async fn searches_say_how_much_they_left_out() {
+    let mut r = Rig::with(|s| s.deny("Grep(secret/**)").unwrap());
+    r.put("open.txt", "x\n");
+    let glob = json!({"pattern": "*.none"});
+    let grep = json!({"pattern": "PORT_NUMBER"});
+    assert_eq!(search(&mut r, "Grep", grep.clone()).await.text, "No matches found.\n");
+    r.put(".env", "PORT_NUMBER=1\n");
+    let one = "[1 file or folder left out: it holds credentials, or the user's rules close it. \
+               Reading it by its path may ask the user.]\n";
+    assert_eq!(search(&mut r, "Glob", glob.clone()).await.text, format!("No files found.\n{one}"));
+    assert_eq!(search(&mut r, "Grep", grep.clone()).await.text, format!("No matches found.\n{one}"));
+    // A folder that is left out counts once, and its name is not given.
+    r.put(".ssh/a", "x\n");
+    r.put(".ssh/b", "x\n");
+    for (tool, input) in [("Glob", glob), ("Grep", grep)] {
+        let out = search(&mut r, tool, input).await.text;
+        assert!(out.contains("[2 files or folders left out") && !out.contains("env") && !out.contains("ssh"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_shows_no_context_of_matches_it_does_not_show() {
+    let mut r = Rig::new();
+    let text: String = (1..=4).map(|i| format!("b{i}\nhit{i}\na{i}\n")).collect();
+    r.put("c.txt", &text);
+    let page = |context: usize, offset: usize| {
+        json!({"pattern": "hit", "path": "c.txt", "output_mode": "content", "context": context,
+               "offset": offset, "head_limit": 1})
+    };
+    let stopped = "[Stopped at the limit. There may be more matches.]\n";
+    let second = "c.txt-4-b2\nc.txt:5:hit2\nc.txt-6-a2\n";
+    assert_eq!(search(&mut r, "Grep", page(1, 1)).await.text, format!("{second}{stopped}"));
+    // With more context, lines that a match left out shares with the shown one stay.
+    let wide = "c.txt-3-a1\nc.txt-4-b2\nc.txt:5:hit2\nc.txt-6-a2\nc.txt-7-b3\n";
+    assert_eq!(search(&mut r, "Grep", page(2, 1)).await.text, format!("{wide}{stopped}"));
+}
+
+#[tokio::test]
+async fn null_stands_for_an_argument_that_is_not_given() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "use\n");
+    let c = json!({"pattern": "use", "path": null, "glob": null, "output_mode": null, "-i": null, "context": null,
+                   "multiline": null, "head_limit": null, "offset": null});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.txt\n");
+    r.read("a.txt").await;
+    let c = json!({"file_path": p, "old_string": "use", "new_string": "used", "replace_all": null});
+    assert!(!r.call("Edit", c).await.unwrap().error);
+    // A needed argument that is null is missing.
+    let e = r.call("Grep", json!({"pattern": null})).await.unwrap_err();
+    assert!(e.message.contains("missing field `pattern`"), "{}", e.message);
+}
