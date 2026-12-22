@@ -1,0 +1,21 @@
+spec/COVERAGE.md
+  s_d0817f5cec9965::t_807381c36eaef6 12-13
+spec/NEXT_PHASE.md
+  s_d0817f5cec9965::t_f29fcfd2adb29d 1-482
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f50637f9ba52efecaca1d319d3c2b424003a3549",
+  "prompts": {},
+  "sessions": {
+    "s_d0817f5cec9965": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bc5c4deb-98ee-4400-9bb6-bc8a86b80472",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
