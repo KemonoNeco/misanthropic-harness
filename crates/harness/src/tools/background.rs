@@ -1,0 +1,441 @@
+//! Commands that work while the agent does something else.
+
+use super::jobs::{Jobs, Notices};
+use super::shell::{exit_code, Process, Program, Shell};
+use super::*;
+use crate::settings::display;
+use serde::Deserialize;
+use serde_json::json;
+use std::fs::File;
+use std::io::{self, Write};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{ChildStderr, ChildStdout};
+use tokio::time::Instant;
+
+/// The largest output file.
+const FILE_BYTES: usize = 50_000_000;
+/// How much of the end of an output goes into a notice.
+const TAIL_BYTES: usize = 2000;
+/// How long a task is called in lists and notices.
+const NAME_BYTES: usize = 100;
+
+const WATCH_MS: u64 = 300_000;
+/// Lines that a monitor prints within this time go into one notice.
+const TOGETHER: Duration = Duration::from_millis(200);
+const LINE_BYTES: usize = 1000;
+const NOTICE_BYTES: usize = 4000;
+/// A monitor that prints more bytes, or needs more notices, within a minute is stopped.
+const MINUTE_BYTES: usize = 30_000;
+const MINUTE_NOTICES: u32 = 60;
+
+/// Bash, PowerShell and Monitor as the main agent gets them, as far as this computer has them.
+pub fn shells(jobs: Arc<Jobs>, notices: Notices) -> Vec<Arc<dyn Tool>> {
+    let folder = Folder::default();
+    let connect = |s: Shell| Arc::new(s.in_background(jobs.clone(), notices.clone(), folder.clone())) as Arc<dyn Tool>;
+    let mut all: Vec<_> = [Shell::bash(), Shell::powershell()].into_iter().flatten().map(connect).collect();
+    all.extend(Monitor::new(jobs, notices).map(|m| Arc::new(m) as Arc<dyn Tool>));
+    all
+}
+
+/// Where output files go: a temporary folder for this session only. It is made when it is first needed, and removed
+/// when the session and its commands have ended.
+#[derive(Clone, Default)]
+pub struct Folder(Arc<Mutex<Option<TempDir>>>);
+
+impl Folder {
+    fn file(&self, id: u64) -> io::Result<(PathBuf, File)> {
+        let mut dir = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // A clean-up of temporary files may have removed it in a long session.
+        if dir.as_ref().is_none_or(|d| !d.path().is_dir()) {
+            let mut new = tempfile::Builder::new();
+            new.prefix("misan-").rand_bytes(20);
+            // On Windows, the temporary folder already belongs to the user alone.
+            #[cfg(unix)]
+            new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+            *dir = Some(new.tempdir()?);
+        }
+        let path = dir.as_ref().ok_or(io::ErrorKind::NotFound)?.path().join(format!("{id}.txt"));
+        let file = File::create_new(&path)?;
+        Ok((path, file))
+    }
+}
+
+/// The connection that lets a shell work in the background.
+#[derive(Clone)]
+pub(super) struct Background {
+    jobs: Arc<Jobs>,
+    notices: Notices,
+    folder: Folder,
+}
+
+impl Background {
+    pub(super) fn new(jobs: Arc<Jobs>, notices: Notices, folder: Folder) -> Background {
+        Background { jobs, notices, folder }
+    }
+
+    pub(super) async fn run(self, program: &Program, command: &str, what: &str, project: &Path) -> Output {
+        let Background { jobs, notices, folder } = self;
+        let (id, place) = (jobs.number(), folder.clone());
+        let (path, file) = match tokio::task::spawn_blocking(move || place.file(id)).await {
+            Ok(Ok(made)) => made,
+            Ok(Err(e)) => return Output::error(format!("Did not start: no file for the output could be made: {e}.")),
+            Err(_) => return Output::error("Did not start: no file for the output could be made."),
+        };
+        let mut process = match program.start(command, project) {
+            Ok(p) => p,
+            Err(e) => return Output::error(e),
+        };
+        let (path, what) = (display(&path), name(what));
+        let text = format!(
+            "Task {id} works in the background. Its output goes to {path}. A notice will tell when it ends, so don't wait \
+             for it."
+        );
+        jobs.start(id, what.clone(), async move {
+            let _folder = folder;
+            let mut log = Log { file: Some(file), size: 0, tail: String::new(), lost: String::new() };
+            let mut said = Said::by(&mut process);
+            while let Some((_, text)) = said.next().await {
+                log.add(text).await;
+            }
+            let end = end(&mut process).await;
+            drop(process);
+            let Log { tail, lost, .. } = log;
+            let tail = after("The end of its output", &tail);
+            notices.send(format!("Task {id} ({what}) {end}. Its output is in {path}.{lost}{tail}"));
+        });
+        Output { started: vec![id], ..Output::ok(text) }
+    }
+}
+
+/// A short name for a task, on one line.
+fn name(text: &str) -> String {
+    cut(text.trim().lines().next().unwrap_or(""), NAME_BYTES).into()
+}
+
+/// Text under a heading, or nothing if there is none.
+fn after(heading: &str, text: &str) -> String {
+    match text.trim_end() {
+        "" => String::new(),
+        t => format!("\n{heading}:\n{t}"),
+    }
+}
+
+/// Waits for a command and everything it started, and says how it ended.
+async fn end(process: &mut Process) -> String {
+    match process.0.wait().await {
+        Ok(s) => format!("ended with exit code {}", exit_code(s)),
+        Err(e) => format!("was lost track of ({e})"),
+    }
+}
+
+fn keep_end(tail: &mut String, text: &str) {
+    tail.push_str(text);
+    tail.drain(..tail.ceil_char_boundary(tail.len().saturating_sub(TAIL_BYTES)));
+}
+
+/// An output file with a largest size. The command goes on when the file is full.
+struct Log {
+    /// Gone once nothing more can be written.
+    file: Option<File>,
+    size: usize,
+    tail: String,
+    /// Says why the file is not complete.
+    lost: String,
+}
+
+impl Log {
+    async fn add(&mut self, mut text: String) {
+        keep_end(&mut self.tail, &text);
+        let Some(mut file) = self.file.take() else { return };
+        let full = text.len() > FILE_BYTES - self.size;
+        if full {
+            text.truncate(cut(&text, FILE_BYTES - self.size).len());
+            text += "\n[This file is full at 50 MB. The rest of the output is left out.]\n";
+            self.lost = " That file is full at 50 MB, so the rest was left out.".into();
+        }
+        self.size += text.len();
+        let written = tokio::task::spawn_blocking(move || file.write_all(text.as_bytes()).map(|()| file)).await;
+        match written.map_err(io::Error::other).flatten() {
+            Ok(file) if !full => self.file = Some(file),
+            Ok(_) => {}
+            Err(e) => self.lost = format!(" The rest of it could not be written there: {e}."),
+        }
+    }
+}
+
+enum Stream {
+    Out,
+    Err,
+}
+
+/// What a command writes, as it comes.
+struct Said {
+    out: Text<ChildStdout>,
+    err: Text<ChildStderr>,
+}
+
+impl Said {
+    fn by(process: &mut Process) -> Said {
+        Said { out: Text::from(process.0.stdout().take()), err: Text::from(process.0.stderr().take()) }
+    }
+
+    /// `None` when nothing holds either stream any more. Nothing is lost when this is dropped while it waits.
+    async fn next(&mut self) -> Option<(Stream, String)> {
+        tokio::select! {
+            Some(t) = self.out.next() => Some((Stream::Out, t)),
+            Some(t) = self.err.next() => Some((Stream::Err, t)),
+            else => None,
+        }
+    }
+}
+
+/// Turns a stream into text without breaking a character that arrives in two pieces.
+struct Text<R> {
+    from: Option<R>,
+    buf: Vec<u8>,
+    rest: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> Text<R> {
+    fn from(from: Option<R>) -> Text<R> {
+        Text { from, buf: vec![0; 16 * 1024], rest: vec![] }
+    }
+
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            let n = self.from.as_mut()?.read(&mut self.buf).await.unwrap_or(0);
+            self.rest.extend_from_slice(&self.buf[..n]);
+            let whole = if n == 0 { self.rest.len() } else { self.rest.len() - unfinished(&self.rest) };
+            if n == 0 {
+                self.from = None;
+            }
+            if whole > 0 {
+                let text = String::from_utf8_lossy(&self.rest[..whole]).into_owned();
+                self.rest.drain(..whole);
+                return Some(text);
+            }
+        }
+    }
+}
+
+/// The number of bytes at the end that begin a character without finishing it.
+pub(super) fn unfinished(bytes: &[u8]) -> usize {
+    let begins = |n: &usize| {
+        let end = &bytes[bytes.len() - n..];
+        std::str::from_utf8(end).is_err_and(|e| e.valid_up_to() == 0 && e.error_len().is_none())
+    };
+    (1..=bytes.len().min(3)).find(begins).unwrap_or(0)
+}
+
+/// Runs a command and tells the agent each line it prints.
+pub struct Monitor {
+    spec: Spec,
+    program: Program,
+    jobs: Arc<Jobs>,
+    notices: Notices,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchArgs {
+    command: String,
+    description: String,
+    timeout_ms: Option<u64>,
+    #[serde(default)]
+    persistent: bool,
+}
+
+impl WatchArgs {
+    fn limit(&self) -> Option<u64> {
+        (!self.persistent).then(|| self.timeout_ms.unwrap_or(WATCH_MS))
+    }
+}
+
+impl Monitor {
+    /// `None` when there is no Bash.
+    pub fn new(jobs: Arc<Jobs>, notices: Notices) -> Option<Monitor> {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "description": {"type": "string", "description": "What you watch for, in a few words"},
+                "timeout_ms": {"type": "integer", "description": "1000 to 3600000. Default: 300000"},
+                "persistent": {"type": "boolean", "description": "No time limit"}
+            },
+            "required": ["command", "description"],
+            "additionalProperties": false
+        });
+        let text = "Runs a Bash command in the background and sends you each line it prints as a notice, such as errors in a \
+                    log or changes of a state. Print only what matters, and use grep --line-buffered in pipes. Error \
+                    output does not count; add 2>&1 if it should. To hear only that a command ended, run it with Bash in \
+                    the background.";
+        Some(Monitor { spec: Spec::new("Monitor", text, schema), program: Program::bash()?, jobs, notices })
+    }
+}
+
+impl Tool for Monitor {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let a: WatchArgs = args("Monitor", input)?;
+        if a.command.trim().is_empty() {
+            return Err("command is empty.".into());
+        }
+        Ok(Plan { stream_timeout_ms: a.limit(), ..Access::Shell(a.command).into() })
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let (program, jobs, notices) = (self.program.clone(), self.jobs.clone(), self.notices.clone());
+        Box::pin(async move {
+            let Ok(a) = args::<WatchArgs>("Monitor", job.input()) else { return Output::error("Wrong arguments.") };
+            let mut process = match program.start(&a.command, job.settings().project()) {
+                Ok(p) => p,
+                Err(e) => return Output::error(e),
+            };
+            let (id, limit, what) = (jobs.number(), a.limit(), name(&a.description));
+            jobs.start(id, what.clone(), async move {
+                let (mut lines, mut errors) = (Lines::default(), String::new());
+                let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{text}"));
+                let watch = watch(&mut process, &mut lines, &mut errors, send);
+                let end = match limit {
+                    Some(ms) => tokio::time::timeout(Duration::from_millis(ms), watch)
+                        .await
+                        .unwrap_or_else(|_| format!("was stopped at its time limit of {ms} ms")),
+                    None => watch.await,
+                };
+                drop(process);
+                lines.end_line();
+                let (last, errors) = (after("Its last lines", &lines.take()), after("The end of its error output", &errors));
+                notices.send(format!("Monitor {id} ({what}) {end}.{last}{errors}"));
+            });
+            let text = format!("Monitor {id} is on. Each line it prints comes as a notice. TaskStop stops it.");
+            Output { started: vec![id], ..Output::ok(text) }
+        })
+    }
+}
+
+/// Sends lines until the command ends or prints far too much, and says which it was.
+async fn watch(process: &mut Process, lines: &mut Lines, errors: &mut String, send: impl Fn(String)) -> String {
+    let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
+    let mut said = Said::by(process);
+    let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
+    let mut due = None;
+    loop {
+        let next = async {
+            match said.next().await {
+                Some(s) => Ok(s),
+                None => Err(end(process).await),
+            }
+        };
+        let is_too_much = tokio::select! {
+            s = next => match s {
+                Ok((Stream::Out, text)) => {
+                    lines.add(&text);
+                    if due.is_none() && !lines.text.is_empty() {
+                        due = Some(Instant::now() + TOGETHER);
+                    }
+                    minute.adds(Instant::now(), 0, text.len())
+                }
+                Ok((Stream::Err, text)) => {
+                    keep_end(errors, &text);
+                    false
+                }
+                Err(end) => return end,
+            },
+            () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
+                due = None;
+                send(lines.take());
+                minute.adds(Instant::now(), 1, 0)
+            }
+        };
+        if is_too_much {
+            return too_much.into();
+        }
+    }
+}
+
+/// Lines that wait to be sent.
+#[derive(Default)]
+struct Lines {
+    text: String,
+    left_out: usize,
+    /// A line whose end did not come yet.
+    part: String,
+    part_is_cut: bool,
+}
+
+impl Lines {
+    fn add(&mut self, text: &str) {
+        for piece in text.split_inclusive('\n') {
+            let line = piece.strip_suffix('\n').unwrap_or(piece);
+            if !self.part_is_cut {
+                let fits = cut(line, LINE_BYTES - self.part.len());
+                self.part += fits;
+                self.part_is_cut = fits.len() < line.len();
+            }
+            if line.len() < piece.len() {
+                self.end_line();
+            }
+        }
+    }
+
+    fn end_line(&mut self) {
+        let (line, is_cut) = (std::mem::take(&mut self.part), std::mem::take(&mut self.part_is_cut));
+        let line = line.trim_end();
+        if line.is_empty() {
+            return;
+        }
+        if self.left_out > 0 || self.text.len() + line.len() > NOTICE_BYTES {
+            self.left_out += 1;
+            return;
+        }
+        self.text += line;
+        self.text += if is_cut { " [line cut]\n" } else { "\n" };
+    }
+
+    fn take(&mut self) -> String {
+        let mut text = std::mem::take(&mut self.text);
+        match std::mem::take(&mut self.left_out) {
+            0 => {}
+            n => text += &format!("[{n} more lines left out]"),
+        }
+        text
+    }
+}
+
+/// What a monitor did in the current minute.
+struct Minute {
+    since: Instant,
+    notices: u32,
+    bytes: usize,
+}
+
+impl Minute {
+    /// Says whether it is too much now.
+    fn adds(&mut self, now: Instant, notices: u32, bytes: usize) -> bool {
+        if now - self.since >= Duration::from_secs(60) {
+            *self = Minute { since: now, notices: 0, bytes: 0 };
+        }
+        self.notices += notices;
+        self.bytes += bytes;
+        self.notices > MINUTE_NOTICES || self.bytes > MINUTE_BYTES
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_monitor_may_send_so_much_in_each_minute() {
+        let start = Instant::now();
+        let mut m = Minute { since: start, notices: 0, bytes: 0 };
+        let at = |s| start + Duration::from_secs(s);
+        assert!((0..MINUTE_NOTICES).all(|_| !m.adds(at(1), 1, 10)));
+        assert!(m.adds(at(59), 1, 10));
+        assert!(!m.adds(at(61), 1, 10), "a new minute");
+        assert!(m.adds(at(62), 0, MINUTE_BYTES));
+    }
+}

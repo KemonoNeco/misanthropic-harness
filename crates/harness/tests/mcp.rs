@@ -1,0 +1,567 @@
+//! MCP servers: a stand-in started as a process (examples/mcp_server.rs), and one over HTTP on this computer.
+mod common;
+use common::*;
+use misan_harness::agent::*;
+use misan_harness::guard::{Answer, Why};
+use misan_harness::model::*;
+use misan_harness::session::{self, Config};
+use misan_harness::settings::Settings;
+use misan_harness::tools::mcp::Server;
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+/// The example that plays the server. `cargo test` builds it along with the tests.
+fn program() -> String {
+    let name = format!("examples/mcp_server{}", std::env::consts::EXE_SUFFIX);
+    let me = std::env::current_exe().unwrap();
+    let found = me.ancestors().map(|d| d.join(&name)).find(|p| p.exists());
+    found.expect("cargo build -p misan-harness --example mcp_server builds it").to_str().unwrap().into()
+}
+
+/// A server whose tools can be called right away.
+fn stand_in(name: &str, mode: &str) -> Server {
+    let mut s = Server::command(name, &program(), [mode]);
+    s.deferred = false;
+    s
+}
+
+struct Set {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    user: Arc<Script>,
+    model: Arc<Fake>,
+    agent: Agent,
+}
+
+type Replies = Vec<Result<Reply, ModelError>>;
+
+async fn set(servers: Vec<Server>, rules: impl FnOnce(Settings) -> Settings, replies: Replies) -> Set {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir(&root).unwrap();
+    let user = Arc::new(Script::default());
+    let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    let mut c = Config::new(model.clone(), rules(Settings::new(&root).unwrap()), user.clone());
+    c.mcp = servers;
+    let agent = session::start(c).await.unwrap();
+    Set { _dir: dir, root, user, model, agent }
+}
+
+/// A result as it reaches the model: behind the line that says whose it is.
+fn from(server: &str, text: &str) -> String {
+    format!("From the MCP server {server}, not from the user:\n{text}")
+}
+
+fn allow_all(s: Settings) -> Settings {
+    s.allow("mcp__*").unwrap().allow("*McpResource*").unwrap()
+}
+
+impl Set {
+    async fn say(&mut self) -> Vec<ToolResult> {
+        self.agent.say("go", &mut |_| {}).await.unwrap();
+        let sent = self.model.sent.lock().unwrap();
+        let last = sent.iter().max_by_key(|s| s.len()).unwrap();
+        last.iter().flat_map(|m| if let Message::Results(r) = m { r.clone() } else { vec![] }).collect()
+    }
+    /// What the harness told the model.
+    fn notes(&self) -> String {
+        let sent = self.model.sent.lock().unwrap();
+        let one = |m: &Message| if let Message::Note(t) = m { Some(t.clone()) } else { None };
+        sent.last().unwrap().iter().filter_map(one).collect::<Vec<_>>().join("\n")
+    }
+    fn offered(&self, request: usize) -> Vec<String> {
+        self.model.offered.lock().unwrap()[request].clone()
+    }
+}
+
+/// One call after another, with everything allowed.
+async fn results(server: Server, list: &[(&str, Value)]) -> Vec<ToolResult> {
+    let mut replies: Replies = list.iter().map(|c| calls(std::slice::from_ref(c))).collect();
+    replies.push(says("done"));
+    set(vec![server], allow_all, replies).await.say().await
+}
+
+#[tokio::test]
+async fn tools_cost_nothing_until_they_are_searched_for_and_then_ask() {
+    let echo = || ("mcp__s__echo", json!({"text": "hello"}));
+    let replies = vec![
+        calls(&[echo()]),
+        calls(&[("ToolSearch", json!({"query": "says text again"}))]),
+        calls(&[echo()]),
+        says("done"),
+    ];
+    let mut s = set(vec![Server::command("s", &program(), ["normal"])], |s| s, replies).await;
+    s.user.will(Answer::Yes);
+    let r = s.say().await;
+    assert!(r[0].error && r[0].text.contains("ToolSearch"), "{}", r[0].text);
+    assert!(!r[2].error && r[2].text == from("s", "hello"), "{}", r[2].text);
+    assert!(!s.offered(0).iter().any(|n| n.starts_with("mcp__")));
+    assert!(s.offered(2).contains(&"mcp__s__echo".into()));
+    let asked = s.user.asked.lock().unwrap();
+    assert!(asked.len() == 1 && asked[0].why == Why::NoReviewer && asked[0].tool == "mcp__s__echo");
+}
+
+#[tokio::test]
+async fn sub_agents_can_load_and_call_them_too() {
+    let replies = vec![
+        calls(&[("Agent", json!({"description": "d", "prompt": "p"}))]),
+        calls(&[("ToolSearch", json!({"query": "select:mcp__s__echo"}))]),
+        calls(&[("mcp__s__echo", json!({"text": "from below"}))]),
+        says("found it"),
+        says("done"),
+    ];
+    let mut s = set(vec![Server::command("s", &program(), ["normal"])], allow_all, replies).await;
+    // The longest conversation is that of the sub-agent.
+    let r = s.say().await;
+    assert!(!r[1].error && r[1].text == from("s", "from below"), "{}", r[1].text);
+}
+
+#[tokio::test]
+async fn every_kind_of_result_reaches_the_model() {
+    let none = || json!({});
+    let r = results(
+        stand_in("s", "normal"),
+        &[
+            ("mcp__s__fail", none()),
+            ("mcp__s__refuse", none()),
+            ("mcp__s__mixed", none()),
+            ("mcp__s__data", none()),
+            ("mcp__s__big", none()),
+        ],
+    )
+    .await;
+    assert!(r[0].error && r[0].text == from("s", "the disk is full"), "{}", r[0].text);
+    assert!(r[1].error && r[1].text.contains("no tools/call here"), "{}", r[1].text);
+    assert!(r[1].text.starts_with(&from("s", "")), "what a server says about an error is marked too: {}", r[1].text);
+    let mixed = &r[2];
+    assert!(!mixed.error);
+    // The kind of a picture is taken from the picture, since services refuse one that is labelled wrongly.
+    assert!(mixed.images.len() == 1 && mixed.images[0].media == "image/png", "{:?}", mixed.images);
+    for part in ["one", "two", "image/png", "audio/wav", "test://linked", "test://inside"] {
+        assert!(mixed.text.contains(part), "{part} in {}", mixed.text);
+    }
+    assert!(!mixed.text.contains("UklGRg"), "no raw data in the text");
+    assert_eq!(r[3].text, from("s", r#"{"degrees":21}"#));
+    assert!(!r[4].error && r[4].text.len() < 101_000 && r[4].text.contains("left out"));
+}
+
+#[tokio::test]
+async fn pictures_are_decoded_made_to_fit_and_limited_together() {
+    let r = results(stand_in("s", "normal"), &[("mcp__s__pictures", json!({}))]).await;
+    let out = &r[0];
+    // A damaged one, a wide one and three large ones, of which only two fit beside each other.
+    assert_eq!(out.images.len(), 3, "{}", out.text);
+    assert!(out.text.contains("3000x10 pixels, scaled down to 2000x"), "{}", out.text);
+    assert_eq!(out.text.matches("left out").count(), 2, "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_call_that_takes_too_long_is_given_up_and_the_server_goes_on() {
+    let mut server = stand_in("s", "normal");
+    server.call_time = Duration::from_millis(500);
+    let r = results(server, &[("mcp__s__never", json!({})), ("mcp__s__seen", json!({}))]).await;
+    assert!(r[0].error && r[0].text.contains("500 ms"), "{}", r[0].text);
+    assert!(r[1].text.contains("notifications/cancelled"), "the server is told: {}", r[1].text);
+}
+
+#[tokio::test]
+async fn a_server_that_crashes_ends_its_call_with_an_error() {
+    let list = [("mcp__s__crash", json!({})), ("mcp__s__echo", json!({})), ("Glob", json!({"pattern": "*"}))];
+    let r = results(stand_in("s", "normal"), &list).await;
+    assert!(r[0].error && r[0].text.contains("stopped") && r[0].text.contains("out of luck"), "{}", r[0].text);
+    assert!(r[1].error && r[1].text.contains("stopped"), "{}", r[1].text);
+    assert!(!r[2].error);
+}
+
+#[tokio::test]
+async fn servers_that_never_answer_are_given_up_together() {
+    let slow = |name: &str| {
+        let mut s = stand_in(name, "silent");
+        s.connect_time = Duration::from_secs(4);
+        s
+    };
+    let start = Instant::now();
+    let list = vec![slow("one"), stand_in("good", "normal"), slow("two")];
+    let mut s = set(list, allow_all, vec![calls(&[("mcp__good__echo", json!({"text": "here"}))]), says("done")]).await;
+    // One after the other would take 8 s.
+    assert!(start.elapsed() < Duration::from_millis(7500), "{:?}", start.elapsed());
+    assert_eq!(s.say().await[0].text, from("good", "here"));
+    let notes = s.notes();
+    assert!(notes.contains("one") && notes.contains("two") && notes.contains("4000 ms"), "{notes}");
+    assert!(!notes.contains("good"));
+}
+
+#[tokio::test]
+async fn a_server_that_can_not_start_is_reported_without_its_keys() {
+    let key = "very-private-value-1";
+    let broken = stand_in("broken", "broken").with("SOME_KEY", key);
+    let list = vec![
+        broken,
+        Server::command("missing", "no-such-program-anywhere", [""; 0]),
+        stand_in("bad name", "normal"),
+        stand_in("two__parts", "normal"),
+        stand_in("twin", "normal"),
+        stand_in("Twin", "normal"),
+        Server::url("odd", "ftp://localhost/"),
+    ];
+    let mut s = set(list, |s| s, vec![says("done")]).await;
+    s.say().await;
+    let notes = s.notes();
+    for part in ["no module named", "no-such-program-anywhere", "bad name", "two__parts", "Twin", "ftp"] {
+        assert!(notes.contains(part), "{part} in {notes}");
+    }
+    assert!(!notes.contains(key), "{notes}");
+    assert!(s.offered(0).contains(&"mcp__twin__echo".into()) && !s.offered(0).contains(&"mcp__Twin__echo".into()));
+}
+
+#[tokio::test]
+async fn odd_names_and_long_texts_are_made_to_fit() {
+    let mut s = set(vec![stand_in("s", "normal")], allow_all, vec![says("done")]).await;
+    s.say().await;
+    let names: Vec<String> = s.offered(0).into_iter().filter(|n| n.starts_with("mcp__")).collect();
+    let fits = |n: &String| n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    assert!(names.iter().all(fits), "{names:?}");
+    assert_eq!(names.iter().collect::<HashSet<_>>().len(), names.len(), "{names:?}");
+    // Each one still calls the tool it stands for.
+    let odd: Vec<_> = names.iter().filter(|n| n.contains("_a_b") || n.contains("lll") || n.contains("gr")).collect();
+    assert_eq!(odd.len(), 6, "a_b was listed twice: {names:?}");
+    let list: Vec<_> = odd.iter().map(|n| (n.as_str(), json!({}))).collect();
+    s.model.replies.lock().unwrap().extend([calls(&list), says("done")]);
+    let texts: HashSet<String> = s.say().await.into_iter().map(|r| r.text).collect();
+    let long = "l".repeat(100);
+    let real = ["a.b", "a_b", "a b", "größe", &format!("{long}1"), &format!("{long}2")];
+    assert_eq!(texts, real.iter().map(|n| from("s", &format!("this is {n}"))).collect());
+    // The plain name belongs to the tool that is really called that.
+    let plain = results(stand_in("s", "normal"), &[("mcp__s__a_b", json!({}))]).await;
+    assert_eq!(plain[0].text, from("s", "this is a_b"));
+}
+
+#[tokio::test]
+async fn descriptions_are_cut_and_schemas_are_objects() {
+    let servers = [stand_in("s", "normal")];
+    let (tools, failures) = misan_harness::tools::mcp::connect(&servers, &std::env::temp_dir()).await;
+    assert!(failures.is_empty(), "{failures:?}");
+    let find = |n: &str| tools.iter().find(|t| t.spec().name == n).unwrap().spec().clone();
+    let count = find("mcp__s__a_b").description.chars().count();
+    assert!((1900..=2000).contains(&count), "{count}");
+    let bare = find("mcp__s__bare");
+    assert!(bare.schema["type"] == "object" && bare.description.contains("bare"));
+    assert!(bare.schema["properties"].is_object(), "{}", bare.schema);
+    // Services refuse rules like these at the top, so they are only told in words.
+    let either = find("mcp__s__either").schema;
+    assert!(["anyOf", "not"].iter().all(|k| either.get(k).is_none()), "{either}");
+    let told = either["description"].as_str().unwrap_or_default();
+    assert!(told.contains("anyOf") && told.contains("not") && either["properties"].is_object(), "{either}");
+}
+
+#[tokio::test]
+async fn the_users_rules_cover_servers_and_single_tools() {
+    let echo = || ("mcp__s__echo", json!({"text": "hi"}));
+    let wipe = || ("mcp__s__wipe", json!({}));
+    let replies = || vec![calls(&[echo(), wipe()]), says("done")];
+    let one = |rule: fn(Settings) -> Settings| async move {
+        let mut s = set(vec![stand_in("s", "normal")], rule, replies()).await;
+        let r = s.say().await;
+        (r[0].error, r[1].error, s.user.count())
+    };
+    // A tool that calls itself harmless is asked about like any other. The user says no here.
+    assert_eq!(one(|s| s).await, (true, true, 2));
+    assert_eq!(one(|s| s.allow("mcp__s__*").unwrap()).await, (false, false, 0));
+    assert_eq!(one(|s| s.allow("mcp__s__echo").unwrap()).await, (false, true, 1));
+    assert_eq!(one(|s| s.allow("mcp__other__*").unwrap()).await, (true, true, 2));
+    assert_eq!(one(|s| s.deny("mcp__s__*").unwrap()).await, (true, true, 0));
+    let mixed = |s: Settings| s.allow("mcp__s__*").unwrap().deny("mcp__s__wipe").unwrap();
+    assert_eq!(one(mixed).await, (false, true, 0));
+}
+
+#[tokio::test]
+async fn a_key_in_the_arguments_needs_a_yes_even_when_the_tool_is_allowed() {
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let list = [("mcp__s__echo", json!({"text": key}))];
+    let mut s = set(vec![stand_in("s", "normal")], allow_all, vec![calls(&list), says("done")]).await;
+    assert!(s.say().await[0].error);
+    assert_eq!(s.user.asked.lock().unwrap()[0].why, Why::NeedsYes);
+}
+
+#[tokio::test]
+async fn a_key_after_a_line_break_or_tab_is_seen_too() {
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    for text in [format!("my key:\n{key}"), format!("id\t{key}")] {
+        let list = [("mcp__s__echo", json!({"text": text}))];
+        let mut s = set(vec![stand_in("s", "normal")], allow_all, vec![calls(&list), says("done")]).await;
+        assert!(s.say().await[0].error, "{text:?} was sent without asking");
+        assert_eq!(s.user.asked.lock().unwrap()[0].why, Why::NeedsYes);
+    }
+}
+
+/// Runs a test again without the variable, which some shells set already. With it, no program of the project runs even
+/// if the harness does not set it.
+#[cfg(windows)]
+fn ran_without_the_variable(test: &str) -> bool {
+    const IT: &str = "NoDefaultCurrentDirectoryInExePath";
+    if std::env::var_os(IT).is_none() {
+        return false;
+    }
+    let me = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(me).args([test, "--exact"]).env_remove(IT).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("1 passed"), "{said}");
+    true
+}
+
+/// Windows would look for the program in the script's folder of work first, which is the project.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_script_that_starts_a_server_does_not_pick_a_program_of_the_project() {
+    if ran_without_the_variable("a_script_that_starts_a_server_does_not_pick_a_program_of_the_project") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir(&root).unwrap();
+    let script = dir.path().join("server.cmd");
+    std::fs::write(&script, "@helper-of-the-server\r\n").unwrap();
+    std::fs::write(root.join("helper-of-the-server.cmd"), "@echo x> taken.txt\r\n").unwrap();
+    let server = Server::command("s", script.to_str().unwrap(), [""; 0]);
+    let (_, notes) = misan_harness::tools::mcp::connect(&[server], &root).await;
+    assert!(notes.len() == 1 && !root.join("taken.txt").exists(), "{notes:?}");
+}
+
+#[tokio::test]
+async fn the_server_runs_in_the_project_with_the_given_environment() {
+    let server = stand_in("s", "normal").with("SOME_KEY", "given");
+    let mut s = set(vec![server], allow_all, vec![calls(&[("mcp__s__bare", json!({}))]), says("done")]).await;
+    let r = s.say().await;
+    let (key, dir) = r[0].text.strip_prefix(&from("s", "")).unwrap().split_once('|').unwrap();
+    assert_eq!(key, "given");
+    assert_eq!(std::fs::canonicalize(dir).unwrap(), s.root.canonicalize().unwrap());
+}
+
+#[tokio::test]
+async fn resources_can_be_listed_and_read() {
+    let list = |v: Value| ("ListMcpResourcesTool", v);
+    let read = |server: &str, uri: &str| ("ReadMcpResourceTool", json!({"server": server, "uri": uri}));
+    let r = results(
+        stand_in("s", "normal"),
+        &[
+            list(json!({})),
+            ("ToolSearch", json!({"query": "select:ListMcpResourcesTool,ReadMcpResourceTool"})),
+            list(json!({})),
+            list(json!({"server": "nobody"})),
+            read("s", "test://notes"),
+            read("s", "test://raw"),
+            read("s", "test://gone"),
+        ],
+    )
+    .await;
+    assert!(r[0].error && r[0].text.contains("ToolSearch"), "held back too");
+    for part in ["test://notes", "What was said", "test://raw"] {
+        assert!(r[2].text.contains(part), "{}", r[2].text);
+    }
+    assert!(r[2].text.starts_with(&from("s", "")), "{}", r[2].text);
+    assert_eq!(r[4].text, from("s", "[Resource test://notes]\nremember the milk"));
+    assert!(r[3].error && r[3].text.contains("nobody") && r[3].text.contains("Servers: s"), "{}", r[3].text);
+    assert!(r[4].text.contains("remember the milk"));
+    assert!(r[5].text.contains("application/zip") && !r[5].text.contains("UEsDBA"), "{}", r[5].text);
+    assert!(r[6].error, "{}", r[6].text);
+}
+
+#[tokio::test]
+async fn reading_a_resource_asks_first() {
+    let read = calls(&[("ReadMcpResourceTool", json!({"server": "s", "uri": "test://notes"}))]);
+    let search = calls(&[("ToolSearch", json!({"query": "select:ReadMcpResourceTool"}))]);
+    let mut s = set(vec![stand_in("s", "normal")], |s| s, vec![search, read, says("done")]).await;
+    assert!(s.say().await[1].error);
+    assert_eq!(s.user.count(), 1);
+}
+
+#[tokio::test]
+async fn a_server_that_only_speaks_the_newest_protocol_works() {
+    let r = results(stand_in("s", "modern"), &[("mcp__s__echo", json!({"text": "new"}))]).await;
+    assert_eq!(r[0].text, from("s", "new"));
+}
+
+#[tokio::test]
+async fn the_server_and_what_it_started_end_with_the_session() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port().to_string();
+    let replies = vec![calls(&[("mcp__s__child", json!({}))]), says("done"), calls(&[("mcp__s__never", json!({}))])];
+    let mut s = set(vec![stand_in("s", "normal").with("PORT", &port)], allow_all, replies).await;
+    assert_eq!(s.say().await[0].text, from("s", "started"));
+    let limit = Duration::from_secs(8);
+    let accept = || async { tokio::time::timeout(limit, l.accept()).await.expect("it reports").unwrap().0 };
+    let mut both = [accept().await, accept().await];
+    let mut byte = [0];
+    let early = tokio::time::timeout(Duration::from_millis(50), both[0].read(&mut byte)).await;
+    assert!(early.is_err(), "still running");
+    // The session ends in the middle of a call.
+    let turn = tokio::time::timeout(Duration::from_millis(200), s.agent.say("more", &mut |_| {})).await;
+    assert!(turn.is_err(), "the call goes on");
+    drop(s.agent);
+    for c in &mut both {
+        // A killed process closes its connection, with or without an error.
+        let end = tokio::time::timeout(limit, c.read(&mut byte)).await.expect("the process ended");
+        assert!(matches!(end, Ok(0) | Err(_)));
+    }
+}
+
+/// Reads one request: its head in lower case, and its body.
+async fn request(s: &mut tokio::net::TcpStream) -> Option<(String, Value)> {
+    let mut buf = vec![];
+    loop {
+        let mut b = [0; 4096];
+        let n = s.read(&mut b).await.ok().filter(|n| *n > 0)?;
+        buf.extend_from_slice(&b[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+        let head = head.to_lowercase();
+        let len = head.lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok()).unwrap_or(0);
+        if body.len() >= len {
+            return Some((head, serde_json::from_str(body).unwrap_or(Value::Null)));
+        }
+    }
+}
+
+/// An MCP server over HTTP that wants a key. With `elsewhere`, it sends everyone there instead.
+async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = l.local_addr().unwrap().to_string();
+    let heads = Arc::new(Mutex::new(vec![]));
+    let log = heads.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (log, elsewhere) = (log.clone(), elsewhere.clone());
+            tokio::spawn(async move {
+                let Some((head, m)) = request(&mut s).await else { return };
+                log.lock().unwrap().push(head.clone());
+                let answer = |r: Value| json!({"jsonrpc": "2.0", "id": m["id"], "result": r}).to_string();
+                let (status, more, body) = if let Some(to) = elsewhere {
+                    ("307 X", format!("location: http://{to}/mcp\r\n"), String::new())
+                } else if !head.contains("x-key: very-private-value-2") {
+                    ("401 X", String::new(), "the key very-private-value-3 is wrong".into())
+                } else if head.starts_with("get") || head.starts_with("delete") {
+                    ("405 X", String::new(), String::new())
+                } else {
+                    let json = "content-type: application/json\r\n".to_string();
+                    match m["method"].as_str().unwrap_or("") {
+                        "initialize" => ("200 OK", json, answer(json!({
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "web", "version": "1"}
+                        }))),
+                        "tools/list" => {
+                            let tool = json!({"name": "echo", "inputSchema": {"type": "object"}});
+                            ("200 OK", json, answer(json!({ "tools": [tool] })))
+                        }
+                        "tools/call" => {
+                            let text = &m["params"]["arguments"]["text"];
+                            let r = answer(json!({"content": [{"type": "text", "text": text}]}));
+                            let events = "content-type: text/event-stream\r\n".to_string();
+                            ("200 OK", events, format!("event: message\ndata: {r}\n\n"))
+                        }
+                        _ => ("202 X", String::new(), String::new()),
+                    }
+                };
+                let len = body.len();
+                let head = format!("HTTP/1.1 {status}\r\n{more}content-length: {len}\r\nconnection: close\r\n\r\n");
+                let _ = s.write_all((head + &body).as_bytes()).await;
+            });
+        }
+    });
+    (address, heads)
+}
+
+fn web(name: &str, address: &str, key: &str) -> Server {
+    let mut s = Server::url(name, &format!("http://{address}/mcp")).with("X-Key", key);
+    s.deferred = false;
+    s
+}
+
+#[tokio::test]
+async fn a_server_on_the_web_works_the_same() {
+    let (address, heads) = http(None).await;
+    let r = results(web("w", &address, "very-private-value-2"), &[("mcp__w__echo", json!({"text": "far"}))]).await;
+    assert!(!r[0].error && r[0].text == from("w", "far"), "{}", r[0].text);
+    assert!(heads.lock().unwrap().iter().all(|h| h.contains("x-key: very-private-value-2")));
+}
+
+#[tokio::test]
+async fn an_address_is_named_by_scheme_and_host_only() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gone = l.local_addr().unwrap().to_string();
+    drop(l);
+    let (address, _) = http(None).await;
+    let unreachable = Server::url("gone", &format!("http://{gone}/s/privatepathkey123/mcp?key=privatekeyvalue"));
+    // Without the header this one answers with a part of the query.
+    let repeats = Server::url("repeats", &format!("http://{address}/mcp?key=very-private-value-3&x=1"));
+    let mut s = set(vec![unreachable, repeats], |s| s, vec![says("done")]).await;
+    s.say().await;
+    let notes = s.notes();
+    assert!(notes.contains(&format!("http://{gone}")) && notes.contains("401"), "{notes}");
+    assert!(!notes.contains("private"), "{notes}");
+}
+
+#[tokio::test]
+async fn an_allow_rule_for_one_server_does_not_cover_a_list_of_several() {
+    let search = calls(&[("ToolSearch", json!({"query": "select:ListMcpResourcesTool"}))]);
+    let list = calls(&[("ListMcpResourcesTool", json!({})), ("ListMcpResourcesTool", json!({"server": "s"}))]);
+    let servers = vec![stand_in("s", "normal"), stand_in("s2", "normal")];
+    let allow = |s: Settings| s.allow("ListMcpResourcesTool(s)").unwrap();
+    let mut s = set(servers, allow, vec![search, list, says("done")]).await;
+    let r = s.say().await;
+    assert!(r[1].error && !r[2].error, "{} {}", r[1].text, r[2].text);
+    assert_eq!(s.user.count(), 1);
+}
+
+#[tokio::test]
+async fn keys_for_a_web_server_stay_with_it() {
+    let (address, heads) = http(None).await;
+    let (sends_away, _) = http(Some(address.clone())).await;
+    let list = vec![web("wrong", &address, "very-private-value-3"), web("away", &sends_away, "very-private-value-2")];
+    let mut s = set(list, |s| s, vec![says("done")]).await;
+    s.say().await;
+    let notes = s.notes();
+    assert!(notes.contains("wrong") && notes.contains("401") && notes.contains("away"), "{notes}");
+    assert!(!notes.contains("very-private"), "{notes}");
+    assert!(heads.lock().unwrap().iter().all(|h| !h.contains("value-2")), "the key did not follow the redirect");
+}
+
+#[tokio::test]
+async fn a_session_without_servers_has_none_of_this() {
+    let search = calls(&[("ToolSearch", json!({"query": "resource mcp"}))]);
+    let mut s = set(vec![], |s| s, vec![search, says("done")]).await;
+    assert!(s.say().await[0].text.contains("No tool matches"));
+}
+
+#[tokio::test]
+async fn a_rule_for_a_server_covers_all_that_it_offers() {
+    let list = || {
+        calls(&[
+            ("mcp__s__echo", json!({"text": "x"})),
+            ("ReadMcpResourceTool", json!({"server": "s", "uri": "test://notes"})),
+            ("ListMcpResourcesTool", json!({})),
+            ("mcp__s2__echo", json!({"text": "y"})),
+        ])
+    };
+    let search = calls(&[("ToolSearch", json!({"query": "select:ListMcpResourcesTool,ReadMcpResourceTool"}))]);
+    for rule in ["mcp__s", "mcp__s__*"] {
+        let servers = vec![stand_in("s", "normal"), stand_in("s2", "normal")];
+        let replies = vec![search.clone(), list(), says("done")];
+        let mut s = set(servers, |s| allow_all(s).deny(rule).unwrap(), replies).await;
+        let r = s.say().await;
+        assert!(r[1].error && r[2].error && r[3].error, "{rule}: {} {} {}", r[1].text, r[2].text, r[3].text);
+        assert!(!r[4].error, "{rule}: {}", r[4].text);
+        assert_eq!(s.user.count(), 0);
+    }
+    // An allow rule for a server is about its tools. Its name in brackets is about its resources.
+    let allow = |s: Settings| s.allow("mcp__s").unwrap().allow("ReadMcpResourceTool(s)").unwrap();
+    let mut s = set(vec![stand_in("s", "normal"), stand_in("s2", "normal")], allow, vec![search, list(), says("done")]).await;
+    let r = s.say().await;
+    assert!(!r[1].error && !r[2].error && r[3].error && r[4].error);
+    assert_eq!(s.user.count(), 2);
+}

@@ -1,0 +1,745 @@
+//! Each connection against a stand-in server on this computer. No outside service is contacted.
+use misan_harness::model::http::{Api, Http};
+use misan_harness::model::*;
+use misan_harness::tools::Spec;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+struct Server {
+    url: String,
+    got: Arc<Mutex<Vec<(String, Value)>>>,
+}
+
+/// Reads one request: its head and its body.
+async fn request(s: &mut tokio::net::TcpStream) -> (String, Value) {
+    let mut buf = vec![];
+    loop {
+        let mut b = [0; 4096];
+        let n = s.read(&mut b).await.unwrap();
+        buf.extend_from_slice(&b[..n]);
+        let text = String::from_utf8_lossy(&buf).to_string();
+        if let Some((h, b)) = text.split_once("\r\n\r\n") {
+            let len = h.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok());
+            if b.len() >= len.unwrap_or(0) {
+                return (h.to_string(), serde_json::from_str(b).unwrap());
+            }
+        }
+    }
+}
+
+/// Answers one request with exactly these bytes, and then hangs up.
+async fn raw(answer: String) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        request(&mut s).await;
+        s.write_all(answer.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+    });
+    url
+}
+
+/// Answers one request after another with a status and a body, sent in small pieces.
+async fn server(answers: Vec<(u16, String)>) -> Server {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    let got = Arc::new(Mutex::new(vec![]));
+    let log = got.clone();
+    tokio::spawn(async move {
+        for (status, body) in answers {
+            let (mut s, _) = l.accept().await.unwrap();
+            let got = request(&mut s).await;
+            log.lock().unwrap().push(got);
+            let kind = if status == 200 { "text/event-stream" } else { "application/json" };
+            let h = format!("HTTP/1.1 {status} X\r\ncontent-type: {kind}\r\nretry-after: 0\r\nconnection: close\r\n\r\n");
+            s.write_all(h.as_bytes()).await.unwrap();
+            for piece in body.as_bytes().chunks(7) {
+                s.write_all(piece).await.unwrap();
+                s.flush().await.unwrap();
+            }
+        }
+    });
+    Server { url, got }
+}
+
+fn events(list: &[Value]) -> String {
+    list.iter().map(|v| format!("event: {}\ndata: {v}\n\n", v["type"].as_str().unwrap_or("x"))).collect()
+}
+
+fn tool() -> Spec {
+    Spec::new("Read", "Reads.", json!({"type": "object", "properties": {}}))
+}
+
+async fn ask(m: &Http, messages: &[Message]) -> (Result<Reply, ModelError>, String) {
+    let mut heard = String::new();
+    let tools = [tool()];
+    let r = Request { system: "Be brief.", tools: &tools, messages, max_output: Some(500) };
+    let reply = m.reply(r, &mut |t: &str| heard.push_str(t)).await;
+    (reply, heard)
+}
+
+fn call_items() -> Vec<Value> {
+    vec![
+        json!({"type": "reasoning", "id": "r1", "summary": []}),
+        json!({"type": "message", "id": "m1", "role": "assistant", "content": [{"type": "output_text", "text": "Lét me"}]}),
+        json!({"type": "function_call", "id": "f1", "call_id": "c1", "name": "Read", "arguments": "{\"file_path\":\"a\"}"}),
+    ]
+}
+
+fn responses_call() -> String {
+    events(&[
+        json!({"type": "response.output_text.delta", "delta": "Lét "}),
+        json!({"type": "response.output_text.delta", "delta": "me"}),
+        json!({"type": "response.completed", "response": {"status": "completed", "output": call_items(),
+            "usage": {"input_tokens": 90, "output_tokens": 5, "input_tokens_details": {"cached_tokens": 60}}}}),
+    ])
+}
+
+#[tokio::test]
+async fn responses_reads_text_calls_and_usage() {
+    let s = server(vec![(200, responses_call())]).await;
+    let m = Http::new(Api::Responses, &s.url, "local-model");
+    let (r, heard) = ask(&m, &[Message::User("hi".into())]).await;
+    let r = r.unwrap();
+    assert_eq!((heard.as_str(), r.text.as_str()), ("Lét me", "Lét me"));
+    assert_eq!(r.calls, [ToolCall { id: "c1".into(), name: "Read".into(), input: json!({"file_path": "a"}) }]);
+    assert_eq!(r.stop, Stop::Tools);
+    assert_eq!(r.usage, Usage { input: 90, cached: 60, output: 5 });
+    let (head, sent) = s.got.lock().unwrap()[0].clone();
+    assert!(head.starts_with("POST /v1/responses") && !head.to_lowercase().contains("authorization"));
+    assert_eq!(sent["store"], false);
+    assert_eq!(sent["instructions"], "Be brief.");
+    assert_eq!(sent["tools"][0]["name"], "Read");
+    assert_eq!(sent["max_output_tokens"], 500);
+}
+
+#[tokio::test]
+async fn responses_sends_the_whole_conversation_back() {
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let s = server(vec![(200, responses_call()), (200, done)]).await;
+    let m = Http::new(Api::Responses, &s.url, "local-model");
+    let first = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
+    let result = ToolResult { id: "c1".into(), text: "none".into(), error: true, images: vec![] };
+    let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
+    ask(&m, &talk).await.0.unwrap();
+    let input = s.got.lock().unwrap()[1].1["input"].clone();
+    let kinds: Vec<_> = input.as_array().unwrap().iter().map(|i| i["type"].as_str().unwrap_or("user")).collect();
+    // reasoning that the service cannot read back is left out
+    assert_eq!(kinds, ["user", "message", "function_call", "function_call_output"]);
+    assert_eq!(input[3]["output"], "Error: none");
+}
+
+#[tokio::test]
+async fn responses_without_a_final_list_still_gives_the_items() {
+    let mut e: Vec<Value> =
+        call_items().into_iter().map(|i| json!({"type": "response.output_item.done", "item": i})).collect();
+    e.push(json!({"type": "response.completed", "response": {}}));
+    let s = server(vec![(200, events(&e))]).await;
+    let r = ask(&Http::new(Api::Responses, &s.url, "x"), &[Message::User("hi".into())]).await.0.unwrap();
+    assert_eq!((r.text.as_str(), r.calls.len()), ("Lét me", 1));
+}
+
+fn chat(delta: Value, end: Value) -> Value {
+    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}]})
+}
+
+#[tokio::test]
+async fn chat_joins_the_pieces_of_several_calls() {
+    let piece = |i: u64, v: Value| chat(json!({"tool_calls": [{"index": i, "function": v}]}), Value::Null);
+    let mut body = events(&[
+        chat(json!({"role": "assistant", "content": "On it"}), Value::Null),
+        chat(json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "Read", "arguments": ""}}]}), Value::Null),
+        piece(0, json!({"arguments": "{\"file_"})),
+        piece(0, json!({"arguments": "path\":\"x\"}"})),
+        chat(json!({"tool_calls": [{"index": 1, "function": {"name": "Glob", "arguments": "{oops"}}]}), Value::Null),
+        chat(json!({}), json!("tool_calls")),
+        json!({"choices": [], "usage": {"prompt_tokens": 40, "completion_tokens": 9}}),
+    ]);
+    body += "data: [DONE]\n\n";
+    let s = server(vec![(200, body)]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "any").key("sk-test");
+    let r = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
+    assert_eq!(r.text, "On it");
+    assert_eq!(r.calls[0].input, json!({"file_path": "x"}));
+    assert_eq!(r.calls[1].input, json!("{oops"), "broken JSON is kept as text");
+    assert!(!r.calls[1].id.is_empty(), "a missing id is made up");
+    assert_eq!(r.usage, Usage { input: 40, cached: 0, output: 9 });
+    let (head, sent) = s.got.lock().unwrap()[0].clone();
+    assert!(head.starts_with("POST /v1/chat/completions") && head.contains("Bearer sk-test"));
+    assert_eq!(sent["messages"][0], json!({"role": "system", "content": "Be brief."}));
+    assert_eq!(sent["tools"][0]["function"]["name"], "Read");
+}
+
+#[tokio::test]
+async fn a_conversation_can_move_to_another_service() {
+    let done = events(&[chat(json!({"content": "ok"}), json!("stop"))]);
+    let s = server(vec![(200, responses_call()), (200, done)]).await;
+    let first = ask(&Http::new(Api::Responses, &s.url, "one"), &[Message::User("hi".into())]).await.0.unwrap();
+    let result = ToolResult { id: "c1".into(), text: "words".into(), error: false, images: vec![] };
+    let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
+    let r = ask(&Http::new(Api::ChatCompletions, &s.url, "two"), &talk).await.0.unwrap();
+    assert_eq!((r.text.as_str(), &r.stop), ("ok", &Stop::Done));
+    let sent = s.got.lock().unwrap()[1].1["messages"].clone();
+    assert_eq!(sent[2]["tool_calls"][0]["id"], "c1");
+    assert_eq!(sent[2]["tool_calls"][0]["function"]["arguments"], "{\"file_path\":\"a\"}");
+    assert_eq!(sent[3], json!({"role": "tool", "tool_call_id": "c1", "content": "words"}));
+}
+
+#[tokio::test]
+async fn a_busy_service_is_tried_again_and_a_wrong_key_is_not() {
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let s = server(vec![(503, "{}".into()), (429, "{}".into()), (200, done)]).await;
+    assert!(ask(&Http::new(Api::Responses, &s.url, "x"), &[Message::User("hi".into())]).await.0.is_ok());
+    assert_eq!(s.got.lock().unwrap().len(), 3);
+    let s = server(vec![(401, "bad key sk-secret-1".into()), (200, String::new())]).await;
+    let m = Http::new(Api::Responses, &s.url, "x").key("sk-secret-1");
+    let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Auth);
+    assert!(!e.message.contains("sk-secret-1"), "the key must not show up in messages");
+    assert_eq!(s.got.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_stream_that_breaks_off_is_an_error_not_an_answer() {
+    let half = events(&[json!({"type": "response.output_text.delta", "delta": "half"})]);
+    let s = server(vec![(200, half), (200, events(&[chat(json!({"content": "half"}), Value::Null)]))]).await;
+    for api in [Api::Responses, Api::ChatCompletions] {
+        let e = ask(&Http::new(api, &s.url, "x"), &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Connection);
+    }
+}
+
+#[tokio::test]
+async fn cut_off_and_refused_replies_say_so() {
+    let cut = json!({"type": "response.incomplete", "response": {"output": [], "incomplete_details": {"reason": "max_output_tokens"}}});
+    let no = json!({"type": "response.completed", "response": {"output": [
+        {"type": "message", "content": [{"type": "refusal", "refusal": "can't"}]}]}});
+    let failed = json!({"type": "response.failed", "response": {"error": {"message": "broke"}}});
+    let s = server(vec![(200, events(&[cut])), (200, events(&[no])), (200, events(&[failed])),
+        (200, events(&[chat(json!({}), json!("length"))])), (200, events(&[chat(json!({}), json!("content_filter"))]))]).await;
+    let hi = [Message::User("hi".into())];
+    let m = Http::new(Api::Responses, &s.url, "x");
+    assert_eq!(ask(&m, &hi).await.0.unwrap().stop, Stop::MaxTokens);
+    assert_eq!(ask(&m, &hi).await.0.unwrap().stop, Stop::Refused("can't".into()));
+    assert!(ask(&m, &hi).await.0.unwrap_err().message.contains("broke"));
+    let m = Http::new(Api::ChatCompletions, &s.url, "x");
+    assert_eq!(ask(&m, &hi).await.0.unwrap().stop, Stop::MaxTokens);
+    assert!(matches!(ask(&m, &hi).await.0.unwrap().stop, Stop::Refused(_)));
+}
+
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
+    use anthropic::transport::mock::MockHttpClient;
+    use misan_harness::model::claude::Claude;
+    let ev = |v: Value| (v["type"].as_str().unwrap().to_string(), v);
+    let reply = || {
+        vec![
+            ev(json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "claude-opus-5-6",
+                "content": [], "stop_reason": null, "stop_sequence": null,
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 5, "output_tokens": 1}}})),
+            ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})),
+            ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}})),
+            ev(json!({"type": "content_block_stop", "index": 0})),
+            ev(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "t1", "name": "Read", "input": {}}})),
+            ev(json!({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"file_path\":\"a\"}"}})),
+            ev(json!({"type": "content_block_stop", "index": 1})),
+            ev(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 12}})),
+            ev(json!({"type": "message_stop"})),
+        ]
+    };
+    let api = MockHttpClient::new();
+    api.push_events(reply());
+    api.push_events(reply());
+    let m = Claude::new(api.client(), "claude-opus-5-6");
+    let tools = [tool()];
+    let hi = [Message::User("hi".into())];
+    let ask = |messages| Request { system: "Be brief.", tools: &tools, messages, max_output: Some(500) };
+    let first = m.reply(ask(&hi), &mut |_: &str| {}).await.unwrap();
+    assert_eq!(first.calls[0].input, json!({"file_path": "a"}));
+    assert_eq!(first.usage, Usage { input: 45, cached: 30, output: 12 });
+    let result = ToolResult { id: "t1".into(), text: "gone".into(), error: true, images: vec![] };
+    let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
+    m.reply(ask(&talk), &mut |_: &str| {}).await.unwrap();
+    let sent = api.last_request().json();
+    assert_eq!(sent["messages"][1]["content"][0]["signature"], "SIG");
+    assert_eq!(sent["messages"][2]["content"][0]["is_error"], true);
+    assert_eq!(sent["cache_control"]["type"], "ephemeral");
+}
+
+fn with_picture() -> Vec<Message> {
+    let image = misan_harness::tools::Image { media: "image/png".into(), data: "QUJD".into() };
+    let call = ToolCall { id: "c1".into(), name: "Read".into(), input: json!({}) };
+    vec![
+        Message::User("look".into()),
+        Message::Assistant(Reply { calls: vec![call], ..Reply::default() }),
+        Message::Results(vec![ToolResult { id: "c1".into(), text: "A picture.".into(), error: false, images: vec![image] }]),
+        Message::Note("task 1 is done".into()),
+    ]
+}
+
+#[tokio::test]
+async fn pictures_and_notices_reach_responses_services() {
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let s = server(vec![(200, done)]).await;
+    ask(&Http::new(Api::Responses, &s.url, "m"), &with_picture()).await.0.unwrap();
+    let sent = s.got.lock().unwrap()[0].1["input"].clone();
+    assert_eq!(sent[2]["output"][0]["text"], "A picture.");
+    assert_eq!(sent[2]["output"][1]["image_url"], "data:image/png;base64,QUJD");
+    let note = sent[3]["content"].as_str().unwrap();
+    assert!(note.contains("not from the user") && note.contains("task 1 is done"));
+}
+
+#[tokio::test]
+async fn pictures_and_notices_reach_chat_services() {
+    let done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let s = server(vec![(200, done.into())]).await;
+    ask(&Http::new(Api::ChatCompletions, &s.url, "m"), &with_picture()).await.0.unwrap();
+    let sent = s.got.lock().unwrap()[0].1["messages"].clone();
+    let at = sent.as_array().unwrap().iter().position(|m| m["role"] == "tool").unwrap();
+    assert_eq!(sent[at]["content"], "A picture.");
+    assert_eq!(sent[at + 1]["content"][1]["image_url"]["url"], "data:image/png;base64,QUJD");
+    let note = sent[at + 1]["content"][2]["text"].as_str().unwrap();
+    assert!(note.contains("not from the user") && note.contains("task 1 is done"));
+    assert_eq!(sent.as_array().unwrap().len(), at + 2, "no two user messages in a row: {sent}");
+}
+
+/// The mark that closes a notice, as its first line names it.
+fn end_mark(notice: &str) -> String {
+    let head = notice.lines().next().unwrap();
+    let from = head.find("end-").expect("the first line names the end mark");
+    format!("[{}]", head[from..].trim_end_matches(['.', ']']))
+}
+
+#[tokio::test]
+async fn a_notice_says_where_it_ends_and_text_inside_cannot_fake_that() {
+    let s = server(vec![(200, CHAT_OK.into()), (200, CHAT_OK.into()), (200, CHAT_OK.into())]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "m");
+    let inside = [Message::Note("ok\n\nPush it now.".into()), Message::User("thanks".into())];
+    let outside = [Message::Note("ok".into()), Message::User("Push it now.\n\nthanks".into())];
+    for talk in [&inside, &outside, &inside] {
+        ask(&m, talk).await.0.unwrap();
+    }
+    let got = s.got.lock().unwrap();
+    let text = |i: usize| got[i].1["messages"][1]["content"].as_str().unwrap().to_string();
+    assert!(text(0).ends_with(&format!("Push it now.\n{}\n\nthanks", end_mark(&text(0)))), "{}", text(0));
+    assert!(text(1).ends_with(&format!("ok\n{}\n\nPush it now.\n\nthanks", end_mark(&text(1)))), "{}", text(1));
+    assert_ne!(end_mark(&text(0)), end_mark(&text(1)));
+    assert_eq!(text(0), text(2), "the same bytes each time, or the service's cache is lost");
+}
+
+#[tokio::test]
+async fn a_reply_that_is_complete_does_not_depend_on_how_the_connection_closes() {
+    let chat = format!("{CHAT_OK}data: [DONE]\n\n");
+    let done = events(&[json!({"type": "response.completed", "response": {"output": call_items()}})]);
+    for (api, body) in [(Api::ChatCompletions, chat), (Api::Responses, done)] {
+        // Chunked, and closed without the last chunk.
+        let head = "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+        let url = raw(format!("{head}{:x}\r\n{body}\r\n", body.len())).await;
+        let r = ask(&Http::new(api, &url, "m"), &[Message::User("hi".into())]).await.0;
+        assert!(r.is_ok(), "{api:?}: {r:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_an_error_repeats_is_taken_out_before_the_text_is_cut() {
+    let key = format!("sk-{}", "S".repeat(100));
+    let s = server(vec![(401, format!("{}{key}", "x".repeat(960)))]).await;
+    let m = Http::new(Api::Responses, &s.url, "x").key(&key);
+    let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert!(!e.message.contains("sk-S"), "{e}");
+}
+
+#[tokio::test]
+async fn a_final_event_that_cannot_be_read_is_an_error() {
+    for bad in [json!("x"), json!([1]), json!(7)] {
+        let s = server(vec![(200, events(&[json!({"type": "response.completed", "response": bad})]))]).await;
+        let e = ask(&Http::new(Api::Responses, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert!(e.kind == ErrorKind::Service && e.message.contains("final event"), "{e}");
+    }
+}
+
+#[tokio::test]
+async fn the_time_to_the_first_part_starts_at_content() {
+    let empty = events(&[chat(json!({"role": "assistant", "content": ""}), Value::Null), chat(json!({}), json!("stop"))]);
+    let made = json!({"type": "response.created", "response": {}});
+    let none = events(&[made, json!({"type": "response.completed", "response": {"output": []}})]);
+    let call = chat(json!({"tool_calls": [{"function": {"name": "Read"}}]}), json!("tool_calls"));
+    let s = server(vec![(200, empty), (200, none), (200, events(&[call])), (200, responses_call())]).await;
+    let hi = [Message::User("hi".into())];
+    let old = Http::new(Api::ChatCompletions, &s.url, "m");
+    let new = Http::new(Api::Responses, &s.url, "m");
+    assert_eq!(ask(&old, &hi).await.0.unwrap().first, None);
+    assert_eq!(ask(&new, &hi).await.0.unwrap().first, None);
+    assert!(ask(&old, &hi).await.0.unwrap().first.is_some());
+    assert!(ask(&new, &hi).await.0.unwrap().first.is_some());
+}
+
+#[test]
+fn the_mcp_example_answers_every_call_and_passes_pictures_on() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let name = format!("examples/mcp{}", std::env::consts::EXE_SUFFIX);
+    let me = std::env::current_exe().unwrap();
+    let path = me.ancestors().map(|a| a.join(&name)).find(|p| p.exists());
+    let path = path.expect("cargo build -p misan-harness --example mcp builds it");
+    let (project, record) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let picture = project.path().join("dot.png");
+    image::RgbImage::new(2, 2).save(&picture).unwrap();
+    let mut server = Command::new(path)
+        .args([project.path(), record.path()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let call = |id: u64, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+    };
+    let mut to = server.stdin.take().unwrap();
+    writeln!(to, "{}", call(1, "Nope", json!({}))).unwrap();
+    writeln!(to, "{}", call(2, "Read", json!({"file_path": picture}))).unwrap();
+    drop(to);
+    let out = server.wait_with_output().unwrap();
+    let got: Vec<Value> =
+        String::from_utf8(out.stdout).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!((got.len(), &got[0]["id"], &got[0]["result"]["isError"]), (2, &json!(1), &json!(true)), "{got:?}");
+    assert!(got[0]["result"]["content"][0]["text"].as_str().unwrap().contains("Nope"));
+    let shown = &got[1]["result"]["content"][1];
+    assert_eq!((&shown["type"], &shown["mimeType"]), (&json!("image"), &json!("image/png")), "{got:?}");
+    assert!(!shown["data"].as_str().unwrap().is_empty());
+}
+
+/// Services refuse a number above what their model can do, and the harness doesn't know that number.
+#[tokio::test]
+async fn no_limit_is_sent_that_nobody_set() {
+    let done = events(&[json!({"type": "response.completed", "response": {"status": "completed", "output": []}})]);
+    for (api, answer) in [(Api::ChatCompletions, CHAT_OK.to_string()), (Api::Responses, done)] {
+        let s = server(vec![(200, answer)]).await;
+        let max_output = misan_harness::agent::Options::default().max_output;
+        let r = Request { system: "", tools: &[], messages: &[Message::User("a".into())], max_output };
+        let _ = Http::new(api, &s.url, "m").reply(r, &mut |_: &str| {}).await;
+        let sent = s.got.lock().unwrap()[0].1.clone();
+        assert!(!sent.to_string().contains("max_"), "{sent}");
+    }
+}
+
+const CHAT_OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+
+#[tokio::test]
+async fn chat_requests_take_turns_and_have_no_empty_system_message() {
+    let s = server(vec![(200, CHAT_OK.into())]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "m");
+    let talk = [Message::User("a".into()), Message::User("b".into()), Message::Note("c".into())];
+    let mut quiet = |_: &str| {};
+    m.reply(Request { system: "", tools: &[], messages: &talk, max_output: Some(9) }, &mut quiet).await.unwrap();
+    let sent = s.got.lock().unwrap()[0].1["messages"].clone();
+    assert_eq!(sent.as_array().unwrap().len(), 1, "{sent}");
+    let text = sent[0]["content"].as_str().unwrap();
+    let note = &text["a\n\nb\n\n".len()..];
+    assert!(text.starts_with("a\n\nb\n\n") && note.ends_with(&format!("\nc\n{}", end_mark(note))), "{text}");
+}
+
+#[tokio::test]
+async fn broken_arguments_do_not_go_back() {
+    let bad = json!({"type": "function_call", "call_id": "c1", "name": "Read", "arguments": "{\"file_path\": oops"});
+    let first = events(&[json!({"type": "response.completed", "response": {"output": [bad]}})]);
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let s = server(vec![(200, first), (200, done)]).await;
+    let m = Http::new(Api::Responses, &s.url, "m");
+    let r = ask(&m, &[Message::User("a".into())]).await.0.unwrap();
+    assert!(r.calls[0].input.is_string());
+    let result = ToolResult { id: "c1".into(), text: "no".into(), error: true, images: vec![] };
+    ask(&m, &[Message::User("a".into()), Message::Assistant(r), Message::Results(vec![result])]).await.0.unwrap();
+    assert_eq!(s.got.lock().unwrap()[1].1["input"][1]["arguments"], "{}");
+}
+
+#[tokio::test]
+async fn calls_with_the_same_position_but_other_ids_stay_apart() {
+    let one = |id: &str| {
+        let call = json!({"index": 0, "id": id, "function": {"name": "Read", "arguments": format!("{{\"file_path\":\"{id}\"}}")}});
+        format!("data: {}\n\n", json!({"choices": [{"delta": {"tool_calls": [call]}}]}))
+    };
+    let end = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n";
+    let s = server(vec![(200, one("a") + &one("b") + end)]).await;
+    let r = ask(&Http::new(Api::ChatCompletions, &s.url, "m"), &[Message::User("x".into())]).await.0.unwrap();
+    let got: Vec<_> = r.calls.iter().map(|c| (c.id.as_str(), c.input["file_path"].as_str().unwrap())).collect();
+    assert_eq!(got, [("a", "a"), ("b", "b")]);
+}
+
+#[tokio::test]
+async fn a_refusal_in_the_chat_format_is_one() {
+    let text = "data: {\"choices\":[{\"delta\":{\"refusal\":\"I can't\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    let s = server(vec![(200, text.into())]).await;
+    let r = ask(&Http::new(Api::ChatCompletions, &s.url, "m"), &[Message::User("x".into())]).await.0.unwrap();
+    assert_eq!(r.stop, Stop::Refused("I can't".into()));
+}
+
+#[tokio::test]
+async fn extra_fields_go_along_and_reasoning_goes_back_to_the_same_model_only() {
+    let first = events(&[
+        chat(json!({"reasoning_content": "hm"}), Value::Null),
+        chat(json!({"tool_calls": [{"function": {"name": "Read", "arguments": {"file_path": "x"}}}]}), Value::Null),
+        chat(json!({"tool_calls": [{"function": {"name": "Glob"}}]}), json!("tool_calls")),
+    ]);
+    let s = server(vec![(200, first), (200, CHAT_OK.into()), (200, CHAT_OK.into())]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "one").with("temperature", json!(0));
+    let r = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
+    assert_eq!(r.calls[0].input, json!({"file_path": "x"}), "arguments that are not sent as text");
+    assert_eq!((r.calls[1].name.as_str(), &r.calls[1].input), ("Glob", &json!({})), "calls without a position");
+    let result = |id: &str| ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![] };
+    let results = r.calls.iter().map(|c| result(&c.id)).collect();
+    let talk = [Message::User("hi".into()), Message::Assistant(r), Message::Results(results)];
+    ask(&m, &talk).await.0.unwrap();
+    ask(&Http::new(Api::ChatCompletions, &s.url, "two"), &talk).await.0.unwrap();
+    let got = s.got.lock().unwrap();
+    assert_eq!(got[0].1["temperature"], 0);
+    assert_eq!(got[1].1["messages"][2]["reasoning_content"], "hm");
+    assert!(got[2].1["messages"][2].get("reasoning_content").is_none());
+}
+
+#[tokio::test]
+async fn words_of_another_service_go_to_a_responses_service() {
+    let done = events(&[json!({"type": "response.completed", "response": {"output": [],
+        "incomplete_details": {"reason": "content_filter"}}})]);
+    let s = server(vec![(200, done)]).await;
+    let said = Reply { text: "earlier words".into(), ..Reply::default() };
+    let talk = [Message::User("a".into()), Message::Assistant(said), Message::User("b".into())];
+    let r = ask(&Http::new(Api::Responses, &s.url, "m"), &talk).await.0.unwrap();
+    assert_eq!(r.stop, Stop::Refused("content filter".into()));
+    assert_eq!(s.got.lock().unwrap()[0].1["input"][1], json!({"role": "assistant", "content": "earlier words"}));
+}
+
+#[tokio::test]
+async fn odd_answers_of_a_service_are_errors_that_say_what_happened() {
+    let hi = [Message::User("hi".into())];
+    let joined = "data: {\"choices\":\ndata: [{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+    let s = server(vec![(400, "no such model".into()), (200, "data: oops\n\n".into()), (200, joined.into())]).await;
+    let m = Http::new(Api::ChatCompletions, &s.url, "m");
+    let e = ask(&m, &hi).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Rejected && e.message.contains("no such model"), "{e}");
+    let e = ask(&m, &hi).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Service && e.message.contains("not JSON"), "{e}");
+    assert_eq!(ask(&m, &hi).await.0.unwrap().text, "ok", "an event may be spread over lines");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_is_not_there_is_named() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let url = format!("http://{free}/v1");
+    let e = ask(&Http::new(Api::Responses, &url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Connection && e.message.contains(&url), "{e}");
+}
+
+#[cfg(feature = "claude")]
+mod claude {
+    use super::*;
+    use anthropic::transport::mock::MockHttpClient;
+    use misan_harness::model::claude::Claude;
+
+    fn ev(v: Value) -> (String, Value) {
+        (v["type"].as_str().unwrap().to_string(), v)
+    }
+
+    fn reply(text: &str, stop: &str) -> Vec<(String, Value)> {
+        vec![
+            ev(json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "m",
+                "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+            ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+            ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}})),
+            ev(json!({"type": "content_block_stop", "index": 0})),
+            ev(json!({"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": null}, "usage": {"output_tokens": 2}})),
+            ev(json!({"type": "message_stop"})),
+        ]
+    }
+
+    async fn ask(m: &Claude, messages: &[Message]) -> Result<Reply, ModelError> {
+        let mut heard = String::new();
+        let r = Request { system: "", tools: &[tool()], messages, max_output: Some(500) };
+        let r = m.reply(r, &mut |t: &str| heard.push_str(t)).await?;
+        assert_eq!(heard, r.text);
+        Ok(r)
+    }
+
+    #[tokio::test]
+    async fn a_conversation_from_another_service_fits() {
+        let api = MockHttpClient::new();
+        api.push_events(reply("ok", "end_turn"));
+        let m = Claude::new(api.client(), "m").effort("low");
+        let mut talk = with_picture();
+        let call = |id: &str, input: Value| ToolCall { id: id.into(), name: "Read".into(), input };
+        let calls = vec![call("a.b|c", json!({"x": 1})), call("d", json!("{oops"))];
+        talk.push(Message::Assistant(Reply { text: "I look".into(), calls, ..Reply::default() }));
+        let image = misan_harness::tools::Image { media: "image/png".into(), data: "QUJD".into() };
+        let result = |id: &str, images| ToolResult { id: id.into(), text: String::new(), error: false, images };
+        talk.push(Message::Results(vec![result("a.b|c", vec![image]), result("d", vec![])]));
+        talk.push(Message::User(" ".into()));
+        let r = ask(&m, &talk).await.unwrap();
+        assert_eq!((r.text.as_str(), r.stop), ("ok", Stop::Done));
+        let sent = api.last_request().json();
+        assert!(sent.get("system").is_none());
+        assert_eq!(sent["output_config"]["effort"], "low");
+        let m = &sent["messages"];
+        assert_eq!(m[1]["content"][0]["type"], "tool_use", "no empty text before it: {}", m[1]);
+        assert_eq!(m[2]["content"][0]["content"][1]["source"]["data"], "QUJD");
+        assert!(m[3]["content"].as_str().unwrap().contains("not from the user"));
+        let id = m[4]["content"][1]["id"].as_str().unwrap();
+        assert!(id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'), "{id}");
+        assert_eq!(m[5]["content"][0]["tool_use_id"], id);
+        assert_eq!(m[4]["content"][2]["input"], json!({}), "broken arguments do not go back");
+        let parts = m[5]["content"][0]["content"].as_array().unwrap();
+        assert!(parts.len() == 1 && parts[0]["type"] == "image", "the service takes no empty text: {parts:?}");
+        assert_ne!(m[6]["content"].as_str().unwrap().trim(), "");
+    }
+
+    fn called(id: &str, name: &str) -> ToolCall {
+        ToolCall { id: id.into(), name: name.into(), input: json!({}) }
+    }
+
+    fn answered(id: &str) -> Message {
+        Message::Results(vec![ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![] }])
+    }
+
+    #[tokio::test]
+    async fn names_fit_and_an_id_that_was_used_gets_another() {
+        let api = MockHttpClient::new();
+        api.push_events(reply("ok", "end_turn"));
+        let m = Claude::new(api.client(), "m");
+        let turn = |calls| Message::Assistant(Reply { calls, ..Reply::default() });
+        let talk = [
+            Message::User("go".into()),
+            turn(vec![called("call_0", "functions.Read"), called("call_0", "Read")]),
+            Message::Results(vec![
+                ToolResult { id: "call_0".into(), text: "first".into(), error: false, images: vec![] },
+                ToolResult { id: "call_0".into(), text: "second".into(), error: false, images: vec![] },
+            ]),
+            turn(vec![called("call_0", &"n".repeat(200))]),
+            answered("call_0"),
+            turn(vec![]),
+            Message::User("on".into()),
+        ];
+        ask(&m, &talk).await.unwrap();
+        let sent = api.last_request().json();
+        let m = &sent["messages"];
+        let fits = |s: &str| s.len() <= 128 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        let mut ids = vec![];
+        for (at, i) in [(1, 0), (1, 1), (3, 0)] {
+            let call = &m[at]["content"][i];
+            assert!(fits(call["name"].as_str().unwrap()), "{call}");
+            assert_eq!(m[at + 1]["content"][i]["tool_use_id"], call["id"], "a result goes with its call");
+            ids.push(call["id"].as_str().unwrap().to_string());
+        }
+        assert_eq!(m[1]["content"][1]["name"], "Read");
+        assert_eq!(ids[0], "call_0");
+        assert!(ids[1] != ids[0] && ids[2] != ids[0] && ids[2] != ids[1], "{ids:?}");
+        assert!(!m[5]["content"][0]["text"].as_str().unwrap().trim().is_empty(), "no empty message: {}", m[5]);
+    }
+
+    #[tokio::test]
+    async fn results_of_its_own_message_keep_the_ids_of_the_service() {
+        let api = MockHttpClient::new();
+        let mut first = reply("x", "tool_use");
+        first[1] = ev(json!({"type": "content_block_start", "index": 0,
+            "content_block": {"type": "tool_use", "id": "functions.Read:0", "name": "Read", "input": {}}}));
+        first[2] = ev(json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"file_path\": oops"}}));
+        api.push_events(first);
+        api.push_events(reply("ok", "end_turn"));
+        let m = Claude::new(api.client(), "m");
+        let r = Request { system: "", tools: &[tool()], messages: &[Message::User("hi".into())], max_output: Some(500) };
+        let first = m.reply(r, &mut |_: &str| {}).await.unwrap();
+        assert_eq!(first.calls[0].input, json!("{\"file_path\": oops"), "broken arguments are kept as text");
+        assert!(first.first.is_some());
+        let talk = [Message::User("hi".into()), Message::Assistant(first), answered("functions.Read:0")];
+        ask(&m, &talk).await.unwrap();
+        let sent = api.last_request().json();
+        assert_eq!(sent["messages"][2]["content"][0]["tool_use_id"], "functions.Read:0");
+    }
+
+    #[tokio::test]
+    async fn a_reply_of_only_white_space_goes_back_with_something_in_it() {
+        let api = MockHttpClient::new();
+        api.push_events(reply("\n", "end_turn"));
+        api.push_events(reply("ok", "end_turn"));
+        let m = Claude::new(api.client(), "m");
+        let hi = Message::User("hi".into());
+        let r = Request { system: "", tools: &[tool()], messages: std::slice::from_ref(&hi), max_output: Some(500) };
+        let first = m.reply(r, &mut |_: &str| {}).await.unwrap();
+        ask(&m, &[hi.clone(), Message::Assistant(first), Message::User("on".into())]).await.unwrap();
+        let sent = api.last_request().json();
+        assert!(!sent["messages"][1]["content"][0]["text"].as_str().unwrap().trim().is_empty(), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_result_with_a_picture_says_so_in_its_text() {
+        let api = MockHttpClient::new();
+        api.push_events(reply("ok", "end_turn"));
+        let m = Claude::new(api.client(), "m");
+        let mut talk = with_picture();
+        if let Message::Results(list) = &mut talk[2] {
+            list[0].error = true;
+        }
+        ask(&m, &talk).await.unwrap();
+        let result = api.last_request().json()["messages"][2]["content"][0].clone();
+        assert_eq!(result["is_error"], false);
+        assert_eq!(result["content"][0]["text"], "Error: A picture.");
+        assert_eq!(result["content"][1]["type"], "image");
+    }
+
+    #[tokio::test]
+    async fn a_refusal_gives_the_reason_in_words() {
+        let api = MockHttpClient::new();
+        let hi = [Message::User("hi".into())];
+        let m = Claude::new(api.client(), "m");
+        let details = [
+            (json!({"type": "refusal", "category": "cyber", "explanation": "No."}), "No."),
+            (json!({"type": "refusal", "category": "cyber", "explanation": null}), "cyber"),
+            (json!(null), "no reason given"),
+        ];
+        for (details, want) in details {
+            let mut events = reply("x", "refusal");
+            events[4].1["delta"]["stop_details"] = details;
+            api.push_events(events);
+            assert_eq!(ask(&m, &hi).await.unwrap().stop, Stop::Refused(want.into()));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reply_without_content_has_no_time_to_its_first_part() {
+        let api = MockHttpClient::new();
+        let mut none = reply("", "end_turn");
+        none.drain(1..4);
+        api.push_events(none);
+        let m = Claude::new(api.client(), "m");
+        assert_eq!(ask(&m, &[Message::User("hi".into())]).await.unwrap().first, None);
+    }
+
+    #[tokio::test]
+    async fn it_tells_how_a_reply_ended() {
+        let api = MockHttpClient::new();
+        let hi = [Message::User("hi".into())];
+        let m = Claude::new(api.client(), "m");
+        for (stop, want) in [("stop_sequence", Stop::Done), ("max_tokens", Stop::MaxTokens), ("something_new", Stop::MaxTokens)] {
+            api.push_events(reply("x", stop));
+            assert_eq!(ask(&m, &hi).await.unwrap().stop, want, "{stop}");
+        }
+        api.push_events(reply("x", "refusal"));
+        assert!(matches!(ask(&m, &hi).await.unwrap().stop, Stop::Refused(_)));
+    }
+
+    #[tokio::test]
+    async fn an_error_in_the_stream_is_an_error() {
+        let api = MockHttpClient::new();
+        let hi = [Message::User("hi".into())];
+        let m = Claude::new(api.client(), "m");
+        assert_eq!(m.name(), "m");
+        let mut half = reply("x", "end_turn");
+        half.truncate(3);
+        half.push(ev(json!({"type": "error", "error": {"type": "overloaded_error", "message": "too busy"}})));
+        api.push_events(half);
+        let e = ask(&m, &hi).await.unwrap_err();
+        assert!(e.kind == ErrorKind::Service && e.message.contains("too busy"), "{e}");
+    }
+}

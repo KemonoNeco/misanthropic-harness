@@ -1,0 +1,516 @@
+//! Services that speak one of the two OpenAI-style formats: Ollama, llama.cpp, vLLM, LM Studio, OpenAI and many others.
+//! The whole conversation goes along with each request, since not every service remembers it.
+
+use super::*;
+use reqwest::StatusCode;
+use serde_json::json;
+use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Api {
+    /// `/responses`: the newer format, and the one to prefer.
+    Responses,
+    /// `/chat/completions`: for services that have nothing newer.
+    ChatCompletions,
+}
+
+pub struct Http {
+    client: reqwest::Client,
+    api: Api,
+    url: String,
+    model: String,
+    key: Option<String>,
+    extra: serde_json::Map<String, Value>,
+}
+
+const TRIES: u32 = 4;
+/// The most a service may send for one event. This keeps a broken service from filling the memory.
+const EVENT_BYTES: usize = 64 * 1024 * 1024;
+
+impl Http {
+    /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
+    pub fn new(api: Api, base: &str, model: &str) -> Http {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            // A local model may read a long prompt for minutes before its first word.
+            .read_timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("the HTTP client has fixed settings");
+        let path = if api == Api::Responses { "responses" } else { "chat/completions" };
+        let url = format!("{}/{path}", base.trim_end_matches('/'));
+        Http { client, api, url, model: model.into(), key: None, extra: Default::default() }
+    }
+
+    pub fn key(mut self, key: &str) -> Http {
+        self.key = Some(key.into());
+        self
+    }
+
+    /// Adds a field to every request, such as `temperature` or `reasoning`.
+    pub fn with(mut self, field: &str, value: Value) -> Http {
+        self.extra.insert(field.into(), value);
+        self
+    }
+
+    fn body(&self, r: &Request) -> Value {
+        let mut body = match self.api {
+            Api::Responses => responses::body(&self.model, r),
+            Api::ChatCompletions => chat::body(&self.model, r),
+        };
+        if let Value::Object(b) = &mut body {
+            b.extend(self.extra.clone());
+        }
+        body
+    }
+
+    fn hide_key(&self, text: String) -> String {
+        match self.key.as_ref().filter(|k| !k.is_empty()) {
+            Some(k) => text.replace(k.as_str(), "[key]"),
+            None => text,
+        }
+    }
+
+    fn fail<T>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<T, ModelError> {
+        Err(ModelError { kind, message: self.hide_key(message.into()) })
+    }
+
+    /// Sends the request, and tries again while the service is busy. Nothing has been answered yet at that point.
+    async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
+        let mut wait = Duration::from_millis(500);
+        for left in (0..TRIES).rev() {
+            let mut q = self.client.post(&self.url).json(body);
+            if let Some(k) = &self.key {
+                q = q.bearer_auth(k);
+            }
+            let (kind, message) = match q.send().await {
+                Ok(r) if r.status().is_success() => return Ok(r),
+                Ok(r) => {
+                    let status = r.status();
+                    let header = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+                    if let Some(s) = header {
+                        wait = Duration::from_secs(std::cmp::min(s, 60));
+                    }
+                    // Before the cut, or a part of the key could be left at the end.
+                    let text = self.hide_key(r.text().await.unwrap_or_default());
+                    let text = format!("{status}: {}", &text[..text.floor_char_boundary(1000)]);
+                    match status {
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return self.fail(ErrorKind::Auth, text),
+                        StatusCode::TOO_MANY_REQUESTS => (ErrorKind::RateLimit, text),
+                        StatusCode::REQUEST_TIMEOUT => (ErrorKind::Service, text),
+                        s if s.is_server_error() => (ErrorKind::Service, text),
+                        _ => return self.fail(ErrorKind::Rejected, text),
+                    }
+                }
+                Err(e) if e.is_connect() => (ErrorKind::Connection, format!("Can't reach {}: {e}", self.url)),
+                Err(e) => return self.fail(ErrorKind::Connection, e.to_string()),
+            };
+            if left == 0 {
+                return self.fail(kind, message);
+            }
+            tokio::time::sleep(wait).await;
+            wait *= 2;
+        }
+        unreachable!("the last try returns")
+    }
+}
+
+impl Model for Http {
+    fn name(&self) -> &str {
+        &self.model
+    }
+
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async move {
+            let start = Instant::now();
+            let mut response = self.send(&self.body(&r)).await?;
+            let mut events = Events::default();
+            let mut first = None;
+            let (mut responses, mut chat) = (responses::State::default(), chat::State::default());
+            // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
+            'reply: loop {
+                let bytes = match response.chunk().await {
+                    Ok(Some(b)) => b,
+                    Ok(None) => break,
+                    Err(e) => return self.fail(ErrorKind::Connection, format!("The reply broke off: {e}")),
+                };
+                if events.add(&bytes) > EVENT_BYTES {
+                    return self.fail(ErrorKind::Service, "The service sent an event that is too large.");
+                }
+                while let Some(data) = events.next() {
+                    if data == "[DONE]" {
+                        break 'reply;
+                    }
+                    let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                        return self.fail(ErrorKind::Service, "The service sent an event that is not JSON.");
+                    };
+                    let error = v.get("error").filter(|e| !e.is_null()).or_else(|| v["response"].get("error"));
+                    let failed = matches!(v["type"].as_str(), Some("error" | "response.failed"));
+                    if failed || error.is_some_and(|e| !e.is_null()) {
+                        return self.fail(ErrorKind::Service, error.unwrap_or(&v).to_string());
+                    }
+                    if has_content(self.api, &v) {
+                        first.get_or_insert_with(|| start.elapsed());
+                    }
+                    let last = matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"));
+                    if last && !(v["response"].is_object() || v["response"].is_null()) {
+                        return self.fail(ErrorKind::Service, "The service sent a final event that can't be read.");
+                    }
+                    match self.api {
+                        Api::Responses => responses.event(v, heard),
+                        Api::ChatCompletions => chat.event(&v, heard),
+                    }
+                    if last {
+                        break 'reply;
+                    }
+                }
+            }
+            let reply = match self.api {
+                Api::Responses => responses.finish(&self.model),
+                Api::ChatCompletions => chat.finish(&self.model),
+            };
+            match reply {
+                Some(r) => Ok(Reply { first, ..r }),
+                None => self.fail(ErrorKind::Connection, "The reply ended before it was complete."),
+            }
+        })
+    }
+}
+
+/// Whether an event holds a part of the reply: text, reasoning or a call. Others only say that work has begun.
+fn has_content(api: Api, v: &Value) -> bool {
+    let full = |a: &Value| a.as_array().is_some_and(|a| !a.is_empty());
+    match api {
+        Api::Responses => {
+            v["type"].as_str().is_some_and(|t| t.ends_with(".delta") || t == "response.output_item.done")
+                || full(&v["response"]["output"])
+        }
+        Api::ChatCompletions => {
+            let delta = &v["choices"][0]["delta"];
+            let said = |f: &&str| delta[*f].as_str().is_some_and(|t| !t.is_empty());
+            ["content", "reasoning_content", "refusal"].iter().any(said) || full(&delta["tool_calls"])
+        }
+    }
+}
+
+/// Splits a stream of server-sent events, however the bytes are cut up.
+#[derive(Default)]
+struct Events {
+    buf: Vec<u8>,
+    at: usize,
+    data: Option<String>,
+}
+
+impl Events {
+    /// Returns how many bytes are waiting.
+    fn add(&mut self, bytes: &[u8]) -> usize {
+        self.buf.drain(..self.at);
+        self.at = 0;
+        self.buf.extend_from_slice(bytes);
+        self.buf.len() + self.data.as_ref().map_or(0, String::len)
+    }
+
+    fn next(&mut self) -> Option<String> {
+        while let Some(n) = self.buf[self.at..].iter().position(|b| *b == b'\n') {
+            let line = &self.buf[self.at..self.at + n];
+            self.at += n + 1;
+            let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
+            if line.is_empty() {
+                if let Some(d) = self.data.take() {
+                    return Some(d);
+                }
+            } else if let Some(d) = line.strip_prefix("data:") {
+                let d = d.strip_prefix(' ').unwrap_or(d);
+                match &mut self.data {
+                    Some(all) => {
+                        all.push('\n');
+                        all.push_str(d);
+                    }
+                    None => self.data = Some(d.into()),
+                }
+            }
+        }
+        None
+    }
+}
+
+fn data_url(i: &Image) -> String {
+    format!("data:{};base64,{}", i.media, i.data)
+}
+
+/// Adds what the user or the harness said. Neighbours become one message, since some models only take turns.
+fn push_user(to: &mut Vec<Value>, text: &str) {
+    match to.last_mut().filter(|m| m["role"] == "user").map(|m| &mut m["content"]) {
+        Some(Value::String(last)) => {
+            last.push_str("\n\n");
+            last.push_str(text);
+        }
+        // Only a chat request has such a list: the one with the pictures.
+        Some(Value::Array(parts)) => parts.push(json!({"type": "text", "text": text})),
+        _ => to.push(json!({"role": "user", "content": text})),
+    }
+}
+
+fn stop_for(calls: &[ToolCall]) -> Stop {
+    if calls.is_empty() { Stop::Done } else { Stop::Tools }
+}
+
+mod responses {
+    use super::*;
+
+    const FORMAT: &str = "responses";
+
+    pub fn body(model: &str, r: &Request) -> Value {
+        let mut input = Vec::new();
+        for m in r.messages {
+            match m {
+                Message::User(t) => push_user(&mut input, t),
+                Message::Note(t) => push_user(&mut input, &note_text(t)),
+                Message::Results(list) => input.extend(list.iter().map(|r| {
+                    let image = |i: &Image| json!({"type": "input_image", "image_url": data_url(i)});
+                    let output = match r.images.is_empty() {
+                        true => json!(result_text(r)),
+                        false => std::iter::once(json!({"type": "input_text", "text": result_text(r)}))
+                            .chain(r.images.iter().map(image))
+                            .collect(),
+                    };
+                    json!({"type": "function_call_output", "call_id": r.id, "output": output})
+                })),
+                // Arguments that are not JSON would be refused with every later request, so they don't go back.
+                Message::Assistant(r) => match same(r, FORMAT, model)
+                    .and_then(Value::as_array)
+                    .filter(|_| r.calls.iter().all(|c| c.input.is_object()))
+                {
+                    // The service keeps nothing, so reasoning is only of use to it when it sent the content along.
+                    Some(items) => input.extend(
+                        items.iter().filter(|i| i["type"] != "reasoning" || i["encrypted_content"].is_string()).cloned(),
+                    ),
+                    None => {
+                        if !r.text.is_empty() {
+                            input.push(json!({"role": "assistant", "content": r.text}));
+                        }
+                        input.extend(r.calls.iter().map(|c| {
+                            json!({"type": "function_call", "call_id": c.id, "name": c.name, "arguments": input_text(&c.input)})
+                        }));
+                    }
+                },
+            }
+        }
+        let tools: Vec<_> = r
+            .tools
+            .iter()
+            .map(|t| json!({"type": "function", "name": t.name, "description": t.description, "parameters": t.schema, "strict": false}))
+            .collect();
+        let mut body = json!({
+            "model": model, "instructions": r.system, "input": input, "tools": tools, "store": false, "stream": true
+        });
+        if let Some(most) = r.max_output {
+            body["max_output_tokens"] = most.into();
+        }
+        body
+    }
+
+    #[derive(Default)]
+    pub struct State {
+        items: Vec<Value>,
+        end: Option<Value>,
+    }
+
+    impl State {
+        pub fn event(&mut self, mut v: Value, heard: &mut Heard) {
+            match v["type"].as_str() {
+                Some("response.output_text.delta") => heard(v["delta"].as_str().unwrap_or("")),
+                Some("response.output_item.done") => self.items.push(v["item"].take()),
+                Some("response.completed" | "response.incomplete") => self.end = Some(v["response"].take()),
+                _ => {}
+            }
+        }
+
+        pub fn finish(self, model: &str) -> Option<Reply> {
+            let mut end = self.end?;
+            let items = match end["output"].take() {
+                Value::Array(a) if !a.is_empty() => a,
+                _ => self.items,
+            };
+            let mut r = Reply::default();
+            let mut refusal = None;
+            for i in &items {
+                if i["type"] == "function_call" {
+                    r.calls.push(ToolCall {
+                        id: i["call_id"].as_str().or(i["id"].as_str()).unwrap_or_default().into(),
+                        name: i["name"].as_str().unwrap_or_default().into(),
+                        input: parse_input(i["arguments"].as_str().unwrap_or("")),
+                    });
+                }
+                for part in i["content"].as_array().into_iter().flatten().filter(|_| i["type"] == "message") {
+                    r.text.push_str(part["text"].as_str().unwrap_or(""));
+                    refusal = refusal.or(part["refusal"].as_str().map(String::from));
+                }
+            }
+            r.stop = match (refusal, end["incomplete_details"]["reason"].as_str()) {
+                (Some(why), _) => Stop::Refused(why),
+                (None, Some("content_filter")) => Stop::Refused("content filter".into()),
+                (None, Some(_)) => Stop::MaxTokens,
+                (None, None) => stop_for(&r.calls),
+            };
+            let u = &end["usage"];
+            r.usage = Usage {
+                input: u["input_tokens"].as_u64().unwrap_or(0),
+                cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                output: u["output_tokens"].as_u64().unwrap_or(0),
+            };
+            r.native = Some(Native { format: FORMAT, model: model.into(), value: Value::Array(items) });
+            Some(r)
+        }
+    }
+}
+
+mod chat {
+    use super::*;
+
+    const FORMAT: &str = "chat";
+
+    pub fn body(model: &str, r: &Request) -> Value {
+        let mut messages = Vec::new();
+        if !r.system.is_empty() {
+            messages.push(json!({"role": "system", "content": r.system}));
+        }
+        for m in r.messages {
+            match m {
+                Message::User(t) => push_user(&mut messages, t),
+                Message::Note(t) => push_user(&mut messages, &note_text(t)),
+                Message::Results(list) => {
+                    messages.extend(
+                        list.iter().map(|r| json!({"role": "tool", "tool_call_id": r.id, "content": result_text(r)})),
+                    );
+                    // This format has no place for pictures in a result, so they follow in a message of their own.
+                    let image = |i: &Image| json!({"type": "image_url", "image_url": {"url": data_url(i)}});
+                    let images: Vec<_> = list.iter().flat_map(|r| &r.images).map(image).collect();
+                    if !images.is_empty() {
+                        let text = json!({"type": "text", "text": note_text("The pictures from the tool results above.")});
+                        let content: Vec<_> = std::iter::once(text).chain(images).collect();
+                        messages.push(json!({"role": "user", "content": content}));
+                    }
+                }
+                Message::Assistant(r) => {
+                    let mut out = json!({"role": "assistant", "content": r.text});
+                    if !r.calls.is_empty() {
+                        let call = |c: &ToolCall| {
+                            json!({"id": c.id, "type": "function",
+                                "function": {"name": c.name, "arguments": input_text(&c.input)}})
+                        };
+                        out["tool_calls"] = r.calls.iter().map(call).collect();
+                    }
+                    // Some models need their own reasoning back to go on after a tool call.
+                    if let Some(reasoning) = same(r, FORMAT, model) {
+                        out["reasoning_content"] = reasoning.clone();
+                    }
+                    messages.push(out);
+                }
+            }
+        }
+        let mut body = json!({
+            "model": model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}
+        });
+        if let Some(most) = r.max_output {
+            body["max_tokens"] = most.into();
+        }
+        if !r.tools.is_empty() {
+            let tool = |t: &Spec| {
+                json!({"type": "function",
+                    "function": {"name": t.name, "description": t.description, "parameters": t.schema}})
+            };
+            body["tools"] = r.tools.iter().map(tool).collect();
+        }
+        body
+    }
+
+    #[derive(Default)]
+    pub struct State {
+        text: String,
+        reasoning: String,
+        refusal: String,
+        /// Position, id, name and arguments of each call.
+        calls: Vec<(u64, String, String, String)>,
+        end: Option<String>,
+        usage: Usage,
+    }
+
+    impl State {
+        pub fn event(&mut self, v: &Value, heard: &mut Heard) {
+            if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                self.usage = Usage {
+                    input: u["prompt_tokens"].as_u64().unwrap_or(0),
+                    cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                    output: u["completion_tokens"].as_u64().unwrap_or(0),
+                };
+            }
+            let choice = &v["choices"][0];
+            let delta = &choice["delta"];
+            if let Some(t) = delta["content"].as_str() {
+                self.text.push_str(t);
+                heard(t);
+            }
+            self.reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
+            self.refusal.push_str(delta["refusal"].as_str().unwrap_or(""));
+            for c in delta["tool_calls"].as_array().into_iter().flatten() {
+                let (id, name) = (c["id"].as_str().unwrap_or(""), c["function"]["name"].as_str().unwrap_or(""));
+                // Without a position, a piece with a name starts a new call and any other goes on with the last one.
+                let last = self.calls.last().map(|c| c.0);
+                let index = c["index"].as_u64().unwrap_or(match last {
+                    Some(n) if name.is_empty() => n,
+                    Some(n) => n + 1,
+                    None => 0,
+                });
+                // Some services give every call the same position. Then the id tells them apart.
+                let other = |c: &(u64, String, String, String)| !id.is_empty() && !c.1.is_empty() && c.1 != id;
+                let at = self.calls.iter().rposition(|c| c.0 == index && !other(c)).unwrap_or_else(|| {
+                    self.calls.push((index, String::new(), String::new(), String::new()));
+                    self.calls.len() - 1
+                });
+                let call = &mut self.calls[at];
+                if !id.is_empty() {
+                    call.1 = id.into();
+                }
+                if !name.is_empty() {
+                    call.2 = name.into();
+                }
+                match &c["function"]["arguments"] {
+                    Value::String(s) => call.3.push_str(s),
+                    Value::Null => {}
+                    whole => call.3 = whole.to_string(),
+                }
+            }
+            if let Some(e) = choice["finish_reason"].as_str() {
+                self.end = Some(e.into());
+            }
+        }
+
+        pub fn finish(self, model: &str) -> Option<Reply> {
+            let end = self.end?;
+            // Ids must differ within a conversation, not only within one reply.
+            static MADE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let id = |id: String| match id.is_empty() {
+                true => format!("call_misan_{}", MADE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
+                false => id,
+            };
+            let calls: Vec<_> = self
+                .calls
+                .into_iter()
+                .map(|(_, i, name, a)| ToolCall { id: id(i), name, input: parse_input(&a) })
+                .collect();
+            let stop = match end.as_str() {
+                "length" => Stop::MaxTokens,
+                "content_filter" => Stop::Refused("content filter".into()),
+                _ if !self.refusal.is_empty() => Stop::Refused(self.refusal),
+                _ => stop_for(&calls),
+            };
+            let native = (!self.reasoning.is_empty()).then(|| Native {
+                format: FORMAT,
+                model: model.into(),
+                value: Value::String(self.reasoning),
+            });
+            Some(Reply { text: self.text, calls, stop, usage: self.usage, first: None, native })
+        }
+    }
+}

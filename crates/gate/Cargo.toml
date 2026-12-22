@@ -1,0 +1,16 @@
+[package]
+name = "misan-gate"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "The rule check. Proven with Verus to answer exactly as spec/tool_rules.rs does."
+
+[dependencies]
+vstd = "=0.0.0-2026-12-20-0236"
+
+[package.metadata.verus]
+verify = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)', 'cfg(verus_only)'] }

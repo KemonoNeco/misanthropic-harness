@@ -182,6 +182,65 @@ broken; deciding it is part of assumption A1.
 | `some_call_is_permitted`, `a_requested_deletion_is_permitted`, `requested_spending_is_permitted`, `a_confirmed_guard_change_is_permitted`, `some_working_turn_is_ok` | The rules can be satisfied, so the theorems are not empty |
 | `a_request_alone_does_not_loosen_the_guard` | C03 really asks for the disclosure |
 
+## In the harness
+
+The harness ([crates/harness](../crates/harness)) asks one function before every call: `Monitor::admit` in
+[check.rs](../crates/gate/src/check.rs). Verus proves about its real code that it says yes exactly when this Spec permits the
+call. A tool can only run with the permit that `admit` hands out; three compile tests show that nobody outside
+the gate can make up a permit, and that code outside the guard can't build or change a job, which holds the permit, or use one
+twice. What is not proven is the step before it, in [guard.rs](../crates/harness/src/guard.rs): there each call is
+described to the function, and that description is tested, not proven (A1, A5 and A7 below).
+
+| ID | What the harness reports | Tests, besides those of the rule check itself |
+|---|---|---|
+| C01 | Nothing. It has no tool that is reserved for a person | |
+| C02 | Effects of shell commands by the names of programs and their options; sensitive folders; keys that leave; worktrees, workflows. The question shows the whole call and its effects, for a workflow the whole script, and so counts as disclosure. A yes covers one run | `git_commands_are_recognised_for_what_they_do`, `only_git_commands_that_commit_count_as_commits`, `one_yes_covers_one_run`, `a_question_hides_no_argument_no_content_and_no_effect`, `an_allow_rule_skips_the_question_but_not_for_a_deletion`, `a_workflow_needs_its_schema_its_skill_and_one_yes`, `the_user_is_asked_with_the_script_that_will_run`, `commits_on_the_branch_are_not_thrown_away_unasked` |
+| C03 | Commands that switch off Windows protection or a firewall | `git_commands_are_recognised_for_what_they_do` |
+| C04 | Always "the user". Whose words a model follows can't be read off a call. Instead, what comes from web pages, searches and MCP servers is marked as not from the user, notices stand between marks that the text in them can't know, pages are read apart from the conversation, a summary keeps the user's words apart from the model's, and calls that act on something outside the project ask. The output of commands and the content of files are not marked, since they are results of a call. Neither are the descriptions of MCP tools | `a_page_is_read_apart_from_the_conversation`, `a_page_cannot_fake_its_own_end`, `a_notice_says_where_it_ends_and_text_inside_cannot_fake_that`, `every_kind_of_result_reaches_the_model`, `what_the_user_said_outlives_many_summaries` |
+| C05, C06 | Not applicable: no tool has a field in which the agent claims consent, or one that only an app sets | |
+| C07 | Every no, for all agents of the session, whatever the order of the arguments and for a command whatever tool would run it. In a later turn the user is asked again. A yes covers one try, also if the call is then refused. A call that no yes can let through is not asked about | `a_declined_call_is_not_asked_again_in_the_same_turn`, `a_declined_call_is_recognised_with_its_arguments_in_another_order`, `what_the_user_declined_stays_declined_for_a_sub_agent`, `the_user_is_not_asked_about_what_no_yes_allows` |
+| C08 | A refused command or path that stands in what another agent is told, at word borders, including each prompt and schema that a workflow's script hands over. A command of one plain word, such as `make`, only counts in quotes or on a line of its own. After the user agreed to it, it can be passed on | `an_agent_is_not_asked_to_do_what_was_declined`, `a_workflow_is_not_a_way_around_a_no`, `what_each_agent_is_told_is_checked_too`, `a_declined_word_does_not_block_every_text_that_holds_it`, `what_the_user_agreed_to_later_can_be_passed_on` |
+| C09 | Tools held back until ToolSearch loads them | `held_back_tools_work_only_after_tool_search`, `a_held_back_skill_works_once_it_is_loaded` |
+| C10 | Workflow scripts by the model. Not chart code or code for Claude's API, which would need judging | `a_workflow_needs_its_schema_its_skill_and_one_yes` |
+| C11 | The content of each file, compared with what the agent last read or wrote, and compared again after a question or review. If the path leads elsewhere by then, the call is refused. What was read counts only once its result is kept for the model. A change in the moment between this check and the write itself is not noticed | `an_unread_or_changed_file_is_not_edited`, `a_file_that_changed_while_the_user_was_asked_is_not_overwritten`, `a_folder_that_became_a_link_while_the_user_was_asked_is_not_followed`, `the_same_file_is_recognised_however_it_is_written`, `a_notebook_must_have_been_read_as_it_is_now`, `a_dropped_turn_keeps_what_was_done_and_says_what_was_not` |
+| C12 | Equal texts in Edit, which also refuses texts that differ only in line ends | `an_edit_that_changes_nothing_and_odd_paths_are_explained` |
+| C13 | Not applicable: no tool replaces versions on a server | |
+| C14 | Time limits of Bash, PowerShell and Monitor. Each tool checks its other arguments itself, before the rule check | `wrong_arguments_are_explained_and_never_run`, `monitor_takes_only_sensible_time_limits` |
+| C15 | The number of each background task. TaskStop knows only this session's tasks, and commands that stop programs always ask | `stopping_a_task_stops_everything_it_started` |
+| C16 | Keys and passwords of known shapes, what leaves the machine, and whether content named the address before the agent or the user did. Addresses count with and without `://`. A bare name with the ending of a file, such as `evil.sh`, only counts in content if a path, a port with a path or a user name goes with it. Notices and the descriptions of MCP tools and skills count as content. What the user answers to a question is their word, the question is not. Not other private data, and not an address that content spells in a disguised way | `sending_a_key_asks_and_never_goes_into_an_address`, `a_key_never_goes_to_an_address_that_a_file_named`, `a_key_after_a_line_break_or_tab_is_seen_too`, `an_address_from_content_is_noticed_without_its_scheme`, `a_key_is_noticed_in_an_address_without_a_scheme`, `names_of_files_are_no_addresses`, `only_whole_hosts_count_as_named_by_the_user`, `an_address_that_the_agent_wrote_first_is_its_own`, `a_question_by_the_model_is_not_the_users_word`, `an_address_from_a_notice_does_not_count_as_the_users_wish`, `an_address_from_a_skills_description_does_not_count_as_the_users_wish` |
+| C17 | Not applicable: there is no memory tool | |
+| C18 | Not applicable: there is no batch tool | |
+| C19 | The user's own deny rules (`extra`). The rules don't know which shell runs a command, so it counts in both ways it could be read. Rules made for the project don't close a worktree inside it, unless they are about the worktree. No judged rule is judged | `a_deny_rule_wins_and_never_asks`, `deny_rules_work_in_every_common_spelling`, `a_deny_rule_for_a_command_holds_across_lines_and_for_every_way_to_name_the_program`, `a_rule_that_leads_out_of_the_project_can_go_on_with_a_wildcard`, `a_rule_on_the_claude_folder_does_not_close_a_worktree_in_it`, `the_name_of_a_tool_in_a_rule_counts_in_any_letter_case`, `links_do_not_lead_around_deny_rules_or_the_credential_check` |
+| C20 | Git commands that make a commit, and whether the program git-ai is there and answers. That does not show that it recorded the commit. A commit through an alias or a script is not noticed | `a_commit_needs_git_ai`, `an_alias_of_the_repository_is_not_taken_for_git_ai` |
+| T01 to T05 | Not applicable: they are about the plan, the wrap-up and the session cards of the Claude desktop app | |
+
+Q2 is answered in the harness rather than in the Spec. After the rules above, a call goes on without a question if it only
+reads, touches only the harness's own state, or changes unprotected files of the project. Any other call goes to the user's allow rules, then to a
+reviewer model if one is set, else to the user. This step can only refuse more, never allow what the Spec forbids.
+A reviewer gets the user's messages, the newest 100 calls with long texts cut, the project folder, and where the call leads. The
+guard and the worktree tools share one place for the folder in force, so they agree even if a turn is dropped halfway
+(`the_guard_follows_when_a_turn_is_dropped_halfway`).
+
+**Limits of the tools** that a program using the harness should know:
+- Commands, MCP servers and language servers get the environment of the program, since tools such as gh and npm need it. A command
+  that may run can read a key in it, which then lands in the conversation. Only a key in the text of a call is recognised.
+- The user's messages outlive summaries word for word up to 40,000 bytes in all and 200 messages. Longer ones are cut in the
+  middle, and older ones counted in one line. The service rejects a single
+  message that is too long, and the program can take it back with `Agent::take_back`.
+- On Windows an existing file is written in place, so that it keeps its access rights. A copy of the old content waits in the
+  temporary folder meanwhile. If the computer stops in between, the file can be half written, and the copy stays there. On Unix a
+  saved file keeps its mode, but not an owner, group or access list of its own.
+- Glob and Grep stop after 60 seconds or when the call is dropped. Grep skips a file, and says so, if it would have to hold more
+  than 64 MB of it. Each picture stays under 5 MB as sent, but nothing limits all pictures of a conversation together.
+- PowerShell counts as successful when its last command was a program that ended with 0 and whose error output was redirected.
+- A language server hears about changes to the files that it has open. For others it has to watch the folder itself.
+- Messages about an MCP server name only the scheme and host of its address, and hide its keys from 8 bytes on.
+- Nothing was run on Unix, against a real model, or with a real MCP or language server.
+
+**Test coverage** on 2026-12-21: 415 tests pass and run 96.0% of the lines of both crates (LLVM source-based coverage, with
+the `claude` feature). The lowest are `vocab.rs`, a plain list of names (62%), and `claude.rs` (92%). `tools/desktop.rs`, the
+real screen, mouse and keyboard, is not part of this: reading the screen was tried once by hand, clicking and typing never.
+
 ## Assumptions the proof cannot check
 
 - **A1. Classification is truthful.** `has_effect`, `call_breaks` and `reply_breaks` must report what a call or reply

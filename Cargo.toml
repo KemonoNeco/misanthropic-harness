@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/gate", "crates/harness"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Full debug data makes the build folder several times larger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

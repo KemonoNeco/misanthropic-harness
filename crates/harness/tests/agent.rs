@@ -1,0 +1,560 @@
+mod common;
+use common::*;
+use misan_harness::agent::*;
+use misan_harness::guard::{Answer, Guard};
+use misan_harness::model::*;
+use misan_harness::record::{Recorder, Summary};
+use misan_harness::settings::Settings;
+use misan_harness::tools;
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+struct Set {
+    dir: tempfile::TempDir,
+    user: Arc<Script>,
+    model: Arc<Fake>,
+    agent: Agent,
+}
+
+fn set(replies: Vec<Result<Reply, ModelError>>) -> Set {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("p")).unwrap();
+    let user = Arc::new(Script::default());
+    let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    let guard = Guard::new(Settings::new(&dir.path().join("p")).unwrap(), user.clone());
+    let record = Recorder::to(&dir.path().join("log")).unwrap();
+    let agent = Agent::new(model.clone(), tools::base(), guard, record, Options::default());
+    Set { dir, user, model, agent }
+}
+
+fn put(dir: &Path, name: &str, text: &str) {
+    std::fs::write(dir.join("p").join(name), text).unwrap();
+}
+
+fn results(s: &Set) -> Vec<ToolResult> {
+    match s.model.sent.lock().unwrap().last().unwrap().last().unwrap() {
+        Message::Results(r) => r.clone(),
+        m => panic!("expected results, got {m:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_answer_without_tools_ends_the_turn() {
+    let mut s = set(vec![says("hello")]);
+    let mut heard = String::new();
+    let end = s.agent.say("hi", &mut |t| heard.push_str(t)).await.unwrap();
+    assert_eq!(end, Ended::Answer("hello".into()));
+    assert_eq!(heard, "hello");
+}
+
+#[tokio::test]
+async fn tool_results_go_back_in_order_with_their_ids() {
+    let mut s = set(vec![
+        calls(&[("Read", json!({"file_path": "a.txt"})), ("Read", json!({"file_path": "b.txt"}))]),
+        says("done"),
+    ]);
+    put(s.dir.path(), "a.txt", "aaa");
+    put(s.dir.path(), "b.txt", "bbb");
+    s.agent.say("read them", &mut |_| {}).await.unwrap();
+    let r = results(&s);
+    assert_eq!((r[0].id.as_str(), r[1].id.as_str()), ("id0", "id1"));
+    assert!(r[0].text.contains("aaa") && r[1].text.contains("bbb"));
+}
+
+#[tokio::test]
+async fn a_read_and_an_edit_in_one_reply_run_in_order() {
+    let edit = json!({"file_path": "a.txt", "old_string": "a", "new_string": "b"});
+    let mut s = set(vec![calls(&[("Read", json!({"file_path": "a.txt"})), ("Edit", edit)]), says("done")]);
+    put(s.dir.path(), "a.txt", "a");
+    s.agent.say("edit it", &mut |_| {}).await.unwrap();
+    assert_eq!(std::fs::read_to_string(s.dir.path().join("p/a.txt")).unwrap(), "b");
+}
+
+#[tokio::test]
+async fn refused_unknown_and_broken_calls_each_get_an_answer() {
+    let mut s = set(vec![
+        calls(&[
+            ("Bash", json!({"command": "echo hi > made.txt"})),
+            ("Launch", json!({})),
+            ("Read", Value::String("{\"file_path\": ".into())),
+        ]),
+        says("ok"),
+    ]);
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    let r = results(&s);
+    assert!(r.iter().all(|r| r.error));
+    assert!(r[0].text.contains("declined"));
+    assert!(r[1].text.contains("no tool called Launch") && r[1].text.contains("Read"));
+    assert!(r[2].text.contains("JSON"));
+    assert!(!s.dir.path().join("p/made.txt").exists());
+}
+
+#[tokio::test]
+async fn calls_in_a_reply_that_was_cut_off_do_not_run() {
+    let mut cut = calls(&[("Write", json!({"file_path": "a.txt", "content": "half"}))]).unwrap();
+    cut.stop = Stop::MaxTokens;
+    let mut s = set(vec![Ok(cut), says("again")]);
+    assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap(), Ended::CutOff);
+    assert!(!s.dir.path().join("p/a.txt").exists());
+    // the conversation can go on: no call is left without its result
+    s.agent.say("go on", &mut |_| {}).await.unwrap();
+    for m in s.model.sent.lock().unwrap().last().unwrap() {
+        assert!(!matches!(m, Message::Assistant(r) if !r.calls.is_empty()));
+    }
+}
+
+#[tokio::test]
+async fn the_step_limit_stops_a_loop() {
+    let mut s = set((0..9).map(|_| calls(&[("Glob", json!({"pattern": "*"}))])).collect());
+    s.agent.options.max_steps = 3;
+    assert_eq!(s.agent.say("loop", &mut |_| {}).await.unwrap(), Ended::StepLimit);
+    assert_eq!(s.model.sent.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn after_a_failed_request_the_turn_can_go_on_without_repeating_tools() {
+    let write = json!({"file_path": "a.txt", "content": "x"});
+    let lost = ModelError { kind: ErrorKind::Connection, message: "lost".into() };
+    let mut s = set(vec![calls(&[("Write", write)]), Err(lost), says("done")]);
+    assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap_err().kind, ErrorKind::Connection);
+    assert_eq!(s.agent.go_on(&mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+    assert_eq!(results(&s).len(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_dropped_halfway_leaves_a_usable_conversation() {
+    let mut s = set(vec![calls(&[("Bash", json!({"command": "sleep 20"}))]), says("fine")]);
+    s.user.will(Answer::Yes);
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(700), s.agent.say("go", &mut |_| {})).await;
+    assert!(cut.is_err());
+    s.agent.say("what happened?", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    let Message::Results(r) = &sent.last().unwrap()[2] else { panic!("no result for the dropped call") };
+    assert!(r[0].error && r[0].text.contains("interrupted"));
+}
+
+#[tokio::test]
+async fn a_refusal_by_the_model_is_reported_and_recorded() {
+    let mut no = says("").unwrap();
+    no.stop = Stop::Refused("policy".into());
+    let mut s = set(vec![Ok(no)]);
+    assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap(), Ended::Refused("policy".into()));
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    assert_eq!(Summary::read(&dir).unwrap().model_refusals, 1);
+}
+
+#[tokio::test]
+async fn the_record_holds_the_session_and_never_reaches_the_model() {
+    let mut reply = calls(&[("Read", json!({"file_path": "a.txt"})), ("Bash", json!({"command": "echo"}))]).unwrap();
+    reply.usage = Usage { input: 100, cached: 80, output: 7 };
+    let mut s = set(vec![Ok(reply), says("done")]);
+    put(s.dir.path(), "a.txt", "file words");
+    s.agent.say("my prompt", &mut |_| {}).await.unwrap();
+    let dir = s.dir.path().join("log");
+    let sent = format!("{:?}", s.model.sent.lock().unwrap());
+    assert!(!sent.contains("took_ms"));
+    drop(s.agent);
+    let file = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let text = std::fs::read_to_string(file).unwrap();
+    for want in ["my prompt", "file words", "\"declined\"", "took_ms"] {
+        assert!(text.contains(want), "{want} is missing from {text}");
+    }
+    let sum = Summary::read(&dir).unwrap();
+    assert_eq!((sum.replies.count, sum.input_tokens, sum.cached_tokens, sum.output_tokens), (2, 100, 80, 7));
+    assert_eq!(sum.tools["Read"].time.count, 1);
+    assert_eq!(sum.refusals["declined"], 1);
+}
+
+#[tokio::test]
+async fn going_on_after_a_cut_off_does_not_end_with_the_models_own_words() {
+    let mut cut = says("half an ans").unwrap();
+    cut.stop = Stop::MaxTokens;
+    let mut s = set(vec![Ok(cut), says("wer")]);
+    assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap(), Ended::CutOff);
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    assert!(matches!(sent[1].last().unwrap(), Message::Note(_)), "{:?}", sent[1]);
+}
+
+#[tokio::test]
+async fn a_turn_dropped_while_it_sums_up_keeps_what_the_user_said() {
+    /// Answers the first request, and never the second.
+    struct Stuck(Mutex<usize>, Mutex<Vec<Message>>);
+    impl Model for Stuck {
+        fn name(&self) -> &str {
+            "stuck"
+        }
+        fn reply<'a>(
+            &'a self,
+            r: Request<'a>,
+            _: &'a mut Heard<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<Reply, ModelError>> {
+            *self.1.lock().unwrap() = r.messages.to_vec();
+            let mut n = self.0.lock().unwrap();
+            *n += 1;
+            let stuck = *n == 2;
+            Box::pin(async move {
+                if stuck {
+                    std::future::pending::<()>().await;
+                }
+                let usage = Usage { input: 9000, ..Usage::default() };
+                Ok(Reply { text: "answer".into(), usage, ..Reply::default() })
+            })
+        }
+    }
+    let mut s = set(vec![]);
+    let model = Arc::new(Stuck(Mutex::default(), Mutex::default()));
+    s.agent.set_model(model.clone());
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("first words", &mut |_| {}).await.unwrap();
+    let cut = tokio::time::timeout(std::time::Duration::from_millis(100), s.agent.say("second words", &mut |_| {})).await;
+    assert!(cut.is_err());
+    s.agent.options.compact_at = None;
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let last = model.1.lock().unwrap().clone();
+    let words: Vec<_> = last.iter().filter_map(|m| if let Message::User(t) = m { Some(t.as_str()) } else { None }).collect();
+    assert_eq!(words, ["first words", "second words"]);
+}
+
+#[tokio::test]
+async fn a_failed_summary_leaves_the_conversation_as_it_was() {
+    let mut big = says("one").unwrap();
+    big.usage.input = 9000;
+    let mut s = set(vec![Ok(big), says(" "), says("two")]);
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("a", &mut |_| {}).await.unwrap();
+    assert_eq!(s.agent.say("b", &mut |_| {}).await.unwrap(), Ended::Answer("two".into()));
+    let sent = s.model.sent.lock().unwrap();
+    assert!(matches!(&sent[2][..], [Message::User(a), Message::Assistant(_), Message::User(b)] if a == "a" && b == "b"));
+}
+
+#[tokio::test]
+async fn figures_cover_one_period_and_count_errors_and_broken_lines() {
+    let mut s = set(vec![Err(ModelError { kind: ErrorKind::Connection, message: "gone".into() }), says("ok")]);
+    s.agent.say("go", &mut |_| {}).await.unwrap_err();
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    std::fs::write(dir.join("cut.jsonl"), "{\"at\": 1, \"en").unwrap();
+    std::fs::write(dir.join("notes.txt"), "not a record").unwrap();
+    let all = Summary::read(&dir).unwrap();
+    assert_eq!((all.model_errors, all.replies.count, all.unreadable), (1, 1, 1));
+    let old = Summary::between(&dir, 0, 1000).unwrap();
+    assert_eq!((old.model_errors, old.replies.count), (0, 0));
+    let off = Recorder::off();
+    off.write(|| panic!("nothing is worked out when nothing is kept"));
+    assert_eq!(off.lost(), 0);
+}
+
+// Long conversations
+
+fn used(reply: Result<Reply, ModelError>, input: u64) -> Result<Reply, ModelError> {
+    reply.map(|r| Reply { usage: Usage { input, ..Usage::default() }, ..r })
+}
+
+fn asks_for_summary(m: &[Message]) -> bool {
+    matches!(m.last(), Some(Message::User(t)) if t.starts_with("Sum up"))
+}
+
+/// The whole text of the last request.
+fn last(s: &Set) -> String {
+    format!("{:?}", s.model.sent.lock().unwrap().last().unwrap())
+}
+
+#[tokio::test]
+async fn what_the_user_said_outlives_many_summaries() {
+    let limit = format!("LIMIT: never touch prod {}", "x".repeat(39_950));
+    let mut s = set(vec![used(says("a"), 9000), says("SUMMARY-ONE"), used(says("b"), 20_000), says("SUMMARY-TWO"), says("c")]);
+    s.agent.options.compact_at = Some(5000);
+    for text in [&limit, "second", "third"] {
+        s.agent.say(text, &mut |_| {}).await.unwrap();
+    }
+    let sent = s.model.sent.lock().unwrap();
+    let [Message::User(block), Message::User(third)] = &sent.last().unwrap()[..] else { panic!("{sent:?}") };
+    assert_eq!(third, "third");
+    let words = block.split("Your summary:").next().unwrap();
+    assert!(words.contains("LIMIT: never touch prod") && words.contains("second"), "{words}");
+    assert!(!words.contains("SUMMARY") && !words.contains("third"), "the model's words are not the user's");
+    assert_eq!(block.matches("was summed up").count(), 1, "nothing is nested");
+    assert!(block.contains("SUMMARY-TWO") && !block.contains("SUMMARY-ONE"));
+}
+
+#[tokio::test]
+async fn a_very_long_message_is_cut_and_hides_no_other() {
+    let long = format!("START {} END", "é".repeat(30_000));
+    let mut s = set(vec![says("a"), used(says("b"), 9000), says("SUMMARY"), says("c")]);
+    s.agent.options.compact_at = Some(30_000);
+    s.agent.say("LIMIT: never touch prod", &mut |_| {}).await.unwrap();
+    s.agent.say(&long, &mut |_| {}).await.unwrap();
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    let sent = last(&s);
+    for part in ["LIMIT: never touch prod", "START é", "é END", "bytes were left out here", "SUMMARY"] {
+        assert!(sent.contains(part), "{part} is missing");
+    }
+    assert!(sent.len() < 45_000, "{}", sent.len());
+}
+
+#[tokio::test]
+async fn hundreds_of_messages_keep_the_newest_and_say_so() {
+    let mut replies: Vec<_> = (0..300).map(|_| says("a")).collect();
+    replies.extend([used(says("b"), 9000), says("SUMMARY"), says("c")]);
+    let mut s = set(replies);
+    for i in 0..301 {
+        s.agent.say(&format!("message {i} {}", "x".repeat(500)), &mut |_| {}).await.unwrap();
+    }
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    let sent = last(&s);
+    assert!(sent.contains("message 300 ") && sent.contains("101 older messages were left out"), "{sent}");
+    assert!(sent.len() < 60_000, "{}", sent.len());
+}
+
+#[tokio::test]
+async fn a_large_result_is_noticed_before_it_is_sent() {
+    let mut s = set(vec![used(calls(&[("Read", json!({"file_path": "a.txt"}))]), 100), says("SUMMARY"), says("done")]);
+    s.agent.options.compact_at = Some(4000);
+    put(s.dir.path(), "a.txt", &"some words on a line\n".repeat(1500));
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(asks_for_summary(&s.model.sent.lock().unwrap()[1]));
+    assert!(last(&s).contains("SUMMARY"));
+}
+
+/// Takes only requests up to a size, like a service. Reads a file, and then answers.
+struct Small {
+    most: usize,
+    /// The size of each request, and whether it asked for a summary.
+    sent: Mutex<Vec<(usize, bool)>>,
+    says_usage: bool,
+}
+
+impl Model for Small {
+    fn name(&self) -> &str {
+        "small"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> futures::future::BoxFuture<'a, Result<Reply, ModelError>> {
+        let (size, sums_up) = (format!("{:?}", r.messages).len(), asks_for_summary(r.messages));
+        self.sent.lock().unwrap().push((size, sums_up));
+        let reply = if size > self.most {
+            Err(ModelError { kind: ErrorKind::Rejected, message: "context length exceeded".into() })
+        } else if sums_up {
+            says("SUMMARY")
+        } else if self.sent.lock().unwrap().len() == 1 {
+            calls(&[("Read", json!({"file_path": "a.txt"}))])
+        } else {
+            says("done")
+        };
+        Box::pin(async move { if self.says_usage { used(reply, size as u64 / 4) } else { reply } })
+    }
+}
+
+#[tokio::test]
+async fn a_conversation_that_got_too_long_for_the_service_goes_on() {
+    for (says_usage, compact_at) in [(true, Some(4000)), (false, Some(4000)), (false, None)] {
+        let mut s = set(vec![]);
+        let model = Arc::new(Small { most: 32_000, sent: Mutex::default(), says_usage });
+        s.agent.set_model(model.clone());
+        s.agent.options.compact_at = compact_at;
+        put(s.dir.path(), "a.txt", &"some words on a line\n".repeat(2800));
+        let end = s.agent.say("go", &mut |_| {}).await;
+        assert_eq!(end.unwrap(), Ended::Answer("done".into()), "{:?}", model.sent.lock().unwrap());
+        assert!(model.sent.lock().unwrap().len() <= 5);
+    }
+}
+
+#[tokio::test]
+async fn an_error_that_no_summary_helps_against_is_told_and_changes_nothing() {
+    let no = |m: &str| Err(ModelError { kind: ErrorKind::Rejected, message: m.into() });
+    let read = || calls(&[("Read", json!({"file_path": "a.txt"}))]);
+    let mut s = set(vec![read(), no("wrong option"), no("for the summary"), says("done")]);
+    put(s.dir.path(), "a.txt", &"some words on a line\n".repeat(500));
+    let e = s.agent.say("go", &mut |_| {}).await.unwrap_err();
+    assert_eq!(e.message, "wrong option");
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(results(&s)[0].text.len() > 10_000);
+    // Without anything large there is nothing to try.
+    let mut s = set(vec![no("wrong option"), says("done")]);
+    s.agent.say("go", &mut |_| {}).await.unwrap_err();
+    assert_eq!(s.model.sent.lock().unwrap().len(), 1);
+}
+
+/// A service rejects a message that is too long, and then every later request that still holds it.
+#[tokio::test]
+async fn a_message_that_was_not_answered_can_be_taken_back() {
+    let no = Err(ModelError { kind: ErrorKind::Rejected, message: "too long".into() });
+    let mut s = set(vec![says("hello"), no, says("fine")]);
+    s.agent.say("hi", &mut |_| {}).await.unwrap();
+    assert_eq!(s.agent.take_back(), None, "it was answered");
+    s.agent.say("a whole book", &mut |_| {}).await.unwrap_err();
+    assert_eq!(s.agent.take_back().as_deref(), Some("a whole book"));
+    assert_eq!(s.agent.take_back(), None);
+    s.agent.say("a page", &mut |_| {}).await.unwrap();
+    let last = last(&s);
+    assert!(last.contains("a page") && last.contains("hello") && !last.contains("a whole book"), "{last}");
+}
+
+#[tokio::test]
+async fn a_summary_is_not_taken_back() {
+    let blip = Err(ModelError { kind: ErrorKind::Connection, message: "blip".into() });
+    let read = used(calls(&[("Glob", json!({"pattern": "*"}))]), 9000);
+    let mut s = set(vec![read, says("SUMMARY"), blip, says("done")]);
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("go", &mut |_| {}).await.unwrap_err();
+    assert_eq!(s.agent.take_back(), None, "it was worked on");
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(last(&s).contains("SUMMARY"));
+}
+
+#[tokio::test]
+async fn a_failed_summary_is_tried_again_once_the_conversation_has_grown() {
+    let blip = Err(ModelError { kind: ErrorKind::Connection, message: "blip".into() });
+    let next = |input| used(calls(&[("Glob", json!({"pattern": "*"}))]), input);
+    // No summary is asked for at 9100, since that is hardly more than 9000.
+    let mut s = set(vec![next(9000), blip, next(9100), next(9950), says("SUMMARY"), says("done")]);
+    s.agent.options.compact_at = Some(5000);
+    assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+    let asked: Vec<_> = s.model.sent.lock().unwrap().iter().map(|m| asks_for_summary(m)).collect();
+    assert_eq!(asked, [false, true, false, false, true, false]);
+}
+
+#[tokio::test]
+async fn nothing_is_summed_up_before_the_first_answer() {
+    let mut s = set(vec![used(says(""), 5000), says("done")]);
+    s.agent.options.compact_at = Some(4000);
+    s.agent.say("first", &mut |_| {}).await.unwrap();
+    s.agent.say("second", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    assert!(sent.len() == 2 && matches!(&sent[1][..], [Message::User(a), Message::User(b)] if a == "first" && b == "second"));
+}
+
+/// Gives a picture.
+struct Shot(tools::Spec);
+impl tools::Tool for Shot {
+    fn spec(&self) -> &tools::Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, _: &Path) -> Result<tools::Plan, String> {
+        Ok(tools::Access::Own.into())
+    }
+    fn run(&self, _: misan_harness::guard::Job) -> futures::future::BoxFuture<'static, tools::Output> {
+        let images = vec![tools::Image { media: "image/png".into(), data: "PICTURE".into() }];
+        Box::pin(async move { tools::Output { images, ..tools::Output::ok("a shot") } })
+    }
+}
+
+#[tokio::test]
+async fn pictures_are_left_out_when_a_conversation_is_summed_up() {
+    let s = set(vec![]);
+    let no = Err(ModelError { kind: ErrorKind::Rejected, message: "too many bytes".into() });
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[("Shot", json!({}))]), no, says("SUMMARY"), says("done")]), ..Fake::default() });
+    let guard = Guard::new(Settings::new(s.dir.path()).unwrap(), s.user.clone());
+    let shot = Shot(tools::Spec::new("Shot", "Takes a picture.", json!({"type": "object"})));
+    let mut agent = Agent::new(model.clone(), vec![Arc::new(shot)], guard, Recorder::off(), Options::default());
+    assert_eq!(agent.say("go", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+    let sent: Vec<_> = model.sent.lock().unwrap().iter().map(|m| format!("{m:?}")).collect();
+    assert!(sent[1].contains("PICTURE"));
+    assert!(!sent[2].contains("PICTURE") && sent[2].contains("a shot") && sent[2].contains("pictures were left out"), "{}", sent[2]);
+}
+
+// Turns that were dropped, and notices
+
+/// Works until a file is there, and then drops the turn.
+async fn drop_once_there(agent: &mut Agent, text: &str, file: &Path) {
+    let there = async {
+        while !file.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let mut heard = |_: &str| {};
+    tokio::select! {
+        end = agent.say(text, &mut heard) => panic!("it ended: {end:?}"),
+        () = there => {}
+    }
+}
+
+fn record(dir: &Path) -> String {
+    let files = std::fs::read_dir(dir).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap());
+    files.collect()
+}
+
+#[tokio::test]
+async fn a_dropped_turn_keeps_what_was_done_and_says_what_was_not() {
+    let list = [
+        ("Read", json!({"file_path": "a.txt"})),
+        ("Bash", json!({"command": "echo ran > ran.txt; sleep 20"})),
+        ("Write", json!({"file_path": "b.txt", "content": "x"})),
+    ];
+    let mut s = set(vec![calls(&list), says("fine")]);
+    put(s.dir.path(), "a.txt", "PRECIOUS");
+    s.user.will(Answer::Yes);
+    let ran = s.dir.path().join("p/ran.txt");
+    drop_once_there(&mut s.agent, "go", &ran).await;
+    s.agent.say("what happened?", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap().last().unwrap().clone();
+    let Message::Results(r) = &sent[2] else { panic!("{sent:?}") };
+    assert!(!r[0].error && r[0].text.contains("PRECIOUS"), "{}", r[0].text);
+    assert!(r[1].error && r[1].text.contains("interrupted"), "{}", r[1].text);
+    assert!(r[2].error && r[2].text.contains("did not start"), "{}", r[2].text);
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    let text = record(&dir);
+    let tools: Vec<_> = text.lines().filter(|l| l.contains("\"kind\":\"tool\"")).collect();
+    assert!(tools.len() == 2 && tools[1].contains("echo ran") && tools[1].contains("interrupted"), "{text}");
+}
+
+#[tokio::test]
+async fn a_call_is_in_the_record_even_if_the_agent_goes_away_while_it_runs() {
+    let mut s = set(vec![calls(&[("Bash", json!({"command": "echo ran > ran.txt; sleep 20"}))])]);
+    s.user.will(Answer::Yes);
+    let ran = s.dir.path().join("p/ran.txt");
+    drop_once_there(&mut s.agent, "go", &ran).await;
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    assert!(record(&dir).contains("echo ran"));
+}
+
+#[tokio::test]
+async fn news_after_an_answer_comes_without_a_push_to_go_on() {
+    let mut cut = says("half").unwrap();
+    cut.stop = Stop::MaxTokens;
+    let mut s = set(vec![says("all done"), Ok(cut), says("ok")]);
+    let (notices, from) = tools::jobs::Notices::new();
+    s.agent = s.agent.background(from, Arc::default());
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    notices.send("Task 1 ended.");
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap().clone();
+    assert!(matches!(&sent[1][1..], [Message::Assistant(_), Message::Note(n)] if n == "Task 1 ended."), "{:?}", sent[1]);
+    // After an answer that broke off, the note is right, and the record holds it.
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(last(&s).contains("Go on from"));
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    let text = record(&dir);
+    assert!(text.lines().any(|l| l.contains("\"kind\":\"notice\"") && l.contains("Go on from")), "{text}");
+}
+
+#[tokio::test]
+async fn far_too_much_news_is_cut_to_the_newest_and_says_so() {
+    let mut s = set(vec![says("a"), says("b"), says("c")]);
+    let (notices, from) = tools::jobs::Notices::new();
+    s.agent = s.agent.background(from, Arc::default());
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    notices.send("Agent scout (task 1) is done. Its report:\nold report");
+    for i in 0..200 {
+        notices.send(format!("Monitor 3 (log):\nline {i} {}", "x".repeat(1000)));
+    }
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let sent = last(&s);
+    assert!(sent.len() < 120_000, "{}", sent.len());
+    assert!(sent.contains("line 199 ") && !sent.contains("line 5 ") && !sent.contains("old report"));
+    assert!(sent.contains("older notices were left out") && sent.contains("Agent scout (task 1) is done"), "says which");
+    // One that is too long by itself is cut.
+    notices.send(format!("FIRST {} LAST", "y".repeat(300_000)));
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap().last().unwrap().clone();
+    let Some(Message::Note(n)) = sent.last() else { panic!() };
+    assert!(n.len() < 101_000 && n.contains("FIRST") && n.contains("LAST") && n.contains("left out"));
+}

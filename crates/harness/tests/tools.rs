@@ -1,0 +1,485 @@
+mod common;
+use common::*;
+use misan_harness::guard::Answer;
+use serde_json::json;
+
+#[tokio::test]
+async fn read_numbers_the_lines_and_can_start_partway() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "one\ntwo\nthree\n");
+    assert_eq!(r.read("a.txt").await.text, "1\tone\n2\ttwo\n3\tthree\n");
+    let out = r.call("Read", json!({"file_path": p, "offset": 2, "limit": 1})).await.unwrap();
+    assert!(out.text.starts_with("2\ttwo\n"));
+    assert!(out.text.contains("offset 3"), "says where to go on: {}", out.text);
+}
+
+#[tokio::test]
+async fn read_says_plainly_what_went_wrong() {
+    let mut r = Rig::new();
+    let out = r.read("none.txt").await;
+    assert!(out.error && out.text.contains("does not exist"), "{}", out.text);
+    std::fs::write(r.root.join("b.bin"), [0u8, 159, 146, 150]).unwrap();
+    let out = r.read("b.bin").await;
+    assert!(out.error && out.text.contains("not text"), "{}", out.text);
+    r.put("empty.txt", "");
+    let out = r.read("empty.txt").await;
+    assert!(!out.error && out.text.contains("empty"));
+}
+
+#[tokio::test]
+async fn a_long_file_is_cut_with_a_way_to_go_on() {
+    let mut r = Rig::new();
+    r.put("long.txt", &"some words on a line\n".repeat(5000));
+    let out = r.read("long.txt").await;
+    assert!(out.text.lines().count() <= 2001);
+    assert!(out.text.contains("offset 2001"));
+}
+
+#[tokio::test]
+async fn edit_replaces_one_match_and_keeps_line_endings() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "x = 1\r\ny = 2\r\n");
+    r.read("a.txt").await;
+    let out = r
+        .call("Edit", json!({"file_path": p, "old_string": "x = 1\ny", "new_string": "x = 5\nz"}))
+        .await
+        .unwrap();
+    assert!(!out.error, "{}", out.text);
+    assert_eq!(r.text("a.txt"), "x = 5\r\nz = 2\r\n");
+}
+
+#[tokio::test]
+async fn edit_leaves_the_file_alone_when_the_match_is_missing_or_not_unique() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "a a\n");
+    r.read("a.txt").await;
+    let out = r.call("Edit", json!({"file_path": p, "old_string": "q", "new_string": "b"})).await.unwrap();
+    assert!(out.error && out.text.contains("not found"));
+    let out = r.call("Edit", json!({"file_path": p, "old_string": "a", "new_string": "b"})).await.unwrap();
+    assert!(out.error && out.text.contains("2 matches"));
+    assert_eq!(r.text("a.txt"), "a a\n");
+    let all = json!({"file_path": p, "old_string": "a", "new_string": "b", "replace_all": true});
+    assert!(!r.call("Edit", all).await.unwrap().error);
+    assert_eq!(r.text("a.txt"), "b b\n");
+}
+
+#[tokio::test]
+async fn write_makes_the_file_and_its_folders() {
+    let mut r = Rig::new();
+    let p = r.path("new/deep/a.txt");
+    let out = r.call("Write", json!({"file_path": p, "content": "hi"})).await.unwrap();
+    assert!(!out.error, "{}", out.text);
+    assert_eq!(r.text("new/deep/a.txt"), "hi");
+    assert_eq!(std::fs::read_dir(r.root.join("new/deep")).unwrap().count(), 1, "no leftovers");
+}
+
+#[tokio::test]
+async fn glob_lists_newest_last_and_respects_gitignore() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".gitignore", "skip/\n");
+    r.put("skip/a.rs", "");
+    r.put("src/a.rs", "");
+    r.put("src/b.txt", "");
+    r.put("z.rs", "");
+    changed(&r, "z.rs", 1000);
+    changed(&r, "src/a.rs", 2000);
+    let out = r.call("Glob", json!({"pattern": "**/*.rs"})).await.unwrap();
+    assert_eq!(out.text, "z.rs\nsrc/a.rs\n", "the newest comes last");
+    let out = r.call("Glob", json!({"pattern": "*.zip"})).await.unwrap();
+    assert!(out.text.contains("No files"));
+}
+
+/// Sets when a file was changed, in seconds after 1970.
+fn changed(r: &Rig, name: &str, secs: u64) {
+    let file = std::fs::File::options().write(true).open(r.root.join(name)).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs)).unwrap();
+}
+
+#[tokio::test]
+async fn glob_keeps_the_newest_hundred() {
+    let mut r = Rig::new();
+    for i in 0..103 {
+        r.put(&format!("f{i:03}"), "");
+        changed(&r, &format!("f{i:03}"), 5000 - i);
+    }
+    let out = r.call("Glob", json!({"pattern": "f*"})).await.unwrap().text;
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!((lines.len(), lines[0], lines[99]), (101, "f099", "f000"), "{out}");
+    assert!(lines[100].contains("3 older files left out"), "{out}");
+}
+
+async fn search(r: &mut Rig, tool: &str, input: serde_json::Value) -> misan_harness::tools::Output {
+    r.call(tool, input).await.unwrap()
+}
+
+#[tokio::test]
+async fn searches_name_files_as_read_takes_them() {
+    let mut r = Rig::new();
+    r.put("a.rs", "root\n");
+    r.put("src/a.rs", "inner\n");
+    assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.rs", "path": "src"})).await.text, "src/a.rs\n");
+    assert_eq!(search(&mut r, "Grep", json!({"pattern": "inner", "path": "src"})).await.text, "src/a.rs\n");
+    // Outside the project the whole path is needed.
+    let far = outside(&r.root, "far");
+    std::fs::create_dir(&far).unwrap();
+    std::fs::write(std::path::Path::new(&far).join("b.rs"), "inner\n").unwrap();
+    for tool in [("Glob", "*.rs"), ("Grep", "inner")] {
+        let out = search(&mut r, tool.0, json!({"pattern": tool.1, "path": far})).await.text;
+        assert!(out.trim().ends_with("far/b.rs") && std::path::Path::new(out.trim()).is_absolute(), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn searches_say_when_the_path_is_not_there() {
+    let mut r = Rig::new();
+    for tool in ["Glob", "Grep"] {
+        let out = search(&mut r, tool, json!({"pattern": "x", "path": "nope"})).await;
+        assert!(out.error && out.text.contains("does not exist"), "{tool}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn patterns_may_start_with_a_dot_or_be_full_paths() {
+    let mut r = Rig::new();
+    r.put("src/a.rs", "x\n");
+    r.put("src/deep/b.rs", "x\n");
+    let full = format!("{}/src/*.rs", r.root.to_str().unwrap());
+    for pattern in ["./src/*.rs", &full] {
+        assert_eq!(search(&mut r, "Glob", json!({"pattern": pattern})).await.text, "src/a.rs\n", "{pattern}");
+        let g = json!({"pattern": "x", "glob": pattern});
+        assert_eq!(search(&mut r, "Grep", g).await.text, "src/a.rs\n", "{pattern}");
+    }
+    assert_eq!(search(&mut r, "Glob", json!({"pattern": full, "path": "src"})).await.text, "src/a.rs\n");
+    let away = format!("{}/*.rs", outside(&r.root, "elsewhere").replace('\\', "/"));
+    let out = search(&mut r, "Glob", json!({"pattern": away})).await;
+    assert!(out.error && out.text.contains("path"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn searches_tell_that_ignored_files_are_left_out() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".gitignore", "out/\n*.log\n");
+    r.put("out/a.js", "x");
+    r.put("b.log", "x");
+    for tool in misan_harness::tools::base() {
+        if matches!(tool.spec().name.as_str(), "Glob" | "Grep") {
+            assert!(tool.spec().description.contains("git ignores"), "{}", tool.spec().description);
+        }
+    }
+    assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.js"})).await.text, "No files found.");
+    assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.js", "path": "out"})).await.text, "out/a.js\n");
+    assert_eq!(search(&mut r, "Grep", json!({"pattern": "x", "path": "b.log"})).await.text, "b.log\n");
+}
+
+#[tokio::test]
+async fn grep_knows_windows_line_ends() {
+    let mut r = Rig::new();
+    r.put("a.rs", "fn one();\r\nfn two();\r\n");
+    let c = json!({"pattern": "^fn two\\(\\);$", "output_mode": "content"});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.rs:2:fn two();\n");
+    for pattern in ["one\\(\\);\\r?\\nfn", "one\nfn"] {
+        let out = search(&mut r, "Grep", json!({ "pattern": pattern })).await;
+        assert!(out.error && out.text.contains("multiline"), "{}", out.text);
+    }
+    let over = json!({"pattern": "one\\(\\);\\r?\\nfn", "multiline": true});
+    assert_eq!(search(&mut r, "Grep", over).await.text, "a.rs\n");
+}
+
+#[tokio::test]
+async fn grep_shows_the_match_in_a_cut_line() {
+    let mut r = Rig::new();
+    r.put("a.txt", &format!("{}needle{}\nneedle{}\n", "x".repeat(900), "y".repeat(900), "z".repeat(900)));
+    let out = search(&mut r, "Grep", json!({"pattern": "needle", "output_mode": "content"})).await.text;
+    let lines: Vec<_> = out.lines().collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines.iter().all(|l| l.contains("needle") && l.ends_with(" [line cut]") && l.len() < 600), "{out}");
+}
+
+#[tokio::test]
+async fn one_large_match_stays_within_the_limit() {
+    let mut r = Rig::new();
+    r.put("big.txt", &format!("start\n{}here\n", "some words here\n".repeat(20_000)));
+    let c = json!({"pattern": "start.*here", "multiline": true, "output_mode": "content", "head_limit": 1});
+    let out = search(&mut r, "Grep", c).await.text;
+    assert!(out.len() < 31_000 && out.contains("limit"), "{} bytes", out.len());
+}
+
+#[tokio::test]
+async fn grep_says_how_many_files_it_could_not_search() {
+    let mut r = Rig::new();
+    r.put("a.txt", "needle\n");
+    // One line that is larger than what a search may hold in memory.
+    r.put("b.txt", &"x".repeat(70 * 1024 * 1024));
+    for multiline in [false, true] {
+        let c = json!({"pattern": "needle\\s*", "multiline": multiline});
+        let out = search(&mut r, "Grep", c).await.text;
+        assert!(out.starts_with("a.txt\n") && out.contains("1 file could not be searched"), "{out}");
+    }
+}
+
+#[tokio::test]
+async fn grep_takes_what_claude_codes_models_send() {
+    let mut r = Rig::new();
+    r.put("a.rs", "1\n2\nhit\n4\n5\n");
+    r.put("b.py", "hit\n");
+    let c = json!({"pattern": "hit", "type": "rust", "output_mode": "content", "-n": true, "-B": 1, "-A": 2});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.rs-2-2\na.rs:3:hit\na.rs-4-4\na.rs-5-5\n");
+    let c = json!({"pattern": "hit", "glob": "*.rs", "output_mode": "content", "-C": 1});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.rs-2-2\na.rs:3:hit\na.rs-4-4\n");
+    r.put("many.txt", "m1\nm2\nm3\nm4\n");
+    let c = json!({"pattern": "m", "path": "many.txt", "output_mode": "content", "offset": 1, "head_limit": 2});
+    let out = search(&mut r, "Grep", c).await.text;
+    assert!(out.starts_with("many.txt:2:m2\nmany.txt:3:m3\n[") && !out.contains("m4"), "{out}");
+    let out = search(&mut r, "Grep", json!({"pattern": "hit", "offset": 5})).await.text;
+    assert!(out.contains("offset 5"), "{out}");
+    let e = r.call("Grep", json!({"pattern": "hit", "type": "nope"})).await.unwrap_err();
+    assert!(e.message.contains("nope"), "{}", e.message);
+}
+
+#[tokio::test]
+async fn utf16_files_are_read_and_stay_utf16() {
+    let wide = |s: &str, big: bool| -> Vec<u8> {
+        std::iter::once(0xfeff_u16)
+            .chain(s.encode_utf16())
+            .flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() })
+            .collect()
+    };
+    for big in [false, true] {
+        let mut r = Rig::new();
+        let p = r.path("a.txt");
+        std::fs::write(&p, wide("one é日\r\ntwo\r\n", big)).unwrap();
+        assert_eq!(r.read("a.txt").await.text, "1\tone é日\n2\ttwo\n");
+        let out = r.call("Edit", json!({"file_path": p, "old_string": "two", "new_string": "2"})).await.unwrap();
+        assert!(!out.error, "{}", out.text);
+        assert_eq!(std::fs::read(&p).unwrap(), wide("one é日\r\n2\r\n", big));
+        let out = r.call("Write", json!({"file_path": p, "content": "new"})).await.unwrap();
+        assert!(!out.error, "{}", out.text);
+        assert_eq!(std::fs::read(&p).unwrap(), wide("new", big));
+    }
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_shown_says_how_to_replace_it() {
+    let mut r = Rig::new();
+    std::fs::write(r.root.join("b.bin"), [0u8, 159, 146, 150]).unwrap();
+    std::fs::write(r.root.join("c.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    std::fs::File::create(r.root.join("d.txt")).unwrap().set_len(65 * 1024 * 1024).unwrap();
+    for name in ["b.bin", "c.png", "d.txt"] {
+        let out = r.read(name).await;
+        assert!(out.error && out.text.contains("remove it"), "{name}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn overlapping_matches_and_changes_of_line_ends_only_are_refused() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "}\r\n}\r\n}\r\n");
+    r.read("a.txt").await;
+    let out = r.call("Edit", json!({"file_path": p, "old_string": "}\n}", "new_string": "x"})).await.unwrap();
+    assert!(out.error && out.text.contains("more than one"), "{}", out.text);
+    let c = json!({"file_path": p, "old_string": "}\r\n}\r\n}", "new_string": "}\n}\n}"});
+    let out = r.call("Edit", c).await.unwrap();
+    assert!(out.error && out.text.contains("line ends"), "{}", out.text);
+    assert_eq!(r.text("a.txt"), "}\r\n}\r\n}\r\n");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn saving_keeps_the_access_rights_of_a_file() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "a longer old text\n");
+    let icacls = |more: &[&str]| {
+        let out = std::process::Command::new("icacls").arg(&p).args(more).output().unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    // Guests may not read it.
+    icacls(&["/deny", "*S-1-5-32-546:(R)"]);
+    let before = icacls(&[]);
+    assert!(before.contains("(DENY)"), "{before}");
+    r.read("a.txt").await;
+    for content in ["new", "a new text that is much longer than the old one was\n"] {
+        let out = r.call("Write", json!({"file_path": p, "content": content})).await.unwrap();
+        assert!(!out.error, "{}", out.text);
+        assert_eq!(r.text("a.txt"), content);
+        assert_eq!(icacls(&[]), before);
+    }
+    assert_eq!(std::fs::read_dir(&r.root).unwrap().count(), 1, "no leftovers");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saving_keeps_the_mode_of_a_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "old");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+    r.read("a.txt").await;
+    assert!(!r.call("Write", json!({"file_path": p, "content": "new"})).await.unwrap().error);
+    assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+}
+
+#[tokio::test]
+async fn grep_finds_files_lines_and_counts() {
+    let mut r = Rig::new();
+    r.put("a.rs", "fn one() {}\nfn two() {}\n");
+    r.put("b.txt", "fn three\n");
+    let out = r.call("Grep", json!({"pattern": "fn \\w+"})).await.unwrap();
+    let mut files: Vec<_> = out.text.lines().collect();
+    files.sort();
+    assert_eq!(files, ["a.rs", "b.txt"]);
+    let lines = json!({"pattern": "TWO", "-i": true, "output_mode": "content", "glob": "*.rs"});
+    assert_eq!(r.call("Grep", lines).await.unwrap().text, "a.rs:2:fn two() {}\n");
+    let count = json!({"pattern": "fn", "output_mode": "count", "glob": "*.rs"});
+    assert_eq!(r.call("Grep", count).await.unwrap().text, "a.rs:2\n");
+    let out = r.call("Grep", json!({"pattern": "("})).await.unwrap();
+    assert!(out.error && out.text.contains("pattern"));
+}
+
+#[tokio::test]
+async fn grep_shows_context_and_stops_at_the_limit() {
+    let mut r = Rig::new();
+    r.put("a.txt", "a\nhit\nb\n");
+    let c = json!({"pattern": "hit", "output_mode": "content", "context": 1});
+    assert_eq!(r.call("Grep", c).await.unwrap().text, "a.txt-1-a\na.txt:2:hit\na.txt-3-b\n");
+    r.put("many.txt", &"hit\n".repeat(50));
+    let c = json!({"pattern": "hit", "output_mode": "content", "glob": "many.txt", "head_limit": 3});
+    let out = r.call("Grep", c).await.unwrap();
+    assert_eq!(out.text.matches("many.txt:").count(), 3);
+    assert!(out.text.contains("limit"), "{}", out.text);
+}
+
+async fn shell(r: &mut Rig, tool: &str, command: &str) -> misan_harness::tools::Output {
+    r.user.will(Answer::Yes);
+    r.call(tool, json!({ "command": command })).await.unwrap()
+}
+
+#[tokio::test]
+async fn shells_run_in_the_project_and_report_the_exit_code() {
+    let mut r = Rig::new();
+    r.put("here.txt", "x");
+    for (tool, list, fail) in [("Bash", "ls", "echo no >&2; exit 3"), ("PowerShell", "ls -Name", "exit 3")] {
+        let out = shell(&mut r, tool, list).await;
+        assert!(!out.error && out.text.contains("here.txt"), "{tool}: {}", out.text);
+        let out = shell(&mut r, tool, fail).await;
+        assert!(out.error && out.text.contains("Exit code 3"), "{tool}: {}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn shells_keep_quotes_and_other_alphabets() {
+    let mut r = Rig::new();
+    assert_eq!(shell(&mut r, "Bash", "printf '%s' \"a 'b' \\\"c\\\" é日\"").await.text, "a 'b' \"c\" é日");
+    assert_eq!(shell(&mut r, "PowerShell", "Write-Output \"a 'b' é日\"").await.text.trim(), "a 'b' é日");
+}
+
+#[tokio::test]
+async fn a_command_that_runs_too_long_is_stopped_with_everything_it_started() {
+    let mut r = Rig::new();
+    r.user.will(Answer::Yes);
+    let t = std::time::Instant::now();
+    // The limit leaves a slow computer time to start Bash.
+    let c = json!({"command": "echo first; (sleep 8; echo late > late.txt) & sleep 30", "timeout": 5000});
+    let out = r.call("Bash", c).await.unwrap();
+    assert!(t.elapsed().as_secs() < 20);
+    assert!(out.error && out.text.contains("first") && out.text.contains("5000 ms"), "{}", out.text);
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    assert!(!r.root.join("late.txt").exists(), "a child process went on running");
+}
+
+#[tokio::test]
+async fn long_output_keeps_its_start_and_end() {
+    let mut r = Rig::new();
+    let out = shell(&mut r, "Bash", "echo START; seq 1 200000; echo END").await;
+    assert!(out.text.len() < 40_000);
+    assert!(out.text.starts_with("START") && out.text.trim_end().ends_with("END"));
+    assert!(out.text.contains("left out"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_takes_stderr_of_a_program_that_ended_well_as_success() {
+    let mut r = Rig::new();
+    let fine = "cmd /c 'echo fine 1>&2 & exit 0' 2>&1";
+    let out = shell(&mut r, "PowerShell", fine).await;
+    assert!(!out.error && out.text.contains("fine"), "{}", out.text);
+    for (command, code) in [
+        ("cmd /c 'echo no 1>&2 & exit 3' 2>&1".to_string(), "Exit code 3"),
+        (format!("{fine}; Get-Item nothing-there"), "Exit code 1"),
+        ("cmd /c exit 0; Write-Error boom".to_string(), "Exit code 1"),
+    ] {
+        let out = shell(&mut r, "PowerShell", &command).await;
+        assert!(out.error && out.text.contains(code), "{command}: {}", out.text);
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn powershell_refuses_a_command_too_long_to_start_before_asking() {
+    let mut r = Rig::new();
+    let long = format!("$a = '{}'; $a.Length", "x".repeat(33_000));
+    let e = r.call("PowerShell", json!({ "command": long })).await.unwrap_err();
+    assert!(e.kind == "arguments" && e.message.contains("too long"), "{}", e.message);
+    assert_eq!(r.user.count(), 0);
+    let out = shell(&mut r, "PowerShell", &format!("$a = '{}'; $a.Length", "\"".repeat(15_000))).await;
+    assert_eq!(out.text.trim(), "15000");
+    // Just under the limit the command still starts.
+    let out = shell(&mut r, "PowerShell", &format!("$a = '{}'; $a.Length", "x".repeat(31_970))).await;
+    assert_eq!(out.text.trim(), "31970", "{}", out.text);
+}
+
+#[tokio::test]
+async fn nothing_of_the_harness_stays_in_the_variables_of_a_command() {
+    let mut r = Rig::new();
+    let out = shell(&mut r, "Bash", "echo \"[${c:-unset}][${MISAN_COMMAND:-unset}]$#\"").await;
+    assert_eq!(out.text, "[unset][unset]0\n");
+}
+
+#[tokio::test]
+async fn long_output_is_not_cut_inside_a_character() {
+    let mut r = Rig::new();
+    let out = shell(&mut r, "Bash", "printf x; yes 日本 | head -n 10000").await;
+    assert!(out.text.contains("left out") && !out.text.contains('\u{fffd}'), "{}", out.text.len());
+}
+
+#[tokio::test]
+async fn bash_gets_exactly_the_text_that_was_approved() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    r.put("s.sh", "echo one");
+    r.put("t.sh", "echo two");
+    let mut run = async |c: &str| r.call("Bash", json!({ "command": c })).await.unwrap().text;
+    assert_eq!(run(". ./s.sh\n. ./t.sh").await, "one\ntwo\n");
+    assert_eq!(run("./s.sh\n./t.sh").await, "one\ntwo\n");
+    assert_eq!(run(r"printf '%s' '\\srv\d'").await, r"\\srv\d");
+    assert_eq!(run("{echo,hi}").await, "hi\n");
+    assert_eq!(run("\"echo\" 'ü \"x\"'").await, "ü \"x\"\n");
+    assert_eq!(run("exit 0").await, "[No output]");
+}
+
+#[tokio::test]
+async fn edits_keep_the_line_ends_of_the_file() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "a\r\nb\r\n");
+    r.read("a.txt").await;
+    r.call("Edit", json!({"file_path": p, "old_string": "b", "new_string": "b\nc"})).await.unwrap();
+    assert_eq!(r.text("a.txt"), "a\r\nb\r\nc\r\n");
+}
+
+#[tokio::test]
+async fn grep_says_when_it_left_something_out() {
+    let mut r = Rig::new();
+    r.put("a.txt", &format!("{}\n", "word ".repeat(80)).repeat(200));
+    let g = r.call("Grep", json!({"pattern": "word", "output_mode": "content"})).await.unwrap();
+    assert!(g.text.contains("Stopped at the limit"), "{} lines", g.text.lines().count());
+}
+
+#[tokio::test]
+async fn huge_files_are_not_loaded() {
+    let mut r = Rig::new();
+    let p = r.root.join("big.txt");
+    std::fs::File::create(&p).unwrap().set_len(300 * 1024 * 1024).unwrap();
+    let o = r.read("big.txt").await;
+    assert!(o.error && o.text.contains("too large"), "{}", &o.text[..o.text.len().min(200)]);
+}

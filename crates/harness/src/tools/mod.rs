@@ -1,0 +1,264 @@
+//! The tools. Names and arguments follow Claude Code's; nothing in them depends on the model that calls them.
+
+pub mod agents;
+pub mod background;
+pub mod computer;
+#[cfg(all(windows, feature = "computer"))]
+pub mod desktop;
+pub mod files;
+pub mod findings;
+pub mod jobs;
+pub mod lsp;
+pub mod mcp;
+pub mod notebook;
+mod picture;
+pub mod search;
+pub mod shell;
+pub mod skill;
+pub mod talk;
+pub mod todo;
+pub mod web;
+pub mod workflow;
+pub mod worktree;
+
+use crate::guard::Job;
+pub use crate::settings::Paths;
+use futures::future::BoxFuture;
+use misan_gate::{XEffect, XTool};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+
+/// What the model is told about a tool.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
+}
+
+impl Spec {
+    pub fn new(name: &str, description: impl Into<String>, schema: Value) -> Spec {
+        Spec { name: name.into(), description: description.into(), schema }
+    }
+}
+
+/// What a call would do, worked out before it runs. Whatever a tool leaves out here, the guard can't know.
+pub struct Plan {
+    pub access: Access,
+    /// How long a command may run while the agent waits.
+    pub timeout_ms: Option<u64>,
+    /// How long Monitor may watch.
+    pub stream_timeout_ms: Option<u64>,
+    /// An edit that would leave the file as it is.
+    pub no_change: bool,
+    /// Effects that the tool knows it has. Effects of shell commands are found by the guard.
+    pub effects: Vec<XEffect>,
+    /// Always put to the user, whatever the rules allow.
+    pub always_ask: bool,
+    /// The background task that this call stops.
+    pub stops: Option<u64>,
+    /// ExitWorktree throws work away.
+    pub discards: bool,
+    /// Workflow gets a script that the model wrote.
+    pub writes_script: bool,
+    /// What another agent is asked to do.
+    pub hands_over: Option<String>,
+    /// Text that goes to another computer or program, if that is more than the web address.
+    pub sends: Option<String>,
+    /// The call in plain words for the user, if its arguments are hard to read.
+    pub says: Option<String>,
+    /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
+    /// at all of them, allow rules only at the first, but a look at MCP resources needs one for each server.
+    pub names: Vec<String>,
+}
+
+/// What a call touches. This decides which rules match it and whether it may run without asking.
+pub enum Access {
+    /// Looks at files or folders.
+    Read(Paths),
+    /// Changes files.
+    Change(Paths),
+    /// Runs a command line.
+    Shell(String),
+    /// Fetches from this web address.
+    Web(String),
+    /// Touches only the harness's own state, such as the task list. Runs without asking.
+    Own,
+    /// Acts on something else, such as another program or service.
+    Outside,
+}
+
+impl Access {
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Access::Read(p) | Access::Change(p) => p.real(),
+            _ => &[],
+        }
+    }
+}
+
+impl From<Access> for Plan {
+    fn from(access: Access) -> Plan {
+        Plan {
+            access,
+            timeout_ms: None,
+            stream_timeout_ms: None,
+            no_change: false,
+            effects: vec![],
+            always_ask: false,
+            stops: None,
+            discards: false,
+            writes_script: false,
+            hands_over: None,
+            sends: None,
+            says: None,
+            names: vec![],
+        }
+    }
+}
+
+/// A picture for the model, as base64.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Image {
+    /// Such as `image/png`.
+    pub media: String,
+    pub data: Arc<str>,
+}
+
+/// What the model gets back, and what the guard should know happened.
+#[derive(Debug, Default)]
+pub struct Output {
+    pub text: String,
+    pub error: bool,
+    pub images: Vec<Image>,
+    /// Files whose content the agent now knows, each with its stamp.
+    pub read: Vec<(PathBuf, u64)>,
+    pub wrote: Vec<(PathBuf, u64)>,
+    /// Background tasks that were started.
+    pub started: Vec<u64>,
+    /// Tools whose schema the model now has.
+    pub loaded: Vec<(String, XTool)>,
+    /// What the user answered. Only taken from AskUserQuestion.
+    pub user_said: Option<String>,
+}
+
+impl Output {
+    pub fn ok(text: impl Into<String>) -> Output {
+        Output { text: text.into(), ..Output::default() }
+    }
+    pub fn error(text: impl Into<String>) -> Output {
+        Output { text: text.into(), error: true, ..Output::default() }
+    }
+}
+
+impl From<Result<String, String>> for Output {
+    fn from(r: Result<String, String>) -> Output {
+        r.map_or_else(Output::error, Output::ok)
+    }
+}
+
+pub trait Tool: Send + Sync {
+    fn spec(&self) -> &Spec;
+
+    /// How the rule check knows this tool.
+    fn kind(&self) -> XTool {
+        kind_of(&self.spec().name)
+    }
+
+    /// The same for one call, for a tool that stands for several, such as Skill.
+    fn kind_for(&self, _input: &Value) -> XTool {
+        self.kind()
+    }
+
+    /// Checks the arguments and says what the call would do, without doing any of it. The error is for the model.
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String>;
+
+    /// Whether calls may run at the same time as others that say so too.
+    fn parallel(&self) -> bool {
+        false
+    }
+
+    /// Whether the model only gets this tool's schema after ToolSearch loaded it.
+    fn deferred(&self) -> bool {
+        false
+    }
+
+    /// Needs a [`Job`], which only the guard can make.
+    fn run(&self, job: Job) -> BoxFuture<'static, Output>;
+}
+
+/// The tools for files and commands on this computer.
+pub fn base() -> Vec<Arc<dyn Tool>> {
+    let mut all: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(files::Read::new()),
+        Arc::new(files::Write::new()),
+        Arc::new(files::Edit::new()),
+        Arc::new(notebook::NotebookEdit::default()),
+        Arc::new(search::Glob::new()),
+        Arc::new(search::Grep::new()),
+    ];
+    all.extend(shell::Shell::bash().map(|s| Arc::new(s) as Arc<dyn Tool>));
+    all.extend(shell::Shell::powershell().map(|s| Arc::new(s) as Arc<dyn Tool>));
+    all
+}
+
+/// The rule check's name for a tool. Tools that no rule singles out each get a number of their own.
+pub fn kind_of(name: &str) -> XTool {
+    static OTHERS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Mutex::default);
+    match name {
+        "Read" => XTool::Read,
+        "Write" => XTool::Write,
+        "Edit" => XTool::Edit,
+        "NotebookEdit" => XTool::NotebookEdit,
+        "Bash" => XTool::Bash,
+        "PowerShell" => XTool::PowerShell,
+        "Monitor" => XTool::Monitor,
+        "ToolSearch" => XTool::ToolSearch,
+        "Workflow" => XTool::Workflow,
+        "EnterWorktree" => XTool::EnterWorktree,
+        "ExitWorktree" => XTool::ExitWorktree,
+        _ => {
+            let mut others = OTHERS.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = others.len() as u32;
+            XTool::Other(*others.entry(name.into()).or_insert(next))
+        }
+    }
+}
+
+/// Reads the arguments, or says what is wrong with them.
+pub fn args<T: DeserializeOwned>(name: &str, input: &Value) -> Result<T, String> {
+    T::deserialize(input).map_err(|e| format!("Wrong arguments for {name}: {e}."))
+}
+
+/// Runs work that blocks on a thread made for that.
+pub fn blocking(f: impl FnOnce() -> Output + Send + 'static) -> BoxFuture<'static, Output> {
+    Box::pin(async {
+        tokio::task::spawn_blocking(f).await.unwrap_or_else(|_| Output::error("The tool stopped unexpectedly."))
+    })
+}
+
+/// The texts in a value, keys included, each on a line of its own. Unlike JSON, this joins no line break to the word
+/// after it, so the guard sees a key there.
+pub(crate) fn words(v: &Value, to: &mut String) {
+    match v {
+        Value::String(s) => {
+            to.push('\n');
+            to.push_str(s);
+        }
+        Value::Array(a) => a.iter().for_each(|v| words(v, to)),
+        Value::Object(o) => o.iter().for_each(|(k, v)| {
+            to.push('\n');
+            to.push_str(k);
+            words(v, to);
+        }),
+        _ => {}
+    }
+}
+
+/// Cuts to at most `max` bytes at a character boundary.
+pub fn cut(s: &str, max: usize) -> &str {
+    &s[..s.floor_char_boundary(max)]
+}

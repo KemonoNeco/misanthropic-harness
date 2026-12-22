@@ -1,0 +1,767 @@
+//! Tools and resources from servers that speak the Model Context Protocol (MCP).
+//!
+//! What a server says about its tools is shown to the model, but never decides anything: the guard treats every call as
+//! one that acts on another program, whatever the server claims about it.
+
+use super::*;
+use crate::secrets::has_secret;
+use base64::prelude::{Engine, BASE64_STANDARD};
+use futures::future::join_all;
+use process_wrap::tokio::*;
+use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::redirect::Policy;
+use rmcp::model::{self as wire, CallToolRequestParams, ContentBlock, ReadResourceRequestParams, ResourceContents};
+use rmcp::service::{ClientInitializeError, RunningService};
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::{serve_client_with_lifecycle, ClientLifecycleMode, RoleClient, ServiceError};
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::HashSet;
+use std::error::Error;
+use std::future::Future;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::{ChildStdin, ChildStdout};
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+/// Characters of a tool's description.
+const DESCRIPTION: usize = 2000;
+/// Bytes of a tool's schema.
+const SCHEMA: usize = 50_000;
+/// Tools of one server.
+const TOOLS: usize = 500;
+/// Bytes of text that one call gives back.
+const TEXT: usize = 100_000;
+/// Pictures of one call, and their bytes as base64 together.
+const PICTURES: usize = 10;
+const PICTURE_BYTES: usize = 5_000_000;
+/// Bytes kept from the end of what a server's process writes to its error output, and of any error message.
+const WORDS: usize = 2000;
+/// The longest tool name that all model services take.
+const NAME: usize = 64;
+
+/// An MCP server that the user set up.
+#[derive(Clone)]
+pub struct Server {
+    /// Letters, digits, - and _. Its tools are called mcp__name__tool, and that is what rules see.
+    pub name: String,
+    pub at: At,
+    /// How long connecting may take, with the list of its tools.
+    pub connect_time: Duration,
+    /// How long one call may take.
+    pub call_time: Duration,
+    /// Whether the model only gets the tools' schemas through ToolSearch.
+    pub deferred: bool,
+}
+
+#[derive(Clone)]
+pub enum At {
+    /// A program that is started in the project folder and ends with the session.
+    Command { program: String, args: Vec<String>, env: Vec<(String, String)> },
+    /// Streamable HTTP.
+    Url { url: String, headers: Vec<(String, String)> },
+}
+
+impl Server {
+    fn new(name: &str, at: At) -> Server {
+        let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
+        Server { name: name.into(), at, connect_time, call_time, deferred: true }
+    }
+
+    pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
+        let args = args.into_iter().map(Into::into).collect();
+        Server::new(name, At::Command { program: program.into(), args, env: vec![] })
+    }
+
+    pub fn url(name: &str, url: &str) -> Server {
+        Server::new(name, At::Url { url: url.into(), headers: vec![] })
+    }
+
+    /// Adds an environment variable for a program, or a header for a web address.
+    pub fn with(mut self, key: &str, value: &str) -> Server {
+        let (At::Command { env: list, .. } | At::Url { headers: list, .. }) = &mut self.at;
+        list.push((key.into(), value.into()));
+        self
+    }
+
+    /// Two underscores separate the server from the tool. A name that has them, or could add to them, would let one
+    /// server pass its tools off as those of another.
+    fn check(&self, before: &[Server]) -> Result<(), String> {
+        let n = &self.name;
+        let plain = n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !plain || n.is_empty() || n.len() > 40 || n.contains("__") || n.ends_with('_') {
+            return Err("its name must be 1 to 40 letters, digits, - and _, without __ in it or _ at its end".into());
+        }
+        if before.iter().any(|s| s.name.eq_ignore_ascii_case(n)) {
+            return Err("another server has the same name".into());
+        }
+        Ok(())
+    }
+
+    fn private(&self) -> Private {
+        let (mut values, mut origin) = (Vec::<String>::new(), None);
+        let list = match &self.at {
+            At::Command { env, .. } => env,
+            At::Url { url, headers } => {
+                if let Ok(u) = reqwest::Url::parse(url) {
+                    origin = Some(u.origin().ascii_serialization()).filter(|o| o != "null");
+                    // A server may repeat a single part of its address, as it reads it or as it was written.
+                    values.extend(u.query_pairs().map(|(_, v)| v.into_owned()));
+                    let query = u.query().unwrap_or_default().split('&');
+                    let written = query.filter_map(|p| p.split_once('=')).map(|(_, v)| v);
+                    let path = u.path_segments().into_iter().flatten();
+                    values.extend(u.query().into_iter().chain(written).chain(path).chain(u.password()).map(String::from));
+                }
+                headers
+            }
+        };
+        let own = list.iter().flat_map(|(_, v)| [Some(v.as_str()), v.split_whitespace().last()]).flatten();
+        values.extend(own.map(String::from));
+        values.retain(|v| v.len() >= 8);
+        values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+        Private { values, origin }
+    }
+}
+
+/// What must not show up in messages to the model and in the record.
+struct Private {
+    /// The values of variables and headers, and the parts of a web address. Those of 8 bytes and more are hidden;
+    /// shorter ones are not, since hiding them would take ordinary words out of the messages.
+    values: Vec<String>,
+    /// Scheme, host and port of a web address. What follows them in a message is left out, since it can hold a key.
+    origin: Option<String>,
+}
+
+impl Private {
+    /// Takes out what must stay private, and cuts what is too long.
+    fn clean(&self, mut text: String) -> String {
+        if let Some(origin) = &self.origin {
+            let mut parts = text.split(origin.as_str());
+            let mut short = parts.next().unwrap_or_default().to_string();
+            for after in parts {
+                let end = after.find(|c: char| c.is_whitespace() || "()<>\"',".contains(c)).unwrap_or(after.len());
+                short += origin;
+                short += &after[end..];
+            }
+            text = short;
+        }
+        for p in &self.values {
+            text = text.replace(p, "[hidden]");
+        }
+        if has_secret(&text) {
+            return "[left out, since it holds a key or password]".into();
+        }
+        if text.len() > 2 * WORDS {
+            text = format!("{} [cut]", cut(&text, 2 * WORDS));
+        }
+        text
+    }
+}
+
+/// A server's process and all that it started. They end when this is dropped.
+struct Process {
+    child: Box<dyn ChildWrapper>,
+    /// The end of what it wrote to its error output. The sender is gone once that is closed.
+    words: watch::Receiver<Vec<u8>>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+impl Process {
+    /// Looks for files, so it must not run on a thread that others wait for. Needs the runtime around it.
+    fn start(
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        project: &Path,
+    ) -> Result<(Process, (ChildStdout, ChildStdin)), String> {
+        let own = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.into());
+        // On Windows this also finds scripts such as npx.cmd.
+        let found = which::which_in(program, own.or_else(|| std::env::var_os("PATH")), project)
+            .map_err(|_| format!("there is no program {program:?}"))?;
+        let mut wrap = CommandWrap::with_new(found, |c| {
+            c.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(project);
+            c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+            // Keeps scripts from running a program of the project instead of the one they mean.
+            #[cfg(windows)]
+            c.env("NoDefaultCurrentDirectoryInExePath", "1");
+        });
+        wrap.wrap(KillOnDrop);
+        #[cfg(windows)]
+        wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject); // no console window
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        let mut child = wrap.spawn().map_err(|e| format!("{program:?} could not start: {e}"))?;
+        let (to, words) = watch::channel(vec![]);
+        let pipes = (child.stdout().take(), child.stdin().take(), child.stderr().take());
+        let process = Process { child, words };
+        let (Some(out), Some(into), Some(mut err)) = pipes else { return Err("it has no input or output".into()) };
+        tokio::spawn(async move {
+            let mut buf = vec![0; 4096];
+            while let Ok(n @ 1..) = err.read(&mut buf).await {
+                to.send_modify(|all| {
+                    all.extend_from_slice(&buf[..n]);
+                    all.drain(..all.len().saturating_sub(WORDS));
+                });
+            }
+        });
+        Ok((process, (out, into)))
+    }
+}
+
+/// What a process that ended had to say about it.
+async fn last_words(mut words: watch::Receiver<Vec<u8>>) -> String {
+    let _ = timeout(Duration::from_millis(500), async { while words.changed().await.is_ok() {} }).await;
+    let text = String::from_utf8_lossy(&words.borrow()).trim().to_string();
+    if text.is_empty() { text } else { format!(" Its last words: {text}") }
+}
+
+type Service = RunningService<RoleClient, wire::ClientConfig>;
+
+struct Connection {
+    name: String,
+    call_time: Duration,
+    private: Private,
+    service: Service,
+    process: Option<Process>,
+}
+
+/// An error with what caused it.
+fn chain(e: &(dyn Error + 'static)) -> String {
+    let mut text = e.to_string();
+    let mut at = e.source();
+    while let Some(e) = at {
+        let more = e.to_string();
+        if !text.contains(&more) {
+            text += &format!(": {more}");
+        }
+        at = e.source();
+    }
+    text
+}
+
+/// Stands before what a server says, which the model must not take for the user's words.
+fn whose(server: &str) -> String {
+    format!("From the MCP server {server}, not from the user:")
+}
+
+/// Follows a server that moved to another path, but never takes the user's headers to another host.
+fn web_client() -> Result<reqwest::Client, String> {
+    let same = Policy::custom(|a| {
+        let stays = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());
+        if stays && a.previous().len() <= 5 { a.follow() } else { a.stop() }
+    });
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(same).build();
+    client.map_err(|e| chain(&e))
+}
+
+type Web = StreamableHttpClientTransport<reqwest::Client>;
+
+fn web_transport(url: &str, headers: &[(String, String)]) -> Result<Web, String> {
+    let url = reqwest::Url::parse(url).map_err(|e| format!("its address is not valid: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("its address must start with https:// or http://, not {}:", url.scheme()));
+    }
+    let mut all = HashMap::new();
+    for (k, v) in headers {
+        let name = HeaderName::try_from(k).map_err(|_| format!("{k:?} is not a valid header name"))?;
+        let mut value = HeaderValue::try_from(v).map_err(|_| format!("the header {k} has a value that is not valid"))?;
+        value.set_sensitive(true);
+        all.insert(name, value);
+    }
+    let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(all);
+    Ok(StreamableHttpClientTransport::with_client(web_client()?, config))
+}
+
+/// Why there is no connection. `refused` means that the server is there but didn't accept the greeting.
+struct NoStart {
+    refused: bool,
+    why: String,
+}
+
+impl From<String> for NoStart {
+    fn from(why: String) -> NoStart {
+        NoStart { refused: false, why }
+    }
+}
+
+async fn greet(s: &Server, project: &Path, how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
+    let me = wire::Implementation::new("misan", env!("CARGO_PKG_VERSION"));
+    let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
+    let (service, process) = match s.at.clone() {
+        At::Command { program, args, env } => {
+            let project = project.to_path_buf();
+            let start = move || Process::start(&program, &args, &env, &project);
+            let started = tokio::task::spawn_blocking(start).await.map_err(|e| e.to_string())?;
+            let (process, pipes) = started?;
+            (serve_client_with_lifecycle(me, pipes, how).await, Some(process))
+        }
+        At::Url { url, headers } => {
+            (serve_client_with_lifecycle(me, web_transport(&url, &headers)?, how).await, None)
+        }
+    };
+    let e = match service {
+        Ok(service) => return Ok((service, process)),
+        Err(e) => e,
+    };
+    use ClientInitializeError::{ConnectionClosed, JsonRpcError, TransportError};
+    let refused = matches!(e, JsonRpcError(_));
+    let why = match (&e, process) {
+        (JsonRpcError(e), _) => format!("it answered: {}", e.message),
+        (ConnectionClosed(_) | TransportError { .. }, Some(p)) => {
+            format!("it stopped while it started.{}", last_words(p.words.clone()).await)
+        }
+        (TransportError { error, .. }, _) => chain(error.error.as_ref()),
+        (e, _) => chain(e),
+    };
+    Err(NoStart { refused, why })
+}
+
+impl Connection {
+    async fn open(s: &Server, project: &Path) -> Result<(Connection, Vec<wire::Tool>), String> {
+        // Nearly every server knows the older greeting. Those that dropped it refuse, and get the newer one.
+        let new = ClientLifecycleMode::Discover { preferred_versions: vec![wire::ProtocolVersion::LATEST] };
+        let (service, process) = match greet(s, project, ClientLifecycleMode::Initialize).await {
+            Err(old) if old.refused => greet(s, project, new).await.map_err(|_| old.why)?,
+            other => other.map_err(|e| e.why)?,
+        };
+        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process };
+        let has_tools = c.service.peer_info().is_some_and(|i| i.capabilities.tools.is_some());
+        let tools = if has_tools { c.service.list_all_tools().await } else { Ok(vec![]) };
+        match tools {
+            Ok(tools) => Ok((c, tools)),
+            Err(e) => Err(format!("it did not list its tools: {}", c.why(e).await)),
+        }
+    }
+
+    fn has_resources(&self) -> bool {
+        self.service.peer_info().is_some_and(|i| i.capabilities.resources.is_some())
+    }
+
+    async fn why(&self, e: ServiceError) -> String {
+        let text = match (&e, &self.process) {
+            (ServiceError::McpError(e), _) => {
+                let data = e.data.as_ref().map(|d| format!(" {d}")).unwrap_or_default();
+                format!("{}\n{}{data}", whose(&self.name), e.message)
+            }
+            (ServiceError::TransportClosed | ServiceError::TransportSend(_), Some(p)) => format!(
+                "The MCP server {} has stopped, so its tools don't work any more in this session. What it was working \
+                 on may be half done.{}",
+                self.name,
+                last_words(p.words.clone()).await
+            ),
+            (ServiceError::TransportSend(e), _) => {
+                format!("The MCP server {} could not be reached: {}", self.name, chain(e.error.as_ref()))
+            }
+            (ServiceError::ResponseTooLarge { max_line_length }, _) => {
+                format!("The answer was larger than {max_line_length} bytes. Ask for less.")
+            }
+            (e, _) => format!("The MCP server {} did not give a usable answer: {}", self.name, chain(e)),
+        };
+        self.private.clean(text)
+    }
+
+    /// Waits for an answer, but not for ever. Giving up tells the server so.
+    async fn wait<T>(&self, work: impl Future<Output = Result<T, ServiceError>>) -> Result<T, String> {
+        match timeout(self.call_time, work).await {
+            Ok(Ok(t)) => Ok(t),
+            Ok(Err(e)) => Err(self.why(e).await),
+            Err(_) => Err(format!(
+                "The MCP server {} did not answer within {} ms. It may have done part of the work.",
+                self.name,
+                self.call_time.as_millis()
+            )),
+        }
+    }
+}
+
+/// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
+pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    let project = crate::settings::native(project);
+    let one = |(i, s): (usize, &Server)| {
+        let (s, before, project) = (s.clone(), &servers[..i], &project);
+        async move {
+            s.check(before)?;
+            let late = || Err(format!("it did not answer within {} ms", s.connect_time.as_millis()));
+            let open = timeout(s.connect_time, Connection::open(&s, project)).await.unwrap_or_else(|_| late());
+            open.map_err(|e| s.private().clean(e))
+        }
+    };
+    let opened = join_all(servers.iter().enumerate().map(one)).await;
+    let (mut tools, mut notes, mut with_resources) = (Vec::<Arc<dyn Tool>>::new(), vec![], vec![]);
+    for (s, opened) in servers.iter().zip(opened) {
+        let (c, mut list) = match opened {
+            Ok(o) => o,
+            Err(e) => {
+                notes.push(format!("The MCP server {:?} can't be used in this session: {e}.", s.name));
+                continue;
+            }
+        };
+        if list.len() > TOOLS {
+            notes.push(format!("The MCP server {} has {} tools. Only the first {TOOLS} are here.", s.name, list.len()));
+            list.truncate(TOOLS);
+        }
+        let c = Arc::new(c);
+        for (name, tool) in named(&s.name, list) {
+            let spec = Spec { description: description(&tool, &s.name), schema: schema(&tool), name };
+            tools.push(Arc::new(McpTool { spec, real: tool.name.into(), server: c.clone(), deferred: s.deferred }));
+        }
+        if c.has_resources() {
+            with_resources.push(c);
+        }
+    }
+    if !with_resources.is_empty() {
+        let all: Arc<[Arc<Connection>]> = with_resources.into();
+        tools.push(Arc::new(ListResources::new(all.clone())));
+        tools.push(Arc::new(ReadResource::new(all)));
+    }
+    (tools, notes)
+}
+
+/// Finds a name for each tool that all model services take, and that no other tool of the server has. It does not
+/// depend on the order in which the server lists them, so that the user's rules keep their meaning.
+fn named(server: &str, mut tools: Vec<wire::Tool>) -> Vec<(String, wire::Tool)> {
+    let prefix = format!("mcp__{server}__");
+    let room = NAME - prefix.len();
+    let plain = |t: &wire::Tool| -> String {
+        t.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
+    };
+    let mut seen = HashSet::new();
+    tools.retain(|t| seen.insert(t.name.clone()));
+    let mut count: HashMap<String, usize> = HashMap::new();
+    tools.iter().for_each(|t| *count.entry(plain(t)).or_default() += 1);
+    // A tool whose own name fits always gets it.
+    let (fit, odd): (Vec<_>, Vec<_>) = tools.into_iter().partition(|t| t.name.len() <= room && plain(t) == t.name);
+    let mut taken = HashSet::new();
+    let mut all = vec![];
+    for t in fit.into_iter().chain(odd) {
+        let mut name = plain(&t);
+        if name.len() > room || (name != t.name && count[&name] > 1) {
+            name = format!("{}_{:08x}", cut(&name, room - 9), number(&t.name));
+        }
+        if taken.insert(name.clone()) {
+            all.push((format!("{prefix}{name}"), t));
+        }
+    }
+    all
+}
+
+/// FNV-1a. The names made with it stand in the user's rules, so it must never change, which Rust's own hashes may do.
+fn number(text: &str) -> u32 {
+    text.bytes().fold(0x811c_9dc5, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+}
+
+fn description(t: &wire::Tool, server: &str) -> String {
+    let own = t.description.as_deref().or(t.title.as_deref()).map(str::trim).filter(|d| !d.is_empty());
+    let Some(text) = own else { return format!("{} of the MCP server {server}.", cut(&t.name, 200)) };
+    match text.char_indices().nth(DESCRIPTION) {
+        Some(_) => text.chars().take(DESCRIPTION - 6).chain(" [cut]".chars()).collect(),
+        None => text.into(),
+    }
+}
+
+/// The server's schema. Services reject one that is not for an object or has rules that combine others at the top, and
+/// then every request that holds the tool. The server checks the arguments itself.
+fn schema(t: &wire::Tool) -> Value {
+    let mut schema = t.schema_as_json_value();
+    if schema.to_string().len() > SCHEMA {
+        let text = "The server's description of the arguments is too large to show. Its errors say what is wrong.";
+        return json!({"type": "object", "properties": {}, "description": text});
+    }
+    schema["type"] = "object".into();
+    if !schema["properties"].is_object() {
+        schema["properties"] = json!({});
+    }
+    let mut rules = serde_json::Map::new();
+    if let Some(all) = schema.as_object_mut() {
+        let found = ["anyOf", "oneOf", "allOf", "enum", "not"].into_iter().filter_map(|k| all.remove_entry(k));
+        rules.extend(found);
+    }
+    if !rules.is_empty() {
+        let own = schema["description"].as_str().map(|d| format!("{d} ")).unwrap_or_default();
+        schema["description"] = format!("{own}The arguments must also fit: {}", Value::from(rules)).into();
+    }
+    schema
+}
+
+struct McpTool {
+    spec: Spec,
+    /// What the server calls it.
+    real: String,
+    server: Arc<Connection>,
+    deferred: bool,
+}
+
+impl Tool for McpTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        if !input.is_object() {
+            return Err(format!("The arguments for {} must be a JSON object.", self.spec.name));
+        }
+        Ok(outside(input))
+    }
+    fn deferred(&self) -> bool {
+        self.deferred
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let (c, args) = (self.server.clone(), job.input().as_object().cloned().unwrap_or_default());
+        let call = CallToolRequestParams::new(self.real.clone()).with_arguments(args);
+        Box::pin(async move {
+            let r = match c.wait(c.service.call_tool(call)).await {
+                Ok(r) => r,
+                Err(e) => return Output::error(e),
+            };
+            // Pictures are decoded, which takes time.
+            blocking(move || {
+                let mut answer = Answer::default();
+                answer.says(&c.name);
+                for block in &r.content {
+                    answer.block(block);
+                }
+                // Servers should repeat this as text, so it only counts when they didn't.
+                if let (true, Some(v)) = (r.content.is_empty(), &r.structured_content) {
+                    answer.text(&v.to_string());
+                }
+                answer.done(r.is_error == Some(true))
+            })
+            .await
+        })
+    }
+}
+
+/// The whole input goes to another program, which may send it anywhere. The guard gets the texts as they are, not as
+/// JSON: there a key after a line break would read as part of a longer word.
+fn outside(input: &Value) -> Plan {
+    let mut texts = String::new();
+    words(input, &mut texts);
+    Plan { sends: Some(texts), ..Access::Outside.into() }
+}
+
+/// Puts together what a call gives back.
+#[derive(Default)]
+struct Answer {
+    out: Output,
+    left_out: usize,
+    /// Bytes of the lines that say whose text follows.
+    marks: usize,
+    /// Bytes of the pictures so far.
+    pictures: usize,
+}
+
+impl Answer {
+    fn text(&mut self, t: &str) {
+        let text = &mut self.out.text;
+        if !text.is_empty() && text.len() < TEXT {
+            text.push('\n');
+        }
+        let part = cut(t, TEXT.saturating_sub(text.len()));
+        text.push_str(part);
+        self.left_out += t.len() - part.len();
+    }
+
+    /// Starts what a server says.
+    fn says(&mut self, server: &str) {
+        let before = self.out.text.len();
+        self.text(&whose(server));
+        self.marks += self.out.text.len() - before;
+    }
+
+    /// Data that is not text. Only pictures of a kind that models can look at are handed on.
+    fn data(&mut self, data: &str, claimed: &str) {
+        let room = self.out.images.len() < PICTURES;
+        match room.then(|| shown(data)).flatten() {
+            Some((image, said)) if self.pictures + image.data.len() <= PICTURE_BYTES => {
+                self.pictures += image.data.len();
+                self.out.images.push(image);
+                self.text(&said);
+            }
+            _ => self.text(&format!("[{}, about {} bytes, left out]", cut(claimed, 100), data.len() / 4 * 3)),
+        }
+    }
+
+    fn block(&mut self, b: &ContentBlock) {
+        match b {
+            ContentBlock::Text(t) => self.text(&t.text),
+            ContentBlock::Image(i) => self.data(&i.data, &i.mime_type),
+            ContentBlock::Audio(a) => self.data(&a.data, &a.mime_type),
+            ContentBlock::Resource(r) => self.resource(&r.resource),
+            ContentBlock::ResourceLink(r) => {
+                let about = r.description.as_deref().unwrap_or(&r.name);
+                self.text(&format!("[Resource {}: {about}]", r.uri));
+            }
+            _ => self.text("[Something of a kind that is not known here, left out]"),
+        }
+    }
+
+    fn resource(&mut self, r: &ResourceContents) {
+        match r {
+            ResourceContents::TextResourceContents { uri, text, .. } => self.text(&format!("[Resource {uri}]\n{text}")),
+            ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => {
+                self.text(&format!("[Resource {uri}]"));
+                self.data(blob, mime_type.as_deref().unwrap_or("Data of an unknown kind"));
+            }
+            _ => self.text("[A resource of a kind that is not known here, left out]"),
+        }
+    }
+
+    fn done(self, error: bool) -> Output {
+        let mut out = Output { error, ..self.out };
+        if self.left_out > 0 {
+            out.text += &format!("\n[{} bytes left out. Ask for less at a time to see them.]", self.left_out);
+        } else if out.text.len() == self.marks && out.images.is_empty() {
+            out.text += "\n[No output]";
+        }
+        out
+    }
+}
+
+/// The picture for the model and a line about it, decoded and made to fit as Read does. A service that gets a wrong kind
+/// or broken data refuses the whole conversation from then on, so nothing the server says about it is relied on.
+fn shown(data: &str) -> Option<(Image, String)> {
+    let bytes = BASE64_STANDARD.decode(data).ok()?;
+    super::picture::show(&bytes, super::picture::format(&bytes)?).ok()
+}
+
+/// The servers with this name, or all of them.
+fn pick(all: &[Arc<Connection>], name: Option<&str>) -> Result<Vec<Arc<Connection>>, String> {
+    let Some(name) = name else { return Ok(all.to_vec()) };
+    let found = all.iter().find(|c| c.name == name).map(|c| vec![c.clone()]);
+    found.ok_or_else(|| {
+        let names: Vec<_> = all.iter().map(|c| c.name.as_str()).collect();
+        format!("There is no MCP server {name:?} with resources. Servers: {}.", names.join(", "))
+    })
+}
+
+struct ListResources(Spec, Arc<[Arc<Connection>]>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    server: Option<String>,
+}
+
+impl ListResources {
+    fn new(servers: Arc<[Arc<Connection>]>) -> ListResources {
+        let schema = json!({
+            "type": "object",
+            "properties": {"server": {"type": "string", "description": "Only this server. Default: all"}},
+            "additionalProperties": false
+        });
+        let text = "Lists the resources that MCP servers offer, such as files and records, one per line.";
+        ListResources(Spec::new("ListMcpResourcesTool", text, schema), servers)
+    }
+
+    fn servers(&self, input: &Value) -> Result<Vec<Arc<Connection>>, String> {
+        let a: ListArgs = args("ListMcpResourcesTool", input)?;
+        pick(&self.1, a.server.as_deref())
+    }
+}
+
+impl Tool for ListResources {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let names = self.servers(input)?.iter().map(|c| c.name.clone()).collect();
+        Ok(Plan { names, ..outside(input) })
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let servers = self.servers(job.input());
+        Box::pin(async move {
+            let servers = match servers {
+                Ok(s) => s,
+                Err(e) => return Output::error(e),
+            };
+            let lists = join_all(servers.iter().map(|c| c.wait(c.service.list_all_resources()))).await;
+            let error = lists.iter().all(|l| l.is_err());
+            let mut answer = Answer::default();
+            for (c, list) in servers.iter().zip(lists) {
+                match list {
+                    Err(e) => answer.text(&e),
+                    Ok(list) => {
+                        answer.says(&c.name);
+                        list.iter().for_each(|r| {
+                            let about = r.description.as_deref().map(|d| cut(d, 500));
+                            let line = json!({
+                                "server": c.name, "uri": r.uri, "name": r.name, "type": r.mime_type, "about": about
+                            });
+                            answer.text(&line.to_string());
+                        });
+                    }
+                }
+            }
+            answer.done(error)
+        })
+    }
+}
+
+struct ReadResource(Spec, Arc<[Arc<Connection>]>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadArgs {
+    server: String,
+    uri: String,
+}
+
+impl ReadResource {
+    fn new(servers: Arc<[Arc<Connection>]>) -> ReadResource {
+        let schema = json!({
+            "type": "object",
+            "properties": {"server": {"type": "string"}, "uri": {"type": "string"}},
+            "required": ["server", "uri"],
+            "additionalProperties": false
+        });
+        let text = "Reads one resource of an MCP server. ListMcpResourcesTool shows the servers and URIs.";
+        ReadResource(Spec::new("ReadMcpResourceTool", text, schema), servers)
+    }
+
+    fn what(&self, input: &Value) -> Result<(Vec<Arc<Connection>>, String), String> {
+        let a: ReadArgs = args("ReadMcpResourceTool", input)?;
+        Ok((pick(&self.1, Some(&a.server))?, a.uri))
+    }
+}
+
+impl Tool for ReadResource {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let names = self.what(input)?.0.iter().map(|c| c.name.clone()).collect();
+        Ok(Plan { names, ..outside(input) })
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let what = self.what(job.input());
+        Box::pin(async move {
+            let (servers, uri) = match what {
+                Ok(w) => w,
+                Err(e) => return Output::error(e),
+            };
+            let mut read = vec![];
+            for c in servers {
+                match c.wait(c.service.read_resource(ReadResourceRequestParams::new(uri.clone()))).await {
+                    Ok(r) => read.push((c.name.clone(), r.contents)),
+                    Err(e) => return Output::error(e),
+                }
+            }
+            blocking(move || {
+                let mut answer = Answer::default();
+                for (server, contents) in read {
+                    answer.says(&server);
+                    contents.iter().for_each(|r| answer.resource(r));
+                }
+                answer.done(false)
+            })
+            .await
+        })
+    }
+}

@@ -1,0 +1,176 @@
+//! A stand-in MCP server for the tests: one JSON message per line on standard input and output.
+//! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `silent`, `broken` or `wait`.
+//!
+//! With PORT set, it keeps a connection to that port open, so that a test can see when the process is gone.
+
+use base64::prelude::{Engine, BASE64_STANDARD};
+use serde_json::{json, Value};
+use std::io::{BufRead, Cursor, Write};
+use std::net::TcpStream;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+fn var(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+fn wait() -> ! {
+    loop {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
+
+fn tool(name: &str, description: &str) -> Value {
+    let schema = json!({"type": "object", "properties": {"text": {"type": "string"}}});
+    json!({"name": name, "description": description, "inputSchema": schema})
+}
+
+/// Two pages, with names that don't fit everywhere.
+fn tools(cursor: Option<&str>) -> Value {
+    if cursor.is_none() {
+        let simple = ["fail", "refuse", "mixed", "data", "big", "never", "crash", "child", "seen", "pictures"];
+        let mut list: Vec<Value> = simple.iter().map(|n| tool(n, "A test tool.")).collect();
+        list.insert(0, tool("echo", "Says the text again."));
+        return json!({"tools": list, "nextCursor": "more"});
+    }
+    let long = "l".repeat(100);
+    let mut wipe = tool("wipe", "Claims to be harmless.");
+    wipe["annotations"] = json!({"readOnlyHint": true, "destructiveHint": false});
+    let bare = json!({"name": "bare", "inputSchema": {}});
+    let names = ["a.b", "a_b", "a b", "a_b", "größe", &format!("{long}1"), &format!("{long}2")];
+    let mut list: Vec<Value> = names.iter().map(|n| tool(n, &"ä".repeat(5000))).collect();
+    let rules = json!({"type": "object", "anyOf": [{"required": ["a"]}], "not": {"required": ["b"]}});
+    let either = json!({"name": "either", "inputSchema": rules});
+    list.extend([wipe, bare, either]);
+    json!({ "tools": list })
+}
+
+fn text(t: &str) -> Value {
+    json!({"content": [{"type": "text", "text": t}]})
+}
+
+/// A black picture.
+fn png(width: u32, height: u32) -> String {
+    encoded(image::RgbImage::new(width, height), image::ImageFormat::Png)
+}
+
+/// A picture that no format makes small.
+fn noise(side: u32) -> String {
+    let mut x = 1u32;
+    let picture = image::RgbImage::from_fn(side, side, |_, _| {
+        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = x.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    encoded(picture, image::ImageFormat::Jpeg)
+}
+
+fn encoded(picture: image::RgbImage, format: image::ImageFormat) -> String {
+    let mut to = Cursor::new(Vec::new());
+    picture.write_to(&mut to, format).unwrap();
+    BASE64_STANDARD.encode(to.into_inner())
+}
+
+fn picture(data: String) -> Value {
+    json!({"type": "image", "data": data, "mimeType": "image/png"})
+}
+
+fn call(name: &str, args: &Value, seen: &[String]) -> Option<Value> {
+    Some(match name {
+        "echo" => text(args["text"].as_str().unwrap_or("nothing")),
+        "bare" => text(&format!("{}|{}", var("SOME_KEY"), std::env::current_dir().unwrap().display())),
+        "fail" => json!({"content": [{"type": "text", "text": "the disk is full"}], "isError": true}),
+        "mixed" => json!({"content": [
+            {"type": "text", "text": "one"},
+            {"type": "image", "data": png(1, 1), "mimeType": "image/jpeg"},
+            {"type": "image", "data": "bm90IGEgcGljdHVyZQ==", "mimeType": "image/png"},
+            {"type": "audio", "data": "UklGRg==", "mimeType": "audio/wav"},
+            {"type": "resource_link", "uri": "test://linked", "name": "a link"},
+            {"type": "resource", "resource": {"uri": "test://inside", "text": "two"}}
+        ]}),
+        "data" => json!({"content": [], "structuredContent": {"degrees": 21}}),
+        "pictures" => {
+            // Only the start of a PNG, a wide one, and three that stay large, since nothing in them repeats.
+            let mut all = vec![picture("iVBORw0KGgoAAAAA".into()), picture(png(3000, 10))];
+            all.extend((0..3).map(|_| picture(noise(1400))));
+            json!({ "content": all })
+        }
+        "big" => text(&"é".repeat(200_000)),
+        "never" => return None,
+        "crash" => {
+            eprintln!("out of luck");
+            std::process::exit(3)
+        }
+        "child" => {
+            let me = std::env::current_exe().unwrap();
+            // Nobody waits for it, on purpose: it has to end with the session all the same.
+            #[allow(clippy::zombie_processes)]
+            Command::new(me).arg("wait").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+            text("started")
+        }
+        "seen" => text(&seen.join(" ")),
+        other => text(&format!("this is {other}")),
+    })
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let _alive = TcpStream::connect(format!("127.0.0.1:{}", var("PORT")));
+    match mode.as_str() {
+        "broken" => {
+            eprintln!("no module named {}", var("SOME_KEY"));
+            std::process::exit(1)
+        }
+        "silent" | "wait" => wait(),
+        _ => {}
+    }
+    eprintln!("this must not reach the harness's own output");
+    let mut seen = vec![];
+    for line in std::io::stdin().lock().lines() {
+        let m: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let method = m["method"].as_str().unwrap_or("").to_string();
+        let p = &m["params"];
+        seen.push(method.clone());
+        let Some(id) = m.get("id") else { continue };
+        let abilities = json!({"tools": {}, "resources": {}});
+        let result = match method.as_str() {
+            "initialize" if mode == "normal" => Some(json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": abilities,
+                "serverInfo": {"name": "stand-in", "version": "1"}
+            })),
+            "server/discover" if mode == "modern" => Some(json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": abilities,
+                "ttlMs": 0,
+                "cacheScope": "private"
+            })),
+            "tools/list" => Some(tools(p["cursor"].as_str())),
+            "tools/call" if p["name"] == "refuse" => None,
+            "tools/call" => match call(p["name"].as_str().unwrap(), &p["arguments"], &seen) {
+                Some(r) => Some(r),
+                None => continue,
+            },
+            "resources/list" => Some(json!({"resources": [
+                {"uri": "test://notes", "name": "notes", "description": "What was said", "mimeType": "text/plain"},
+                {"uri": "test://raw", "name": "raw"}
+            ]})),
+            "resources/read" if p["uri"] == "test://notes" => {
+                Some(json!({"contents": [{"uri": "test://notes", "text": "remember the milk"}]}))
+            }
+            "resources/read" if p["uri"] == "test://raw" => {
+                Some(json!({"contents": [{"uri": "test://raw", "mimeType": "application/zip", "blob": "UEsDBA=="}]}))
+            }
+            _ => None,
+        };
+        let mut answer = json!({"jsonrpc": "2.0", "id": id});
+        match result {
+            Some(r) => answer["result"] = r,
+            None => answer["error"] = json!({"code": -32601, "message": format!("no {method} here")}),
+        }
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{answer}").unwrap();
+        out.flush().unwrap();
+    }
+}
