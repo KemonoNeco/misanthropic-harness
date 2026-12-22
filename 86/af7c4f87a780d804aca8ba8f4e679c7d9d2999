@@ -1,0 +1,36 @@
+crates/harness/src/tools/worktree.rs
+  s_cdfc8d8e177d4d::t_5d25153339b72a 115-127
+crates/harness/tests/worktree.rs
+  s_cdfc8d8e177d4d::t_7a4c0a7985511b 8,346-398
+crates/harness/src/settings.rs
+  s_cdfc8d8e177d4d::t_919baca603f268 85,91
+  s_cdfc8d8e177d4d::t_645904969b778d 384-385,389-390,393,464-468,472,581-583,596,602
+  s_cdfc8d8e177d4d::t_a782f45296096f 5,345-349,353,379-383,387,391-392,394-395,397-399,404-406,411,416-419,435-437,564-580,584-595,597-601,603
+  s_cdfc8d8e177d4d::t_2ef9aaaf78b33b 386,388,400-403,407-410,412-415,420-434,438
+  s_cdfc8d8e177d4d::t_2f0dfe008f7380 604-605
+crates/harness/src/effects.rs
+  s_cdfc8d8e177d4d::t_a782f45296096f 7,9,11-13,15,17,21,26,30-180,184-245,252-262,382-414,419-438
+crates/harness/tests/guard.rs
+  s_cdfc8d8e177d4d::t_7a4c0a7985511b 1184-1225,1227-1354,1356-1439
+  s_cdfc8d8e177d4d::t_eb9b568365835d 1226
+  s_cdfc8d8e177d4d::t_5d25153339b72a 697,1355
+crates/harness/src/guard.rs
+  s_cdfc8d8e177d4d::t_5d25153339b72a 157-158,234-242,254,287-297,493-494,507-508,512,564,624-630,638,642,704-710,750-769,857,860-861,873,875-877,880,882,884,892,938-942,948-950,953-955,958-963,995,998-1002,1023-1025,1042-1045,1097,1136,1139-1142,1146-1150
+  s_cdfc8d8e177d4d::t_f05e1ada8b91ba 1151
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "86af7c4f87a780d804aca8ba8f4e679c7d9d2999",
+  "prompts": {},
+  "sessions": {
+    "s_cdfc8d8e177d4d": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "ad84c47f-4818-4599-b003-e15e07d5ac3a",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
