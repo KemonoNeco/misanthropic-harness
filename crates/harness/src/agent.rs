@@ -7,6 +7,7 @@ use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, Spec, Tool};
 use futures::stream::{FuturesUnordered, StreamExt};
+use serde_json::json;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -324,6 +325,11 @@ impl Agent {
             self.guard.new_turn(text);
         }
         self.tell_halt();
+        if self.messages.is_empty() {
+            let tool = |s: &Spec| json!({"name": s.name, "description": s.description, "parameters": s.schema});
+            let tools = || self.specs.iter().map(tool).collect();
+            self.log(|| Entry::Setup { system: self.options.system.clone(), tools: tools() });
+        }
         self.log(|| Entry::Prompt { text: text.into() });
         self.words.push(text.into());
         self.messages.push(Message::User(text.into()));

@@ -160,7 +160,7 @@ pub(crate) fn stopped(whose: &str, why: &str) -> String {
 }
 
 /// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.
-fn note_text(t: &str) -> String {
+pub(crate) fn note_text(t: &str) -> String {
     let mark = end_mark(t);
     format!("[Notice from the harness, not from the user. It ends at the mark {mark}.]\n{t}\n[{mark}]")
 }

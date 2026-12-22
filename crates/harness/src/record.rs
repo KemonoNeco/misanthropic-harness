@@ -18,6 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Entry {
+    /// What the model was given before the first message. Training on a session needs it.
+    Setup { system: String, tools: Vec<Value> },
     Prompt { text: String },
     /// A message from the harness to the model.
     Notice { text: String },
@@ -26,6 +28,9 @@ pub enum Entry {
     Reply {
         model: String,
         text: String,
+        /// The model's reasoning, if the service sends it as plain text.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning: Option<String>,
         calls: u64,
         stop: String,
         refused: bool,
@@ -48,6 +53,7 @@ impl Entry {
             Ok(r) => Entry::Reply {
                 model,
                 text: r.text.clone(),
+                reasoning: r.native.as_ref().and_then(|n| n.value.as_str()).map(String::from),
                 calls: r.calls.len() as u64,
                 stop: format!("{:?}", r.stop),
                 refused: matches!(r.stop, Stop::Refused(_)),
@@ -63,14 +69,14 @@ impl Entry {
 }
 
 #[derive(Deserialize, Serialize)]
-struct Line {
+pub(crate) struct Line {
     /// Milliseconds since 1970.
-    at: u64,
+    pub at: u64,
     /// The sub-agent this is about. Nothing for the main agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    agent: Option<Arc<str>>,
+    pub agent: Option<Arc<str>>,
     #[serde(flatten)]
-    entry: Entry,
+    pub entry: Entry,
 }
 
 /// Entries that may wait for the disk. More than this are dropped and counted.
@@ -224,7 +230,7 @@ impl Summary {
                     continue;
                 }
                 match line.entry {
-                    Entry::Prompt { .. } | Entry::Notice { .. } => {}
+                    Entry::Setup { .. } | Entry::Prompt { .. } | Entry::Notice { .. } => {}
                     Entry::Compacted { .. } => s.compactions += 1,
                     Entry::Reply { refused, input, cached, output, first_ms, took_ms, .. } => {
                         replies.push(took_ms);

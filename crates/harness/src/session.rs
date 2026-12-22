@@ -5,7 +5,7 @@ use crate::guard::{Approver, Guard, Job, OneAtATime, Reviewer, Shared};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::record::{Entry, Recorder};
 use crate::settings::Settings;
-use crate::tools::{agents, background, computer, findings, jobs, lsp, mcp, skill, talk, todo, web, workflow, worktree};
+use crate::tools::{agents, background, computer, findings, jobs, lsp, mcp, skill, talk, todo, train, web, workflow, worktree};
 use crate::tools::{Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
 use misan_gate::XTool;
@@ -44,6 +44,9 @@ pub struct Config {
     pub screen: Option<Arc<dyn computer::Screen>>,
     /// Gets what a code review found. The ReportFindings tool is only there when this is set.
     pub findings: Option<findings::Receiver>,
+    /// The folder and programs for training models. The Train tools are only there when this is set. Take it only from
+    /// the user, never from a project.
+    pub training: Option<Arc<train::Lab>>,
 }
 
 /// Tools that most conversations never need.
@@ -70,7 +73,7 @@ impl Config {
             reviewer: None,
             record: Recorder::off(),
             options: Options::default(),
-            hold_back: HELD.iter().map(|s| s.to_string()).collect(),
+            hold_back: HELD.iter().chain(train::NAMES).map(|s| s.to_string()).collect(),
             skills,
             mcp: vec![],
             lsp: vec![],
@@ -78,6 +81,7 @@ impl Config {
             search: None,
             screen: None,
             findings: None,
+            training: None,
         }
     }
 }
@@ -205,8 +209,11 @@ pub async fn start(c: Config) -> io::Result<Agent> {
         Arc::new(talk::AskUserQuestion::new(user.clone())),
         Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone())),
         Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers)),
-        Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone())),
+        Arc::new(workflow::Workflow::new(make, running.clone(), notices.clone(), settings.clone(), shared.clone())),
     ]);
+    if let Some(lab) = c.training {
+        tools.extend(tokio::task::spawn_blocking(move || train::all(lab, notices)).await?);
+    }
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
     tools.extend(c.findings.map(|to| Arc::new(findings::ReportFindings::new(to)) as Arc<dyn Tool>));
     let guard = Guard::with(settings, user, c.reviewer, shared);

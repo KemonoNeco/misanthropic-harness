@@ -17,6 +17,7 @@ pub mod shell;
 pub mod skill;
 pub mod talk;
 pub mod todo;
+pub mod train;
 pub mod web;
 pub mod workflow;
 pub mod worktree;

@@ -23,6 +23,11 @@ impl Notices {
     pub fn send(&self, text: impl Into<String>) {
         let _ = self.0.send(text.into());
     }
+
+    /// Whether the agent is gone.
+    pub fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
 }
 
 /// What each task is called, and what stops it once it has started.
