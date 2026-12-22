@@ -1,0 +1,59 @@
+crates/harness/src/agent.rs
+  s_ed4df4eea48521::t_280139690f9bae 8,167-168,170-171,212,384,484-488,528,575
+crates/harness/src/guard.rs
+  s_ed4df4eea48521::t_62dd6cceb98de1 967
+crates/harness/src/session.rs
+  s_ed4df4eea48521::t_dc3a497032d2a7 27-29,139,147
+crates/harness/src/settings.rs
+  s_ed4df4eea48521::t_3dd3072b53b487 59-64,169
+crates/harness/src/tools/files.rs
+  s_ed4df4eea48521::t_4d9fb723ae5714 2,5,15-17,158-160,165-306,311-314,319-322,341-352,355,357-360
+crates/harness/src/tools/mod.rs
+  s_ed4df4eea48521::t_0a4797b1bf6d03 142
+crates/harness/src/tools/search.rs
+  s_ed4df4eea48521::t_e65fb6c4b5c536 2,24-25,29,37,44,59,87,115,120-125,141,149,166-177,237-239
+crates/harness/src/tools/talk.rs
+  s_ed4df4eea48521::t_bd3e48c0ee335f 5,143-144,161-162,210,212,215,222-287
+crates/harness/tests/computer.rs
+  s_ed4df4eea48521::t_ee058c196cd026 612
+crates/harness/tests/connections.rs
+  s_ed4df4eea48521::t_c727b88d4a17d0 710,729,732-733
+crates/harness/tests/core.rs
+  s_970923dd766b34::t_067668ce6aadd6 244-268,270-326,338
+crates/harness/tests/guard.rs
+  s_ed4df4eea48521::t_b1d70fc3de70d5 88,175-199
+crates/harness/tests/lsp.rs
+  s_ed4df4eea48521::t_9d4ea6e818915f 483-484
+crates/harness/tests/mcp.rs
+  s_ed4df4eea48521::t_59b1379ed2aefa 101-102,112
+crates/harness/tests/tools.rs
+  s_ed4df4eea48521::t_2c238ae9f4020d 29-99,159,164-187
+crates/harness/tests/workflow.rs
+  s_ed4df4eea48521::t_ef32e0ae7721bc 369
+spec/COVERAGE.md
+  s_ed4df4eea48521::t_c0bf89d08a8f55 205,215,266-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f5df64990b25e309a5e717b3a3e6796b9245a701",
+  "prompts": {},
+  "sessions": {
+    "s_970923dd766b34": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "44f68798-9635-44c5-9420-8e71da0ba28f",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    },
+    "s_ed4df4eea48521": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8d2c2d3a-a7c9-4bfd-92f5-1d6febaad15c",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
