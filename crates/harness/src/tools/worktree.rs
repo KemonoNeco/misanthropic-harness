@@ -4,6 +4,7 @@ use super::*;
 use crate::settings::{display, fold, native};
 use serde::Deserialize;
 use serde_json::json;
+use std::ffi::{OsStr, OsString};
 use std::io::Read as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{MutexGuard, TryLockError};
@@ -95,7 +96,7 @@ fn wait(git: &mut Child, limit: Duration) -> Result<ExitStatus, String> {
 }
 
 /// What git wrote, as bytes, since names of files need not be text.
-fn git_within(dir: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
+fn git_within(dir: &Path, args: &[impl AsRef<OsStr>], limit: Duration) -> Result<Vec<u8>, String> {
     // Into files, not pipes: a hook can leave a program running, which would hold a pipe open for as long as it likes.
     let file = || tempfile::NamedTempFile::new().and_then(|f| Ok((f.reopen()?, f)));
     let (to_out, out) = file().map_err(|e| format!("git could not start: {e}."))?;
@@ -118,6 +119,78 @@ fn git_within(dir: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, Str
         return read(out);
     }
     Err(format!("git: {}", String::from_utf8_lossy(&read(err)?).trim()))
+}
+
+/// A name of a file as git wrote it.
+fn file_name(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(bytes.to_vec());
+    #[cfg(not(unix))]
+    return String::from_utf8_lossy(bytes).into_owned().into();
+}
+
+/// Tracked files that were changed, but marked so that `git status` does not look at them, also in submodules. Files
+/// that are not there, as in a sparse checkout, have nothing to lose.
+fn overlooked(tree: &Path) -> Result<Vec<String>, String> {
+    let list = git_within(tree, &["ls-files", "-v", "--stage", "-z"], LIMIT)?;
+    let (mut changed, mut files) = (Vec::new(), Vec::new());
+    for entry in list.split(|b| *b == 0) {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else { continue };
+        let head = String::from_utf8_lossy(&entry[..tab]);
+        let [tag, mode, saved, ..] = head.split(' ').collect::<Vec<_>>()[..] else { continue };
+        let name = file_name(&entry[tab + 1..]);
+        let path = tree.join(&name);
+        // A small letter means assume-unchanged, and S or s skip-worktree.
+        let marked = tag == "S" || tag.starts_with(|c: char| c.is_ascii_lowercase());
+        let shown = || Path::new(&name).display().to_string();
+        if mode == "160000" && path.join(".git").exists() {
+            changed.extend(overlooked(&path)?.into_iter().map(|f| format!("{}/{f}", shown())));
+        }
+        let Ok(is) = path.symlink_metadata() else { continue };
+        if !marked {
+            continue;
+        }
+        let same = match mode {
+            // Where links can't be made, it is a file that holds where it would lead.
+            "120000" => {
+                let to = match is.is_symlink() {
+                    true => std::fs::read_link(&path).map(|p| p.into_os_string().into_encoded_bytes()),
+                    false => std::fs::read(&path),
+                };
+                to.ok() == Some(git_within(tree, &["cat-file", "blob", saved], LIMIT)?)
+            }
+            // A submodule that was not fetched is an empty folder.
+            "160000" => {
+                std::fs::read_dir(&path).is_ok_and(|mut d| d.next().is_none())
+                    || git(&path, &["rev-parse", "HEAD"]).is_ok_and(|head| head == saved)
+                        && git(&path, &["status", "--porcelain"]).is_ok_and(|s| s.is_empty())
+            }
+            _ if is.is_file() => {
+                files.push((name.clone(), saved.to_string()));
+                true
+            }
+            _ => false,
+        };
+        if !same {
+            changed.push(shown());
+        }
+    }
+    // Some at a time, since a command line can't be long. As it is saved, with its line ends changed, or as it is.
+    for some in files.chunks(50) {
+        let hashes = |how: &str| {
+            let mut args: Vec<&OsStr> = vec!["hash-object".as_ref(), how.as_ref(), "--".as_ref()];
+            args.extend(some.iter().map(|(name, _)| name.as_os_str()));
+            git_within(tree, &args, LIMIT).map(|out| String::from_utf8_lossy(&out).into_owned())
+        };
+        let (filtered, plain) = (hashes("--filters")?, hashes("--no-filters")?);
+        let found = filtered.lines().zip(plain.lines());
+        for ((name, saved), (a, b)) in some.iter().zip(found) {
+            if a != saved && b != saved {
+                changed.push(Path::new(name).display().to_string());
+            }
+        }
+    }
+    Ok(changed)
 }
 
 pub struct EnterWorktree(Spec, Place, Arc<jobs::Jobs>);
@@ -433,6 +506,9 @@ impl Tool for ExitWorktree {
                     let work = ["log", "--oneline", "--ignore-missing", &commit, &branch];
                     let saved = ["--not", &but, "--branches", "--remotes", "--tags", &t.base, "--"];
                     let commits = git(&t.original, &[&work[..], &saved].concat())?;
+                    let hidden = overlooked(&t.root)?;
+                    let hidden: Vec<_> = hidden.iter().map(|f| format!("\n{f} (git was told to overlook it)")).collect();
+                    let files = files + &hidden.concat();
                     if !files.is_empty() || !commits.is_empty() {
                         return Err(format!(
                             "Not removed: this work is not saved anywhere else. Set discard_changes to delete it, or keep \

@@ -562,3 +562,33 @@ async fn a_worktree_that_is_still_being_made_is_said_to_be_so() {
     let r = s.turn(vec![exit("keep")]).await;
     assert!(!r[0].error && r[0].text.contains("Left the worktree"), "{}", r[0].text);
 }
+
+#[tokio::test]
+async fn changes_that_git_was_told_to_overlook_are_not_thrown_away_unasked() {
+    for mark in ["--skip-worktree", "--assume-unchanged"] {
+        let mut s = set("").await;
+        // A name that git would quote, and one that is checked out with other line ends than it is saved with.
+        std::fs::write(s.dir.path().join(" né w.txt"), "a\nb\n").unwrap();
+        std::fs::write(s.dir.path().join("gone.txt"), "g").unwrap();
+        std::fs::write(s.dir.path().join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        git(s.dir.path(), &["add", "."]);
+        git(s.dir.path(), &["commit", "-qm", "more"]);
+        assert!(!s.turn(vec![enter()]).await[0].error);
+        let tree = s.tree();
+        git(&tree, &["update-index", mark, "a.txt", " né w.txt", "gone.txt"]);
+        // As in a sparse checkout, where a marked file is not there.
+        std::fs::remove_file(tree.join("gone.txt")).unwrap();
+        std::fs::write(tree.join("a.txt"), "my work").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(r[0].error && r[0].text.contains("a.txt") && tree.exists(), "{mark}: {}", r[0].text);
+        assert!(!r[0].text.contains("né") && !r[0].text.contains("gone.txt"), "{}", r[0].text);
+        std::fs::write(tree.join(" né w.txt"), "a\r\nmy work\r\n").unwrap();
+        std::fs::write(tree.join("a.txt"), "a").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(r[0].error && r[0].text.contains("né w.txt") && tree.exists(), "{mark}: {}", r[0].text);
+        // What is marked but as it was saved is no reason to keep the worktree.
+        std::fs::write(tree.join(" né w.txt"), "a\r\nb\r\n").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(!r[0].error && !tree.exists(), "{mark}: {}", r[0].text);
+    }
+}
