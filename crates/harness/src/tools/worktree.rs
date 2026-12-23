@@ -49,6 +49,8 @@ impl Tree {
 
 /// What the two tools share.
 pub type Place = Arc<Mutex<Option<Tree>>>;
+/// Saves where the session works now. A turn that was dropped does not save what its call did later.
+pub type Keep = Arc<dyn Fn() + Send + Sync>;
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut c = Command::new("git");
@@ -64,7 +66,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("git: {}", text(&out.stderr))) }
 }
 
-pub struct EnterWorktree(Spec, Place, Arc<jobs::Jobs>);
+pub struct EnterWorktree(Spec, Place, Arc<jobs::Jobs>, Keep);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,7 +130,7 @@ fn add(project: &Path, root: &Path, branch: &str) -> Result<(), String> {
 }
 
 impl EnterWorktree {
-    pub fn new(place: Place, jobs: Arc<jobs::Jobs>) -> EnterWorktree {
+    pub fn new(place: Place, jobs: Arc<jobs::Jobs>, keep: Keep) -> EnterWorktree {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -139,7 +141,7 @@ impl EnterWorktree {
         });
         let text = "Makes a git worktree with a branch of its own and moves this session into it. Only when the user or \
                     the project's instructions ask for a worktree.";
-        EnterWorktree(Spec::new("EnterWorktree", text, schema), place, jobs)
+        EnterWorktree(Spec::new("EnterWorktree", text, schema), place, jobs, keep)
     }
 }
 
@@ -175,7 +177,7 @@ impl Tool for EnterWorktree {
         Ok(plan)
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (place, jobs) = (self.1.clone(), self.2.clone());
+        let (place, jobs, keep) = (self.1.clone(), self.2.clone(), self.3.clone());
         blocking(move || {
             let enter = || -> Result<Tree, String> {
                 let a: EnterArgs = args("EnterWorktree", job.input())?;
@@ -225,18 +227,22 @@ impl Tool for EnterWorktree {
             if place.is_some() {
                 return Output::error("This session is in a worktree already.");
             }
-            enter().map(|t| {
+            let entered = enter().map(|t| {
                 let at = if t.branch.is_empty() { format!("at commit {}", t.base) } else { format!("on branch {}", t.branch) };
                 let text = format!("Now working in {} {at}.", display(&t.path));
                 *place = Some(t);
                 text
-            })
-            .into()
+            });
+            drop(place);
+            if entered.is_ok() {
+                keep();
+            }
+            entered.into()
         })
     }
 }
 
-pub struct ExitWorktree(Spec, Place, Arc<jobs::Jobs>, Arc<lsp::Servers>, Arc<agents::Team>);
+pub struct ExitWorktree(Spec, Place, Arc<jobs::Jobs>, Arc<lsp::Servers>, Arc<agents::Team>, Keep);
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -254,7 +260,13 @@ struct ExitArgs {
 }
 
 impl ExitWorktree {
-    pub fn new(place: Place, jobs: Arc<jobs::Jobs>, servers: Arc<lsp::Servers>, team: Arc<agents::Team>) -> ExitWorktree {
+    pub fn new(
+        place: Place,
+        jobs: Arc<jobs::Jobs>,
+        servers: Arc<lsp::Servers>,
+        team: Arc<agents::Team>,
+        keep: Keep,
+    ) -> ExitWorktree {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -266,7 +278,7 @@ impl ExitWorktree {
         });
         let text = "Leaves the worktree and goes back to the project. keep leaves it on disk; remove deletes it and \
                     its branch, if EnterWorktree made it.";
-        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, jobs, servers, team)
+        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, jobs, servers, team, keep)
     }
 }
 
@@ -299,6 +311,7 @@ impl Tool for ExitWorktree {
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (place, jobs, servers, team) = (self.1.clone(), self.2.clone(), self.3.clone(), self.4.clone());
+        let keep = self.5.clone();
         blocking(move || {
             let Ok(a) = args::<ExitArgs>("ExitWorktree", job.input()) else { return Output::error("Wrong arguments.") };
             let mut place = lock(&place);
@@ -381,6 +394,8 @@ impl Tool for ExitWorktree {
             let left = leave().and_then(|text| job.move_to(None).map(|_| text));
             if left.is_ok() {
                 *place = None;
+                drop(place);
+                keep();
             }
             left.into()
         })
