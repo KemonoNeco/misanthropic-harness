@@ -435,7 +435,8 @@ impl Agent {
 
     /// Where other sessions can write to this one.
     pub fn address(&self) -> Address {
-        Address { steer: self.steer.clone(), shared: self.guard.shared().clone() }
+        let saver = self.keep.as_ref().map(|k| Arc::downgrade(&k.saver));
+        Address { steer: self.steer.clone(), shared: self.guard.shared().clone(), saver }
     }
 
     /// The way to reach the agent while a turn runs.

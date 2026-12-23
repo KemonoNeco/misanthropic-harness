@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 /// Everything a session can be given. Only the first three have no default.
@@ -274,6 +274,17 @@ impl Drop for Unstarted {
     }
 }
 
+/// The worktree that the session is in. `None` if that is not known yet: a call that was left behind may still make or
+/// remove one, which can take git long. Nobody waits for that, and what was saved of it stays until that call has ended.
+fn works_in(place: &worktree::Place) -> Option<Option<PathBuf>> {
+    let place = match place.try_lock() {
+        Ok(place) => place,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(place.as_ref().map(|t| t.path().to_path_buf()))
+}
+
 pub async fn start(mut c: Config) -> io::Result<Agent> {
     // What there is of the session already.
     if let Some(s) = &c.store {
@@ -378,7 +389,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         settings: settings.clone(),
         notices: notices.clone(),
         jobs: running.clone(),
-        address: Address { steer: steer.clone(), shared: shared.clone() },
+        address: Address { steer: steer.clone(), shared: shared.clone(), saver: saver.as_ref().map(Arc::downgrade) },
         judge: helper("judge", c.judge),
         states: states.clone(),
     });
@@ -469,6 +480,38 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         };
         kinds.insert(kind.folder.as_ref().map(|a| a.name.clone()), kind);
     }
+    let tasks_before: Vec<String> = jobs_before.as_ref().map(|(_, tasks)| tasks.clone()).unwrap_or_default();
+    // What all agents of the session know together. Each of them saves it, with the background tasks that run and those that
+    // are given, which are gone or may be.
+    let of_all = {
+        let (shared, tasks, running, states) = (shared.clone(), tasks.clone(), running.clone(), states.clone());
+        Arc::new(move |mut names: Vec<String>| {
+            for (id, what) in running.running() {
+                let name = format!("{id} ({what})");
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            let mut all = states.saved();
+            all.extend([
+                ("refused".into(), json(&shared.refusals())),
+                ("known".into(), json(&shared.known())),
+                ("user".into(), json(&shared.user_messages())),
+                ("tasks".into(), tasks.saved()),
+                ("jobs".into(), json(&(running.next(), names))),
+            ]);
+            all
+        })
+    };
+    let of_sub = {
+        let of_all = of_all.clone();
+        Arc::new(move |_: bool, saved: &Saved| {
+            // A sub-agent only adds tasks to the list. Only the main agent knows whether its model heard of those of an earlier
+            // run, and when it stops, all of them end before its sub-agents do.
+            let last: Option<(u64, Vec<String>)> = saved.get("jobs").and_then(|t| serde_json::from_str(t).ok());
+            of_all(last.map(|(_, names)| names).unwrap_or_default())
+        })
+    };
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
         // Without the lock of the session, which only the main agent holds.
@@ -490,7 +533,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: Arc::new(|_, _| Vec::new()) }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone() }),
                 None => agent,
             }
         }
@@ -498,6 +541,15 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let make: Arc<agents::Make> = Arc::new(make);
     let team = agents::Team::new(make.clone(), running.clone(), notices.clone());
     let place = worktree::Place::default();
+    let keep: worktree::Keep = {
+        let (saver, place) = (saver.as_ref().map(Arc::downgrade), place.clone());
+        Arc::new(move || {
+            if let Some(s) = saver.as_ref().and_then(Weak::upgrade) {
+                // If that fails, the next step saves it.
+                let _ = s.write(&[], |_| works_in(&place).map(|p| ("worktree".into(), json(&p))).into_iter().collect());
+            }
+        })
+    };
 
     let mut tools = common;
     let connected = background::shells(running.clone(), notices.clone());
@@ -512,8 +564,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Arc::new(talk::EnterPlanMode::new(shared.clone())),
         Arc::new(talk::ExitPlanMode::new(shared.clone())),
         Arc::new(talk::AskUserQuestion::new(user.clone())),
-        Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone())),
-        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team.clone())),
+        Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone(), keep.clone())),
+        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team.clone(), keep)),
         Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone(), role_names)),
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
@@ -536,14 +588,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(prompt.sources.clone());
 
     // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.
-    let (mut tasks_before, mut worktree_before, mut agents_before) = (vec![], None, vec![]);
+    let (mut worktree_before, mut agents_before) = (None, vec![]);
     if let Some(old) = old {
         let gone: Vec<String> = old.state("agents")?.unwrap_or_default();
         let worktree: Option<PathBuf> = old.state("worktree")?.flatten();
         // The model heard of these in an earlier run.
         let told: Vec<String> = old.state("gone")?.unwrap_or_default();
         let untold: Vec<_> = gone.iter().filter(|n| !told.contains(n)).cloned().collect();
-        tasks_before = jobs_before.as_ref().map(|(_, tasks)| tasks.clone()).unwrap_or_default();
         (worktree_before, agents_before) = (worktree.clone(), gone.clone());
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
@@ -558,25 +609,18 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let prompt = json(&prompt);
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
     let more = move |untold: bool, _: &Saved| {
-        let mut names: Vec<_> = running.running().into_iter().map(|(id, what)| format!("{id} ({what})")).collect();
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| t.path().to_path_buf());
-        let mut all = states.saved();
+        let mut place = works_in(&place);
+        let mut all = of_all(if untold { tasks_before.clone() } else { vec![] });
         if untold {
-            names.splice(..0, tasks_before.iter().cloned());
-            place = place.or_else(|| worktree_before.clone());
+            place = place.map(|p| p.or_else(|| worktree_before.clone()));
         } else {
             all.push(("gone".into(), json(&agents_before)));
         }
         all.extend([
             ("prompt".into(), prompt.clone()),
-            ("refused".into(), json(&shared.refusals())),
-            ("known".into(), json(&shared.known())),
-            ("user".into(), json(&shared.user_messages())),
-            ("tasks".into(), tasks.saved()),
-            ("jobs".into(), json(&(running.next(), names))),
             ("agents".into(), json(&team.names())),
-            ("worktree".into(), json(&place)),
         ]);
+        all.extend(place.map(|p| ("worktree".into(), json(&p))));
         all
     };
     Ok(agent.kept_by(Keep { saver, more: Arc::new(more) }))
