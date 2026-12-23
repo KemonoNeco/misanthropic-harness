@@ -1093,8 +1093,11 @@ impl Agent {
             let most = if is_list { room.tasks } else { CARRIED_BYTES };
             let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
             carried.extend(text.map(|t| {
-                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
-                (whose, shorten(self.guard.hide(t).trim(), most))
+                let t = self.guard.hide(t);
+                match is_list {
+                    true => ("The task list".into(), todo::fit(t.trim(), most)),
+                    false => (format!("From the plugin {plugin}"), shorten(t.trim(), most)),
+                }
             }));
         }
         let history = match &self.keep {
