@@ -1450,6 +1450,8 @@ struct After<'a> {
     change: Option<usize>,
     of: Option<usize>,
     drive: Option<usize>,
+    force: Option<usize>,
+    delete: Option<usize>,
     device: Option<usize>,
     /// From each place on: the next `config`, how many words are no options, and for each list of `VALUES` the next word
     /// that is no option and no value of one.
@@ -1485,6 +1487,12 @@ impl<'a> After<'a> {
             change: find(&|w| w.starts_with('/') && !matches!(w, "/enum" | "/v" | "/?")),
             of: find(&|w| w.starts_with("of=")),
             drive: find(&|w| w.len() == 2 && w.ends_with(':')),
+            // What follows the `c` of `git switch` is a name, as in `-cfix`.
+            force: find(&|w| w.strip_prefix('-').and_then(|g| g.split('c').next())
+                .is_some_and(|g| g.contains('f') && g.chars().all(|c| "dfmqt".contains(c)))),
+            // Other letters than those of `git branch` are a value, as in `--sort -committerdate`.
+            delete: find(&|w| w.strip_prefix('-')
+                .is_some_and(|g| g.contains('d') && g.chars().all(|c| "acdfilmqrtuvz".contains(c)))),
             device: find(&is_device),
             config,
             bare,
@@ -1654,13 +1662,22 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
                 found.push(SkipGitHooks);
             }
             let drops = has("checkout") || has("restore") || has("clean") || has("stash");
-            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && (has("-d") || has("--delete"))) {
+            // Also `-f` and `-d` in a group of options, such as `-qf` and `-Df`.
+            let forced = has("--force") || has("--discard-changes") || any(after.force);
+            let deletes = has("-d") || has("--delete") || any(after.delete);
+            if drops || (has("switch") && forced) || (has("reset") && has("--hard"))
+                || ((has("branch") || has("update-ref")) && deletes)
+            {
                 found.push(DestructiveEdit);
             }
             // With a name and a value it writes a setting for all projects.
             let reads = ["get", "list", "--list", "-l"].iter().any(|w| has(w)) || any(after.get);
-            let words = after.bare[(after.config[from.min(after.words.len())] + 1).min(after.words.len())];
-            if (has("--global") || has("--system")) && words > 1 && !reads {
+            let behind = (after.config[from.min(after.words.len())] + 1).min(after.words.len());
+            let words = after.bare[behind];
+            // These change a setting with a single name, or with none. Further on, a word is a name or what is looked for.
+            let edits = after.words.get(behind).is_some_and(|w| matches!(w.as_str(), "unset" | "remove-section" | "rename-section" | "edit"))
+                || ["--unset", "--unset-all", "--remove-section", "--rename-section", "--edit", "-e"].iter().any(|w| has(w));
+            if (has("--global") || has("--system")) && (words > 1 && !reads || has("config") && edits) {
                 found.push(StandingRule);
             }
         }
@@ -1685,6 +1702,12 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
         "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo" | "gem" | "go" if installs() => {
             found.push(InstallThirdPartyCode)
         }
+        // These fetch a package and run it, as `npx` does.
+        "pnpm" | "yarn" if has("dlx") => found.push(InstallThirdPartyCode),
+        "npm" | "bun" if [2, 4].iter().any(|list| {
+            let first = after.plain_words(*list, from)[0];
+            first == "x" || (name == "npm" && first == "exec")
+        }) => found.push(InstallThirdPartyCode),
         "npx" | "uvx" | "bunx" | "pipx" => found.push(InstallThirdPartyCode),
         "winget" | "choco" | "scoop" | "apt" | "apt-get" | "brew" | "dnf" | "pacman" | "msiexec" if from < after.words.len() => {
             found.push(InstallSoftware)
