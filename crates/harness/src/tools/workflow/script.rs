@@ -419,9 +419,15 @@ fn drive(
         };
         let to = ended.clone();
         let end = move |fine: bool, text: String| to.set(Some(if fine { Ok(text) } else { Err(text) }));
+        // For built-ins that can take long, inside which the engine doesn't look at the clock.
+        let time = clock.clone();
+        let check = move |c: Ctx| match time.is_over() {
+            true => Err(Exception::throw_message(&c, "interrupted")),
+            false => Ok(()),
+        };
         let prelude: Function = eval(c, "harness", include_str!("prelude.js").into())?;
         let (start, note) = (Function::new(c.clone(), start)?, Function::new(c.clone(), note)?);
-        let hooks: Object = prelude.call((start, note, Function::new(c.clone(), end)?, args))?;
+        let hooks: Object = prelude.call((start, note, Function::new(c.clone(), end)?, args, Function::new(c.clone(), check)?))?;
         // A module, as `check` compiled it, so that both read the script the same way.
         let (module, ready) = Module::declare(c.clone(), "script", as_module(script))?.eval()?;
         ready.finish::<()>()?;
@@ -537,6 +543,116 @@ mod tests {
                     a.toString(), [...a.values()], a.map(x => x * 2), typeof Proxy, typeof Uint8Array]";
         let want = r#"[[1,2,3],[3,1,2,4,5],[1,2,3],[1,1,2,2],"3,1,2",[3,1,2],[6,2,4],"undefined","undefined"]"#;
         assert_eq!(result(body), Ok(want.into()));
+    }
+
+    /// `result` panics if one of these goes on, as each did when nothing looked at the clock.
+    #[test]
+    fn built_ins_that_would_run_for_hours_end_in_time() {
+        // Takes the places of anything with a length, without a call.
+        const VALUES: &str = "(function () { return arguments })()[Symbol.iterator].call(Array(2 ** 32 - 1))";
+        let drop = format!("return {VALUES}.drop(2 ** 32 - 5).next()");
+        let union = format!("return new Set([1]).union({{size: 1, has: () => false, keys: () => {VALUES}}}).size");
+        for body in [
+            "return JSON.stringify(1, Array(2 ** 32 - 1))",
+            "return JSON.stringify(Array(2 ** 32 - 1))",
+            "const o = {}; for (let i = 0; i < 2e4; i++) o['k' + i] = undefined; return JSON.stringify(Array(2e4).fill(o))",
+            "return String.raw({raw: Array(2 ** 32 - 1)})",
+            "const s = 'a'.repeat(3e7); for (;;) s.indexOf('b')",
+            "const s = 'a'.repeat(3e7); for (;;) { try { for (;;) s.toUpperCase() } catch {} }",
+            &drop,
+            &union,
+        ] {
+            let why = result(body).unwrap_err();
+            assert!(why.contains("too long"), "{body}: {why}");
+        }
+    }
+
+    #[test]
+    fn built_ins_that_take_far_longer_than_their_text_are_limited() {
+        for (body, want) in [
+            ("const a = 'a'.repeat(3e7); return a.indexOf(a.slice(0, 1.5e7) + 'b')", "too long to search"),
+            ("const a = 'a'.repeat(3e7); return a.lastIndexOf('b' + a.slice(0, 1.5e7))", "too long to search"),
+            ("const a = 'a'.repeat(3e7); return a.includes(a.slice(0, 1.5e7) + 'b')", "too long to search"),
+            ("const a = 'a'.repeat(3e7); return a.split(a.slice(0, 1.5e7) + 'b')", "too long to search"),
+            ("return 'a'.repeat(6e7).replaceAll('a', 'b').length", "too long for replaceAll"),
+            ("return 'a'.repeat(2e7).replaceAll('a', 'bb').length", "too long for replaceAll"),
+            ("return new RegExp('a|'.repeat(1e6))", "pattern"),
+            ("return RegExp('a|'.repeat(1e6))", "pattern"),
+            ("return 'x'.match('a|'.repeat(1e6))", "pattern"),
+            ("return [...'x'.matchAll('a|'.repeat(1e6))]", "pattern"),
+            ("return 'x'.search('a|'.repeat(1e6))", "pattern"),
+            ("return ('a' + '\\u0301\\u0316'.repeat(5e4)).normalize()", "marks"),
+            ("return 'a'.localeCompare('a' + '\\u0301\\u0316'.repeat(5e4))", "marks"),
+        ] {
+            let why = result(body).unwrap_err();
+            assert!(why.contains(want), "{body}: {why}");
+        }
+    }
+
+    #[test]
+    fn a_script_cant_get_around_the_limits_of_built_ins() {
+        let long = "'a|'.repeat(1e6)";
+        for (body, want) in [
+            (format!("return 'x'.match({{toString: () => {long}}})"), "pattern"),
+            (format!("return new RegExp({{[Symbol.match]: true, source: {long}}})"), "pattern"),
+            (format!("return new (/x/.constructor)({long})"), "pattern"),
+            (format!("class R extends RegExp {{}}; return new R({long})"), "pattern"),
+            (format!("return /x/.compile({long})"), "not a function"),
+            (format!("return RegExp.prototype[Symbol.split].call({{flags: '', toString: () => {long}}}, 'x')"), "needs a"),
+            (format!("return RegExp.prototype[Symbol.matchAll].call({{flags: '', toString: () => {long}}}, 'x')"), "needs a"),
+            // A trap that a proxy took from `Object.prototype` would be handed the real constructor.
+            (format!("Object.prototype.get = t => t; return new (RegExp.anything || RegExp)({long})"), "pattern"),
+            ("const a = 'a'.repeat(3e7); let n = 0; const b = {toString: () => n++ ? a.slice(0, 1.5e7) + 'b' : 'b'}
+              String.prototype.concat = () => a; return [a.indexOf(b), n, a.indexOf(a.slice(0, 1.5e7) + 'b')]".into(), "search"),
+            ("return eval('1')".into(), "eval"),
+            ("return Function('return 1')()".into(), "from a text"),
+            ("return (() => 0).constructor('return 1')()".into(), "from a text"),
+            ("return (async () => 0).constructor('return 1')()".into(), "from a text"),
+            ("return (function* () {}).constructor('return 1')()".into(), "from a text"),
+            ("return (async function* () {}).constructor('return 1')()".into(), "from a text"),
+        ] {
+            let why = result(&body).unwrap_err();
+            assert!(why.contains(want), "{body}: {why}");
+        }
+        assert_eq!(result("Object.prototype.get = t => t; return [Date.x, RegExp.x]"), Ok("[null,null]".into()));
+    }
+
+    #[test]
+    fn the_limited_built_ins_work_as_usual() {
+        for (body, want) in [
+            ("return ['abcb'.indexOf('b'), 'abcb'.lastIndexOf('b'), 'abc'.includes('b', 2), 'u'.indexOf()]", "[1,3,false,-1]"),
+            ("return ['a.b.c'.split('.', 2), 'a1b'.split(/\\d/), 'ab'.split('')]", r#"[["a","b"],["a","b"],["a","b"]]"#),
+            ("return ['aa'.replace('a', '$&b'), 'aa'.replaceAll('a', x => x + 1), 'aa'.replace(/a/g, 'c')]",
+             r#"["aba","a1a1","cc"]"#),
+            ("return ['a1b2'.match(/\\d/g), 'a1'.match('\\\\d')[0], [...'a1a2'.matchAll('a.')].length, 'ab'.search('b')]",
+             r#"[["1","2"],"1",2,1]"#),
+            ("const r = /a/g; return [RegExp(r) === r, new RegExp(r, 'i').flags, new RegExp('b', 'g').source, \
+              r instanceof RegExp, RegExp.prototype.constructor === RegExp]", r#"[true,"i","b",true,true]"#),
+            ("return ['e\\u0301'.normalize().length, 'a'.localeCompare('b'), String.raw`x\\n${1}y`]", r#"[1,-1,"x\\n1y"]"#),
+            ("return JSON.stringify({b: 2, a: [{a: 1, c: 3}], c: new Date(0)}, ['a', 'b'])", r#"{"a":[{"a":1}],"b":2}"#),
+            ("return JSON.stringify({a: 1, b: [2]}, (k, v) => typeof v === 'number' ? v + 1 : v, 1)",
+             "{\n \"a\": 2,\n \"b\": [\n  3\n ]\n}"),
+            ("const o = {}; o.o = o; try { JSON.stringify(o, ['o']) } catch (e) { return e.message.includes('circular') }",
+             "true"),
+            ("let n = 0; for (const x of [1, 2]) n += x; const [a, b] = [3, 4]; return [n, a, b, Math.max(...[5, 6])]",
+             "[3,3,4,6]"),
+            ("return [parseInt('12px'), encodeURI('a b'), Object.keys({k: 1}), typeof (() => 0).bind(), \
+              (() => 0) instanceof Function]", r#"[12,"a%20b",["k"],"function",true]"#),
+        ] {
+            assert_eq!(result(body), Ok(want.into()), "{body}");
+        }
+    }
+
+    #[test]
+    fn the_harness_functions_work_after_a_script_changed_built_ins() {
+        let body = "for (const of of [String.prototype, JSON, Map.prototype, RegExp.prototype, Promise.prototype]) {
+                for (const k of ['concat', 'toWellFormed', 'stringify', 'parse', 'get', 'set', 'exec', 'then', 'catch']) {
+                    if (k in of) of[k] = () => 'changed'
+                }
+            }
+            globalThis.String = globalThis.Map = globalThis.TypeError = null
+            return {fine: true}";
+        assert_eq!(result(body), Ok(r#"{"fine":true}"#.into()));
     }
 
     fn with_meta(meta: &str) -> Result<Meta, String> {
