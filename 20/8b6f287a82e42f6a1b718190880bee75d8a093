@@ -1,0 +1,62 @@
+crates/harness/src/tools/worktree.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 52-53,69,133,144,180,230,235-240,245,263-269,281,314,397-398
+crates/harness/tests/worktree.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 9,520-567
+  s_8871844e93d033::t_dbbcfb3fa7f813 568
+crates/harness/tests/roles.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 280-329
+crates/harness/src/tools/agents.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 32-33,126-131,281
+crates/harness/src/session.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 14,23,277-287,392,444-447,486-517,520-522,539,547-555,570-571,594,614-616,618,620-621,627
+crates/harness/src/tools/todo.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 225-237,389-404
+crates/harness/src/plugin.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 114-121,270-312
+crates/harness/src/record.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 88
+crates/harness/src/steer.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 5,8,161-162,176-179
+crates/harness/tests/sessions.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 558-679
+crates/harness/src/agent.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 12,344-346,350,468-469,547-557
+  s_8871844e93d033::t_ed9f1073d92544 1141-1145
+docs/architecture.md
+  s_8871844e93d033::t_e8e61d7f3d9916 66-69
+crates/harness/tests/steer.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 438-463
+  s_8871844e93d033::t_81bf52b950b6a7 437
+  s_8871844e93d033::t_1e376b60edcd1b 464
+crates/harness/tests/long.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 509-537
+  s_8871844e93d033::t_81bf52b950b6a7 508
+spec/COVERAGE.md
+  s_8871844e93d033::t_e8e61d7f3d9916 207,256,259,262
+  s_8871844e93d033::t_efa4f2ffe99604 258
+crates/harness/Cargo.toml
+  s_8871844e93d033::t_e8e61d7f3d9916 34
+crates/harness/src/layers.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 150-161,169-177,269-276,279
+crates/harness/src/store.rs
+  s_8871844e93d033::t_e8e61d7f3d9916 8,10,13,21-22,145-154,308-310,315-326,478-481,489-492,516-518,531-532,535-540,542-543,547,562,597-605,607,614,646-650,653-654,671-743
+  s_8871844e93d033::t_bda660d95ceee4 744
+Cargo.lock
+  s_8871844e93d033::t_382277edafcd2a 1129,1134,1136,1138,1438,1639,1641,1645,2485,2499-2507,2510,2512,2745,2872-2881
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "208b6f287a82e42f6a1b718190880bee75d8a093",
+  "prompts": {},
+  "sessions": {
+    "s_8871844e93d033": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0e3e1ac4-92e2-4fcc-a5cd-f8a7c93be992",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
