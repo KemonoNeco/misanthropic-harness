@@ -3,6 +3,7 @@
 use crate::effects;
 use crate::env::Env;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use std::cell::LazyCell;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -471,9 +472,18 @@ impl Settings {
     /// Deny wins over ask, and ask over allow. For `names`, see `Plan`.
     pub fn decide(&self, tool: &str, on: &Subject, names: &[String]) -> Decision {
         let named = |r: &Rule, n: &String| is_named(r, tool) && r.pattern.as_ref().is_some_and(|p| p.is_match(fold(n)));
+        // The spellings of a command are worked out once, however many rules look at them.
+        let spelled = LazyCell::new(|| match on {
+            Subject::Command(c) => Some(Spelled::new(c)),
+            _ => None,
+        });
+        let matches = |r: &Rule| match (&r.pattern, on) {
+            (Some(p), Subject::Command(_)) => spelled.as_ref().is_some_and(|s| s.matches(p)),
+            _ => matches_any(r, on),
+        };
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
-                covers(r, tool) && matches_any(r, on) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
+                covers(r, tool) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
             })
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
@@ -908,16 +918,32 @@ fn matches_ready(r: &Rule, path: &str, ready: &Candidate) -> bool {
         && !r.not_in.as_ref().is_some_and(|d| Path::new(path).starts_with(d))
 }
 
+/// A command in every spelling that a deny or ask rule should match.
+struct Spelled {
+    texts: Vec<String>,
+    /// Whether these are all. A very long command has too many, and every rule then counts as matching it.
+    all: bool,
+}
+
+impl Spelled {
+    fn new(command: &str) -> Self {
+        let read = effects::readings(command);
+        let split = read.split([';', '|', '&', '\n', '\r', '`', '(', ')', '{', '}']);
+        let (plain, all) = effects::plainly(command);
+        let texts = std::iter::once(command).chain(split.map(str::trim)).chain(plain.iter().map(String::as_str)).map(fold);
+        Self { texts: texts.collect(), all }
+    }
+
+    fn matches(&self, pattern: &GlobSet) -> bool {
+        !self.all || self.texts.iter().any(|t| pattern.is_match(t))
+    }
+}
+
 fn matches_any(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => ps.both().any(|x| matches_path(r, &fold(&display(x)))),
-        Subject::Command(c) => {
-            let hit = |s: &str| p.is_match(fold(s));
-            let all = effects::readings(c);
-            let split = all.split([';', '|', '&', '\n', '\r', '`', '(', ')', '{', '}']);
-            hit(c) || split.into_iter().any(|s| hit(s.trim())) || effects::plain(c).iter().any(|s| hit(s))
-        }
+        Subject::Command(c) => Spelled::new(c).matches(p),
         Subject::Host(h) => p.is_match(fold(h)),
         Subject::Nothing => false,
     }
