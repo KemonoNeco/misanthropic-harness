@@ -2141,3 +2141,20 @@ fn text_that_only_names_a_commit_beside_a_substitution_is_no_commit() {
         assert!(commits_in(c), "{c}");
     }
 }
+
+#[test]
+fn a_bit_shift_or_a_missing_end_hides_no_commit() {
+    for c in [
+        "x=$((1<<4))\ngit commit -m x", "echo $((1<<4))\ngit commit -m x", "((x = 1 << 4))\ngit commit -m x",
+        "x=$((1<<4))\ngit commit -m x\n4", "(( y <<= n ))\ngit commit -m x\nn", "let y=1<<n\ngit commit -m x\nn",
+        "x=$[1<<n]\ngit commit -m x\nn", "a[1<<n]=1\ngit commit -m x\nn", "echo \"$((1<<4))\"\ngit commit -m x",
+        "echo $(( $((1<<2)) + 1 ))\ngit commit -m x", "((cat <<E\n'\nE\n) )\ngit commit -m x",
+        "cat <<E\ngit commit -m x", "cat <<E\n  E\n'\nE\ngit commit -m x", "echo \"$(cat <<E\n E\n)\"; git commit -m x",
+        "echo \"$(cat <<E\nhi\nE)\"; git commit -m x",
+    ] {
+        assert!(commits_in(c), "{c:?}");
+    }
+    for c in ["cat <<E\ngit commit\nE", "cat <<-E\n\tgit commit\n\tE\nls", "echo $((1<<4))\ncat <<'E'\ngit commit\nE"] {
+        assert!(!commits_in(c), "{c:?}");
+    }
+}
