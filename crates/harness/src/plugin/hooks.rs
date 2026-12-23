@@ -1,0 +1,94 @@
+//! Points at which plugins look at the work of an agent. None of them can allow a call.
+
+use super::{Look, Who};
+use futures::future::{BoxFuture, FutureExt};
+use serde_json::Value;
+use std::future::Future;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// What a plugin does at these points. Each method does nothing unless the plugin has its own. The hooks of all plugins
+/// run one after another, in the order in which they were registered, and the agent waits for them.
+///
+/// A hook that panics or takes longer than [`Hooks::time_limit`] has failed, and the model is told. The limit can only
+/// stop a hook where it awaits something, so work that blocks belongs on a thread of its own.
+pub trait Hooks: Send + Sync {
+    /// The guard and the user agreed to this call, and it is about to run. An error stops it, with the reason for the
+    /// model. Meant for what has to happen first, such as saving the old state of a file. The guard looks at the files
+    /// once more afterwards, so in rare cases the call still does not run.
+    fn before_run<'a>(&'a self, _call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// A call has its result. Comes before the agent's next call, except for calls that ran at the same time.
+    fn after_call<'a>(&'a self, _call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async { Then::GoOn })
+    }
+
+    /// The agent has answered and would stop. A text sends it back to work with that text as a notice.
+    fn turn_ending<'a>(&'a self, _turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async { None })
+    }
+
+    fn time_limit(&self) -> Duration {
+        Duration::from_secs(10)
+    }
+
+    /// Whether a call must not run if `before_run` failed. Otherwise it runs all the same.
+    fn required(&self) -> bool {
+        false
+    }
+
+    /// How often `turn_ending` may send an agent back between two messages to it. The agent's
+    /// [`max_steps`](crate::agent::Options::max_steps) holds as well.
+    fn most_rounds(&self) -> u32 {
+        5
+    }
+}
+
+/// A call that is over.
+pub struct Called<'a> {
+    pub agent: &'a Who,
+    pub tool: &'a str,
+    pub input: &'a Value,
+    pub project: &'a Path,
+    /// What the model gets to read.
+    pub output: &'a str,
+    pub error: bool,
+    /// False if the call was refused, by whomever.
+    pub ran: bool,
+    /// The files that the tool says it wrote. A command does not say.
+    pub wrote: &'a [PathBuf],
+    /// A tool made this call through a [`Caller`](super::Caller), and the model did not see the output.
+    pub inner: bool,
+}
+
+/// What happens after a call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    GoOn,
+    /// The model gets this as a notice, together with the results.
+    Note(String),
+    /// Ends the turn with this reason. Calls of the same reply that have not started don't run.
+    EndTurn(String),
+}
+
+/// An answer that would end the turn.
+pub struct Ending<'a> {
+    pub agent: &'a Who,
+    pub project: &'a Path,
+    pub answer: &'a str,
+    /// How often this hook can still send the agent back. At 0, a text has no effect.
+    pub rounds_left: u32,
+}
+
+/// Runs a hook, or says how it failed.
+pub(crate) async fn run<T>(hook: &dyn Hooks, work: impl Future<Output = T>) -> Result<T, String> {
+    let limit = hook.time_limit();
+    match tokio::time::timeout(limit, AssertUnwindSafe(work).catch_unwind()).await {
+        Ok(Ok(done)) => Ok(done),
+        Ok(Err(_)) => Err("it stopped unexpectedly".into()),
+        Err(_) => Err(format!("it took longer than {} seconds", limit.as_secs_f32())),
+    }
+}

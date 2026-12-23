@@ -1810,6 +1810,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "misan-testkit"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
