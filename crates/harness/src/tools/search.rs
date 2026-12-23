@@ -170,8 +170,17 @@ fn split(glob: &str) -> Vec<&str> {
     glob.split(ends).filter(|p| !p.is_empty()).collect()
 }
 
-/// Files under `root` that git would not ignore and that the user's rules let a search see. `closed` counts the files
-/// and folders that the rules turned down.
+/// Whether git ignores all that is in this folder. Python's `.venv`, for one, has a `.gitignore` that says so.
+fn is_all_ignored(root: &Path) -> bool {
+    let Ok(all) = std::fs::read_dir(root) else { return false };
+    let mut seen = ignore::WalkBuilder::new(root).hidden(false).max_depth(Some(1)).build().filter_map(Result::ok);
+    // The .gitignore itself may be let through.
+    let own = |name: &std::ffi::OsStr| name == ".git" || name == ".gitignore";
+    all.filter_map(Result::ok).any(|e| !own(&e.file_name())) && !seen.any(|e| e.depth() > 0 && !own(e.file_name()))
+}
+
+/// Files under `root` that git would not ignore, or all of them if git ignores everything in it, since then the call named
+/// an ignored folder. Only those that the user's rules let a search see. `closed` counts what the rules turned down.
 fn walk(
     at: &Paths,
     tool: &'static str,
@@ -181,8 +190,11 @@ fn walk(
 ) -> impl Iterator<Item = PathBuf> {
     let (rules, at, until, closed) = (settings.clone(), at.clone(), until.clone(), closed.clone());
     let root = at.real()[0].clone();
-    ignore::WalkBuilder::new(&root)
-        .hidden(false)
+    let mut all = ignore::WalkBuilder::new(&root);
+    if root != settings.project() && is_all_ignored(&root) {
+        all.standard_filters(false);
+    }
+    all.hidden(false)
         .filter_entry(move |e| {
             if e.depth() == 0 || e.file_name() == ".git" {
                 return e.depth() == 0;

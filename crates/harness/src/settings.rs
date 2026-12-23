@@ -387,6 +387,43 @@ impl Settings {
         env || has_part(&path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
     }
 
+    /// The files on disk that words of a command with `*`, `?` or `[` stand for, from the project or one of `folders`, to
+    /// which the command goes. `dots` says whether a `*` also stands for names that begin with a dot, as in PowerShell. The
+    /// second part is a word that stands for too much to look through.
+    pub fn expand(&self, words: &[String], folders: &[String], dots: bool) -> (Vec<String>, Option<String>) {
+        let (mut found, mut left) = (Vec::new(), MOST_ENTRIES);
+        let start = |f: &str| self.quick(&fold(&display(&self.project)), f, &mut Folders::default()).into_iter().next();
+        let mut bases = vec![display(&self.project)];
+        bases.extend(folders.iter().filter(|f| !has_wildcard(f)).filter_map(|f| start(f)));
+        for word in words.iter().filter(|w| has_wildcard(w)) {
+            let text = if cfg!(windows) { word.replace('\\', "/") } else { word.clone() };
+            // What comes before the first part that varies, and the rest.
+            let at = text.split_inclusive('/').take_while(|p| !has_wildcard(p)).map(str::len).sum();
+            let (fixed, rest) = text.split_at(at);
+            let whole = fixed.starts_with(['/', '~']) || Path::new(fixed).is_absolute();
+            let from: Vec<PathBuf> = match whole {
+                true => start(fixed).into_iter().map(PathBuf::from).collect(),
+                false => bases.iter().map(|b| Path::new(b).join(fixed)).collect(),
+            };
+            for base in from {
+                let Some(all) = matching(base, rest, dots, &mut left) else { return (found, Some(word.clone())) };
+                found.extend(all.iter().map(|p| display(p)));
+            }
+        }
+        (found, None)
+    }
+
+    /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
+    pub fn may_hold_credentials(&self, word: &str) -> bool {
+        has_wildcard(word) && word.split(['/', '\\']).any(|part| {
+            // `*` and `i*` could be anything. What they stand for on disk is looked up.
+            let known: String = part.chars().take_while(|c| !matches!(c, '*' | '?' | '[')).collect();
+            let tells = known.starts_with('.') || known.len() > 2;
+            let fits = |g: GlobMatcher| SENSITIVE.iter().chain(&[".env.local"]).any(|n| g.is_match(n));
+            tells && has_wildcard(part) && glob(&fold(part), true).is_ok_and(fits)
+        })
+    }
+
     /// What the rules for reading say about the files that a command names, and the file that decides it.
     pub fn decide_reading(&self, files: &[String]) -> (Decision, Option<String>) {
         let about = |rules: &'_ [Rule]| rules.iter().filter(|r| r.pattern.is_some() && covers(r, "Read")).cloned().collect();
@@ -466,6 +503,42 @@ impl Settings {
         let guarded = here.both().any(|p| self.holds_credentials(p)) && !root.both().any(|p| self.holds_credentials(p));
         !denied && !guarded && !self.ask.iter().any(asks)
     }
+}
+
+/// Files and folders that the wildcards of one command may make the harness look at.
+const MOST_ENTRIES: usize = 100_000;
+
+fn has_wildcard(text: &str) -> bool {
+    text.contains(['*', '?', '['])
+}
+
+/// The paths below a folder that these parts, some with wildcards, stand for. `None` if there is too much to look at.
+fn matching(base: PathBuf, parts: &str, dots: bool, left: &mut usize) -> Option<Vec<PathBuf>> {
+    let mut all = vec![base];
+    let mut parts = parts.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        if !has_wildcard(part) {
+            all.iter_mut().for_each(|p| p.push(part));
+            continue;
+        }
+        // A shell takes a wrong pattern as it is.
+        let Ok(fits) = glob(&fold(part), true) else { return Some(vec![]) };
+        let mut next = Vec::new();
+        for folder in all {
+            *left = left.checked_sub(1)?;
+            for e in std::fs::read_dir(native(&folder)).into_iter().flatten().filter_map(Result::ok) {
+                *left = left.checked_sub(1)?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                let hidden = name.starts_with('.') && !dots && !part.starts_with('.');
+                let leads_on = parts.peek().is_none() || e.file_type().is_ok_and(|t| !t.is_file());
+                if !hidden && leads_on && fits.is_match(fold(&name)) {
+                    next.push(folder.join(name));
+                }
+            }
+        }
+        all = next;
+    }
+    Some(all)
 }
 
 fn has_part(path: &Path, names: &[&str]) -> bool {

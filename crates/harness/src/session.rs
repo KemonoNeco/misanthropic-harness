@@ -202,13 +202,13 @@ pub async fn start(c: Config) -> io::Result<Agent> {
     tools.extend([
         Arc::new(agents::AgentTool::new(team.clone())) as Arc<dyn Tool>,
         Arc::new(agents::SendMessage::new(team.clone())),
-        Arc::new(agents::ListAgents::new(team)),
+        Arc::new(agents::ListAgents::new(team.clone())),
         Arc::new(jobs::TaskStop::new(running.clone())),
         Arc::new(talk::EnterPlanMode::new(shared.clone())),
         Arc::new(talk::ExitPlanMode::new(shared.clone())),
         Arc::new(talk::AskUserQuestion::new(user.clone())),
         Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone())),
-        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers)),
+        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team)),
         Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone())),
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));

@@ -232,7 +232,7 @@ impl Tool for EnterWorktree {
     }
 }
 
-pub struct ExitWorktree(Spec, Place, Arc<jobs::Jobs>, Arc<lsp::Servers>);
+pub struct ExitWorktree(Spec, Place, Arc<jobs::Jobs>, Arc<lsp::Servers>, Arc<agents::Team>);
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
@@ -250,7 +250,7 @@ struct ExitArgs {
 }
 
 impl ExitWorktree {
-    pub fn new(place: Place, jobs: Arc<jobs::Jobs>, servers: Arc<lsp::Servers>) -> ExitWorktree {
+    pub fn new(place: Place, jobs: Arc<jobs::Jobs>, servers: Arc<lsp::Servers>, team: Arc<agents::Team>) -> ExitWorktree {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -262,7 +262,7 @@ impl ExitWorktree {
         });
         let text = "Leaves the worktree and goes back to the project. keep leaves it on disk; remove deletes it and \
                     its branch, if EnterWorktree made it.";
-        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, jobs, servers)
+        ExitWorktree(Spec::new("ExitWorktree", text, schema), place, jobs, servers, team)
     }
 }
 
@@ -294,7 +294,7 @@ impl Tool for ExitWorktree {
         Ok(Plan { effects, discards, says, ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (place, jobs, servers) = (self.1.clone(), self.2.clone(), self.3.clone());
+        let (place, jobs, servers, team) = (self.1.clone(), self.2.clone(), self.3.clone(), self.4.clone());
         blocking(move || {
             let Ok(a) = args::<ExitArgs>("ExitWorktree", job.input()) else { return Output::error("Wrong arguments.") };
             let mut place = lock(&place);
@@ -362,6 +362,7 @@ impl Tool for ExitWorktree {
                 if failed.is_some() && t.listed()?.is_some() {
                     return Err(failed.unwrap_or_default());
                 }
+                team.leave(&t.root);
                 // What is left is no worktree any more: git commands in it would act on the project's repository. So
                 // the session leaves it, whatever happens to the branch.
                 let rest = match t.root.exists() {

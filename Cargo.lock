@@ -1783,6 +1783,7 @@ dependencies = [
  "base64",
  "encoding_rs",
  "enigo",
+ "flate2",
  "futures",
  "globset",
  "grep-matcher",
@@ -1803,6 +1804,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "weezl",
  "which",
  "xcap",
 ]

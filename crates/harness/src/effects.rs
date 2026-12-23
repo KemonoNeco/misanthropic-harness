@@ -40,6 +40,19 @@ pub fn read_files(text: &str) -> Vec<String> {
     unique(found)
 }
 
+/// The folders that a command goes to, for finding what its other words stand for.
+pub fn goes_to(text: &str) -> Vec<String> {
+    const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
+    let mut found = Vec::new();
+    for words in simple(&homes(text)) {
+        let at = starts(&words) - 1;
+        if GO.contains(&program(&words[at]).to_lowercase().as_str()) {
+            found.extend(words[at + 1..].iter().find(|w| !w.starts_with('-')).cloned());
+        }
+    }
+    unique(found)
+}
+
 fn unique(mut all: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
     all.retain(|f| seen.insert(f.clone()));

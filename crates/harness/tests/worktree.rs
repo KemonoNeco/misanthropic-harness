@@ -493,3 +493,26 @@ async fn going_into_a_worktree_opens_nothing_that_a_rule_closes() {
     let r = s.turn(vec![go(&closed), write("new.txt")]).await;
     assert!(!r[0].error && r[1].error && !closed.join("sub/new.txt").exists(), "{} {}", r[0].text, r[1].text);
 }
+
+#[tokio::test]
+async fn an_idle_agent_is_gone_with_the_worktree_it_worked_in() {
+    let mut s = set("").await;
+    let agent = |n: &str| ("Agent", json!({"description": "d", "prompt": "p", "name": n}));
+    let send = |n: &str| ("SendMessage", json!({"to": n, "message": "add a file"}));
+    let one = |c: (&str, Value)| calls(std::slice::from_ref(&c));
+    let list = vec![
+        one(agent("home")), says("report"), one(enter()), one(agent("away")), says("report"), one(exit("remove")), one(enter()),
+        one(send("away")), one(("ListAgents", json!({}))), says("done"),
+    ];
+    *s.model.replies.lock().unwrap() = list;
+    (0..4).for_each(|_| s.user.will(Answer::Yes));
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    let of = |m: &Message| if let Message::Results(r) = m { Some(r[0].clone()) } else { None };
+    let all: Vec<_> = sent.last().unwrap().iter().filter_map(of).collect();
+    let [.., removed, _, sent_to, list] = &all[..] else { panic!("{all:?}") };
+    assert!(removed.text.contains("Removed the worktree"), "{}", removed.text);
+    // Also when a new worktree is in the same place.
+    assert!(sent_to.error && sent_to.text.contains("worktree was removed"), "{}", sent_to.text);
+    assert!(list.text.contains("home") && !list.text.contains("away"), "{}", list.text);
+}

@@ -540,3 +540,16 @@ async fn a_worktree_gets_its_own_server_which_does_not_keep_it_from_being_remove
     let started: Vec<_> = text.lines().filter(|l| l.contains("started")).collect();
     assert!(started.len() == 2 && started[1].contains("tree"), "{started:?}");
 }
+
+#[tokio::test]
+async fn a_server_that_starts_slower_than_a_call_may_take_is_used_later() {
+    let mut s = Set::with("late", |s| s, |s| Server { timeout_ms: 1000, ..s });
+    s.rig.put("main.toy", MAIN);
+    let out = s.at("documentSymbol", "main.toy", 1, 1).await;
+    assert!(out.error && out.text.contains("still starting: try again"), "{}", out.text);
+    let start = Instant::now();
+    while s.at("documentSymbol", "main.toy", 1, 1).await.error {
+        assert!(start.elapsed() < Duration::from_secs(8));
+    }
+    assert_eq!(s.starts(), 1);
+}
