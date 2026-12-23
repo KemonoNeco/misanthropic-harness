@@ -276,6 +276,7 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - On Windows an existing file is written in place, so that it keeps its access rights. A copy of the old content waits in the
   temporary folder meanwhile. If the computer stops in between, the file can be half written, and the copy stays there. On Unix a
   saved file keeps its mode, but not an owner, group or access list of its own.
+- Glob and Grep say how many folders or files they could not open (`searches_say_when_a_folder_could_not_be_opened`).
 - Glob and Grep stop after 60 seconds or when the call is dropped. Grep skips a file, and says so, if it would have to hold more
   than 64 MB of it. Among many files, one with a zero byte may not be searched in full, and the result says how many there were; a
   file given as path is searched whole. UTF-16 is only recognised by its mark. Each picture stays under 5 MB as sent, but nothing limits all pictures of a conversation together.
