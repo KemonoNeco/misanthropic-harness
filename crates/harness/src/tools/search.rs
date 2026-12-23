@@ -197,17 +197,26 @@ fn is_in_ignored(root: &Path, project: &Path) -> bool {
     !way.build().filter_map(Result::ok).any(|e| e.path() == root)
 }
 
+/// What a search did not look into.
+#[derive(Default)]
+struct Left {
+    /// What the user's rules turned down.
+    closed: AtomicUsize,
+    /// Folders and files that could not be opened.
+    failed: AtomicUsize,
+}
+
 /// Files under `root` that git would not ignore, or all of them if git ignores everything in it or the folder itself,
-/// since then the call named an ignored folder. Only those that the user's rules let a search see. `closed` counts what
-/// the rules turned down.
+/// since then the call named an ignored folder. Only those that the user's rules let a search see.
 fn walk(
     at: &Paths,
     tool: &'static str,
     settings: &Settings,
     until: &Until,
-    closed: &Arc<AtomicUsize>,
+    left: &Arc<Left>,
 ) -> impl Iterator<Item = PathBuf> {
-    let (rules, at, until, closed) = (settings.clone(), at.clone(), until.clone(), closed.clone());
+    let (rules, at, until, left) = (settings.clone(), at.clone(), until.clone(), left.clone());
+    let failed = left.clone();
     let root = at.real()[0].clone();
     let mut all = ignore::WalkBuilder::new(&root);
     if root != settings.project() && (is_all_ignored(&root) || is_in_ignored(&root, settings.project())) {
@@ -220,25 +229,32 @@ fn walk(
             }
             let may = rules.may_search(tool, &at, e.path().strip_prefix(&root).unwrap_or(e.path()));
             if !may {
-                closed.fetch_add(1, Ordering::Relaxed);
+                left.closed.fetch_add(1, Ordering::Relaxed);
             }
             may
         })
         .build()
         .take_while(move |_| !until.over())
-        .filter_map(Result::ok)
+        .filter_map(move |e| e.map_err(|_| failed.failed.fetch_add(1, Ordering::Relaxed)).ok())
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .map(|e| e.into_path())
 }
 
 /// Tells the model that there is more than it got to see, without giving names.
-fn left_closed(closed: &AtomicUsize) -> String {
-    let (what, why, one) = match closed.load(Ordering::Relaxed) {
-        0 => return String::new(),
+fn left_out(left: &Left) -> String {
+    let failed = match left.failed.load(Ordering::Relaxed) {
+        0 => String::new(),
+        n => {
+            let what = if n == 1 { "folder or file" } else { "folders or files" };
+            format!("[{n} {what} could not be opened, so there may be more.]\n")
+        }
+    };
+    let (what, why, one) = match left.closed.load(Ordering::Relaxed) {
+        0 => return failed,
         1 => ("1 file or folder", "it holds credentials, or the user's rules close it", "it"),
         n => (&*format!("{n} files or folders"), "they hold credentials, or the user's rules close them", "one"),
     };
-    format!("[{what} left out: {why}. Reading {one} by its path may ask the user.]\n")
+    format!("{failed}[{what} left out: {why}. Reading {one} by its path may ask the user.]\n")
 }
 
 fn relative<'a>(root: &Path, path: &'a Path) -> &'a Path {
@@ -310,30 +326,30 @@ impl Tool for Glob {
                 Err(e) => return Output::error(e),
             };
             // Only the newest are kept, however many there are. The oldest of them is on top.
-            let (mut newest, mut left, closed) = (BinaryHeap::new(), 0, Arc::default());
-            for p in walk(job.named_paths(), "Glob", job.settings(), until, &closed) {
+            let (mut newest, mut older, left) = (BinaryHeap::new(), 0, Arc::default());
+            for p in walk(job.named_paths(), "Glob", job.settings(), until, &left) {
                 if lets(&only, relative(root, &p)) {
                     let changed = p.metadata().and_then(|d| d.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
                     newest.push(Reverse((changed, p)));
                     if newest.len() > FILES {
                         newest.pop();
-                        left += 1;
+                        older += 1;
                     }
                 }
             }
             let sorted = newest.into_sorted_vec().into_iter().rev();
             let mut out: String = sorted.map(|Reverse((_, p))| shown(job.settings(), &p) + "\n").collect();
-            if left > 0 {
-                out += &format!("[{left} older files left out. Use a narrower pattern.]\n");
+            if older > 0 {
+                out += &format!("[{older} older files left out. Use a narrower pattern.]\n");
             }
-            let closed = left_closed(&closed);
+            let note = left_out(&left);
             if out.is_empty() && !until.cut() {
                 out = "No files found.".into();
-                if !closed.is_empty() {
+                if !note.is_empty() {
                     out.push('\n');
                 }
             }
-            out += &closed;
+            out += &note;
             if until.cut() {
                 out += LATE;
             }
@@ -647,8 +663,8 @@ impl Tool for Grep {
             };
             let (mut out, mut skip, mut total) = (String::new(), a.offset, 0);
             let (mut stopped, mut unsearched, mut binary) = (false, 0, 0);
-            let closed = Arc::default();
-            for path in walk(job.named_paths(), "Grep", job.settings(), until, &closed) {
+            let left = Arc::default();
+            for path in walk(job.named_paths(), "Grep", job.settings(), until, &left) {
                 if !lets(&only, relative(root, &path))
                     || kind.as_ref().is_some_and(|k| k.matched(&path, false).is_ignore())
                 {
@@ -715,7 +731,7 @@ impl Tool for Grep {
                 let how = "To search one, give it as path.";
                 out += &format!("[{binary} {files} with zero bytes not searched in full. {how}]\n");
             }
-            out += &left_closed(&closed);
+            out += &left_out(&left);
             if until.cut() {
                 out += LATE;
             }
@@ -738,9 +754,9 @@ mod tests {
         std::fs::write(dir.path().join("a"), "x").unwrap();
         let (at, settings) = (Paths::project(dir.path()), Settings::new(dir.path()).unwrap());
         let (late, early) = (until(Duration::ZERO), until(TIME));
-        let closed = Arc::default();
-        assert_eq!(walk(&at, "Grep", &settings, &early, &closed).count(), 1);
-        assert_eq!(walk(&at, "Grep", &settings, &late, &closed).count(), 0);
+        let left = Arc::default();
+        assert_eq!(walk(&at, "Grep", &settings, &early, &left).count(), 1);
+        assert_eq!(walk(&at, "Grep", &settings, &late, &left).count(), 0);
         assert!(io::Read::read(&mut Watched(&b"x"[..], &early), &mut [0; 1]).is_ok());
         assert!(io::Read::read(&mut Watched(&b"x"[..], &late), &mut [0; 1]).is_err());
         assert!(late.cut() && !early.cut());

@@ -1199,3 +1199,22 @@ async fn a_folder_inside_an_ignored_one_is_searched_in_full_when_it_is_named() {
         assert_eq!(search(&mut r, "Grep", grep("link")).await.text, "node_modules/left/dist/index.js\n");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn searches_say_when_a_folder_could_not_be_opened() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut r = Rig::new();
+    r.put("shut/a.txt", "needle");
+    let shut = r.root.join("shut");
+    let may = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+    may(0o000);
+    // Root opens it all the same.
+    if std::fs::read_dir(&shut).is_err() {
+        let grep = search(&mut r, "Grep", json!({"pattern": "needle"})).await.text;
+        assert!(grep.starts_with("No matches found.\n[1 folder or file could not be opened"), "{grep}");
+        let glob = search(&mut r, "Glob", json!({"pattern": "**/*.txt"})).await.text;
+        assert!(glob.contains("[1 folder or file could not be opened"), "{glob}");
+    }
+    may(0o755);
+}
