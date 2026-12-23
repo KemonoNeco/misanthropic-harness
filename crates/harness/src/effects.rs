@@ -1467,7 +1467,11 @@ fn may_send(text: &str) -> bool {
         "curl", "wget", "iwr", "invoke-webrequest", "irm", "invoke-restmethod", "ssh", "scp", "sftp", "rsync", "ftp", "nc",
         "ncat", "telnet", "send-mailmessage",
     ];
-    text.contains("://") || commands(text).iter().flatten().any(|w| SENDERS.contains(&program(w)))
+    // The name of `gh` is short and also that of a folder, as in `cd gh`, so it only counts where a program may stand.
+    let gh = |words: &Vec<String>| words[..behind_options(words).end].iter().any(|w| program(w) == "gh");
+    let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    let mut all = commands(text).into_iter().chain(spoken(text).into_iter().map(lower));
+    text.contains("://") || all.any(|words| gh(&words) || words.iter().any(|w| SENDERS.contains(&program(w))))
 }
 
 /// Whether a command seems to send something to another computer.
@@ -1674,7 +1678,8 @@ fn published(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) {
     let words = after.plain_words(list, from);
     let two = (words[0], words[1]);
     match (name, two) {
-        ("gh", ("pr", "merge") | ("release", "create")) => found.push(PublishPublic),
+        // A gist is there for all who have its address, also one that is not listed.
+        ("gh", ("pr", "merge") | ("release", "create") | ("gist", "create" | "edit")) => found.push(PublishPublic),
         ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
         ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
         ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
