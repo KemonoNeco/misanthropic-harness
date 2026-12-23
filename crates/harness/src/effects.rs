@@ -982,8 +982,8 @@ fn program(word: &str) -> &str {
     }
 }
 
-/// Whether git would make a commit with these arguments.
-fn commits(rest: &[String]) -> bool {
+/// Whether git would make a commit with these arguments. `given` are the same with their letter case.
+fn commits(rest: &[String], given: &[String], heres: bool) -> bool {
     let mut words = rest.iter().map(String::as_str);
     let command = loop {
         match words.next() {
@@ -1001,7 +1001,42 @@ fn commits(rest: &[String]) -> bool {
         "-n" => matches!(command, "cherry-pick" | "revert"),
         _ => false,
     };
-    matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am") && !words.any(never)
+    let args: Vec<_> = words.clone().collect();
+    matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am")
+        && !words.any(never)
+        // The words of a `<<` stay among the others here, so that the one before an option may not be the one shown.
+        && (heres || !only_looks(command, &args, &given[given.len() - args.len()..]))
+}
+
+/// The further arguments with which git commits nothing. Where a shell may add words to them, none of these counts, nor
+/// does one that may be the value of an option before it.
+fn only_looks(command: &str, args: &[&str], given: &[String]) -> bool {
+    // PowerShell may put no word for `@x`.
+    if args.iter().any(|a| a.contains(['$', '`', '{']) || a.starts_with('@')) {
+        return false;
+    }
+    // Whether the word at `i` surely is an option of its own.
+    let own = |i: usize| {
+        // A number may belong to a redirection behind it, as in `-m 2>x --short`.
+        let number = |a: &&&str| !a.is_empty() && a.bytes().all(|b| b.is_ascii_digit());
+        let before = args[..i].iter().rev().find(|a| !number(a)).map_or("", |a| *a);
+        !before.starts_with('-') || matches!(before, "-a" | "--all" | "-s" | "--signoff" | "-q" | "--quiet" | "-v" | "--verbose")
+    };
+    match command {
+        // These are all that they can be given.
+        "rebase" => matches!(args, ["--show-current-patch" | "--edit-todo"]),
+        "am" => matches!(args, ["--show-current-patch" | "--show-current-patch=diff" | "--show-current-patch=raw"]),
+        // Each of these only shows what would be committed.
+        "commit" => !args.iter().any(|a| *a == "--" || a.starts_with("--no-")) && args.iter().enumerate()
+            .any(|(i, a)| matches!(*a, "--short" | "--porcelain" | "--long") && own(i)),
+        // `-n` with other letters. After `m`, `S` or `X` the rest of the word is a value.
+        "cherry-pick" | "revert" => given.iter().enumerate().any(|(i, a)| {
+            let group = a.strip_prefix('-').filter(|g| !g.starts_with('-'));
+            let n = group.is_some_and(|g| g.trim_start_matches(['e', 'x', 's', 'r']).starts_with('n'));
+            n && own(i)
+        }),
+        _ => false,
+    }
 }
 
 /// Whether `git commit` gets `-n` in one word with other options, as in `-nm x`. The words are read with their quotes, so
@@ -1043,14 +1078,15 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
         let Some(at) = starts(&words).checked_sub(1) else { return false };
         // Letter case matters for options.
         let behind = behind_options(&words);
-        let words: Vec<_> = words.iter().map(|w| w.to_lowercase()).collect();
+        let given = words;
+        let words: Vec<_> = given.iter().map(|w| w.to_lowercase()).collect();
         let shell = |w: &String| takes_text(program(w));
         // Also `wsl bash -c` and `docker exec x sh -c`.
         let told = words.windows(2).any(|w| shell(&w[0]) && w[1].starts_with('-') && w[1].ends_with('c'));
         let scripts = told || words[..behind.end.max(at + 1)].iter().any(shell);
         let mut gits = (0..=at).chain(behind).filter(|i| program(&words[*i]) == "git");
         // Past a number that no real command has, it counts as a commit without a look.
-        if gits.by_ref().take(MOST_STARTS).any(|i| commits(&words[i + 1..])) || gits.next().is_some() {
+        if gits.by_ref().take(MOST_STARTS).any(|i| commits(&words[i + 1..], &given[i + 1..], text.contains("<<"))) || gits.next().is_some() {
             return true;
         }
         // A script that is given to a shell, and what a text has run for it.
