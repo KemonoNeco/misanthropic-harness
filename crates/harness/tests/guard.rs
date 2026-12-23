@@ -2232,3 +2232,30 @@ async fn a_key_in_a_command_for_github_asks_like_one_for_curl() {
     }
     assert!(misan_harness::effects::of_command("gh gist list").is_empty());
 }
+
+#[test]
+fn git_commands_that_commit_nothing_are_not_taken_for_commits() {
+    for c in [
+        "git rebase --show-current-patch", "git am --show-current-patch", "git am --show-current-patch=diff",
+        "git rebase --edit-todo", "git cherry-pick -xn a", "git revert -nm 1 abc", "git cherry-pick -en a",
+        "git commit --short", "git commit -a --porcelain", "git commit --long",
+    ] {
+        assert!(!commits_in(c), "{c}");
+    }
+    for c in [
+        // The word is a value, or part of another.
+        "git commit -m --short", "git commit -am --porcelain", "git commit --message --long", "git commit -F --short",
+        "git commit -- --short", "git commit -m x --short --no-short", "git rebase -x --edit-todo main",
+        "git cherry-pick -Xno-renames a", "git cherry-pick -Xn a", "git revert -mn a", "git cherry-pick -Sn a",
+        "git commit '--short x'", "git commit \"-m\" --short",
+        // Something else may add words.
+        "git commit --short `echo --no-short`", "git commit --short $X", "git commit $X --short",
+        // A redirection takes a word away from before it.
+        "git commit -m <<4 --short", "git commit -m <<<x --short", "git commit -m <<E --short\nE", "git commit -m 2>x --short",
+        "git commit -m @x --short",
+        // The shells end these quotes at different places.
+        "git commit -m \"a`\" --short", "git commit -m \"a\\\" --short \"",
+    ] {
+        assert!(commits_in(c), "{c}");
+    }
+}
