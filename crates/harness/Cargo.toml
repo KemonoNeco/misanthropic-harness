@@ -31,10 +31,12 @@ process-wrap = { version = "11.1.0", features = ["tokio1", "job-object", "proces
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
 rquickjs = { version = "0.15.0", default-features = false, features = ["std", "disable-assertions"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt", "macros", "process", "time", "io-util", "sync"] }
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
 url = "2.5.9"
 weezl = "0.1.12"
 which = "8.0.7"

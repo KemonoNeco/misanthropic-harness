@@ -47,6 +47,8 @@ pub struct Ask {
     pub label: String,
     /// A JSON Schema, if the script wants an object.
     pub schema: Option<String>,
+    /// The agent of the user that it should be.
+    pub role: Option<String>,
 }
 
 /// The id of an agent, and its result as JSON or what went wrong.
@@ -392,10 +394,11 @@ fn drive(
 
     let set_up = |c: &Ctx| -> rquickjs::Result<Persistent<Object<'static>>> {
         let (n, to) = (started.clone(), events.clone());
-        let start = move |c: Ctx, prompt: String, label: String, schema: Option<String>| {
+        let start = move |c: Ctx, prompt: String, label: String, schema: Option<String>, role: Option<String>| {
             let sizes = [
                 ("prompt", prompt.len(), PROMPT_BYTES),
                 ("label", label.len(), LABEL_BYTES),
+                ("agentType", role.as_ref().map_or(0, String::len), LABEL_BYTES),
                 ("schema", schema.as_ref().map_or(0, String::len), SCHEMA_BYTES),
             ];
             if let Some((what, len, most)) = sizes.into_iter().find(|(_, len, most)| len > most) {
@@ -407,7 +410,7 @@ fn drive(
                 return Err(Exception::throw_message(&c, &why));
             }
             n.set(n.get() + 1);
-            let _ = to.send(Event::Agent(Ask { id: n.get(), prompt, label, schema }));
+            let _ = to.send(Event::Agent(Ask { id: n.get(), prompt, label, schema, role }));
             Ok(n.get())
         };
         let log = log.clone();

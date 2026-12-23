@@ -3,6 +3,7 @@
 //! A page is read by a model in a request of its own, without tools and without the conversation. The agent only gets
 //! the answer, so the text of a page can't call tools or fill the agent's context.
 
+use super::output::Keeper;
 use super::*;
 use crate::model::{stopped, Message, Model, Request, Stop};
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
@@ -10,6 +11,7 @@ use reqwest::header;
 use serde::Deserialize;
 use serde_json::json;
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
 use url::Url;
@@ -78,7 +80,10 @@ fn check(mut url: Url) -> Result<Url, String> {
 
 struct Page {
     text: String,
+    /// The server sent more than is loaded.
     cut: bool,
+    /// Where the text is, if it is too long for the reader.
+    file: OnceLock<String>,
 }
 
 enum Loaded {
@@ -188,15 +193,14 @@ fn page(body: &[u8], cut: bool, kind: &str, label_sent: Option<&'static Encoding
     // This goes by the byte order mark first, if there is one.
     let text = encoding.decode(body).0;
     let (text, more) = if html {
-        html::text(&text, at, kind.ends_with("xml"), TEXT_BYTES)
+        html::text(&text, at, kind.ends_with("xml"), BODY_BYTES)
     } else {
-        let short = super::cut(&text, TEXT_BYTES);
-        (short.to_string(), short.len() < text.len())
+        (text.to_string(), false)
     };
     if text.trim().is_empty() {
         return Err(format!("{at} holds no text. It may build its content with scripts, which WebFetch does not run."));
     }
-    Ok(Page { text, cut: cut || more })
+    Ok(Page { text, cut: cut || more, file: OnceLock::new() })
 }
 
 /// Pages that were loaded a short time ago.
@@ -227,11 +231,13 @@ fn marked(text: &str) -> (String, bool) {
     (format!("From the web page, not from the user:\n{short}"), short.len() < text.len())
 }
 
-async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String) -> Result<String, String> {
+async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String, keeper: Keeper) -> Result<String, String> {
     // The page can't know this mark, so it can't pretend to end before it does.
     let mark = format!("page-{:016x}", RandomState::new().build_hasher().finish());
-    let missing = if page.cut { "[The rest of the page is missing, since it is too long.]\n" } else { "" };
-    let text = format!("<{mark}>\n{}\n</{mark}>\n{missing}\nThe page is {url}\nPrompt: {prompt}", page.text);
+    let part = cut(&page.text, TEXT_BYTES);
+    let too_long = part.len() < page.text.len();
+    let missing = if page.cut || too_long { "[The rest of the page is missing, since it is too long.]\n" } else { "" };
+    let text = format!("<{mark}>\n{}\n</{mark}>\n{missing}\nThe page is {url}\nPrompt: {prompt}", part);
     let messages = [Message::User(text)];
     let request = Request { system: SYSTEM, tools: &[], messages: &messages, max_output: Some(READER_TOKENS) };
     let mut heard = |_: &str| {};
@@ -253,7 +259,13 @@ async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String) 
     if more || reply.stop == Stop::MaxTokens {
         out += "\n[The answer was cut off. Ask for less at a time.]";
     }
-    if page.cut {
+    if more {
+        out += &format!("\n[{}]", keeper.keep(&reply.text, true));
+    }
+    if too_long {
+        let file = page.file.get_or_init(|| keeper.keep(&page.text, true));
+        out += &format!("\n[The page is too long. Only its first part was read. {file}]");
+    } else if page.cut {
         out += "\n[The page is too long. Only its first part was read.]";
     }
     Ok(out)
@@ -325,9 +337,9 @@ impl Tool for WebFetch {
         Box::pin(async move {
             let done = async {
                 let a: FetchArgs = args("WebFetch", job.input())?;
-                let url = address(&a.url)?;
+                let (url, keeper) = (address(&a.url)?, job.keeper());
                 if let Some((age, page)) = kept.get(&url) {
-                    let out = ask(reader, url, page, a.prompt).await?;
+                    let out = ask(reader, url, page, a.prompt, keeper).await?;
                     return Ok(format!("{out}\n[From a copy of the page, loaded {} minutes ago.]", age.as_secs() / 60));
                 }
                 let late = |_| format!("Can't load {url}: it took more than {} seconds.", WAIT.as_secs());
@@ -341,7 +353,7 @@ impl Tool for WebFetch {
                     }
                 };
                 kept.put(&url, page.clone());
-                ask(reader, url, page, a.prompt).await
+                ask(reader, url, page, a.prompt, keeper).await
             };
             done.await.into()
         })

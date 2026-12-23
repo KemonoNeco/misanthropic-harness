@@ -8,12 +8,22 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// The most that one plugin can bring through a summary.
+pub const CARRIED_BYTES: usize = 8_000;
+
 /// What a plugin does at these points. Each method does nothing unless the plugin has its own. The hooks of all plugins
 /// run one after another, in the order in which they were registered, and the agent waits for them.
 ///
 /// A hook that panics or takes longer than [`Hooks::time_limit`] has failed, and the model is told. The limit can only
 /// stop a hook where it awaits something, so work that blocks belongs on a thread of its own.
 pub trait Hooks: Send + Sync {
+    /// The user sent a message, and the model has not seen it yet. A note goes to the model right after the message, and
+    /// does not count as the user's word. `Then::EndTurn` keeps the message from the model: it is taken back, and the
+    /// turn ends. Never called for what an agent tells another one.
+    fn user_message<'a>(&'a self, _message: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async { Then::GoOn })
+    }
+
     /// The guard and the user agreed to this call, and it is about to run. An error stops it, with the reason for the
     /// model. Meant for what has to happen first, such as saving the old state of a file. The guard looks at the files
     /// once more afterwards, so in rare cases the call still does not run.
@@ -31,6 +41,12 @@ pub trait Hooks: Send + Sync {
         Box::pin(async { None })
     }
 
+    /// A text of this plugin that the agent must not lose when its conversation is summed up, such as an active goal. It
+    /// comes through whole, up to [`CARRIED_BYTES`]. Asked for at each summary, so it has to be quick.
+    fn carries(&self, _agent: &Who) -> Option<String> {
+        None
+    }
+
     fn time_limit(&self) -> Duration {
         Duration::from_secs(10)
     }
@@ -45,6 +61,13 @@ pub trait Hooks: Send + Sync {
     fn most_rounds(&self) -> u32 {
         5
     }
+}
+
+/// A message by the user.
+pub struct Told<'a> {
+    pub agent: &'a Who,
+    pub project: &'a Path,
+    pub text: &'a str,
 }
 
 /// A call that is over.
@@ -64,7 +87,7 @@ pub struct Called<'a> {
     pub inner: bool,
 }
 
-/// What happens after a call.
+/// What happens after a call, or after a message by the user.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Then {
     GoOn,

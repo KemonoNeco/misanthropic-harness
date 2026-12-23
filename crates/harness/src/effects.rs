@@ -40,6 +40,36 @@ pub fn read_files(text: &str) -> Vec<String> {
     unique(found)
 }
 
+/// The files that a command may change: those it names, unless its program only reads, and those it writes to with `>`.
+pub fn changed_files(text: &str) -> Vec<String> {
+    const READ: &[&str] = &[
+        "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
+        "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
+        "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
+    ];
+    const READ_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status"];
+    let text = homes(text);
+    let mut found = Vec::new();
+    for escape in ['\\', '`'] {
+        for words in tokens(&text, escape) {
+            let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
+            let at = starts(&plain).max(1) - 1;
+            let name = plain.get(at).map_or("", |w| program(w));
+            let next = plain.get(at + 1).map_or("", String::as_str);
+            let in_place = |w: &String| w.starts_with("-i") || w.starts_with("--in-place");
+            let reads = READ.contains(&name) && !plain.iter().any(|w| w == "-delete" || w == "-exec")
+                || (name == "sed" && !plain.iter().any(in_place))
+                || (name == "git" && READ_GIT.contains(&next));
+            for t in words.iter().filter(|t| t.file || !reads) {
+                found.extend(parts(&t.text));
+                // A script in quotes holds commands of its own.
+                found.extend(t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts));
+            }
+        }
+    }
+    unique(found)
+}
+
 /// The folders that a command goes to, in order, for finding what its other words stand for. There is a list for each way
 /// to read the command, since it is not known which shell runs it.
 pub fn goes_to(text: &str) -> Vec<Vec<String>> {
@@ -373,6 +403,17 @@ pub fn plain(text: &str) -> Vec<String> {
     simple(text).iter().flat_map(|words| (0..starts(words)).map(|i| from(words, i))).collect()
 }
 
+/// The programs that a command seems to start, in lower case.
+pub fn programs(text: &str) -> Vec<String> {
+    let of = |words: Vec<String>| (0..starts(&words)).map(|i| program(&words[i]).to_string()).collect::<Vec<_>>();
+    unique(commands(text).into_iter().flat_map(of).collect())
+}
+
+/// The name of one program, in lower case.
+pub fn program_name(path: &str) -> String {
+    program(path).to_lowercase()
+}
+
 /// The name of a program without its folder and without the ending that Windows lets people leave out.
 fn program(word: &str) -> &str {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word);
@@ -415,6 +456,9 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
             of_program(program(word), &words[i + 1..], &mut found);
         }
     }
+    if writes_to_device(text) {
+        found.push(XEffect::PermanentDelete);
+    }
     let mut seen = Vec::new();
     found.retain(|e| {
         let kind = std::mem::discriminant(e);
@@ -423,6 +467,40 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
             true
         }
     });
+    found
+}
+
+/// Whether a word names a disk or another device whose content would be lost, such as `/dev/sda` or `\\.\PhysicalDrive0`.
+fn is_device(word: &str) -> bool {
+    // These keep nothing, or are only another name for a stream or for memory.
+    const HARMLESS: &[&str] = &["null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "ptmx"];
+    let word = word.trim_matches(['\'', '"']).to_lowercase().replace('\\', "/");
+    if let Some(name) = word.strip_prefix("/dev/") {
+        let folder = ["fd/", "pts/", "shm/", "tcp/", "udp/"].iter().any(|f| name.starts_with(f));
+        return !name.is_empty() && !folder && !HARMLESS.contains(&name);
+    }
+    word.strip_prefix("//./").is_some_and(|n| n.starts_with("physicaldrive") || n.trim_end_matches('/').ends_with(':'))
+}
+
+/// Whether a redirection in this text leads to a device.
+fn writes_to_device(text: &str) -> bool {
+    text.match_indices('>').any(|(at, _)| {
+        let rest = text[at + 1..].trim_start_matches(['>', '|', '!']).trim_start();
+        is_device(rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')')).next().unwrap_or(""))
+    })
+}
+
+/// The words after a program that are no options and no values of these options: its commands, and what they act on.
+fn plain_words<'a>(rest: &'a [String], with_value: &[&str]) -> Vec<&'a str> {
+    let mut words = rest.iter().map(String::as_str);
+    let mut found = Vec::new();
+    while let Some(w) = words.next() {
+        if with_value.contains(&w) {
+            words.next();
+        } else if !w.starts_with(['-', '+']) {
+            found.push(w);
+        }
+    }
     found
 }
 
@@ -556,6 +634,7 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
     use XEffect::*;
     let has = |w: &str| rest.iter().any(|r| r == w);
     let installs = has("install") || has("add") || has("i");
+    published(name, rest, found);
     match name {
         "git" => {
             if has("push") {
@@ -577,7 +656,15 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
             }
         }
         "rm" | "rmdir" | "rd" | "del" | "erase" | "ri" | "unlink" | "shred" | "remove-item" | "clear-recyclebin"
-        | "-delete" | "format-volume" | "clear-disk" | "diskpart" => found.push(PermanentDelete),
+        | "-delete" | "format-volume" | "clear-disk" | "remove-partition" | "diskpart" => found.push(PermanentDelete),
+        // Only with a drive, since `npm run format` is another program.
+        "format" if rest.iter().any(|w| w.len() == 2 && w.ends_with(':')) => found.push(PermanentDelete),
+        "cipher" if rest.iter().any(|w| w.starts_with("/w")) => found.push(PermanentDelete),
+        "vssadmin" if has("delete") && has("shadows") => found.push(PermanentDelete),
+        "tee" | "cp" | "copy" if rest.iter().any(|w| is_device(w)) => found.push(PermanentDelete),
+        "bcdedit" if rest.iter().any(|w| w.starts_with('/') && !matches!(w.as_str(), "/enum" | "/v" | "/?")) => {
+            found.push(ModifySecuritySettings)
+        }
         "dd" if rest.iter().any(|w| w.starts_with("of=")) => found.push(PermanentDelete),
         n if n.starts_with("mkfs") || n.ends_with("]::delete") => found.push(PermanentDelete),
         "truncate" | "clear-content" | "clc" => found.push(DestructiveEdit),
@@ -599,6 +686,40 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
         "taskkill" | "kill" | "pkill" | "killall" | "stop-process" | "spps" | "shutdown" | "reboot" | "poweroff"
         | "stop-computer" | "restart-computer" => found.push(StopForeignProcess),
         "set-mppreference" | "netsh" | "ufw" | "set-netfirewallprofile" => found.push(DisableProtection),
+        _ => {}
+    }
+}
+
+/// What others get to see, or can no longer get: packages, releases, and what is said on GitHub in the user's name.
+fn published(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
+    use XEffect::*;
+    // Any word can be the program, so what follows each of them is only looked at if it has to be.
+    const PROGRAMS: &[&str] =
+        &["gh", "cargo", "npm", "pnpm", "yarn", "bun", "twine", "uv", "gem", "docker", "podman"];
+    if !PROGRAMS.contains(&name) {
+        return;
+    }
+    let has = |w: &str| rest.iter().any(|r| r == w);
+    if has("--help") || has("-h") {
+        return;
+    }
+    let tries = has("--dry-run") || (name == "cargo" && has("-n"));
+    let words = plain_words(rest, match name {
+        "gh" => &["-r", "--repo", "--hostname"],
+        "docker" | "podman" => &["-h", "--host", "--context", "-c", "--config", "-f", "--file", "-p", "--project-name"],
+        _ => &["-w", "--workspace", "-f", "--filter", "-c", "--dir", "--cwd", "--prefix", "--config", "--registry", "--manifest-path"],
+    });
+    let two = (words.first().copied().unwrap_or(""), words.get(1).copied().unwrap_or(""));
+    match (name, two) {
+        ("gh", ("pr", "merge") | ("release", "create")) => found.push(PublishPublic),
+        ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
+        ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
+        ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
+        ("yarn", ("workspace", _)) if !tries && words.get(2) == Some(&"publish") => found.push(PublishPublic),
+        ("npm" | "pnpm", ("unpublish", _)) if !tries => found.push(PermanentDelete),
+        ("twine", ("upload", _)) | ("gem", ("push", _)) => found.push(PublishPublic),
+        ("docker" | "podman", ("push", _) | ("image" | "compose" | "manifest", "push")) => found.push(PublishPublic),
+        ("docker" | "podman", _) if has("--push") => found.push(PublishPublic),
         _ => {}
     }
 }

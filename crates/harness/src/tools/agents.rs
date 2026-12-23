@@ -7,7 +7,8 @@ use crate::model::stopped;
 use crate::settings::{display, Settings};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::steer::{Steer, When, Word};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Idle agents that are kept, with their conversations, for further messages.
 const IDLE: usize = 50;
@@ -42,8 +43,8 @@ struct Member {
     job: Option<u64>,
     /// The number of its last rest.
     rested: u64,
-    /// Messages that arrived while it worked.
-    inbox: VecDeque<String>,
+    /// The way to it while it works.
+    steer: Option<Steer>,
 }
 
 pub(super) fn report(end: Result<Ended, crate::model::ModelError>) -> (String, bool) {
@@ -51,6 +52,7 @@ pub(super) fn report(end: Result<Ended, crate::model::ModelError>) -> (String, b
         Ok(Ended::Answer(t)) => (t, false),
         Ok(Ended::Refused(why)) => (stopped("this agent's last reply", &why), true),
         Ok(Ended::EndedBy { plugin, why }) => (format!("The plugin {plugin} ended its turn: {why}"), true),
+        Ok(Ended::Stopped) => ("Its turn was stopped.".into(), true),
         Ok(Ended::CutOff) => ("Its answer was too long and got cut off. Ask for less at a time.".into(), true),
         Ok(Ended::StepLimit) => ("It reached its limit of steps before it was done.".into(), true),
         Err(e) => (format!("It stopped on an error. {e}"), true),
@@ -79,8 +81,8 @@ impl Members {
 }
 
 fn is_gone(name: &str) -> String {
-    format!("{name} is gone with its conversation: it was stopped, its worktree was removed, or {IDLE} others \
-             became idle after it. Start a new agent.")
+    format!("{name} is gone with its conversation: it was stopped, its worktree was removed, the program was started \
+             anew, or {IDLE} others became idle after it. Start a new agent.")
 }
 
 impl Team {
@@ -113,22 +115,37 @@ impl Team {
         members
     }
 
+    /// The names that were given to agents so far.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let members = self.members();
+        members.all.keys().chain(&members.gone).cloned().collect()
+    }
+
+    /// Counts these agents of an earlier run as gone.
+    pub(crate) fn were_there(&self, names: Vec<String>) {
+        self.members().gone.extend(names);
+    }
+
     /// Works through a message and any that arrive meanwhile. Returns all answers, and whether one of them is an error.
-    async fn work(self: Arc<Team>, at: At, mut agent: Agent, mut text: String) -> (String, bool) {
+    async fn work(self: Arc<Team>, at: At, mut agent: Agent, text: String) -> (String, bool) {
+        let mut end = agent.start_on(&text, &mut |_| {}).await;
         let (mut answers, mut failed) = (String::new(), false);
         loop {
-            let (answer, error) = report(agent.say(&text, &mut |_| {}).await);
+            let (answer, error) = report(end);
             let empty = answer.trim().is_empty();
             answers += if empty { "It ended without a report. Ask it with SendMessage." } else { &answer };
             failed |= error || empty;
-            let mut members = self.members();
-            let Some(m) = members.all.get_mut(&at.name).filter(|m| m.job == at.job) else { return (answers, failed) };
-            let Some(next) = m.inbox.pop_front() else {
-                members.rest(&at.name, agent);
-                return (answers, failed);
-            };
-            answers += &format!("\n\nIts answer to your message {:?}:\n", cut(&next, 100));
-            text = next;
+            {
+                let mut members = self.members();
+                let Some(_) = members.all.get_mut(&at.name).filter(|m| m.job == at.job) else { return (answers, failed) };
+                // Whoever sends one holds the list of members, so none is missed.
+                if !agent.steer().has_any() {
+                    members.rest(&at.name, agent);
+                    return (answers, failed);
+                }
+            }
+            answers += "\n\nIts answer to what you sent it since:\n";
+            end = agent.go_on(&mut |_| {}).await;
         }
     }
 
@@ -171,7 +188,8 @@ impl Drop for Lost {
     }
 }
 
-pub struct AgentTool(Spec, Arc<Team>);
+/// The last is the names of the roles.
+pub struct AgentTool(Spec, Arc<Team>, Vec<String>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -181,7 +199,7 @@ struct AgentArgs {
     name: Option<String>,
     #[serde(default)]
     run_in_background: bool,
-    /// Models that know Claude Code send this. Not in the schema.
+    /// A role of the user's. Models that know Claude Code also send its kinds, which are not in the schema.
     subagent_type: Option<String>,
 }
 
@@ -191,8 +209,9 @@ pub fn only_looks(input: &Value) -> bool {
 }
 
 impl AgentTool {
-    pub fn new(team: Arc<Team>) -> AgentTool {
-        let schema = json!({
+    /// `roles` are the names of agents that the user defined, each with what it is for.
+    pub fn new(team: Arc<Team>, roles: &[(String, String)]) -> AgentTool {
+        let mut schema = json!({
             "type": "object",
             "properties": {
                 "description": {"type": "string", "description": "The task in 3 to 5 words"},
@@ -205,7 +224,12 @@ impl AgentTool {
         });
         let text = "Starts an agent with a fresh conversation for a task of its own, and returns its report. Several calls \
                     in one reply run at the same time.";
-        AgentTool(Spec::new("Agent", text, schema), team)
+        if !roles.is_empty() {
+            let list: Vec<_> = roles.iter().map(|(n, about)| if about.is_empty() { n.clone() } else { format!("{n} ({about})") }).collect();
+            let about = format!("A role for the agent, of: {}. Default: none", cut(&list.join("; "), 4_000));
+            schema["properties"]["subagent_type"] = json!({"type": "string", "description": about});
+        }
+        AgentTool(Spec::new("Agent", text, schema), team, roles.iter().map(|(n, _)| n.clone()).collect())
     }
 }
 
@@ -222,9 +246,9 @@ impl Tool for AgentTool {
             return Err("prompt is empty.".into());
         }
         const KINDS: [&str; 4] = ["general-purpose", "claude", "Explore", "Plan"];
-        if let Some(k) = a.subagent_type.filter(|k| !KINDS.iter().any(|known| k.eq_ignore_ascii_case(known))) {
+        if let Some(k) = a.subagent_type.filter(|k| !self.2.contains(k) && !KINDS.iter().any(|known| k.eq_ignore_ascii_case(known))) {
             let why = if k == "fork" { " An agent here never knows this conversation, so put all it needs into prompt." } else { "" };
-            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", KINDS.join(", ")));
+            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", KINDS.into_iter().chain(self.2.iter().map(String::as_str)).collect::<Vec<_>>().join(", ")));
         }
         if let Some(n) = a.name.filter(|n| n.trim().is_empty() || self.1.current().all.contains_key(n)) {
             return Err(format!("The name {n:?} is empty or taken. Use SendMessage to go on with an agent."));
@@ -236,8 +260,7 @@ impl Tool for AgentTool {
         Box::pin(async move {
             let Ok(a) = args::<AgentArgs>("Agent", job.input()) else { return Output::error("Wrong arguments.") };
             let folder = job.settings().project().into();
-            let inbox = VecDeque::new();
-            let member = Member { task: a.description.clone(), folder, agent: None, job: None, rested: 0, inbox };
+            let member = Member { task: a.description.clone(), folder, agent: None, job: None, rested: 0, steer: None };
             let name = {
                 let mut members = team.current();
                 let free = |n: &String| !members.all.contains_key(n) && !members.gone.contains(n);
@@ -251,6 +274,9 @@ impl Tool for AgentTool {
                 name
             };
             let agent = (team.make)(&name, job.input(), job.shared_settings());
+            if let Some(m) = team.members().all.get_mut(&name) {
+                m.steer = Some(agent.steer());
+            }
             if a.run_in_background {
                 let id = team.send_off(name.clone(), agent, a.prompt);
                 let text = format!("Agent {name} works in the background as task {id}. A notice will bring its report.");
@@ -272,6 +298,8 @@ pub struct SendMessage(Spec, Arc<Team>);
 struct SendArgs {
     to: String,
     message: String,
+    #[serde(default)]
+    wait: bool,
     /// For the display in Claude Code.
     #[serde(default, rename = "summary")]
     _summary: serde::de::IgnoredAny,
@@ -281,7 +309,11 @@ impl SendMessage {
     pub fn new(team: Arc<Team>) -> SendMessage {
         let schema = json!({
             "type": "object",
-            "properties": {"to": {"type": "string", "description": "The agent's name"}, "message": {"type": "string"}},
+            "properties": {
+                "to": {"type": "string", "description": "The agent's name"},
+                "message": {"type": "string"},
+                "wait": {"type": "boolean", "description": "Don't interrupt its work; it reads this when it is done"}
+            },
             "required": ["to", "message"],
             "additionalProperties": false
         });
@@ -324,8 +356,13 @@ impl Tool for SendMessage {
                     match m.agent.take() {
                         Some(agent) => (agent, place),
                         None => {
-                            m.inbox.push_back(a.message);
-                            return Output::ok(format!("{} is at work and gets this message next.{place}", a.to));
+                            let Some(steer) = &m.steer else { return Output::error(format!("{} just starts. Try again.", a.to)) };
+                            let (when, gets) = match a.wait {
+                                true => (When::Later, "gets this message next, when it is done with what it does now"),
+                                false => (When::Now, "gets this message before its next step"),
+                            };
+                            steer.add(when, Word::Said(a.message));
+                            return Output::ok(format!("{} is at work and {gets}.{place}", a.to));
                         }
                     }
                 }

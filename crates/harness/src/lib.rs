@@ -7,15 +7,24 @@
 //! Features beyond the base are plugins, see [`plugin`].
 
 pub mod agent;
+mod compact;
 pub mod effects;
+pub mod env;
+mod facts;
 pub mod guard;
+pub mod loops;
+pub mod layers;
 pub mod model;
 pub mod plugin;
 pub mod record;
 mod schema;
+pub mod retry;
+pub mod review;
 pub mod secrets;
 pub mod session;
 pub mod settings;
+pub mod steer;
+pub mod store;
 pub mod tools;
 
 /// Compiles the example in the README.

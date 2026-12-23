@@ -11,6 +11,7 @@ pub mod jobs;
 pub mod lsp;
 pub mod mcp;
 pub mod notebook;
+pub mod output;
 mod pdf;
 mod picture;
 pub mod search;
@@ -122,7 +123,7 @@ impl From<Access> for Plan {
 }
 
 /// A picture for the model, as base64.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, serde::Deserialize, PartialEq, serde::Serialize)]
 pub struct Image {
     /// Such as `image/png`.
     pub media: String,
@@ -207,7 +208,7 @@ pub fn base() -> Vec<Arc<dyn Tool>> {
 }
 
 /// The rule check's name for a tool. Tools that no rule singles out each get a number of their own.
-pub fn kind_of(name: &str) -> XTool {
+pub(crate) fn kind_of(name: &str) -> XTool {
     static OTHERS: LazyLock<Mutex<HashMap<String, u32>>> = LazyLock::new(Mutex::default);
     match name {
         "Read" => XTool::Read,

@@ -1,0 +1,392 @@
+//! Sessions that are saved, and that go on after the program ended.
+
+mod common;
+use common::*;
+use futures::future::BoxFuture;
+use misan_harness::agent::{Agent, Ended, Event, Listener};
+use misan_harness::guard::{Answer, Job, Why};
+use misan_harness::model::*;
+use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, State, Then};
+use misan_harness::session::{self, Config};
+use misan_harness::settings::Settings;
+use misan_harness::store::{Store, Which};
+use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
+use serde_json::{json, Value};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+struct Place {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    folder: PathBuf,
+    user: Arc<Script>,
+}
+
+fn place() -> Place {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir(&root).unwrap();
+    Place { folder: dir.path().join("store"), root, user: Arc::default(), _dir: dir }
+}
+
+impl Place {
+    fn config(&self, model: Arc<dyn Model>, resume: Option<&str>) -> Config {
+        self.config_in(&self.folder, model, resume)
+    }
+    fn config_in(&self, folder: &Path, model: Arc<dyn Model>, resume: Option<&str>) -> Config {
+        let mut c = Config::new(model, Settings::new(&self.root).unwrap(), self.user.clone());
+        c.skills.clear();
+        c.options = no_retries();
+        c.store = Some(Store::open(folder).unwrap());
+        c.resume = resume.map(String::from);
+        c
+    }
+    async fn start(&self, replies: Vec<Result<Reply, ModelError>>, resume: Option<&str>) -> (Agent, Arc<Fake>) {
+        let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+        (session::start(self.config(model.clone(), resume)).await.unwrap(), model)
+    }
+    fn path(&self, name: &str) -> String {
+        self.root.join(name).to_str().unwrap().into()
+    }
+    fn only(&self) -> String {
+        let all = Store::open(&self.folder).unwrap().list(&Which::default()).unwrap();
+        assert_eq!(all.len(), 1);
+        all[0].id.clone()
+    }
+}
+
+async fn say(a: &mut Agent, text: &str) -> Ended {
+    a.say(text, &mut |_| {}).await.unwrap()
+}
+
+fn sent(m: &Fake) -> String {
+    format!("{:?}", m.sent.lock().unwrap().last().unwrap())
+}
+
+fn copy(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(e.file_name());
+        if e.path().is_dir() { copy(&e.path(), &to) } else { std::fs::copy(e.path(), to).map(|_| ()).unwrap() }
+    }
+}
+
+/// Copies the store at each step, as a power cut would leave it.
+struct Snaps {
+    store: PathBuf,
+    to: PathBuf,
+    taken: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Snaps {
+    fn take(&self, when: &'static str) {
+        let mut taken = self.taken.lock().unwrap();
+        copy(&self.store, &self.to.join(taken.len().to_string()));
+        taken.push(when);
+    }
+}
+
+impl Hooks for Snaps {
+    fn before_run<'a>(&'a self, _: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        self.take("before a call runs");
+        Box::pin(async { Ok(()) })
+    }
+    fn after_call<'a>(&'a self, _: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        self.take("after a call");
+        Box::pin(async { Then::GoOn })
+    }
+    fn turn_ending<'a>(&'a self, _: &'a misan_harness::plugin::Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        self.take("at the end");
+        Box::pin(async { None })
+    }
+}
+
+/// A tool during which the power goes out.
+struct Click(Spec, Arc<Snaps>);
+
+impl Tool for Click {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
+        Ok(Access::Own.into())
+    }
+    fn run(&self, _: Job) -> BoxFuture<'static, Output> {
+        let snaps = self.1.clone();
+        Box::pin(async move {
+            snaps.take("while a call runs");
+            Output::ok("clicked")
+        })
+    }
+}
+
+impl Plugin for Snaps {
+    fn name(&self) -> &str {
+        "snaps"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        let copy = || Snaps { store: self.store.clone(), to: self.to.clone(), taken: self.taken.clone() };
+        to.hooks(copy());
+        to.tool(Click(Spec::new("Click", "Clicks.", json!({"type": "object"})), Arc::new(copy())));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_was_killed_at_any_step_goes_on_and_repeats_nothing() {
+    let p = place();
+    let snaps = Snaps { store: p.folder.clone(), to: p.root.parent().unwrap().join("snaps"), taken: Arc::default() };
+    let taken = snaps.taken.clone();
+    let write = |n: &str| ("Write", json!({"file_path": p.path(n), "content": "x"}));
+    let model = Arc::new(Fake::default());
+    *model.replies.lock().unwrap() = vec![
+        calls(&[write("a"), write("b"), ("Bash", json!({"command": "echo no"})), write("c")]),
+        calls(&[write("d"), ("Click", json!({})), write("e")]),
+        says("all done"),
+    ];
+    let to = snaps.to.clone();
+    let mut c = p.config(model.clone(), None);
+    c.plugins.push(Arc::new(snaps));
+    let mut a = session::start(c).await.unwrap();
+    assert_eq!(say(&mut a, "write them").await, Ended::Answer("all done".into()));
+    drop(a);
+    let id = p.only();
+    let taken = taken.lock().unwrap().clone();
+    assert!(taken.len() >= 9, "{taken:?}");
+    for (i, when) in taken.iter().enumerate() {
+        let files = std::fs::read_dir(&p.root).unwrap().count();
+        let model = Does::new(|r, _| {
+            check_order(r.messages);
+            says("on it")
+        });
+        let mut a = session::start(p.config_in(&to.join(i.to_string()), model.clone(), Some(&id))).await.unwrap();
+        assert_eq!(say(&mut a, "go on").await, Ended::Answer("on it".into()), "{when}");
+        let told = model.last();
+        assert!(told.contains("write them") && told.contains("This session goes on"), "{told}");
+        assert_eq!(*when == "while a call runs", told.contains("Check what it did"), "{when}: {told}");
+        assert_eq!(std::fs::read_dir(&p.root).unwrap().count(), files, "nothing runs by itself");
+    }
+}
+
+#[tokio::test]
+async fn a_no_outlives_a_restart_and_a_yes_or_a_look_at_a_file_does_not() {
+    let p = place();
+    std::fs::write(p.root.join("f"), "old").unwrap();
+    let bash = |c: &str| ("Bash", json!({ "command": c }));
+    let first = vec![calls(&[("Read", json!({"file_path": p.path("f")})), bash("echo 1"), bash("echo 2")]), says("ok")];
+    let (mut a, _) = p.start(first, None).await;
+    p.user.will(Answer::No);
+    p.user.will(Answer::Yes);
+    say(&mut a, "go").await;
+    drop(a);
+
+    let edit = ("Edit", json!({"file_path": p.path("f"), "old_string": "old", "new_string": "new"}));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[edit, bash("echo 1"), bash("echo 2")]), says("ok")]), ..Fake::default() });
+    let mut c = p.config(model.clone(), Some(&p.only()));
+    // Even with a rule that lets all commands through.
+    c.settings = c.settings.allow("Bash").unwrap();
+    p.user.asked.lock().unwrap().clear();
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "again").await;
+    let asked: Vec<_> = p.user.asked.lock().unwrap().iter().map(|q| (q.why, format!("{}", q.input))).collect();
+    assert!(matches!(&asked[..], [(Why::DeclinedBefore, c)] if c.contains("echo 1")), "{asked:?}");
+    assert_eq!(std::fs::read_to_string(p.root.join("f")).unwrap(), "old", "{}", sent(&model));
+}
+
+#[tokio::test]
+async fn what_ran_in_the_background_is_gone_and_its_number_stops_nothing() {
+    let p = place();
+    let wait = ("Bash", json!({"command": "sleep 60", "run_in_background": true}));
+    let (mut a, _) = p.start(vec![calls(std::slice::from_ref(&wait)), says("ok")], None).await;
+    p.user.will(Answer::Yes);
+    say(&mut a, "go").await;
+    drop(a);
+    let stop = ("TaskStop", json!({"task_id": "1"}));
+    let list = ("TaskCreate", json!({"subject": "s", "description": "d"}));
+    let (mut a, model) = p.start(vec![calls(&[stop, wait, list]), says("ok")], Some(&p.only())).await;
+    p.user.will(Answer::Yes);
+    // It does not start on its own.
+    assert!(tokio::time::timeout(Duration::from_millis(50), a.notice()).await.is_err());
+    say(&mut a, "go on").await;
+    let told = sent(&model);
+    assert!(told.contains("1 (") && told.contains("are gone"), "{told}");
+    assert!(told.contains("No task 1 is running") && told.contains("Task 2 works"), "{told}");
+}
+
+/// Counts for as long as the session lives.
+struct Counts(Arc<Mutex<Option<State>>>);
+impl Plugin for Counts {
+    fn name(&self) -> &str {
+        "counts"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        *self.0.lock().unwrap() = Some(to.state());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn plugins_and_the_task_list_find_what_they_had() {
+    let p = place();
+    let state = Arc::new(Mutex::new(None::<State>));
+    let get = || state.lock().unwrap().clone().unwrap();
+    let start = |replies, resume: Option<String>| {
+        let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+        let mut c = p.config(model.clone(), resume.as_deref());
+        c.plugins.push(Arc::new(Counts(state.clone())));
+        async move { (session::start(c).await.unwrap(), model) }
+    };
+    let task = ("TaskCreate", json!({"subject": "paint the door", "description": "d"}));
+    let (mut a, _) = start(vec![calls(&[task]), says("ok")], None).await;
+    assert_eq!(get().get(), None);
+    get().set(json!(1));
+    say(&mut a, "go").await;
+    // Saved at once, though no turn follows.
+    get().set(json!({"n": 2}));
+    drop(a);
+    let (mut a, model) = start(vec![calls(&[("TaskList", json!({}))]), says("ok")], Some(p.only())).await;
+    assert_eq!(get().get(), Some(json!({"n": 2})));
+    say(&mut a, "go").await;
+    assert!(sent(&model).matches("paint the door").count() == 3, "{}", sent(&model));
+}
+
+#[tokio::test]
+async fn only_one_can_go_on_with_a_session_and_others_can_run_beside_it() {
+    let p = place();
+    let (mut a, _) = p.start(vec![says("1"), says("2")], None).await;
+    let (mut b, _) = p.start(vec![says("1")], None).await;
+    assert!(Store::open(&p.folder).unwrap().list(&Which::default()).unwrap().is_empty(), "a session begins with its first message");
+    say(&mut a, "first").await;
+    let id = p.only();
+    say(&mut b, "second").await;
+    let store = Store::open(&p.folder).unwrap();
+    let model = Arc::new(Fake::default());
+    let e = session::start(p.config(model.clone(), Some(&id))).await.err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+    assert_eq!(store.delete(&id).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    say(&mut a, "more").await;
+    drop(a);
+    session::start(p.config(model, Some(&id))).await.unwrap();
+}
+
+#[tokio::test]
+async fn sessions_are_listed_named_found_branched_archived_and_deleted() {
+    let p = place();
+    let (mut a, _) = p.start(vec![says("The answer is marzipan.")], None).await;
+    say(&mut a, "a question about walnuts").await;
+    drop(a);
+    let store = Store::open(&p.folder).unwrap();
+    let id = p.only();
+    let s = store.get(&id).unwrap();
+    assert_eq!((s.first.as_deref(), s.messages, s.name), (Some("a question about walnuts"), 2, None));
+    store.rename(&id, Some("nuts")).unwrap();
+    let branch = store.branch(&id).unwrap();
+    assert_eq!(store.get(&branch).unwrap().parent, Some(id.clone()));
+    let (mut b, model) = p.start(vec![says("yes")], Some(&branch)).await;
+    say(&mut b, "only in the branch").await;
+    drop(b);
+    assert!(sent(&model).contains("walnuts") && sent(&model).contains("marzipan"));
+    let found = |w: &str| store.search(w, 10).unwrap().into_iter().map(|f| f.session).collect::<Vec<_>>();
+    assert_eq!(found("marzipan answer").len(), 2);
+    assert_eq!(found("branch"), [branch.clone()]);
+    assert!(found("\" OR NOT *").is_empty() && found("").is_empty());
+
+    store.archive(&id, true).unwrap();
+    assert_eq!(p.only(), branch);
+    let archived = Which { archived: true, project: Some(p.root.clone()), ..Which::default() };
+    assert_eq!(store.list(&archived).unwrap()[0].name.as_deref(), Some("nuts"));
+    store.delete(&branch).unwrap();
+    store.delete(&id).unwrap();
+    assert!(store.get(&id).is_err() && found("marzipan").is_empty());
+    // Not even in the files.
+    for e in std::fs::read_dir(&p.folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
+        let bytes = std::fs::read(e.path()).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("marzipan"), "{:?}", e.path());
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_can_not_be_saved_says_so_and_catches_up() {
+    let p = place();
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1"), says("2"), says("3")]), ..Fake::default() });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = p.config(model, None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "one").await;
+    assert_eq!(a.is_saved(), Some(true));
+    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
+    db.execute_batch("ALTER TABLE events RENAME TO away").unwrap();
+    assert_eq!(say(&mut a, "two").await, Ended::Answer("2".into()));
+    assert_eq!(a.is_saved(), Some(false));
+    assert!(matches!(&events.lock().unwrap()[..], [Event::NotSaved { .. }]));
+    db.execute_batch("ALTER TABLE away RENAME TO events").unwrap();
+    say(&mut a, "three").await;
+    assert_eq!(a.is_saved(), Some(true));
+    drop(a);
+    let (mut a, model) = p.start(vec![says("ok")], Some(&p.only())).await;
+    say(&mut a, "four").await;
+    let told = sent(&model);
+    assert!(["one", "two", "three", "four"].iter().all(|w| told.matches(&format!("User(\"{w}\")")).count() == 1), "{told}");
+}
+
+#[tokio::test]
+async fn the_files_are_private_hold_no_known_key_and_never_lie_in_the_project() {
+    let p = place();
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("ok, Zebra-77-stripes")]), ..Fake::default() });
+    let c = p.config(model.clone(), None);
+    c.settings.hide_key("ZOO", "Zebra-77-stripes");
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "the key is Zebra-77-stripes").await;
+    #[cfg(unix)]
+    for f in ["sessions.db", "sessions.db-wal"] {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(p.folder.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}");
+    }
+    drop(a);
+    for e in std::fs::read_dir(&p.folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
+        assert!(!String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).contains("Zebra-77"), "{:?}", e.path());
+    }
+    let e = session::start(p.config_in(&p.root.join("store"), model, None)).await.err().unwrap();
+    assert!(e.to_string().contains("must not lie in the project"), "{e}");
+}
+
+#[tokio::test]
+async fn a_session_outlasts_summaries_and_keeps_the_whole_history() {
+    let p = place();
+    let model = Does::new(|r, n| match last_of(r) {
+        t if t.starts_with("Sum up") => says(&format!("summary {n}")),
+        _ => says(&"long ".repeat(3_000)),
+    });
+    let mut c = p.config(model.clone(), None);
+    c.options.compact_at = Some(4_000);
+    let mut a = session::start(c).await.unwrap();
+    for i in 0..4 {
+        say(&mut a, &format!("message {i}")).await;
+    }
+    let now = format!("{:?}", a.messages());
+    drop(a);
+    let id = p.only();
+    assert!(now.contains("summary") && now.contains(&id), "{now}");
+    let (a, _) = p.start(vec![], Some(&id)).await;
+    assert_eq!(format!("{:?}", a.messages()), now);
+    assert_eq!(Store::open(&p.folder).unwrap().search("message", 10).unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_session_of_another_project_or_one_that_is_not_there_is_not_opened() {
+    let p = place();
+    let (mut a, _) = p.start(vec![says("ok")], None).await;
+    say(&mut a, "hi").await;
+    drop(a);
+    let other = Place { root: p.root.parent().unwrap().join("other"), folder: p.folder.clone(), user: p.user.clone(), _dir: tempfile::tempdir().unwrap() };
+    std::fs::create_dir(&other.root).unwrap();
+    let model = || Arc::new(Fake::default());
+    let e = session::start(other.config(model(), Some(&p.only()))).await.err().unwrap();
+    assert!(e.to_string().contains("belongs to the project"), "{e}");
+    let e = session::start(p.config(model(), Some("nope"))).await.err().unwrap();
+    assert_eq!(e.kind(), io::ErrorKind::NotFound);
+}

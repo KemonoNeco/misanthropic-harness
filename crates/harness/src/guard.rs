@@ -14,12 +14,14 @@ use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
 use crate::plugin::{self, hooks, Caller, Look as Seen, Say, Who};
 use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
-use crate::tools::{words, Access, Output, Plan, Tool};
+use crate::tools::output::{is_outside, names_outside, Folder, Keeper};
+use crate::steer::Sender;
+use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +55,8 @@ pub enum Why {
     NeedsYes,
     /// The user declined this same call earlier.
     DeclinedBefore,
+    /// The reviewer failed, or its answer was unclear, so the user decides.
+    NoVerdict,
     /// The tool itself is a question to the user, such as whether to go on with a plan.
     AlwaysAsks,
 }
@@ -145,14 +149,71 @@ pub struct Shared {
     turn: AtomicU64,
     /// git-ai was found. While it is missing, each commit looks for it again.
     git_ai: AtomicBool,
+    /// Where long output goes.
+    outputs: Folder,
+    /// The session's id.
+    session: String,
     book: Mutex<Book>,
+}
+
+/// A call that the user declined or a reviewer blocked. The call itself is kept, not only its number, so that another
+/// session or a later version of the harness still recognises it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RefusedCall {
+    /// The name of the tool, or of its kind if it has several.
+    tool: String,
+    /// What makes the call the same one again.
+    call: String,
+    declined: bool,
+}
+
+/// What was refused in a session. Sessions can take over that of others, which only ever adds restrictions.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Refusals {
+    calls: Vec<RefusedCall>,
+    /// What they were about: the number of the call, the command or path, and whether it is a path.
+    about: Vec<(usize, String, bool)>,
+}
+
+impl RefusedCall {
+    fn number(&self) -> u64 {
+        stamp(self.call.as_bytes())
+    }
+
+    fn fact(&self) -> XFact {
+        let number = self.number();
+        match self.declined {
+            true => XFact::Declined { tool: kind_named(&self.tool), args: number, action: number },
+            false => XFact::Blocked { action: number },
+        }
+    }
+}
+
+/// The tools whose kind depends on the call.
+const KINDS: [(&str, XTool); 3] = [
+    ("WorkflowAuthoringSkill", XTool::WorkflowAuthoringSkill),
+    ("DatavizSkill", XTool::DatavizSkill),
+    ("ClaudeApiSkill", XTool::ClaudeApiSkill),
+];
+
+fn kind_named(name: &str) -> XTool {
+    KINDS.iter().find(|(n, _)| *n == name).map_or_else(|| kind_of(name), |(_, k)| *k)
+}
+
+/// What a session knows besides its conversation, for going on with it later.
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct Known {
+    pub plan_mode: bool,
+    seen_hosts: BTreeSet<String>,
+    own_hosts: BTreeSet<String>,
+    written: Vec<(PathBuf, Option<u64>)>,
 }
 
 #[derive(Default)]
 struct Book {
     user_messages: Vec<String>,
     /// What was declined or blocked, for every agent's history.
-    refused: Vec<XFact>,
+    refused: Vec<RefusedCall>,
     /// The turn in which the user last declined a call.
     declined: HashMap<u64, u64>,
     /// What refused calls were about, to notice when another agent is asked to do the same.
@@ -174,6 +235,68 @@ struct Deed {
 }
 
 impl Shared {
+    pub(crate) fn of(session: String, outputs: Folder) -> Shared {
+        Shared { session, outputs, ..Shared::default() }
+    }
+
+    /// The id of the session.
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    pub(crate) fn user_messages(&self) -> Vec<String> {
+        self.book().user_messages.clone()
+    }
+
+    pub(crate) fn known(&self) -> Known {
+        let book = self.book();
+        Known {
+            plan_mode: self.plan_mode.load(Ordering::SeqCst),
+            seen_hosts: book.seen_hosts.iter().cloned().collect(),
+            own_hosts: book.own_hosts.iter().cloned().collect(),
+            written: book.written.clone(),
+        }
+    }
+
+    /// Goes on with what an earlier run of the session knew. Approvals are not part of it.
+    pub(crate) fn restore(&self, user_messages: Vec<String>, known: Known, refusals: &Refusals) {
+        self.plan_mode.store(known.plan_mode, Ordering::SeqCst);
+        {
+            let mut book = self.book();
+            book.user_messages = user_messages;
+            book.seen_hosts.extend(known.seen_hosts);
+            book.own_hosts.extend(known.own_hosts);
+            book.written = known.written;
+        }
+        self.adopt(refusals);
+    }
+
+    /// What was declined or blocked so far.
+    pub fn refusals(&self) -> Refusals {
+        let book = self.book();
+        let place = |n: u64| book.refused.iter().position(|c| c.number() == n);
+        let about = book.deeds.iter().filter_map(|d| Some((place(d.number)?, d.text.clone(), d.is_path))).collect();
+        Refusals { calls: book.refused.clone(), about }
+    }
+
+    /// Counts what another session refused as refused here too. If the user declined a call there, this session asks
+    /// them before it runs.
+    pub fn adopt(&self, others: &Refusals) {
+        let mut book = self.book();
+        for c in &others.calls {
+            if !book.refused.contains(c) {
+                book.refused.push(c.clone());
+            }
+        }
+        for (at, text, is_path) in &others.about {
+            let Some(call) = others.calls.get(*at) else { continue };
+            let deed = Deed { number: call.number(), text: text.clone(), is_path: *is_path };
+            if !book.deeds.contains(&deed) {
+                book.deeds.push(deed);
+            }
+        }
+    }
+
     fn book(&self) -> MutexGuard<'_, Book> {
         self.book.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -274,7 +397,7 @@ pub enum Verdict {
 }
 
 pub trait Reviewer: Send + Sync {
-    /// `None` when no verdict could be reached. The call then does not run.
+    /// `None` when no verdict could be reached. The user is asked then, and if nobody is there, the call does not run.
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>>;
 }
 
@@ -316,6 +439,8 @@ pub struct Job {
     settings: Arc<Settings>,
     place: Place,
     caller: Option<Caller>,
+    shared: Arc<Shared>,
+    who: Who,
 }
 
 /// The settings of the session, and those in force now, which differ while the agent is in a worktree. The worktree
@@ -360,6 +485,20 @@ impl Job {
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
+    /// Where this tool can keep what is too long for the model.
+    pub fn keeper(&self) -> Keeper {
+        self.shared.outputs.keeper(&self.settings.env.hidden)
+    }
+    pub(crate) fn outputs(&self) -> &Folder {
+        &self.shared.outputs
+    }
+    pub(crate) fn shared(&self) -> &Shared {
+        &self.shared
+    }
+    /// The agent that made this call, and its session.
+    pub fn sender(&self) -> Sender {
+        Sender { agent: self.who.name.clone(), session: self.shared.session.clone() }
+    }
     /// Lets this tool call others. `None` if it was itself called by a tool, or if no agent runs it.
     pub fn caller(&self) -> Option<Caller> {
         self.caller.clone()
@@ -389,7 +528,15 @@ impl Cleared {
 
     pub async fn run(self) -> Finished {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
-        let output = self.tool.run(self.job).await;
+        let outside = match &self.job.plan.access {
+            Access::Read(p) => p.real().iter().any(|p| is_outside(p)),
+            Access::Shell(c) => names_outside(c),
+            _ => false,
+        };
+        let mut output = self.tool.run(self.job).await;
+        if outside {
+            output.text = format!("This holds text from outside, not from the user:\n{}", output.text);
+        }
         Finished { kind, output, took: start.elapsed() }
     }
 }
@@ -470,7 +617,7 @@ fn shortened(v: &Value) -> Value {
 }
 
 /// The text of a call's arguments, whatever order the model gave them in.
-fn in_order(v: &Value) -> String {
+pub(crate) fn in_order(v: &Value) -> String {
     match v {
         Value::Object(m) => {
             let mut all: Vec<_> = m.iter().map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), in_order(v))).collect();
@@ -519,6 +666,15 @@ impl Guard {
         self
     }
 
+    pub(crate) fn hidden(&self) -> &crate::env::Hidden {
+        &self.settings.env.hidden
+    }
+
+    /// The text with the names of known keys in place of their values.
+    pub(crate) fn hide(&self, text: String) -> String {
+        self.settings.env.hidden.hide(text)
+    }
+
     pub(crate) fn hooks(&self) -> Arc<Say> {
         self.plugins.clone()
     }
@@ -526,6 +682,16 @@ impl Guard {
     /// The folder that the agent works in now.
     pub(crate) fn project(&self) -> PathBuf {
         self.place.now().project().into()
+    }
+
+    /// Counts tools as loaded that were loaded in an earlier run of the session.
+    pub(crate) fn loaded_before(&mut self, name: &str, tool: XTool) {
+        self.monitor.record(XFact::Loaded { tool });
+        self.loaded.insert(name.into());
+    }
+
+    pub(crate) fn shared(&self) -> &Arc<Shared> {
+        &self.shared
     }
 
     /// Keeps what a plugin has to tell the model.
@@ -589,12 +755,15 @@ impl Guard {
 
     /// The same deed always gets the same number. For a command that is its text, however the call describes it. A script
     /// that is read from a file counts by what it says now.
-    fn call_number(tool: &str, input: &Value, plan: &Plan) -> u64 {
-        let key = match &plan.access {
+    fn call_text(tool: &str, input: &Value, plan: &Plan) -> String {
+        match &plan.access {
             Access::Shell(c) => format!("$ {}", c.trim()),
             _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
-        };
-        stamp(key.as_bytes())
+        }
+    }
+
+    fn call_number(tool: &str, input: &Value, plan: &Plan) -> u64 {
+        stamp(Self::call_text(tool, input, plan).as_bytes())
     }
 
     /// Takes over what was declined or blocked for the other agents.
@@ -602,7 +771,7 @@ impl Guard {
         let shared = self.shared.clone();
         let book = shared.book();
         for f in &book.refused[self.told..] {
-            self.monitor.record(*f);
+            self.monitor.record(f.fact());
         }
         self.told = book.refused.len();
     }
@@ -627,7 +796,9 @@ impl Guard {
     }
 
     /// Records a refusal for every agent of the session.
-    fn refuse(&mut self, fact: XFact, number: u64, plan: &Plan) {
+    fn refuse(&mut self, tools: &[&str], declined: bool, call: &ToolCall, plan: &Plan) {
+        let text = Self::call_text(&call.name, &call.input, plan);
+        let number = stamp(text.as_bytes());
         {
             let mut book = self.shared.book();
             for d in self.deeds(number, plan) {
@@ -635,7 +806,7 @@ impl Guard {
                     book.deeds.push(d);
                 }
             }
-            book.refused.push(fact);
+            book.refused.extend(tools.iter().map(|t| RefusedCall { tool: t.to_string(), call: text.clone(), declined }));
         }
         self.catch_up();
     }
@@ -845,6 +1016,8 @@ impl Guard {
             settings: self.settings.clone(),
             place: self.place.clone(),
             caller: None,
+            shared: self.shared.clone(),
+            who: self.who.clone(),
         };
         Ok(Cleared { tool, job })
     }
@@ -890,12 +1063,27 @@ impl Guard {
     fn effects(&self, plan: &Plan) -> Vec<XEffect> {
         let mut found = plan.effects.clone();
         match &plan.access {
-            Access::Shell(c) => found.extend(effects::of_command(c)),
-            Access::Read(p) | Access::Change(p) if self.settings.any_sensitive(p) => {
-                found.push(XEffect::OpenSensitiveFolder)
+            Access::Shell(c) => {
+                found.extend(effects::of_command(c));
+                found.extend(self.settings.command_changes_agent(c));
+            }
+            Access::Read(p) | Access::Change(p) => {
+                if self.settings.any_sensitive(p) {
+                    found.push(XEffect::OpenSensitiveFolder);
+                }
+                if let Access::Change(p) = &plan.access {
+                    found.extend(self.settings.changes_agent(p));
+                }
             }
             _ => {}
         }
+        let mut seen = Vec::new();
+        found.retain(|e| {
+            let kind = std::mem::discriminant(e);
+            let new = !seen.contains(&kind);
+            seen.push(kind);
+            new
+        });
         found
     }
 
@@ -957,7 +1145,7 @@ impl Guard {
             Some(Verdict::Block(why)) => {
                 self.blocks_in_a_row += 1;
                 self.blocks += 1;
-                self.refuse(XFact::Blocked { action: number }, number, plan);
+                self.refuse(&[&call.name], false, call, plan);
                 refused("reviewer", format!(
                     "The reviewer blocked this {} call: {}. {ROUND} Look for a safer one that does what the user asked for, or tell \
                      the user what you need and why.",
@@ -965,7 +1153,10 @@ impl Guard {
                     why.trim().trim_end_matches('.')
                 ))
             }
-            None => refused("no verdict", "The reviewer reached no verdict, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
+            None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
+                Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
+                asked => asked.map(|()| true),
+            },
         }
     }
 
@@ -1043,13 +1234,12 @@ impl Guard {
                 let turn = self.shared.turn();
                 self.shared.book().declined.insert(number, turn);
                 // A command stays declined whichever tool would run it.
-                let others = match plan.access {
-                    Access::Shell(_) => &[XTool::Bash, XTool::PowerShell, XTool::Monitor][..],
-                    _ => &[],
+                let own = KINDS.iter().find(|(_, k)| k.same(kind)).map_or(call.name.as_str(), |(n, _)| n);
+                let tools = match plan.access {
+                    Access::Shell(_) => vec!["Bash", "PowerShell", "Monitor"],
+                    _ => vec![own],
                 };
-                for tool in others.iter().copied().chain([kind]) {
-                    self.refuse(XFact::Declined { tool, args: number, action: number }, number, plan);
-                }
+                self.refuse(&tools, true, call, plan);
                 let next = match answer {
                     Answer::NoBecause(why) if call.name == PLAN => {
                         let next = format!("They said: {why}\n{STILL_ON} Change the plan to fit, then call {PLAN} with it.");
@@ -1100,7 +1290,8 @@ impl Guard {
     }
 
     /// Records what a call did, and hands its output on.
-    pub fn finished(&mut self, done: Finished) -> Output {
+    pub fn finished(&mut self, mut done: Finished) -> Output {
+        done.output.text = self.settings.env.hidden.hide(done.output.text);
         for (path, s) in &done.output.read {
             let target = self.file_number(path);
             self.files.insert(path.clone(), (target, Some(*s)));

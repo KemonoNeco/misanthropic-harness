@@ -1,0 +1,594 @@
+//! Saves sessions as they happen, so that they can go on after the program ended, in whatever way.
+//!
+//! All sessions of a store are in one SQLite database. Each step is written before the next begins, and one that breaks
+//! off in the middle leaves nothing behind. Saved sessions hold what was said and read, so only the user's account can
+//! read the files, and they never lie in the project folder.
+
+use crate::env::Hidden;
+use crate::model::{Message, ToolResult};
+use crate::tools::output::{private_file, private_folder};
+use crate::tools::cut;
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::fs::{File, OpenOptions, TryLockError};
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// The version of the tables. A store of a later one is not opened.
+const VERSION: i64 = 1;
+/// What the list shows of a session's first message.
+const FIRST: usize = 200;
+/// How long to wait while another process writes.
+const BUSY: Duration = Duration::from_secs(5);
+
+const TABLES: &str = "
+    CREATE TABLE sessions(
+        id TEXT PRIMARY KEY, parent TEXT, agent TEXT, project TEXT NOT NULL, name TEXT, created INTEGER NOT NULL,
+        updated INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0, first TEXT
+    ) WITHOUT ROWID;
+    CREATE INDEX by_time ON sessions(archived, updated);
+    CREATE TABLE events(
+        id INTEGER PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX by_session ON events(session, agent, id);
+    CREATE INDEX by_start ON events(session, agent, id) WHERE kind = 'fresh';
+    CREATE TABLE state(session TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(session, key)) WITHOUT ROWID;
+    CREATE VIRTUAL TABLE words USING fts5(text);
+    INSERT INTO words(words, rank) VALUES('secure-delete', 1);
+    PRAGMA user_version = 1;
+";
+
+/// A saved session, as the list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Session {
+    pub id: String,
+    /// The session that it was branched from.
+    pub parent: Option<String>,
+    /// The agent that it belongs to, if it has a name of its own.
+    pub agent: Option<String>,
+    pub project: String,
+    pub name: Option<String>,
+    pub created: SystemTime,
+    /// When something was last saved.
+    pub updated: SystemTime,
+    pub archived: bool,
+    /// Messages of its main agent, with those that were summed up since.
+    pub messages: u64,
+    /// The beginning of the user's first message.
+    pub first: Option<String>,
+}
+
+/// Which sessions to list. All of them count if a field is not set.
+#[derive(Clone, Debug, Default)]
+pub struct Which {
+    pub agent: Option<String>,
+    pub project: Option<PathBuf>,
+    pub archived: bool,
+    /// Most sessions to list. 0 means all.
+    pub most: usize,
+    /// How many to pass over, for the next page.
+    pub skip: usize,
+}
+
+/// A place in a session where the words of a search were found.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub session: String,
+    pub at: SystemTime,
+    /// The text around the words.
+    pub text: String,
+}
+
+struct Inner {
+    folder: PathBuf,
+    db: Mutex<Connection>,
+}
+
+/// The saved sessions of a folder. Copies share it, and other processes can use the same folder at the same time.
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+fn failed(e: rusqlite::Error) -> io::Error {
+    io::Error::other(format!("The saved sessions: {e}"))
+}
+
+fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+fn time(ms: i64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
+}
+
+fn session(r: &Row) -> rusqlite::Result<Session> {
+    Ok(Session {
+        id: r.get(0)?,
+        parent: r.get(1)?,
+        agent: r.get(2)?,
+        project: r.get(3)?,
+        name: r.get(4)?,
+        created: time(r.get(5)?),
+        updated: time(r.get(6)?),
+        archived: r.get(7)?,
+        messages: r.get::<_, i64>(8)? as u64,
+        first: r.get(9)?,
+    })
+}
+
+fn missing(id: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("There is no saved session {id}."))
+}
+
+impl Store {
+    /// Opens the store in this folder, or makes one.
+    pub fn open(folder: &Path) -> io::Result<Store> {
+        private_folder(folder)?;
+        let folder = folder.canonicalize()?;
+        private_folder(&folder.join("open"))?;
+        let path = folder.join("sessions.db");
+        // SQLite would make it readable for others. The files that it puts beside it are like this one.
+        if let Err(e) = private_file(&path) {
+            if e.kind() != io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        let mut db = Connection::open(&path).map_err(failed)?;
+        db.busy_timeout(BUSY).map_err(failed)?;
+        // Written through to the disk at each step, and what is deleted is overwritten.
+        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;").map_err(failed)?;
+        let t = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
+        match t.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
+            0 => t.execute_batch(TABLES).map_err(failed)?,
+            VERSION => {}
+            v => return Err(io::Error::other(format!("The saved sessions in {} are of a later version, {v}.", folder.display()))),
+        }
+        t.commit().map_err(failed)?;
+        Ok(Store(Arc::new(Inner { folder, db: Mutex::new(db) })))
+    }
+
+    pub fn folder(&self) -> &Path {
+        &self.0.folder
+    }
+
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.0.db.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn write<T>(&self, work: impl FnOnce(&Transaction) -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+        let mut db = self.db();
+        let t = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let done = work(&t)?;
+        t.commit()?;
+        Ok(done)
+    }
+
+    /// The sessions, those that were used last first.
+    pub fn list(&self, which: &Which) -> io::Result<Vec<Session>> {
+        let project = which.project.as_ref().map(|p| project_name(p));
+        let most = if which.most == 0 { -1 } else { which.most as i64 };
+        let db = self.db();
+        let sql = "SELECT * FROM sessions WHERE archived = ?1 AND (?2 IS NULL OR agent = ?2) AND (?3 IS NULL OR project = ?3)
+                   ORDER BY updated DESC, id DESC LIMIT ?4 OFFSET ?5";
+        let mut q = db.prepare_cached(sql).map_err(failed)?;
+        let all = q.query_map(params![which.archived, which.agent, project, most, which.skip as i64], session);
+        all.and_then(|all| all.collect()).map_err(failed)
+    }
+
+    pub fn get(&self, id: &str) -> io::Result<Session> {
+        let found = self.db().query_row("SELECT * FROM sessions WHERE id = ?1", [id], session).optional();
+        found.map_err(failed)?.ok_or_else(|| missing(id))
+    }
+
+    /// Finds messages of users and agents that hold all these words, the best first.
+    pub fn search(&self, words: &str, most: usize) -> io::Result<Vec<Found>> {
+        // Each word in quotes, so that none is taken for a command of the search.
+        let words: Vec<_> = words.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
+        if words.is_empty() {
+            return Ok(vec![]);
+        }
+        let db = self.db();
+        let sql = "SELECT e.session, e.at, snippet(words, 0, '', '', ' … ', 30) FROM words JOIN events e ON e.id = words.rowid
+                   WHERE words MATCH ?1 ORDER BY words.rank LIMIT ?2";
+        let mut q = db.prepare_cached(sql).map_err(failed)?;
+        let one = |r: &Row| Ok(Found { session: r.get(0)?, at: time(r.get(1)?), text: r.get(2)? });
+        let all = q.query_map(params![words.join(" "), most as i64], one);
+        all.and_then(|all| all.collect()).map_err(failed)
+    }
+
+    fn change(&self, id: &str, column: &str, to: impl rusqlite::ToSql) -> io::Result<()> {
+        let sql = format!("UPDATE sessions SET {column} = ?2 WHERE id = ?1");
+        match self.write(|t| t.execute(&sql, params![id, to])).map_err(failed)? {
+            0 => Err(missing(id)),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn rename(&self, id: &str, name: Option<&str>) -> io::Result<()> {
+        self.change(id, "name", name)
+    }
+
+    /// Takes a session off the usual list, or puts it back there.
+    pub fn archive(&self, id: &str, archived: bool) -> io::Result<()> {
+        self.change(id, "archived", archived)
+    }
+
+    /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original.
+    pub fn branch(&self, id: &str) -> io::Result<String> {
+        let (old, new) = (self.get(id)?, new_id());
+        let now = millis(SystemTime::now());
+        self.write(|t| {
+            let sql = "INSERT INTO sessions SELECT ?2, id, agent, project, name, ?3, ?3, 0, messages, first FROM sessions WHERE id = ?1";
+            t.execute(sql, params![old.id, new, now])?;
+            t.execute("INSERT INTO state SELECT ?2, key, data FROM state WHERE session = ?1", [&old.id, &new])?;
+            let mut q = t.prepare("SELECT id FROM events WHERE session = ?1 ORDER BY id")?;
+            let ids: Vec<i64> = q.query_map([&old.id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let sql = "INSERT INTO events(session, agent, at, kind, data) SELECT ?2, agent, at, kind, data FROM events WHERE id = ?1";
+            let mut copy = t.prepare(sql)?;
+            let mut index = t.prepare("INSERT INTO words(rowid, text) SELECT ?2, text FROM words WHERE rowid = ?1")?;
+            for id in ids {
+                copy.execute(params![id, new])?;
+                index.execute([id, t.last_insert_rowid()])?;
+            }
+            Ok(())
+        })
+        .map_err(failed)?;
+        Ok(new)
+    }
+
+    /// Deletes a session for good, with its sub-agents and its files. Branches of it stay. Nothing that an agent can call
+    /// does this, and a program should only do it when its user says so.
+    pub fn delete(&self, id: &str) -> io::Result<()> {
+        self.get(id)?;
+        let _alone = self.lock(id)?;
+        self.write(|t| {
+            t.execute("DELETE FROM words WHERE rowid IN (SELECT id FROM events WHERE session = ?1)", [id])?;
+            t.execute("DELETE FROM events WHERE session = ?1", [id])?;
+            t.execute("DELETE FROM state WHERE session = ?1", [id])?;
+            t.execute("DELETE FROM sessions WHERE id = ?1", [id])
+        })
+        .map_err(failed)?;
+        // Else the text would stay in the journal. If another process reads just now, the next one to close does it.
+        let _ = self.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        for gone in [std::fs::remove_dir_all(self.outputs(id)), std::fs::remove_file(self.lock_file(id))] {
+            gone.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
+        }
+        Ok(())
+    }
+
+    fn outputs(&self, id: &str) -> PathBuf {
+        self.0.folder.join(crate::tools::output::NAME).join(id)
+    }
+
+    fn lock_file(&self, id: &str) -> PathBuf {
+        self.0.folder.join("open").join(id)
+    }
+
+    /// Only one process at a time can go on with a session. The system frees the lock when the process ends.
+    fn lock(&self, id: &str) -> io::Result<File> {
+        let path = self.lock_file(id);
+        let _ = private_file(&path);
+        let file = OpenOptions::new().write(true).open(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(file),
+            Err(TryLockError::Error(e)) => Err(e),
+            Err(TryLockError::WouldBlock) => {
+                Err(io::Error::new(io::ErrorKind::WouldBlock, format!("The session {id} is open somewhere else.")))
+            }
+        }
+    }
+
+    pub(crate) fn begin(&self, project: &Path, agent: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
+        let id = new_id();
+        let new = New { path: self.lock_file(&id), agent: agent.map(String::from), project: project_name(project) };
+        let open = Open { _lock: self.lock(&id)?, new: Mutex::new(Some(new)) };
+        Ok(self.saver(id, open, hidden))
+    }
+
+    fn saver(&self, id: String, open: Open, hidden: Hidden) -> Saver {
+        Saver { store: self.clone(), session: id, agent: String::new(), hidden, saved: Arc::default(), open: Arc::new(open) }
+    }
+
+    /// Opens a session to go on with it.
+    pub(crate) fn resume(&self, id: &str, hidden: Hidden) -> io::Result<(Saver, Old)> {
+        let session = self.get(id)?;
+        let saver = self.saver(id.into(), Open { _lock: self.lock(id)?, new: Mutex::new(None) }, hidden);
+        let mut old = Old { session: Some(session), ..Old::default() };
+        let db = self.db();
+        let read = || -> rusqlite::Result<_> {
+            let mut q = db.prepare("SELECT key, data FROM state WHERE session = ?1")?;
+            let states = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            let sql = "SELECT kind, data FROM events WHERE session = ?1 AND agent = '' AND id >= coalesce(
+                       (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh'), 0) ORDER BY id";
+            let mut q = db.prepare(sql)?;
+            let lines: Vec<(String, String)> = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            Ok((states, lines))
+        };
+        let (states, lines) = read().map_err(failed)?;
+        old.states = states;
+        for (kind, data) in lines {
+            old.add(&kind, &data).map_err(|e| io::Error::other(format!("The saved session {id} can't be read: {e}")))?;
+        }
+        *saver.saved() = old.states.clone();
+        Ok((saver, old))
+    }
+}
+
+/// The project folder as the list has it.
+pub(crate) fn project_name(p: &Path) -> String {
+    let real = p.canonicalize();
+    crate::settings::display(real.as_deref().unwrap_or(p))
+}
+
+/// Sorts by time, and no two are the same.
+pub(crate) fn new_id() -> String {
+    let now = SystemTime::now();
+    format!("{:011x}-{:016x}", millis(now), RandomState::new().hash_one((now, std::process::id())))
+}
+
+/// One thing that happened, ready to be saved.
+#[derive(Clone)]
+pub(crate) struct Line {
+    kind: &'static str,
+    data: String,
+    /// What a search finds.
+    words: Option<String>,
+    by_user: bool,
+}
+
+pub(crate) fn json(v: &impl serde::Serialize) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
+impl Line {
+    pub fn message(m: &Message) -> Line {
+        let words = match m {
+            Message::User(t) => Some(t.clone()),
+            Message::Assistant(r) => Some(r.text.clone()).filter(|t| !t.is_empty()),
+            Message::Note(_) | Message::Results(_) => None,
+        };
+        Line { kind: "message", data: json(m), words, by_user: matches!(m, Message::User(_)) }
+    }
+
+    /// The message at this place was taken out.
+    pub fn left_out(at: usize) -> Line {
+        Line { kind: "out", data: at.to_string(), words: None, by_user: false }
+    }
+
+    /// A call of the last reply is about to run.
+    pub fn started(i: usize) -> Line {
+        Line { kind: "started", data: i.to_string(), words: None, by_user: false }
+    }
+
+    pub fn done(i: usize, r: &ToolResult) -> Line {
+        Line { kind: "done", data: json(&(i, r)), words: None, by_user: false }
+    }
+
+    /// These messages take the place of all before.
+    pub fn fresh(all: &[Message]) -> Line {
+        Line { kind: "fresh", data: json(&all), words: None, by_user: false }
+    }
+}
+
+/// What was saved of a session's main agent.
+#[derive(Default)]
+pub(crate) struct Old {
+    pub session: Option<Session>,
+    pub messages: Vec<Message>,
+    /// The calls of the last reply that began, with their results if they ended.
+    pub begun: Vec<(usize, Option<ToolResult>)>,
+    pub states: HashMap<String, String>,
+}
+
+impl Old {
+    fn add(&mut self, kind: &str, data: &str) -> serde_json::Result<()> {
+        match kind {
+            "message" => {
+                self.messages.push(serde_json::from_str(data)?);
+                self.begun.clear();
+            }
+            "out" => {
+                let at: usize = serde_json::from_str(data)?;
+                if at < self.messages.len() {
+                    self.messages.remove(at);
+                }
+            }
+            "started" => self.begun.push((serde_json::from_str(data)?, None)),
+            "done" => {
+                let (i, r): (usize, ToolResult) = serde_json::from_str(data)?;
+                self.begun.retain(|(n, _)| *n != i);
+                self.begun.push((i, Some(r)));
+            }
+            "fresh" => {
+                self.messages = serde_json::from_str(data)?;
+                self.begun.clear();
+            }
+            // Of a later version, which only adds what can be left out.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A part of what the session knew. Nothing if it was never saved.
+    pub fn state<T: DeserializeOwned>(&self, key: &str) -> io::Result<Option<T>> {
+        let read = |t: &String| serde_json::from_str(t);
+        let damaged = |e| io::Error::other(format!("The part {key:?} of the saved session can't be read: {e}"));
+        self.states.get(key).map(read).transpose().map_err(damaged)
+    }
+}
+
+/// Parts of what a session knows, each under its key.
+pub(crate) type States = Vec<(String, String)>;
+
+/// Writes for one agent of a session. The session stays locked as long as one of these is there.
+#[derive(Clone)]
+pub(crate) struct Saver {
+    store: Store,
+    session: String,
+    /// Empty for the main agent.
+    agent: String,
+    hidden: Hidden,
+    /// The states as they were last saved.
+    saved: Arc<Mutex<HashMap<String, String>>>,
+    open: Arc<Open>,
+}
+
+/// A session in use.
+struct Open {
+    _lock: File,
+    /// It has no message yet, so it is not in the store.
+    new: Mutex<Option<New>>,
+}
+
+struct New {
+    path: PathBuf,
+    agent: Option<String>,
+    project: String,
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(n) = self.new.get_mut().unwrap_or_else(PoisonError::into_inner) {
+            let _ = std::fs::remove_file(&n.path);
+        }
+    }
+}
+
+/// The text with the values of known keys hidden. A service rejects its own form of a reply once it was changed, so that
+/// goes too.
+fn without_keys(text: &str, hidden: &Hidden) -> String {
+    fn drop_native(v: &mut Value) {
+        match v {
+            Value::Array(all) => all.iter_mut().for_each(drop_native),
+            Value::Object(o) => {
+                if o.contains_key("native") && o.contains_key("calls") {
+                    o.insert("native".into(), Value::Null);
+                }
+                o.values_mut().for_each(drop_native);
+            }
+            _ => {}
+        }
+    }
+    let clean = hidden.hide(text.into());
+    if clean == text {
+        return clean;
+    }
+    match serde_json::from_str(&clean) {
+        Ok(mut v) => {
+            drop_native(&mut v);
+            v.to_string()
+        }
+        Err(_) => clean,
+    }
+}
+
+impl Saver {
+    fn saved(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.saved.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+
+    /// Where the session keeps long output.
+    pub fn outputs(&self) -> crate::tools::output::Folder {
+        crate::tools::output::Folder::lasting(&self.store.0.folder, &self.session)
+    }
+
+    /// The same for a sub-agent. Its conversation is kept, but no one goes on with it.
+    pub fn sub_agent(&self, name: &str) -> Saver {
+        Saver { agent: name.into(), ..self.clone() }
+    }
+
+    pub fn is_main(&self) -> bool {
+        self.agent.is_empty()
+    }
+
+    /// Saves all of this in one step, or nothing. States that did not change are not written again.
+    pub fn write(&self, lines: &[Line], states: States) -> Result<(), String> {
+        let mut saved = self.saved();
+        let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
+        let states: Vec<_> = states.into_iter().filter(|(k, t)| saved.get(k) != Some(t)).collect();
+        if lines.is_empty() && states.is_empty() {
+            return Ok(());
+        }
+        let now = millis(SystemTime::now());
+        let mut new = self.open.new.lock().unwrap_or_else(PoisonError::into_inner);
+        // A session begins with its first message.
+        if new.is_some() && lines.is_empty() {
+            return Ok(());
+        }
+        let write = |t: &Transaction| {
+            if let Some(n) = &*new {
+                let sql = "INSERT INTO sessions(id, agent, project, created, updated) VALUES(?1, ?2, ?3, ?4, ?4)";
+                t.execute(sql, params![self.session, n.agent, n.project, now])?;
+            }
+            let mut add = t.prepare_cached("INSERT INTO events(session, agent, at, kind, data) VALUES(?1, ?2, ?3, ?4, ?5)")?;
+            let mut index = t.prepare_cached("INSERT INTO words(rowid, text) VALUES(?1, ?2)")?;
+            let mut first = None;
+            for l in lines {
+                add.execute(params![self.session, self.agent, now, l.kind, without_keys(&l.data, &self.hidden)])?;
+                if let Some(w) = &l.words {
+                    let w = self.hidden.hide(w.clone());
+                    index.execute(params![t.last_insert_rowid(), w])?;
+                    first = first.or_else(|| l.by_user.then(|| cut(w.trim(), FIRST).to_string()));
+                }
+            }
+            for (k, text) in &states {
+                let sql = "INSERT INTO state VALUES(?1, ?2, ?3) ON CONFLICT DO UPDATE SET data = excluded.data";
+                t.prepare_cached(sql)?.execute(params![self.session, k, text])?;
+            }
+            let main = self.is_main();
+            let count = lines.iter().filter(|l| main && l.kind == "message").count() as i64;
+            let sql = "UPDATE sessions SET updated = ?2, messages = messages + ?3, first = coalesce(first, ?4) WHERE id = ?1";
+            t.prepare_cached(sql)?.execute(params![self.session, now, count, first.filter(|_| main)])
+        };
+        match self.store.write(write) {
+            // Deleted by another program meanwhile, against the lock.
+            Ok(0) => Err("The session is no longer in the store.".into()),
+            Ok(_) => {
+                *new = None;
+                saved.extend(states);
+                Ok(())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_list_stays_quick_with_ten_thousand_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s")).unwrap();
+        let text = "x".repeat(500);
+        let fill = |t: &Transaction| {
+            for i in 0..10_000 {
+                let sql = "INSERT INTO sessions VALUES(?1, NULL, NULL, '/p', NULL, ?2, ?2, 0, 3, 'first')";
+                t.prepare_cached(sql)?.execute(params![format!("s{i:05}"), i])?;
+                for _ in 0..3 {
+                    let sql = "INSERT INTO events(session, agent, at, kind, data) VALUES(?1, '', 0, 'message', ?2)";
+                    t.prepare_cached(sql)?.execute(params![format!("s{i:05}"), json(&Message::User(text.clone()))])?;
+                }
+            }
+            Ok(())
+        };
+        store.write(fill).unwrap();
+        let start = std::time::Instant::now();
+        let page = store.list(&Which { most: 50, skip: 100, ..Which::default() }).unwrap();
+        assert_eq!((page.len(), page[0].id.as_str()), (50, "s09899"));
+        assert_eq!(store.list(&Which::default()).unwrap().len(), 10_000);
+        let (_, old) = store.resume("s05000", Hidden::default()).unwrap();
+        assert_eq!(old.messages.len(), 3);
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    }
+}

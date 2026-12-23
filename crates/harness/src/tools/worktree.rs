@@ -52,6 +52,10 @@ pub type Place = Arc<Mutex<Option<Tree>>>;
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let mut c = Command::new("git");
+    // Hooks of the repository run too.
+    for name in crate::env::Env::default().left_out(&[]) {
+        c.env_remove(name);
+    }
     c.args(args).current_dir(native(dir)).stdin(Stdio::null());
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);

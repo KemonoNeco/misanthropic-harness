@@ -90,6 +90,11 @@ pub fn outside(root: &Path, name: &str) -> String {
     root.parent().unwrap().join(name).to_str().unwrap().to_string()
 }
 
+/// For tests of what comes after an error.
+pub fn no_retries() -> misan_harness::agent::Options {
+    misan_harness::agent::Options { retries: misan_harness::retry::Retries::none(), ..Default::default() }
+}
+
 /// A model that gives prepared replies and remembers what it was sent.
 #[derive(Default)]
 pub struct Fake {
@@ -157,4 +162,72 @@ pub fn example(name: &'static str) -> String {
         built.push(name);
     }
     target.join(format!("debug/examples/{name}{}", std::env::consts::EXE_SUFFIX)).to_str().unwrap().into()
+}
+
+type Reacts = dyn Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync;
+
+/// A model that reacts to each request, which it gets together with the number of requests before it.
+pub struct Does {
+    pub react: Box<Reacts>,
+    /// The system prompt and the messages of each request.
+    pub sent: Mutex<Vec<(String, Vec<Message>)>>,
+    pub window: Option<u64>,
+}
+
+impl Does {
+    pub fn new(react: impl Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync + 'static) -> Arc<Does> {
+        Arc::new(Does { react: Box::new(react), sent: Mutex::default(), window: None })
+    }
+    pub fn count(&self) -> usize {
+        self.sent.lock().unwrap().len()
+    }
+    /// Everything in the last request, as text.
+    pub fn last(&self) -> String {
+        format!("{:?}", self.sent.lock().unwrap().last().unwrap().1)
+    }
+}
+
+impl Model for Does {
+    fn name(&self) -> &str {
+        "does"
+    }
+    fn window(&self) -> Option<u64> {
+        self.window
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let n = {
+            let mut sent = self.sent.lock().unwrap();
+            sent.push((r.system.into(), r.messages.to_vec()));
+            sent.len() - 1
+        };
+        let next = (self.react)(&r, n);
+        if let Ok(r) = &next {
+            heard(&r.text);
+        }
+        Box::pin(async move { next })
+    }
+}
+
+/// The last user message or result in a request.
+pub fn last_of(r: &Request) -> String {
+    match r.messages.last() {
+        Some(Message::User(t) | Message::Note(t)) => t.clone(),
+        Some(Message::Results(all)) => all.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Fails unless a service would take this conversation: each call has its result right after it, and no result is alone.
+pub fn check_order(messages: &[Message]) {
+    let mut open: Option<Vec<&str>> = None;
+    for m in messages {
+        match (m, open.take()) {
+            (Message::Results(all), Some(ids)) => assert_eq!(all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ids),
+            (Message::Results(_), None) => panic!("a result without a call: {messages:?}"),
+            (_, Some(_)) => panic!("a call without a result: {messages:?}"),
+            (Message::Assistant(r), None) if !r.calls.is_empty() => open = Some(r.calls.iter().map(|c| c.id.as_str()).collect()),
+            _ => {}
+        }
+    }
+    assert!(open.is_none() && !matches!(messages.last(), Some(Message::Assistant(_)) | None), "{messages:?}");
 }

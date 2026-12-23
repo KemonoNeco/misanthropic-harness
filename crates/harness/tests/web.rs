@@ -522,7 +522,7 @@ async fn a_page_is_kept_for_fifteen_minutes() {
 
 #[tokio::test]
 async fn trouble_with_the_reader_is_reported() {
-    let failed = || Err(ModelError { kind: ErrorKind::Service, message: "it broke".into() });
+    let failed = || Err(ModelError::new(ErrorKind::Service, "it broke"));
     let ended = |stop: Stop, text: &str| {
         let r = Reply { text: text.into(), stop, ..Reply::default() };
         move || Ok(r.clone())

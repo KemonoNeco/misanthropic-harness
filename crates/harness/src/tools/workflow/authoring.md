@@ -31,10 +31,10 @@ give its path as `scriptPath`.
 
 ## Functions
 
-- `await agent(prompt, {label, schema})` runs an agent and gives its report as text. It throws if the agent fails or,
+- `await agent(prompt, {label, schema, agentType})` runs an agent and gives its report as text. It throws if the agent fails or,
   without `schema`, ends without a report.
   `label` is a short name. With `schema`, a JSON Schema of an object, it gives the object, or null if the agent gave
-  none that has the required properties.
+  none that has the required properties. `agentType` is a role, as in the tool Agent.
 - `await parallel([() => agent('...'), () => agent('...')])` runs functions at the same time and gives their results in
   order. Pass functions, not promises. One that throws gives null.
 - `await pipeline(items, stage1, stage2, ...)` takes each item through all stages, without waiting for the other items.
@@ -46,8 +46,7 @@ Results can be null, so use `.filter(Boolean)` before you work with them.
 
 ## Which to use
 
-Take `pipeline` when each item goes through several steps. Take `parallel` when the next step needs all results at once,
-such as for removing doubles or a summary by one last agent.
+Take `pipeline` when each item goes through several steps. Take `parallel` when the next step needs all results at once.
 
 Agents share the project folder. Don't let two of them change the same file at the same time.
 

@@ -279,6 +279,7 @@ async fn every_no_says_why_and_what_to_do_instead() {
 
     let (mut r, _) = judged(vec![Some(Verdict::Block("too risky".into())), None]);
     has(r.call("Bash", bash("echo 1")).await.unwrap_err(), &["too risky", "another way", "safer", "tell the user"]);
+    r.user.will(Answer::Nobody);
     has(r.call("Bash", bash("echo 2")).await.unwrap_err(), &["once more", "tell the user"]);
 }
 
@@ -311,12 +312,19 @@ async fn a_reviewer_decides_instead_of_the_user_and_sees_no_tool_results() {
 }
 
 #[tokio::test]
-async fn without_a_verdict_nothing_runs_and_the_user_still_confirms_deletions() {
-    let (mut r, _) = judged(vec![None, Some(Verdict::Allow)]);
+async fn without_a_verdict_the_user_decides_and_still_confirms_deletions() {
+    let (mut r, _) = judged(vec![None, None, None, Some(Verdict::Allow)]);
+    r.user.will(Answer::Nobody);
+    let e = r.call("Bash", json!({"command": "echo 0"})).await.unwrap_err();
+    assert_eq!(e.kind, "no verdict", "nobody is there, so it does not run");
+    r.user.will(Answer::Yes);
+    r.call("Bash", json!({"command": "echo 2"})).await.unwrap();
+    assert!(r.user.asked.lock().unwrap().iter().all(|q| q.why == Why::NoVerdict));
+    r.user.asked.lock().unwrap().clear();
     assert!(r.call("Bash", json!({"command": "echo 1"})).await.is_err());
-    assert_eq!(r.user.count(), 0);
-    assert!(r.call("Bash", json!({"command": "rm a"})).await.is_err());
     assert_eq!(r.user.count(), 1);
+    assert!(r.call("Bash", json!({"command": "rm a"})).await.is_err());
+    assert_eq!(r.user.count(), 2);
 }
 
 #[tokio::test]
@@ -326,10 +334,10 @@ async fn three_blocks_in_a_row_hand_the_decision_to_the_user() {
     for i in 0..7 {
         let _ = r.call("Bash", json!({ "command": format!("echo {i}") })).await;
     }
-    assert_eq!(r.user.count(), 0, "an allowed call starts the count again, and no verdict does not add to it");
+    assert_eq!(r.user.count(), 1, "only for the missing verdict: an allowed call starts the count again");
     r.user.will(Answer::Yes);
     r.call("Bash", json!({"command": "echo last"})).await.unwrap();
-    assert_eq!(r.user.count(), 1);
+    assert_eq!(r.user.count(), 2);
 }
 
 fn a_key() -> String {
