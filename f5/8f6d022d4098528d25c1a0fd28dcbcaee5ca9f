@@ -1,0 +1,70 @@
+crates/harness/tests/layers.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-64
+crates/harness/src/tools/agents.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 53
+crates/harness/src/plugin/calls.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-46
+crates/harness/src/plugin.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 5,11-17,37-45,48,62-67,78,91,100-101,155-160
+crates/harness/src/plugin/hooks.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-23,26-95
+  s_15f89eaa66ba32::t_f6a0519dbece5e 24-25
+crates/testkit/src/lib.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-228
+crates/testkit/tests/kit.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-77
+README.md
+  s_15f89eaa66ba32::t_b7b357a9aae354 22,83-84
+  s_15f89eaa66ba32::t_f66997bd464bd8 85
+docs/plugins.md
+  s_15f89eaa66ba32::t_b7b357a9aae354 39,45-46,50-65,68-87,90,95,102-112,114-116,118-119
+  s_15f89eaa66ba32::t_f6a0519dbece5e 66-67
+crates/harness/src/guard.rs
+  s_15f89eaa66ba32::t_f6a0519dbece5e 396,403-404,409-414,418,739-740,1132-1133
+  s_15f89eaa66ba32::t_b7b357a9aae354 15,318,363-366,385-389,408,415-417,419-422,431-435,515-517,528-529,533-567,570-572,743,804,827-834,855,1148-1156
+  s_15f89eaa66ba32::t_8d9819330deb47 1157
+crates/testkit/Cargo.toml
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-18
+crates/harness/src/session.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 179,210,212,243
+crates/harness/src/agent.rs
+  s_15f89eaa66ba32::t_b7b357a9aae354 3,5,10,12,16-17,68-69,139-159,264-269,303-305,313,408,459-460,495-497,508-511,540-577,655-682,689,693-695,699-702,712,715,718-732,752,754,756,758,760,762-769,771-783,785-794,803-826,828-862
+  s_15f89eaa66ba32::t_f6a0519dbece5e 125-126,133-134,160-177,246-247,293,526,696-697,733-751,753,755,757,759,761,784,795-802
+crates/harness/tests/hooks.rs
+  s_15f89eaa66ba32::t_8865e8b28d5605 448,450
+  s_15f89eaa66ba32::t_c118c4e83ecd94 7-8,79-81,90-92,106-114,153-154,421-447,449,451-581
+  s_15f89eaa66ba32::t_b7b357a9aae354 1-6,9-78,82-89,93-105,115-152,155-420,582
+plugins/example/Cargo.toml
+  s_15f89eaa66ba32::t_b7b357a9aae354 15
+plugins/example/tests/example.rs
+  s_15f89eaa66ba32::t_b44a4576f25a12 32-37
+  s_15f89eaa66ba32::t_b7b357a9aae354 4-6,8-9,12-18,22-25,30-31
+crates/harness/tests/core.rs
+  s_15f89eaa66ba32::t_d1503a07716993 510-513,564-565
+spec/NEXT_PHASE.md
+  s_15f89eaa66ba32::t_c118c4e83ecd94 82
+  s_15f89eaa66ba32::t_b7b357a9aae354 29-30,42-43,45-51,53-81,83-85,95,145,409-411,487-492
+spec/COVERAGE.md
+  s_15f89eaa66ba32::t_f6a0519dbece5e 206
+  s_15f89eaa66ba32::t_b7b357a9aae354 207,214
+docs/architecture.md
+  s_15f89eaa66ba32::t_b7b357a9aae354 12,26-34,41-42,61
+Cargo.lock
+  s_15f89eaa66ba32::t_4ec1a0baf93084 1818,1821-1830
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f58f6d022d4098528d25c1a0fd28dcbcaee5ca9f",
+  "prompts": {},
+  "sessions": {
+    "s_15f89eaa66ba32": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "6124a3af-75f9-421a-939f-35e3139ae589",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
