@@ -85,7 +85,8 @@ impl Http {
     }
 
     /// How long a reply that has begun may go on without a new part of it: text, reasoning or a piece of a call. After
-    /// that it counts as broken off, also if the service still sends signs of life. Default: 2 minutes.
+    /// that it counts as broken off, also if the service still sends signs of life, unless it said that the model reasons
+    /// out of sight. Default: 2 minutes.
     pub fn stall(mut self, most: Duration) -> Http {
         self.stall = most;
         self
@@ -243,6 +244,8 @@ impl Model for Http {
             let mut first = None;
             // When the last part of the reply came.
             let mut last_part = tokio::time::Instant::now();
+            // Whether the model reasons out of sight: the service then opens a part and sends nothing of it until it is done.
+            let mut thinks = false;
             let (mut responses, mut chat) = (responses::State::default(), chat::State::default());
             // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
             'reply: loop {
@@ -275,6 +278,11 @@ impl Model for Http {
                         let error = error.unwrap_or(&v);
                         return self.fail(kind_in_stream(error), self.start_of(error.to_string()));
                     }
+                    match v["type"].as_str() {
+                        Some("response.output_item.added") => thinks = v["item"]["type"] == "reasoning",
+                        Some("response.output_item.done") => thinks = false,
+                        _ => {}
+                    }
                     if has_content(self.api, &v) {
                         first.get_or_insert_with(|| start.elapsed());
                         last_part = tokio::time::Instant::now();
@@ -290,6 +298,9 @@ impl Model for Http {
                     if last {
                         break 'reply;
                     }
+                }
+                if thinks {
+                    last_part = tokio::time::Instant::now();
                 }
                 // Keep-alive lines and empty events can come without a break, so that the wait above never ends.
                 if first.is_some() && last_part.elapsed() >= self.stall {
