@@ -949,7 +949,9 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
     if ['\\', '`'].iter().any(|escape| skips_in_group(text, *escape, 0)) {
         found.push(XEffect::SkipGitHooks);
     }
-    for words in commands(text) {
+    // Also as a shell reads it: a comment or a quoted text then holds no word such as `--help` that would excuse.
+    let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    for words in commands(text).into_iter().chain(spoken(text).into_iter().map(lower)) {
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
         for (i, word) in words.iter().enumerate() {
             of_program(program(word), &words[i + 1..], &mut found);
