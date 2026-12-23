@@ -187,7 +187,8 @@ impl Http {
                 let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
                 let text = format!("{status}: {}", self.error_body(r).await);
                 let retry_after = wait.map(Duration::from_secs);
-                self.fail(kind(status), text).map_err(|e| ModelError { retry_after, ..e })
+                let kind = if says_no_pictures(&text) { ErrorKind::Rejected } else { kind(status) };
+                self.fail(kind, text).map_err(|e| ModelError { retry_after, ..e })
             }
             Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
             Err(e) => self.fail(ErrorKind::Connection, e.to_string()),
@@ -208,6 +209,9 @@ fn kind(status: StatusCode) -> ErrorKind {
 /// The same for an error that came after a status of 200. Some services give the status as its code, a
 /// number or text, others a word.
 fn kind_in_stream(error: &Value) -> ErrorKind {
+    if says_no_pictures(&error.to_string()) {
+        return ErrorKind::Rejected;
+    }
     let status = error["code"].to_string().trim_matches('"').parse::<StatusCode>().ok();
     if let Some(s) = status.filter(|s| s.is_client_error() || s.is_server_error()) {
         return kind(s);
