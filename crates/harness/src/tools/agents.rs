@@ -50,6 +50,7 @@ pub(super) fn report(end: Result<Ended, crate::model::ModelError>) -> (String, b
     match end {
         Ok(Ended::Answer(t)) => (t, false),
         Ok(Ended::Refused(why)) => (stopped("this agent's last reply", &why), true),
+        Ok(Ended::EndedBy { plugin, why }) => (format!("The plugin {plugin} ended its turn: {why}"), true),
         Ok(Ended::CutOff) => ("Its answer was too long and got cut off. Ask for less at a time.".into(), true),
         Ok(Ended::StepLimit) => ("It reached its limit of steps before it was done.".into(), true),
         Err(e) => (format!("It stopped on an error. {e}"), true),

@@ -1,17 +1,20 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
-use crate::guard::{Cleared, Guard, Refused};
+use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::model::{end_mark, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then};
 use crate::record::{ms, Entry, Recorder};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, Spec, Tool};
+use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::sync::oneshot;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -62,6 +65,8 @@ pub enum Ended {
     /// The reply reached its longest length. Calls in it were not run.
     CutOff,
     StepLimit,
+    /// A plugin ended the turn after a call. The model hears of it with the next request.
+    EndedBy { plugin: String, why: String },
 }
 
 /// Something about a reply that the model can't see in the conversation.
@@ -126,6 +131,27 @@ impl Drop for AtWork {
         let entry = || Entry::Tool { name, input, output: INTERRUPTED.into(), error: true, took_ms };
         self.record.write_for(self.agent.as_ref(), entry);
     }
+}
+
+/// A call on its way through [`Agent::finish`].
+struct Ran {
+    /// Its place in the reply. Nothing for one that a tool made.
+    at: Option<usize>,
+    call: AtWork,
+    /// Nothing if the tool that made it no longer wants it.
+    done: Option<Finished>,
+    to: Option<oneshot::Sender<Answered>>,
+}
+
+/// A call that is over, for the hooks.
+struct Over {
+    tool: String,
+    input: serde_json::Value,
+    output: String,
+    error: bool,
+    ran: bool,
+    wrote: Vec<PathBuf>,
+    inner: bool,
 }
 
 /// Cuts a text in the middle if it is longer than `most`, and says so.
@@ -212,6 +238,12 @@ pub struct Agent {
     news: Option<News>,
     /// News that the model has not been told yet.
     untold: Vec<String>,
+    /// Calls that hooks have not seen yet.
+    over: Vec<Over>,
+    /// The plugin that ends this turn, and why.
+    ended_by: Option<(String, String)>,
+    /// How often each hook sent the agent back since the last message to it.
+    rounds: HashMap<usize, u32>,
     pub options: Options,
 }
 
@@ -244,6 +276,9 @@ impl Agent {
             told: vec![],
             news: None,
             untold: vec![],
+            over: vec![],
+            ended_by: None,
+            rounds: HashMap::new(),
             options,
         }
     }
@@ -251,6 +286,7 @@ impl Agent {
     /// Marks this as a sub-agent: what it is told comes from another agent and never counts as the user's word.
     pub fn sub_agent(mut self, name: &str) -> Agent {
         self.name = Some(name.into());
+        self.guard.who.name = self.name.clone();
         self
     }
 
@@ -345,6 +381,7 @@ impl Agent {
     /// Sends a message from the user and works until the turn ends. `heard` gets the text as it arrives.
     pub async fn say(&mut self, text: &str, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
+        self.rounds.clear();
         if self.name.is_none() {
             self.guard.new_turn(text);
         }
@@ -395,6 +432,8 @@ impl Agent {
     /// Goes on with a turn that stopped on an error or a limit. Tools that already ran are not run again.
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
+        self.over.clear();
+        self.ended_by = None;
         self.tell_halt();
         self.tell_news();
         // Services want the last word to be someone else's.
@@ -429,6 +468,9 @@ impl Agent {
                 if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
                     self.messages.push(Message::Assistant(reply));
                 }
+                if stop == Stop::Done && self.sent_back(&text).await {
+                    continue;
+                }
                 return Ok(match stop {
                     Stop::Refused(why) => Ended::Refused(why),
                     Stop::MaxTokens => Ended::CutOff,
@@ -439,6 +481,10 @@ impl Agent {
             self.messages.push(Message::Assistant(reply));
             self.run(calls).await;
             self.close_open_calls();
+            if let Some((plugin, why)) = self.ended_by.take() {
+                self.note(format!("The plugin {plugin} ended your turn: {why}"));
+                return Ok(Ended::EndedBy { plugin, why });
+            }
         }
         Ok(Ended::StepLimit)
     }
@@ -466,6 +512,44 @@ impl Agent {
         };
         let results = r.calls.iter().map(one).collect();
         self.messages.push(Message::Results(results));
+        self.tell_remarks();
+    }
+
+    /// Tells the model what hooks had to say.
+    fn tell_remarks(&mut self) {
+        for text in std::mem::take(&mut self.guard.remarks) {
+            self.note(text);
+        }
+    }
+
+    /// Lets hooks look at an answer that would end the turn. Says whether one of them sends the agent back to work.
+    async fn sent_back(&mut self, answer: &str) -> bool {
+        let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
+        let mut back = false;
+        for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
+            let used = self.rounds.get(&i).copied().unwrap_or(0);
+            let rounds_left = hook.most_rounds().saturating_sub(used);
+            let turn = Ending { agent: &who, project: &project, answer, rounds_left };
+            match hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }).await {
+                Ok(None) => {}
+                Ok(Some(text)) if rounds_left > 0 => {
+                    self.rounds.insert(i, used + 1);
+                    self.guard.remark(plugin, "since your turn would end", &text);
+                    back = true;
+                }
+                Ok(Some(text)) => {
+                    let text = format!("The plugin {plugin} could not send the agent back again, its limit is reached: {text}");
+                    self.log(|| Entry::Notice { text });
+                }
+                // Not worth another request, so only the record has it if no hook sends the agent back.
+                Err(why) => {
+                    let text = format!("The plugin {plugin} failed at the end of a turn, since {why}.");
+                    self.log(|| Entry::Notice { text });
+                }
+            }
+        }
+        self.tell_remarks();
+        back
     }
 
     /// About how many tokens the next request takes.
@@ -543,31 +627,64 @@ impl Agent {
         result
     }
 
+    /// The tool of this name, and whether it may run beside others.
+    fn tool(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
+        self.tools.iter().find(|t| t.spec().name == name).map(|t| (t.clone(), t.parallel()))
+    }
+
+    async fn clear(&mut self, call: &ToolCall) -> Result<Cleared, Refused> {
+        match self.tool(&call.name) {
+            Some((t, _)) => self.guard.clear(t, call, self.replies).await,
+            None => {
+                let names: Vec<_> = self.specs.iter().map(|s| s.name.as_str()).collect();
+                let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
+                Err(Refused { kind: "unknown tool", message })
+            }
+        }
+    }
+
+    /// Records a refusal, and returns what the caller is told.
+    fn refused(&mut self, call: ToolCall, Refused { kind, message }: Refused, inner: bool) -> String {
+        let ToolCall { name, input, .. } = call;
+        self.keep(|| Over {
+            tool: name.clone(),
+            input: input.clone(),
+            output: message.clone(),
+            error: true,
+            ran: false,
+            wrote: vec![],
+            inner,
+        });
+        self.log(|| Entry::Refusal { name, input, why: kind.into(), message: message.clone() });
+        message
+    }
+
+    /// Keeps a call for the hooks, if there are any.
+    fn keep(&mut self, over: impl FnOnce() -> Over) {
+        if !self.guard.hooks().hooks.is_empty() {
+            self.over.push(over());
+        }
+    }
+
     /// Runs calls in order. Neighbours that only read run at the same time. What they gave stands in `open`, where it is
     /// safe if the turn is dropped.
     async fn run(&mut self, calls: Vec<ToolCall>) {
         self.open = calls.iter().map(|_| Open::Waits).collect();
         let mut ready = Vec::new();
         for (i, call) in calls.into_iter().enumerate() {
-            let tool = self.tools.iter().find(|t| t.spec().name == call.name).cloned();
-            let parallel = tool.as_ref().is_some_and(|t| t.parallel());
+            let parallel = self.tool(&call.name).is_some_and(|(_, parallel)| parallel);
             if !parallel {
                 self.finish(&mut ready).await;
             }
-            let cleared = match tool {
-                Some(t) => self.guard.clear(t, &call, self.replies).await,
-                None => {
-                    let names: Vec<_> = self.specs.iter().map(|s| s.name.as_str()).collect();
-                    let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
-                    Err(Refused { kind: "unknown tool", message })
-                }
-            };
-            match cleared {
+            if self.ended_by.is_some() {
+                return;
+            }
+            match self.clear(&call).await {
                 Ok(c) => ready.push((i, call, c)),
-                Err(Refused { kind, message }) => {
-                    let ToolCall { id, name, input } = call;
-                    self.log(|| Entry::Refusal { name, input, why: kind.into(), message: message.clone() });
-                    self.open[i] = Open::Done(ToolResult { id, text: message, error: true, images: vec![] });
+                Err(e) => {
+                    let id = call.id.clone();
+                    let text = self.refused(call, e, false);
+                    self.open[i] = Open::Done(ToolResult { id, text, error: true, images: vec![] });
                 }
             }
             if !parallel {
@@ -577,27 +694,130 @@ impl Agent {
         self.finish(&mut ready).await;
     }
 
+    /// Runs these calls to their end, with those that they make themselves, and then the hooks.
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
         let mut at_work = FuturesUnordered::new();
+        let (to, mut asks) = unbounded_channel::<Ask>();
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;
-            let (agent, record) = (self.name.clone(), self.record.clone());
-            let call = AtWork { call: Some(call), since: Instant::now(), agent, record };
-            at_work.push(async move {
-                let done = cleared.run().await;
-                (i, call, done)
-            });
+            at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
         }
-        while let Some((i, mut call, done)) = at_work.next().await {
-            let Some(ToolCall { id, name, input }) = call.call.take() else { continue };
-            let took_ms = ms(done.took);
-            let out = self.guard.finished(done);
-            self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
-            for (name, _) in &out.loaded {
-                let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
-                self.specs.extend(new.filter(|s| self.specs.iter().all(|old| old.name != s.name)));
+        // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
+        let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
+        loop {
+            while let Some(ask) = waiting.pop_front() {
+                let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
+                if inner > 0 && (alone || !parallel) {
+                    waiting.push_front(ask);
+                    break;
+                }
+                if ask.to.is_closed() {
+                    continue;
+                }
+                let call = ToolCall { id: "inner".into(), name: ask.tool, input: ask.input };
+                match self.clear(&call).await {
+                    Ok(cleared) => {
+                        (inner, alone) = (inner + 1, !parallel);
+                        at_work.push(self.work(None, call, cleared, Some(ask.to)));
+                    }
+                    Err(e) => {
+                        let text = self.refused(call, e, true);
+                        let _ = ask.to.send(Answered { text, error: true, images: vec![], ran: false });
+                    }
+                }
             }
+            tokio::select! {
+                Some(ask) = asks.recv() => waiting.push_back(ask),
+                ran = at_work.next() => {
+                    let Some(ran) = ran else { break };
+                    inner -= ran.at.is_none() as usize;
+                    self.take(ran);
+                }
+            }
+        }
+        self.look_back().await;
+    }
+
+    /// One call at work. An inner one stops when the tool that made it no longer waits for it.
+    fn work(
+        &self,
+        at: Option<usize>,
+        call: ToolCall,
+        cleared: Cleared,
+        mut to: Option<oneshot::Sender<Answered>>,
+    ) -> BoxFuture<'static, Ran> {
+        let (agent, record) = (self.name.clone(), self.record.clone());
+        let call = AtWork { call: Some(call), since: Instant::now(), agent, record };
+        Box::pin(async move {
+            let done = match &mut to {
+                None => Some(cleared.run().await),
+                Some(to) => tokio::select! {
+                    done = cleared.run() => Some(done),
+                    _ = to.closed() => None,
+                },
+            };
+            Ran { at, call, done, to }
+        })
+    }
+
+    /// Records what a call gave, and hands it to whoever made it.
+    fn take(&mut self, Ran { at, mut call, done, to }: Ran) {
+        // Dropping the call records that it was interrupted.
+        let Some(done) = done else { return };
+        let Some(ToolCall { id, name, input }) = call.call.take() else { return };
+        let took_ms = ms(done.took);
+        let out = self.guard.finished(if at.is_some() { done } else { done.unseen() });
+        self.keep(|| Over {
+            tool: name.clone(),
+            input: input.clone(),
+            output: out.text.clone(),
+            error: out.error,
+            ran: true,
+            wrote: out.wrote.iter().map(|(p, _)| p.clone()).collect(),
+            inner: at.is_none(),
+        });
+        self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
+        for (name, _) in &out.loaded {
+            let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
+            self.specs.extend(new.filter(|s| self.specs.iter().all(|old| old.name != s.name)));
+        }
+        if let Some(i) = at {
             self.open[i] = Open::Done(ToolResult { id, text: out.text, error: out.error, images: out.images });
+        } else if let Some(to) = to {
+            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
+        }
+    }
+
+    /// Lets hooks look at the calls that are over. Their results are safe by now, also if the turn is dropped here.
+    async fn look_back(&mut self) {
+        let over = std::mem::take(&mut self.over);
+        if over.is_empty() {
+            return;
+        }
+        let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
+        for o in &over {
+            let call = Called {
+                agent: &who,
+                tool: &o.tool,
+                input: &o.input,
+                project: &project,
+                output: &o.output,
+                error: o.error,
+                ran: o.ran,
+                wrote: &o.wrote,
+                inner: o.inner,
+            };
+            for (plugin, hook) in &plugins.hooks {
+                let about = format!("about your {} call", o.tool);
+                match hooks::run(hook.as_ref(), async { hook.after_call(&call).await }).await {
+                    Ok(Then::GoOn) => {}
+                    Ok(Then::Note(text)) => self.guard.remark(plugin, &about, &text),
+                    Ok(Then::EndTurn(why)) => {
+                        self.ended_by.get_or_insert_with(|| (plugin.clone(), why));
+                    }
+                    Err(why) => self.guard.remark(plugin, &about, &format!("Its work after the call failed, since {why}.")),
+                }
+            }
         }
     }
 }

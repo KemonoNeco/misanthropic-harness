@@ -39,16 +39,16 @@ and what the plugin seam lacks for it today.
 | N06 | Steer an agent while it works | | small | base |
 | N07 | Slow commands move to the background | N05 | small | base |
 | N08 | Keys stay out of command environments | | small | base |
-| N09 | Hooks | | medium | plugin; needs rules that can wait, and seams after a call and at the end of a turn |
-| N10 | Goal mode | N12 | medium | plugin; needs a seam at the end of a turn |
+| N09 | Hooks | | medium | plugin; needs a seam for messages of the user |
+| N10 | Goal mode | N12 | medium | plugin |
 | N11 | More dangerous commands recognised | | small | base |
-| N12 | Loop guard | | small | plugin; needs seams after a call and to end a turn |
-| N13 | Undo | | medium | plugin; needs a seam before a call runs |
-| N14 | Scripts that call tools | | medium to large | plugin; needs a way to send calls through the guard |
+| N12 | Loop guard | | small | plugin |
+| N13 | Undo | | medium | plugin |
+| N14 | Scripts that call tools | | medium to large | plugin |
 | N15 | Searchable history | N01, N03 | medium | plugin, on N01 |
 | N16 | Messages between sessions and agents | N01, N04, N06 | medium | plugin, on N01 and N06 |
 | N17 | Goal checks | N10 | small | part of the N10 plugin |
-| N18 | Errors shown after an edit | | small to medium | plugin; needs a seam after a call |
+| N18 | Errors shown after an edit | | small to medium | plugin |
 | N19 | Trap tests | | medium, outside the core | a program of its own |
 | N20 | Helper models for side tasks | | small | base, with the ready reviewer as a plugin |
 

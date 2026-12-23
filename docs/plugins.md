@@ -36,31 +36,82 @@ project.
 | `tool` | A tool for every agent, also for Explore and Plan agents, which should not change files |
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
+| `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
 | `notices()` | A way to tell the main agent something later |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
 
+A tool can also call other tools while it runs, with `Job::caller`.
+
 A tool that most conversations never need should return true from `Tool::deferred`. The model then gets its schema only
 through ToolSearch, which keeps requests small.
 
+## Hooks
+
+Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left out.
+
+| Method | When | Can |
+|---|---|---|
+| `before_run` | The guard and the user agreed, and the call is about to run | Save something first, or stop the call |
+| `after_call` | A call is over, or was refused | `Then::Note` tells the model something, `Then::EndTurn` ends the turn |
+| `turn_ending` | The agent answered and would stop | Send it back to work with a text |
+
+- **Rule or hook?** A rule decides before the user is asked and must be quick. `before_run` comes after the yes and may take
+  a while. To forbid something, use a rule, so that nobody is asked in vain.
+- **Limits.** A hook gets 10 seconds, or what `time_limit` says. It is stopped where it awaits something, so put blocking work
+  on a thread with `tokio::task::spawn_blocking`.
+- **Failure.** If a hook panics or takes too long, the work goes on, and the model is told, or the record at the end of a
+  turn. If `required` returns true, a call does not run when its `before_run` failed.
+- **Sending back.** `turn_ending` can do that 5 times between two messages, or as often as `most_rounds` says. The
+  session's `max_steps` holds as well.
+- **State.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can
+  be used again.
+- A turn that a plugin ended returns `Ended::EndedBy` to the program, and waits for the user.
+
+## Tools that call tools
+
+`Job::caller` gives a tool a `Caller`, for example to run a script that makes many calls:
+
+```rust,ignore
+let Some(caller) = job.caller() else { return Output::error("This can't be called by another tool.") };
+let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
+```
+
+- Each call goes through the agent's own guard: the same rules, questions, hooks and record. A refusal comes back as an error.
+- It can call what the agent itself has, but tools that are called this way can't call others.
+- Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
+- Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+
 ## What holds for every plugin
 
-- **It can't allow anything.** Its tools are checked and asked about like any other. Its rules only refuse. This is the
+- **It can't allow anything.** Its tools are checked and asked about like any other. Its rules and hooks only refuse. This is the
   `extra` part of the spec, for which `extension_only_restricts` proves that an added rule never permits a new call.
 - **Its tools must tell the truth.** The guard only knows what `Tool::plan` reports. Report every file, command and
   address, and take paths from `Job::paths`, not from the arguments. A plugin is trusted code: nothing stops one that
   reads a file it did not report.
+- **Its words are not the user's.** Notes from hooks reach the model as notices, and never count as a yes.
 - **Its rules are quick.** They run before every call, so they should not wait for anything.
 - **Names are unique.** A session does not start if a plugin's tool has the name of another tool.
 - **Errors stop the start.** If `register` fails, so does `session::start`, since a missing rule would go unnoticed.
 
 ## Tests
 
-Test against a real session with a model that gives prepared replies, as
-[plugins/example/tests](../plugins/example/tests/example.rs) does. That also shows that the guard lets the tool work.
+[misan-testkit](../crates/testkit) runs a plugin in a real session, with a scripted model and user and the real guard:
 
-## Not there yet
+```rust,ignore
+let kit = Kit::new(|| Arc::new(Example));
+kit.file("a.txt", "one\n");
+let run = kit.run([calls(&[("CountLines", json!({"file_path": "a.txt"}))])], []).await;
+assert_eq!(run.results[0].text, "1");
+```
 
-Some planned features need more than this: a look at results after a call, or a say when the agent wants to stop.
-[NEXT_PHASE.md](../spec/NEXT_PHASE.md) lists for each feature whether it is planned as a plugin and what it waits for.
+**Every tool that acts on something needs this test.** It checks that the user is asked, that nothing in the project
+changes after a no, that the no lasts, and that a deny rule holds:
+
+```rust,ignore
+kit.asks_and_respects_no("MyTool", json!({"target": "x"})).await;
+```
+
+It sees only the project folder. If the tool acts elsewhere, check that place too. See
+[plugins/example/tests](../plugins/example/tests/example.rs).
