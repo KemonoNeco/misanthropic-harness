@@ -2,9 +2,11 @@
 mod common;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
+use misan_harness::retry::{Patient, Retries};
 use misan_harness::tools::Spec;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -88,7 +90,7 @@ fn tool() -> Spec {
     Spec::new("Read", "Reads.", json!({"type": "object", "properties": {}}))
 }
 
-async fn ask(m: &Http, messages: &[Message]) -> (Result<Reply, ModelError>, String) {
+async fn ask(m: &dyn Model, messages: &[Message]) -> (Result<Reply, ModelError>, String) {
     let mut heard = String::new();
     let tools = [tool()];
     let r = Request { system: "Be brief.", tools: &tools, messages, max_output: Some(500) };
@@ -207,10 +209,11 @@ async fn a_conversation_can_move_to_another_service() {
 async fn a_busy_service_is_tried_again_and_a_wrong_key_is_not() {
     let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
     let s = server(vec![(503, "{}".into()), (429, "{}".into()), (200, done)]).await;
-    assert!(ask(&Http::new(Api::Responses, &s.url, "x"), &[Message::User("hi".into())]).await.0.is_ok());
+    let patient = |m: Http| Patient::new(Arc::new(m), Retries { waits: vec![Duration::from_millis(1); 5], in_turn: 10 });
+    assert!(ask(&patient(Http::new(Api::Responses, &s.url, "x")), &[Message::User("hi".into())]).await.0.is_ok());
     assert_eq!(s.got.lock().unwrap().len(), 3);
     let s = server(vec![(401, "bad key sk-secret-1".into()), (200, String::new())]).await;
-    let m = Http::new(Api::Responses, &s.url, "x").key("sk-secret-1");
+    let m = patient(Http::new(Api::Responses, &s.url, "x").key("sk-secret-1"));
     let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
     assert!(!e.message.contains("sk-secret-1"), "the key must not show up in messages");
@@ -539,10 +542,14 @@ async fn openai_is_asked_for_what_only_it_takes() {
             ask(&Http::new(api, "http://api.openai.com/v1", "o3"), &hi).await.0.unwrap();
         }
         ask(&Http::new(Api::Responses, "http://api.openai.com/v1", "gpt-4.1"), &hi).await.0.unwrap();
+        for name in ["max_tokens", "max_completion_tokens"] {
+            let m = Http::new(Api::ChatCompletions, "http://api.openai.com/v1", "gpt-4.1").with(name, json!(9));
+            ask(&m, &hi).await.0.unwrap();
+        }
         return;
     }
     let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
-    let replies = [&done, CHAT_OK, &done, &done, CHAT_OK];
+    let replies = [&done, CHAT_OK, &done, CHAT_OK, CHAT_OK, &done, CHAT_OK];
     let s = server(replies.map(|r| (200, r.to_string())).into()).await;
     let proxy = s.url.trim_end_matches("/v1").to_string();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
@@ -560,9 +567,21 @@ async fn openai_is_asked_for_what_only_it_takes() {
     assert_eq!(got[1].1["max_completion_tokens"], 500);
     assert!(got[1].1.get("max_tokens").is_none());
     assert!(got[2].1.get("include").is_none(), "a model that does not reason");
-    assert!(got[3].1.get("include").is_none());
-    assert_eq!(got[4].1["max_tokens"], 500);
-    assert!(got[4].1.get("max_completion_tokens").is_none());
+    for (at, set, other) in [(3, "max_tokens", "max_completion_tokens"), (4, "max_completion_tokens", "max_tokens")] {
+        assert_eq!(got[at].1[set], 9);
+        assert!(got[at].1.get(other).is_none(), "the limit of the program takes the place of the other");
+    }
+    assert!(got[5].1.get("include").is_none());
+    assert_eq!(got[6].1["max_tokens"], 500);
+    assert!(got[6].1.get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn a_reply_saved_before_it_said_whether_the_window_was_full_can_be_read() {
+    let mut old = serde_json::to_value(Reply { text: "a".into(), ..Reply::default() }).unwrap();
+    old.as_object_mut().unwrap().remove("full").unwrap();
+    let read: Reply = serde_json::from_value(old).unwrap();
+    assert!(read.text == "a" && !read.full);
 }
 
 /// An id without the reasoning it came with is rejected by OpenAI.

@@ -27,9 +27,13 @@ pub struct Http {
     model: String,
     key: Option<String>,
     extra: serde_json::Map<String, Value>,
+    window: Option<u64>,
+    /// How long a reply may pause once it has begun.
+    stall: Duration,
 }
 
-const TRIES: u32 = 4;
+/// How long a reply may pause, unless the program says otherwise.
+pub(super) const STALL: Duration = Duration::from_secs(120);
 /// The most a service may send for one event. This keeps a broken service from filling the memory.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// The most read of the body of an error.
@@ -65,11 +69,24 @@ impl Http {
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let (address, password) = without_password(&url);
-        Http { client, api, url, address, password, model: model.into(), key: None, extra: Default::default() }
+        Http { client, api, url, address, password, model: model.into(), key: None, extra: Default::default(), window: None, stall: STALL }
     }
 
     pub fn key(mut self, key: &str) -> Http {
         self.key = Some(key.into());
+        self
+    }
+
+    /// How many tokens the model can hold, with its reply. The service does not say, and without it a conversation may
+    /// grow too long for the model before it is summed up.
+    pub fn window(mut self, tokens: u64) -> Http {
+        self.window = Some(tokens);
+        self
+    }
+
+    /// How long a reply may pause once it has begun. After that it counts as broken off. Default: 2 minutes.
+    pub fn stall(mut self, most: Duration) -> Http {
+        self.stall = most;
         self
     }
 
@@ -96,7 +113,9 @@ impl Http {
                     Api::Responses => {}
                     // Its reasoning models reject the older name.
                     Api::ChatCompletions => {
-                        if let Some(most) = b.remove("max_tokens") {
+                        let own = b.remove("max_tokens");
+                        // It rejects both names together, and the one that the program set counts.
+                        if let Some(most) = own.filter(|_| !self.extra.contains_key("max_tokens")) {
                             b.insert("max_completion_tokens".into(), most);
                         }
                     }
@@ -146,41 +165,27 @@ impl Http {
     }
 
     fn fail<T>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<T, ModelError> {
-        Err(ModelError { kind, message: self.hide_key(message.into()) })
+        Err(ModelError::new(kind, self.hide_key(message.into())))
     }
 
-    /// Sends the request, and tries again while the service is busy. Nothing has been answered yet at that point.
+    /// Sends the request once.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
-        let mut wait = Duration::from_millis(500);
-        for left in (0..TRIES).rev() {
-            let mut q = self.client.post(&self.url).json(body);
-            if let Some(k) = &self.key {
-                q = q.bearer_auth(k);
-            }
-            let (kind, message) = match q.send().await {
-                Ok(r) if r.status().is_success() => return Ok(r),
-                Ok(r) => {
-                    let status = r.status();
-                    let header = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
-                    if let Some(s) = header {
-                        wait = Duration::from_secs(std::cmp::min(s, 60));
-                    }
-                    let text = format!("{status}: {}", self.error_body(r).await);
-                    match kind(status) {
-                        k @ (ErrorKind::Auth | ErrorKind::Rejected) => return self.fail(k, text),
-                        k => (k, text),
-                    }
-                }
-                Err(e) if e.is_connect() => (ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
-                Err(e) => return self.fail(ErrorKind::Connection, e.to_string()),
-            };
-            if left == 0 {
-                return self.fail(kind, message);
-            }
-            tokio::time::sleep(wait).await;
-            wait *= 2;
+        let mut q = self.client.post(&self.url).json(body);
+        if let Some(k) = &self.key {
+            q = q.bearer_auth(k);
         }
-        unreachable!("the last try returns")
+        match q.send().await {
+            Ok(r) if r.status().is_success() => Ok(r),
+            Ok(r) => {
+                let status = r.status();
+                let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
+                let text = format!("{status}: {}", self.error_body(r).await);
+                let retry_after = wait.map(Duration::from_secs);
+                self.fail(kind(status), text).map_err(|e| ModelError { retry_after, ..e })
+            }
+            Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
+            Err(e) => self.fail(ErrorKind::Connection, e.to_string()),
+        }
     }
 }
 
@@ -216,6 +221,10 @@ impl Model for Http {
         &self.model
     }
 
+    fn window(&self) -> Option<u64> {
+        self.window
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let start = Instant::now();
@@ -225,7 +234,12 @@ impl Model for Http {
             let (mut responses, mut chat) = (responses::State::default(), chat::State::default());
             // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
             'reply: loop {
-                let bytes = match response.chunk().await {
+                // Before its first word, a model may read for long. The client's own limit holds then.
+                let limit = if first.is_some() { self.stall } else { Duration::MAX };
+                let Ok(chunk) = tokio::time::timeout(limit, response.chunk()).await else {
+                    return self.fail(ErrorKind::Connection, format!("The reply stopped coming for {} seconds.", limit.as_secs_f32()));
+                };
+                let bytes = match chunk {
                     Ok(Some(b)) => b,
                     Ok(None) => break,
                     Err(e) => return self.fail(ErrorKind::Connection, format!("The reply broke off: {e}")),
@@ -472,7 +486,7 @@ mod responses {
                 cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
                 output: u["output_tokens"].as_u64().unwrap_or(0),
             };
-            r.native = Some(Native { format: FORMAT, model: model.into(), value: Value::Array(items) });
+            r.native = Some(Native { format: FORMAT.into(), model: model.into(), value: Value::Array(items) });
             Some(r)
         }
     }
@@ -628,7 +642,7 @@ mod chat {
                 _ => stop_for(&calls),
             };
             let native = (!self.reasoning.is_empty()).then(|| Native {
-                format: FORMAT,
+                format: FORMAT.into(),
                 model: model.into(),
                 value: json!({self.field: self.reasoning}),
             });

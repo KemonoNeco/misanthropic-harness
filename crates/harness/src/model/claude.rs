@@ -1,5 +1,6 @@
 //! Claude through its own API, with Anthropic's library. Optional: the `claude` feature.
 
+use super::http::STALL;
 use super::*;
 use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam, StopDetails, StopReason};
 use anthropic::{ApiErrorKind, CallError, StreamError};
@@ -14,12 +15,19 @@ pub struct Claude {
     client: anthropic::Client,
     model: String,
     effort: Option<&'static str>,
+    window: u64,
 }
 
 impl Claude {
     /// The caller makes the client, and so decides which sign-in it uses.
     pub fn new(client: anthropic::Client, model: &str) -> Claude {
-        Claude { client, model: model.into(), effort: None }
+        Claude { client, model: model.into(), effort: None, window: 200_000 }
+    }
+
+    /// How many tokens the model can hold, with its reply. Default: 200,000.
+    pub fn window(mut self, tokens: u64) -> Claude {
+        self.window = tokens;
+        self
     }
 
     pub fn effort(mut self, level: &'static str) -> Claude {
@@ -159,12 +167,12 @@ fn kind(k: ApiErrorKind) -> ErrorKind {
 }
 
 fn failed(kind: ErrorKind, e: impl std::fmt::Display) -> ModelError {
-    ModelError { kind, message: e.to_string() }
+    ModelError::new(kind, e.to_string())
 }
 
 fn call_failed(e: CallError) -> ModelError {
     match &e {
-        CallError::Api(a) => failed(kind(a.kind()), &e),
+        CallError::Api(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
         CallError::Timeout(_) | CallError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Rejected, &e),
     }
@@ -172,7 +180,7 @@ fn call_failed(e: CallError) -> ModelError {
 
 fn stream_failed(e: StreamError) -> ModelError {
     match &e {
-        StreamError::Event(a) => failed(kind(a.kind()), &e),
+        StreamError::Event(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
         StreamError::Timeout(_) | StreamError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Service, &e),
     }
@@ -183,13 +191,18 @@ impl Model for Claude {
         &self.model
     }
 
+    fn window(&self) -> Option<u64> {
+        Some(self.window)
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
             let (body, after) = self.body(&r);
             let params: MessageCreateParams = serde_json::from_value(body).map_err(rejected)?;
-            let call = self.client.messages().create_stream(params).accumulate();
+            // The library would try again by itself, on top of whoever asked.
+            let call = self.client.messages().create_stream(params).max_retries(0).read_timeout(STALL).accumulate();
             let mut stream = call.await.map_err(call_failed)?;
             let mut first = None;
             while let Some(event) = stream.try_next().await.map_err(stream_failed)? {
@@ -234,7 +247,7 @@ impl Model for Claude {
                 message = assistant(Vec::new());
             }
             let value = json!({"after": after, "message": message});
-            let native = Some(Native { format: FORMAT, model: self.model.clone(), value });
+            let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
             Ok(Reply { text, calls, stop, usage, first, native, full })
         })
     }

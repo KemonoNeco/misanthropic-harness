@@ -1,13 +1,14 @@
-use super::background::{unfinished, Background, Folder};
+use super::background::{unfinished, Background, Said, Sink, Stream};
 use super::jobs::{Jobs, Notices};
 use super::*;
+use crate::settings::Settings;
 use process_wrap::tokio::*;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::time::Instant;
 
 const DEFAULT_MS: u64 = 120_000;
 /// Bytes kept from the start of a command's output, and as many from its end.
@@ -32,6 +33,8 @@ struct Args {
     description: Option<String>,
     #[serde(default)]
     run_in_background: bool,
+    #[serde(default)]
+    stop_at_timeout: bool,
     /// Claude Code's models can send this. There is no sandbox here, and the guard decides in any case.
     #[serde(default, rename = "dangerouslyDisableSandbox")]
     _no_sandbox: serde::de::IgnoredAny,
@@ -74,10 +77,12 @@ impl Program {
         Some(Program { path: find_bash()?, is_bash: true })
     }
 
-    /// Starts a command with nothing to read from, and pipes for what it writes.
-    pub(super) fn start(&self, command: &str, project: &Path) -> Result<Process, String> {
-        let project = crate::settings::native(project);
+    /// Starts a command with nothing to read from, and pipes for what it writes. It gets no keys, unless the user passes
+    /// them on.
+    pub(super) fn start(&self, command: &str, settings: &Settings) -> Result<Process, String> {
+        let project = crate::settings::native(settings.project());
         let mut wrap = CommandWrap::with_new(&self.path, |c| {
+            settings.env.strip(c, &crate::effects::programs(command));
             if self.is_bash && cfg!(windows) {
                 // Git Bash changes backslashes, quotes and line ends in its arguments, but not in its environment.
                 // The variable is put into the text and removed before the command runs.
@@ -230,12 +235,16 @@ impl Shell {
     }
 
     /// Adds `run_in_background`. Only for the main agent, since only that one hears notices.
-    pub fn in_background(mut self, jobs: Arc<Jobs>, notices: Notices, folder: Folder) -> Shell {
+    pub fn in_background(mut self, jobs: Arc<Jobs>, notices: Notices) -> Shell {
         self.spec.schema["properties"]["run_in_background"] = json!({
             "type": "boolean",
             "description": "Go on at once, without a time limit. Output goes to a file, and a notice tells when it ends"
         });
-        self.background = Some(Background::new(jobs, notices, folder));
+        self.spec.schema["properties"]["stop_at_timeout"] = json!({
+            "type": "boolean",
+            "description": "Stop the command at its timeout. Otherwise it goes on in the background then"
+        });
+        self.background = Some(Background::new(jobs, notices));
         self
     }
 }
@@ -260,7 +269,8 @@ impl Ends {
         self.dropped += over;
     }
 
-    fn text(mut self) -> String {
+    /// `rest` says where what is missing can be found.
+    fn text(mut self, rest: &str) -> String {
         let tail = self.end.make_contiguous();
         if self.dropped == 0 {
             self.start.extend_from_slice(tail);
@@ -271,38 +281,45 @@ impl Ends {
         let inside = tail.iter().take(3).take_while(|b| (0x80..0xc0).contains(*b)).count();
         let dropped = self.dropped + (self.start.len() - start.len()) + inside;
         let (a, b) = (String::from_utf8_lossy(start), String::from_utf8_lossy(&tail[inside..]));
-        format!("{a}\n[{dropped} bytes left out]\n{b}")
+        format!("{a}\n[{dropped} bytes left out here. {rest}]\n{b}")
     }
 }
 
-/// A stream that is being read. What came so far can be taken at any time.
-struct Reading {
-    task: tokio::task::JoinHandle<()>,
-    ends: Arc<Mutex<Ends>>,
+/// What a command wrote so far: the start and end of each stream for the model, and all of it in the sink.
+struct Heard {
+    said: Said,
+    sink: Sink,
+    out: Ends,
+    err: Ends,
 }
 
-impl Reading {
-    fn of(from: Option<impl AsyncRead + Unpin + Send + 'static>) -> Reading {
-        let ends: Arc<Mutex<Ends>> = Arc::default();
-        let to = ends.clone();
-        let task = tokio::spawn(async move {
-            let Some(mut from) = from else { return };
-            let mut buf = vec![0; 16 * 1024];
-            while let Ok(n @ 1..) = from.read(&mut buf).await {
-                to.lock().unwrap_or_else(PoisonError::into_inner).add(&buf[..n]);
-            }
-        });
-        Reading { task, ends }
+impl Heard {
+    /// Takes in a piece. This must not be cancelled: a write that is broken off loses the output file.
+    async fn add(&mut self, (from, text): (Stream, String)) {
+        let ends = if matches!(from, Stream::Out) { &mut self.out } else { &mut self.err };
+        ends.add(text.as_bytes());
+        self.sink.add(text).await;
     }
 
-    /// The text, and whether something still held the stream open when the patience ran out.
-    async fn text(mut self, patience: Duration) -> (String, bool) {
-        let held = tokio::time::timeout(patience, &mut self.task).await.is_err();
-        self.task.abort();
-        let ends = std::mem::take(&mut *self.ends.lock().unwrap_or_else(PoisonError::into_inner));
-        (ends.text(), held)
+    fn text(&mut self) -> String {
+        let rest = self.sink.whole();
+        let mut text = std::mem::take(&mut self.out).text(&rest);
+        let errors = std::mem::take(&mut self.err).text(&rest);
+        if !errors.is_empty() {
+            end_line(&mut text);
+        }
+        text + &errors
     }
 }
+
+fn end_line(text: &mut String) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+}
+
+/// How long a stream may stay open after the command ended or was stopped.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 impl Tool for Shell {
     fn spec(&self) -> &Spec {
@@ -333,65 +350,78 @@ impl Tool for Shell {
         let (program, background) = (self.program.clone(), self.background.clone());
         Box::pin(async move {
             let Ok(a) = args::<Args>("shell", job.input()) else { return Output::error("Wrong arguments.") };
-            let project = job.settings().project();
-            if let Some(b) = background.filter(|_| a.run_in_background) {
-                let what = a.description.as_deref().unwrap_or(&a.command);
-                return b.run(&program, &a.command, what, project).await;
+            let what = a.description.as_deref().unwrap_or(&a.command);
+            if let Some(b) = background.as_ref().filter(|_| a.run_in_background) {
+                return b.clone().run(&program, &a.command, what, &job).await;
             }
             let ms = a.timeout.unwrap_or(DEFAULT_MS);
-            let mut process = match program.start(&a.command, project) {
+            let mut process = match program.start(&a.command, job.settings()) {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };
-            let child = &mut process.0;
-            let out = Reading::of(child.stdout().take());
-            let err = Reading::of(child.stderr().take());
-            let ended = tokio::time::timeout(Duration::from_millis(ms), exit(child.as_mut())).await;
-            if ended.is_err() {
-                kill(child.as_mut());
-                let _ = tokio::time::timeout(Duration::from_secs(5), exit(child.as_mut())).await;
-            }
-            let (mut text, mut held) = (String::new(), false);
-            for part in [out, err] {
-                // On Unix a program left running holds the pipe, as may one that escaped the kill.
-                let (t, open) = part.text(Duration::from_secs(5)).await;
-                held |= open;
-                if !text.is_empty() && !text.ends_with('\n') && !t.is_empty() {
-                    text.push('\n');
+            let said = Said::by(&mut process, &job.settings().env.hidden);
+            let sink = Sink::new(job.outputs());
+            let mut heard = Heard { said, sink, out: Ends::default(), err: Ends::default() };
+            let (until, mut open) = (Instant::now() + Duration::from_millis(ms), true);
+            let ended = loop {
+                // Only the wait for a piece is in here, since what else happens first cancels it.
+                let piece = tokio::select! {
+                    piece = heard.said.next(), if open => piece,
+                    status = exit(process.0.as_mut()) => break Some(status),
+                    () = tokio::time::sleep_until(until) => break None,
+                };
+                open = piece.is_some();
+                if let Some(piece) = piece {
+                    heard.add(piece).await;
                 }
-                text += &t;
+            };
+            if let (None, Some(b)) = (&ended, background.filter(|_| !a.stop_at_timeout)) {
+                let waits = match heard.sink.asks() {
+                    true => " Its last words look like a question. It can't be answered here, so stop the task if it waits for that.",
+                    false => "",
+                };
+                let so_far = heard.text();
+                let Heard { said, sink, .. } = heard;
+                let (id, path) = b.take_over(what, process, said, sink).await;
+                let so_far = if so_far.is_empty() { "Nothing yet.".into() } else { so_far };
+                let text = format!(
+                    "The command still runs after {ms} ms, so it goes on in the background as task {id}. It was not started \
+                     again. Its output goes to {path}. A notice will tell when it ends, so don't wait for it.{waits}\n\
+                     Its output so far:\n{so_far}"
+                );
+                return Output { started: vec![id], ..Output::ok(text) };
             }
+            if ended.is_none() {
+                kill(process.0.as_mut());
+                let _ = tokio::time::timeout(PATIENCE, exit(process.0.as_mut())).await;
+            }
+            // On Unix a program left running holds the pipe, as may one that escaped the kill.
+            let patience = tokio::time::sleep(PATIENCE);
+            tokio::pin!(patience);
+            while open {
+                // The time is looked at first, so that a program that never pauses can't put it off.
+                let piece = tokio::select! {
+                    biased;
+                    () = &mut patience => break,
+                    piece = heard.said.next() => piece,
+                };
+                open = piece.is_some();
+                if let Some(piece) = piece {
+                    heard.add(piece).await;
+                }
+            }
+            let mut text = heard.text();
             clear(process.0.as_mut()).await;
-            if held {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
+            if open {
+                end_line(&mut text);
                 text += "[Something the command started kept the output open. This is what came until now.]";
             }
             match ended {
-                Ok(Ok(s)) if s.success() => Output::ok(if text.is_empty() { "[No output]".into() } else { text }),
-                Ok(Ok(s)) => Output::error(format!("Exit code {}\n{text}", exit_code(s))),
-                Ok(Err(e)) => Output::error(format!("Lost track of the command: {e}.\n{text}")),
-                Err(_) => Output::error(format!("Stopped after {ms} ms.\n{text}")),
+                Some(Ok(s)) if s.success() => Output::ok(if text.is_empty() { "[No output]".into() } else { text }),
+                Some(Ok(s)) => Output::error(format!("Exit code {}\n{text}", exit_code(s))),
+                Some(Err(e)) => Output::error(format!("Lost track of the command: {e}.\n{text}")),
+                None => Output::error(format!("Stopped after {ms} ms.\n{text}")),
             }
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tokio::io::AsyncWriteExt;
-
-    #[tokio::test(start_paused = true)]
-    async fn what_came_is_kept_when_a_stream_stays_open() {
-        let (mut to, from) = tokio::io::duplex(64);
-        to.write_all(b"said").await.unwrap();
-        let reading = Reading::of(Some(from));
-        assert_eq!(reading.text(Duration::from_secs(5)).await, ("said".to_string(), true));
-        let (mut to, from) = tokio::io::duplex(64);
-        to.write_all(b"all").await.unwrap();
-        drop(to);
-        assert_eq!(Reading::of(Some(from)).text(Duration::from_secs(5)).await, ("all".to_string(), false));
     }
 }

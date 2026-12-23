@@ -441,3 +441,38 @@ async fn a_background_command_ends_though_it_left_something_running() {
     let n = s.news_until("exit code 0").await;
     assert!(n.contains("seen"), "{n}");
 }
+
+/// The lines of the output file that a text names.
+fn lines_of_the_file_in(text: &str) -> Vec<u32> {
+    let file = text.split_whitespace().find(|w| w.contains(".txt")).unwrap().trim_end_matches('.');
+    std::fs::read_to_string(file).unwrap().lines().map(|l| l.parse().unwrap()).collect()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_file_of_a_long_output_holds_every_byte() {
+    let mut s = allowed().await;
+    for _ in 0..10 {
+        let r = s.call("Bash", json!({"command": "seq 1 100000"})).await;
+        let lines = lines_of_the_file_in(&r.text);
+        assert!(lines.iter().copied().eq(1..=100_000), "{} lines", lines.len());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_that_goes_on_after_its_timeout_keeps_all_its_lines() {
+    let mut s = allowed().await;
+    // It prints without pause when the time is up.
+    let command = "i=0; end=$((SECONDS+2)); while [ $SECONDS -lt $end ]; do seq $((i+1)) $((i+1000)); i=$((i+1000)); \
+                   done; echo $i > last";
+    for _ in 0..3 {
+        let r = s.call("Bash", json!({"command": command, "timeout": 300})).await;
+        assert!(r.text.contains("goes on in the background"), "{}", r.text);
+        s.news_until("ended with exit code 0").await;
+        let last: u32 = std::fs::read_to_string(s.root.join("last")).unwrap().trim().parse().unwrap();
+        let file = r.text.split("Its output goes to ").nth(1).unwrap();
+        let lines = lines_of_the_file_in(file);
+        assert!(lines.iter().copied().eq(1..=last), "{} of {last} lines", lines.len());
+    }
+}

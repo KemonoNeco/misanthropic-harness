@@ -6,28 +6,31 @@ pub mod http;
 
 use crate::tools::{Image, Spec};
 use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
 use std::time::Duration;
 
 /// One tool call by the model. `input` is an object, or a string holding what was sent if that was not valid JSON.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ToolResult {
     pub id: String,
     pub text: String,
     pub error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Message {
     User(String),
     Assistant(Reply),
@@ -37,7 +40,7 @@ pub enum Message {
     Note(String),
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub enum Stop {
     #[default]
     Done,
@@ -47,7 +50,7 @@ pub enum Stop {
 }
 
 /// `input` counts all input tokens, and `cached` the part of them that was read from a cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Usage {
     pub input: u64,
     pub cached: u64,
@@ -56,14 +59,14 @@ pub struct Usage {
 
 /// The reply as the service sent it. It goes back to the same model, which may need parts that the internal format has
 /// no place for, such as its reasoning. Any other model gets the text and calls.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Native {
-    pub format: &'static str,
+    pub format: Cow<'static, str>,
     pub model: String,
     pub value: Value,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Reply {
     pub text: String,
     pub calls: Vec<ToolCall>,
@@ -73,9 +76,11 @@ pub struct Reply {
     pub first: Option<Duration>,
     pub native: Option<Native>,
     /// It stopped with `MaxTokens` since the model can't hold more of this conversation.
+    #[serde(default)]
     pub full: bool,
 }
 
+#[derive(Clone, Copy)]
 pub struct Request<'a> {
     pub system: &'a str,
     pub tools: &'a [Spec],
@@ -98,6 +103,19 @@ pub enum ErrorKind {
 pub struct ModelError {
     pub kind: ErrorKind,
     pub message: String,
+    /// How long the service asked to be left alone.
+    pub retry_after: Option<Duration>,
+}
+
+impl ModelError {
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> ModelError {
+        ModelError { kind, message: message.into(), retry_after: None }
+    }
+
+    /// Whether the same request may succeed later. What the service rejects for good stays rejected.
+    pub fn may_pass(&self) -> bool {
+        matches!(self.kind, ErrorKind::RateLimit | ErrorKind::Connection | ErrorKind::Service)
+    }
 }
 
 impl std::fmt::Display for ModelError {
@@ -111,8 +129,15 @@ impl std::error::Error for ModelError {}
 /// Gets the text of a reply piece by piece as it arrives.
 pub type Heard<'a> = dyn FnMut(&str) + Send + 'a;
 
+/// A connection to a model. It asks once: whoever uses it decides whether to ask again, see [`retry`](crate::retry).
 pub trait Model: Send + Sync {
     fn name(&self) -> &str;
+
+    /// How many tokens the model can hold, with its reply. `None` if that is not known.
+    fn window(&self) -> Option<u64> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
 }
 

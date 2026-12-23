@@ -1,0 +1,114 @@
+//! Asks a model again when a reply breaks off or the service is busy.
+
+use crate::model::{Heard, Model, ModelError, Reply, Request};
+use futures::future::BoxFuture;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A service that wants more time than this is not waited for: the user should hear of it instead.
+const LONGEST: Duration = Duration::from_secs(300);
+
+/// When to ask again. Only what may pass is tried again, such as a lost connection, not a wrong key.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Retries {
+    /// How long to wait before each new try, unless the service says how long. There are as many as this without any text
+    /// in between.
+    pub waits: Vec<Duration>,
+    /// New tries in one turn, also if each brought some text before it broke off.
+    pub in_turn: u32,
+}
+
+impl Default for Retries {
+    fn default() -> Retries {
+        Retries { waits: [2, 4, 8, 16, 30].map(Duration::from_secs).into(), in_turn: 10 }
+    }
+}
+
+impl Retries {
+    pub fn none() -> Retries {
+        Retries { waits: vec![], in_turn: 0 }
+    }
+}
+
+/// What was tried so far in a turn.
+#[derive(Default)]
+pub(crate) struct Tries {
+    in_turn: u32,
+    /// In a row, without any text.
+    empty: usize,
+}
+
+impl Tries {
+    /// How long to wait before asking again. Nothing if that is of no use.
+    fn wait(&mut self, plan: &Retries, e: &ModelError, some_text: bool) -> Option<Duration> {
+        if some_text {
+            self.empty = 0;
+        }
+        if !e.may_pass() || self.in_turn >= plan.in_turn {
+            return None;
+        }
+        let wait = e.retry_after.unwrap_or(*plan.waits.get(self.empty)?);
+        self.in_turn += 1;
+        self.empty += 1;
+        (wait <= LONGEST).then_some(wait)
+    }
+}
+
+/// Told of each try: what came of it, how long it took, and how long the wait is until the next one, if there is one.
+pub(crate) type Each<'a> = dyn FnMut(&Result<Reply, ModelError>, Duration, Option<Duration>) + Send + 'a;
+
+/// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once.
+pub(crate) async fn ask(
+    model: &dyn Model,
+    r: Request<'_>,
+    plan: &Retries,
+    tries: &mut Tries,
+    heard: &mut Heard<'_>,
+    each: &mut Each<'_>,
+) -> Result<Reply, ModelError> {
+    loop {
+        let (start, mut some_text) = (Instant::now(), false);
+        let mut hear = |t: &str| {
+            some_text |= !t.is_empty();
+            heard(t);
+        };
+        let result = model.reply(r, &mut hear).await;
+        let wait = result.as_ref().err().and_then(|e| tries.wait(plan, e, some_text));
+        each(&result, start.elapsed(), wait);
+        match wait {
+            Some(wait) => tokio::time::sleep(wait).await,
+            None => {
+                tries.empty = 0;
+                return result;
+            }
+        }
+    }
+}
+
+/// A model that is asked again by itself. For use outside an agent, which does this on its own. The listener may hear
+/// the start of a reply more than once.
+pub struct Patient {
+    model: Arc<dyn Model>,
+    plan: Retries,
+}
+
+impl Patient {
+    pub fn new(model: Arc<dyn Model>, plan: Retries) -> Patient {
+        Patient { model, plan }
+    }
+}
+
+impl Model for Patient {
+    fn name(&self) -> &str {
+        self.model.name()
+    }
+    fn window(&self) -> Option<u64> {
+        self.model.window()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async move {
+            let mut tries = Tries::default();
+            ask(self.model.as_ref(), r, &self.plan, &mut tries, &mut |t: &str| heard(t), &mut |_, _, _| {}).await
+        })
+    }
+}

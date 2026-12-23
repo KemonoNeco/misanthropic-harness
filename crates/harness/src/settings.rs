@@ -1,10 +1,12 @@
 //! The user's own rules, and which files need care.
 
 use crate::effects;
+use crate::env::Env;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use misan_gate::XEffect;
 use std::rc::Rc;
 
 /// A rule such as `Bash`, `Bash(git status *)`, `Read(secret/**)`, `Edit(docs/**)`, `WebFetch(domain:example.com)`,
@@ -102,6 +104,11 @@ pub struct Settings {
     allow: Vec<Rule>,
     ask: Vec<Rule>,
     deny: Vec<Rule>,
+    /// Which keys the programs that the harness starts may have.
+    pub(crate) env: Env,
+    /// Files and folders that say what the agent may do, and those with standing instructions for it.
+    guarding: Vec<PathBuf>,
+    standing: Vec<PathBuf>,
 }
 
 const PROTECTED: &[&str] = &[
@@ -205,7 +212,113 @@ impl Settings {
     /// `project` must exist. Files inside it may be changed without asking, except protected ones.
     pub fn new(project: &Path) -> io::Result<Settings> {
         let home = std::env::home_dir().and_then(|h| h.canonicalize().ok());
-        Ok(Settings { project: project.canonicalize()?, home, allow: vec![], ask: vec![], deny: vec![] })
+        let project = project.canonicalize()?;
+        let (env, guarding, standing) = (Env::new(), vec![], vec![]);
+        let mut s = Settings { project, home, allow: vec![], ask: vec![], deny: vec![], env, guarding, standing };
+        // Where programs with hooks like ours keep them.
+        for folder in [Some(&s.project), s.home.as_ref()].into_iter().flatten().cloned().collect::<Vec<_>>() {
+            for name in ["settings.json", "settings.local.json"] {
+                s.guard(&folder.join(".claude").join(name));
+            }
+        }
+        Ok(s)
+    }
+
+    /// Passes a variable on to all programs that the harness starts, though it holds a key or password. Take the names
+    /// only from the user, never from a project.
+    pub fn pass_env(mut self, name: &str) -> Settings {
+        self.env.pass(None, name);
+        self
+    }
+
+    /// The same for commands that run this program, such as `GH_TOKEN` for `gh`. The rest of the command gets it too.
+    pub fn pass_env_to(mut self, program: &str, name: &str) -> Settings {
+        self.env.pass(Some(program), name);
+        self
+    }
+
+    /// The variables with keys and passwords that commands don't get.
+    pub fn left_out(&self) -> Vec<String> {
+        self.env.left_out(&[])
+    }
+
+    /// Hides a key that is not among the variables of this program, such as one that came from a file.
+    pub fn hide_key(&self, name: &str, value: &str) {
+        self.env.hidden.add(name, value);
+    }
+
+    /// Marks a file or folder that says what the agent may do, such as the settings of hooks. The user is always asked
+    /// before an agent changes it.
+    pub fn guard(&mut self, path: &Path) {
+        self.guarding.push(end_of(path));
+    }
+
+    /// The same for one that holds standing instructions for the agent.
+    pub fn guard_instructions(&mut self, path: &Path) {
+        self.standing.push(end_of(path));
+    }
+
+    /// What a change to this file means for the agent itself. With `holds`, a folder also counts for what is in it.
+    fn on_agent(&self, path: &Path, holds: bool) -> Option<XEffect> {
+        let within = |all: &[PathBuf]| {
+            let path = fold(&display(path));
+            all.iter().any(|p| {
+                let p = fold(&display(p));
+                Path::new(&path).starts_with(&p) || (holds && Path::new(&p).starts_with(&path))
+            })
+        };
+        if within(&self.guarding) {
+            Some(XEffect::WeakenOwnGuard)
+        } else if within(&self.standing) {
+            Some(XEffect::StandingRule)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
+        paths.both().filter_map(|p| self.on_agent(p, false)).collect()
+    }
+
+    /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
+    /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
+    pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
+        let (files, moved) = effects::changed_files(command);
+        if files.is_empty() {
+            return vec![];
+        }
+        // Which shell runs it is not known, so a `*` may also stand for names with a dot.
+        let (bases, too_many) = self.starts_from(&effects::goes_to(command), true);
+        // What is too much to look at counts as a change.
+        let mut found: Vec<_> = too_many.map(|_| XEffect::WeakenOwnGuard).into_iter().collect();
+        let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
+        let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
+        // No guarded file lies above or below a folder that is far from them.
+        let near = |t: &String| self.on_agent(Path::new(t), true).is_some();
+        let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
+        for file in &files {
+            let holds = moved.contains(file);
+            let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
+            let below = plain_below(&text);
+            for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
+                let below = below.as_ref().filter(|(first, _)| start.has_no(first));
+                if below.is_some() && far[i] {
+                    continue;
+                }
+                let cost = if below.is_some() { 1 } else { ON_DISK };
+                if i > 0 && left < cost {
+                    found.push(XEffect::WeakenOwnGuard);
+                    return found;
+                }
+                left -= if i > 0 { cost } else { 0 };
+                let texts = match below {
+                    Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
+                    None => self.leads(start.folder, &text, &mut folders),
+                };
+                found.extend(texts.iter().filter_map(|t| self.on_agent(Path::new(t), holds)));
+            }
+        }
+        found
     }
 
     /// `follow` is for rules that restrict: those also hold where a link leads, and `x *` also holds for `x` alone.
@@ -302,6 +415,11 @@ impl Settings {
             }
         };
         let mut to = Settings { project: project.into(), ..self.clone() };
+        // A worktree has its own copy of each file of the project.
+        for list in [&mut to.guarding, &mut to.standing] {
+            let there: Vec<_> = list.iter().filter_map(|p| Some(project.join(p.strip_prefix(&self.project).ok()?))).collect();
+            list.extend(there);
+        }
         let again = |rules: &[Rule], follow| rules.iter().map(|r| to.rule(&r.text, follow)).collect::<Result<Vec<_>, _>>();
         let (allow, ask, deny) = (again(&self.allow, false)?, again(&self.ask, true)?, again(&self.deny, true)?);
         to.allow = allow;
@@ -962,4 +1080,9 @@ fn follow(plain: &Path) -> Result<PathBuf, String> {
             },
         }
     }
+}
+
+/// Where a path leads, also if its end is not there yet.
+fn end_of(path: &Path) -> PathBuf {
+    follow(path).unwrap_or_else(|_| path.into())
 }

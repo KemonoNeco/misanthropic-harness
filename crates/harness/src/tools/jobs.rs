@@ -59,6 +59,16 @@ impl Jobs {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// The number that the next task gets.
+    pub(crate) fn next(&self) -> u64 {
+        self.next.load(Ordering::Relaxed)
+    }
+
+    /// Goes on counting from here, so that no number of an earlier run is used again.
+    pub(crate) fn count_from(&self, next: u64) {
+        self.next.fetch_max(next, Ordering::Relaxed);
+    }
+
     /// Starts work under a number from [`Jobs::number`]. Stopping it drops `work`, so that must clean up on drop.
     pub fn start(&self, id: u64, what: String, work: impl Future<Output = ()> + Send + 'static) {
         // On the list first, since a task may end before `spawn` returns: a quick one, or any when the program ends.

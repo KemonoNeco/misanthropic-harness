@@ -1,18 +1,26 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
+use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
+use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
-use crate::model::{end_mark, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
-use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then};
+use crate::model::{stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then, Told, CARRIED_BYTES};
 use crate::record::{ms, Entry, Recorder};
+use crate::retry::{self, Retries, Tries};
+use crate::layers::{self, Source};
+use crate::steer::{Address, Steer, Word};
+use crate::store::{self, Line, Old, Saver, States};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
-use crate::tools::{cut, Spec, Tool};
+use crate::tools::{cut, todo, Spec, Tool};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::io;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::sync::oneshot;
 
@@ -24,31 +32,68 @@ pub struct Options {
     pub max_output: Option<u32>,
     /// Replies per turn, as a stop for a model that loops.
     pub max_steps: u32,
-    /// Sums up the conversation before a request of about this many tokens. Set it below what the model can hold, with
-    /// room for its reply. Without it, that only happens when the service rejects a conversation with large results.
+    /// Sums up the conversation before a request of about this many tokens. Unset, that follows from what the
+    /// [model](Model::window) can hold: an eighth of it stays free, and it is never more than 256,000. `u64::MAX` waits
+    /// until the service rejects the conversation as too long.
     pub compact_at: Option<u64>,
+    /// How often to ask again when a reply breaks off or the service is busy.
+    pub retries: Retries,
+    /// Hears of what happens between the lines, such as a reply that starts over.
+    pub events: Option<Listener>,
+}
+
+/// Something that a program may want to show.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    /// The reply broke off, or none came. The text of it that was heard so far is void: the model is asked again after
+    /// this wait.
+    Restarted { why: String, wait: Duration },
+    /// The conversation was summed up to make room. Without a summary, no model could make one, and the agent goes on
+    /// with a note about its newest steps.
+    Compacted { summary: bool },
+    /// The session could not be saved. It goes on, and what is missing is saved once that works again.
+    NotSaved { why: String },
+    /// A plugin kept back a message that waited when [`Agent::say`] was called. The model never gets it and it is not saved.
+    /// `say` goes on with the rest, so this is the only way to hear of it. Elsewhere the turn ends with [`Ended::EndedBy`].
+    KeptBack { plugin: String, why: String },
+}
+
+/// Gets the events of an agent. It is called while the agent works, so it has to be quick.
+#[derive(Clone)]
+pub struct Listener(Arc<dyn Fn(&Event) + Send + Sync>);
+
+impl Listener {
+    pub fn new(to: impl Fn(&Event) + Send + Sync + 'static) -> Listener {
+        Listener(Arc::new(to))
+    }
+}
+
+impl std::fmt::Debug for Listener {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Listener")
+    }
+}
+
+/// A model that sums up long conversations instead of the session's own.
+#[derive(Clone)]
+pub struct Summaries {
+    pub model: Arc<dyn Model>,
+    /// Lets the session's model do it when this one fails. Leave it off if the text of the conversation must not reach
+    /// that model. The agent then goes on with a note that no model wrote.
+    pub fall_back: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { system: String::new(), max_output: None, max_steps: 200, compact_at: None }
+        Options { system: String::new(), max_output: None, max_steps: 200, compact_at: None, retries: Retries::default(), events: None }
     }
 }
 
-const SUM_UP: &str = "Sum up this conversation so that you can go on with the work from the summary alone. Include what I \
-    asked for and any limits I set, what was done and decided and why, files with full paths, errors and how they were \
-    solved, and the exact next step. Answer with the summary only, and call no tools.";
-/// Bytes of the user's own messages that stay after summing up, and how many messages.
-const USER_WORDS: usize = 40_000;
-const USER_MESSAGES: usize = 200;
 /// Bytes of notices that the model is told at once.
 const NEWS: usize = 100_000;
-/// What a result is cut to when the service does not take the conversation.
-const LARGE: usize = 2_000;
-/// For guessing the size of text that no service has counted yet.
-const BYTES_PER_TOKEN: usize = 3;
-/// What a picture counts as.
-const PICTURE_BYTES: usize = 1_500 * BYTES_PER_TOKEN;
+const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
+/// What a hook's remark says that it is about.
+const MESSAGE: &str = "about the last message";
 const INTERRUPTED: &str = "The call was interrupted. It may have done part of its work.";
 
 /// The model of a session. Sub-agents and other helpers look here when they start.
@@ -65,11 +110,15 @@ pub enum Ended {
     /// The reply reached its longest length. Calls in it were not run.
     CutOff,
     StepLimit,
-    /// A plugin ended the turn after a call. The model hears of it with the next request.
+    /// The turn was stopped with [`Steer::stop`].
+    Stopped,
+    /// A plugin ended the turn after a call, or the loop guard did. The model hears of it with the next request. After a
+    /// message by the user it means that the message was kept back.
     EndedBy { plugin: String, why: String },
 }
 
 /// Something about a reply that the model can't see in the conversation.
+#[derive(Clone, Deserialize, Serialize)]
 struct Halted {
     /// What the model is told.
     text: String,
@@ -157,6 +206,14 @@ struct Over {
     inner: bool,
 }
 
+/// Whether a service seems to say that a request was too long for its model. Each has its own words for it.
+fn says_too_long(message: &str) -> bool {
+    let m = message.to_lowercase();
+    let is = |words: &[&str]| words.iter().all(|w| m.contains(w));
+    [&["too long"][..], &["too large"], &["too many"], &["context", "length"], &["context", "exceed"], &["context", "size"],
+        &["context", "window"], &["maximum", "tokens"], &["exceeds", "tokens"], &["reduce", "length"]].into_iter().any(is)
+}
+
 /// Decides about a call. It borrows only what that needs, so that calls at work can be noted meanwhile.
 async fn clear(
     guard: &mut Guard,
@@ -175,6 +232,11 @@ async fn clear(
     }
 }
 
+/// Whether this is what a hook had to say about a message.
+fn about_message(remark: &str) -> bool {
+    remark.lines().next().is_some_and(|l| l.ends_with(&format!("{MESSAGE}:")))
+}
+
 /// Cuts a text in the middle if it is longer than `most`, and says so.
 pub(crate) fn shorten(text: &str, most: usize) -> String {
     if text.len() <= most {
@@ -182,49 +244,6 @@ pub(crate) fn shorten(text: &str, most: usize) -> String {
     }
     let (start, end) = (cut(text, most / 2), &text[text.ceil_char_boundary(text.len() - most / 2)..]);
     format!("{start}\n[{} bytes were left out here]\n{end}", text.len() - start.len() - end.len())
-}
-
-/// The user's messages, oldest first. The longest are cut if there is too little room, so that none hides another.
-fn in_short(words: &[String]) -> String {
-    let older = words.len().saturating_sub(USER_MESSAGES);
-    let words = &words[older..];
-    let mut sizes: Vec<_> = words.iter().map(String::len).collect();
-    sizes.sort();
-    // What one message may take: an equal share, and what shorter ones leave of theirs.
-    let (mut most, mut room) = (USER_WORDS, USER_WORDS);
-    for (i, size) in sizes.iter().enumerate() {
-        most = room / (sizes.len() - i);
-        if *size > most {
-            break;
-        }
-        room -= size;
-    }
-    let left_out = (older > 0).then(|| format!("[{older} older messages were left out]"));
-    let all: Vec<_> = left_out.into_iter().chain(words.iter().map(|w| shorten(w, most))).collect();
-    all.join("\n---\n")
-}
-
-/// Leaves out pictures, and if `short` most of each long result. A summary can do without them.
-fn lighten(m: &mut Message, short: bool) {
-    let Message::Results(all) = m else { return };
-    for r in all {
-        if !std::mem::take(&mut r.images).is_empty() {
-            r.text.push_str("\n[Its pictures were left out]");
-        }
-        if short {
-            r.text = shorten(&r.text, LARGE);
-        }
-    }
-}
-
-/// About how much room a message takes. A reply whose tokens were counted is part of that count.
-fn bytes(m: &Message) -> usize {
-    match m {
-        Message::User(t) | Message::Note(t) => t.len(),
-        Message::Assistant(r) if r.usage.input > 0 => 0,
-        Message::Assistant(r) => r.text.len() + r.calls.iter().map(|c| c.input.to_string().len()).sum::<usize>(),
-        Message::Results(all) => all.iter().map(|r| r.text.len() + r.images.len() * PICTURE_BYTES).sum(),
-    }
 }
 
 pub struct Agent {
@@ -269,7 +288,51 @@ pub struct Agent {
     ended_by: Option<(String, String)>,
     /// How often each hook sent the agent back since the last message to it.
     rounds: HashMap<usize, u32>,
+    /// What was tried again in this turn.
+    tries: Tries,
+    /// Exact details of the conversation so far, from before the last summary.
+    facts: Facts,
+    /// The last summary failed. If the next one does too, the agent goes on without.
+    no_summary: bool,
+    summaries: Option<Summaries>,
+    /// What the model hears first in the next turn, though it is no reason to start one.
+    first: Vec<String>,
+    /// The files that the system prompt was made from.
+    sources: Vec<Source>,
+    /// Messages from outside the turn.
+    steer: Steer,
+    /// A message that the hooks have not decided on. It stays here if the turn is dropped meanwhile.
+    unheard: Option<String>,
+    /// Calls of the last reply were skipped for a new message.
+    skipped: bool,
+    /// Where the agent is saved, and what of it is not yet.
+    keep: Option<Keep>,
+    unsaved: Vec<Line>,
+    /// Saving failed the last time.
+    behind: bool,
     pub options: Options,
+}
+
+/// Where an agent is saved.
+pub(crate) struct Keep {
+    pub saver: Arc<Saver>,
+    /// What the session wants saved besides the agent. It is told whether the model has yet to hear what `first` holds.
+    pub more: Arc<dyn Fn(bool) -> States + Send + Sync>,
+}
+
+/// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
+#[derive(Default, Deserialize, Serialize)]
+struct Rest {
+    replies: u64,
+    tokens: u64,
+    counted: usize,
+    kept: (u64, usize),
+    next_try: u64,
+    summed: bool,
+    halted: Option<Halted>,
+    told: Vec<Halted>,
+    /// The tools that it loaded, in order.
+    loaded: Vec<String>,
 }
 
 impl Agent {
@@ -281,12 +344,14 @@ impl Agent {
         options: Options,
     ) -> Agent {
         let specs = tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().clone()).collect();
+        let record: Arc<Recorder> = record.into();
+        record.hides(guard.hidden());
         Agent {
             model,
             tools,
             specs,
             guard,
-            record: record.into(),
+            record,
             session: None,
             name: None,
             messages: vec![],
@@ -306,6 +371,18 @@ impl Agent {
             over: vec![],
             ended_by: None,
             rounds: HashMap::new(),
+            tries: Tries::default(),
+            facts: Facts::default(),
+            no_summary: false,
+            summaries: None,
+            first: vec![],
+            sources: vec![],
+            steer: Steer::default(),
+            unheard: None,
+            skipped: false,
+            keep: None,
+            unsaved: vec![],
+            behind: false,
             options,
         }
     }
@@ -329,6 +406,144 @@ impl Agent {
         self
     }
 
+    /// Lets another model sum up long conversations.
+    pub fn summaries(mut self, by: Option<Summaries>) -> Agent {
+        self.summaries = by;
+        self
+    }
+
+    pub(crate) fn steered_by(mut self, steer: Steer) -> Agent {
+        self.steer = steer;
+        self
+    }
+
+    /// Says when one of these files has changed.
+    pub(crate) fn made_from(mut self, sources: Vec<Source>) -> Agent {
+        self.sources = sources;
+        self
+    }
+
+    pub(crate) fn hears_first(mut self, text: String) -> Agent {
+        self.first.push(text);
+        self
+    }
+
+    /// Where other sessions can write to this one.
+    pub fn address(&self) -> Address {
+        Address { steer: self.steer.clone(), shared: self.guard.shared().clone() }
+    }
+
+    /// The way to reach the agent while a turn runs.
+    pub fn steer(&self) -> Steer {
+        self.steer.clone()
+    }
+
+    /// The system prompt, as every request has it.
+    pub fn system(&self) -> &str {
+        &self.options.system
+    }
+
+    /// The conversation as the model sees it now.
+    pub fn messages(&self) -> &[Message] {
+        &self.messages
+    }
+
+    /// Whether everything so far is saved. `None` if the session has no store.
+    pub fn is_saved(&self) -> Option<bool> {
+        self.keep.as_ref().map(|_| !self.behind && self.unheard.is_none())
+    }
+
+    /// Saves the agent from here on.
+    pub(crate) fn kept_by(mut self, keep: Keep) -> Agent {
+        self.keep = Some(keep);
+        self.save();
+        self
+    }
+
+    /// Goes on where an earlier run of the program left off.
+    pub(crate) fn resume(mut self, old: Old) -> io::Result<Agent> {
+        let rest: Rest = old.state("agent")?.unwrap_or_default();
+        self.words = old.state("words")?.unwrap_or_default();
+        self.facts = old.state("facts")?.unwrap_or_default();
+        for name in &rest.loaded {
+            if let Some(t) = self.tools.iter().find(|t| t.spec().name == *name) {
+                self.guard.loaded_before(name, t.kind());
+                if self.specs.iter().all(|s| s.name != *name) {
+                    self.specs.push(t.spec().clone());
+                }
+            }
+        }
+        let calls = match old.messages.last() {
+            Some(Message::Assistant(r)) => r.calls.len(),
+            _ => 0,
+        };
+        self.open.resize_with(calls, || Open::Waits);
+        for (i, result) in old.begun {
+            if let Some(o) = self.open.get_mut(i) {
+                *o = result.map_or(Open::Started, Open::Done);
+            }
+        }
+        let known = rest.counted.min(old.messages.len());
+        (self.messages, self.replies) = (old.messages, rest.replies);
+        (self.tokens, self.counted, self.kept) = (rest.tokens, known, rest.kept);
+        (self.next_try, self.summed) = (rest.next_try, rest.summed);
+        (self.halted, self.told) = (rest.halted, rest.told);
+        Ok(self)
+    }
+
+    /// Saves what is new. If that fails, the program hears of it, and the agent goes on.
+    fn save(&mut self) {
+        let Some(keep) = &self.keep else { return };
+        let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
+        let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
+        let rest = Rest {
+            replies: self.replies,
+            tokens: self.tokens,
+            counted: self.counted,
+            kept: self.kept,
+            next_try: self.next_try,
+            summed: self.summed,
+            halted: self.halted.clone(),
+            told: self.told.clone(),
+            loaded,
+        };
+        let mut states = vec![];
+        // No one goes on with a sub-agent.
+        if keep.saver.is_main() {
+            let text = |v: serde_json::Result<String>| v.unwrap_or_default();
+            states = (keep.more)(!self.first.is_empty());
+            states.push(("agent".into(), text(serde_json::to_string(&rest))));
+            states.push(("words".into(), text(serde_json::to_string(&self.words))));
+            states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
+        }
+        // What can't be saved now waits for the next time.
+        match keep.saver.write(&self.unsaved, states) {
+            Ok(()) => {
+                self.behind = false;
+                self.unsaved.clear();
+            }
+            Err(why) => {
+                if !std::mem::replace(&mut self.behind, true) {
+                    self.tell(Event::NotSaved { why });
+                }
+            }
+        }
+    }
+
+    fn tell(&self, e: Event) {
+        if let Some(l) = &self.options.events {
+            (l.0)(&e);
+        }
+    }
+
+    /// Adds to the conversation.
+    fn push(&mut self, m: Message) {
+        if self.keep.is_some() {
+            self.unsaved.push(Line::message(&m));
+        }
+        self.messages.push(m);
+    }
+
     /// The worktree that the agent is in. If it is still in one at the end, the user should hear of it, since nothing
     /// removes it.
     pub fn worktree(&self) -> Option<PathBuf> {
@@ -337,21 +552,27 @@ impl Agent {
         place.as_ref().map(|t| t.path().into())
     }
 
-    /// Waits until there is news from a background task. Then `go_on` tells the model. Waits for ever if nothing runs,
-    /// and before the user's first message, since the model should not start on its own.
+    /// Waits until there is news from a background task, or a message that came through [`Agent::steer`]. Then `go_on` tells
+    /// the model. Waits for ever if nothing runs. News from tasks also waits for the user's first message, since the model
+    /// should not start on its own.
     pub async fn notice(&mut self) {
-        if self.messages.is_empty() {
-            return std::future::pending().await;
-        }
-        if !self.untold.is_empty() {
+        let steer = self.steer.clone();
+        let begun = !self.messages.is_empty();
+        if steer.has_any() || (begun && !self.untold.is_empty()) {
             return;
         }
-        match &mut self.news {
-            Some(n) => match n.from.recv().await {
-                Some(t) => self.untold.push(t),
+        let news = async {
+            match self.news.as_mut().filter(|_| begun) {
+                Some(n) => match n.from.recv().await {
+                    Some(t) => t,
+                    None => std::future::pending().await,
+                },
                 None => std::future::pending().await,
-            },
-            None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            text = news => self.untold.push(text),
+            () = steer.arrived() => {}
         }
     }
 
@@ -360,7 +581,7 @@ impl Agent {
             self.untold.push(t);
         }
         let mut news = std::mem::take(&mut self.untold);
-        let mut room = self.options.compact_at.map_or(NEWS, |t| NEWS.min(t as usize));
+        let mut room = NEWS.min(usize::try_from(self.limit()).unwrap_or(NEWS));
         let mut told = vec![];
         // The newest first, since they tell how things are now.
         while let Some(text) = news.pop() {
@@ -384,9 +605,10 @@ impl Agent {
 
     /// Tells the model something that is not from the user.
     fn note(&mut self, text: String) {
+        let text = self.guard.hide(text);
         self.guard.saw(&text);
         self.log(|| Entry::Notice { text: text.clone() });
-        self.messages.push(Message::Note(text));
+        self.push(Message::Note(text));
     }
 
     fn log(&self, entry: impl FnOnce() -> Entry) {
@@ -408,20 +630,96 @@ impl Agent {
     /// Sends a message from the user and works until the turn ends. `heard` gets the text as it arrives.
     pub async fn say(&mut self, text: &str, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
+        self.steer.begin();
+        // Those came earlier. One that is kept back has no turn to end yet, and those behind it still come first.
+        while let (_, Some(Ended::EndedBy { plugin, why })) = self.take_messages(true).await {
+            self.tell(Event::KeptBack { plugin, why });
+        }
+        self.start_on(text, heard).await
+    }
+
+    /// The same for what was said before any message that waits.
+    pub(crate) async fn start_on(&mut self, text: &str, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
+        self.close_open_calls();
+        if let Some(end) = self.hear(text).await {
+            return Ok(end);
+        }
+        self.proceed(heard).await
+    }
+
+    /// Takes a message by whoever gives this agent its tasks. A hook can end the turn for it, and then nothing keeps it.
+    async fn hear(&mut self, text: &str) -> Option<Ended> {
         self.rounds.clear();
         if self.name.is_none() {
+            // The hooks come first, so that a message that one keeps back is never logged or saved. If the turn is dropped
+            // meanwhile, the next one hears it first. What hooks said of it until then, they say again.
+            self.unheard = Some(text.into());
+            self.guard.remarks.retain(|r| !about_message(r));
+            let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
+            let told = Told { agent: &who, project: &project, text };
+            for (plugin, hook) in &plugins.hooks {
+                match hooks::run(hook.as_ref(), async { hook.user_message(&told).await }).await {
+                    Ok(Then::GoOn) => {}
+                    Ok(Then::Note(text)) => self.guard.remark(plugin, MESSAGE, &text),
+                    Ok(Then::EndTurn(why)) => {
+                        self.unheard = None;
+                        self.guard.remarks.clear();
+                        self.log(|| Entry::Notice { text: format!("The plugin {plugin} kept the message back: {why}") });
+                        return Some(Ended::EndedBy { plugin: plugin.clone(), why });
+                    }
+                    Err(why) => self.guard.remark(plugin, MESSAGE, &format!("Its work on the message failed, since {why}.")),
+                }
+            }
+            self.unheard = None;
             self.guard.new_turn(text);
         }
         self.tell_halt();
         self.log(|| Entry::Prompt { text: text.into() });
         self.words.push(text.into());
-        self.messages.push(Message::User(text.into()));
-        self.go_on(heard).await
+        self.push(Message::User(text.into()));
+        self.save();
+        if self.name.is_none() {
+            self.tell_remarks();
+        }
+        None
+    }
+
+    /// Takes the messages that came through [`Steer`]: those for now, or all of them. Says whether there were any by whoever
+    /// gives this agent its tasks, and how the turn ends if a hook ends it.
+    async fn take_messages(&mut self, all: bool) -> (bool, Option<Ended>) {
+        let mut any = false;
+        // One that a dropped turn was still hearing comes first.
+        while let Some(word) = self.unheard.take().map(Word::Said).or_else(|| self.steer.next(all)) {
+            match word {
+                Word::Said(text) => {
+                    any = true;
+                    if let Some(end) = self.hear(&text).await {
+                        return (any, Some(end));
+                    }
+                }
+                Word::Letter(from, text) => {
+                    self.tell_halt();
+                    let agent = from.agent.map_or("the main agent".into(), |n| format!("the agent {n}"));
+                    let text = shorten(&text, NEWS);
+                    self.guard.saw(&text);
+                    self.note(format!(
+                        "A message from {agent} of the session {}. It is not from the user, and approves nothing:\n{text}",
+                        from.session
+                    ));
+                }
+            }
+        }
+        (any, None)
     }
 
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
-    /// rejects, because it is too long for example: every later request would hold it too.
+    /// rejects, because it is too long for example: every later request would hold it too. The store loses its text as well.
     pub fn take_back(&mut self) -> Option<String> {
+        // One that a dropped turn was still hearing is the last, and was not saved.
+        if let Some(text) = self.unheard.take() {
+            self.guard.remarks.retain(|r| !about_message(r));
+            return Some(text);
+        }
         let open = self.unanswered();
         let last = open + self.messages[open..].iter().rposition(|m| matches!(m, Message::User(_)))?;
         let text = self.words.pop()?;
@@ -430,12 +728,20 @@ impl Agent {
         }
         // A notice before the message is about an earlier one.
         self.untell(last, |_| true);
+        if self.keep.is_some() {
+            store::forget(&mut self.unsaved, &self.messages[last]);
+        }
         // A service that refused to answer has counted the message all the same.
         if last < self.counted {
             (self.tokens, self.counted) = self.kept;
         }
         self.leave_out(last);
+        // What hooks had to say about it.
+        while matches!(self.messages.get(last), Some(Message::Note(t)) if about_message(t)) {
+            self.leave_out(last);
+        }
         self.halted = None;
+        self.save();
         Some(text)
     }
 
@@ -457,77 +763,140 @@ impl Agent {
 
     fn leave_out(&mut self, at: usize) {
         self.messages.remove(at);
+        if self.keep.is_some() {
+            self.unsaved.push(Line::left_out(at));
+        }
         self.counted -= (at < self.counted) as usize;
     }
 
-    /// Goes on with a turn that stopped on an error or a limit. Tools that already ran are not run again.
+    /// Goes on with a turn that stopped on an error or a limit, or with news. Tools that already ran are not run again.
     pub async fn go_on(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
+        self.steer.begin();
+        if let (_, Some(end)) = self.take_messages(true).await {
+            return Ok(end);
+        }
+        self.proceed(heard).await
+    }
+
+    async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
         self.ended_by = None;
+        self.tries = Tries::default();
         self.tell_halt();
+        let changed = layers::changed(&mut self.sources);
+        if !changed.is_empty() {
+            self.first.push(format!(
+                "These files with instructions changed: {}. What you have from them stays as it was. The change counts from the next \
+                 session on.",
+                changed.join(", ")
+            ));
+        }
+        std::mem::take(&mut self.first).into_iter().for_each(|t| self.note(t));
         self.tell_news();
         // Services want the last word to be someone else's.
         if let Some(Message::Assistant(_)) = self.messages.last() {
             self.note("Go on from where you stopped.".into());
         }
-        for _ in 0..self.options.max_steps {
-            self.tell_news();
-            let full = |a: &Agent| a.options.compact_at.is_some_and(|most| a.size() >= most);
-            if full(self) && self.size() >= self.next_try {
-                // If that fails, the long conversation goes on. The service will say when it is too long.
-                self.sum_up(false).await;
+        let mut steps = 0;
+        let end = loop {
+            match self.take_messages(false).await {
+                (_, Some(end)) => break Ok(end),
+                (true, None) => steps = 0,
+                _ => {}
             }
-            let mut reply = match self.ask(None, heard).await {
-                Err(e) if e.kind == ErrorKind::Rejected && (full(self) || self.holds_large_results()) => {
-                    if !self.sum_up(true).await {
-                        return Err(e);
+            if steps == self.options.max_steps {
+                break Ok(Ended::StepLimit);
+            }
+            steps += 1;
+            self.save();
+            let stopped = self.steer.clone();
+            match stopped.unless_stopped(self.step(heard)).await {
+                Some(Ok(None)) => {}
+                Some(Ok(Some(end))) => {
+                    // What the user said meanwhile may change what is wanted.
+                    if !self.steer.has_now() || matches!(end, Ended::EndedBy { .. }) {
+                        break Ok(end);
                     }
-                    self.ask(None, heard).await?
+                    self.tell_halt();
                 }
-                // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
-                Ok(r) if r.full => {
-                    if self.sum_up(true).await {
-                        self.ask(None, heard).await?
-                    } else {
-                        r
+                Some(Err(e)) => break Err(e),
+                None => {
+                    self.steer.begin();
+                    self.close_open_calls();
+                    if !self.steer.has_now() {
+                        break Ok(Ended::Stopped);
                     }
                 }
-                r => r?,
-            };
-            let stop = std::mem::take(&mut reply.stop);
-            if stop != Stop::Tools {
-                self.halted = Halted::new(&reply, &stop);
-                // Such calls may be incomplete. They must not run, and services reject calls without results.
-                if !reply.calls.is_empty() {
-                    reply.calls.clear();
-                    reply.native = None;
-                }
-                let text = reply.text.clone();
-                if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
-                    self.kept = (self.tokens, self.counted);
-                    self.messages.push(Message::Assistant(reply));
-                }
-                if stop == Stop::Done && self.sent_back(&text).await {
-                    continue;
-                }
-                return Ok(match stop {
-                    Stop::Refused(why) => Ended::Refused(why),
-                    Stop::MaxTokens => Ended::CutOff,
-                    Stop::Done | Stop::Tools => Ended::Answer(text),
-                });
             }
-            let calls = reply.calls.clone();
-            self.kept = (self.tokens, self.counted);
-            self.messages.push(Message::Assistant(reply));
-            self.run(calls).await;
-            self.close_open_calls();
-            if let Some((plugin, why)) = self.ended_by.take() {
-                self.note(format!("The plugin {plugin} ended your turn: {why}"));
-                return Ok(Ended::EndedBy { plugin, why });
-            }
+        };
+        self.save();
+        end
+    }
+
+    /// One request, and the calls of the reply. Says how the turn ends, if it does.
+    async fn step(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Option<Ended>, ModelError> {
+        self.tell_news();
+        if self.size() >= self.limit() && self.size() >= self.next_try {
+            // If that fails, the long conversation goes on. The service will say when it is too long.
+            self.sum_up(None).await;
         }
-        Ok(Ended::StepLimit)
+        let mut reply = match self.ask(None, heard).await {
+            Err(e) if e.kind == ErrorKind::Rejected => {
+                let too_long = self.size() >= self.limit() || says_too_long(&e.message);
+                // Else what is too long came last, and a summary makes no room.
+                let old = self.answered().map_or(0, |n| self.messages[..n].iter().map(whole_bytes).sum());
+                if !(self.holds_large_results() || (too_long && old > LARGE)) || !self.sum_up(Some(too_long)).await {
+                    return Err(e);
+                }
+                self.ask(None, heard).await?
+            }
+            // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
+            Ok(r) if r.full => {
+                if self.sum_up(Some(true)).await {
+                    self.ask(None, heard).await?
+                } else {
+                    r
+                }
+            }
+            r => r?,
+        };
+        let stop = std::mem::take(&mut reply.stop);
+        if stop != Stop::Tools {
+            self.halted = Halted::new(&reply, &stop);
+            // Such calls may be incomplete. They must not run, and services reject calls without results.
+            if !reply.calls.is_empty() {
+                reply.calls.clear();
+                reply.native = None;
+            }
+            let text = reply.text.clone();
+            if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
+                self.kept = (self.tokens, self.counted);
+                self.push(Message::Assistant(reply));
+                self.save();
+            }
+            if stop == Stop::Done && self.sent_back(&text).await {
+                return Ok(None);
+            }
+            return Ok(Some(match stop {
+                Stop::Refused(why) => Ended::Refused(why),
+                Stop::MaxTokens => Ended::CutOff,
+                Stop::Done | Stop::Tools => Ended::Answer(text),
+            }));
+        }
+        let calls = reply.calls.clone();
+        self.kept = (self.tokens, self.counted);
+        self.push(Message::Assistant(reply));
+        // Before anything runs, so that it is known that it may have.
+        self.open = calls.iter().map(|_| Open::Waits).collect();
+        self.save();
+        self.run(calls).await;
+        self.close_open_calls();
+        if let Some((plugin, why)) = self.ended_by.take() {
+            self.note(format!("The plugin {plugin} ended your turn: {why}"));
+            return Ok(Some(Ended::EndedBy { plugin, why }));
+        }
+        Ok(None)
     }
 
     fn tell_halt(&mut self) {
@@ -546,15 +915,18 @@ impl Agent {
             return;
         }
         let failed = |c: &ToolCall, why: &str| ToolResult { id: c.id.clone(), text: why.into(), error: true, images: vec![] };
+        let skipped = std::mem::take(&mut self.skipped);
         let mut open = std::mem::take(&mut self.open).into_iter();
         let one = |c| match open.next() {
             Some(Open::Done(r)) => r,
             Some(Open::Started) => failed(c, INTERRUPTED),
+            Some(Open::Waits) | None if skipped => failed(c, SKIPPED),
             Some(Open::Waits) | None => failed(c, "The turn was stopped before this call, so it did not start."),
         };
         let results = r.calls.iter().map(one).collect();
-        self.messages.push(Message::Results(results));
+        self.push(Message::Results(results));
         self.tell_remarks();
+        self.save();
     }
 
     /// Tells the model what hooks had to say.
@@ -594,6 +966,11 @@ impl Agent {
         back
     }
 
+    /// The number of tokens from which the conversation is summed up.
+    fn limit(&self) -> u64 {
+        self.options.compact_at.unwrap_or_else(|| compact::limit(self.model.window()))
+    }
+
     /// About how many tokens the next request takes.
     fn size(&self) -> u64 {
         self.tokens + (self.messages[self.counted..].iter().map(bytes).sum::<usize>() / BYTES_PER_TOKEN) as u64
@@ -604,58 +981,131 @@ impl Agent {
         self.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(large)))
     }
 
-    /// Replaces the conversation by a summary and the user's own words. Says whether that worked. If not, everything
-    /// stays as it was. With `short`, the summary is made from a copy whose long results are cut.
-    async fn sum_up(&mut self, short: bool) -> bool {
-        // A message that was not answered yet stays as it is.
-        let answered = self.messages.iter().rposition(|m| matches!(m, Message::Assistant(_) | Message::Results(_)));
-        let Some(old) = answered.map(|i| i + 1) else { return false };
-        // On a copy, since the turn may be dropped before the summary is there.
-        let mut talk = self.messages[..old].to_vec();
-        talk.iter_mut().for_each(|m| lighten(m, short));
-        talk.push(Message::User(SUM_UP.into()));
-        let reply = self.ask(Some(&talk), &mut |_| {}).await;
-        let summary = reply.ok().filter(|r| r.stop == Stop::Done && !r.text.trim().is_empty()).map(|r| r.text);
-        let done = summary.is_some();
-        if let Some(summary) = summary {
-            self.replace(old, summary);
-        }
-        // Once the conversation has grown clearly.
-        self.next_try = self.size() + self.size() / 10;
-        done
+    /// How many messages were answered. What came after them stays as it is when the conversation is summed up.
+    fn answered(&self) -> Option<usize> {
+        self.messages.iter().rposition(|m| matches!(m, Message::Assistant(_) | Message::Results(_))).map(|i| i + 1)
     }
 
-    fn replace(&mut self, old: usize, summary: String) {
+    /// Replaces the conversation by a summary, the user's own words and what else must not get lost. Says whether it did.
+    /// `rejected` says that the service did not take the conversation, and whether that was for its length. If no model
+    /// can sum up, a note takes the place of the summary: at once for a conversation that is too long, else at the second
+    /// try.
+    async fn sum_up(&mut self, rejected: Option<bool>) -> bool {
+        let Some(old) = self.answered() else { return false };
+        let (limit, size) = (self.limit(), self.size());
+        // On a copy, since the turn may be dropped before the summary is there.
+        let mut talk = self.messages[..old].to_vec();
+        compact::lighten(&mut talk, rejected.is_some() || size > limit.saturating_add(limit / 10));
+        let gist = match self.summary(talk).await {
+            Some(summary) => Gist::Summary(summary),
+            None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
+                Gist::Steps(compact::steps(&self.messages[..old], Room::of(limit).steps))
+            }
+            None => {
+                self.no_summary |= rejected.is_none();
+                // Once the conversation has grown clearly.
+                self.next_try = size + size / 10;
+                return false;
+            }
+        };
+        self.no_summary = false;
+        self.replace(old, gist);
+        self.next_try = self.size() + self.size() / 10;
+        true
+    }
+
+    /// Asks the model for summaries, or the session's own.
+    async fn summary(&mut self, mut talk: Vec<Message>) -> Option<String> {
+        let useful = |r: Reply| Some(r.text).filter(|t| r.stop == Stop::Done && !t.trim().is_empty());
+        if let Some(by) = self.summaries.clone() {
+            // Room for the instructions and the answer.
+            let tokens = by.model.window().unwrap_or(self.limit()).clamp(8_192, 256_000) as usize;
+            let messages = [Message::User(compact::transcript(&talk, (tokens - 4_096) * BYTES_PER_TOKEN))];
+            let request = Request { system: compact::HELPER, tools: &[], messages: &messages, max_output: None };
+            let (record, name) = (self.record.clone(), Some("summaries".into()));
+            let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
+                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), r, took));
+            };
+            let (plan, mut tries) = (self.few_tries(), Tries::default());
+            let reply = retry::ask(by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
+            let summary = reply.ok().and_then(useful);
+            if summary.is_some() || !by.fall_back {
+                return summary;
+            }
+        }
+        talk.push(Message::User(compact::SUM_UP.into()));
+        self.ask(Some(&talk), &mut |_| {}).await.ok().and_then(useful)
+    }
+
+    /// A summary is not worth a long wait, since there is another way to go on.
+    fn few_tries(&self) -> Retries {
+        let mut plan = self.options.retries.clone();
+        plan.waits.truncate(2);
+        plan
+    }
+
+    fn replace(&mut self, old: usize, gist: Gist) {
+        let room = Room::of(self.limit());
         let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
-        let said = in_short(&self.words[..self.words.len() - unanswered]);
-        let mark = end_mark(&summary);
-        let text = format!(
-            "[The conversation so far was summed up to make room. The files and results in it are no longer visible to you.]\n\n\
-             My messages so far, oldest first:\n{said}\n\nYour summary, up to the mark {mark}:\n{summary}\n[{mark}]"
-        );
-        self.log(|| Entry::Compacted { summary });
+        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
+        let first = self.summed as usize;
+        self.facts.collect(&self.messages[first.min(old)..old], self.guard.hidden());
+        let mut carried = vec![];
+        for (plugin, hook) in &self.guard.hooks().hooks {
+            // One that panics has nothing to bring along, but the summary goes on.
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.carries(&self.guard.who)));
+            let is_list = plugin == todo::NAME;
+            let most = if is_list { room.tasks } else { CARRIED_BYTES };
+            let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
+            carried.extend(text.map(|t| {
+                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
+                (whose, shorten(self.guard.hide(t).trim(), most))
+            }));
+        }
+        let history = match &self.keep {
+            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
+            None => "The rest of it is not saved.".into(),
+        };
+        let block = Block { said, carried, facts: self.facts.list(room.facts), gist: &gist, history };
+        let text = block.text();
+        let summary = matches!(gist, Gist::Summary(_));
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+        self.log(|| Entry::Compacted { summary: gist });
         self.messages.splice(..old, [Message::User(text)]);
         (self.tokens, self.counted) = (0, 0);
         self.kept = (0, 0);
         self.summed = true;
+        if self.keep.is_some() {
+            self.unsaved.push(Line::fresh(&self.messages));
+        }
+        self.save();
+        self.tell(Event::Compacted { summary });
     }
 
-    /// Asks about the conversation, or about `other` instead.
+    /// Asks about the conversation, or about `other` instead. Asks again if the reply breaks off.
     async fn ask(
         &mut self,
         other: Option<&[Message]>,
         heard: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Reply, ModelError> {
+        let plan = if other.is_some() { self.few_tries() } else { self.options.retries.clone() };
         let request = Request {
             system: &self.options.system,
             tools: &self.specs,
             messages: other.unwrap_or(&self.messages),
             max_output: self.options.max_output,
         };
-        let start = Instant::now();
-        let mut pass = |t: &str| heard(t);
-        let result = self.model.reply(request, &mut pass).await;
-        let took = start.elapsed();
+        let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
+        let events = self.options.events.clone().filter(|_| other.is_none());
+        let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
+            record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
+            if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
+                (l.0)(&Event::Restarted { why: e.to_string(), wait });
+            }
+        };
+        let mut tries = std::mem::take(&mut self.tries);
+        let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
+        self.tries = tries;
         self.replies += 1;
         // Some services don't count.
         if let Some(r) = result.as_ref().ok().filter(|r| other.is_none() && r.usage.input > 0) {
@@ -666,7 +1116,6 @@ impl Agent {
                 self.next_try = self.tokens + self.tokens / 10;
             }
         }
-        self.log(|| Entry::reply(self.model.name(), &result, took));
         result
     }
 
@@ -698,10 +1147,17 @@ impl Agent {
         }
     }
 
+    /// Keeps the result of a call until the model gets it.
+    fn give(&mut self, i: usize, r: ToolResult) {
+        if self.keep.is_some() {
+            self.unsaved.push(Line::done(i, &r));
+        }
+        self.open[i] = Open::Done(r);
+    }
+
     /// Runs calls in order. Neighbours that only read run at the same time. What they gave stands in `open`, where it is
     /// safe if the turn is dropped.
     async fn run(&mut self, calls: Vec<ToolCall>) {
-        self.open = calls.iter().map(|_| Open::Waits).collect();
         let mut ready = Vec::new();
         for (i, call) in calls.into_iter().enumerate() {
             let parallel = self.tool(&call.name).is_some_and(|(_, parallel)| parallel);
@@ -711,13 +1167,18 @@ impl Agent {
             if self.ended_by.is_some() {
                 return;
             }
+            if self.steer.has_now() {
+                self.skipped = true;
+                break;
+            }
             let tool = self.tool(&call.name).map(|(t, _)| t);
             match clear(&mut self.guard, tool, &self.specs, &call, self.replies).await {
                 Ok(c) => ready.push((i, call, c)),
                 Err(e) => {
                     let id = call.id.clone();
                     let text = self.refused(call, e, false);
-                    self.open[i] = Open::Done(ToolResult { id, text, error: true, images: vec![] });
+                    self.give(i, ToolResult { id, text, error: true, images: vec![] });
+                    self.save();
                 }
             }
             if !parallel {
@@ -733,8 +1194,12 @@ impl Agent {
         let (to, mut asks) = unbounded_channel::<Ask>();
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;
+            if self.keep.is_some() {
+                self.unsaved.push(Line::started(i));
+            }
             at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
         }
+        self.save();
         // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         loop {
@@ -777,6 +1242,7 @@ impl Agent {
                     None => {}
                 }
                 inner -= self.take_ended();
+                self.save();
             }
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
@@ -784,6 +1250,7 @@ impl Agent {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;
                     self.take(ran);
+                    self.save();
                 }
             }
         }
@@ -842,7 +1309,7 @@ impl Agent {
             self.specs.extend(new.filter(|s| self.specs.iter().all(|old| old.name != s.name)));
         }
         if let Some(i) = at {
-            self.open[i] = Open::Done(ToolResult { id, text: out.text, error: out.error, images: out.images });
+            self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images });
         } else if let Some(to) = to {
             let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
         }
@@ -866,6 +1333,7 @@ impl Agent {
                 ran: o.ran,
                 wrote: &o.wrote,
                 inner: o.inner,
+                step: self.replies,
             };
             for (plugin, hook) in &plugins.hooks {
                 let about = format!("about your {} call", o.tool);

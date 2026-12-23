@@ -41,6 +41,10 @@ project.
 | `notices()` | A way to tell the main agent something later |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
+| `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |
+| `state()` | A JSON value that is saved with the session and there again when it goes on |
+| `judge()` | The model that the user chose for judging whether something is done |
+| `address()` | Where other sessions can write to this one |
 
 A tool can also call other tools while it runs, with `Job::caller`.
 
@@ -53,9 +57,11 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
 
 | Method | When | Can |
 |---|---|---|
+| `user_message` | The user sent a message, and the model has not seen it | Add a note, or keep it back with `Then::EndTurn` |
 | `before_run` | The guard and the user agreed, and the call is about to run | Save something first, or stop the call |
 | `after_call` | A call is over, or was refused | `Then::Note` tells the model something, `Then::EndTurn` ends the turn |
 | `turn_ending` | The agent answered and would stop | Send it back to work with a text |
+| `carries` | The conversation is being summed up | Bring a text of up to 8,000 bytes through it |
 
 - **Rule or hook?** A rule decides before the user is asked and must be quick. `before_run` comes after the yes and may take
   a while. To forbid something, use a rule, so that nobody is asked in vain.
@@ -67,8 +73,10 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
   a script midway.
 - **Sending back.** `turn_ending` can do that 5 times between two messages, or as often as `most_rounds` says. The
   session's `max_steps` holds as well.
-- **State.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can
+- **Agents.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can
   be used again.
+- **State.** What has to outlive the program goes into `state()`. It is data, and never counts as an approval by the user. A value of an
+  earlier version of the plugin can turn up there.
 - A turn that a plugin ended returns `Ended::EndedBy` to the program, and waits for the user.
 
 ## Tools that call tools
@@ -84,6 +92,14 @@ let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
 - It can call what the agent itself has, but tools that are called this way can't call others.
 - Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
 - Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+
+## Messages to other sessions
+
+`Address::deliver` hands the text of a call to another session. The tool must report that text in `Plan::hands_over`, since
+only then does the guard of the sender check it: what was declined or blocked there can't be passed on. The harness fills in the sender.
+The message is content for whoever gets it, never the user's word. It also makes `Agent::notice` return there, so a program that
+waits for that wakes the agent. Whether one agent may wake another, and how often two may answer each other without the user, is for
+the plugin to ask and to limit.
 
 ## What holds for every plugin
 
