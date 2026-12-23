@@ -8,6 +8,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Who};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::store::{Store, Which};
 use serde_json::{json, Value};
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -287,4 +288,42 @@ async fn a_model_for_summaries_is_used_and_no_other_sees_the_text_unless_the_use
         assert_eq!(all.contains("No summary could be made"), !fall_back);
         assert!(helper.last().contains("turn 0, read"));
     }
+}
+
+#[tokio::test]
+async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_also_with_a_model_for_summaries() {
+    let store = tempfile::tempdir().unwrap();
+    let main = Does::new(|r, n| match n {
+        0 => calls(&[("Read", json!({"file_path": last_of(r).rsplit("read ").next().unwrap()}))]),
+        1 | 2 => Err(ModelError::new(ErrorKind::Rejected, "402 Payment Required: Insufficient Balance")),
+        _ => says("paid"),
+    });
+    let helper = Does::new(|_, _| says("short"));
+    let by = helper.clone();
+    let mut s = set(main.clone(), |c| {
+        c.summaries = Some(Summaries { model: by, fall_back: false });
+        c.store = Some(Store::open(store.path()).unwrap());
+    })
+    .await;
+    let path = s.dir.path().join("a.txt");
+    std::fs::write(&path, "PRECIOUS words on a line\n".repeat(300)).unwrap();
+    let e = s.say(&format!("read {}", path.display())).await.unwrap_err();
+    assert!(e.message.contains("402"), "{e}");
+    assert_eq!((main.count(), helper.count()), (3, 1), "one more try with a shorter one");
+    let before = format!("{:?}", s.agent.messages());
+    assert!(before.matches("PRECIOUS").count() >= 300 && !before.contains("summed up"), "{before}");
+    assert!(!s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Compacted { .. })));
+
+    // Nor was it saved that way.
+    let Set { agent, dir, .. } = s;
+    drop(agent);
+    let saved = Store::open(store.path()).unwrap();
+    let mut c = Config::new(main.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    c.skills.clear();
+    c.resume = Some(saved.list(&Which::default()).unwrap()[0].id.clone());
+    c.store = Some(saved);
+    let mut agent = session::start(c).await.unwrap();
+    assert_eq!(format!("{:?}", agent.messages()), before);
+    agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(main.last().matches("PRECIOUS").count() >= 300);
 }
