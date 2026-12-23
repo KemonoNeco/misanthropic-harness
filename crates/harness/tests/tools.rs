@@ -1246,3 +1246,26 @@ async fn notebook_edit_keeps_what_was_written_after_the_call_was_allowed() {
     assert!(out.error && out.text.contains("changed just now"), "{}", out.text);
     assert_eq!(r.text("a.ipynb"), book("theirs"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saving_keeps_the_other_names_of_a_file_and_leaves_one_that_may_not_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut r = Rig::new();
+    let edit = |p: &str| json!({"file_path": p, "old_string": "old", "new_string": "new"});
+    let p = r.put("a.txt", "old\n");
+    std::fs::hard_link(&p, r.root.join("b.txt")).unwrap();
+    r.read("a.txt").await;
+    let out = r.call("Edit", edit(&p)).await.unwrap();
+    assert!(!out.error, "{}", out.text);
+    assert_eq!((r.text("a.txt"), r.text("b.txt")), ("new\n".into(), "new\n".into()));
+    let p = r.put("c.txt", "old\n");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+    r.read("c.txt").await;
+    // Root may write it all the same.
+    if std::fs::OpenOptions::new().write(true).open(&p).is_err() {
+        let out = r.call("Edit", edit(&p)).await.unwrap();
+        assert!(out.error && out.text.contains("Can't write"), "{}", out.text);
+        assert_eq!(r.text("c.txt"), "old\n");
+    }
+}

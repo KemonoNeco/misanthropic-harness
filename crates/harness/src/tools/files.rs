@@ -109,11 +109,31 @@ fn encoded(path: &Path, text: &str) -> Vec<u8> {
     std::iter::once(0xfeff).chain(bare.encode_utf16()).flat_map(unit).collect()
 }
 
+/// Whether the file has other names, which would keep the old text if a new file took its place.
+fn is_linked(path: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(path).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+    // Windows writes into every file that is there.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// A new file is written beside its place and then moved there, so that a failure never leaves half a file. So is an
-/// existing one, except on Windows: there the new file would lose the old one's access rights.
+/// existing one, except on Windows, where the new file would lose the old one's access rights, and where the file has
+/// other names or is mounted by itself.
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if cfg!(windows) && path.is_file() {
-        return overwrite(path, bytes);
+    if path.is_file() {
+        if cfg!(windows) || is_linked(path) {
+            return overwrite(path, bytes);
+        }
+        // Moving a file there would also replace one that may not be written. A running program may be replaced.
+        match OpenOptions::new().write(true).open(path) {
+            Err(e) if e.kind() != io::ErrorKind::ExecutableFileBusy => return Err(e),
+            _ => {}
+        }
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
@@ -137,10 +157,11 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(f);
         std::fs::rename(&temp, path)
     })();
-    if done.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    done
+    let Err(e) = done else { return Ok(()) };
+    let _ = std::fs::remove_file(&temp);
+    // What is mounted by itself can't be moved over, and may lie in a folder where nothing can be made.
+    let mounted = matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::ReadOnlyFilesystem);
+    if mounted && path.is_file() { overwrite(path, bytes) } else { Err(e) }
 }
 
 /// Writes into the file itself, which keeps its access rights and other names. A copy of the old content waits in the
