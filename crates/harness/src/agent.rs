@@ -1295,6 +1295,12 @@ impl Agent {
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
         let mut at_work = FuturesUnordered::new();
         let (to, mut asks) = unbounded_channel::<Ask>();
+        // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
+        // waits like the calls after it. A yes for it is used up all the same.
+        if !ready.is_empty() && self.steer.has_now() {
+            self.skipped = true;
+            ready.clear();
+        }
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;
             if self.keep.is_some() {
