@@ -471,7 +471,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     }
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
-        let (saver, say, project) = (saver.clone(), say.clone(), settings.project().to_path_buf());
+        // Without the lock of the session, which only the main agent holds.
+        let saver = saver.as_ref().map(|s| s.sub_agent(""));
+        let (say, project) = (say.clone(), settings.project().to_path_buf());
         move |name: &str, input: &Value, settings: Arc<Settings>| {
             let role = input["subagent_type"].as_str().map(String::from);
             let kind = kinds.get(&role).or_else(|| kinds.get(&None)).expect("there is always one without a role");

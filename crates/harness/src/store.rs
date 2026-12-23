@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The version of the tables. A store of a later one is not opened.
@@ -305,7 +305,9 @@ impl Store {
     }
 
     fn saver(&self, id: String, open: Open, hidden: Hidden) -> Saver {
-        Saver { store: self.clone(), session: id, agent: String::new(), hidden, saved: Arc::default(), open: Arc::new(open) }
+        let lock = Arc::new(open);
+        let open = Arc::downgrade(&lock);
+        Saver { store: self.clone(), session: id, agent: String::new(), hidden, saved: Arc::default(), open, _held: Some(lock) }
     }
 
     /// Opens a session to go on with it.
@@ -476,7 +478,7 @@ pub(crate) type States = Vec<(String, String)>;
 /// The states as they were last saved.
 pub(crate) type Saved = HashMap<String, String>;
 
-/// Writes for one agent of a session. The session stays locked as long as one of these is there.
+/// Writes for one agent of a session. The session stays locked as long as that of its main agent is there.
 #[derive(Clone)]
 pub(crate) struct Saver {
     store: Store,
@@ -485,7 +487,9 @@ pub(crate) struct Saver {
     agent: String,
     hidden: Hidden,
     saved: Arc<Mutex<Saved>>,
-    open: Arc<Open>,
+    open: Weak<Open>,
+    /// Keeps the session open. Only the main agent's does, since a sub-agent's task can outlive it for a moment.
+    _held: Option<Arc<Open>>,
 }
 
 /// A session in use.
@@ -555,7 +559,7 @@ impl Saver {
 
     /// The same for a sub-agent. Its conversation is kept, but no one goes on with it.
     pub fn sub_agent(&self, name: &str) -> Saver {
-        Saver { agent: name.into(), ..self.clone() }
+        Saver { agent: name.into(), _held: None, ..self.clone() }
     }
 
     pub fn is_main(&self) -> bool {
@@ -590,13 +594,15 @@ impl Saver {
         Ok(())
     }
 
-    /// Saves all of this in one step, or nothing. States that did not change are not written again.
+    /// Saves all of this in one step, or nothing. States that did not change are not written again. Once the main agent is
+    /// gone, a sub-agent saves nothing, and that is no failure.
     ///
     /// Many write at the same time: each agent, and each plugin that keeps something. So the states are only collected
     /// once it is this one's turn, else an older one could be written over a newer one. Locks are taken in this order:
     /// `saved`; then, to collect, the locks of what is collected, one at a time; then `open.new`; then the database.
     /// So nothing may be locked by whoever calls this.
     pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), String> {
+        let Some(open) = self.open.upgrade() else { return Ok(()) };
         let mut saved = self.saved();
         let states = states(&saved);
         let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
@@ -605,7 +611,7 @@ impl Saver {
             return Ok(());
         }
         let now = millis(SystemTime::now());
-        let mut new = self.open.new.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut new = open.new.lock().unwrap_or_else(PoisonError::into_inner);
         // A session begins with its first message.
         if new.is_some() && lines.is_empty() {
             return Ok(());
@@ -716,6 +722,24 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(store.folder().join("open")).unwrap().count(), 0);
         assert!(store.folder().join("sessions.db").is_file());
+    }
+
+    #[test]
+    fn a_sub_agent_does_not_hold_the_session_open_nor_write_once_it_is_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s")).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let line = |t: &str| Line::message(&Message::User(t.into()));
+        saver.write(&[line("one")], |_| vec![]).unwrap();
+        let (sub, id) = (saver.sub_agent("bob"), saver.session().to_string());
+        sub.write(&[line("two")], |_| vec![]).unwrap();
+        drop(saver);
+        store.delete(&id).unwrap();
+        // Neither saved nor reported, since there is nothing to save it in.
+        assert_eq!(sub.write(&[line("three")], |_| vec![("k".into(), "1".into())]), Ok(()));
+        for table in ["events", "state"] {
+            assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
+        }
     }
 
     #[test]

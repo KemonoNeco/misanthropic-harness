@@ -581,3 +581,37 @@ async fn hiding_a_key_never_leaves_a_session_that_can_not_be_read() {
         }
     }
 }
+
+/// Never answers the sub-agent that was told to do it.
+struct Stuck(Arc<Does>);
+
+impl Model for Stuck {
+    fn name(&self) -> &str {
+        "stuck"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if matches!(r.messages.first(), Some(Message::User(t)) if t == "do it") {
+            return Box::pin(std::future::pending());
+        }
+        self.0.reply(r, heard)
+    }
+}
+
+#[tokio::test]
+async fn a_session_is_free_as_soon_as_its_agent_is_dropped_though_another_still_works() {
+    let p = place();
+    let agent = ("Agent", json!({"description": "d", "prompt": "do it", "name": "bob", "run_in_background": true}));
+    let model = Does::new(move |_, n| if n == 0 { calls(std::slice::from_ref(&agent)) } else { says("started") });
+    let mut a = session::start(p.config(Arc::new(Stuck(model)), None)).await.unwrap();
+    say(&mut a, "go").await;
+    let id = p.only();
+    drop(a);
+    // At once: the thread sleeps rather than yields, so the sub-agent's task can't end meanwhile. It only tries again since a
+    // program that another test starts just now holds every lock for a moment.
+    let store = Store::open(&p.folder).unwrap();
+    let again = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        store.delete(&id).is_ok()
+    });
+    assert!(again, "{:?}", store.delete(&id));
+}
