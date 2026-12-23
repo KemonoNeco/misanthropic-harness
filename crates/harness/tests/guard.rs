@@ -1816,6 +1816,30 @@ async fn globstar_does_not_hide_which_file_a_command_opens_or_changes() {
     assert!(q.contains("WeakenOwnGuard"), "{q}");
 }
 
+#[cfg(unix)]
+#[test]
+fn a_rule_for_a_name_holds_everywhere_if_the_project_is_the_root_folder() {
+    let settings = || Settings::new(Path::new("/")).unwrap().allow("Bash").unwrap();
+    for (rule, held, open) in [
+        ("Read(secret.txt)", vec!["/secret.txt", "/zz-none/x/secret.txt"], "/zz-none/secret.txt.bak"),
+        ("Read(*.pem)", vec!["/a.pem", "/zz-none/x/a.pem"], "/zz-none/a.pem.txt"),
+        ("Read(/secret.txt)", vec!["/secret.txt"], "/zz-none/secret.txt"),
+        ("Read(zz-none/**)", vec!["/zz-none/a", "/zz-none/x/a"], "/zz-other/a"),
+    ] {
+        let s = settings().deny(rule).unwrap();
+        for (path, want) in held.iter().map(|p| (*p, Decision::Deny)).chain([(open, Decision::Unset)]) {
+            let on = Paths::of(s.project(), [path]).unwrap();
+            assert_eq!(s.decide("Read", &Subject::Paths(&on), &[]), want, "{rule}: {path}");
+            let read = s.decide_reading(&misan_harness::effects::read_files(&format!("cat {path}")));
+            assert_eq!(read.0, want, "{rule}: cat {path}");
+        }
+    }
+    // A rule for the project folder stands for everything then.
+    let s = settings().deny("Read(.)").unwrap();
+    let on = Paths::of(s.project(), ["/zz-none/a"]).unwrap();
+    assert_eq!(s.decide("Read", &Subject::Paths(&on), &[]), Decision::Deny);
+}
+
 #[tokio::test]
 async fn a_wildcard_does_not_hide_which_file_a_command_opens() {
     let rules = |s: Settings| s.allow("Bash").unwrap().allow("PowerShell").unwrap().deny("Read(closed.txt)").unwrap();

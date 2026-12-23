@@ -398,22 +398,24 @@ impl Settings {
         let escape = |(i, p): (usize, &&str)| if i < own { globset::escape(p) } else { p.to_string() };
         let root = if cfg!(windows) { "" } else { "/" };
         let join = |list: &[&str]| root.to_string() + &list.iter().enumerate().map(escape).collect::<Vec<_>>().join("/");
+        // Before more is added: the root folder ends in a slash already, and `//**` would only fit at the top.
+        let before = |folder: String| folder.trim_end_matches('/').to_string();
         let mut found = vec![join(&list)];
         if anywhere {
-            found.push(format!("{}/**/{}", join(&list[..own]), list[own]));
+            found.push(format!("{}/**/{}", before(join(&list[..own])), list[own]));
         }
         let fixed = own + list[own..].iter().take_while(|p| !is_glob(p)).count();
         let from = |n: usize| root.to_string() + &list[..n].join("/");
         let real = resolve(&self.project, &from(fixed)).ok().filter(|_| follow).map(|(real, _)| display(&real));
         if let Some(real) = &real {
             let rest = list[fixed..].iter().map(|p| format!("/{p}")).collect::<String>();
-            found.push(globset::escape(real) + &rest);
+            found.push(if rest.is_empty() { globset::escape(real) } else { before(globset::escape(real)) + &rest });
         }
         // A folder stands for what is in it, and a rule about what is in it for the folder.
         for i in 0..found.len() {
             let other = match found[i].strip_suffix("/**") {
                 Some(folder) => folder.into(),
-                None => format!("{}/**", found[i]),
+                None => format!("{}/**", before(found[i].clone())),
             };
             found.push(other);
         }
