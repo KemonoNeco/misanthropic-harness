@@ -79,7 +79,7 @@ Features of the `misan-harness` crate, both off by default:
 cargo test --workspace --features claude
 ```
 
-The harness is developed on Windows. On Linux it builds and most tests pass, but 12 tests in `guard.rs` and `tools.rs`
+The harness is developed on Windows. On Linux it builds and most tests pass, but 13 tests in `guard.rs` and `tools.rs`
 fail there: most need PowerShell or Windows paths.
 
 The proof of the rule check needs Verus:
