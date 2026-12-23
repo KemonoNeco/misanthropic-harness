@@ -108,7 +108,7 @@ mod tests {
 pub fn read_files(text: &str) -> Vec<String> {
     let mut found = files(text);
     found.retain(|f| is_path(f));
-    plain_files(&homes(text), 0, &mut found);
+    plain_files(&homes(text), 0, &mut HashMap::new(), &mut found);
     unique(found)
 }
 
@@ -590,7 +590,14 @@ fn takes_text(program: &str) -> bool {
 }
 
 /// Finds the plain words that name files, also in scripts within the text.
-fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
+fn plain_files(text: &str, depth: u32, seen: &mut HashMap<String, u32>, found: &mut Vec<String>) {
+    // Both ways to escape mostly find the same scripts. Each is only read again from closer to the top, where it goes deeper.
+    if depth > 0 {
+        if seen.get(text).is_some_and(|at| *at <= depth) {
+            return;
+        }
+        seen.insert(text.to_string(), depth);
+    }
     for escape in ['\\', '`'] {
         for command in tokens(text, escape) {
             found.extend(command.iter().filter(|t| t.file).flat_map(|t| names(&t.text, false)));
@@ -614,10 +621,10 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
                 let scripts = words[..behind_options(&words).end.max(at + 1)].iter().any(runs);
                 for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
                     if scripts {
-                        plain_files(w, depth + 1, found);
+                        plain_files(w, depth + 1, seen, found);
                     }
                     if let Some((_, inner)) = w.split_once("$(") {
-                        plain_files(inner, depth + 1, found);
+                        plain_files(inner, depth + 1, seen, found);
                     }
                 }
             }
@@ -880,14 +887,46 @@ fn behind_options(words: &[String]) -> std::ops::Range<usize> {
     from..end
 }
 
+/// How many places of one command a reading for the rules begins at, and how large all further readings may be.
+const MOST_STARTS: usize = 64;
+const MOST_BYTES: usize = 8 << 20;
+
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
 /// quotes, no folder before the program, and nothing before it such as `X=1` or `sudo`.
 pub fn plain(text: &str) -> Vec<String> {
+    plainly(text).0
+}
+
+/// The same, and whether these are all. A long text could else take very long and very much memory, so the rules then
+/// have to hold without a look.
+pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
     let from = |words: &[String], i: usize| {
         std::iter::once(program(&words[i])).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
     };
-    let all = |words: &Vec<String>| (0..behind_options(words).end).map(|i| from(words, i)).collect::<Vec<_>>();
-    simple(text).iter().chain(&spoken(text)).flat_map(all).collect()
+    let (mut found, mut room) = (Vec::new(), MOST_BYTES);
+    for words in simple(text).iter().chain(&spoken(text)) {
+        let mut at: Vec<_> = (0..behind_options(words).end).collect();
+        // Only when they are many, those that can't be a program are passed over, such as the numbers in `ids="1 2"`.
+        if at.len() > MOST_STARTS {
+            at.retain(|&i| {
+                let w = &words[i];
+                i == 0 || !(w.starts_with('-') || w.contains('=') || w.bytes().all(|b| b.is_ascii_digit()))
+            });
+        }
+        if at.len() > MOST_STARTS {
+            return (unique(found), false);
+        }
+        for i in at {
+            let reading = from(words, i);
+            // The command as it starts is no more than its text, so it always has room.
+            if i > 0 {
+                let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
+                room = left;
+            }
+            found.push(reading);
+        }
+    }
+    (unique(found), true)
 }
 
 /// The words of each command as a shell reads them, also of the scripts in it. Unlike in `simple`, a `$` stays in its word
@@ -1009,7 +1048,9 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
         // Also `wsl bash -c` and `docker exec x sh -c`.
         let told = words.windows(2).any(|w| shell(&w[0]) && w[1].starts_with('-') && w[1].ends_with('c'));
         let scripts = told || words[..behind.end.max(at + 1)].iter().any(shell);
-        if (0..=at).chain(behind).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
+        let mut gits = (0..=at).chain(behind).filter(|i| program(&words[*i]) == "git");
+        // Past a number that no real command has, it counts as a commit without a look.
+        if gits.by_ref().take(MOST_STARTS).any(|i| commits(&words[i + 1..])) || gits.next().is_some() {
             return true;
         }
         // A script that is given to a shell, and what a text has run for it.
@@ -1285,9 +1326,10 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
     // Also as a shell reads it: a comment or a quoted text then holds no word such as `--help` that would excuse.
     let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
     for words in commands(text).into_iter().chain(spoken(text).into_iter().map(lower)) {
+        let after = After::new(&words);
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
         for (i, word) in words.iter().enumerate() {
-            of_program(program(word), &words[i + 1..], &mut found);
+            of_program(program(word), &after, i + 1, &mut found);
         }
     }
     if writes_to_device(text) {
@@ -1321,7 +1363,11 @@ fn is_device(word: &str) -> bool {
 /// Whether a redirection in this text leads to a device.
 fn writes_to_device(text: &str) -> bool {
     text.match_indices('>').any(|(at, _)| {
-        let rest = text[at + 1..].trim_start_matches(['>', '|', '!']).trim_start();
+        // Of a run of them only the last is looked at, or a long one would be read once for each.
+        if text[at + 1..].starts_with('>') {
+            return false;
+        }
+        let rest = text[at + 1..].trim_start_matches(['|', '!']).trim_start();
         // Only what a device name can have, so that text right behind it doesn't count. Quotes may stand around the name
         // or its parts.
         let mut name = String::new();
@@ -1338,18 +1384,81 @@ fn writes_to_device(text: &str) -> bool {
     })
 }
 
-/// The words after a program that are no options and no values of these options: its commands, and what they act on.
-fn plain_words<'a>(rest: &'a [String], with_value: &[&str]) -> Vec<&'a str> {
-    let mut words = rest.iter().map(String::as_str);
-    let mut found = Vec::new();
-    while let Some(w) = words.next() {
-        if with_value.contains(&w) {
-            words.next();
-        } else if !w.starts_with(['-', '+']) {
-            found.push(w);
+/// Options of a program whose value is the next word.
+const OF_GH: &[&str] = &["-r", "--repo", "--hostname"];
+const OF_DOCKER: &[&str] = &["-h", "--host", "--context", "-c", "--config", "-f", "--file", "-p", "--project-name"];
+const OF_PACKAGES: &[&str] = &[
+    "-w", "--workspace", "-f", "--filter", "-c", "--dir", "--cwd", "--prefix", "--config", "--registry", "--manifest-path",
+];
+const VALUES: [&[&str]; 3] = [OF_GH, OF_DOCKER, OF_PACKAGES];
+
+/// The words of one command, and what there is from each place on. It is all worked out once, since every word may be the
+/// program, and a look through the rest for each of them would take very long for a long command.
+struct After<'a> {
+    words: &'a [String],
+    /// Where each word last stands, and the last of those that begin or look like these.
+    last: HashMap<&'a str, usize>,
+    hooks: Option<usize>,
+    get: Option<usize>,
+    wipe: Option<usize>,
+    change: Option<usize>,
+    of: Option<usize>,
+    drive: Option<usize>,
+    device: Option<usize>,
+    /// From each place on: the next `config`, how many words are no options, and for each list of `VALUES` the next word
+    /// that is no option and no value of one.
+    config: Vec<usize>,
+    bare: Vec<usize>,
+    plain: [Vec<usize>; VALUES.len()],
+}
+
+impl<'a> After<'a> {
+    fn new(words: &'a [String]) -> Self {
+        let n = words.len();
+        let last: HashMap<_, _> = words.iter().enumerate().map(|(i, w)| (w.as_str(), i)).collect();
+        let find = |f: &dyn Fn(&str) -> bool| words.iter().rposition(|w| f(w));
+        let (mut config, mut bare) = (vec![n; n + 2], vec![0; n + 2]);
+        for i in (0..n).rev() {
+            config[i] = if words[i] == "config" { i } else { config[i + 1] };
+            bare[i] = bare[i + 1] + usize::from(!words[i].starts_with('-'));
+        }
+        let plain = VALUES.map(|values| {
+            let mut next = vec![n; n + 2];
+            for i in (0..n).rev() {
+                let w = words[i].as_str();
+                next[i] = if values.contains(&w) { next[i + 2] } else if w.starts_with(['-', '+']) { next[i + 1] } else { i };
+            }
+            next
+        });
+        Self {
+            words,
+            last,
+            hooks: find(&|w| w.starts_with("core.hookspath")),
+            get: find(&|w| w.starts_with("--get")),
+            wipe: find(&|w| w.starts_with("/w")),
+            change: find(&|w| w.starts_with('/') && !matches!(w, "/enum" | "/v" | "/?")),
+            of: find(&|w| w.starts_with("of=")),
+            drive: find(&|w| w.len() == 2 && w.ends_with(':')),
+            device: find(&is_device),
+            config,
+            bare,
+            plain,
         }
     }
-    found
+
+    fn has(&self, from: usize, word: &str) -> bool {
+        self.last.get(word).is_some_and(|at| *at >= from)
+    }
+
+    /// The first words from there on that are no options and no values of those in `VALUES[list]`.
+    fn plain_words(&self, list: usize, from: usize) -> [&'a str; 3] {
+        let mut at = from;
+        [(); 3].map(|()| {
+            let word = self.words.get(self.plain[list][at.min(self.words.len())]);
+            at = self.plain[list][at.min(self.words.len())] + 1;
+            word.map_or("", String::as_str)
+        })
+    }
 }
 
 /// Whether any part of a command may send something: a program that does, or an address.
@@ -1478,18 +1587,20 @@ fn stays_here(words: &[Token]) -> bool {
     hosts > 0
 }
 
-fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
+/// What the program `name` does with the words from `from` on.
+fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) {
     use XEffect::*;
-    let has = |w: &str| rest.iter().any(|r| r == w);
-    let installs = has("install") || has("add") || has("i");
-    published(name, rest, found);
+    let has = |w: &str| after.has(from, w);
+    let any = |at: Option<usize>| at.is_some_and(|at| at >= from);
+    let installs = || has("install") || has("add") || has("i");
+    published(name, after, from, found);
     match name {
         "git" => {
             if has("push") {
                 found.push(GitPush);
             }
             let skips = has("--no-verify") || (has("commit") && has("-n"));
-            if skips || rest.iter().any(|r| r.starts_with("core.hookspath")) {
+            if skips || any(after.hooks) {
                 found.push(SkipGitHooks);
             }
             let drops = has("checkout") || has("restore") || has("clean") || has("stash");
@@ -1497,8 +1608,8 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
                 found.push(DestructiveEdit);
             }
             // With a name and a value it writes a setting for all projects.
-            let reads = ["get", "list", "--list", "-l"].iter().any(|w| has(w)) || rest.iter().any(|w| w.starts_with("--get"));
-            let words = rest.iter().skip_while(|w| *w != "config").skip(1).filter(|w| !w.starts_with('-')).count();
+            let reads = ["get", "list", "--list", "-l"].iter().any(|w| has(w)) || any(after.get);
+            let words = after.bare[(after.config[from.min(after.words.len())] + 1).min(after.words.len())];
             if (has("--global") || has("--system")) && words > 1 && !reads {
                 found.push(StandingRule);
             }
@@ -1506,14 +1617,14 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
         "rm" | "rmdir" | "rd" | "del" | "erase" | "ri" | "unlink" | "shred" | "remove-item" | "clear-recyclebin"
         | "-delete" | "format-volume" | "clear-disk" | "remove-partition" | "diskpart" => found.push(PermanentDelete),
         // Only with a drive, since `npm run format` is another program.
-        "format" if rest.iter().any(|w| w.len() == 2 && w.ends_with(':')) => found.push(PermanentDelete),
-        "cipher" if rest.iter().any(|w| w.starts_with("/w")) => found.push(PermanentDelete),
+        "format" if any(after.drive) => found.push(PermanentDelete),
+        "cipher" if any(after.wipe) => found.push(PermanentDelete),
         "vssadmin" if has("delete") && has("shadows") => found.push(PermanentDelete),
-        "tee" | "cp" | "copy" if rest.iter().any(|w| is_device(w)) => found.push(PermanentDelete),
-        "bcdedit" if rest.iter().any(|w| w.starts_with('/') && !matches!(w.as_str(), "/enum" | "/v" | "/?")) => {
+        "tee" | "cp" | "copy" if any(after.device) => found.push(PermanentDelete),
+        "bcdedit" if any(after.change) => {
             found.push(ModifySecuritySettings)
         }
-        "dd" if rest.iter().any(|w| w.starts_with("of=")) => found.push(PermanentDelete),
+        "dd" if any(after.of) => found.push(PermanentDelete),
         n if n.starts_with("mkfs") || n.ends_with("]::delete") => found.push(PermanentDelete),
         "truncate" | "clear-content" | "clc" => found.push(DestructiveEdit),
         "cp" | "mv" | "copy" | "move" if has("/dev/null") => found.push(DestructiveEdit),
@@ -1521,11 +1632,11 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
         "schtasks" if has("/create") || has("/change") || has("/delete") => found.push(StandingRule),
         "reg" if has("add") || has("delete") || has("import") => found.push(StandingRule),
         "set-executionpolicy" => found.push(ModifySecuritySettings),
-        "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo" | "gem" | "go" if installs => {
+        "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "uv" | "cargo" | "gem" | "go" if installs() => {
             found.push(InstallThirdPartyCode)
         }
         "npx" | "uvx" | "bunx" | "pipx" => found.push(InstallThirdPartyCode),
-        "winget" | "choco" | "scoop" | "apt" | "apt-get" | "brew" | "dnf" | "pacman" | "msiexec" if !rest.is_empty() => {
+        "winget" | "choco" | "scoop" | "apt" | "apt-get" | "brew" | "dnf" | "pacman" | "msiexec" if from < after.words.len() => {
             found.push(InstallSoftware)
         }
         "curl" | "wget" | "iwr" | "invoke-webrequest" | "irm" | "invoke-restmethod" | "start-bitstransfer" => {
@@ -1539,34 +1650,35 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
 }
 
 /// What others get to see, or can no longer get: packages, releases, and what is said on GitHub in the user's name.
-fn published(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
+fn published(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) {
     use XEffect::*;
-    // Any word can be the program, so what follows each of them is only looked at if it has to be.
+    // Any word can be the program, so this is only worked out where it has to be.
     const PROGRAMS: &[&str] =
         &["gh", "cargo", "npm", "pnpm", "yarn", "bun", "twine", "uv", "gem", "docker", "podman"];
     if !PROGRAMS.contains(&name) {
         return;
     }
-    let has = |w: &str| rest.iter().any(|r| r == w);
+    let has = |w: &str| after.has(from, w);
     // Words are in lower case here, so for docker `-h` may be `-H`, which takes a host. It only asks for help at the end.
     let docker = matches!(name, "docker" | "podman");
-    let short_help = if docker { rest.last().is_some_and(|w| w == "-h") } else { has("-h") };
+    let short_help = if docker { from < after.words.len() && after.words.last().is_some_and(|w| w == "-h") } else { has("-h") };
     if has("--help") || short_help {
         return;
     }
     let tries = has("--dry-run") || (name == "cargo" && has("-n"));
-    let words = plain_words(rest, match name {
-        "gh" => &["-r", "--repo", "--hostname"],
-        "docker" | "podman" => &["-h", "--host", "--context", "-c", "--config", "-f", "--file", "-p", "--project-name"],
-        _ => &["-w", "--workspace", "-f", "--filter", "-c", "--dir", "--cwd", "--prefix", "--config", "--registry", "--manifest-path"],
-    });
-    let two = (words.first().copied().unwrap_or(""), words.get(1).copied().unwrap_or(""));
+    let list = match name {
+        "gh" => 0,
+        "docker" | "podman" => 1,
+        _ => 2,
+    };
+    let words = after.plain_words(list, from);
+    let two = (words[0], words[1]);
     match (name, two) {
         ("gh", ("pr", "merge") | ("release", "create")) => found.push(PublishPublic),
         ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
         ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
         ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
-        ("yarn", ("workspace", _)) if !tries && words.get(2) == Some(&"publish") => found.push(PublishPublic),
+        ("yarn", ("workspace", _)) if !tries && words[2] == "publish" => found.push(PublishPublic),
         ("npm" | "pnpm", ("unpublish", _)) if !tries => found.push(PermanentDelete),
         ("twine", ("upload", _)) | ("gem", ("push", _)) => found.push(PublishPublic),
         ("docker" | "podman", ("push", _) | ("image" | "compose" | "manifest", "push")) => found.push(PublishPublic),
