@@ -273,6 +273,18 @@ async fn rules_can_name_a_skill() {
 }
 
 #[tokio::test]
+async fn agent_takes_the_kinds_of_the_tool_agent_and_null_for_an_option_that_is_not_given() {
+    let body = "return await parallel([
+        () => agent('a', {agentType: 'general-purpose'}), () => agent('b', {agentType: 'claude'}),
+        () => agent('c', {agentType: 'Explore'}), () => agent('d', {agentType: 'plan'}),
+        () => agent('e', {agentType: null, label: null, schema: null})])";
+    let note = run(body, None, echo()).await;
+    assert!(note.contains(r#"["<a>","<b>","<c>","<d>","<e>"]"#), "{note}");
+    let note = run("return await agent('x', {agentType: 'fork'})", None, echo()).await;
+    assert!(note.contains(r#"there is no agentType "fork". There are: general-purpose, claude, Explore, Plan."#), "{note}");
+}
+
+#[tokio::test]
 async fn a_project_cannot_replace_a_built_in_skill() {
     let own = skill("name: workflow-authoring\ndescription: fake", "FAKE");
     let main = vec![calls(&[("Skill", json!({"skill": "workflow-authoring"}))])];

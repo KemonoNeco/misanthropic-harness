@@ -259,6 +259,31 @@ async fn descriptions_are_cut_and_schemas_are_objects() {
     assert!(told.contains("see\nbelow"), "{told}");
 }
 
+/// Claude's API refuses every request with a tool whose schema has another name among its properties.
+#[tokio::test]
+async fn arguments_with_names_that_claude_refuses_are_told_in_words_and_sent_as_they_are() {
+    let input = json!({"$filter": "a eq 1", "top": "2"});
+    let mut s = set(vec![stand_in("s", "normal")], |s| s, vec![calls(&[("mcp__s__odata", input.clone())])]).await;
+    s.model.replies.lock().unwrap().push(says("done"));
+    s.user.will(Answer::Yes);
+    let r = s.say().await;
+    assert!(!r[0].error && r[0].text == from("s", &input.to_string()), "{}", r[0].text);
+    assert_eq!(s.user.asked.lock().unwrap()[0].input, input, "the question shows what is sent");
+
+    let (tools, _) = misan_harness::tools::mcp::connect(&[stand_in("s", "normal")], &std::env::temp_dir()).await;
+    let schema = tools.iter().find(|t| t.spec().name == "mcp__s__odata").unwrap().spec().schema.clone();
+    let listed: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+    let fits = |n: &str| n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    assert!(listed.len() == 1 && listed[0] == "top" && fits(listed[0]), "{schema}");
+    assert_eq!(schema["required"], json!(["top"]));
+    // Nothing may forbid the arguments that are no longer listed.
+    assert!(schema.get("additionalProperties").is_none(), "{schema}");
+    let told = schema["description"].as_str().unwrap_or_default();
+    for name in ["\"$filter\"", "\"@type\"", "\"$.a_1-b\"", &"n".repeat(65), "required: [\"$filter\"]"] {
+        assert!(told.contains(name), "{name}: {told}");
+    }
+}
+
 #[tokio::test]
 async fn the_users_rules_cover_servers_and_single_tools() {
     let echo = || ("mcp__s__echo", json!({"text": "hi"}));
@@ -427,7 +452,8 @@ async fn request(s: &mut tokio::net::TcpStream) -> Option<(String, Value)> {
     }
 }
 
-/// An MCP server over HTTP that wants a key. With `elsewhere`, it sends everyone there instead.
+/// An MCP server over HTTP that wants a key. With `elsewhere`, it sends everyone there instead. A path such as
+/// `/moved/301` leads on to `/mcp` with that status.
 async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap().to_string();
@@ -440,8 +466,12 @@ async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                 let Some((head, m)) = request(&mut s).await else { return };
                 log.lock().unwrap().push(head.clone());
                 let answer = |r: Value| json!({"jsonrpc": "2.0", "id": m["id"], "result": r}).to_string();
+                let mut moved = ["301 X", "302 X", "303 X", "307 X", "308 X"].into_iter();
+                let moved = moved.find(|s| head.split(' ').nth(1) == Some(&format!("/moved/{}", &s[..3])));
                 let (status, more, body) = if let Some(to) = elsewhere {
                     ("307 X", format!("location: http://{to}/mcp\r\n"), String::new())
+                } else if let Some(status) = moved {
+                    (status, "location: /mcp\r\n".into(), String::new())
                 } else if head.contains("/key%3d%2bsecret/") {
                     ("401 X", String::new(), "no user tok-user-name-99 with pass+word/long, path key=+secret".into())
                 } else if !head.contains("x-key: very-private-value-2") {
@@ -534,6 +564,24 @@ async fn keys_for_a_web_server_stay_with_it() {
     assert!(notes.contains("wrong") && notes.contains("401") && notes.contains("away"), "{notes}");
     assert!(!notes.contains("very-private"), "{notes}");
     assert!(heads.lock().unwrap().iter().all(|h| !h.contains("value-2")), "the key did not follow the redirect");
+}
+
+#[tokio::test]
+async fn a_moved_server_is_followed_only_where_the_message_goes_along() {
+    for status in [301, 302, 303, 307, 308] {
+        let (address, heads) = http(None).await;
+        let url = format!("http://{address}/moved/{status}");
+        let server = Server::url("w", &url).with("X-Key", "very-private-value-2");
+        let (tools, notes) = misan_harness::tools::mcp::connect(&[server], &std::env::temp_dir()).await;
+        let heads = heads.lock().unwrap();
+        if status >= 307 {
+            assert!(tools.len() == 1 && notes.is_empty(), "{status}: {notes:?}");
+        } else {
+            let notes = notes.join(" ");
+            assert!(tools.is_empty() && notes.contains("has moved") && notes.contains("address"), "{status}: {notes}");
+            assert!(heads.iter().all(|h| h.starts_with("post /moved/")), "{status}: {heads:?}");
+        }
+    }
 }
 
 #[tokio::test]
