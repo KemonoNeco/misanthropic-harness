@@ -2103,3 +2103,41 @@ fn words_in_a_comment_or_a_quoted_text_excuse_no_command() {
     }
     assert!(!stands("git config --global --list # user.name x"));
 }
+
+#[test]
+fn text_that_only_names_a_commit_beside_a_substitution_is_no_commit() {
+    for c in [
+        "gh pr create --title t --body \"$(cat <<'EOF'\n- Fix the \"no hooks\" case of `git commit`\nEOF\n)\"",
+        "gh issue create --title t --body \"$(cat <<'EOF'\n- The \"merge button\" runs `git merge main` twice\nEOF\n)\"",
+        "gh pr create --title t --body \"$(cat <<-\"END\"\n\tit's a \"git commit\"\n\tEND\n)\"",
+        "gh pr create --title t --body \"$(cat <<'EOF'\n## It's done (see #5)\n  EOF is not the end: \"git commit\"\nEOF\n)\"",
+        "git add . && git push -u origin b && gh pr create --body \"$(cat <<'EOF'\n\"`git commit`\"\nEOF\n)\"",
+        "echo \"$(date) git commit done\"", "echo \"$(date): git commit done\" >> log 2>&1",
+        "echo \"$(echo \"$(date)\") then git commit\"", "echo \"$(git log -1 --format='git commit %s')\" 'and git commit'",
+        "cat > m <<EOF\ngit commit\nEOF\necho \"$(date) git commit\"",
+    ] {
+        assert!(!commits_in(c), "{c}");
+    }
+    for c in [
+        // What is run, inside a substitution or behind it.
+        "echo \"$(date)\"; git commit -m x", "echo \"$(git commit -m x) done\"", "echo \"$(echo \"$(git commit -m x)\")\"",
+        "echo \"$(date) $(git commit -m x)\"", "echo \"$(date)\" && git commit -m x",
+        // Text that something runs.
+        "echo \"$(date); git commit -m x\" | sh", "sh -c \"$(date); git commit -m x\"", "bash <<EOF\n$(date)\ngit commit\nEOF",
+        "x=\"$(date) git commit\"; $x", "PAGER=sh echo \"$(date) git commit\"", "xargs echo \"$(date) git commit\"",
+        "git rebase -x \"$(date) git commit\"", "printf -v \"$(date) git commit\"", "iex \"$(echo x); git commit\"",
+        // What a redirection names is no argument.
+        "git < push commit -m x \"$(date)\"", "git > log commit -m x \"$(date)\"",
+        // Where the here-document may end elsewhere, or the shells read the quotes differently.
+        // Bash 3.2 does not know here-documents when it looks for the `)`, so there these would run.
+        "echo \"$(cat <<'EOF'\n)\"; git commit -m x; \"\nEOF\n)\"", "echo \"$(cat <<'EOF'\n# (\n)\"; git commit -m x; \"\nEOF\n)\"",
+        "echo \"$(cat <<'EOF'\nEOF)\"; git commit -m x\necho \"\nEOF\n)\"",
+        "echo \"$(cat <<EOF\n$(git commit -m x)\nEOF\n)\"", "echo \"$(cat <<EOF\n`git commit -m x`\nEOF\n)\"",
+        "echo \"$(cat <<'EOF'\nx\n EOF\n)\"; git commit -m x", "echo \"a`\" $(date); git commit -m x #\"",
+        "echo \\\" $(date); git commit -m x #\"", "echo x#'\n' $(date); git commit -m x",
+        "echo @\"\n\" $(date); git commit -m x\n\"@", "echo ${x:-\"$(date)\"}; git commit -m x",
+        "echo \"$((1<<2))\"\ngit commit -m x", "echo \"$( (git commit -m x) )\"",
+    ] {
+        assert!(commits_in(c), "{c}");
+    }
+}
