@@ -259,6 +259,31 @@ async fn descriptions_are_cut_and_schemas_are_objects() {
     assert!(told.contains("see\nbelow"), "{told}");
 }
 
+/// Claude's API refuses every request with a tool whose schema has another name among its properties.
+#[tokio::test]
+async fn arguments_with_names_that_claude_refuses_are_told_in_words_and_sent_as_they_are() {
+    let input = json!({"$filter": "a eq 1", "top": "2"});
+    let mut s = set(vec![stand_in("s", "normal")], |s| s, vec![calls(&[("mcp__s__odata", input.clone())])]).await;
+    s.model.replies.lock().unwrap().push(says("done"));
+    s.user.will(Answer::Yes);
+    let r = s.say().await;
+    assert!(!r[0].error && r[0].text == from("s", &input.to_string()), "{}", r[0].text);
+    assert_eq!(s.user.asked.lock().unwrap()[0].input, input, "the question shows what is sent");
+
+    let (tools, _) = misan_harness::tools::mcp::connect(&[stand_in("s", "normal")], &std::env::temp_dir()).await;
+    let schema = tools.iter().find(|t| t.spec().name == "mcp__s__odata").unwrap().spec().schema.clone();
+    let listed: Vec<_> = schema["properties"].as_object().unwrap().keys().collect();
+    let fits = |n: &str| n.len() <= 64 && n.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
+    assert!(listed.len() == 1 && listed[0] == "top" && fits(listed[0]), "{schema}");
+    assert_eq!(schema["required"], json!(["top"]));
+    // Nothing may forbid the arguments that are no longer listed.
+    assert!(schema.get("additionalProperties").is_none(), "{schema}");
+    let told = schema["description"].as_str().unwrap_or_default();
+    for name in ["\"$filter\"", "\"@type\"", "\"$.a_1-b\"", &"n".repeat(65), "required: [\"$filter\"]"] {
+        assert!(told.contains(name), "{name}: {told}");
+    }
+}
+
 #[tokio::test]
 async fn the_users_rules_cover_servers_and_single_tools() {
     let echo = || ("mcp__s__echo", json!({"text": "hi"}));
