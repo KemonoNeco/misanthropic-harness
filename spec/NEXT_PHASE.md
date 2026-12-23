@@ -4,7 +4,8 @@ Requirements for the harness, chosen by the developer on 2026-12-22 after a revi
 **All that goes into the base was built on 2026-12-23**, and is marked so in the overview. The plugins and N19 are not built yet. What
 the harness does today is in [COVERAGE.md](COVERAGE.md).
 
-This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is, and it is unchanged.
+This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is. On 2026-12-23 its rules C07 and C06 were changed;
+this phase needed neither change.
 
 How to read an entry:
 - **Asked** is the developer's own words, copied as written. An entry whose words are only "need this" names the offered feature.
