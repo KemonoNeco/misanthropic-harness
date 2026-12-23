@@ -4,8 +4,10 @@ use super::*;
 use crate::settings::{display, fold, native};
 use serde::Deserialize;
 use serde_json::json;
-use std::process::{Command, Stdio};
-use std::time::SystemTime;
+use std::io::Read as _;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{MutexGuard, TryLockError};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The worktree that the agent is in.
 pub struct Tree {
@@ -50,18 +52,72 @@ impl Tree {
 /// What the two tools share.
 pub type Place = Arc<Mutex<Option<Tree>>>;
 
+/// How long one git command may take. Checking out a large repository takes many minutes.
+const LIMIT: Duration = Duration::from_secs(30 * 60);
+const STOPPED: &str = "git: it did not end in time and was stopped.";
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+    git_within(dir, args, LIMIT).map(|out| String::from_utf8_lossy(&out).trim().into())
+}
+
+/// Stops git with what it started, such as a hook.
+fn stop(git: &mut Child) {
+    #[cfg(unix)]
+    let below = super::shell::descendants(git.id());
+    #[cfg(windows)]
+    {
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &git.id().to_string()]).stdout(Stdio::null()).stderr(Stdio::null());
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+        let _ = c.status();
+    }
+    let _ = git.kill();
+    #[cfg(unix)]
+    super::shell::kill_each(&below);
+    let _ = git.wait();
+}
+
+/// Waits for git itself to end, and no longer than `limit`.
+fn wait(git: &mut Child, limit: Duration) -> Result<ExitStatus, String> {
+    let (end, mut pause) = (Instant::now() + limit, Duration::from_millis(1));
+    loop {
+        match git.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) if Instant::now() < end => std::thread::sleep(pause),
+            Ok(None) => {
+                stop(git);
+                return Err(STOPPED.into());
+            }
+            Err(e) => return Err(format!("git was lost track of: {e}.")),
+        }
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+/// What git wrote, as bytes, since names of files need not be text.
+fn git_within(dir: &Path, args: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
+    // Into files, not pipes: a hook can leave a program running, which would hold a pipe open for as long as it likes.
+    let file = || tempfile::NamedTempFile::new().and_then(|f| Ok((f.reopen()?, f)));
+    let (to_out, out) = file().map_err(|e| format!("git could not start: {e}."))?;
+    let (to_err, err) = file().map_err(|e| format!("git could not start: {e}."))?;
     let mut c = Command::new("git");
     // Hooks of the repository run too.
     for name in crate::env::Env::default().left_out(&[]) {
         c.env_remove(name);
     }
-    c.args(args).current_dir(native(dir)).stdin(Stdio::null());
+    c.args(args).current_dir(native(dir)).stdin(Stdio::null()).stdout(to_out).stderr(to_err);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
-    let out = c.output().map_err(|e| format!("git could not start: {e}."))?;
-    let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-    if out.status.success() { Ok(text(&out.stdout)) } else { Err(format!("git: {}", text(&out.stderr))) }
+    let mut child = c.spawn().map_err(|e| format!("git could not start: {e}."))?;
+    let status = wait(&mut child, limit)?;
+    let read = |f: tempfile::NamedTempFile| {
+        let mut all = Vec::new();
+        f.as_file().read_to_end(&mut all).map(|_| all).map_err(|e| format!("What git wrote can't be read: {e}."))
+    };
+    if status.success() {
+        return read(out);
+    }
+    Err(format!("git: {}", String::from_utf8_lossy(&read(err)?).trim()))
 }
 
 pub struct EnterWorktree(Spec, Place, Arc<jobs::Jobs>);
@@ -105,7 +161,7 @@ fn asks(path: &Path) -> String {
 
 /// Makes a worktree with a new branch. If that fails, only what this call made is removed: git can leave a part behind,
 /// for example if a hook fails.
-fn add(project: &Path, root: &Path, branch: &str) -> Result<(), String> {
+fn add(project: &Path, root: &Path, branch: &str, limit: Duration) -> Result<(), String> {
     let place = display(root);
     let here = fold(&format!("worktree {place}"));
     let listed = |list: &str| {
@@ -119,9 +175,16 @@ fn add(project: &Path, root: &Path, branch: &str) -> Result<(), String> {
     }
     // Only one of two sessions can make the branch, so whoever did owns all that follows.
     git(project, &["branch", "--no-track", branch, "HEAD"])?;
-    git(project, &["worktree", "add", &place, branch]).map(|_| ()).inspect_err(|_| {
-        if git(project, &["worktree", "list", "--porcelain"]).is_ok_and(|l| listed(&l) == Some(true)) {
-            let _ = git(project, &["worktree", "remove", "--force", &place]);
+    git_within(project, &["worktree", "add", &place, branch], limit).map(|_| ()).inspect_err(|e| {
+        // Git locks a worktree while it makes it, and if it was stopped, it may not have given it the branch yet.
+        let stopped = e == STOPPED;
+        let entry = git(project, &["worktree", "list", "--porcelain"]).ok().and_then(|l| listed(&l));
+        if entry == Some(true) || (stopped && entry.is_some()) {
+            let _ = git(project, &["worktree", "remove", "--force", "--force", &place]);
+        }
+        if stopped {
+            // Only if it is empty.
+            let _ = std::fs::remove_dir(root);
         }
         let _ = git(project, &["branch", "-D", branch]);
     })
@@ -143,8 +206,18 @@ impl EnterWorktree {
     }
 }
 
-fn lock(p: &Place) -> std::sync::MutexGuard<'_, Option<Tree>> {
+fn lock(p: &Place) -> MutexGuard<'_, Option<Tree>> {
     p.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The same without waiting, for `plan`, which runs where others wait too. `None` while a call that was left behind
+/// still makes or removes a worktree.
+fn free(p: &Place) -> Option<MutexGuard<'_, Option<Tree>>> {
+    match p.try_lock() {
+        Ok(place) => Some(place),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 impl Tool for EnterWorktree {
@@ -156,7 +229,8 @@ impl Tool for EnterWorktree {
         if a.name.is_some() && a.path.is_some() {
             return Err("Give name or path, not both.".into());
         }
-        if lock(&self.1).is_some() {
+        // If one is being made or removed, `run` waits for that and then says what is so.
+        if free(&self.1).is_some_and(|p| p.is_some()) {
             return Err("This session is in a worktree already. Leave it with ExitWorktree first.".into());
         }
         let mut plan = Plan { effects: vec![XEffect::OnRequestOnly], ..Access::Outside.into() };
@@ -200,7 +274,7 @@ impl Tool for EnterWorktree {
                 let name = a.name.unwrap_or_else(made_up);
                 let root = project.join(".claude").join("worktrees").join(&name);
                 let branch = format!("worktree-{name}");
-                add(&project, &root, &branch)?;
+                add(&project, &root, &branch, LIMIT)?;
                 let moved = || {
                     let path = project_in(&root, &prefix)?;
                     // With links followed, as git lists it.
@@ -276,9 +350,15 @@ impl Tool for ExitWorktree {
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let a: ExitArgs = args("ExitWorktree", input)?;
-        let place = lock(&self.1);
-        let t = place.as_ref().ok_or("This session is not in a worktree.")?;
         let removes = a.action == Action::Remove;
+        let Some(place) = free(&self.1) else {
+            // The question for a removal names the folder, which is not known yet. Keeping it can wait in `run`.
+            if removes {
+                return Err("A worktree is still being made or removed. Try again in a moment.".into());
+            }
+            return Ok(Plan { effects: vec![XEffect::OnRequestOnly], ..Access::Outside.into() });
+        };
+        let t = place.as_ref().ok_or("This session is not in a worktree.")?;
         if removes && !t.ours {
             return Err(format!(
                 "The worktree {} was there before this session went into it, so it is not removed. Leave it with keep.",
@@ -384,5 +464,34 @@ impl Tool for ExitWorktree {
             }
             left.into()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for args in [&["init", "-q"][..], &["commit", "-qm", "a", "--allow-empty"]] {
+            git(dir.path(), &[&["-c", "user.name=t", "-c", "user.email=t@t"][..], args].concat()).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn a_worktree_that_git_takes_too_long_to_make_leaves_nothing_behind() {
+        let dir = repository();
+        let hook = dir.path().join(".git/hooks/post-checkout");
+        std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+        std::fs::write(&hook, "#!/bin/sh\nsleep 120\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let root = dir.path().canonicalize().unwrap().join(".claude/worktrees/t");
+        let e = add(dir.path(), &root, "worktree-t", Duration::from_secs(5)).unwrap_err();
+        assert!(e.contains("did not end in time"), "{e}");
+        assert!(!root.exists());
+        assert_eq!(git(dir.path(), &["branch", "--list", "worktree-*"]).unwrap(), "");
+        assert_eq!(git(dir.path(), &["worktree", "list"]).unwrap().lines().count(), 1);
     }
 }

@@ -516,3 +516,49 @@ async fn an_idle_agent_is_gone_with_the_worktree_it_worked_in() {
     assert!(sent_to.error && sent_to.text.contains("worktree was removed"), "{}", sent_to.text);
     assert!(list.text.contains("home") && !list.text.contains("away"), "{}", list.text);
 }
+
+/// Puts a `post-checkout` hook into the repository.
+fn hook(s: &Set, script: &str) {
+    let path = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A shell loop that lasts until the file is there, or two minutes if the test fails.
+fn wait_for(file: &Path) -> String {
+    let file = display(file);
+    format!("n=0; while [ ! -e '{file}' ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done")
+}
+
+#[tokio::test]
+async fn a_program_that_a_hook_leaves_running_does_not_hold_up_the_worktree_tools() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let (go, ended) = (marks.path().join("go"), marks.path().join("ended"));
+    // It keeps the output of git open.
+    hook(&s, &format!("({}; echo > '{}') &", wait_for(&go), display(&ended)));
+    let r = s.turn(vec![enter()]).await;
+    assert!(!r[0].error && !ended.exists(), "{}", r[0].text);
+    std::fs::write(&go, "").unwrap();
+    until(|| ended.exists()).await;
+}
+
+#[tokio::test]
+async fn a_worktree_that_is_still_being_made_is_said_to_be_so() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let (go, started) = (marks.path().join("go"), marks.path().join("started"));
+    hook(&s, &format!("echo > '{}'; {}", display(&started), wait_for(&go)));
+    dropped(&mut s, enter()).await;
+    until(|| started.exists()).await;
+    // Asking does not wait, which would hold up everything else on this thread.
+    let r = s.turn(vec![exit("remove")]).await;
+    assert!(r[0].error && r[0].text.contains("still being made or removed"), "{}", r[0].text);
+    assert!(!go.exists() && s.tree().join("a.txt").exists());
+    std::fs::write(&go, "").unwrap();
+    // This one waits until it is made.
+    let r = s.turn(vec![exit("keep")]).await;
+    assert!(!r[0].error && r[0].text.contains("Left the worktree"), "{}", r[0].text);
+}
