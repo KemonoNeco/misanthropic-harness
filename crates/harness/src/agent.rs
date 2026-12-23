@@ -655,6 +655,8 @@ impl Agent {
         // Another one may answer what this one was stopped at.
         self.halted.take_if(|h| h.stopped);
         self.untell(self.unanswered(), |h| h.stopped);
+        // It can hold more or less than the old one, and has not failed to sum up.
+        (self.next_try, self.no_summary) = (0, false);
         self.model = model;
     }
 

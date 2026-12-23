@@ -619,6 +619,22 @@ async fn a_failed_summary_is_tried_again_once_the_conversation_has_grown() {
     assert_eq!(asked, [false, true, false, false, true, false]);
 }
 
+#[tokio::test]
+async fn after_a_change_of_the_model_a_summary_that_is_due_is_not_put_off() {
+    let blip = || Err(ModelError::new(ErrorKind::Connection, "blip"));
+    let next = |input| used(says("a"), input);
+    let mut s = set(vec![next(9000), blip(), next(9100), blip(), next(9200)]);
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("first", &mut |_| {}).await.unwrap();
+    s.agent.say("second", &mut |_| {}).await.unwrap();
+    s.agent.set_model(s.model.clone());
+    s.agent.say("third", &mut |_| {}).await.unwrap();
+    let asked: Vec<_> = s.model.sent.lock().unwrap().iter().map(|m| asks_for_summary(m)).collect();
+    assert_eq!(asked, [false, true, false, true, false]);
+    // The new model has not failed yet, so no note takes the place of the conversation at its first failure.
+    assert!(!last(&s).contains("No summary could be made"), "{}", last(&s));
+}
+
 /// Services count the system prompt and the tools too, of which the harness knows nothing until then.
 #[tokio::test]
 async fn a_summary_that_makes_too_little_room_is_not_repeated_at_every_step() {
