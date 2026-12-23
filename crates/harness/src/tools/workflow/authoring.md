@@ -54,8 +54,8 @@ Agents share the project folder. Don't let two of them change the same file at t
 
 - At most 8 agents work at once, and 200 in all. More wait their turn; the 201st throws.
 - A prompt of `agent` may have 200,000 bytes, a label 1,000 and a schema 20,000. Let agents read long texts from files.
-- There are no files, network, timers, modules or `Proxy`. Let an agent do such work.
-- The functions of arrays take real arrays of at most 10,000,000 places.
+- There are no files, network, timers, modules, `Proxy`, `eval` or `Function`. Let an agent do such work.
+- Array functions take real arrays of at most 10,000,000 places. Built-ins that would run too long throw.
 - `Date.now()`, `new Date()` without arguments and `Math.random()` throw. Pass such values in `args`.
 - A script that computes for more than 3 seconds without waiting for an agent, or that needs more than 64 MB, ends
   with an error.

@@ -301,6 +301,13 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   and told in its description, so no service checks its type. The model gives it under its own name. Only the names at the
   top of a schema are looked at. Not tried against the service
   (`arguments_with_names_that_claude_refuses_are_told_in_words_and_sent_as_they_are`).
+- A workflow script is stopped, by its clock or by `TaskStop`, where the engine looks at the clock, which most built-in
+  functions don't do. Those that can take long look at it first, or take only what they can do in seconds
+  (`built_ins_that_would_run_for_hours_end_in_time`, `built_ins_that_take_far_longer_than_their_text_are_limited`,
+  `a_script_cant_get_around_the_limits_of_built_ins`). One call that has begun still runs to its end. Operators and
+  conversions can't be limited. The engine only looks at the clock after thousands of them, so a script that loops over
+  slow ones, such as arithmetic on a `BigInt` of a million bits or `String` of one, keeps a processor busy long after it
+  was stopped. The same can happen while a script is compiled that is made to be slow for the compiler.
 - Messages about an MCP server name only the scheme and host of its address, and hide its keys, user name and password from 8 bytes on, as written and decoded.
   For a server started by a command, that covers addresses among its arguments and the values of flags and variables named
   after a key, token, secret or password. A secret in any other argument can show up in its error messages.
