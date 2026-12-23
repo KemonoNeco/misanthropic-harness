@@ -453,11 +453,20 @@ impl Lines<'_> {
         }
     }
 
-    /// Shows each match in these lines on its own.
-    fn parts(&mut self, first: u64, bytes: &[u8]) {
+    /// Shows each match in these lines on its own, without the first `skip` and at most `most` of the others.
+    fn parts(&mut self, first: u64, bytes: &[u8], mut skip: usize, mut most: usize) {
         // The number of the line at `seen`. Counting from the start for each match would take for ever in a long block.
         let (re, mut number, mut seen) = (self.re, first, 0);
         let _ = re.find_iter(bytes, |m| {
+            if skip > 0 {
+                skip -= 1;
+                return true;
+            }
+            if most == 0 {
+                self.full = true;
+                return false;
+            }
+            most -= 1;
             if !m.is_empty() {
                 number += bytes[seen..m.start()].iter().filter(|b| **b == b'\n').count() as u64;
                 seen = m.start();
@@ -512,8 +521,9 @@ impl Sink for Lines<'_> {
                 *self.skip -= found;
                 self.held.clear();
             } else {
-                // A block is not split: it is shown whole if any of it belongs to this page.
-                *self.skip = 0;
+                // A block is not split: it is shown whole if any of it belongs to this page. Matches that are shown alone
+                // are, unless they come as a block.
+                let skip = std::mem::take(self.skip);
                 self.shown = true;
                 let first = m.line_number().unwrap_or(0);
                 for (n, bytes) in std::mem::take(&mut self.held) {
@@ -522,7 +532,11 @@ impl Sink for Lines<'_> {
                     }
                 }
                 match self.only {
-                    true => self.parts(first, m.bytes()),
+                    true if searcher.multi_line() => self.parts(first, m.bytes(), 0, usize::MAX),
+                    true => {
+                        let most = (self.room - self.hits).saturating_sub(skip);
+                        self.parts(first, m.bytes(), skip, most);
+                    }
                     false => self.line(':', m.line_number(), m.bytes()),
                 }
             }

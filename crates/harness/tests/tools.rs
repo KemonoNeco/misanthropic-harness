@@ -995,6 +995,12 @@ async fn grep_counts_every_match_in_a_line() {
     let one = json!({"pattern": "a", "output_mode": "content", "-o": true, "head_limit": 2, "offset": 3});
     let out = r.call("Grep", one).await.unwrap().text;
     assert!(out.contains("a.txt:3:a") && !out.contains("a.txt:1:"), "{out}");
+    // A page can begin and end within a line.
+    for (offset, lines) in [(0, 2), (2, 1)] {
+        let page = json!({"pattern": "a", "output_mode": "content", "-o": true, "head_limit": 2, "offset": offset});
+        let out = r.call("Grep", page).await.unwrap().text;
+        assert_eq!(out.matches("a.txt:1:a").count(), lines, "{offset}: {out}");
+    }
 }
 
 #[tokio::test]
