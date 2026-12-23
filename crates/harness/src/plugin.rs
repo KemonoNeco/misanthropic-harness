@@ -2,11 +2,18 @@
 //!
 //! A plugin is a crate of its own, in `plugins/`, that the program puts into [`Config::plugins`]. When the session
 //! starts, the plugin registers what it adds. Everything it adds still takes the one path of every call: the guard
-//! checks its tools like any other, and its rules can refuse a call but never allow one. See docs/plugins.md.
+//! checks its tools like any other, and its rules and hooks can refuse a call but never allow one. See docs/plugins.md.
 //!
 //! Plugins are code that the program was built with. Nothing loads them from a project.
 //!
 //! [`Config::plugins`]: crate::session::Config::plugins
+
+mod calls;
+pub(crate) mod hooks;
+
+pub use calls::{Answered, Caller};
+pub(crate) use calls::Ask;
+pub use hooks::{Called, Ending, Hooks, Then};
 
 use crate::settings::Settings;
 use crate::tools::jobs::{Jobs, Notices};
@@ -27,8 +34,18 @@ pub trait Plugin: Send + Sync {
     fn register(&self, to: &mut Registry) -> io::Result<()>;
 }
 
+/// An agent of the session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Who {
+    /// No two agents have the same, while a name can be used again.
+    pub id: u64,
+    /// Nothing for the main agent.
+    pub name: Option<Arc<str>>,
+}
+
 /// A call as a rule sees it, after the tool worked out what it would do and before anyone is asked about it.
 pub struct Look<'a> {
+    pub agent: &'a Who,
     pub tool: &'a str,
     pub input: &'a Value,
     pub access: &'a Access,
@@ -42,8 +59,12 @@ pub struct Look<'a> {
 /// every call of every agent of the session, so it has to be quick.
 pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
-/// The rules of all plugins, each with its plugin's name.
-pub(crate) type Rules = Arc<[(String, Box<Rule>)]>;
+/// What all plugins have to say about calls and turns, each with its plugin's name.
+#[derive(Default)]
+pub(crate) struct Say {
+    pub rules: Vec<(String, Box<Rule>)>,
+    pub hooks: Vec<(String, Box<dyn Hooks>)>,
+}
 
 /// Collects what plugins add to one session.
 pub struct Registry {
@@ -54,7 +75,7 @@ pub struct Registry {
     pub(crate) tools: Vec<Arc<dyn Tool>>,
     pub(crate) main_tools: Vec<Arc<dyn Tool>>,
     pub(crate) instructions: String,
-    rules: Vec<(String, Box<Rule>)>,
+    say: Say,
 }
 
 impl Registry {
@@ -67,7 +88,7 @@ impl Registry {
             tools: vec![],
             main_tools: vec![],
             instructions: String::new(),
-            rules: vec![],
+            say: Say::default(),
         }
     }
 
@@ -76,8 +97,8 @@ impl Registry {
         plugin.register(self).map_err(|e| io::Error::new(e.kind(), format!("The plugin {}: {e}", self.plugin)))
     }
 
-    pub(crate) fn take_rules(&mut self) -> Rules {
-        std::mem::take(&mut self.rules).into()
+    pub(crate) fn take_say(&mut self) -> Arc<Say> {
+        Arc::new(std::mem::take(&mut self.say))
     }
 
     /// Fails if a plugin's tool has the name of another tool. The guard and the user's rules know tools by their names.
@@ -131,7 +152,12 @@ impl Registry {
     /// Adds a rule that can refuse calls. It can't allow any: the user's rules, the questions and the proven rule check
     /// stay as they are.
     pub fn rule(&mut self, rule: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
-        self.rules.push((self.plugin.clone(), Box::new(rule)));
+        self.say.rules.push((self.plugin.clone(), Box::new(rule)));
+    }
+
+    /// Adds hooks: before a call runs, after it, and when a turn ends. They hold for every agent.
+    pub fn hooks(&mut self, hooks: impl Hooks + 'static) {
+        self.say.hooks.push((self.plugin.clone(), Box::new(hooks)));
     }
 }
 

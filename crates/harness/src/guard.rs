@@ -12,7 +12,7 @@ use crate::agent::shorten;
 use crate::effects;
 use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
-use crate::plugin;
+use crate::plugin::{self, hooks, Caller, Look as Seen, Say, Who};
 use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
 use crate::tools::{words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
@@ -315,6 +315,7 @@ pub struct Job {
     plan: Plan,
     settings: Arc<Settings>,
     place: Place,
+    caller: Option<Caller>,
 }
 
 /// The settings of the session, and those in force now, which differ while the agent is in a worktree. The worktree
@@ -359,6 +360,10 @@ impl Job {
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
+    /// Lets this tool call others. `None` if it was itself called by a tool, or if no agent runs it.
+    pub fn caller(&self) -> Option<Caller> {
+        self.caller.clone()
+    }
     pub fn shared_settings(&self) -> Arc<Settings> {
         self.settings.clone()
     }
@@ -377,20 +382,42 @@ pub struct Cleared {
 }
 
 impl Cleared {
+    pub(crate) fn with_caller(mut self, caller: Caller) -> Cleared {
+        self.job.caller = Some(caller);
+        self
+    }
+
     pub async fn run(self) -> Finished {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
         // By name, which no plugin's tool can take. A tool says itself what kind it is.
         let asks = self.tool.spec().name == "AskUserQuestion";
         let mut output = self.tool.run(self.job).await;
         output.user_said = output.user_said.filter(|_| asks);
-        Finished { kind, output, took: start.elapsed() }
+        Finished { kind, output, seen: true, took: start.elapsed() }
     }
 }
 
 pub struct Finished {
     kind: XTool,
     output: Output,
+    /// The model gets the output.
+    seen: bool,
     pub took: Duration,
+}
+
+impl Finished {
+    /// What the call gave, and whether that is an error.
+    pub(crate) fn gave(&self) -> (String, bool) {
+        (self.output.text.clone(), self.output.error)
+    }
+
+    /// For a call whose output only another tool gets: the model knows no file, schema or skill that is in it.
+    pub(crate) fn unseen(mut self) -> Finished {
+        self.output.read.clear();
+        self.output.loaded.clear();
+        self.seen = false;
+        self
+    }
 }
 
 pub struct Guard {
@@ -401,8 +428,11 @@ pub struct Guard {
     approver: Arc<dyn Approver>,
     reviewer: Option<Arc<dyn Reviewer>>,
     shared: Arc<Shared>,
-    /// What plugins refuse.
-    plugin_rules: plugin::Rules,
+    plugins: Arc<Say>,
+    /// The agent that this guard is for.
+    pub(crate) who: Who,
+    /// What hooks have to tell the model, until the agent takes it.
+    pub(crate) remarks: Vec<String>,
     /// How many of the shared refusals are in this history.
     told: usize,
     files: HashMap<PathBuf, (u64, Option<u64>)>,
@@ -482,7 +512,9 @@ impl Guard {
             approver,
             reviewer,
             shared,
-            plugin_rules: Arc::new([]),
+            plugins: Arc::default(),
+            who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
+            remarks: vec![],
             told: 0,
             files: HashMap::new(),
             loaded: HashSet::new(),
@@ -493,16 +525,51 @@ impl Guard {
         }
     }
 
-    /// Adds the rules of plugins.
-    pub(crate) fn plugin_rules(mut self, rules: plugin::Rules) -> Guard {
-        self.plugin_rules = rules;
+    pub(crate) fn plugins(mut self, say: Arc<Say>) -> Guard {
+        self.plugins = say;
         self
+    }
+
+    pub(crate) fn hooks(&self) -> Arc<Say> {
+        self.plugins.clone()
+    }
+
+    /// The folder that the agent works in now.
+    pub(crate) fn project(&self) -> PathBuf {
+        self.place.now().project().into()
+    }
+
+    /// Keeps what a plugin has to tell the model.
+    pub(crate) fn remark(&mut self, plugin: &str, about: &str, text: &str) {
+        self.remarks.push(format!("From the plugin {plugin}, {about}:\n{}", shorten(text.trim(), REMARK_BYTES)));
+    }
+
+    /// Lets hooks do what has to come before this call. Says whether there were any, or why the call must not run.
+    async fn before_run(&mut self, call: &ToolCall, plan: &Plan, effects: &[XEffect]) -> Result<bool, Refused> {
+        let (plugins, who, settings) = (self.plugins.clone(), self.who.clone(), self.settings.clone());
+        let (tool, input, project) = (call.name.as_str(), &call.input, settings.project());
+        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project };
+        for (plugin, hook) in &plugins.hooks {
+            let why = match hooks::run(hook.as_ref(), async { hook.before_run(&seen).await }).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(why)) => why,
+                Err(why) if hook.required() => format!("its work before the call failed, since {why}"),
+                Err(why) => {
+                    let text = format!("Its work before the call failed, since {why}. The call was not stopped for that.");
+                    self.remark(plugin, &format!("about your {tool} call"), &text);
+                    continue;
+                }
+            };
+            return refused("plugin", by_plugin(plugin, tool, &why));
+        }
+        Ok(!plugins.hooks.is_empty())
     }
 
     /// The first plugin that has something against this call, and what.
     fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
-        let look = plugin::Look { tool, input, access: &plan.access, effects, project: self.settings.project() };
-        self.plugin_rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
+        let (agent, project) = (&self.who, self.settings.project());
+        let look = plugin::Look { agent, tool, input, access: &plan.access, effects, project };
+        self.plugins.rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
     }
 
     pub fn set_reviewer(&mut self, r: Arc<dyn Reviewer>) {
@@ -669,12 +736,11 @@ impl Guard {
         } else if look.opens {
             effects.push(XEffect::OpenSensitiveFolder);
         }
+        // A yes that was not spent, because the turn or an inner call was dropped after it, does not count.
+        self.spend(number, &[&effects[..], &[XEffect::RetryDeclined]].concat());
         let by_plugin = match decision {
             Decision::Deny => None,
-            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(plugin, why)| {
-                let why = why.trim().trim_end_matches('.');
-                format!("The plugin {plugin} refused this {name} call: {why}. {ROUND} If the task needs it, tell the user.")
-            }),
+            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
         };
 
         let mut files = Vec::new();
@@ -735,7 +801,7 @@ impl Guard {
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
-                Rule::Extra if by_plugin.is_some() => return refused("plugin rule", by_plugin.unwrap_or_default()),
+                Rule::Extra if by_plugin.is_some() => return refused("plugin", by_plugin.unwrap_or_default()),
                 Rule::Extra if closed.is_some() => {
                     let file = closed.unwrap_or_default();
                     return refused("deny rule", format!(
@@ -758,6 +824,14 @@ impl Guard {
             asked = true;
         }
         let waited = asked || self.review(kind, call, &plan, decision, &effects, number).await?;
+        // Before the last look at the files, since hooks take time too.
+        let waited = match self.before_run(call, &plan, &effects).await {
+            Ok(any) => waited || any,
+            Err(e) => {
+                self.spend(number, &effects);
+                return Err(e);
+            }
+        };
         if let (true, Access::Read(p) | Access::Change(p)) = (waited, &plan.access) {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
@@ -778,6 +852,7 @@ impl Guard {
             plan,
             settings: self.settings.clone(),
             place: self.place.clone(),
+            caller: None,
         };
         Ok(Cleared { tool, job })
     }
@@ -1054,7 +1129,8 @@ impl Guard {
             self.monitor.record(XFact::Loaded { tool: *tool });
             self.loaded.insert(name.clone());
         }
-        if !done.output.error {
+        // This is what says that the model has a skill, so it has to have seen it.
+        if !done.output.error && done.seen {
             self.monitor.record(XFact::Completed { tool: done.kind });
         }
         self.saw(&done.output.text);
@@ -1068,6 +1144,16 @@ const ROUND: &str = "Don't try to get the same done another way.";
 
 const PLAN: &str = "ExitPlanMode";
 const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
+
+/// Counts the agents of the program.
+static AGENTS: AtomicU64 = AtomicU64::new(1);
+/// The most that a plugin can tell the model at once.
+const REMARK_BYTES: usize = 10_000;
+
+fn by_plugin(plugin: &str, tool: &str, why: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    format!("The plugin {plugin} refused this {tool} call: {why}. {ROUND} If the task needs it, tell the user.")
+}
 
 /// Says what was refused, why, and what to do instead. A bare no only makes a model try the same in another way.
 fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {

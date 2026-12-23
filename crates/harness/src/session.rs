@@ -176,7 +176,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
 
     let mut plugins = Registry::new(settings.clone(), notices.clone(), running.clone());
     c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
-    let plugin_rules = plugins.take_rules();
+    let say = plugins.take_say();
     if !plugins.instructions.is_empty() {
         let system = &mut c.options.system;
         *system = [system.as_str(), &plugins.instructions].join("\n\n").trim_start().into();
@@ -207,9 +207,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
         let look = hold_back(common.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back);
         let common = hold_back(common.clone(), &c.hold_back);
-        let plugin_rules = plugin_rules.clone();
+        let say = say.clone();
         move |name: &str, input: &Value, settings: Arc<Settings>| {
-            let mut guard = Guard::with(settings, user.clone(), reviewer.clone(), shared.clone()).plugin_rules(plugin_rules.clone());
+            let mut guard = Guard::with(settings, user.clone(), reviewer.clone(), shared.clone()).plugins(say.clone());
             guard.works_for("Agent", input);
             let tools = if agents::only_looks(input) { &look } else { &common };
             Agent::new(current(&model), tools.clone(), guard, record.clone(), options.clone()).sub_agent(name)
@@ -240,7 +240,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
-    let guard = Guard::with(settings, user, c.reviewer, shared).plugin_rules(plugin_rules);
+    let guard = Guard::with(settings, user, c.reviewer, shared).plugins(say);
     by_others.iter().for_each(|t| guard.saw(t));
     let tools = hold_back(tools, &c.hold_back);
     // From here on the agent stops the tasks when it goes away.

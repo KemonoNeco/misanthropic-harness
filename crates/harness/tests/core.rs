@@ -507,6 +507,10 @@ impl Crew {
     async fn news(&mut self) -> String {
         tokio::time::timeout(Duration::from_secs(9), self.agent.notice()).await.expect("no notice came");
         self.agent.go_on(&mut |_| {}).await.unwrap();
+        self.notes()
+    }
+    /// All notices that the model was told so far.
+    fn notes(&self) -> String {
         let sent = self.model.sent.lock().unwrap();
         sent.iter().filter_map(|m| if let Message::Note(t) = m { Some(t.as_str()) } else { None }).collect()
     }
@@ -557,7 +561,8 @@ async fn a_stopped_agent_is_gone_at_once_and_its_name_is_free() {
     assert!(!r[4].error && r[4].text.contains("<again>"), "{}", r[4].text);
     // The end of the old one does not take the new one along.
     assert!(!r[5].error, "{}", r[5].text);
-    assert!(s.news().await.contains("<more>"));
+    // Its answer may already have come during the turn.
+    assert!(s.notes().contains("<more>") || s.news().await.contains("<more>"));
 }
 
 #[tokio::test]

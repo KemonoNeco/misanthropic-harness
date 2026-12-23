@@ -19,6 +19,7 @@ It is a library without a program or window of its own, and still changing.
 |---|---|
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
+| [crates/testkit](crates/testkit) | Runs a plugin in a real session with a scripted model and user, for tests |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to write a plugin](docs/plugins.md) |
@@ -78,6 +79,9 @@ Features of the `misan-harness` crate, both off by default:
 ```bash
 cargo test --workspace --features claude
 ```
+
+One of the tests, `tests/layers.rs`, fails if the base ever depends on a plugin. There is no CI, so run the tests before
+merging, and the proof below after a change to `crates/gate` or `spec/tool_rules.rs`.
 
 The harness is developed on Windows. On Linux it builds and most tests pass, but 13 tests in `guard.rs` and `tools.rs`
 fail there: most need PowerShell or Windows paths.

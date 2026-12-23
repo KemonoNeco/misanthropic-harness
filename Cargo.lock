@@ -1815,7 +1815,18 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "misan-harness",
+ "misan-testkit",
  "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "misan-testkit"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
  "serde_json",
  "tempfile",
  "tokio",
