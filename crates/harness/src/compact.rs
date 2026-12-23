@@ -13,6 +13,8 @@ pub(crate) const LARGE: usize = 2_000;
 const NEWEST: usize = 4;
 /// How many of the user's messages stay.
 const USER_MESSAGES: usize = 200;
+/// The most of a summary that is kept for when a later one fails.
+pub(crate) const KEPT_SUMMARY: usize = 16_000;
 
 pub(crate) const SUM_UP: &str = "Sum up this conversation so that you can go on with the work from the summary alone. Use these \
     headings, and write \"none\" under one that has nothing:\n\
@@ -42,6 +44,7 @@ pub(crate) struct Room {
     pub facts: usize,
     pub steps: usize,
     pub tasks: usize,
+    pub summary: usize,
 }
 
 impl Room {
@@ -52,6 +55,7 @@ impl Room {
             facts: (all / 16).clamp(2_000, 12_000),
             steps: (all / 12).clamp(3_000, 16_000),
             tasks: (all / 8).clamp(8_000, 40_000),
+            summary: (all / 12).clamp(2_000, KEPT_SUMMARY),
         }
     }
 }
@@ -214,6 +218,8 @@ pub(crate) struct Block<'a> {
     pub carried: Vec<(String, String)>,
     pub facts: String,
     pub gist: &'a Gist,
+    /// The last summary that a model made, if the gist is none. Empty if there is nothing to carry along.
+    pub earlier: String,
     /// Where the whole conversation is.
     pub history: String,
 }
@@ -236,6 +242,10 @@ impl Block<'_> {
             let collected = collected.trim_end();
             let mark = end_mark(collected);
             text += &format!("Collected by the harness, not from me, up to the mark {mark}:\n{collected}\n[{mark}]\n\n");
+        }
+        if !self.earlier.is_empty() {
+            let mark = end_mark(&self.earlier);
+            text += &format!("Your earlier summary, up to the mark {mark}:\n{}\n[{mark}]\n\n", self.earlier);
         }
         let (title, gist) = match self.gist {
             Gist::Summary(s) => ("Your summary, up to the mark", s),

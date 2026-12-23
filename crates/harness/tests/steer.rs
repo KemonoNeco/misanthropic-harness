@@ -278,3 +278,159 @@ async fn a_waiting_message_that_is_kept_back_is_told_of_and_those_behind_it_stil
     let [Message::User(a), Message::User(b)] = &last[..] else { panic!("{last:?}") };
     assert_eq!((a.as_str(), b.as_str()), ("then this", "go"));
 }
+
+/// Sends a message for now while the first call that it hears of is being decided.
+struct Speaks(Mutex<Option<misan_harness::steer::Steer>>);
+
+impl Speaks {
+    fn speak(&self) {
+        if let Some(steer) = self.0.lock().unwrap().take() {
+            steer.say(When::Now, "don't run anything");
+        }
+    }
+}
+
+struct Says(Arc<Speaks>);
+
+impl misan_harness::guard::Reviewer for Says {
+    fn review<'a>(&'a self, _: &'a misan_harness::guard::Case) -> BoxFuture<'a, Option<misan_harness::guard::Verdict>> {
+        self.0.speak();
+        Box::pin(async { Some(misan_harness::guard::Verdict::Allow) })
+    }
+}
+
+/// Says yes to each question, and sends the message while it answers the first.
+struct Agrees(Arc<Speaks>, Arc<Mutex<u32>>);
+
+impl misan_harness::guard::Approver for Agrees {
+    fn ask<'a>(&'a self, _: &'a misan_harness::guard::Question) -> BoxFuture<'a, Answer> {
+        *self.1.lock().unwrap() += 1;
+        self.0.speak();
+        Box::pin(async { Answer::Yes })
+    }
+}
+
+#[tokio::test]
+async fn a_message_for_now_stops_a_call_that_is_still_being_decided() {
+    let speaks = Arc::new(Speaks(Mutex::default()));
+    let by = speaks.clone();
+    let mut s = set(vec![calls(&[bash("touch ran")]), says("ok")], |c| c.reviewer = Some(Arc::new(Says(by)))).await;
+    *speaks.0.lock().unwrap() = Some(s.agent.steer());
+    assert_eq!(s.go().await.unwrap(), Ended::Answer("ok".into()));
+    let last = s.last();
+    let [.., Message::Results(r), Message::User(t)] = &last[..] else { panic!("{last:?}") };
+    assert!(r[0].error && r[0].text.contains("new message"), "{r:?}");
+    assert_eq!(t, "don't run anything");
+    assert!(!s.dir.path().join("ran").exists());
+}
+
+#[tokio::test]
+async fn a_yes_for_a_call_that_a_new_message_skipped_does_not_count_again() {
+    let speaks = Arc::new(Speaks(Mutex::default()));
+    let asked = Arc::new(Mutex::new(0));
+    let by = Arc::new(Agrees(speaks.clone(), asked.clone()));
+    let replies = vec![calls(&[bash("touch ran")]), calls(&[bash("touch ran")]), says("ok")];
+    let mut s = set(replies, |c| c.approver = by).await;
+    *speaks.0.lock().unwrap() = Some(s.agent.steer());
+    s.go().await.unwrap();
+    assert_eq!(*asked.lock().unwrap(), 2);
+    assert!(s.dir.path().join("ran").exists());
+}
+
+/// Sends the message while the second file is about to be read.
+struct BeforeSecond(Arc<Speaks>);
+
+impl Plugin for BeforeSecond {
+    fn name(&self) -> &str {
+        "before"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(BeforeSecond(self.0.clone()));
+        Ok(())
+    }
+}
+
+impl Hooks for BeforeSecond {
+    fn before_run<'a>(&'a self, call: &'a misan_harness::plugin::Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        if call.input["file_path"].as_str().is_some_and(|p| p.ends_with("b.txt")) {
+            self.0.speak();
+        }
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn a_message_for_now_also_stops_the_calls_that_wait_to_run_beside_each_other() {
+    let speaks = Arc::new(Speaks(Mutex::default()));
+    let by = speaks.clone();
+    let read = |n: &str| ("Read", json!({ "file_path": n }));
+    let replies = vec![calls(&[read("a.txt"), read("b.txt")]), says("ok")];
+    let mut s = set(replies, |c| c.plugins.push(Arc::new(BeforeSecond(by)))).await;
+    for n in ["a.txt", "b.txt"] {
+        std::fs::write(s.dir.path().join(n), "words").unwrap();
+    }
+    *speaks.0.lock().unwrap() = Some(s.agent.steer());
+    s.go().await.unwrap();
+    let last = s.last();
+    let [.., Message::Results(r), Message::User(_)] = &last[..] else { panic!("{last:?}") };
+    assert!(r.iter().all(|r| r.text.contains("new message")), "{r:?}");
+}
+
+/// Ends the turn after the first call.
+struct Ender(Mutex<bool>);
+
+/// Never comes back from looking at the first call, and says that it began.
+struct Stuck(Arc<tokio::sync::Notify>, Mutex<bool>);
+
+impl Hooks for Ender {
+    fn after_call<'a>(&'a self, _: &'a misan_harness::plugin::Called<'a>) -> BoxFuture<'a, Then> {
+        let first = !std::mem::replace(&mut *self.0.lock().unwrap(), true);
+        Box::pin(async move { if first { Then::EndTurn("enough".into()) } else { Then::GoOn } })
+    }
+}
+
+impl Hooks for Stuck {
+    fn after_call<'a>(&'a self, _: &'a misan_harness::plugin::Called<'a>) -> BoxFuture<'a, Then> {
+        let first = !std::mem::replace(&mut *self.1.lock().unwrap(), true);
+        Box::pin(async move {
+            if first {
+                self.0.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Then::GoOn
+        })
+    }
+}
+
+struct EndsAndSticks(Arc<tokio::sync::Notify>);
+
+impl Plugin for EndsAndSticks {
+    fn name(&self) -> &str {
+        "ends"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(Ender(Mutex::default()));
+        to.hooks(Stuck(self.0.clone(), Mutex::default()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_end_of_the_turn_by_a_plugin_does_not_outlast_a_stop() {
+    let looking = Arc::new(tokio::sync::Notify::new());
+    let by = looking.clone();
+    let replies = vec![calls(&[bash("touch first")]), calls(&[bash("touch second")]), says("ok")];
+    let mut s = set(replies, |c| {
+        c.settings = c.settings.clone().allow("Bash").unwrap();
+        c.plugins.push(Arc::new(EndsAndSticks(by)));
+    })
+    .await;
+    let steer = s.agent.steer();
+    let talk = async {
+        looking.notified().await;
+        steer.stop_and_say("do this instead");
+    };
+    let (end, ()) = tokio::join!(s.go(), talk);
+    assert_eq!(end.unwrap(), Ended::Answer("ok".into()));
+    assert!(s.dir.path().join("second").exists());
+}
