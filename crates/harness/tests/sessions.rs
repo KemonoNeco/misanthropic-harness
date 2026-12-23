@@ -615,3 +615,40 @@ async fn a_session_is_free_as_soon_as_its_agent_is_dropped_though_another_still_
     });
     assert!(again, "{:?}", store.delete(&id));
 }
+
+#[tokio::test]
+async fn a_no_to_a_sub_agent_outlives_a_restart_though_the_main_agent_takes_no_step_after_it() {
+    let p = place();
+    let agent = ("Agent", json!({"description": "d", "prompt": "do it", "name": "bob", "run_in_background": true}));
+    let bash = ("Bash", json!({"command": "echo 1"}));
+    let task = ("TaskCreate", json!({"subject": "by bob", "description": "d"}));
+    let of_bob = [bash.clone(), task];
+    let model = Does::new(move |r, _| match (&r.messages[0], r.messages.last()) {
+        (Message::User(t), Some(Message::User(_))) if t == "do it" => calls(&of_bob),
+        (_, Some(Message::Results(_))) => says("done"),
+        _ => calls(std::slice::from_ref(&agent)),
+    });
+    p.user.will(Answer::No);
+    let mut a = session::start(p.config(model, None)).await.unwrap();
+    say(&mut a, "go").await;
+    // Until bob is done. The program ends before the main agent goes on.
+    a.notice().await;
+    assert_eq!(p.user.count(), 1);
+    drop(a);
+    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
+    let state = |key: &str| db.query_row("SELECT data FROM state WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap();
+    // What is the main agent's own stays its own.
+    assert_eq!(state("words"), r#"["go"]"#);
+
+    p.user.asked.lock().unwrap().clear();
+    let replies = vec![calls(&[bash, ("TaskList", json!({}))]), says("ok")];
+    let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    let mut c = p.config(model.clone(), Some(&p.only()));
+    // Even with a rule that lets all commands through.
+    c.settings = c.settings.allow("Bash").unwrap();
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "again").await;
+    let asked: Vec<_> = p.user.asked.lock().unwrap().iter().map(|q| q.why).collect();
+    assert_eq!(asked, [Why::DeclinedBefore]);
+    assert!(sent(&model).contains("by bob"), "{}", sent(&model));
+}

@@ -278,3 +278,31 @@ async fn a_waiting_message_that_is_kept_back_is_told_of_and_those_behind_it_stil
     let [Message::User(a), Message::User(b)] = &last[..] else { panic!("{last:?}") };
     assert_eq!((a.as_str(), b.as_str()), ("then this", "go"));
 }
+
+#[tokio::test]
+async fn a_no_that_reaches_an_idle_session_is_saved_there_at_once() {
+    let folder = tempfile::tempdir().unwrap();
+    let store = || Some(misan_harness::store::Store::open(folder.path()).unwrap());
+    let mut b = set(vec![says("ok")], |c| c.store = store()).await;
+    b.go().await.unwrap();
+    let to = b.agent.address();
+    let id = to.session().to_string();
+    let list = vec![calls(&[bash("echo secret-plan"), ("Tell", json!({"text": "hello"}))]), says("ok")];
+    let mut a = set(list, |c| c.plugins.push(Arc::new(Post(to, When::Later)))).await;
+    a.go().await.unwrap();
+    // It takes no step before its program ends.
+    let Set { agent, dir, .. } = b;
+    drop(agent);
+
+    let user = Arc::new(Script::default());
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[bash("echo secret-plan")]), says("ok")]), ..Fake::default() });
+    let settings = Settings::new(dir.path()).unwrap().allow("Bash").unwrap();
+    let mut c = Config::new(model, settings, user.clone());
+    c.skills.clear();
+    c.options = no_retries();
+    (c.store, c.resume) = (store(), Some(id));
+    let mut b = session::start(c).await.unwrap();
+    b.say("go on", &mut |_| {}).await.unwrap();
+    let asked: Vec<_> = user.asked.lock().unwrap().iter().map(|q| q.why).collect();
+    assert_eq!(asked, [Why::DeclinedBefore]);
+}

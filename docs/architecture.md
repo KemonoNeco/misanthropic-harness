@@ -63,9 +63,10 @@ which `crates/harness/tests/layers.rs` checks.
 ## What is saved, and what counts after a restart
 
 Each message, the start and the end of each call, and each summary is written before the next step begins. Beside them lies what the
-session knows: refusals, addresses that content named, the task list, the system prompt and the state of plugins. When a session
-goes on, **what restricts is still known, and what permits is not**: approvals are gone, and files have to be read again. A call that
-had begun gets a result that says it was interrupted, and is not run again.
+session knows: refusals, addresses that content named, the task list, the system prompt and the state of plugins. A sub-agent
+saves what it adds to this as it happens, like the main agent. When a session goes on, **what restricts is still known, and what
+permits is not**: approvals are gone, and files have to be read again. A call that had begun gets a result that says it was
+interrupted, and is not run again.
 
 ## Base or plugin?
 
