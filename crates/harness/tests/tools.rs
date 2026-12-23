@@ -1269,3 +1269,17 @@ async fn saving_keeps_the_other_names_of_a_file_and_leaves_one_that_may_not_be_w
         assert_eq!(r.text("c.txt"), "old\n");
     }
 }
+
+#[tokio::test]
+async fn null_counts_as_not_used_inside_the_arguments_too() {
+    let mut r = Rig::new();
+    let tool = std::sync::Arc::new(misan_harness::tools::talk::AskUserQuestion::new(r.user.clone()));
+    let options = json!([{"label": "a", "description": null}, {"label": "b"}]);
+    let input = json!({"questions": [{"question": "Which?", "options": options, "multi_select": null}]});
+    let call = misan_harness::model::ToolCall { id: "q".into(), name: "AskUserQuestion".into(), input };
+    r.user.chosen.lock().unwrap().push_back(vec!["a".into()]);
+    let cleared = r.guard.clear(tool, &call, 1).await.unwrap_or_else(|e| panic!("{}", e.message));
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(!out.error && out.text.contains("Answer: a"), "{}", out.text);
+}

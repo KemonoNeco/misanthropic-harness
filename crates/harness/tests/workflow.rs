@@ -975,3 +975,10 @@ async fn an_address_that_a_script_file_names_is_from_content() {
         assert_eq!(s.user.count(), 1, "only the workflow was asked about");
     }
 }
+
+#[tokio::test]
+async fn a_script_gets_its_arguments_with_the_nulls_in_them() {
+    let given = json!({"a": null, "b": [null, {"c": null}]});
+    let out = run("return args", Some(given), echo()).await;
+    assert!(out.contains(r#""a":null"#) && out.contains(r#"[null,{"c":null}]"#), "{out}");
+}

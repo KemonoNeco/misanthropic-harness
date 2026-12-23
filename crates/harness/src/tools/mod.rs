@@ -236,12 +236,23 @@ pub(crate) fn kind_of(name: &str) -> XTool {
     }
 }
 
-/// Reads the arguments, or says what is wrong with them. Models write null for arguments they don't use.
+/// A property that is null counts as not there, at any depth. A null item of a list stays.
+fn drop_unused(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|_, v| !v.is_null());
+            o.values_mut().for_each(drop_unused);
+        }
+        Value::Array(a) => a.iter_mut().for_each(drop_unused),
+        _ => {}
+    }
+}
+
+/// Reads the arguments, or says what is wrong with them. Models write null for arguments they don't use. A tool that
+/// passes a value on as it is takes it from the input, not from here.
 pub fn args<T: DeserializeOwned>(name: &str, input: &Value) -> Result<T, String> {
     let mut given = input.clone();
-    if let Value::Object(o) = &mut given {
-        o.retain(|_, v| !v.is_null());
-    }
+    drop_unused(&mut given);
     T::deserialize(given).map_err(|e| format!("Wrong arguments for {name}: {e}."))
 }
 
