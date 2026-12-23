@@ -5,6 +5,7 @@ use misan_harness::guard::*;
 use misan_harness::model::{Message, ToolCall, ToolResult};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
+use misan_harness::tools::talk::AskUserQuestion;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
 use std::path::Path;
@@ -180,6 +181,17 @@ async fn wrong_arguments_are_explained_and_never_run() {
     let e = r.call("Bash", json!({"command": "echo hi", "timeout": 600001})).await.unwrap_err();
     assert!(e.message.contains("600000"), "{}", e.message);
     assert_eq!(r.user.count(), 0);
+}
+
+// The tool's own reading of the arguments takes a list for an object, field by field. The schema does not.
+#[tokio::test]
+async fn arguments_that_do_not_fit_the_schema_are_refused() {
+    let mut r = Rig::new();
+    let tool = Arc::new(AskUserQuestion::new(r.user.clone()));
+    let input = json!({"questions": [{"question": "Which?", "options": [["a"], ["b"]]}]});
+    let call = ToolCall { id: "q".into(), name: "AskUserQuestion".into(), input };
+    let e = r.guard.clear(tool, &call, 1).await.err().expect("refused");
+    assert!(e.message.contains("questions[0].options[0] must be of type object"), "{}", e.message);
 }
 
 #[tokio::test]

@@ -9,6 +9,7 @@
 
 use crate::agent::shorten;
 use crate::effects;
+use crate::schema;
 use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
 use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
@@ -611,6 +612,10 @@ impl Guard {
             Ok(p) => p,
             Err(e) => return refused("arguments", e),
         };
+        // After the tool's own reading of the arguments, whose errors say more.
+        if let Err(e) = schema::check(&tool.spec().schema, &call.input) {
+            return refused("arguments", format!("Wrong arguments for {name}: {e}."));
+        }
         self.catch_up();
         let number = Self::call_number(name, &call.input, &plan);
         self.remember(name, &call.input);
@@ -695,6 +700,7 @@ impl Guard {
         };
         let class = Class {
             effects: effects.clone(),
+            // Checked above.
             fits_schema: true,
             deferred: tool.deferred(),
             breach: false,
