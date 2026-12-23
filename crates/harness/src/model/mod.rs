@@ -186,6 +186,15 @@ pub(crate) fn stopped(whose: &str, why: &str) -> String {
     )
 }
 
+/// Whether a service says that its model can't see pictures. Not every one rejects such a request: llama-server calls it
+/// an error of its own.
+pub(crate) fn says_no_pictures(message: &str) -> bool {
+    let m = message.to_lowercase();
+    let said =
+        ["image input is not supported", "required for image input", "does not support image", "not a multimodal model"];
+    said.iter().any(|w| m.contains(w))
+}
+
 /// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.
 fn note_text(t: &str) -> String {
     let mark = end_mark(t);
@@ -199,4 +208,21 @@ fn result_text(r: &ToolResult) -> String {
 
 fn same<'a>(r: &'a Reply, format: &str, model: &str) -> Option<&'a Value> {
     r.native.as_ref().filter(|n| n.format == format && n.model == model).map(|n| &n.value)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_servers_say_of_pictures_is_known() {
+        // llama-server, Ollama, LM Studio and vLLM.
+        for said in [
+            "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+            "this model is missing data required for image input",
+            "Model does not support images. Please use a model that does.",
+            "qwen is not a multimodal model",
+        ] {
+            assert!(super::says_no_pictures(said), "{said}");
+        }
+        assert!(!super::says_no_pictures("the image is too large"));
+    }
 }
