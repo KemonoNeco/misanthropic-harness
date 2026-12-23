@@ -19,6 +19,8 @@ pub struct Env {
 
 /// Shorter values turn up in other words too often to be hidden.
 const SHORTEST: usize = 8;
+/// Lower-case letters alone are taken for a plain word below this. App passwords are 16 of them.
+const PLAIN_WORD: usize = 16;
 
 fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
@@ -149,7 +151,7 @@ impl Hidden {
     /// One that is short, or a plain word, would take other text with it and stays.
     fn add_one(&self, name: &str, value: &str) {
         let value = value.trim();
-        if value.len() < SHORTEST || value.chars().all(|c| c.is_ascii_lowercase()) {
+        if value.len() < SHORTEST || (value.len() < PLAIN_WORD && value.chars().all(|c| c.is_ascii_lowercase())) {
             return;
         }
         let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
@@ -266,6 +268,17 @@ mod tests {
         for mark in hidden.marks() {
             assert!(["REMOTE", "HEADERS", "BOTH", "ESCAPED", "SHORTPW", "FROM_A_FILE"].iter().any(|n| mark.contains(n)));
         }
+    }
+
+    #[test]
+    fn a_long_password_of_lower_case_letters_is_hidden_and_a_short_word_is_not() {
+        let hidden = Hidden::default();
+        hidden.learn("APP_PASSWORD", "abcdwxyzqrstmnop");
+        hidden.learn("SHORT_PASSWORD", "abcdwxyzqrstmno");
+        hidden.learn("DATABASE_URL", "postgres://me:qwertyuiopasdfgh@db/x");
+        let text = "abcdwxyzqrstmnop abcdwxyzqrstmno qwertyuiopasdfgh";
+        let shown = "[hidden: APP_PASSWORD] abcdwxyzqrstmno [hidden: DATABASE_URL]";
+        assert_eq!(hidden.hide(text.into()), shown);
     }
 
     #[test]

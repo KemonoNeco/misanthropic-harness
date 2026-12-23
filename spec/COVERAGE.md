@@ -268,7 +268,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 **Limits of the tools** that a program using the harness should know:
 - Keys are kept out of the environment of commands by the names of variables and the known shapes of keys. One that looks like
   neither is passed on, and a command can still read a key from a file. Values that are hidden in what the model sees have at least 8
-  bytes. A key of a known shape and the password of an address are also hidden where they stand alone, not only as part of
+  bytes. A value of lower-case letters alone is taken for a plain word and stays if it has less than 16. A longer
+  one is hidden in every place where it stands, so a long word as the value of a variable that counts as a key by its
+  name is hidden in ordinary text too (`a_long_password_of_lower_case_letters_is_hidden_and_a_short_word_is_not`). A key of a known shape and the password of an address are also hidden where they stand alone, not only as part of
   the variable that held them (`a_key_inside_a_longer_value_is_hidden_wherever_it_stands`); another secret inside a longer
   value is only hidden with all of it. One that a command changes, for example by encoding it, is not recognised. A tool that needs a key, such as gh with
   `GH_TOKEN`, gets it only after `Settings::pass_env_to`, and then the whole command that runs it does.
