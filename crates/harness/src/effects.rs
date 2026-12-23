@@ -1426,7 +1426,17 @@ const OF_DOCKER: &[&str] = &["-h", "--host", "--context", "-c", "--config", "-f"
 const OF_PACKAGES: &[&str] = &[
     "-w", "--workspace", "-f", "--filter", "-c", "--dir", "--cwd", "--prefix", "--config", "--registry", "--manifest-path",
 ];
-const VALUES: [&[&str]; 3] = [OF_GH, OF_DOCKER, OF_PACKAGES];
+/// All of the above and more. Both lists are used, since a word that is no value of one program may be one of another.
+const OF_DOCKER_TOO: &[&str] = &[
+    "-h", "--host", "--context", "-c", "--config", "-f", "--file", "-p", "--project-name", "-l", "--log-level", "--env-file",
+    "--profile", "--project-directory", "--ansi", "--progress", "--parallel", "--tlscacert", "--tlscert", "--tlskey",
+];
+const OF_PACKAGES_TOO: &[&str] = &[
+    "-w", "--workspace", "-f", "--filter", "-c", "--dir", "--cwd", "--prefix", "--config", "--registry", "--manifest-path",
+    "--tag", "--otp", "--access", "--userconfig", "--globalconfig", "--cache", "--loglevel", "--auth-type", "--color", "-z",
+    "--target-dir", "--lockfile-path", "--directory", "--project", "--cache-dir", "--config-file", "--reporter",
+];
+const VALUES: [&[&str]; 5] = [OF_GH, OF_DOCKER, OF_PACKAGES, OF_DOCKER_TOO, OF_PACKAGES_TOO];
 
 /// The words of one command, and what there is from each place on. It is all worked out once, since every word may be the
 /// program, and a look through the rest for each of them would take very long for a long command.
@@ -1706,24 +1716,26 @@ fn published(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) {
         return;
     }
     let tries = has("--dry-run") || (name == "cargo" && has("-n"));
-    let list = match name {
-        "gh" => 0,
-        "docker" | "podman" => 1,
-        _ => 2,
+    let lists: &[usize] = match name {
+        "gh" => &[0],
+        "docker" | "podman" => &[1, 3],
+        _ => &[2, 4],
     };
-    let words = after.plain_words(list, from);
-    let two = (words[0], words[1]);
-    match (name, two) {
-        // A gist is there for all who have its address, also one that is not listed.
-        ("gh", ("pr", "merge") | ("release", "create") | ("gist", "create" | "edit")) => found.push(PublishPublic),
-        ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
-        ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
-        ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
-        ("yarn", ("workspace", _)) if !tries && words[2] == "publish" => found.push(PublishPublic),
-        ("npm" | "pnpm", ("unpublish", _)) if !tries => found.push(PermanentDelete),
-        ("twine", ("upload", _)) | ("gem", ("push", _)) => found.push(PublishPublic),
-        ("docker" | "podman", ("push", _) | ("image" | "compose" | "manifest", "push")) => found.push(PublishPublic),
-        ("docker" | "podman", _) if has("--push") => found.push(PublishPublic),
-        _ => {}
+    for &list in lists {
+        let words = after.plain_words(list, from);
+        let two = (words[0], words[1]);
+        match (name, two) {
+            // A gist is there for all who have its address, also one that is not listed.
+            ("gh", ("pr", "merge") | ("release", "create") | ("gist", "create" | "edit")) => found.push(PublishPublic),
+            ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
+            ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
+            ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
+            ("yarn", ("workspace", _)) if !tries && words[2] == "publish" => found.push(PublishPublic),
+            ("npm" | "pnpm", ("unpublish", _)) if !tries => found.push(PermanentDelete),
+            ("twine", ("upload", _)) | ("gem", ("push", _)) => found.push(PublishPublic),
+            ("docker" | "podman", ("push", _) | ("image" | "compose" | "manifest", "push")) => found.push(PublishPublic),
+            ("docker" | "podman", _) if has("--push") => found.push(PublishPublic),
+            _ => {}
+        }
     }
 }
