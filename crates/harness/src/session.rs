@@ -343,9 +343,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let shared = Arc::new(Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()));
     let mut settings = Arc::new(c.settings);
     let record = Arc::new(c.record);
+    record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
     let running = Arc::new(jobs::Jobs::default());
     let mut unstarted = Unstarted(Some(running.clone()));
+    // Before a plugin can start a task, so that it gets no number of an earlier run.
+    let jobs_before: Option<(u64, Vec<String>)> = old.as_ref().map(|o| o.state("jobs")).transpose()?.flatten();
+    running.count_from(jobs_before.as_ref().map_or(1, |(n, _)| *n));
     let model: Slot = Arc::new(Mutex::new(c.model.clone()));
     let steer = Steer::default();
     let mut retries = c.options.retries.clone();
@@ -484,7 +488,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: Arc::new(Vec::new) }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: Arc::new(|_| Vec::new()) }),
                 None => agent,
             }
         }
@@ -529,26 +533,38 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let agent = agent.background(from, running.clone()).in_session(model, place.clone());
     let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(prompt.sources.clone());
 
+    // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.
+    let (mut tasks_before, mut worktree_before, mut agents_before) = (vec![], None, vec![]);
     if let Some(old) = old {
-        let next: Option<(u64, Vec<String>)> = old.state("jobs")?;
         let gone: Vec<String> = old.state("agents")?.unwrap_or_default();
         let worktree: Option<PathBuf> = old.state("worktree")?.flatten();
+        // The model heard of these in an earlier run.
+        let told: Vec<String> = old.state("gone")?.unwrap_or_default();
+        let untold: Vec<_> = gone.iter().filter(|n| !told.contains(n)).cloned().collect();
+        tasks_before = jobs_before.as_ref().map(|(_, tasks)| tasks.clone()).unwrap_or_default();
+        (worktree_before, agents_before) = (worktree.clone(), gone.clone());
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
         }
         let (user, known) = (old.state("user")?.unwrap_or_default(), old.state("known")?.unwrap_or_default());
         shared.restore(user, known, &old.state("refused")?.unwrap_or_default());
-        running.count_from(next.as_ref().map_or(1, |(n, _)| *n));
-        let text = since_then(&old, next, &gone, worktree.as_ref());
+        let text = since_then(&old, jobs_before, &untold, worktree.as_ref());
         team.were_there(gone);
         agent = agent.resume(old)?.hears_first(text);
     }
     let Some(saver) = saver else { return Ok(agent) };
     let prompt = json(&prompt);
-    let more = move || {
-        let names: Vec<_> = running.running().into_iter().map(|(id, what)| format!("{id} ({what})")).collect();
-        let place = place.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| t.path().to_path_buf());
+    // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
+    let more = move |untold: bool| {
+        let mut names: Vec<_> = running.running().into_iter().map(|(id, what)| format!("{id} ({what})")).collect();
+        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| t.path().to_path_buf());
         let mut all = states.saved();
+        if untold {
+            names.splice(..0, tasks_before.iter().cloned());
+            place = place.or_else(|| worktree_before.clone());
+        } else {
+            all.push(("gone".into(), json(&agents_before)));
+        }
         all.extend([
             ("prompt".into(), prompt.clone()),
             ("refused".into(), json(&shared.refusals())),

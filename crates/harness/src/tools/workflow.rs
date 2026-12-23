@@ -66,7 +66,7 @@ impl Crew {
         // A script can join or escape what its text spells out, so what each agent is told is checked again.
         let mut told = prompt.clone();
         schema.iter().for_each(|s| words(s, &mut told));
-        if self.shared.passes_on(&told) {
+        if self.shared.passes_on(&self.settings.env.hidden.hide(told)) {
             return Err(format!("{label} asks for something that was declined or blocked here, so it did not start. \
                                 Leave that part out, or ask the user."));
         }

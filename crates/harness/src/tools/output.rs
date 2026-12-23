@@ -86,13 +86,19 @@ impl Folder {
 
     /// Keeps a text of which the model only gets a part, and says for the model where the rest is. `outside` says that
     /// others wrote it.
-    fn keep(&self, text: &str, outside: bool) -> String {
+    fn keep(&self, text: &str, outside: bool, cut: bool) -> String {
         let part = super::cut(text, FILE_BYTES);
         let written = self.file(if outside { OUTSIDE } else { "output" }).and_then(|(path, mut file)| {
             file.write_all(part.as_bytes())?;
             Ok(path)
         });
         match written {
+            Ok(path) if part.len() == text.len() && cut => format!(
+                "The file {} holds only what was loaded, {} bytes, since the server sent more than that. Read or Grep \
+                 it there.",
+                display(&path),
+                text.len()
+            ),
             Ok(path) if part.len() == text.len() => whole(&path, text.len()),
             Ok(path) => format!("The first {} of its {} bytes are in {}. Read or Grep them there.", part.len(), text.len(), display(&path)),
             Err(e) => format!("The rest is lost, since it could not be saved: {e}."),
@@ -108,7 +114,12 @@ impl Keeper {
     /// Keeps a text of which the model only gets a part, and says for the model where the rest is. `outside` says that
     /// others wrote it.
     pub fn keep(&self, text: &str, outside: bool) -> String {
-        self.0.keep(&self.1.hide(text.into()), outside)
+        self.0.keep(&self.1.hide(text.into()), outside, false)
+    }
+
+    /// The same for a text of which the end was never loaded, so that its file is not taken for the whole.
+    pub(super) fn keep_loaded(&self, text: &str, outside: bool) -> String {
+        self.0.keep(&self.1.hide(text.into()), outside, true)
     }
 }
 

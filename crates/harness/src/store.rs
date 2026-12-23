@@ -253,12 +253,16 @@ impl Store {
             t.execute("DELETE FROM sessions WHERE id = ?1", [id])
         })
         .map_err(failed)?;
-        // Else the text would stay in the journal. If another process reads just now, the next one to close does it.
-        let _ = self.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        self.empty_journal();
         for gone in [std::fs::remove_dir_all(self.outputs(id)), std::fs::remove_file(self.lock_file(id))] {
             gone.or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })?;
         }
         Ok(())
+    }
+
+    /// Else text that was deleted would stay in the journal. If another process reads just now, the next one to close does it.
+    fn empty_journal(&self) {
+        let _ = self.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
     fn outputs(&self, id: &str) -> PathBuf {
@@ -373,6 +377,30 @@ impl Line {
     pub fn fresh(all: &[Message]) -> Line {
         Line { kind: "fresh", data: json(&all), words: None, by_user: false }
     }
+}
+
+/// Takes the text of a message of the user out of what is saved or still to be. It keeps its place, empty, so that later
+/// lines still count right. What is in the store already is emptied by [`Saver::write`], at a line that this adds.
+pub(crate) fn forget(unsaved: &mut Vec<Line>, message: &Message) {
+    let data = json(message);
+    let Some(at) = unsaved.iter().rposition(|l| l.kind == "message" && l.data == data) else {
+        unsaved.push(Line { kind: "forget", data, words: None, by_user: false });
+        return;
+    };
+    unsaved[at] = Line { words: None, ..Line::message(&Message::User(String::new())) };
+    for l in unsaved[at + 1..].iter_mut().filter(|l| l.kind == "fresh") {
+        if let Some(without) = emptied(&l.data, &data, &Hidden::default()) {
+            l.data = without;
+        }
+    }
+}
+
+/// A summed up conversation with the last message that is this one left empty, if it holds it.
+fn emptied(all: &str, message: &str, hidden: &Hidden) -> Option<String> {
+    let mut all: Vec<Message> = serde_json::from_str(all).ok()?;
+    let at = all.iter().rposition(|m| without_keys(&json(m), hidden) == message)?;
+    all[at] = Message::User(String::new());
+    Some(json(&all))
 }
 
 /// What was saved of a session's main agent.
@@ -510,6 +538,34 @@ impl Saver {
         self.agent.is_empty()
     }
 
+    /// Empties the newest saved event of this message, also where a summary holds it, and takes it out of the search.
+    fn forget(&self, t: &Transaction, message: &str) -> rusqlite::Result<()> {
+        // Both sides, since a key may have become known since it was saved.
+        let message = without_keys(message, &self.hidden);
+        let row = |r: &Row| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?));
+        let sql = "SELECT id, data FROM events WHERE session = ?1 AND agent = ?2 AND kind = 'message' ORDER BY id DESC";
+        let mut q = t.prepare(sql)?;
+        let is_it = |e: &rusqlite::Result<(i64, String)>| {
+            e.as_ref().map_or(true, |(_, data)| without_keys(data, &self.hidden) == message)
+        };
+        let Some((at, _)) = q.query_map(params![self.session, self.agent], row)?.find(is_it).transpose()? else { return Ok(()) };
+        let change = "UPDATE events SET data = ?2 WHERE id = ?1";
+        t.execute(change, params![at, json(&Message::User(String::new()))])?;
+        t.execute("DELETE FROM words WHERE rowid = ?1", [at])?;
+        let sql = "SELECT id, data FROM events WHERE session = ?1 AND agent = ?2 AND kind = 'fresh' AND id > ?3";
+        let later: Vec<_> = t.prepare(sql)?.query_map(params![self.session, self.agent, at], row)?.collect::<Result<_, _>>()?;
+        for (id, data) in later {
+            if let Some(without) = emptied(&data, &message, &self.hidden) {
+                t.execute(change, params![id, without])?;
+            }
+        }
+        // The list showed this one if no other message of the user is left.
+        let sql = "UPDATE sessions SET first = NULL WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM events e JOIN words w
+                   ON w.rowid = e.id WHERE e.session = ?1 AND e.agent = '' AND e.kind = 'message' AND e.data LIKE '{\"User\":%')";
+        t.execute(sql, [&self.session])?;
+        Ok(())
+    }
+
     /// Saves all of this in one step, or nothing. States that did not change are not written again.
     pub fn write(&self, lines: &[Line], states: States) -> Result<(), String> {
         let mut saved = self.saved();
@@ -533,6 +589,10 @@ impl Saver {
             let mut index = t.prepare_cached("INSERT INTO words(rowid, text) VALUES(?1, ?2)")?;
             let mut first = None;
             for l in lines {
+                if l.kind == "forget" {
+                    self.forget(t, &l.data)?;
+                    continue;
+                }
                 add.execute(params![self.session, self.agent, now, l.kind, without_keys(&l.data, &self.hidden)])?;
                 if let Some(w) = &l.words {
                     let w = self.hidden.hide(w.clone());
@@ -555,6 +615,9 @@ impl Saver {
             Ok(_) => {
                 *new = None;
                 saved.extend(states);
+                if lines.iter().any(|l| l.kind == "forget") {
+                    self.store.empty_journal();
+                }
                 Ok(())
             }
             Err(e) => Err(e.to_string()),

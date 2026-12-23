@@ -263,7 +263,10 @@ async fn ask(reader: Arc<dyn Model>, url: Url, page: Arc<Page>, prompt: String, 
         out += &format!("\n[{}]", keeper.keep(&reply.text, true));
     }
     if too_long {
-        let file = page.file.get_or_init(|| keeper.keep(&page.text, true));
+        let file = page.file.get_or_init(|| match page.cut {
+            true => keeper.keep_loaded(&page.text, true),
+            false => keeper.keep(&page.text, true),
+        });
         out += &format!("\n[The page is too long. Only its first part was read. {file}]");
     } else if page.cut {
         out += "\n[The page is too long. Only its first part was read.]";

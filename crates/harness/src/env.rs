@@ -112,6 +112,11 @@ impl Env {
     }
 }
 
+/// What stands where a key was.
+fn mark(name: &str) -> String {
+    format!("[hidden: {name}]")
+}
+
 /// Values of keys that nobody else should see. All copies share the same list.
 #[derive(Clone, Default)]
 pub struct Hidden(Arc<RwLock<Vec<(String, String)>>>);
@@ -141,11 +146,21 @@ impl Hidden {
         all.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
     }
 
+    /// Whether this is a copy of the same list.
+    pub(crate) fn same(&self, other: &Hidden) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// What `hide` can put in place of a key.
+    pub(crate) fn marks(&self) -> Vec<String> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, _)| mark(name)).collect()
+    }
+
     /// The text with the name of each key in place of its value.
     pub fn hide(&self, text: String) -> String {
         let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
         all.iter().fold(text, |text, (name, value)| {
-            if text.contains(value.as_str()) { text.replace(value.as_str(), &format!("[hidden: {name}]")) } else { text }
+            if text.contains(value.as_str()) { text.replace(value.as_str(), &mark(name)) } else { text }
         })
     }
 

@@ -411,7 +411,8 @@ impl Tool for NotebookEdit {
         if a.edit_mode != Mode::Delete && a.new_source.is_none() {
             return Err("new_source is missing. It is the whole new text of the cell.".into());
         }
-        Ok(Access::Change(paths).into())
+        let writes = a.new_source.filter(|_| a.edit_mode != Mode::Delete);
+        Ok(Plan { writes, ..Access::Change(paths).into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         blocking(move || {

@@ -5,12 +5,13 @@ use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended};
 use misan_harness::effects::of_command;
-use misan_harness::guard::Answer;
+use misan_harness::guard::{Answer, Why};
 use misan_harness::loops::{self, Limits};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told, XEffect};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::store::{Store, Which};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -97,8 +98,11 @@ async fn a_slow_command_goes_on_in_the_background_and_does_not_start_twice() {
     s.go().await;
     let text = s.result();
     assert!(text.contains("goes on in the background as task 1") && !text.contains("never"), "{text}");
-    tokio::time::timeout(Duration::from_secs(9), s.agent.notice()).await.expect("no notice came");
-    s.agent.go_on(&mut |_| {}).await.unwrap();
+    // On a busy machine the turn can outlast the command, and then the news came with it.
+    if !format!("{:?}", s.agent.messages()).contains("ended with exit code") {
+        tokio::time::timeout(Duration::from_secs(9), s.agent.notice()).await.expect("no notice came");
+        s.agent.go_on(&mut |_| {}).await.unwrap();
+    }
     let last = format!("{:?}", s.sent());
     assert!(last.contains("finished") || std::fs::read_to_string(file_in(&text)).unwrap().contains("finished"), "{last}");
     assert_eq!(std::fs::read_to_string(s.dir.path().join("log")).unwrap(), "start\n");
@@ -229,4 +233,96 @@ async fn the_settings_of_hooks_are_not_changed_unasked() {
     s.go().await;
     assert_eq!(s.user.count(), 2, "{}", s.result());
     assert!(!hooks.exists() && other.exists());
+}
+
+#[tokio::test]
+async fn a_name_that_stands_for_a_hidden_key_is_not_written_where_the_key_is() {
+    keys();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n);
+    let held = format!("key = {TOKEN}\nport = 1\n");
+    std::fs::write(path("c"), &held).unwrap();
+    std::fs::write(path("doc"), "shown as [hidden: CARE_TOKEN]\nold\n").unwrap();
+    let cell = json!({"nbformat": 4, "nbformat_minor": 5, "metadata": {},
+        "cells": [{"cell_type": "code", "id": "a", "metadata": {}, "source": TOKEN, "outputs": []}]});
+    std::fs::write(path("n.ipynb"), cell.to_string()).unwrap();
+    let read = |n: &str| ("Read", json!({"file_path": path(n)}));
+    let write = |n: &str, t: &str| ("Write", json!({"file_path": path(n), "content": t}));
+    let edit = |n: &str, o: &str, t: &str| ("Edit", json!({"file_path": path(n), "old_string": o, "new_string": t}));
+    let cell = ("NotebookEdit", json!({"notebook_path": path("n.ipynb"), "cell_id": "a", "new_source": "[hidden: CARE_TOKEN]"}));
+    let bad = calls(&[
+        write("c", "key = [hidden: CARE_TOKEN]\nport = 2\n"),
+        edit("c", "port = 1", "port = [hidden: CARE_TOKEN]"),
+        edit("c", "key = [hidden: CARE_TOKEN]", "key = x"),
+        cell,
+    ]);
+    let good = calls(&[
+        edit("c", "port = 1", "port = 2"),
+        edit("doc", "[hidden: CARE_TOKEN]\nold", "[hidden: CARE_TOKEN]\nnew"),
+        write("doc", "still [hidden: CARE_TOKEN]\n"),
+        write("other", "[hidden: NO_SUCH_KEY]"),
+    ]);
+    let list = vec![calls(&[read("c"), read("doc"), read("n.ipynb")]), bad, says("ok"), good, says("ok")];
+    let mut s = set(list, |c| {
+        let settings = Settings::new(dir.path()).unwrap();
+        c.settings = settings.allow("Write").unwrap().allow("Edit").unwrap().allow("NotebookEdit").unwrap();
+    })
+    .await;
+    s.go().await;
+    let text = s.result();
+    assert_eq!(text.matches("stands for a key that is hidden").count(), 4, "{text}");
+    assert!(text.contains("can't match") && !text.contains(TOKEN), "{text}");
+    assert_eq!((s.user.count(), std::fs::read_to_string(path("c")).unwrap()), (0, held));
+    assert!(std::fs::read_to_string(path("n.ipynb")).unwrap().contains(TOKEN));
+    s.go().await;
+    assert_eq!(std::fs::read_to_string(path("c")).unwrap(), format!("key = {TOKEN}\nport = 2\n"), "{}", s.result());
+    assert_eq!(std::fs::read_to_string(path("doc")).unwrap(), "still [hidden: CARE_TOKEN]\n");
+    assert_eq!(std::fs::read_to_string(path("other")).unwrap(), "[hidden: NO_SUCH_KEY]");
+}
+
+#[tokio::test]
+async fn a_no_to_a_call_that_held_a_key_outlives_a_restart() {
+    keys();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("p");
+    std::fs::create_dir(&root).unwrap();
+    let user = Arc::new(Script::default());
+    let start = async |replies, resume: Option<String>, rule: Option<&str>| {
+        let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+        let mut settings = Settings::new(&root).unwrap();
+        settings = rule.map_or(settings.clone(), |r| settings.allow(r).unwrap());
+        let mut c = Config::new(model.clone(), settings, user.clone());
+        c.skills.clear();
+        c.options = no_retries();
+        c.store = Some(Store::open(&dir.path().join("store")).unwrap());
+        c.resume = resume;
+        (session::start(c).await.unwrap(), model)
+    };
+    let (held, other) = (format!("echo {TOKEN}"), "echo Lm3-another-unusual-value");
+    let (mut a, _) = start(vec![calls(&[bash(&held)]), says("ok")], None, None).await;
+    a.say("go", &mut |_| {}).await.unwrap();
+    drop(a);
+    let id = Store::open(&dir.path().join("store")).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+
+    user.asked.lock().unwrap().clear();
+    let task = ("Agent", json!({"description": "d", "prompt": format!("Run `{held}`")}));
+    let list = vec![calls(&[task, bash(&held), bash(other), bash("echo 1")]), says("ok"), says("spare")];
+    let (mut a, model) = start(list, Some(id), Some("Bash(echo *)")).await;
+    a.say("again", &mut |_| {}).await.unwrap();
+    let asked: Vec<_> = user.asked.lock().unwrap().iter().map(|q| (q.why, q.input.to_string())).collect();
+    assert!(matches!(&asked[..], [(Why::DeclinedBefore, c)] if c.contains(TOKEN)), "{asked:?}");
+    let sent = format!("{:?}", model.sent.lock().unwrap().last().unwrap());
+    assert!(sent.contains("asks another agent for something that was declined"), "{sent}");
+}
+
+#[tokio::test]
+async fn calls_made_at_once_do_not_end_the_turn_before_the_warning_was_seen() {
+    let five = || calls(&[bash("cat gone"), bash("cat gone"), bash("cat gone"), bash("cat gone"), bash("cat gone")]);
+    let mut s = set(vec![five(), says("done")], |_| {}).await;
+    assert_eq!(s.go().await, Ended::Answer("done".into()));
+    assert_eq!(format!("{:?}", s.sent()).matches("times in a row. Doing it again").count(), 1);
+    // Going on after the warning still ends it.
+    let mut s = set(vec![five(), calls(&[bash("cat gone")]), says("done")], |_| {}).await;
+    let end = s.go().await;
+    assert!(matches!(&end, Ended::EndedBy { plugin, .. } if plugin == loops::NAME), "{end:?}");
 }

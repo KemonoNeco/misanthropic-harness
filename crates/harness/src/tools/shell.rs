@@ -294,13 +294,11 @@ struct Heard {
 }
 
 impl Heard {
-    /// Takes in the next piece. False when nothing more will come.
-    async fn next(&mut self) -> bool {
-        let Some((from, text)) = self.said.next().await else { return false };
+    /// Takes in a piece. This must not be cancelled: a write that is broken off loses the output file.
+    async fn add(&mut self, (from, text): (Stream, String)) {
         let ends = if matches!(from, Stream::Out) { &mut self.out } else { &mut self.err };
         ends.add(text.as_bytes());
         self.sink.add(text).await;
-        true
     }
 
     fn text(&mut self) -> String {
@@ -366,10 +364,15 @@ impl Tool for Shell {
             let mut heard = Heard { said, sink, out: Ends::default(), err: Ends::default() };
             let (until, mut open) = (Instant::now() + Duration::from_millis(ms), true);
             let ended = loop {
-                tokio::select! {
-                    more = heard.next(), if open => open = more,
+                // Only the wait for a piece is in here, since what else happens first cancels it.
+                let piece = tokio::select! {
+                    piece = heard.said.next(), if open => piece,
                     status = exit(process.0.as_mut()) => break Some(status),
                     () = tokio::time::sleep_until(until) => break None,
+                };
+                open = piece.is_some();
+                if let Some(piece) = piece {
+                    heard.add(piece).await;
                 }
             };
             if let (None, Some(b)) = (&ended, background.filter(|_| !a.stop_at_timeout)) {
@@ -393,11 +396,23 @@ impl Tool for Shell {
                 let _ = tokio::time::timeout(PATIENCE, exit(process.0.as_mut())).await;
             }
             // On Unix a program left running holds the pipe, as may one that escaped the kill.
-            let rest = async { while open && heard.next().await {} };
-            let held = tokio::time::timeout(PATIENCE, rest).await.is_err();
+            let patience = tokio::time::sleep(PATIENCE);
+            tokio::pin!(patience);
+            while open {
+                // The time is looked at first, so that a program that never pauses can't put it off.
+                let piece = tokio::select! {
+                    biased;
+                    () = &mut patience => break,
+                    piece = heard.said.next() => piece,
+                };
+                open = piece.is_some();
+                if let Some(piece) = piece {
+                    heard.add(piece).await;
+                }
+            }
             let mut text = heard.text();
             clear(process.0.as_mut()).await;
-            if held {
+            if open {
                 end_line(&mut text);
                 text += "[Something the command started kept the output open. This is what came until now.]";
             }

@@ -41,33 +41,148 @@ pub fn read_files(text: &str) -> Vec<String> {
 }
 
 /// The files that a command may change: those it names, unless its program only reads, and those it writes to with `>`.
-pub fn changed_files(text: &str) -> Vec<String> {
+/// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
+pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
         "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
     ];
     const READ_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status"];
-    let text = homes(text);
-    let mut found = Vec::new();
+    const MOVE: &[&str] = &[
+        "mv", "cp", "rm", "rmdir", "rsync", "ln", "install", "rd", "del", "erase", "ri", "remove-item", "move", "move-item",
+        "mi", "copy", "copy-item", "cpi", "xcopy", "robocopy", "ren", "rename", "rename-item", "rni",
+    ];
+    let moves = |w: &str| MOVE.contains(&program(w));
+    // A letter in a group of short options, such as the `i` in `-Ei`.
+    let short = |w: &str, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
+    // The braces that find and xargs put a name in don't end the command, and could be any name.
+    let text = homes(text).replace("{}", "*");
+    let (mut found, mut moved) = (Vec::new(), HashSet::new());
     for escape in ['\\', '`'] {
         for words in tokens(&text, escape) {
             let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
             let at = starts(&plain).max(1) - 1;
             let name = plain.get(at).map_or("", |w| program(w));
             let next = plain.get(at + 1).map_or("", String::as_str);
-            let in_place = |w: &String| w.starts_with("-i") || w.starts_with("--in-place");
-            let reads = READ.contains(&name) && !plain.iter().any(|w| w == "-delete" || w == "-exec")
-                || (name == "sed" && !plain.iter().any(in_place))
-                || (name == "git" && READ_GIT.contains(&next));
+            let any = |f: &dyn Fn(&str) -> bool| plain.iter().any(|w| f(w));
+            // Options and arguments with which a program that otherwise only reads writes a file.
+            let writes = match name {
+                "sort" | "tree" => any(&|w| short(w, 'o') || w.starts_with("--o")),
+                // The second name is where it writes to.
+                "uniq" => plain.iter().skip(at + 1).filter(|w| !w.starts_with('-') && w.parse::<u64>().is_err()).count() > 1,
+                "find" => any(&|w| matches!(w, "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprint0" | "-fprintf" | "-fls")),
+                "git" => any(&|w| w.starts_with("--output")),
+                "sed" => any(&|w| short(w, 'i') || w.starts_with("--in-place")),
+                _ => false,
+            };
+            let reads = !writes
+                && (READ.contains(&name) && !any(&|w| w == "-delete" || w == "-exec")
+                    || name == "sed"
+                    || (name == "git" && READ_GIT.contains(&next)));
+            // The program may also be in a script in quotes, as in `bash -c "mv a b"`.
+            let inner = |w: &String| w.contains(' ') && commands(w).iter().any(|c| moves(&c[starts(c) - 1]));
+            let replaces = moves(name)
+                || plain.get(at).is_some_and(inner)
+                || (name == "git" && matches!(next, "mv" | "rm"))
+                || (name == "find" && (any(&|w| w == "-delete")
+                    || plain.windows(2).any(|w| (w[0].starts_with("-exec") || w[0].starts_with("-ok")) && moves(&w[1]))));
+            // One that copies or moves tells what it replaces by where it puts things.
+            let args = words.iter().filter(|t| !t.file).map(|t| t.text.as_str());
+            let puts = match name {
+                "git" if next == "mv" => Some(replaced("mv", &args.skip(at + 2).collect::<Vec<_>>())),
+                "cp" | "mv" | "rsync" | "ln" | "install" | "move" | "move-item" | "mi" | "copy" | "copy-item" | "cpi" | "xcopy"
+                | "robocopy" => Some(replaced(name, &args.skip(at + 1).collect::<Vec<_>>())),
+                _ => None,
+            };
+            let replaces = replaces && puts.is_none();
+            for file in puts.into_iter().flatten() {
+                found.push(file.clone());
+                moved.insert(file);
+            }
             for t in words.iter().filter(|t| t.file || !reads) {
-                found.extend(parts(&t.text));
                 // A script in quotes holds commands of its own.
-                found.extend(t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts));
+                let inner = t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts);
+                let names: Vec<_> = parts(&t.text).chain(inner).collect();
+                if replaces && !t.file {
+                    moved.extend(names.iter().cloned());
+                }
+                found.extend(names);
+                // As in `sort -oFILE`.
+                if matches!(name, "sort" | "tree") && short(&t.text, 'o') {
+                    found.extend(t.text.split_once('o').into_iter().flat_map(|(_, file)| parts(file)));
+                }
+            }
+            // The `w FILE` command of sed writes, also where sed otherwise only reads. Whatever follows a `w` counts, up
+            // to the end of the line, but not after very many of them.
+            if name == "sed" {
+                for line in words.iter().flat_map(|t| t.text.lines()) {
+                    let after = line.rmatch_indices('w').take(32).map(|(i, _)| line[i + 1..].trim());
+                    found.extend(after.filter(|f| !f.is_empty()).map(String::from));
+                }
             }
         }
     }
-    unique(found)
+    (unique(found), moved)
+}
+
+/// What a program that copies or moves may replace or take away, by its arguments: where it puts things, and what it moves.
+fn replaced(name: &str, args: &[&str]) -> Vec<String> {
+    let moves = matches!(name, "mv" | "move" | "move-item" | "mi");
+    let unix = matches!(name, "cp" | "mv" | "ln" | "install");
+    // Programs of Windows have options such as `/Y`.
+    let slash = |w: &str| matches!(name, "copy" | "move" | "xcopy" | "robocopy") && w.starts_with('/') && !w[1..].contains('/');
+    let plain: Vec<_> = args.iter().copied().filter(|w| !w.starts_with('-') && !slash(w)).collect();
+    let short = |w: &str, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
+    // Options that name the folder to put things in: `-t`, also in a group, `--target-directory` and `-Destination`.
+    let mut to: Vec<&str> = Vec::new();
+    for (i, w) in args.iter().enumerate().filter(|(_, w)| w.starts_with('-') && name != "rsync") {
+        let (option, value) = w.split_once(['=', ':']).map_or((*w, None), |(o, v)| (o, Some(v)));
+        let long = option.len() > 2 && ["--target-directory", "-destination"].iter().any(|o| o.starts_with(&option.to_lowercase()));
+        // After these letters the rest of the group is their value.
+        let group = w.split_once('t').filter(|(o, _)| unix && short(w, 't') && !o.contains(['S', 'm', 'o', 'g']));
+        let value = if long { value } else if let Some((_, v)) = group { Some(v).filter(|v| !v.is_empty()) } else { continue };
+        to.extend(value.or(args.get(i + 1).copied()));
+    }
+    if to.is_empty() {
+        to.extend(match plain[..] {
+            // These then put it in the folder they are in.
+            [_] if matches!(name, "ln" | "copy" | "copy-item" | "cpi" | "xcopy" | "robocopy") => Some("."),
+            // Names of files follow.
+            _ if name == "robocopy" => plain.get(1).copied(),
+            _ => plain.last().copied(),
+        });
+    }
+    // With these the content of a folder, or more than the last name of a path, goes there.
+    let more = matches!(name, "xcopy" | "robocopy")
+        || args.iter().any(|w| ["--no-t", "--parents", "--relative"].iter().any(|o| w.starts_with(o)))
+        || args.iter().any(|w| (unix && short(w, 'T')) || (name == "rsync" && short(w, 'R')));
+    let from: Vec<_> = plain.iter().filter(|w| !to.contains(w)).flat_map(|w| parts(w)).collect();
+    // The name that each gets there, unless that is not known or it stands for what is in a folder.
+    let named = |w: &String| {
+        // With a slash at the end, rsync and the cp of macOS copy what is in the folder.
+        let content = w.ends_with('/') && (name == "rsync" || (name == "cp" && cfg!(target_os = "macos")));
+        let last = w.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
+        let known = last.contains(char::is_alphanumeric) && !last.contains(['*', '?', '[', '$', '%']);
+        (known && !content).then(|| last.to_string())
+    };
+    let names: Option<Vec<_>> = from.iter().map(named).collect();
+    // More than one place is a mistake, and all names in all places could be very many.
+    let names = names.filter(|n| !more && !n.is_empty() && to.len() == 1);
+    let mut found = Vec::new();
+    for to in to {
+        match &names {
+            // Such a folder is there already, so it only gets something new in it.
+            Some(names) if to.chars().all(|c| matches!(c, '.' | '~' | '/' | '\\')) => {
+                found.extend(names.iter().map(|n| format!("{}/{n}", to.trim_end_matches(['/', '\\']))));
+            }
+            _ => found.extend(parts(to)),
+        }
+    }
+    if moves || args.iter().any(|w| w.starts_with("--remove-s")) {
+        found.extend(from);
+    }
+    found
 }
 
 /// The folders that a command goes to, in order, for finding what its other words stand for. There is a list for each way
@@ -476,6 +591,8 @@ fn is_device(word: &str) -> bool {
     const HARMLESS: &[&str] = &["null", "zero", "full", "random", "urandom", "stdin", "stdout", "stderr", "tty", "ptmx"];
     let word = word.trim_matches(['\'', '"']).to_lowercase().replace('\\', "/");
     if let Some(name) = word.strip_prefix("/dev/") {
+        // A dot or colon at the end is that of a sentence around it.
+        let name = name.trim_end_matches(['.', ':']);
         let folder = ["fd/", "pts/", "shm/", "tcp/", "udp/"].iter().any(|f| name.starts_with(f));
         return !name.is_empty() && !folder && !HARMLESS.contains(&name);
     }
@@ -486,7 +603,19 @@ fn is_device(word: &str) -> bool {
 fn writes_to_device(text: &str) -> bool {
     text.match_indices('>').any(|(at, _)| {
         let rest = text[at + 1..].trim_start_matches(['>', '|', '!']).trim_start();
-        is_device(rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')')).next().unwrap_or(""))
+        // Only what a device name can have, so that text right behind it doesn't count. Quotes may stand around the name
+        // or its parts.
+        let mut name = String::new();
+        for c in rest.chars() {
+            match c {
+                '\'' | '"' if name.is_empty() || name.ends_with('/') => {}
+                // Only Windows names have backslashes.
+                '\\' if name.starts_with("/dev/") => break,
+                c if c.is_alphanumeric() || "/\\._-:$".contains(c) => name.push(c),
+                _ => break,
+            }
+        }
+        is_device(&name)
     })
 }
 
@@ -700,7 +829,10 @@ fn published(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
         return;
     }
     let has = |w: &str| rest.iter().any(|r| r == w);
-    if has("--help") || has("-h") {
+    // Words are in lower case here, so for docker `-h` may be `-H`, which takes a host. It only asks for help at the end.
+    let docker = matches!(name, "docker" | "podman");
+    let short_help = if docker { rest.last().is_some_and(|w| w == "-h") } else { has("-h") };
+    if has("--help") || short_help {
         return;
     }
     let tries = has("--dry-run") || (name == "cargo" && has("-n"));

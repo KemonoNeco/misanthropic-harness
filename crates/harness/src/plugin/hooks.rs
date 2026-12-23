@@ -18,8 +18,8 @@ pub const CARRIED_BYTES: usize = 8_000;
 /// stop a hook where it awaits something, so work that blocks belongs on a thread of its own.
 pub trait Hooks: Send + Sync {
     /// The user sent a message, and the model has not seen it yet. A note goes to the model right after the message, and
-    /// does not count as the user's word. `Then::EndTurn` keeps the message from the model: it is taken back, and the
-    /// turn ends. Never called for what an agent tells another one.
+    /// does not count as the user's word. `Then::EndTurn` keeps the message from the model: it is neither logged nor saved,
+    /// and the turn ends. Never called for what an agent tells another one.
     fn user_message<'a>(&'a self, _message: &'a Told<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async { Then::GoOn })
     }
@@ -86,6 +86,9 @@ pub struct Called<'a> {
     pub wrote: &'a [PathBuf],
     /// A tool made this call through a [`Caller`](super::Caller), and the model did not see the output.
     pub inner: bool,
+    /// The number of the model's reply that led to the call. It only grows. The model made all calls of one reply before
+    /// it could read anything about any of them.
+    pub step: u64,
 }
 
 /// What happens after a call, or after a message by the user.

@@ -258,11 +258,14 @@ impl Settings {
         self.standing.push(end_of(path));
     }
 
-    /// What a change to this file means for the agent itself.
-    fn on_agent(&self, path: &Path) -> Option<XEffect> {
+    /// What a change to this file means for the agent itself. With `holds`, a folder also counts for what is in it.
+    fn on_agent(&self, path: &Path, holds: bool) -> Option<XEffect> {
         let within = |all: &[PathBuf]| {
             let path = fold(&display(path));
-            all.iter().any(|p| Path::new(&path).starts_with(fold(&display(p))))
+            all.iter().any(|p| {
+                let p = fold(&display(p));
+                Path::new(&path).starts_with(&p) || (holds && Path::new(&p).starts_with(&path))
+            })
         };
         if within(&self.guarding) {
             Some(XEffect::WeakenOwnGuard)
@@ -274,13 +277,48 @@ impl Settings {
     }
 
     pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
-        paths.both().filter_map(|p| self.on_agent(p)).collect()
+        paths.both().filter_map(|p| self.on_agent(p, false)).collect()
     }
 
-    /// The same for a command, by the files that it names.
+    /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
+    /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let of = |f: &String| resolve(&self.project, f).ok().and_then(|(real, named)| self.on_agent(&real).or(self.on_agent(&named)));
-        effects::changed_files(command).iter().filter_map(of).collect()
+        let (files, moved) = effects::changed_files(command);
+        if files.is_empty() {
+            return vec![];
+        }
+        // Which shell runs it is not known, so a `*` may also stand for names with a dot.
+        let (bases, too_many) = self.starts_from(&effects::goes_to(command), true);
+        // What is too much to look at counts as a change.
+        let mut found: Vec<_> = too_many.map(|_| XEffect::WeakenOwnGuard).into_iter().collect();
+        let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
+        let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
+        // No guarded file lies above or below a folder that is far from them.
+        let near = |t: &String| self.on_agent(Path::new(t), true).is_some();
+        let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
+        for file in &files {
+            let holds = moved.contains(file);
+            let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
+            let below = plain_below(&text);
+            for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
+                let below = below.as_ref().filter(|(first, _)| start.has_no(first));
+                if below.is_some() && far[i] {
+                    continue;
+                }
+                let cost = if below.is_some() { 1 } else { ON_DISK };
+                if i > 0 && left < cost {
+                    found.push(XEffect::WeakenOwnGuard);
+                    return found;
+                }
+                left -= if i > 0 { cost } else { 0 };
+                let texts = match below {
+                    Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
+                    None => self.leads(start.folder, &text, &mut folders),
+                };
+                found.extend(texts.iter().filter_map(|t| self.on_agent(Path::new(t), holds)));
+            }
+        }
+        found
     }
 
     /// `follow` is for rules that restrict: those also hold where a link leads, and `x *` also holds for `x` alone.

@@ -334,7 +334,8 @@ impl Shared {
         self.book().deeds.iter().find(|d| names(if d.is_path { &folded } else { &text }, d)).map(|d| d.number)
     }
 
-    /// Whether this text for another agent hands over something that was declined or blocked.
+    /// Whether this text for another agent hands over something that was declined or blocked. Known keys in it must be
+    /// hidden, as they are in what was refused.
     pub fn passes_on(&self, text: &str) -> bool {
         self.refused_deed(text).is_some()
     }
@@ -765,24 +766,64 @@ impl Guard {
         self.files.entry(path.to_path_buf()).or_insert((next, None)).0
     }
 
-    /// The same deed always gets the same number. For a command that is its text, however the call describes it. A script
-    /// that is read from a file counts by what it says now.
-    fn call_text(tool: &str, input: &Value, plan: &Plan) -> String {
-        match &plan.access {
-            Access::Shell(c) => format!("$ {}", c.trim()),
-            _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
+    /// Why a change must not be made as it is: the model saw the name of a key where a file has the key itself, so that
+    /// name would take the key's place, or would be looked for in vain. A file can hold such a text of its own.
+    fn masked(&self, plan: &Plan) -> Option<String> {
+        let (Access::Change(p), Some(new)) = (&plan.access, &plan.writes) else { return None };
+        let old = plan.replaces.as_deref();
+        let mut marks = self.settings.env.hidden.marks();
+        marks.retain(|m| new.contains(m) || old.is_some_and(|o| o.contains(m)));
+        if marks.is_empty() {
+            return None;
         }
+        let file = p.real().first().and_then(|p| content(p)).unwrap_or_default();
+        let file = String::from_utf8_lossy(&file);
+        marks.iter().find_map(|m| {
+            if old.is_some_and(|o| o.contains(m) && !file.contains(m)) {
+                Some(format!(
+                    "{m} stands for a key that is hidden from you. The file has the key itself there, so this old_string can't \
+                     match. Change only the other parts, with text around the key, or ask the user."
+                ))
+            } else if new.matches(m).count() > old.unwrap_or(&file).matches(m).count() {
+                Some(format!(
+                    "{m} stands for a key that is hidden from you, and this would put that text in place of the key, so it \
+                     did not run. Change only the other parts of the file with Edit, or ask the user."
+                ))
+            } else {
+                None
+            }
+        })
     }
 
-    fn call_number(tool: &str, input: &Value, plan: &Plan) -> u64 {
-        stamp(Self::call_text(tool, input, plan).as_bytes())
+    /// The same deed always gets the same number. For a command that is its text, however the call describes it. A script
+    /// that is read from a file counts by what it says now. Known keys are hidden first, since saved refusals hold the
+    /// names in their place, and a call must be the same one after a restart.
+    fn call_text(&self, tool: &str, input: &Value, plan: &Plan) -> String {
+        self.hide(match &plan.access {
+            Access::Shell(c) => format!("$ {}", c.trim()),
+            _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
+        })
+    }
+
+    fn call_number(&self, tool: &str, input: &Value, plan: &Plan) -> u64 {
+        stamp(self.call_text(tool, input, plan).as_bytes())
     }
 
     /// Takes over what was declined or blocked for the other agents.
     fn catch_up(&mut self) {
         let shared = self.shared.clone();
-        let book = shared.book();
-        for f in &book.refused[self.told..] {
+        let mut book = shared.book();
+        let Book { refused, deeds, .. } = &mut *book;
+        for f in &mut refused[self.told..] {
+            // It may come from a run or a session that did not know a key that this one knows.
+            let clean = self.settings.env.hidden.hide(f.call.clone());
+            if clean != f.call {
+                let was = f.number();
+                f.call = clean;
+                for d in deeds.iter_mut().filter(|d| d.number == was) {
+                    (d.number, d.text) = (f.number(), self.settings.env.hidden.hide(std::mem::take(&mut d.text)));
+                }
+            }
             self.monitor.record(f.fact());
         }
         self.told = book.refused.len();
@@ -795,7 +836,8 @@ impl Guard {
             Access::Read(p) | Access::Change(p) => (p.spellings(self.settings.project()), true),
             _ => return vec![],
         };
-        let plain = |t: String| t.replace('\\', "/");
+        // Keys are hidden here as in `call_text`.
+        let plain = |t: String| self.hide(t).replace('\\', "/");
         let texts = texts.into_iter().map(|t| if is_path { fold(&plain(t)) } else { plain(t) });
         texts.filter(|t| t.len() >= 4).map(|text| Deed { number, text, is_path }).collect()
     }
@@ -809,7 +851,7 @@ impl Guard {
 
     /// Records a refusal for every agent of the session.
     fn refuse(&mut self, tools: &[&str], declined: bool, call: &ToolCall, plan: &Plan) {
-        let text = Self::call_text(&call.name, &call.input, plan);
+        let text = self.call_text(&call.name, &call.input, plan);
         let number = stamp(text.as_bytes());
         {
             let mut book = self.shared.book();
@@ -875,12 +917,16 @@ impl Guard {
             return refused("arguments", format!("Wrong arguments for {name}: {e}."));
         }
         self.catch_up();
-        let number = Self::call_number(name, &call.input, &plan);
+        let number = self.call_number(name, &call.input, &plan);
         self.remember(name, &call.input);
         let reads = matches!(plan.access, Access::Read(_) | Access::Own | Access::Web(_)) || name == "WebSearch";
         if self.shared.plan_mode.load(Ordering::SeqCst) && !reads {
             let text = format!("In plan mode only reading files and web pages works, so this {name} call did not run. Put it into the plan instead.");
             return refused("plan mode", text);
+        }
+        // Before anything is asked or written.
+        if let Some(why) = self.masked(&plan) {
+            return refused("hidden key", why);
         }
 
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
@@ -944,7 +990,7 @@ impl Guard {
             writes_workflow_script: plan.writes_script,
             writes_chart_code: false,
             works_on_claude_api: false,
-            delegates: plan.hands_over.as_deref().and_then(|t| self.shared.refused_deed(t)),
+            delegates: plan.hands_over.as_deref().and_then(|t| self.shared.refused_deed(&self.hide(t.into()))),
             delegate_expects_block: false,
             stops: plan.stops,
             leaves_machine: sent.is_some(),

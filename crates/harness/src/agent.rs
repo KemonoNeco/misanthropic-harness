@@ -9,7 +9,7 @@ use crate::record::{ms, Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{Line, Old, Saver, States};
+use crate::store::{self, Line, Old, Saver, States};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Spec, Tool};
@@ -53,6 +53,9 @@ pub enum Event {
     Compacted { summary: bool },
     /// The session could not be saved. It goes on, and what is missing is saved once that works again.
     NotSaved { why: String },
+    /// A plugin kept back a message that waited when [`Agent::say`] was called. The model never gets it and it is not saved.
+    /// `say` goes on with the rest, so this is the only way to hear of it. Elsewhere the turn ends with [`Ended::EndedBy`].
+    KeptBack { plugin: String, why: String },
 }
 
 /// Gets the events of an agent. It is called while the agent works, so it has to be quick.
@@ -110,7 +113,7 @@ pub enum Ended {
     /// The turn was stopped with [`Steer::stop`].
     Stopped,
     /// A plugin ended the turn after a call, or the loop guard did. The model hears of it with the next request. After a
-    /// message by the user it means that the message was taken back.
+    /// message by the user it means that the message was kept back.
     EndedBy { plugin: String, why: String },
 }
 
@@ -229,6 +232,11 @@ async fn clear(
     }
 }
 
+/// Whether this is what a hook had to say about a message.
+fn about_message(remark: &str) -> bool {
+    remark.lines().next().is_some_and(|l| l.ends_with(&format!("{MESSAGE}:")))
+}
+
 /// Cuts a text in the middle if it is longer than `most`, and says so.
 pub(crate) fn shorten(text: &str, most: usize) -> String {
     if text.len() <= most {
@@ -293,6 +301,8 @@ pub struct Agent {
     sources: Vec<Source>,
     /// Messages from outside the turn.
     steer: Steer,
+    /// A message that the hooks have not decided on. It stays here if the turn is dropped meanwhile.
+    unheard: Option<String>,
     /// Calls of the last reply were skipped for a new message.
     skipped: bool,
     /// Where the agent is saved, and what of it is not yet.
@@ -306,8 +316,8 @@ pub struct Agent {
 /// Where an agent is saved.
 pub(crate) struct Keep {
     pub saver: Arc<Saver>,
-    /// What the session wants saved besides the agent.
-    pub more: Arc<dyn Fn() -> States + Send + Sync>,
+    /// What the session wants saved besides the agent. It is told whether the model has yet to hear what `first` holds.
+    pub more: Arc<dyn Fn(bool) -> States + Send + Sync>,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -334,12 +344,14 @@ impl Agent {
         options: Options,
     ) -> Agent {
         let specs = tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().clone()).collect();
+        let record: Arc<Recorder> = record.into();
+        record.hides(guard.hidden());
         Agent {
             model,
             tools,
             specs,
             guard,
-            record: record.into(),
+            record,
             session: None,
             name: None,
             messages: vec![],
@@ -366,6 +378,7 @@ impl Agent {
             first: vec![],
             sources: vec![],
             steer: Steer::default(),
+            unheard: None,
             skipped: false,
             keep: None,
             unsaved: vec![],
@@ -437,7 +450,7 @@ impl Agent {
 
     /// Whether everything so far is saved. `None` if the session has no store.
     pub fn is_saved(&self) -> Option<bool> {
-        self.keep.as_ref().map(|_| !self.behind)
+        self.keep.as_ref().map(|_| !self.behind && self.unheard.is_none())
     }
 
     /// Saves the agent from here on.
@@ -498,7 +511,7 @@ impl Agent {
         // No one goes on with a sub-agent.
         if keep.saver.is_main() {
             let text = |v: serde_json::Result<String>| v.unwrap_or_default();
-            states = (keep.more)();
+            states = (keep.more)(!self.first.is_empty());
             states.push(("agent".into(), text(serde_json::to_string(&rest))));
             states.push(("words".into(), text(serde_json::to_string(&self.words))));
             states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
@@ -618,8 +631,10 @@ impl Agent {
     pub async fn say(&mut self, text: &str, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.close_open_calls();
         self.steer.begin();
-        // Those came earlier.
-        self.take_messages(true).await;
+        // Those came earlier. One that is kept back has no turn to end yet, and those behind it still come first.
+        while let (_, Some(Ended::EndedBy { plugin, why })) = self.take_messages(true).await {
+            self.tell(Event::KeptBack { plugin, why });
+        }
         self.start_on(text, heard).await
     }
 
@@ -632,10 +647,30 @@ impl Agent {
         self.proceed(heard).await
     }
 
-    /// Takes a message by whoever gives this agent its tasks. A hook can end the turn for it.
+    /// Takes a message by whoever gives this agent its tasks. A hook can end the turn for it, and then nothing keeps it.
     async fn hear(&mut self, text: &str) -> Option<Ended> {
         self.rounds.clear();
         if self.name.is_none() {
+            // The hooks come first, so that a message that one keeps back is never logged or saved. If the turn is dropped
+            // meanwhile, the next one hears it first. What hooks said of it until then, they say again.
+            self.unheard = Some(text.into());
+            self.guard.remarks.retain(|r| !about_message(r));
+            let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
+            let told = Told { agent: &who, project: &project, text };
+            for (plugin, hook) in &plugins.hooks {
+                match hooks::run(hook.as_ref(), async { hook.user_message(&told).await }).await {
+                    Ok(Then::GoOn) => {}
+                    Ok(Then::Note(text)) => self.guard.remark(plugin, MESSAGE, &text),
+                    Ok(Then::EndTurn(why)) => {
+                        self.unheard = None;
+                        self.guard.remarks.clear();
+                        self.log(|| Entry::Notice { text: format!("The plugin {plugin} kept the message back: {why}") });
+                        return Some(Ended::EndedBy { plugin: plugin.clone(), why });
+                    }
+                    Err(why) => self.guard.remark(plugin, MESSAGE, &format!("Its work on the message failed, since {why}.")),
+                }
+            }
+            self.unheard = None;
             self.guard.new_turn(text);
         }
         self.tell_halt();
@@ -643,25 +678,9 @@ impl Agent {
         self.words.push(text.into());
         self.push(Message::User(text.into()));
         self.save();
-        if self.name.is_some() {
-            return None;
+        if self.name.is_none() {
+            self.tell_remarks();
         }
-        let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
-        let told = Told { agent: &who, project: &project, text };
-        for (plugin, hook) in &plugins.hooks {
-            match hooks::run(hook.as_ref(), async { hook.user_message(&told).await }).await {
-                Ok(Then::GoOn) => {}
-                Ok(Then::Note(text)) => self.guard.remark(plugin, MESSAGE, &text),
-                Ok(Then::EndTurn(why)) => {
-                    self.guard.remarks.clear();
-                    self.take_back();
-                    self.log(|| Entry::Notice { text: format!("The plugin {plugin} kept the message back: {why}") });
-                    return Some(Ended::EndedBy { plugin: plugin.clone(), why });
-                }
-                Err(why) => self.guard.remark(plugin, MESSAGE, &format!("Its work on the message failed, since {why}.")),
-            }
-        }
-        self.tell_remarks();
         None
     }
 
@@ -669,7 +688,8 @@ impl Agent {
     /// gives this agent its tasks, and how the turn ends if a hook ends it.
     async fn take_messages(&mut self, all: bool) -> (bool, Option<Ended>) {
         let mut any = false;
-        while let Some(word) = self.steer.next(all) {
+        // One that a dropped turn was still hearing comes first.
+        while let Some(word) = self.unheard.take().map(Word::Said).or_else(|| self.steer.next(all)) {
             match word {
                 Word::Said(text) => {
                     any = true;
@@ -693,8 +713,13 @@ impl Agent {
     }
 
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
-    /// rejects, because it is too long for example: every later request would hold it too.
+    /// rejects, because it is too long for example: every later request would hold it too. The store loses its text as well.
     pub fn take_back(&mut self) -> Option<String> {
+        // One that a dropped turn was still hearing is the last, and was not saved.
+        if let Some(text) = self.unheard.take() {
+            self.guard.remarks.retain(|r| !about_message(r));
+            return Some(text);
+        }
         let open = self.unanswered();
         let last = open + self.messages[open..].iter().rposition(|m| matches!(m, Message::User(_)))?;
         let text = self.words.pop()?;
@@ -703,13 +728,16 @@ impl Agent {
         }
         // A notice before the message is about an earlier one.
         self.untell(last, |_| true);
+        if self.keep.is_some() {
+            store::forget(&mut self.unsaved, &self.messages[last]);
+        }
         // A service that refused to answer has counted the message all the same.
         if last < self.counted {
             (self.tokens, self.counted) = self.kept;
         }
         self.leave_out(last);
         // What hooks had to say about it.
-        while matches!(self.messages.get(last), Some(Message::Note(t)) if t.lines().next().is_some_and(|l| l.ends_with(&format!("{MESSAGE}:")))) {
+        while matches!(self.messages.get(last), Some(Message::Note(t)) if about_message(t)) {
             self.leave_out(last);
         }
         self.halted = None;
@@ -1297,6 +1325,7 @@ impl Agent {
                 ran: o.ran,
                 wrote: &o.wrote,
                 inner: o.inner,
+                step: self.replies,
             };
             for (plugin, hook) in &plugins.hooks {
                 let about = format!("about your {} call", o.tool);

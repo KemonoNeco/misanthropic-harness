@@ -56,6 +56,10 @@ pub struct Plan {
     pub stream_timeout_ms: Option<u64>,
     /// An edit that would leave the file as it is.
     pub no_change: bool,
+    /// The text that a change puts into a file.
+    pub writes: Option<String>,
+    /// The text that it looks for there and takes out. Without this, it replaces what the file has.
+    pub replaces: Option<String>,
     /// Effects that the tool knows it has. Effects of shell commands are found by the guard.
     pub effects: Vec<XEffect>,
     /// Always put to the user, whatever the rules allow.
@@ -109,6 +113,8 @@ impl From<Access> for Plan {
             timeout_ms: None,
             stream_timeout_ms: None,
             no_change: false,
+            writes: None,
+            replaces: None,
             effects: vec![],
             always_ask: false,
             stops: None,

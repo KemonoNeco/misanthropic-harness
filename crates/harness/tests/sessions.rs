@@ -6,7 +6,8 @@ use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener};
 use misan_harness::guard::{Answer, Job, Why};
 use misan_harness::model::*;
-use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, State, Then};
+use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, State, Then, Told};
+use misan_harness::record::{Recorder, Summary};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::store::{Store, Which};
@@ -402,4 +403,155 @@ async fn a_session_of_another_project_or_one_that_is_not_there_is_not_opened() {
     assert!(e.to_string().contains("belongs to the project"), "{e}");
     let e = session::start(p.config(model(), Some("nope"))).await.err().unwrap();
     assert_eq!(e.kind(), io::ErrorKind::NotFound);
+}
+
+/// Keeps back every message that holds a password. It never decides about the first one that says to wait.
+#[derive(Default)]
+struct Wary(Arc<std::sync::atomic::AtomicBool>);
+
+impl Hooks for Wary {
+    fn user_message<'a>(&'a self, m: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        if m.text.contains("wait") && !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        let keep = m.text.contains("password");
+        Box::pin(async move { if keep { Then::EndTurn("it holds a password".into()) } else { Then::GoOn } })
+    }
+}
+
+impl Plugin for Wary {
+    fn name(&self) -> &str {
+        "wary"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(Wary(self.0.clone()));
+        Ok(())
+    }
+}
+
+/// Fails if a file of this folder holds the text.
+fn nowhere_in(folder: &Path, text: &str) {
+    for e in std::fs::read_dir(folder).unwrap().map(Result::unwrap).filter(|e| e.path().is_file()) {
+        assert!(!String::from_utf8_lossy(&std::fs::read(e.path()).unwrap()).contains(text), "{text} in {:?}", e.path());
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_a_hook_keeps_back_leaves_no_trace() {
+    let p = place();
+    let log = p.root.parent().unwrap().join("log");
+    let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![says("ok"), says("ok")]), ..Fake::default() }), None);
+    c.record = Recorder::to(&log).unwrap();
+    c.plugins.push(Arc::new(Wary::default()));
+    let mut a = session::start(c).await.unwrap();
+    assert!(matches!(say(&mut a, "password walnut").await, Ended::EndedBy { .. }));
+    say(&mut a, "hello").await;
+    assert!(matches!(say(&mut a, "password walnut").await, Ended::EndedBy { .. }));
+    say(&mut a, "bye").await;
+    let store = Store::open(&p.folder).unwrap();
+    assert_eq!(store.get(&p.only()).unwrap().first.as_deref(), Some("hello"));
+    assert!(store.search("walnut", 10).unwrap().is_empty());
+    drop(a);
+    nowhere_in(&p.folder, "walnut");
+    nowhere_in(&log, "walnut");
+}
+
+#[tokio::test]
+async fn a_message_that_is_taken_back_is_removed_from_the_store() {
+    let p = place();
+    // The conversation is summed up while the message waits for its answer, so the summed up one holds it too.
+    let model = Does::new(|r, _| match last_of(r) {
+        t if t.starts_with("Sum up") => says("summary"),
+        t if t.contains("walnut") => Err(ModelError::new(ErrorKind::Rejected, "no")),
+        _ => says(&"long ".repeat(3_000)),
+    });
+    let mut c = p.config(model, None);
+    c.options.compact_at = Some(2_000);
+    let mut a = session::start(c).await.unwrap();
+    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
+    // The only message, and so the one that the list shows.
+    assert!(a.say("walnut one", &mut |_| {}).await.is_err());
+    let store = Store::open(&p.folder).unwrap();
+    assert_eq!(a.take_back().as_deref(), Some("walnut one"));
+    assert_eq!(store.get(&p.only()).unwrap().first, None);
+    say(&mut a, "hello").await;
+    // Saved, and summed up.
+    assert!(a.say("walnut two", &mut |_| {}).await.is_err());
+    assert!(a.take_back().is_some());
+    // Taken back while saving fails.
+    assert!(a.say("walnut three", &mut |_| {}).await.is_err());
+    db.execute_batch("ALTER TABLE events RENAME TO away").unwrap();
+    assert!(a.take_back().is_some() && a.is_saved() == Some(false));
+    // Not saved yet when it is taken back.
+    assert!(a.say("walnut four", &mut |_| {}).await.is_err());
+    assert!(a.take_back().is_some());
+    db.execute_batch("ALTER TABLE away RENAME TO events").unwrap();
+    say(&mut a, "bye").await;
+    assert!(store.search("walnut", 10).unwrap().is_empty());
+    assert_eq!(store.get(&p.only()).unwrap().first.as_deref(), Some("hello"));
+    let now = format!("{:?}", a.messages());
+    drop((a, db));
+    nowhere_in(&p.folder, "walnut");
+    let (a, _) = p.start(vec![], Some(&p.only())).await;
+    let resumed = format!("{:?}", a.messages());
+    assert_eq!(resumed, now);
+}
+
+#[tokio::test]
+async fn a_message_whose_turn_is_dropped_while_a_hook_looks_at_it_is_heard_next() {
+    let p = place();
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("ok")]), ..Fake::default() });
+    let mut c = p.config(model.clone(), None);
+    c.plugins.push(Arc::new(Wary::default()));
+    let mut a = session::start(c).await.unwrap();
+    assert!(tokio::time::timeout(Duration::from_millis(50), say(&mut a, "wait for me")).await.is_err());
+    assert_eq!(a.is_saved(), Some(false));
+    say(&mut a, "and me").await;
+    let told = sent(&model);
+    assert!(told.find("wait for me").unwrap() < told.find("and me").unwrap(), "{told}");
+}
+
+#[tokio::test]
+async fn what_is_gone_is_told_after_quiet_restarts_and_only_once() {
+    let p = place();
+    let wait = ("Bash", json!({"command": "sleep 60", "run_in_background": true}));
+    let scout = ("Agent", json!({"description": "d", "prompt": "look", "name": "scout"}));
+    let (mut a, _) = p.start(vec![calls(&[wait, scout]), says("seen"), says("ok")], None).await;
+    p.user.will(Answer::Yes);
+    say(&mut a, "go").await;
+    drop(a);
+    let id = p.only();
+    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
+    db.execute("UPDATE state SET data = '\"/x/tree\"' WHERE key = 'worktree'", []).unwrap();
+    for _ in 0..2 {
+        p.start(vec![], Some(&id)).await;
+    }
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "go on").await;
+    drop(a);
+    let news = ["background tasks are gone, and their numbers mean nothing now: 1 (", "agents are gone: scout", "worktree /x/tree"];
+    let told = sent(&model);
+    assert!(news.iter().all(|n| told.matches(n).count() == 1), "{told}");
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "once more").await;
+    let told = sent(&model);
+    assert!(news.iter().all(|n| told.matches(n).count() == 1), "{told}");
+}
+
+#[tokio::test]
+async fn the_record_holds_no_known_key() {
+    let p = place();
+    let log = p.root.parent().unwrap().join("log");
+    let key = "Zebra-77-\"stripes\"";
+    let task = ("TaskCreate", json!({"subject": key, "description": "d"}));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[task]), says(key)]), ..Fake::default() });
+    let mut c = p.config(model.clone(), None);
+    c.record = Recorder::to(&log).unwrap();
+    c.settings.hide_key("ZOO", key);
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, &format!("the key is {key}")).await;
+    drop(a);
+    assert!(sent(&model).contains("Zebra-77"), "only the record changes");
+    assert_eq!(Summary::read(&log).unwrap().unreadable, 0);
+    nowhere_in(&log, "Zebra-77");
 }

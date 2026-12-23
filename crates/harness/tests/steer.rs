@@ -3,10 +3,10 @@
 mod common;
 use common::*;
 use futures::future::BoxFuture;
-use misan_harness::agent::{Agent, Ended};
+use misan_harness::agent::{Agent, Ended, Event, Listener};
 use misan_harness::guard::{Answer, Job, Why};
 use misan_harness::model::*;
-use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::steer::{Address, When};
@@ -241,4 +241,40 @@ async fn a_sub_agent_can_be_steered_too() {
     let sent = s.model.sent.lock().unwrap();
     let theirs: Vec<_> = sent.iter().filter(|m| matches!(&m[0], Message::User(t) if t == "first")).collect();
     assert!(matches!(&theirs[..], [m] if matches!(&m[..], [_, Message::User(b)] if b == "second")), "{theirs:?}");
+}
+
+struct NoPasswords;
+impl Hooks for NoPasswords {
+    fn user_message<'a>(&'a self, m: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        let keep = m.text.contains("password");
+        Box::pin(async move { if keep { Then::EndTurn("it holds a password".into()) } else { Then::GoOn } })
+    }
+}
+impl Plugin for NoPasswords {
+    fn name(&self) -> &str {
+        "wary"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(NoPasswords);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_waiting_message_that_is_kept_back_is_told_of_and_those_behind_it_still_come_first() {
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut s = set(vec![says("ok")], |c| {
+        c.plugins.push(Arc::new(NoPasswords));
+        c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    })
+    .await;
+    s.agent.steer().say(When::Later, "my password");
+    s.agent.steer().say(When::Later, "then this");
+    assert_eq!(s.go().await.unwrap(), Ended::Answer("ok".into()));
+    let kept = Event::KeptBack { plugin: "wary".into(), why: "it holds a password".into() };
+    assert_eq!(*events.lock().unwrap(), [kept]);
+    let last = s.last();
+    let [Message::User(a), Message::User(b)] = &last[..] else { panic!("{last:?}") };
+    assert_eq!((a.as_str(), b.as_str()), ("then this", "go"));
 }

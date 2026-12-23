@@ -5,7 +5,7 @@
 use crate::guard::{in_order, stamp};
 use crate::plugin::{Called, Hooks, Then, Told};
 use futures::future::BoxFuture;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
 /// The name under which the loop guard ends a turn, in [`Ended::EndedBy`](crate::agent::Ended::EndedBy).
@@ -13,6 +13,8 @@ pub const NAME: &str = "loop guard";
 
 /// The longest cycle that is noticed.
 const LONGEST: usize = 4;
+/// How many agents it keeps the steps of, those that it saw last. Far more than work at the same time.
+const AGENTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
@@ -35,17 +37,25 @@ struct Step {
     failure: Option<u64>,
 }
 
+#[derive(Default)]
+struct Track {
+    /// The newest steps.
+    steps: VecDeque<Step>,
+    /// The replies of the first and the newest warning about what repeats now.
+    warned: Option<(u64, u64)>,
+}
+
 pub(crate) struct LoopGuard {
     limits: Limits,
-    /// The newest steps of each agent.
-    steps: Mutex<HashMap<u64, VecDeque<Step>>>,
+    /// Each agent by its number, the one that was seen last at the end.
+    agents: Mutex<VecDeque<(u64, Track)>>,
 }
 
 impl LoopGuard {
     pub fn new(limits: Limits) -> LoopGuard {
         // One time is no repeat, and the warning has to come first.
         let warn = limits.warn.max(2);
-        LoopGuard { limits: Limits { warn, stop: limits.stop.max(warn + 1) }, steps: Mutex::default() }
+        LoopGuard { limits: Limits { warn, stop: limits.stop.max(warn + 1) }, agents: Mutex::default() }
     }
 
     fn look(&self, call: &Called) -> Then {
@@ -58,25 +68,42 @@ impl LoopGuard {
             // A refusal reads the same for each call, and so does a command that fails without a word.
             failure: (call.error && call.ran && says_much(call.output)).then(|| text(&[call.tool, call.output])),
         };
-        let mut all = self.steps.lock().unwrap_or_else(PoisonError::into_inner);
-        let steps = all.entry(call.agent.id).or_default();
-        steps.push_back(step);
-        if steps.len() > LONGEST * self.limits.stop {
-            steps.pop_front();
+        let mut all = self.agents.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = all.iter().position(|(id, _)| *id == call.agent.id).and_then(|at| all.remove(at));
+        let (id, mut track) = known.unwrap_or_else(|| (call.agent.id, Track::default()));
+        track.steps.push_back(step);
+        if track.steps.len() > LONGEST * self.limits.stop {
+            track.steps.pop_front();
         }
-        let (times, what) = repeats(steps);
-        if times >= self.limits.stop {
-            steps.clear();
+        let then = self.answer(&mut track, call.step);
+        all.push_back((id, track));
+        if all.len() > AGENTS {
+            all.pop_front();
+        }
+        then
+    }
+
+    /// Warns once in a reply. The turn ends only if a warning came in an earlier one, so that the model could heed it.
+    fn answer(&self, track: &mut Track, reply: u64) -> Then {
+        let (times, what) = repeats(&track.steps);
+        if times < self.limits.warn {
+            track.warned = None;
+            return Then::GoOn;
+        }
+        let (first, newest) = track.warned.map_or((reply, None), |(first, newest)| (first, Some(newest)));
+        if times >= self.limits.stop && first < reply {
+            *track = Track::default();
             return Then::EndTurn(format!("You did {what} {times} times in a row, also after a warning."));
         }
-        if times >= self.limits.warn {
-            return Then::Note(format!(
-                "You have now done {what} {times} times in a row. Doing it again won't change that. Look at what you know, and \
-                 try something else, or say what holds you up. At {} times your turn ends.",
-                self.limits.stop
-            ));
+        if newest == Some(reply) {
+            return Then::GoOn;
         }
-        Then::GoOn
+        track.warned = Some((first, reply));
+        Then::Note(format!(
+            "You have now done {what} {times} times in a row. Doing it again won't change that. Look at what you know, and \
+             try something else, or say what holds you up. At {} times your turn ends.",
+            self.limits.stop
+        ))
     }
 }
 
@@ -123,7 +150,7 @@ fn repeats(steps: &VecDeque<Step>) -> (usize, String) {
 
 impl Hooks for LoopGuard {
     fn user_message<'a>(&'a self, message: &'a Told<'a>) -> BoxFuture<'a, Then> {
-        self.steps.lock().unwrap_or_else(PoisonError::into_inner).remove(&message.agent.id);
+        self.agents.lock().unwrap_or_else(PoisonError::into_inner).retain(|(id, _)| *id != message.agent.id);
         Box::pin(async { Then::GoOn })
     }
 

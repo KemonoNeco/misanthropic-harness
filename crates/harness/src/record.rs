@@ -1,8 +1,10 @@
 //! The local record: what was asked, said and done, and how long it took. It stays on this computer and the model
 //! never sees it. Entries are written by a thread of their own, so that the loop does not wait for the disk.
 //!
-//! The files hold prompts and file contents in full, so they need the same care as the project itself.
+//! The files hold prompts and file contents in full, so they need the same care as the project itself. Known keys are
+//! hidden in them.
 
+use crate::env::Hidden;
 use crate::model::{ModelError, Reply, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,7 +13,7 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -60,6 +62,49 @@ impl Entry {
             Err(e) => Entry::ModelError { model, error: e.to_string(), took_ms },
         }
     }
+
+    /// Puts the names of known keys in place of their values. All fields are named here, so that a new one is not missed.
+    fn hide(&mut self, keys: &Hidden) {
+        let text = |t: &mut String| *t = keys.hide(std::mem::take(t));
+        match self {
+            Entry::Prompt { text: t } | Entry::Notice { text: t } | Entry::Compacted { summary: t } => text(t),
+            Entry::Reply {
+                model, text: said, stop, calls: _, refused: _, input: _, cached: _, output: _, first_ms: _, took_ms: _,
+            } => [model, said, stop].into_iter().for_each(text),
+            Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
+            Entry::Tool { name, input, output, error: _, took_ms: _ } => {
+                [name, output].into_iter().for_each(text);
+                hide_in(input, keys);
+            }
+            Entry::Refusal { name, input, why, message } => {
+                [name, why, message].into_iter().for_each(text);
+                hide_in(input, keys);
+            }
+        }
+    }
+}
+
+/// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
+fn hide_in(v: &mut Value, keys: &Hidden) {
+    match v {
+        Value::String(s) => *s = keys.hide(std::mem::take(s)),
+        Value::Number(n) => {
+            let n = n.to_string();
+            let clean = keys.hide(n.clone());
+            if clean != n {
+                *v = clean.into();
+            }
+        }
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_in(v, keys)),
+        Value::Object(all) => {
+            let one = |(name, mut v): (String, Value)| {
+                hide_in(&mut v, keys);
+                (keys.hide(name), v)
+            };
+            *all = std::mem::take(all).into_iter().map(one).collect();
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +125,8 @@ pub struct Recorder {
     to: Option<SyncSender<Line>>,
     thread: Option<JoinHandle<()>>,
     lost: Arc<AtomicU64>,
+    /// The keys to hide, of each agent that writes here.
+    keys: Mutex<Vec<Hidden>>,
 }
 
 pub fn ms(d: Duration) -> f64 {
@@ -131,12 +178,20 @@ impl Recorder {
                 }
             }
         })?;
-        Ok(Recorder { to: Some(to), thread: Some(thread), lost })
+        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default() })
     }
 
     /// Keeps nothing.
     pub fn off() -> Recorder {
-        Recorder { to: None, thread: None, lost: Arc::default() }
+        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default() }
+    }
+
+    /// Hides these keys in all entries from here on, also those that become known later.
+    pub(crate) fn hides(&self, keys: &Hidden) {
+        let mut all = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+        if !all.iter().any(|k| k.same(keys)) {
+            all.push(keys.clone());
+        }
     }
 
     /// Never waits. If the disk can't keep up, the entry is dropped and counted.
@@ -147,7 +202,9 @@ impl Recorder {
     /// The same for a sub-agent.
     pub fn write_for(&self, agent: Option<&Arc<str>>, entry: impl FnOnce() -> Entry) {
         let Some(to) = &self.to else { return };
-        if to.try_send(Line { at: now(), agent: agent.cloned(), entry: entry() }).is_err() {
+        let mut entry = entry();
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(k));
+        if to.try_send(Line { at: now(), agent: agent.cloned(), entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
     }
