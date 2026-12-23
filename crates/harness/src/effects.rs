@@ -14,7 +14,11 @@ use std::collections::HashSet;
 pub fn files(text: &str) -> Vec<String> {
     let text = homes(text);
     let mut found = Vec::new();
-    for words in simple(&text) {
+    // `simple` cuts words at brackets, also in quotes, so each word that looks like a path is looked at whole too.
+    let quoted = ['\\', '`'].into_iter().flat_map(|escape| tokens(&text, escape));
+    let quoted = quoted.map(|words| words.into_iter().map(|t| t.text).collect::<Vec<_>>());
+    let whole = |w: &String| is_path(w) && !w.contains(char::is_whitespace);
+    for (words, cut) in simple(&text).into_iter().map(|w| (w, true)).chain(quoted.map(|w| (w, false))) {
         let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
         let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
@@ -23,7 +27,7 @@ pub fn files(text: &str) -> Vec<String> {
             let away = remote && word.find(':').is_some_and(|at| {
                 at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
             });
-            if !away && !(i > 0 && uses(&words[i - 1])) {
+            if (cut || whole(word)) && !away && !(i > 0 && uses(&words[i - 1])) {
                 found.extend(names(word, remote));
                 found.extend(uploaded(word).filter(|_| curl).into_iter().flat_map(|f| names(f, remote)));
             }
@@ -449,9 +453,21 @@ fn unique(mut all: Vec<String>) -> Vec<String> {
     all
 }
 
-/// The names in a word such as `file=@a,b`, or `x>>a`.
+/// The names in a word such as `file=@a,b`, or `x>>a`. A name can hold `@`, `=` and `,` itself, as folders of npm do, so
+/// what is cut at them also counts whole, and from each of its first few on.
 fn parts(word: &str) -> impl Iterator<Item = String> + '_ {
-    word.split(['=', '@', ',', ';', '<', '>']).map(str::trim).filter(|p| !p.is_empty()).map(String::from)
+    let cut = word.split(['=', '@', ',', ';', '<', '>']);
+    // Longer texts are no paths.
+    let lists = word.split([';', '<', '>']).filter(|list| list.len() < 1000 && list.contains(['=', '@', ',']));
+    let whole = lists.flat_map(|list| {
+        let items = list.contains(',').then(|| list.split(','));
+        items.into_iter().flatten().chain([list])
+    });
+    let whole = whole.flat_map(|name| {
+        let after = name.match_indices(['=', '@']).take(8).map(|(at, _)| &name[at + 1..]);
+        std::iter::once(name).chain(after)
+    });
+    cut.chain(whole).map(str::trim).filter(|p| !p.is_empty()).map(String::from)
 }
 
 /// Whether a word looks like a path, and not like any other word.
