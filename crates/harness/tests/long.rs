@@ -505,9 +505,36 @@ async fn text_that_was_heard_before_summing_up_is_declared_void() {
     }
 }
 
-
-
-
+#[tokio::test]
+async fn a_long_task_list_is_cut_at_its_end_so_that_open_tasks_go_first() {
+    let make = |i: usize| ("TaskCreate", json!({"subject": format!("task {i:03} {}", "x".repeat(80)), "description": "d"}));
+    let done = |i: usize| ("TaskUpdate", json!({"taskId": i.to_string(), "status": "completed"}));
+    let steps = AtomicU32::new(0);
+    let model = Does::new(move |r, _| {
+        if last_of(r).starts_with("Sum up") {
+            return says("summary");
+        }
+        // 160 tasks, of which the first half get done, then a long reply so that the conversation is summed up.
+        match steps.fetch_add(1, Ordering::SeqCst) {
+            0 => calls(&(1..=160).map(make).collect::<Vec<_>>()),
+            1 => calls(&(1..=80).map(done).collect::<Vec<_>>()),
+            2 => says(&"word ".repeat(9_000)),
+            _ => says("ok"),
+        }
+    });
+    let mut s = set(model, |c| (c.options.compact_at, c.loops) = (Some(9_000), None)).await;
+    s.say("go").await.unwrap();
+    s.say("more").await.unwrap();
+    let Message::User(summed) = &s.agent.messages()[0] else { panic!() };
+    let list = summed.split("The task list:\n").nth(1).unwrap().split("\n\n").next().unwrap();
+    let (tasks, rest) = list.rsplit_once('\n').unwrap();
+    let tasks: Vec<_> = tasks.lines().collect();
+    for (i, line) in tasks.iter().enumerate() {
+        assert_eq!(*line, format!("#{0} [pending] task {0:03} {1}", 81 + i, "x".repeat(80)));
+    }
+    assert!(tasks.len() > 60 && tasks.len() < 80, "{}", tasks.len());
+    assert_eq!(rest, format!("[{} more tasks were left out here]", 160 - tasks.len()));
+}
 
 /// A model that can't see pictures, as llama-server says it.
 fn blind(r: &Request) -> Result<Reply, ModelError> {

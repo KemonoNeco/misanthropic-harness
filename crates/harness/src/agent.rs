@@ -9,7 +9,7 @@ use crate::record::{ms, Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, Line, Old, Saver, States};
+use crate::store::{self, Line, Old, Saved, Saver, States};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Spec, Tool};
@@ -341,11 +341,13 @@ pub struct Agent {
     pub options: Options,
 }
 
+/// What the session wants saved besides an agent. It is told whether the model has yet to hear what `first` holds.
+pub(crate) type More = dyn Fn(bool, &Saved) -> States + Send + Sync;
+
 /// Where an agent is saved.
 pub(crate) struct Keep {
     pub saver: Arc<Saver>,
-    /// What the session wants saved besides the agent. It is told whether the model has yet to hear what `first` holds.
-    pub more: Arc<dyn Fn(bool) -> States + Send + Sync>,
+    pub more: Arc<More>,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -463,7 +465,8 @@ impl Agent {
 
     /// Where other sessions can write to this one.
     pub fn address(&self) -> Address {
-        Address { steer: self.steer.clone(), shared: self.guard.shared().clone() }
+        let saver = self.keep.as_ref().map(|k| Arc::downgrade(&k.saver));
+        Address { steer: self.steer.clone(), shared: self.guard.shared().clone(), saver }
     }
 
     /// The way to reach the agent while a turn runs.
@@ -541,15 +544,17 @@ impl Agent {
             told: self.told.clone(),
             loaded,
         };
-        let mut states = vec![];
-        // No one goes on with a sub-agent.
-        if keep.saver.is_main() {
-            let text = |v: serde_json::Result<String>| v.unwrap_or_default();
-            states = (keep.more)(!self.first.is_empty());
-            states.push(("agent".into(), text(serde_json::to_string(&rest))));
-            states.push(("words".into(), text(serde_json::to_string(&self.words))));
-            states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
-        }
+        let states = |saved: &Saved| {
+            let mut states = (keep.more)(!self.first.is_empty(), saved);
+            // No one goes on with a sub-agent.
+            if keep.saver.is_main() {
+                let text = |v: serde_json::Result<String>| v.unwrap_or_default();
+                states.push(("agent".into(), text(serde_json::to_string(&rest))));
+                states.push(("words".into(), text(serde_json::to_string(&self.words))));
+                states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
+            }
+            states
+        };
         // What can't be saved now waits for the next time.
         match keep.saver.write(&self.unsaved, states) {
             Ok(()) => {
@@ -1133,8 +1138,11 @@ impl Agent {
             let most = if is_list { room.tasks } else { CARRIED_BYTES };
             let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
             carried.extend(text.map(|t| {
-                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
-                (whose, shorten(self.guard.hide(t).trim(), most))
+                let t = self.guard.hide(t);
+                match is_list {
+                    true => ("The task list".into(), todo::fit(t.trim(), most)),
+                    false => (format!("From the plugin {plugin}"), shorten(t.trim(), most)),
+                }
             }));
         }
         let history = match &self.keep {
