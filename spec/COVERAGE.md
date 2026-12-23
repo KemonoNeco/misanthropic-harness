@@ -281,6 +281,10 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   file given as path is searched whole. UTF-16 is only recognised by its mark. Each picture stays under 5 MB as sent, but nothing limits all pictures of a conversation together.
 - PowerShell counts as successful when its last command was a program that ended with 0 and whose error output was redirected.
 - A language server hears about changes to the files that it has open. For others it has to watch the folder itself.
+- An argument of an MCP tool whose name Claude's API refuses, such as `$filter`, is left out of the schema's properties
+  and told in its description, so no service checks its type. The model gives it under its own name. Only the names at the
+  top of a schema are looked at. Not tried against the service
+  (`arguments_with_names_that_claude_refuses_are_told_in_words_and_sent_as_they_are`).
 - Messages about an MCP server name only the scheme and host of its address, and hide its keys, user name and password from 8 bytes on, as written and decoded.
   For a server started by a command, that covers addresses among its arguments and the values of flags and variables named
   after a key, token, secret or password. A secret in any other argument can show up in its error messages.

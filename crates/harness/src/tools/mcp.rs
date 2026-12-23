@@ -558,8 +558,14 @@ fn description(t: &wire::Tool, server: &str) -> String {
     }
 }
 
-/// The server's schema. Services reject one that is not for an object or has rules that combine others at the top, and
-/// then every request that holds the tool. The server checks the arguments itself.
+/// Whether Claude's API takes this as the name of an argument: `^[a-zA-Z0-9_.-]{1,64}$`.
+fn listable(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
+}
+
+/// The server's schema. Services reject one that is not for an object, has rules that combine others at the top or has
+/// an argument with a name such as `$filter`, and then every request that holds the tool. The server checks the
+/// arguments itself.
 fn schema(t: &wire::Tool) -> Value {
     let mut schema = t.schema_as_json_value();
     if schema.to_string().len() > SCHEMA {
@@ -575,9 +581,38 @@ fn schema(t: &wire::Tool) -> Value {
         let found = ["anyOf", "oneOf", "allOf", "enum", "not"].into_iter().filter_map(|k| all.remove_entry(k));
         rules.extend(found);
     }
+    let mut notes = vec![];
     if !rules.is_empty() {
+        notes.push(format!("The arguments must also fit: {}", json_text(&rules.into())));
+    }
+    // Such arguments are told in words, under their own names. Another name would need to be changed back in the call,
+    // could be taken by another argument and would not be what the user is asked about.
+    let mut odd = serde_json::Map::new();
+    if let Some(all) = schema["properties"].as_object_mut() {
+        let names: Vec<_> = all.keys().filter(|n| !listable(n)).cloned().collect();
+        odd.extend(names.iter().filter_map(|n| all.remove_entry(n)));
+    }
+    let mut needed = vec![];
+    if let Some(required) = schema.get_mut("required").and_then(Value::as_array_mut) {
+        let (fine, not) = std::mem::take(required).into_iter().partition(|r| r.as_str().is_none_or(listable));
+        (*required, needed) = (fine, not);
+    }
+    if !odd.is_empty() || !needed.is_empty() {
+        // It would forbid what is no longer listed.
+        if let Some(all) = schema.as_object_mut() {
+            all.remove("additionalProperties");
+        }
+        let mut note = "The tool also takes arguments that can't be listed as properties. Give them under exactly \
+                        these names".to_string();
+        note += &format!(": {}", json_text(&odd.into()));
+        if !needed.is_empty() {
+            note += &format!(", required: {}", json_text(&needed.into()));
+        }
+        notes.push(note);
+    }
+    if !notes.is_empty() {
         let own = schema["description"].as_str().map(|d| format!("{d} ")).unwrap_or_default();
-        schema["description"] = format!("{own}The arguments must also fit: {}", json_text(&rules.into())).into();
+        schema["description"] = format!("{own}{}", notes.join(". ")).into();
     }
     schema
 }

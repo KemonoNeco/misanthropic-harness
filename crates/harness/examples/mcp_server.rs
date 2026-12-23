@@ -46,7 +46,13 @@ fn tools(cursor: Option<&str>) -> Value {
     let not = json!({"required": ["b"], "title": "see\nbelow"});
     let rules = json!({"type": "object", "anyOf": [{"required": ["a"]}], "not": not});
     let either = json!({"name": "either", "inputSchema": rules});
-    list.extend([wipe, bare, either]);
+    let long = "n".repeat(65);
+    let text = json!({"type": "string"});
+    let properties = json!({"$filter": text, "@type": text, &long: text, "$.a_1-b": text, "top": text});
+    let odata = json!({"type": "object", "properties": properties, "required": ["$filter", "top"],
+        "additionalProperties": false});
+    let odata = json!({"name": "odata", "inputSchema": odata});
+    list.extend([wipe, bare, either, odata]);
     json!({ "tools": list })
 }
 
@@ -118,6 +124,7 @@ fn call(name: &str, args: &Value, seen: &[String]) -> Option<Value> {
             text("started")
         }
         "seen" => text(&seen.join(" ")),
+        "odata" => text(&args.to_string()),
         other => text(&format!("this is {other}")),
     })
 }
