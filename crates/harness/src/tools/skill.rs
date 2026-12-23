@@ -103,11 +103,12 @@ fn start_of(path: &str, settings: &Settings) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The skills in these folders. The first of several with the same name counts.
+/// The skills in these folders. The first of several with the same name counts, also if it is only for the user.
 fn find(folders: &[PathBuf], settings: &Settings) -> BTreeMap<String, Found> {
     let about = "How to write a script for the tool Workflow. Load it before you write one.";
     let built_in = Found { about: about.into(), file: None, of_project: false };
-    let mut all = BTreeMap::from([(WORKFLOWS.to_string(), built_in)]);
+    // A name without a skill is taken by one that is only for the user.
+    let mut all = BTreeMap::from([(WORKFLOWS.to_string(), Some(built_in))]);
     for folder in folders {
         // By its name or by where a link leads, since either can put it into the project.
         let real = folder.canonicalize();
@@ -120,18 +121,16 @@ fn find(folders: &[PathBuf], settings: &Settings) -> BTreeMap<String, Found> {
             let Some(text) = start_of(&file, settings) else { continue };
             let (mut front, _) = front(&text);
             // Such skills are only for the user to start.
-            if front.get("disable-model-invocation").is_some_and(|v| !v.eq_ignore_ascii_case("false")) {
-                continue;
-            }
+            let hidden = front.get("disable-model-invocation").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
             let of_folder = place.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name = front.remove("name").filter(|n| is_name(n)).unwrap_or(of_folder);
             if is_name(&name) {
                 let about = front.remove("description").unwrap_or_default();
-                all.entry(name).or_insert(Found { about, file: Some(file), of_project });
+                all.entry(name).or_insert_with(|| (!hidden).then_some(Found { about, file: Some(file), of_project }));
             }
         }
     }
-    all
+    all.into_iter().filter_map(|(name, found)| Some((name, found?))).collect()
 }
 
 fn name_of(a: &SkillArgs) -> &str {

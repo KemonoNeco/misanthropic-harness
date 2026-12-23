@@ -27,6 +27,13 @@ pub(super) fn one(project: &Path, path: &str) -> Result<Paths, String> {
     Paths::of(project, [path])
 }
 
+/// Why this path is not opened at all: opening a named pipe waits until somebody writes to it, and a device may never
+/// end.
+pub(super) fn special(path: &Path) -> Option<String> {
+    let is = cfg!(unix) && std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir());
+    is.then(|| format!("{} is a pipe, device or socket, not a file.", display(path)))
+}
+
 /// Reads a file, but never more than the largest size, whatever the system says its size is.
 fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
@@ -35,6 +42,9 @@ fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn load_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    if let Some(why) = special(path) {
+        return Err(why);
+    }
     Err(match bytes(path) {
         Ok(Some(b)) => return Ok(b),
         Ok(None) => format!("{} is too large. Use Grep, or a command that shows a part. {REPLACE}", display(path)),
@@ -281,6 +291,9 @@ impl Write {
 }
 
 pub(super) fn saved(path: &Path, text: &str, said: String) -> Output {
+    if let Some(why) = special(path) {
+        return Output::error(why);
+    }
     let bytes = encoded(path, text);
     match save(path, &bytes) {
         Ok(()) => Output { wrote: vec![(path.to_path_buf(), stamp(&bytes))], ..Output::ok(said) },

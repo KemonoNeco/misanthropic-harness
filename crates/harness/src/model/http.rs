@@ -2,7 +2,9 @@
 //! The whole conversation goes along with each request, since not every service remembers it.
 
 use super::*;
-use reqwest::StatusCode;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use percent_encoding::percent_decode_str;
+use reqwest::{StatusCode, Url};
 use serde_json::json;
 use std::time::Instant;
 
@@ -18,6 +20,10 @@ pub struct Http {
     client: reqwest::Client,
     api: Api,
     url: String,
+    /// The address as messages name it, without user name and password.
+    address: String,
+    /// The password in the address, in the forms a service could repeat it.
+    password: Vec<String>,
     model: String,
     key: Option<String>,
     extra: serde_json::Map<String, Value>,
@@ -26,6 +32,25 @@ pub struct Http {
 const TRIES: u32 = 4;
 /// The most a service may send for one event. This keeps a broken service from filling the memory.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
+/// The most read of the body of an error.
+const ERROR_BYTES: usize = 64 * 1024;
+
+/// The address without user name and password, and every form of the password.
+fn without_password(url: &str) -> (String, Vec<String>) {
+    // Without a scheme it can't be called, but the error would still show it.
+    let parsed = Url::parse(url).ok().filter(Url::has_host).or_else(|| Url::parse(&format!("http://{url}")).ok());
+    let Some(mut u) = parsed.filter(|u| !u.username().is_empty() || u.password().is_some()) else {
+        return (url.into(), vec![]);
+    };
+    let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+    let password = u.password().unwrap_or_default().to_string();
+    // As it goes over the wire.
+    let header = BASE64.encode(format!("{}:{}", decode(u.username()), decode(&password)));
+    let mut all = vec![header, decode(&password), password];
+    all.retain(|s| !s.is_empty());
+    let _ = (u.set_username(""), u.set_password(None));
+    (u.into(), all)
+}
 
 impl Http {
     /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
@@ -39,7 +64,8 @@ impl Http {
             .expect("the HTTP client has fixed settings");
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let url = format!("{}/{path}", base.trim_end_matches('/'));
-        Http { client, api, url, model: model.into(), key: None, extra: Default::default() }
+        let (address, password) = without_password(&url);
+        Http { client, api, url, address, password, model: model.into(), key: None, extra: Default::default() }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -64,11 +90,42 @@ impl Http {
         body
     }
 
+    fn secrets(&self) -> impl Iterator<Item = &String> {
+        self.key.iter().chain(&self.password).filter(|s| !s.is_empty())
+    }
+
+    /// Takes out the key and the password of the address.
     fn hide_key(&self, text: String) -> String {
-        match self.key.as_ref().filter(|k| !k.is_empty()) {
-            Some(k) => text.replace(k.as_str(), "[key]"),
-            None => text,
+        self.secrets().fold(text, |text, s| text.replace(s.as_str(), "[key]"))
+    }
+
+    /// The start of what a service said about an error, safe to show.
+    fn start_of(&self, text: String) -> String {
+        // Hidden before the cut, or a part of the key could be left at the end.
+        let mut text = self.hide_key(text);
+        text.truncate(text.floor_char_boundary(1000));
+        text
+    }
+
+    async fn error_body(&self, mut r: reqwest::Response) -> String {
+        let mut body = Vec::new();
+        let whole = loop {
+            if body.len() >= ERROR_BYTES {
+                break false;
+            }
+            match r.chunk().await {
+                Ok(Some(b)) => body.extend_from_slice(&b),
+                Ok(None) => break true,
+                Err(_) => break false,
+            }
+        };
+        let mut text = self.hide_key(String::from_utf8_lossy(&body).into_owned());
+        if !whole {
+            // The end may be a part of a key, which hiding does not find. Hidden keys before it make the text shorter.
+            let longest = self.secrets().map(String::len).max().unwrap_or(0);
+            text.truncate(text.floor_char_boundary(text.len().saturating_sub(longest)));
         }
+        self.start_of(text)
     }
 
     fn fail<T>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<T, ModelError> {
@@ -91,15 +148,13 @@ impl Http {
                     if let Some(s) = header {
                         wait = Duration::from_secs(std::cmp::min(s, 60));
                     }
-                    // Before the cut, or a part of the key could be left at the end.
-                    let text = self.hide_key(r.text().await.unwrap_or_default());
-                    let text = format!("{status}: {}", &text[..text.floor_char_boundary(1000)]);
+                    let text = format!("{status}: {}", self.error_body(r).await);
                     match kind(status) {
                         k @ (ErrorKind::Auth | ErrorKind::Rejected) => return self.fail(k, text),
                         k => (k, text),
                     }
                 }
-                Err(e) if e.is_connect() => (ErrorKind::Connection, format!("Can't reach {}: {e}", self.url)),
+                Err(e) if e.is_connect() => (ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
                 Err(e) => return self.fail(ErrorKind::Connection, e.to_string()),
             };
             if left == 0 {
@@ -172,7 +227,7 @@ impl Model for Http {
                     let failed = matches!(v["type"].as_str(), Some("error" | "response.failed"));
                     if failed || error.is_some_and(|e| !e.is_null()) {
                         let error = error.unwrap_or(&v);
-                        return self.fail(kind_in_stream(error), error.to_string());
+                        return self.fail(kind_in_stream(error), self.start_of(error.to_string()));
                     }
                     if has_content(self.api, &v) {
                         first.get_or_insert_with(|| start.elapsed());

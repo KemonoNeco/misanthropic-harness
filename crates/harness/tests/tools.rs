@@ -901,3 +901,80 @@ async fn a_folder_that_ignores_itself_is_searched_when_it_is_named() {
         assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.py", "path": path})).await.text, ".venv/lib/a.py\n");
     }
 }
+
+/// Whether a command line ends in these words.
+#[cfg(unix)]
+fn runs(end: &str) -> bool {
+    let all = std::process::Command::new("ps").args(["-axww", "-o", "args="]).output().unwrap();
+    assert!(all.status.success());
+    String::from_utf8_lossy(&all.stdout).lines().any(|l| l.trim_end().ends_with(end))
+}
+
+#[cfg(unix)]
+async fn gone(end: &str) {
+    let start = std::time::Instant::now();
+    while runs(end) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(2), "{end} goes on running");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// GNU timeout makes a process group of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_time_limit_stops_also_what_made_a_group_of_its_own() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let sleep = format!("sleep 31.{}", std::process::id());
+    let command = format!("cd . && timeout 31.5 {sleep} 2>&1 | tail -5");
+    let out = r.call("Bash", json!({"command": command, "timeout": 800})).await.unwrap();
+    assert!(out.error && out.text.contains("Stopped after 800 ms"), "{}", out.text);
+    gone(&sleep).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_a_command_leaves_running_is_stopped() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let sleep = format!("sleep 32.{}", std::process::id());
+    let command = format!("{sleep} >/dev/null 2>&1 & echo up");
+    let out = r.call("Bash", json!({"command": command, "timeout": 2000})).await.unwrap();
+    assert!(!out.error && out.text == "up\n", "{}", out.text);
+    gone(&sleep).await;
+}
+
+/// Opening a named pipe waits until somebody writes to it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pipe_or_a_device_is_refused_instead_of_waited_for() {
+    let mut r = Rig::new();
+    let pipe = r.path("pipe.ipynb");
+    assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+    let calls = [
+        ("Read", json!({"file_path": pipe})),
+        ("Grep", json!({"pattern": "x", "path": pipe})),
+        ("Read", json!({"file_path": "/dev/null"})),
+    ];
+    for (tool, input) in calls {
+        let call = r.call(tool, input.clone());
+        let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(2), call).await else {
+            // Lets the waiting thread go, or the test would never end.
+            let _ = std::fs::write(&pipe, "");
+            panic!("{tool} waits for the pipe");
+        };
+        let out = out.unwrap();
+        assert!(out.error && out.text.contains("not a file"), "{tool} {input}: {}", out.text);
+    }
+}
+
+/// With multiline, matches on neighbouring lines come as one block, however long.
+#[tokio::test]
+async fn showing_the_matches_of_a_long_block_is_quick() {
+    let mut r = Rig::new();
+    r.put("a.txt", &"ab cd\n".repeat(60_000));
+    let input = json!({"pattern": "\\w+\\n?", "multiline": true, "-o": true, "output_mode": "content"});
+    let start = std::time::Instant::now();
+    let out = search(&mut r, "Grep", input).await.text;
+    assert!(out.starts_with("a.txt:1:ab\na.txt:1:cd\na.txt:2:ab\n"), "{}", &out[..200]);
+    assert!(out.contains("Stopped at the limit"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+}

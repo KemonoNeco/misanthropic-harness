@@ -242,6 +242,21 @@ async fn a_stop_that_goes_does_not_hide_the_size_of_what_came_later() {
     assert!(asks_for_summary(&s.model.sent.lock().unwrap()[4]));
 }
 
+/// A service counts a message that it then refuses to answer.
+#[tokio::test]
+async fn a_message_that_was_taken_back_no_longer_adds_to_the_size() {
+    let no = used(stopped("policy"), 160_000);
+    let mut s = set(vec![used(says("hello"), 60_000), no, says("fine"), says("spare")]);
+    s.agent.options.compact_at = Some(150_000);
+    s.agent.say("hi", &mut |_| {}).await.unwrap();
+    let long = "long ".repeat(48_000);
+    s.agent.say(&long, &mut |_| {}).await.unwrap();
+    assert_eq!(s.agent.take_back(), Some(long));
+    s.agent.say("short", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    assert!(sent.len() == 3 && !asks_for_summary(&sent[2]), "it was summed up without need");
+}
+
 /// Else the next request would be the same as the last, and be as likely to end in the same way.
 #[tokio::test]
 async fn a_model_that_only_thought_until_the_longest_length_hears_of_it() {

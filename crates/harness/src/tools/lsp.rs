@@ -8,6 +8,7 @@
 //! harness does not say that it can do that, so a server has to watch the folder itself.
 
 use super::files::load;
+use super::shell::kill;
 use super::*;
 use crate::guard::stamp;
 use crate::settings::{display, native, Settings};
@@ -458,7 +459,7 @@ impl Client {
     /// Stops the server and what it started. Nothing happens if it ended before.
     fn end(&self) {
         lock(&self.state).over.get_or_insert_with(|| "It was stopped.".into());
-        let _ = lock(&self.child).start_kill();
+        kill(lock(&self.child).as_mut());
     }
 
     async fn explain(&self, fault: Fault) -> String {

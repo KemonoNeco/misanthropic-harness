@@ -674,3 +674,28 @@ async fn a_rule_that_closes_resources_closes_their_folders_too() {
         assert!(r[1].error && r[1].text.contains("don't allow"), "{rule}: {}", r[1].text);
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn keys_and_passwords_in_the_arguments_are_hidden() {
+    let args = [
+        "-c",
+        "echo \"$*\" >&2; exit 1",
+        "sh",
+        "@scope/some-package",
+        "postgres://bob-the-builder:hunter2%2Dlong@db/prod",
+        "--db=redis://:redis-pass-word@cache",
+        "--api-key",
+        "abcdefgh12345",
+        "--Client-Secret=zyxwvuts98765",
+        "DB_PASSWD=qponmlkj54321",
+        "--no-password",
+        "--verbose-output",
+    ];
+    let mut s = set(vec![Server::command("s", "sh", args)], |s| s, vec![says("done")]).await;
+    s.say().await;
+    let notes = s.notes();
+    let shown = "@scope/some-package postgres://[hidden]:[hidden]@db/prod --db=redis://:[hidden]@cache \
+                 --api-key [hidden] --Client-Secret=[hidden] DB_PASSWD=[hidden] --no-password --verbose-output";
+    assert!(notes.contains(shown), "{notes}");
+}

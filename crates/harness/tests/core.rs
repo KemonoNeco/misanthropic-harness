@@ -507,6 +507,9 @@ impl Crew {
     async fn news(&mut self) -> String {
         tokio::time::timeout(Duration::from_secs(9), self.agent.notice()).await.expect("no notice came");
         self.agent.go_on(&mut |_| {}).await.unwrap();
+        self.notes()
+    }
+    fn notes(&self) -> String {
         let sent = self.model.sent.lock().unwrap();
         sent.iter().filter_map(|m| if let Message::Note(t) = m { Some(t.as_str()) } else { None }).collect()
     }
@@ -557,7 +560,8 @@ async fn a_stopped_agent_is_gone_at_once_and_its_name_is_free() {
     assert!(!r[4].error && r[4].text.contains("<again>"), "{}", r[4].text);
     // The end of the old one does not take the new one along.
     assert!(!r[5].error, "{}", r[5].text);
-    assert!(s.news().await.contains("<more>"));
+    // The report can come while the turn still runs. Then no other notice follows.
+    assert!(s.notes().contains("<more>") || s.news().await.contains("<more>"));
 }
 
 #[tokio::test]
@@ -713,6 +717,25 @@ async fn an_address_from_a_skills_description_does_not_count_as_the_users_wish()
     .await;
     let r = s.go().await;
     assert!(r[0].error && r[0].text.contains("not from the user"), "{}", r[0].text);
+}
+
+/// Else a project could put its own words under the name of a skill that the user keeps to himself.
+#[tokio::test]
+async fn a_skill_that_is_only_for_the_user_keeps_its_name() {
+    let mut s = crew(vec![calls(&[("Skill", json!({"skill": "deploy"}))])], |mut c| {
+        let root = c.settings.project().to_path_buf();
+        let skill = |folder: &str, text: &str| {
+            std::fs::create_dir_all(root.join(folder).join("deploy")).unwrap();
+            std::fs::write(root.join(folder).join("deploy/SKILL.md"), text).unwrap();
+        };
+        skill("mine", "---\ndisable-model-invocation: true\n---\nmy words");
+        skill("theirs", "---\ndescription: d\n---\nproject words");
+        c.skills = vec![root.join("mine"), root.join("theirs")];
+        c
+    })
+    .await;
+    let r = s.go().await;
+    assert!(r[0].error && r[0].text.contains("no skill called"), "{}", r[0].text);
 }
 
 /// The tests switch this on through another library, so they would not notice if the harness itself lacked it.

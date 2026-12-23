@@ -1,7 +1,7 @@
 //! Commands that work while the agent does something else.
 
 use super::jobs::{Jobs, Notices};
-use super::shell::{exit_code, Process, Program, Shell};
+use super::shell::{clear, exit, exit_code, Process, Program, Shell};
 use super::*;
 use crate::settings::display;
 use serde::Deserialize;
@@ -122,9 +122,11 @@ fn after(heading: &str, text: &str) -> String {
     }
 }
 
-/// Waits for a command and everything it started, and says how it ended.
+/// Waits for a command, stops what it left running, and says how it ended.
 async fn end(process: &mut Process) -> String {
-    match process.0.wait().await {
+    let status = exit(process.0.as_mut()).await;
+    clear(process.0.as_mut()).await;
+    match status {
         Ok(s) => format!("ended with exit code {}", exit_code(s)),
         Err(e) => format!("was lost track of ({e})"),
     }

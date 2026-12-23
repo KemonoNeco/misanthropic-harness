@@ -44,6 +44,20 @@ async fn raw(answer: String) -> String {
     url
 }
 
+/// Answers one request with these bytes, and never finishes.
+async fn stuck(answer: String) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        request(&mut s).await;
+        s.write_all(answer.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        std::future::pending::<()>().await;
+    });
+    url
+}
+
 /// Answers one request after another with a status and a body, sent in small pieces.
 async fn server(answers: Vec<(u16, String)>) -> Server {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -406,6 +420,45 @@ async fn a_key_that_an_error_repeats_is_taken_out_before_the_text_is_cut() {
     assert!(!e.message.contains("sk-S"), "{e}");
 }
 
+/// Such an error body could fill the memory. What is left of a key at the end of what was read must not show either.
+#[tokio::test]
+async fn an_error_body_without_an_end_is_read_only_so_far() {
+    let key = format!("sk-{}", "S".repeat(5000));
+    // The keys shrink when they are hidden, which brings the half one at the end within the cut.
+    let body = format!("{}{}", key.repeat(13), &key[..600]);
+    let url = stuck(format!("HTTP/1.1 400 X\r\nconnection: close\r\n\r\n{body}")).await;
+    let m = Http::new(Api::Responses, &url, "m").key(&key);
+    let hi = [Message::User("hi".into())];
+    let got = tokio::time::timeout(std::time::Duration::from_secs(20), ask(&m, &hi)).await;
+    let e = got.expect("the body was read without end").0.unwrap_err();
+    assert!(e.kind == ErrorKind::Rejected && e.message.contains("400") && !e.message.contains("sk-S"), "{e}");
+}
+
+#[tokio::test]
+async fn a_long_error_inside_the_stream_is_cut() {
+    let key = format!("sk-{}", "S".repeat(100));
+    let error = json!({"error": {"code": null, "message": format!("{}{key}{}", "x".repeat(950), "y".repeat(9000)),
+        "type": "invalid_request_error"}});
+    let s = server(vec![(200, events(&[error]))]).await;
+    let m = Http::new(Api::Responses, &s.url, "m").key(&key);
+    let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+    // The kind comes from the whole error, though its type stands after the long message.
+    assert!(e.kind == ErrorKind::Rejected && e.message.len() <= 1000 && !e.message.contains("sk-S"), "{e}");
+}
+
+#[tokio::test]
+async fn a_password_in_the_address_is_not_repeated() {
+    let echo = "no user me with hunter2%40long or hunter2@long, header Basic bWU6aHVudGVyMkBsb25n";
+    let s = server(vec![(401, echo.into())]).await;
+    let url = s.url.replace("http://", "http://me:hunter2%40long@");
+    let e = ask(&Http::new(Api::Responses, &url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert!(!e.message.contains("hunter2") && !e.message.contains("bWU6"), "{e}");
+    // Without the scheme, the whole address is in the error of the HTTP client.
+    let m = Http::new(Api::Responses, "me:hunter2-long@llm.invalid/v1", "m");
+    let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert!(!e.message.contains("hunter2"), "{e}");
+}
+
 #[tokio::test]
 async fn a_final_event_that_cannot_be_read_is_an_error() {
     for bad in [json!("x"), json!([1]), json!(7)] {
@@ -601,6 +654,15 @@ async fn a_service_that_is_not_there_is_named() {
     let url = format!("http://{free}/v1");
     let e = ask(&Http::new(Api::Responses, &url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
     assert!(e.kind == ErrorKind::Connection && e.message.contains(&url), "{e}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_service_that_is_not_there_is_named_without_the_password() {
+    let free = TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let m = Http::new(Api::Responses, &format!("http://me:hunter2-long@{free}/v1"), "m");
+    let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+    assert!(e.message.contains(&format!("http://{free}/v1/responses")), "{e}");
+    assert!(!e.message.contains("hunter2") && !e.message.contains("me:"), "{e}");
 }
 
 #[cfg(feature = "claude")]

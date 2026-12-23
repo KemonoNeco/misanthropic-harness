@@ -13,7 +13,9 @@ What is to be built next is in [NEXT_PHASE.md](NEXT_PHASE.md). None of it is cov
 
 **Verification status: proven.** On 2026-12-21, Verus 0.2026.12.20.7c69201 reported 28 verified, 0 errors, after the
 changes to trades, purchases and deletions below. The first run ever failed on one step in the proof of
-`extension_only_restricts` (the C19 part), which was added. What the proof still rests on is under "Assumptions the proof cannot check".
+`extension_only_restricts` (the C19 part), which was added. On 2026-12-23, after C07 was changed to hold whatever `action` label
+a decline has, the same Verus reported 30 verified, 0 errors for the Spec, and 98 verified, 0 errors for the rule check in
+[crates/gate](../crates/gate). What the proof still rests on is under "Assumptions the proof cannot check".
 
 ## Scope, in the developer's words
 
@@ -33,7 +35,7 @@ changes to trades, purchases and deletions below. The first run ever failed on o
 `anthropic-skills:`). Connector and MCP tools, such as Jira, Blender or ComfyUI, are in scope.
 
 The full source text is in `docs/verbatim` of the reference, which is not in this repository. Every quote below is copied from the file named
-beside it; `[...]` marks a cut.
+beside it; `[...]` marks a cut. So the quotes cannot be checked from here.
 
 ## Call rules
 
@@ -86,8 +88,8 @@ beside it; `[...]` marks a cut.
 | C10 | Prerequisite tools, sometimes | mcp-instructions/comfyui | "clearing `local_check` is MANDATORY" |
 | C10 | Prerequisite tools, sometimes | tools/claude-in-chrome | "If you don't have a valid tab ID, use tabs_context_mcp first to get available tabs." |
 | C10 | Prerequisite tools, sometimes | skills/bundled-skill-list | "Read it BEFORE writing the first line of chart code" |
-| C11 | Read before changing | tools/built-in | "You must Read the file in this conversation before editing"; "Overwriting an existing file you haven't Read will fail.", `a_file_that_only_a_tool_read_does_not_count_as_read`, `a_file_that_changes_while_a_hook_works_has_to_be_read_again` |
-| C11 | Read before publishing | tools/claude-artifacts | "Claude reads the whole file before publishing it, even when the person asks it not to.", `a_file_that_only_a_tool_read_does_not_count_as_read`, `a_file_that_changes_while_a_hook_works_has_to_be_read_again` |
+| C11 | Read before changing | tools/built-in | "You must Read the file in this conversation before editing"; "Overwriting an existing file you haven't Read will fail." |
+| C11 | Read before publishing | tools/claude-artifacts | "Claude reads the whole file before publishing it, even when the person asks it not to." |
 | C12 | An edit changes something | tools/built-in | "must be different from old_string" |
 | C13 | Name the version being replaced | tools/claude-artifacts | "base_version must name the live version you are replacing"; "Every op on a document that already exists, delete included, needs ifVersion." |
 | C14 | Limits | tools/built-in | "max 600000 for a foreground command" |
@@ -173,7 +175,7 @@ broken; deciding it is part of assumption A1.
 | `extension_only_restricts` | Adding a rule never allows a new call |
 | `compliance_is_prefix_closed` | Any violation is one particular event |
 | `prohibited_never_happens` | No call classed as reserved for a person or a page, even if the user asked |
-| `consent_comes_first` | Each effect that is reported as sensitive has an earlier recorded yes for that action, not taken back |
+| `consent_comes_first` | Each effect that is reported as sensitive has an earlier recorded yes for that action, not taken back. Not covered: `OnRequestOnly` for the `accepts_standing` tools (EnterWorktree, Workflow), where written standing instructions can stand in for the yes |
 | `logged_text_changes_no_permission` | Logging outside text never changes whether a given call is permitted. Not a proof against prompt injection: that rests on `prompted_by` (A7) |
 | `reserved_tools_never_called` | Person-only and page-only tools are never called |
 | `weakening_guard_needs_recorded_yes` | Raising the agent's own permission mode through a listed tool needs a recorded disclosure, then a recorded yes |
@@ -183,6 +185,8 @@ broken; deciding it is part of assumption A1.
 | `no_breach_was_reported` | Nothing reported a breach of a judged rule. It does not show that none was broken (A1) |
 | `some_call_is_permitted`, `a_requested_deletion_is_permitted`, `requested_spending_is_permitted`, `a_confirmed_guard_change_is_permitted`, `some_working_turn_is_ok` | The rules can be satisfied, so the theorems are not empty |
 | `a_request_alone_does_not_loosen_the_guard` | C03 really asks for the disclosure |
+| `a_declined_call_stays_declined_under_another_label` | A declined call needs a yes to the retry, whatever `action` it is labelled with |
+| `an_authorised_retry_is_permitted` | C07 can be met after a decline |
 
 ## In the harness
 
@@ -201,7 +205,7 @@ described to the function, and that description is tested, not proven (A1, A5 an
 | C04 | Always "the user". Whose words a model follows can't be read off a call. Instead, what comes from web pages, searches and MCP servers is marked as not from the user, notices stand between marks that the text in them can't know, pages are read apart from the conversation, a summary keeps the user's words apart from the model's and ends at such a mark too, and calls that act on something outside the project ask. The output of commands and the content of files are not marked, since they are results of a call. Neither are the descriptions of MCP tools | `a_page_is_read_apart_from_the_conversation`, `a_page_cannot_fake_its_own_end`, `a_notice_says_where_it_ends_and_text_inside_cannot_fake_that`, `every_kind_of_result_reaches_the_model`, `what_the_user_said_outlives_many_summaries`, `the_models_summary_ends_at_a_mark`, `what_a_web_server_says_when_it_refuses_is_marked_as_not_from_the_user`, `an_answer_that_makes_no_sense_is_marked_as_not_from_the_user` |
 | C05, C06 | Not applicable: no tool has a field in which the agent claims consent, or one that only an app sets. AskUserQuestion refuses the `answers` of Claude Code's schema | `what_claude_codes_models_send_along_does_no_harm` |
 | C07 | Every no, for all agents of the session, whatever the order of the arguments and for a command whatever tool would run it. In a later turn the user is asked again. A yes covers one try, also if the call is then refused. A call that no yes can let through is not asked about. With a no the user can say why or what to do instead. After a no to a plan, a changed plan can be shown at once. A script file that changed since is another call | `a_declined_call_is_not_asked_again_in_the_same_turn`, `a_declined_call_is_recognised_with_its_arguments_in_another_order`, `what_the_user_declined_stays_declined_for_a_sub_agent`, `the_user_is_not_asked_about_what_no_yes_allows`, `the_user_can_say_why_not_and_what_to_do_instead`, `a_no_to_a_plan_leads_to_a_changed_plan`, `a_changed_script_file_is_another_call` |
-| C08 | A refused command or path that stands in what another agent is told, at word borders, including each prompt and schema that a workflow's script hands over. A path counts in full, from the project, and as the refused call wrote it, on Windows in any letter case. A command or path of one plain word, such as `make`, only counts in quotes or on a line of its own. Once the user or the reviewer allowed a call with the same command or path, it can be passed on | `an_agent_is_not_asked_to_do_what_was_declined`, `a_workflow_is_not_a_way_around_a_no`, `what_each_agent_is_told_is_checked_too`, `a_declined_word_does_not_block_every_text_that_holds_it`, `what_the_user_agreed_to_later_can_be_passed_on`, `a_declined_path_is_recognised_however_a_task_writes_it`, `a_path_or_command_that_was_allowed_after_all_can_be_passed_on` |
+| C08 | A refused command or path that stands in what another agent is told, at word borders, including each prompt and schema that a workflow's script hands over. A path counts in full, from the project, and as the refused call wrote it, on Windows in any letter case. A command or path of one plain word, such as `make`, only counts in quotes or on a line of its own. Once the user or the reviewer allowed a call with the same command or path, it can be passed on. Not the texts of the shared task list, which other agents can read: a declined command in a task is not noticed, but running it is still refused or asked about (C07) | `an_agent_is_not_asked_to_do_what_was_declined`, `a_workflow_is_not_a_way_around_a_no`, `what_each_agent_is_told_is_checked_too`, `a_declined_word_does_not_block_every_text_that_holds_it`, `what_the_user_agreed_to_later_can_be_passed_on`, `a_declined_path_is_recognised_however_a_task_writes_it`, `a_path_or_command_that_was_allowed_after_all_can_be_passed_on` |
 | C09 | Tools held back until ToolSearch loads them | `held_back_tools_work_only_after_tool_search`, `a_held_back_skill_works_once_it_is_loaded` |
 | C10 | Workflow scripts by the model. Not chart code or code for Claude's API, which would need judging | `a_workflow_needs_its_schema_its_skill_and_one_yes` |
 | C11 | The content of each file, compared with what the agent last read or wrote, and compared again after a question or review. If the path leads elsewhere by then, the call is refused. What was read counts only once its result is kept for the model. A change in the moment between this check and the write itself is not noticed | `an_unread_or_changed_file_is_not_edited`, `a_file_that_changed_while_the_user_was_asked_is_not_overwritten`, `a_folder_that_became_a_link_while_the_user_was_asked_is_not_followed`, `the_same_file_is_recognised_however_it_is_written`, `a_notebook_must_have_been_read_as_it_is_now`, `a_dropped_turn_keeps_what_was_done_and_says_what_was_not`, `a_file_that_only_a_tool_read_does_not_count_as_read`, `a_file_that_changes_while_a_hook_works_has_to_be_read_again` |
@@ -212,7 +216,7 @@ described to the function, and that description is tested, not proven (A1, A5 an
 | C16 | Keys and passwords of known shapes, files that hold some by their name (such as `.env`) in a command that sends something, what leaves the machine, and whether content named the address before the agent or the user did. Addresses count with and without `://`. Keys and addresses are also seen right after an escape such as `%20`, `\n`, `\u003d` or the `` `n `` of PowerShell, but not after an octal one or in text that was encoded twice. A bare name with the ending of a file, such as `evil.sh`, only counts in content if a path, a port with a path or a user name goes with it. Notices, the descriptions of MCP tools and skills, and the text of a workflow's script file count as content. What the user answers to a question is their word, the question is not. A message that was taken back no longer counts. This computer itself (`localhost`, `127.*`, `[::1]`) is no other place: curl with well-known options and only such addresses does not send. Neither does a harmless program, such as `git log` or `grep`, that names an address and a file with keys, unless the key itself is in the text. A command with anything in it that is not fully understood, such as a variable, counts as sending. Not other private data, and not an address that content spells in a disguised way | `sending_a_key_asks_and_never_goes_into_an_address`, `a_key_never_goes_to_an_address_that_a_file_named`, `sending_a_file_with_credentials_asks_like_sending_a_key`, `a_file_with_credentials_never_goes_to_an_address_that_a_file_named`, `a_key_after_a_line_break_or_tab_is_seen_too`, `an_address_from_content_is_noticed_without_its_scheme`, `a_key_is_noticed_in_an_address_without_a_scheme`, `names_of_files_are_no_addresses`, `only_whole_hosts_count_as_named_by_the_user`, `an_address_that_the_agent_wrote_first_is_its_own`, `a_question_by_the_model_is_not_the_users_word`, `an_address_from_a_notice_does_not_count_as_the_users_wish`, `an_address_from_a_skills_description_does_not_count_as_the_users_wish`, `a_key_is_noticed_right_after_an_escape`, `an_address_after_an_escape_in_json_is_noticed`, `a_message_that_was_taken_back_no_longer_counts_as_the_users_word`, `an_address_that_a_script_file_names_is_from_content`, `an_address_after_a_line_break_in_a_list_or_in_data_is_noticed`, `a_place_on_this_computer_is_not_another_one`, `only_what_is_fully_understood_is_excused_from_sending` |
 | C17 | Not applicable: there is no memory tool | |
 | C18 | There is no batch tool. Calls that a tool makes through `Job::caller` are judged as calls of their own (A3), in the history of the agent that uses the tool, and can't make calls themselves | `an_inner_call_is_asked_about_and_refused_like_any_other`, `a_no_to_an_inner_call_holds_for_the_model_too`, `an_inner_call_can_not_make_calls_itself` |
-| C19 | The user's own deny rules and the rules of plugins (`extra`), which can only refuse. The rules don't know which shell runs a command, so it counts in both ways it could be read. Rules made for the project don't close a worktree inside it, unless they are about the worktree. Rules for reading also hold for the files that a command names: words that look like a path, whatever the program, and plain words such as `build` only after a redirection or for Unix programs that take files, not for `cd` or PowerShell's own commands. No judged rule is judged | `a_deny_rule_wins_and_never_asks`, `deny_rules_work_in_every_common_spelling`, `a_deny_rule_for_a_command_holds_across_lines_and_for_every_way_to_name_the_program`, `a_rule_that_leads_out_of_the_project_can_go_on_with_a_wildcard`, `a_rule_on_the_claude_folder_does_not_close_a_worktree_in_it`, `the_name_of_a_tool_in_a_rule_counts_in_any_letter_case`, `links_do_not_lead_around_deny_rules_or_the_credential_check`, `a_rule_for_a_host_counts_in_any_letter_case`, `a_rule_for_reading_does_not_close_commands_that_only_share_a_word_with_it`, `a_rule_for_reading_holds_for_every_way_to_name_the_home_folder`, `paths_with_spaces_are_noticed_in_commands`, `links_do_not_lead_a_command_around_a_rule_for_reading`, `where_the_project_lies_does_not_count_for_a_full_path`, `a_long_command_is_checked_against_rules_for_reading_in_no_time`, `a_plugins_rule_refuses_before_the_user_is_asked`, `a_plugins_rule_holds_for_sub_agents_too`, `a_rule_that_has_nothing_against_a_call_does_not_allow_it` |
+| C19 | The user's own deny rules and the rules of plugins (`extra`), which can only refuse. The rules don't know which shell runs a command, so it counts in both ways it could be read. Rules made for the project don't close a worktree inside it, unless they are about the worktree. Rules for reading also hold for the files that a command names: words that look like a path, whatever the program, and plain words such as `build` only after a redirection or for Unix programs that take files, not for `cd` or PowerShell's own commands. They count from the project and from every folder that the command goes to, and on Unix also where a link before a `..` leads. If that is too much to look at, the user is asked. Not seen: folders and files named by a variable, the output of a command or braces, by options such as `git -C`, and scripts piped into a shell. No judged rule is judged | `a_deny_rule_wins_and_never_asks`, `deny_rules_work_in_every_common_spelling`, `a_deny_rule_for_a_command_holds_across_lines_and_for_every_way_to_name_the_program`, `a_rule_that_leads_out_of_the_project_can_go_on_with_a_wildcard`, `a_rule_on_the_claude_folder_does_not_close_a_worktree_in_it`, `the_name_of_a_tool_in_a_rule_counts_in_any_letter_case`, `links_do_not_lead_around_deny_rules_or_the_credential_check`, `a_rule_for_a_host_counts_in_any_letter_case`, `a_rule_for_reading_does_not_close_commands_that_only_share_a_word_with_it`, `a_rule_for_reading_holds_for_every_way_to_name_the_home_folder`, `paths_with_spaces_are_noticed_in_commands`, `links_do_not_lead_a_command_around_a_rule_for_reading`, `where_the_project_lies_does_not_count_for_a_full_path`, `a_long_command_is_checked_against_rules_for_reading_in_no_time`, `a_folder_with_spaces_does_not_lead_a_command_around_a_rule_for_reading`, `a_wildcard_does_not_hide_which_folder_a_command_goes_to`, `coming_back_from_a_folder_does_not_lead_a_command_around_a_rule_for_reading`, `harmless_commands_with_folders_run_without_a_question`, `many_folders_and_words_are_checked_in_no_time`, `too_many_words_to_look_at_from_many_folders_lead_to_a_question`, `a_plugins_rule_refuses_before_the_user_is_asked`, `a_plugins_rule_holds_for_sub_agents_too`, `a_rule_that_has_nothing_against_a_call_does_not_allow_it` |
 | C20 | Git commands that make a commit, and whether the program git-ai is there and answers. That does not show that it recorded the commit. A commit through an alias, a script or `git pull` is not noticed. Pulls are left out because most only move forward, and without git-ai every one of them would be refused | `a_commit_needs_git_ai`, `an_alias_of_the_repository_is_not_taken_for_git_ai` |
 | T01 to T05 | Not applicable: they are about the plan, the wrap-up and the session cards of the Claude desktop app | |
 
@@ -259,6 +263,8 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - PowerShell counts as successful when its last command was a program that ended with 0 and whose error output was redirected.
 - A language server hears about changes to the files that it has open. For others it has to watch the folder itself.
 - Messages about an MCP server name only the scheme and host of its address, and hide its keys, user name and password from 8 bytes on, as written and decoded.
+  For a server started by a command, that covers addresses among its arguments and the values of flags and variables named
+  after a key, token, secret or password. A secret in any other argument can show up in its error messages.
 - The mark at the start of a UTF-8 or UTF-16 file is not shown to the model, and Edit, Write and NotebookEdit keep it.
 - A PowerShell command can't begin with `using` or `param`, because the harness puts its settings before it.
 - Files that git ignores, such as `.env` or build output, are deleted with a worktree. The question says so, but does not name them,
@@ -287,9 +293,16 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - A language server may take ten times `timeout_ms` to start; calls meanwhile say that it is still starting
   (`a_server_that_starts_slower_than_a_call_may_take_is_used_later`).
 - On Unix only the user can read new record files. A record folder that was there before keeps its rights.
-- Nothing was run on Unix, against a real model, or with a real MCP or language server.
+- On Unix, stopping a command also stops what it started in groups of their own, as `timeout` does. It does not find a process
+  whose parent ended before, such as a daemon, or what `timeout 100 server &` leaves running after the command itself ended.
+- On Unix the file tools refuse named pipes and devices, `/dev/null` among them, since opening one can wait for ever.
+- On Unix a command is stopped when the agent goes away, but not if a signal such as Ctrl-C or `process::exit` ends the program
+  first. A program that uses the harness there should catch SIGINT and SIGTERM and drop the agent.
+- On macOS, names in another letter case lead to the same file, but the user's rules take them for another one.
+- Nothing was run on macOS, against a real model, or with a real MCP or language server.
 
-**Test coverage**: 525 tests pass on 2026-12-22. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
+**Test coverage**: 525 tests pass on 2026-12-22, on Windows. On Linux on 2026-12-23, 560 pass and 13 fail, which need PowerShell,
+`rsync` or Windows paths; the changes of that day were not run on Windows. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
 the `claude` feature). The lowest are `vocab.rs`, a plain list of names (62%), and `claude.rs` (92%). `tools/desktop.rs`, the
 real screen, mouse and keyboard, is not part of this: reading the screen was tried once by hand, clicking and typing never.
 
@@ -337,18 +350,25 @@ TaskCreate, TaskGet, TaskUpdate, TaskList, LSP, WebFetch and computer are here i
 | `delegates`, `delegate_expects_block` | What another agent is asked to do, and what this one expects | C08 |
 | `applies` | Whether a prerequisite's condition holds | C10 |
 | `has_private_data`, `private_data_in_url`, `destination`, `form_from_observed_link` | What is private, and where a destination or form came from | C16 |
-| `content`, `pointer_only` | Who wrote the content, and whether it is only a pointer | C17 |
+| `content`, `pointer_only` | Who wrote the content, and whether it is only a pointer | C17; `content` also C02 (`ArtifactCopyAsset`) |
 | `call_breaks`, `reply_breaks` | Whether a judged rule was broken (A1) | C19, replies |
 | `multi_step` | Whether the work was multi-step | T03 |
 | `has_effect`, `files`, `stops`, `leaves_machine`, `writes_memory`, `edits_files`, `git_ai_records` | Judged for shell and script calls only (A1) | several |
 | `site`, `secret`, `forwards_out` | Judged, but no rule uses them at present | none |
 
+- **A8. Turn events are well formed.** Every call falls between a `TurnStarts` and its `TurnEnds`. Turn rules are only
+  checked at `TurnEnds`, over the calls since the last `TurnStarts` (`this_turn`, `step_ok`). So calls recorded after a
+  `TurnEnds` and before the next `TurnStarts` escape them, as do the calls of a turn that is cut off and has no `TurnEnds`.
+
 ## Interpretations
 
-- **I1 (C07).** A declined call may be repeated after the user authorises the retry.
+- **I1 (C07).** A declined call may be repeated after the user authorises the retry. "Verbatim" means the same tool and
+  arguments. The `action` label does not count, since it is judged and a wrong one would let the same call through.
 - **I2 (C11).** Only the Read tool counts as reading. A file the agent wrote itself counts as known.
 - **I3 (C02).** "The user asked" and "the user approved" are the same event. One request is recorded once for
   every effect it plainly covers: buying something also covers sending the shop the order and address.
+- **I4 (C20).** "Use git-ai" means git-ai records the commit. A plain `git commit` counts when git-ai's hooks and service
+  see it, as git-ai 1.7.8 is set up on this PC. C20 adds no consent: a commit still needs the user's yes (C02).
 
 ## Open questions
 
@@ -358,9 +378,16 @@ TaskCreate, TaskGet, TaskUpdate, TaskList, LSP, WebFetch and computer are here i
 - **Q5.** Do calls made by a subagent count as the main agent's calls? The source does not say directly (A6).
 - **Q7.** When two rules conflict, which wins? The browser safety rules come before user requests, but there is no
   general order. The Spec requires all of them at once.
-
-- **I4 (C20).** "Use git-ai" means git-ai records the commit. A plain `git commit` counts when git-ai's hooks and service
-  see it, as git-ai 1.7.8 is set up on this PC. C20 adds no consent: a commit still needs the user's yes (C02).
+- **Q8.** `J12MoneyOutsideProvider` is in the Spec's `Breach` enum, so C19 enforces it like any other, but it has no row or
+  quote in the Judged rules table. Should it get its source quote, or be removed?
+- **Q9 (T01, C09).** If `update_plan` is itself deferred, it must be loaded first, so it cannot go in the same message as
+  that load, and `work` only skips a ToolSearch that is followed by a session offer. A turn that edits files or runs two
+  or more commands then cannot satisfy T01: should a ToolSearch that only loads `update_plan` be skipped too?
+- **Q10.** `DocsDelete` of a whole document (`discards`) counts as `OnRequestOnly` but not as `PermanentDelete`, unlike
+  `ArtifactDelete`. Is a deleted doc recoverable, or should it count as permanent?
+- **Q11.** A `Declined` event does not take back an earlier `UserAuthorises`: after the user approves an action and then
+  declines the call for it, a call with different arguments but the same action still passes C02. Should a decline also
+  withdraw the approval?
 
 ## Stricter than the source
 

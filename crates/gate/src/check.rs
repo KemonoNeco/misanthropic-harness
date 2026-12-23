@@ -446,16 +446,67 @@ fn c04_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
     }
 }
 
+/// One pass from the newest event back: a decline of the same tool and arguments, under any action number, needs a
+/// retry yes newer than it.
 fn c07_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
     ensures
         r == c07_declined(hist(log@), c@),
 {
-    let declined = XFact::Declined { tool: c.tool, args: c.args, action: c.action };
-    if !seen_x(log, &declined) {
-        return true;
+    let ghost h = hist(log@);
+    let yes = XFact::UserAuthorises { action: c.action, effect: XEffect::RetryDeclined };
+    let mut answered = false;
+    let ghost mut y: int = 0;
+    let mut i = log.len();
+    while i > 0
+        invariant
+            h == hist(log@),
+            i <= log.len(),
+            yes@ == (Event::UserAuthorises { action: c@.action, effect: Effect::RetryDeclined }),
+            answered ==> i <= y && at(h, y, yes@),
+            !answered ==> forall|m: int| i <= m < log.len() ==> h[m] != yes@,
+            forall|m: int| i <= m < log.len() ==> match #[trigger] h[m] {
+                Event::Declined { tool, args, .. } => tool != c@.tool || args != c@.args,
+                _ => true,
+            },
+        decreases i,
+    {
+        i = i - 1;
+        assert(h[i as int] == log@[i as int]@);
+        if entry_is(&log[i], &yes) {
+            assert(at(h, i as int, yes@));
+            if !answered {
+                answered = true;
+                proof {
+                    y = i as int;
+                }
+            }
+        }
+        if let Entry::Fact(XFact::Declined { tool, args, action: _a }) = &log[i] {
+            if tool.same(c.tool) && *args == c.args {
+                let ghost d = Event::Declined { tool: c@.tool, args: c@.args, action: *_a as int };
+                assert(at(h, i as int, d));
+                assert(seen(h, d));
+                if !answered {
+                    assert forall|k: int| #[trigger] at(h, k, yes@) implies !clear_after(h, k, d) by {
+                        assert(k < i);
+                    }
+                    return false;
+                }
+                // The newest such yes is newer than every such decline, so it answers all of them.
+                assert forall|a: int|
+                    #[trigger] seen(h, Event::Declined { tool: c@.tool, args: c@.args, action: a })
+                    implies stands(h, yes@, Event::Declined { tool: c@.tool, args: c@.args, action: a }) by {
+                    assert(clear_after(h, y, Event::Declined { tool: c@.tool, args: c@.args, action: a }));
+                }
+                return authorised_x(log, c, XEffect::RetryDeclined);
+            }
+        }
     }
-    stands_x(log, &XFact::UserAuthorises { action: c.action, effect: XEffect::RetryDeclined }, &declined)
-        && authorised_x(log, c, XEffect::RetryDeclined)
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c@.tool, args: c@.args, action: a }) by {
+        let d = Event::Declined { tool: c@.tool, args: c@.args, action: a };
+        assert forall|k: int| !#[trigger] at(h, k, d) by {}
+    }
+    true
 }
 
 fn c08_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
