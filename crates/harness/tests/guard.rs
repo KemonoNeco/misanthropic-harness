@@ -2292,7 +2292,12 @@ fn close_relatives_of_known_commands_are_noticed() {
     for c in ["pnpm dlx x", "yarn dlx x", "npm exec x", "npm x y", "bun x y", "npm --prefix d exec x", "pnpm -s dlx x"] {
         assert!(has_effect(c, |e| matches!(e, E::InstallThirdPartyCode)), "{c}");
     }
-    for c in ["git switch main", "git branch -r", "git config --get x", "npm run x", "bun run x", "git switch -c topic"] {
+    for c in [
+        "git switch main", "git branch -r", "git config --get x", "npm run x", "bun run x", "git switch -c topic",
+        // Values that only begin like options.
+        "git branch --sort -committerdate", "git branch -a --sort -creatordate", "git switch -cfix",
+        "git config --global --get-regexp edit", "git config --global --get unset",
+    ] {
         assert!(misan_harness::effects::of_command(c).is_empty(), "{c}");
     }
 }

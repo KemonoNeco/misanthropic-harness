@@ -1465,7 +1465,6 @@ impl<'a> After<'a> {
         let n = words.len();
         let last: HashMap<_, _> = words.iter().enumerate().map(|(i, w)| (w.as_str(), i)).collect();
         let find = |f: &dyn Fn(&str) -> bool| words.iter().rposition(|w| f(w));
-        let short = |c: char| find(&|w| w.starts_with('-') && !w.starts_with("--") && w.contains(c));
         let (mut config, mut bare) = (vec![n; n + 2], vec![0; n + 2]);
         for i in (0..n).rev() {
             config[i] = if words[i] == "config" { i } else { config[i + 1] };
@@ -1488,8 +1487,12 @@ impl<'a> After<'a> {
             change: find(&|w| w.starts_with('/') && !matches!(w, "/enum" | "/v" | "/?")),
             of: find(&|w| w.starts_with("of=")),
             drive: find(&|w| w.len() == 2 && w.ends_with(':')),
-            force: short('f'),
-            delete: short('d'),
+            // What follows the `c` of `git switch` is a name, as in `-cfix`.
+            force: find(&|w| w.strip_prefix('-').and_then(|g| g.split('c').next())
+                .is_some_and(|g| g.contains('f') && g.chars().all(|c| "dfmqt".contains(c)))),
+            // Other letters than those of `git branch` are a value, as in `--sort -committerdate`.
+            delete: find(&|w| w.strip_prefix('-')
+                .is_some_and(|g| g.contains('d') && g.chars().all(|c| "acdfilmqrtuvz".contains(c)))),
             device: find(&is_device),
             config,
             bare,
@@ -1669,10 +1672,11 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
             }
             // With a name and a value it writes a setting for all projects.
             let reads = ["get", "list", "--list", "-l"].iter().any(|w| has(w)) || any(after.get);
-            let words = after.bare[(after.config[from.min(after.words.len())] + 1).min(after.words.len())];
-            // These change a setting with a single name, or with none.
-            let edits = ["unset", "--unset", "--unset-all", "remove-section", "--remove-section", "rename-section",
-                "--rename-section", "edit", "--edit", "-e"].iter().any(|w| has(w));
+            let behind = (after.config[from.min(after.words.len())] + 1).min(after.words.len());
+            let words = after.bare[behind];
+            // These change a setting with a single name, or with none. Further on, a word is a name or what is looked for.
+            let edits = after.words.get(behind).is_some_and(|w| matches!(w.as_str(), "unset" | "remove-section" | "rename-section" | "edit"))
+                || ["--unset", "--unset-all", "--remove-section", "--rename-section", "--edit", "-e"].iter().any(|w| has(w));
             if (has("--global") || has("--system")) && (words > 1 && !reads || has("config") && edits) {
                 found.push(StandingRule);
             }
