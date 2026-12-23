@@ -2,7 +2,7 @@
 
 mod script;
 
-use super::agents::{report, Make};
+use super::agents::{is_kind, kinds, report, Make};
 use super::jobs::{Jobs, Notices};
 use super::output::Keeper;
 use super::*;
@@ -72,9 +72,8 @@ impl Crew {
         }
         let mut input = json!({"description": label, "prompt": prompt});
         if let Some(role) = ask.role {
-            if !self.roles.contains(&role) {
-                let all = if self.roles.is_empty() { "none".into() } else { self.roles.join(", ") };
-                return Err(format!("{label}: there is no agentType {role:?}. There are: {all}."));
+            if !is_kind(&role, &self.roles) {
+                return Err(format!("{label}: there is no agentType {role:?}. There are: {}.", kinds(&self.roles)));
             }
             input["subagent_type"] = role.into();
         }

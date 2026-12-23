@@ -233,6 +233,19 @@ impl AgentTool {
     }
 }
 
+/// Claude Code's kinds of agents, which are all the same here. Their names count in any letter case.
+const KINDS: [&str; 4] = ["general-purpose", "claude", "Explore", "Plan"];
+
+/// Whether the tool Agent and a workflow take this as the kind of an agent, given the roles that the user defined.
+pub(super) fn is_kind(name: &str, roles: &[String]) -> bool {
+    roles.iter().any(|r| r == name) || KINDS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+/// All such names, for an error.
+pub(super) fn kinds(roles: &[String]) -> String {
+    KINDS.into_iter().chain(roles.iter().map(String::as_str)).collect::<Vec<_>>().join(", ")
+}
+
 impl Tool for AgentTool {
     fn spec(&self) -> &Spec {
         &self.0
@@ -245,10 +258,9 @@ impl Tool for AgentTool {
         if a.prompt.trim().is_empty() {
             return Err("prompt is empty.".into());
         }
-        const KINDS: [&str; 4] = ["general-purpose", "claude", "Explore", "Plan"];
-        if let Some(k) = a.subagent_type.filter(|k| !self.2.contains(k) && !KINDS.iter().any(|known| k.eq_ignore_ascii_case(known))) {
+        if let Some(k) = a.subagent_type.filter(|k| !is_kind(k, &self.2)) {
             let why = if k == "fork" { " An agent here never knows this conversation, so put all it needs into prompt." } else { "" };
-            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", KINDS.into_iter().chain(self.2.iter().map(String::as_str)).collect::<Vec<_>>().join(", ")));
+            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", kinds(&self.2)));
         }
         if let Some(n) = a.name.filter(|n| n.trim().is_empty() || self.1.current().all.contains_key(n)) {
             return Err(format!("The name {n:?} is empty or taken. Use SendMessage to go on with an agent."));
