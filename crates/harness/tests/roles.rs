@@ -277,3 +277,53 @@ async fn without_a_model_of_its_own_a_side_task_goes_to_the_session() {
     judge.reply(r, &mut |_: &str| {}).await.unwrap();
     assert_eq!(model.sent.lock().unwrap().last().unwrap().0, "Is it done?");
 }
+
+#[tokio::test]
+async fn a_new_file_with_rules_of_the_project_is_announced_if_it_would_count() {
+    // The file that is there, the one that is made, and whether that is news.
+    let cases = [
+        (None, "AGENTS.md", true),
+        (None, "CLAUDE.md", true),
+        (Some("p/CLAUDE.md"), "AGENTS.md", true),
+        // It would not be read.
+        (Some("p/AGENTS.md"), "CLAUDE.md", false),
+    ];
+    for (there, new, news) in cases {
+        let p = place(&there.map(|name| (name, "old")).into_iter().collect::<Vec<_>>());
+        let model = Does::new(|_, _| says("ok"));
+        let mut a = p.start(model.clone(), None).await;
+        a.say("1", &mut |_| {}).await.unwrap();
+        std::fs::write(p.root.join(new), "new rules").unwrap();
+        a.say("2", &mut |_| {}).await.unwrap();
+        assert_eq!(model.last().contains("files with instructions changed"), news, "{there:?} {new}");
+    }
+}
+
+#[tokio::test]
+async fn a_session_saved_with_fewer_files_to_watch_hears_of_a_new_one_too() {
+    // As earlier versions saved it: only the file in use, or `AGENTS.md` if there was none.
+    for (files, kept, new) in [(&[("p/CLAUDE.md", "old")][..], "CLAUDE.md", "AGENTS.md"), (&[], "AGENTS.md", "CLAUDE.md")] {
+        let p = place(files);
+        let store = p.dir.path().join("store");
+        let model = Does::new(|_, _| says("ok"));
+        let config = |resume: Option<String>| {
+            let mut c = p.config(model.clone(), None);
+            (c.store, c.resume) = (Some(Store::open(&store).unwrap()), resume);
+            c
+        };
+        let mut a = session::start(config(None)).await.unwrap();
+        a.say("1", &mut |_| {}).await.unwrap();
+        drop(a);
+        let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+        let db = rusqlite::Connection::open(store.join("sessions.db")).unwrap();
+        let saved: String = db.query_row("SELECT data FROM state WHERE key = 'prompt'", [], |r| r.get(0)).unwrap();
+        let mut prompt: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        prompt["sources"].as_array_mut().unwrap().retain(|s| s["path"].as_str().unwrap().ends_with(kept));
+        assert_eq!(prompt["sources"].as_array().unwrap().len(), 1);
+        db.execute("UPDATE state SET data = ?1 WHERE key = 'prompt'", [prompt.to_string()]).unwrap();
+        std::fs::write(p.root.join(new), "new rules").unwrap();
+        let mut a = session::start(config(Some(id))).await.unwrap();
+        a.say("2", &mut |_| {}).await.unwrap();
+        assert_eq!(model.last().matches("files with instructions changed").count(), 1, "{new}: {}", model.last());
+    }
+}
