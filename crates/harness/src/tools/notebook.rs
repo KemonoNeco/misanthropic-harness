@@ -1,7 +1,7 @@
 //! Jupyter notebooks. An edit changes the text of one cell and leaves every other byte of the file alone, since going
 //! through a JSON value would lose the order of keys and how numbers were written.
 
-use super::files::{changing, load, one, saved};
+use super::files::{changed, changing, load, one, saved};
 use super::*;
 use crate::guard::stamp;
 use crate::settings::display;
@@ -419,6 +419,10 @@ impl Tool for NotebookEdit {
             let Ok(a) = args::<EditArgs>("NotebookEdit", job.input()) else { return Output::error("Wrong arguments.") };
             let path = &job.paths()[0];
             let _held = changing();
+            // Before it is read as a notebook: `cell-N` may be another cell by now.
+            if let Some(no) = changed(&job, path) {
+                return no;
+            }
             let text = match load(path) {
                 Ok(t) => t,
                 Err(e) => return Output::error(e),

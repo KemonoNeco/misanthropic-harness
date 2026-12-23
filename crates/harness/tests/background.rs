@@ -476,3 +476,12 @@ async fn a_command_that_goes_on_after_its_timeout_keeps_all_its_lines() {
         assert!(lines.iter().copied().eq(1..=last), "{} of {last} lines", lines.len());
     }
 }
+
+#[tokio::test]
+async fn monitor_shows_the_last_characters_at_its_time_limit() {
+    let mut s = allowed().await;
+    // Half of a character waits for the other half, which never comes.
+    s.monitor("printf 'price: 5 \\xe2\\x82'; sleep 30", json!({"timeout_ms": 5000})).await;
+    let n = s.news().await;
+    assert!(n.contains("price: 5 \u{fffd}"), "{n}");
+}

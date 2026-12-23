@@ -211,7 +211,7 @@ described to the function, and that description is tested, not proven (A1, A5 an
 | C11 | The content of each file, compared with what the agent last read or wrote, and compared again after a question or review. If the path leads elsewhere by then, the call is refused. What was read counts only once its result is kept for the model, and no longer after a restart. A change in the moment between this check and the write itself is not noticed | `a_no_outlives_a_restart_and_a_yes_or_a_look_at_a_file_does_not`, `an_unread_or_changed_file_is_not_edited`, `a_file_that_changed_while_the_user_was_asked_is_not_overwritten`, `a_folder_that_became_a_link_while_the_user_was_asked_is_not_followed`, `the_same_file_is_recognised_however_it_is_written`, `a_notebook_must_have_been_read_as_it_is_now`, `a_dropped_turn_keeps_what_was_done_and_says_what_was_not`, `a_file_that_only_a_tool_read_does_not_count_as_read`, `a_file_that_changes_while_a_hook_works_has_to_be_read_again` |
 | C12 | Equal texts in Edit, which also refuses texts that differ only in line ends, unless the file mixes both kinds of line end | `an_edit_that_changes_nothing_and_odd_paths_are_explained` |
 | C13 | Not applicable: no tool replaces versions on a server | |
-| C14 | Time limits of Bash, PowerShell and Monitor. Each tool checks its other arguments itself, before the rule check | `wrong_arguments_are_explained_and_never_run`, `monitor_takes_only_sensible_time_limits` |
+| C14 | Time limits of Bash, PowerShell and Monitor. Each tool checks its other arguments itself, before the rule check. An argument that is null counts as not used, at any depth; a script gets its `args` as they are | `wrong_arguments_are_explained_and_never_run`, `monitor_takes_only_sensible_time_limits`, `null_counts_as_not_used_inside_the_arguments_too`, `a_script_gets_its_arguments_with_the_nulls_in_them` |
 | C15 | The number of each background task. TaskStop knows only this session's tasks, and commands that stop programs always ask. After a restart, the old tasks are gone and their numbers are not used again | `stopping_a_task_stops_everything_it_started`, `what_ran_in_the_background_is_gone_and_its_number_stops_nothing` |
 | C16 | Keys and passwords of known shapes, files that hold some by their name (such as `.env`) in a command that sends something, what leaves the machine, and whether content named the address before the agent or the user did. Addresses count with and without `://`. Keys and addresses are also seen right after an escape such as `%20`, `\n`, `\u003d` or the `` `n `` of PowerShell, but not after an octal one or in text that was encoded twice. A bare name with the ending of a file, such as `evil.sh`, only counts in content if a path, a port with a path or a user name goes with it. Notices, messages from other agents and sessions, the descriptions of MCP tools and skills, and the text of a workflow's script file count as content, also after a restart. What the user answers to a question is their word, the question is not. A message that was taken back no longer counts. This computer itself (`localhost`, `127.*`, `[::1]`) is no other place: curl with well-known options and only such addresses does not send. Neither does a harmless program, such as `git log` or `grep`, that names an address and a file with keys, unless the key itself is in the text. A command with anything in it that is not fully understood, such as a variable, counts as sending. Not other private data, and not an address that content spells in a disguised way | `an_address_from_content_is_known_after_a_restart`, `a_message_from_another_session_names_its_sender_and_approves_nothing`, `sending_a_key_asks_and_never_goes_into_an_address`, `a_key_never_goes_to_an_address_that_a_file_named`, `sending_a_file_with_credentials_asks_like_sending_a_key`, `a_file_with_credentials_never_goes_to_an_address_that_a_file_named`, `a_key_after_a_line_break_or_tab_is_seen_too`, `an_address_from_content_is_noticed_without_its_scheme`, `a_key_is_noticed_in_an_address_without_a_scheme`, `names_of_files_are_no_addresses`, `only_whole_hosts_count_as_named_by_the_user`, `an_address_that_the_agent_wrote_first_is_its_own`, `a_question_by_the_model_is_not_the_users_word`, `an_address_from_a_notice_does_not_count_as_the_users_wish`, `an_address_from_a_skills_description_does_not_count_as_the_users_wish`, `a_key_is_noticed_right_after_an_escape`, `an_address_after_an_escape_in_json_is_noticed`, `a_message_that_was_taken_back_no_longer_counts_as_the_users_word`, `an_address_that_a_script_file_names_is_from_content`, `an_address_after_a_line_break_in_a_list_or_in_data_is_noticed`, `a_place_on_this_computer_is_not_another_one`, `only_what_is_fully_understood_is_excused_from_sending` |
 | C17 | Not applicable: there is no memory tool | |
@@ -240,6 +240,13 @@ worktree still runs, or while another worktree of the repository lies in it
 never removed. If git fails to make one, only what was not there before is cleaned up
 (`a_worktree_that_git_could_not_make_leaves_nothing_behind`, `a_failure_removes_no_branch_or_folder_that_was_there_before`,
 `a_worktree_whose_folder_is_away_stays_known_to_git`, `going_into_a_worktree_opens_nothing_that_a_rule_closes`).
+The tools wait for git, not for what a hook leaves running
+(`a_program_that_a_hook_leaves_running_does_not_hold_up_the_worktree_tools`). One git command may take 30 minutes; then it is
+stopped, and what was half made is removed (`a_worktree_that_git_takes_too_long_to_make_leaves_nothing_behind`). While a call
+that was left behind still makes or removes a worktree, a removal is refused instead of waiting
+(`a_worktree_that_is_still_being_made_is_said_to_be_so`).
+Unsaved work includes tracked files that git was told to overlook (`--skip-worktree`, `--assume-unchanged`), which are
+compared by their content (`changes_that_git_was_told_to_overlook_are_not_thrown_away_unasked`).
 
 **Every no says what was refused, why, and what to do instead**, since a bare one only makes a model try the same in another way
 (`every_no_says_why_and_what_to_do_instead`). A refused call has this as its result, as in Claude Code. If a safety check of the
@@ -275,7 +282,10 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   message that is too long, and the program can take it back with `Agent::take_back`. A reviewer then no longer sees it either.
 - On Windows an existing file is written in place, so that it keeps its access rights. A copy of the old content waits in the
   temporary folder meanwhile. If the computer stops in between, the file can be half written, and the copy stays there. On Unix a
-  saved file keeps its mode, but not an owner, group or access list of its own.
+  saved file keeps its mode, but not an owner, group or access list of its own. A file that may not be written is left alone.
+  One with other names (hard links) or mounted by itself is written in place, as on Windows
+  (`saving_keeps_the_other_names_of_a_file_and_leaves_one_that_may_not_be_written`).
+- Glob and Grep say how many folders or files they could not open (`searches_say_when_a_folder_could_not_be_opened`).
 - Glob and Grep stop after 60 seconds or when the call is dropped. Grep skips a file, and says so, if it would have to hold more
   than 64 MB of it. Among many files, one with a zero byte may not be searched in full, and the result says how many there were; a
   file given as path is searched whole. UTF-16 is only recognised by its mark. Each picture stays under 5 MB as sent, but nothing limits all pictures of a conversation together.
@@ -307,12 +317,17 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   that the file or page can't be read, and the panic's message goes to the program's error output. A file is checked before the
   library gets it, since it unpacks without a limit: one with a stream of more than 100 MB is not read
   (`a_small_pdf_that_unpacks_to_a_huge_one_is_not_read`). Encrypted files that pack objects together, as most new ones do, are not
-  read either, since that can't be checked for them.
+  read either, since that can't be checked for them. The library's parsers never get what a file has for its fonts, which they
+  would follow without an end: the harness reads it and writes it anew
+  (`a_font_that_nests_without_end_does_not_end_the_program`, `fonts_with_maps_and_programs_of_their_own_are_still_read`). A file
+  with a map of more codes than Unicode has is not read, and a page whose fonts or copies of colour spaces would take too much
+  is not shown in full (`a_font_that_would_fill_the_memory_is_not_read`, `a_page_that_keeps_copies_of_a_large_colour_space_ends`).
 - A word of a command with `*`, `?` or `[` is looked up on disk before the command runs, from the project and the folders that it
   names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). Braces such as `.en{v,}` are not worked out, and a file
   that the command itself makes first is not there yet.
-- Glob and Grep search a folder in which git ignores everything only if it is given as path
-  (`a_folder_that_ignores_itself_is_searched_when_it_is_named`).
+- Glob and Grep search a folder that git ignores, or one in which it ignores everything, only if it, or a folder in it, is
+  given as path (`a_folder_that_ignores_itself_is_searched_when_it_is_named`,
+  `a_folder_inside_an_ignored_one_is_searched_in_full_when_it_is_named`).
 - A language server may take ten times `timeout_ms` to start; calls meanwhile say that it is still starting
   (`a_server_that_starts_slower_than_a_call_may_take_is_used_later`).
 - On Unix only the user can read new record files. A record folder that was there before keeps its rights.

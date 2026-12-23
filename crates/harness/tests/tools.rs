@@ -831,12 +831,18 @@ fn packed(data: &[u8]) -> Vec<u8> {
 
 /// A PDF whose only page shows these streams, each with what its dictionary says about it.
 fn pdf_of(contents: &str, streams: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let font = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>";
+    pdf_with(font, contents, streams)
+}
+
+/// The same with a font of its own, which is object 3 and the page's `F1`. The streams are objects 5 and on.
+fn pdf_with(font: &str, contents: &str, streams: &[(&str, Vec<u8>)]) -> Vec<u8> {
     let mut all = b"%PDF-1.4\n".to_vec();
     let mut places = vec![];
     let page = format!("<</Type/Page/Parent 2 0 R/Contents {contents}/Resources<</Font<</F1 3 0 R>>>>>>");
     for text in [
         "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[4 0 R]/Count 1/MediaBox[0 0 300 300]>>",
-        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", &page,
+        font, &page,
     ] {
         places.push(all.len());
         all.extend(format!("{} 0 obj\n{text}\nendobj\n", places.len()).bytes());
@@ -899,6 +905,122 @@ async fn a_small_pdf_that_unpacks_to_a_huge_one_is_not_read() {
     assert!(out.text.contains("could not be read"), "{}", out.text);
     let out = read(pdf_of("5 0 R", &[("/Type/ObjStm/Encrypt 9 0 R", vec![])])).await;
     assert!(out.error && out.text.contains("encrypted"), "{}", out.text);
+}
+
+/// The fonts whose streams the library reads with its own parsers, each with that stream as object 6.
+const MAPPED: &str = "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding/ToUnicode 6 0 R>>";
+const PROGRAM: &str = "<</Type/Font/Subtype/Type1/BaseFont/Own/FontDescriptor<</FontFile 6 0 R>>>>";
+const COMPOSED: &str = "<</Type/Font/Subtype/Type0/BaseFont/Own/Encoding 6 0 R\
+    /DescendantFonts[<</Subtype/CIDFontType2/BaseFont/Own/FontDescriptor<<>>>>]>>";
+const IDENTITY: &str = "<</Type/Font/Subtype/Type0/BaseFont/Own/Encoding/Identity-H/ToUnicode 6 0 R\
+    /DescendantFonts[<</Subtype/CIDFontType2/BaseFont/Own/FontDescriptor<</FontFile2 7 0 R>>>>]>>";
+
+/// Reads a PDF that shows `words` with this font, whose streams are objects 6 and on.
+async fn read_font(r: &mut Rig, font: &str, words: &str, streams: &[&[u8]]) -> misan_harness::tools::Output {
+    let page = format!("BT /F1 12 Tf 20 200 Td {words} Tj ET");
+    let mut all = vec![("", page.into_bytes())];
+    all.extend(streams.iter().map(|s| ("", s.to_vec())));
+    std::fs::write(r.root.join("a.pdf"), pdf_with(font, "5 0 R", &all)).unwrap();
+    r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap()
+}
+
+#[tokio::test]
+async fn fonts_with_maps_and_programs_of_their_own_are_still_read() {
+    let mut r = Rig::new();
+    let map = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+        /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+        1 begincodespacerange <00> <FF> endcodespacerange\n\
+        2 beginbfchar <61> <0058> <62><00590059> endbfchar\n\
+        2 beginbfrange <63> <65> <0041> <66> <67> [<0050> (\\000Q)] endbfrange\n\
+        endcmap CMapName currentdict /CMap defineresource pop end end";
+    let out = read_font(&mut r, MAPPED, "(abcdefg!)", &[map]).await.text;
+    assert!(out.contains("XYYABCPQ!"), "{out}");
+    let two = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0001> <0003> <0061> endbfrange";
+    let out = read_font(&mut r, IDENTITY, "<000100020003>", &[two, b"\0\x01\0\0"]).await.text;
+    assert!(out.contains("abc"), "{out}");
+    // A map from bytes to the numbers of the letters, which the library has no text for.
+    let cids = b"1 begincodespacerange <0000> <FFFF> endcodespacerange 1 begincidrange <0000> <00FF> 0 endcidrange";
+    let out = read_font(&mut r, COMPOSED, "<0041>", &[cids]).await;
+    assert!(!out.error && !out.text.contains("could not be read"), "{}", out.text);
+    // What follows eexec is binary, whatever it looks like.
+    let mut program = b"%!PS-AdobeFont-1.0\n12 dict begin /FontInfo 2 dict dup begin /Notice (a (b) c) readonly def end def\n\
+        /Encoding 256 array 0 1 255 {1 index exch /.notdef put} for\n\
+        dup 65 /Z put\ndup 66 /eight put\nreadonly def\n/FontBBox {0 0 9 9} readonly def\ncurrentfile eexec\n"
+        .to_vec();
+    program.extend("[{(<<".repeat(3000).bytes());
+    program.extend([0xd9, 0xd6, 0x6f, 0x63, 0, 0x80, 0xff]);
+    let out = read_font(&mut r, PROGRAM, "(AB)", &[&program]).await.text;
+    assert!(out.contains("Z8") && !out.contains("could not be read"), "{out}");
+}
+
+#[tokio::test]
+async fn a_font_that_nests_without_end_does_not_end_the_program() {
+    let mut r = Rig::new();
+    let deep = |open: &str, times| open.repeat(times).into_bytes();
+    let nests = [deep("[", 1000), deep("<</a ", 1000), deep("(", 100_000), deep("{", 50_000)];
+    for font in [MAPPED, COMPOSED, IDENTITY, PROGRAM] {
+        for nest in &nests {
+            let mut data = b"/Encoding 256 array eexec ".to_vec();
+            data.extend(nest);
+            for data in [nest, &data] {
+                let out = read_font(&mut r, font, "(Hi)", &[data, b""]).await;
+                assert!(!out.error && out.text.contains("[Page 1 of 1]"), "{}", out.text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_font_that_would_fill_the_memory_is_not_read() {
+    let mut r = Rig::new();
+    let ranges = |one: &str, times: usize| format!("{times} beginbfrange {}endbfrange", one.repeat(times));
+    for map in [
+        ranges("<00000000> <fffffffe> <00000000> ", 1),
+        ranges("(\\000\\000) (\\377\\377\\377) <00000000> ", 1),
+        ranges("<000000> <00ffff> <00000000> ", 20),
+    ] {
+        for font in [MAPPED, IDENTITY] {
+            let out = read_font(&mut r, font, "(Hi)", &[map.as_bytes(), b""]).await;
+            assert!(out.error && out.text.contains("too many codes"), "{map}: {}", out.text);
+        }
+    }
+    // Widths that name one long list many times, and many names for a large map.
+    let widths = format!(
+        "<</Type/Font/Subtype/Type0/BaseFont/Own/Encoding/Identity-H/DescendantFonts[<</FontDescriptor<<>>/W[{}]>>]>>",
+        (0..1000).map(|i| format!("{} 6 0 R ", i * 10_000)).collect::<String>()
+    );
+    let file = pdf_with(&widths, "5 0 R", &[("", b"BT /F1 12 Tf (Hi) Tj ET".to_vec()), ("", vec![])]);
+    let list = format!("[{}]", "1 ".repeat(10_000));
+    let file = String::from_utf8(file).unwrap().replace("<</Length 0>>stream\n\nendstream", &list);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&file)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+    let names: String = (0..100).map(|i| format!("/G{i} 3 0 R ")).collect();
+    let used: String = (0..100).map(|i| format!("/G{i} 12 Tf ")).collect();
+    let page = format!("BT {used}(Hi) Tj ET");
+    let map = ranges("<000000> <00ffff> <00000000> ", 2);
+    let file = pdf_with(MAPPED, "5 0 R", &[("", page.into_bytes()), ("", map.into_bytes())]);
+    let file = String::from_utf8(file).unwrap().replace("/F1 3 0 R", &names);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&file)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+    // Rows so long that the library can't hold one.
+    let wide = "/Filter/FlateDecode/DecodeParms<</Predictor 12/Columns 3000000000>>";
+    std::fs::write(r.root.join("a.pdf"), pdf_of("5 0 R", &[(wide, packed(b""))])).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap();
+    assert!(out.error && out.text.contains("too much"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_page_that_keeps_copies_of_a_large_colour_space_ends() {
+    let mut r = Rig::new();
+    let resources = "/Resources<</ColorSpace<</C[/ICCBased 6 0 R]>>";
+    let page = format!("/C cs {}BT /F1 12 Tf 20 200 Td (Hi) Tj ET", "q ".repeat(2000));
+    let file = pdf_of("5 0 R", &[("", page.into_bytes()), ("", vec![b' '; 1_000_000])]);
+    let file = String::from_utf8(file).unwrap().replace("/Resources<<", resources);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&file)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
 }
 
 #[tokio::test]
@@ -1046,4 +1168,118 @@ async fn write_keeps_what_was_written_after_the_call_was_allowed() {
     let out = r.guard.finished(out);
     assert!(out.error, "{}", out.text);
     assert_eq!(r.text("a.txt"), "theirs");
+}
+
+#[tokio::test]
+async fn a_folder_inside_an_ignored_one_is_searched_in_full_when_it_is_named() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".git/info/exclude", "private/\n");
+    r.put(".gitignore", "node_modules/\ndist/\n*.log\nbuild/*\n!build/kept/\n");
+    r.put("node_modules/left/dist/index.js", "def here");
+    r.put("private/sub/a.log", "def here");
+    r.put("build/made/sub/a.log", "def here");
+    r.put("build/kept/sub/a.log", "def here");
+    r.put("build/kept/sub/a.py", "def here");
+    r.put("src/b.py", "def here");
+    r.put("src/b.log", "def here");
+    let grep = |path: &str| json!({"pattern": "def here", "path": path});
+    for (path, finds) in [
+        ("node_modules", "node_modules/left/dist/index.js\n"), ("node_modules/left", "node_modules/left/dist/index.js\n"),
+        ("private/sub", "private/sub/a.log\n"), ("build/made/sub", "build/made/sub/a.log\n"),
+        // What a rule with ! takes back is not ignored, so the other rules still hold in it.
+        ("build/kept/sub", "build/kept/sub/a.py\n"), ("src", "src/b.py\n"),
+    ] {
+        assert_eq!(search(&mut r, "Grep", grep(path)).await.text, finds, "{path}");
+        assert_eq!(search(&mut r, "Glob", json!({"pattern": "**/*", "path": path})).await.text, finds, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(r.root.join("node_modules/left"), r.root.join("link")).unwrap();
+        assert_eq!(search(&mut r, "Grep", grep("link")).await.text, "node_modules/left/dist/index.js\n");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn searches_say_when_a_folder_could_not_be_opened() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut r = Rig::new();
+    r.put("shut/a.txt", "needle");
+    let shut = r.root.join("shut");
+    let may = |mode| std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+    may(0o000);
+    // Root opens it all the same.
+    if std::fs::read_dir(&shut).is_err() {
+        let grep = search(&mut r, "Grep", json!({"pattern": "needle"})).await.text;
+        assert!(grep.starts_with("No matches found.\n[1 folder or file could not be opened"), "{grep}");
+        let glob = search(&mut r, "Glob", json!({"pattern": "**/*.txt"})).await.text;
+        assert!(glob.contains("[1 folder or file could not be opened"), "{glob}");
+    }
+    may(0o755);
+}
+
+#[tokio::test]
+async fn bash_shows_the_last_characters_though_something_keeps_its_output_open() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    // Half of a character waits for the other half, which never comes while the pipe is open.
+    let out = r.call("Bash", json!({"command": "printf 'price: 5 \\xe2\\x82'; sleep 30 &"})).await.unwrap();
+    assert!(out.text.starts_with("price: 5 \u{fffd}"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn notebook_edit_keeps_what_was_written_after_the_call_was_allowed() {
+    let mut r = Rig::new();
+    let book = |text: &str| {
+        let cell = json!({"cell_type": "markdown", "id": "x", "metadata": {}, "source": [text]});
+        json!({"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}).to_string()
+    };
+    let p = r.put("a.ipynb", &book("old"));
+    r.read("a.ipynb").await;
+    let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == "NotebookEdit").unwrap();
+    let input = json!({"notebook_path": p, "cell_id": "x", "new_source": "mine"});
+    let call = misan_harness::model::ToolCall { id: "n".into(), name: "NotebookEdit".into(), input };
+    let cleared = r.guard.clear(tool, &call, 9).await.unwrap();
+    r.put("a.ipynb", &book("theirs"));
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(out.error && out.text.contains("changed just now"), "{}", out.text);
+    assert_eq!(r.text("a.ipynb"), book("theirs"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saving_keeps_the_other_names_of_a_file_and_leaves_one_that_may_not_be_written() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut r = Rig::new();
+    let edit = |p: &str| json!({"file_path": p, "old_string": "old", "new_string": "new"});
+    let p = r.put("a.txt", "old\n");
+    std::fs::hard_link(&p, r.root.join("b.txt")).unwrap();
+    r.read("a.txt").await;
+    let out = r.call("Edit", edit(&p)).await.unwrap();
+    assert!(!out.error, "{}", out.text);
+    assert_eq!((r.text("a.txt"), r.text("b.txt")), ("new\n".into(), "new\n".into()));
+    let p = r.put("c.txt", "old\n");
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o444)).unwrap();
+    r.read("c.txt").await;
+    // Root may write it all the same.
+    if std::fs::OpenOptions::new().write(true).open(&p).is_err() {
+        let out = r.call("Edit", edit(&p)).await.unwrap();
+        assert!(out.error && out.text.contains("Can't write"), "{}", out.text);
+        assert_eq!(r.text("c.txt"), "old\n");
+    }
+}
+
+#[tokio::test]
+async fn null_counts_as_not_used_inside_the_arguments_too() {
+    let mut r = Rig::new();
+    let tool = std::sync::Arc::new(misan_harness::tools::talk::AskUserQuestion::new(r.user.clone()));
+    let options = json!([{"label": "a", "description": null}, {"label": "b"}]);
+    let input = json!({"questions": [{"question": "Which?", "options": options, "multi_select": null}]});
+    let call = misan_harness::model::ToolCall { id: "q".into(), name: "AskUserQuestion".into(), input };
+    r.user.chosen.lock().unwrap().push_back(vec!["a".into()]);
+    let cleared = r.guard.clear(tool, &call, 1).await.unwrap_or_else(|e| panic!("{}", e.message));
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(!out.error && out.text.contains("Answer: a"), "{}", out.text);
 }
