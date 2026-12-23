@@ -410,6 +410,12 @@ impl Tool for Shell {
                     heard.add(piece).await;
                 }
             }
+            // What was held back for more, such as half a character, comes no other way while the output is open.
+            if open {
+                while let Some(piece) = heard.said.left() {
+                    heard.add(piece).await;
+                }
+            }
             let mut text = heard.text();
             clear(process.0.as_mut()).await;
             if open {

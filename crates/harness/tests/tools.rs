@@ -1218,3 +1218,11 @@ async fn searches_say_when_a_folder_could_not_be_opened() {
     }
     may(0o755);
 }
+
+#[tokio::test]
+async fn bash_shows_the_last_characters_though_something_keeps_its_output_open() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    // Half of a character waits for the other half, which never comes while the pipe is open.
+    let out = r.call("Bash", json!({"command": "printf 'price: 5 \\xe2\\x82'; sleep 30 &"})).await.unwrap();
+    assert!(out.text.starts_with("price: 5 \u{fffd}"), "{}", out.text);
+}
