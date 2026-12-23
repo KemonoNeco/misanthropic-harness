@@ -1,6 +1,6 @@
 //! Decides whether a tool call runs, and keeps the history that the rule check works from.
 //!
-//! Order for each call: the user's own rules; then reads and edits inside the project go ahead; then a reviewer, or the
+//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the project go ahead; then a reviewer, or the
 //! user when no reviewer is set. The proven rule check in `misan-gate` has the last word on every call.
 //!
 //! What this file fills in is not proven. It reports the files, limits and visible effects of a call, keys and passwords
@@ -11,6 +11,7 @@ use crate::agent::shorten;
 use crate::effects;
 use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
+use crate::plugin;
 use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
 use crate::tools::{words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
@@ -396,6 +397,8 @@ pub struct Guard {
     approver: Arc<dyn Approver>,
     reviewer: Option<Arc<dyn Reviewer>>,
     shared: Arc<Shared>,
+    /// What plugins refuse.
+    plugin_rules: plugin::Rules,
     /// How many of the shared refusals are in this history.
     told: usize,
     files: HashMap<PathBuf, (u64, Option<u64>)>,
@@ -475,6 +478,7 @@ impl Guard {
             approver,
             reviewer,
             shared,
+            plugin_rules: Arc::new([]),
             told: 0,
             files: HashMap::new(),
             loaded: HashSet::new(),
@@ -483,6 +487,18 @@ impl Guard {
             blocks_in_a_row: 0,
             blocks: 0,
         }
+    }
+
+    /// Adds the rules of plugins.
+    pub(crate) fn plugin_rules(mut self, rules: plugin::Rules) -> Guard {
+        self.plugin_rules = rules;
+        self
+    }
+
+    /// The first plugin that has something against this call, and what.
+    fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
+        let look = plugin::Look { tool, input, access: &plan.access, effects, project: self.settings.project() };
+        self.plugin_rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
     }
 
     pub fn set_reviewer(&mut self, r: Arc<dyn Reviewer>) {
@@ -649,6 +665,13 @@ impl Guard {
         } else if look.opens {
             effects.push(XEffect::OpenSensitiveFolder);
         }
+        let by_plugin = match decision {
+            Decision::Deny => None,
+            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(plugin, why)| {
+                let why = why.trim().trim_end_matches('.');
+                format!("The plugin {plugin} refused this {name} call: {why}. {ROUND} If the task needs it, tell the user.")
+            }),
+        };
 
         let mut files = Vec::new();
         if let Access::Change(paths) = &plan.access {
@@ -698,7 +721,7 @@ impl Guard {
             fits_schema: true,
             deferred: tool.deferred(),
             breach: false,
-            extra_ok: decision != Decision::Deny,
+            extra_ok: decision != Decision::Deny && by_plugin.is_none(),
         };
 
         // A key can be sent if the user agrees, but not inside an address or to a place that content named.
@@ -708,6 +731,7 @@ impl Guard {
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
+                Rule::Extra if by_plugin.is_some() => return refused("plugin rule", by_plugin.unwrap_or_default()),
                 Rule::Extra if closed.is_some() => {
                     let file = closed.unwrap_or_default();
                     return refused("deny rule", format!(

@@ -3,7 +3,7 @@ name = "misan-harness"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
-description = "The base harness: core loop, tools, model connections and local record."
+description = "The base harness: core loop, guard, tools, model connections, local record and the seam for plugins."
 
 [features]
 # Claude through its own API. The rest of the harness does not depend on it.

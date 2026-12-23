@@ -3,6 +3,7 @@
 use crate::agent::{Agent, Options, Slot};
 use crate::guard::{Approver, Guard, Job, OneAtATime, Reviewer, Shared};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::plugin::{Plugin, Registry};
 use crate::record::{Entry, Recorder};
 use crate::settings::Settings;
 use crate::tools::{agents, background, computer, findings, jobs, lsp, mcp, skill, talk, todo, web, workflow, worktree};
@@ -44,6 +45,8 @@ pub struct Config {
     pub screen: Option<Arc<dyn computer::Screen>>,
     /// Gets what a code review found. The ReportFindings tool is only there when this is set.
     pub findings: Option<findings::Receiver>,
+    /// Features beyond the base, in the order in which they register.
+    pub plugins: Vec<Arc<dyn Plugin>>,
 }
 
 /// Tools that most conversations never need.
@@ -79,6 +82,7 @@ impl Config {
             search: None,
             screen: None,
             findings: None,
+            plugins: vec![],
         }
     }
 }
@@ -150,7 +154,7 @@ fn hold_back(tools: Vec<Arc<dyn Tool>>, names: &[String]) -> Vec<Arc<dyn Tool>> 
     tools
 }
 
-pub async fn start(c: Config) -> io::Result<Agent> {
+pub async fn start(mut c: Config) -> io::Result<Agent> {
     let questions = Arc::new(OneAtATime::new(c.approver));
     let user: Arc<dyn Approver> = questions.clone();
     let shared = Arc::new(Shared::default());
@@ -159,6 +163,14 @@ pub async fn start(c: Config) -> io::Result<Agent> {
     let (notices, from) = jobs::Notices::new();
     let running = Arc::new(jobs::Jobs::default());
     let model: Slot = Arc::new(Mutex::new(c.model.clone()));
+
+    let mut plugins = Registry::new(settings.clone(), notices.clone(), running.clone());
+    c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
+    let plugin_rules = plugins.take_rules();
+    if !plugins.instructions.is_empty() {
+        let system = &mut c.options.system;
+        *system = [system.as_str(), &plugins.instructions].join("\n\n").trim_start().into();
+    }
 
     // What every agent of the session can use.
     let mut common = crate::tools::base();
@@ -177,6 +189,7 @@ pub async fn start(c: Config) -> io::Result<Agent> {
     common.push(skills);
     common.extend(from_servers);
     failures.into_iter().for_each(|f| notices.send(f));
+    common.extend(plugins.tools.iter().cloned());
 
     let make = {
         let (model, user, shared) = (model.clone(), user.clone(), shared.clone());
@@ -184,8 +197,9 @@ pub async fn start(c: Config) -> io::Result<Agent> {
         let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
         let look = hold_back(common.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back);
         let common = hold_back(common.clone(), &c.hold_back);
+        let plugin_rules = plugin_rules.clone();
         move |name: &str, input: &Value, settings: Arc<Settings>| {
-            let mut guard = Guard::with(settings, user.clone(), reviewer.clone(), shared.clone());
+            let mut guard = Guard::with(settings, user.clone(), reviewer.clone(), shared.clone()).plugin_rules(plugin_rules.clone());
             guard.works_for("Agent", input);
             let tools = if agents::only_looks(input) { &look } else { &common };
             Agent::new(current(&model), tools.clone(), guard, record.clone(), options.clone()).sub_agent(name)
@@ -213,7 +227,10 @@ pub async fn start(c: Config) -> io::Result<Agent> {
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
     tools.extend(c.findings.map(|to| Arc::new(findings::ReportFindings::new(to)) as Arc<dyn Tool>));
-    let guard = Guard::with(settings, user, c.reviewer, shared);
+    let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
+    plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
+    tools.extend(plugins.main_tools);
+    let guard = Guard::with(settings, user, c.reviewer, shared).plugin_rules(plugin_rules);
     by_others.iter().for_each(|t| guard.saw(t));
     let tools = hold_back(tools, &c.hold_back);
     Ok(Agent::new(c.model, tools, guard, record, c.options).background(from, running).in_session(model, place))

@@ -26,28 +26,31 @@ How to read an entry:
 
 ## Overview
 
-| ID | Feature | Needs | Size |
-|---|---|---|---|
-| N01 | Save, resume and manage sessions | | large |
-| N02 | Retry replies that break off | | small |
-| N03 | Safer compaction | N20 for a helper model | small |
-| N04 | Layered instructions, roles and personality | | medium |
-| N05 | Cut output is kept in a file | | small |
-| N06 | Steer an agent while it works | | small |
-| N07 | Slow commands move to the background | N05 | small |
-| N08 | Keys stay out of command environments | | small |
-| N09 | Hooks | | medium |
-| N10 | Goal mode | N12 | medium |
-| N11 | More dangerous commands recognised | | small |
-| N12 | Loop guard | | small |
-| N13 | Undo | | medium |
-| N14 | Scripts that call tools | | medium to large |
-| N15 | Searchable history | N01, N03 | medium |
-| N16 | Messages between sessions and agents | N01, N04, N06 | medium |
-| N17 | Goal checks | N10 | small |
-| N18 | Errors shown after an edit | | small to medium |
-| N19 | Trap tests | | medium, outside the core |
-| N20 | Helper models for side tasks | | small |
+**Proposed:** the last column says whether a feature goes into the base or becomes a plugin ([plugins.md](../docs/plugins.md)),
+and what the plugin seam lacks for it today.
+
+| ID | Feature | Needs | Size | Place |
+|---|---|---|---|---|
+| N01 | Save, resume and manage sessions | | large | base |
+| N02 | Retry replies that break off | | small | base |
+| N03 | Safer compaction | N20 for a helper model | small | base |
+| N04 | Layered instructions, roles and personality | | medium | base |
+| N05 | Cut output is kept in a file | | small | base |
+| N06 | Steer an agent while it works | | small | base |
+| N07 | Slow commands move to the background | N05 | small | base |
+| N08 | Keys stay out of command environments | | small | base |
+| N09 | Hooks | | medium | plugin; needs rules that can wait, and seams after a call and at the end of a turn |
+| N10 | Goal mode | N12 | medium | plugin; needs a seam at the end of a turn |
+| N11 | More dangerous commands recognised | | small | base |
+| N12 | Loop guard | | small | plugin; needs seams after a call and to end a turn |
+| N13 | Undo | | medium | plugin; needs a seam before a call runs |
+| N14 | Scripts that call tools | | medium to large | plugin; needs a way to send calls through the guard |
+| N15 | Searchable history | N01, N03 | medium | plugin, on N01 |
+| N16 | Messages between sessions and agents | N01, N04, N06 | medium | plugin, on N01 and N06 |
+| N17 | Goal checks | N10 | small | part of the N10 plugin |
+| N18 | Errors shown after an edit | | small to medium | plugin; needs a seam after a call |
+| N19 | Trap tests | | medium, outside the core | a program of its own |
+| N20 | Helper models for side tasks | | small | base, with the ready reviewer as a plugin |
 
 ## Sessions and context
 
