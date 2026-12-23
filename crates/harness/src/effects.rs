@@ -14,7 +14,11 @@ use std::collections::HashSet;
 pub fn files(text: &str) -> Vec<String> {
     let text = homes(text);
     let mut found = Vec::new();
-    for words in simple(&text) {
+    // `simple` cuts words at brackets, also in quotes, so each word that looks like a path is looked at whole too.
+    let quoted = ['\\', '`'].into_iter().flat_map(|escape| tokens(&text, escape));
+    let quoted = quoted.map(|words| words.into_iter().map(|t| t.text).collect::<Vec<_>>());
+    let whole = |w: &String| is_path(w) && !w.contains(char::is_whitespace);
+    for (words, cut) in simple(&text).into_iter().map(|w| (w, true)).chain(quoted.map(|w| (w, false))) {
         let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
         let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
@@ -23,7 +27,7 @@ pub fn files(text: &str) -> Vec<String> {
             let away = remote && word.find(':').is_some_and(|at| {
                 at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
             });
-            if !away && !(i > 0 && uses(&words[i - 1])) {
+            if (cut || whole(word)) && !away && !(i > 0 && uses(&words[i - 1])) {
                 found.extend(names(word, remote));
                 found.extend(uploaded(word).filter(|_| curl).into_iter().flat_map(|f| names(f, remote)));
             }
@@ -114,7 +118,8 @@ pub fn read_files(text: &str) -> Vec<String> {
 
 /// The files that a command may change: those it names, unless its program only reads, and those it writes to with `>`.
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
-pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
+/// The third holds those in which some shell or program may take `*`, `?` and `[` for wildcards.
+pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
@@ -130,8 +135,12 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
     let short = |w: &str, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
     // The braces that find and xargs put a name in don't end the command, and could be any name.
     let text = homes(text).replace("{}", "*");
-    let (mut found, mut moved) = (Vec::new(), HashSet::new());
+    let (mut found, mut moved, mut wild) = (Vec::new(), HashSet::new(), HashSet::new());
     for escape in ['\\', '`'] {
+        // Names from code count as wildcards after all if what the code prints may get to a command that changes files.
+        let outside = outside(&text, escape).filter(|o| is_clear(o));
+        let passes_on = outside.as_ref().is_some_and(|o| o.replace("||", "").contains(['|', '(', '`', '$']));
+        let (mut from_code, mut codes, mut others_read) = (Vec::new(), 0, true);
         for words in tokens(&text, escape) {
             let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
             let at = starts(&plain).max(1) - 1;
@@ -152,6 +161,10 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
                 && (READ.contains(&name) && !any(&|w| w == "-delete" || w == "-exec")
                     || name == "sed"
                     || (name == "git" && READ_GIT.contains(&next)));
+            let code = if outside.is_some() { code(&words) } else { vec![] };
+            codes += usize::from(!code.is_empty());
+            // The `e` command of sed runs what it reads.
+            others_read &= (reads && name != "sed") || !code.is_empty() || words.iter().all(|t| t.sum);
             // The program may also be in a script in quotes, as in `bash -c "mv a b"`.
             let inner = |w: &String| w.contains(' ') && commands(w).iter().any(|c| moves(&c[starts(c) - 1]));
             let replaces = moves(name)
@@ -170,19 +183,27 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
             let replaces = replaces && puts.is_none();
             for file in puts.into_iter().flatten() {
                 found.push(file.clone());
+                wild.insert(file.clone());
                 moved.insert(file);
             }
-            for t in words.iter().filter(|t| t.file || !reads) {
+            for (i, t) in words.iter().enumerate().filter(|(_, t)| t.file || !reads) {
                 // A script in quotes holds commands of its own.
                 let inner = t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts);
                 let names: Vec<_> = parts(&t.text).chain(inner).collect();
                 if replaces && !t.file {
                     moved.extend(names.iter().cloned());
                 }
+                if code.contains(&i) {
+                    from_code.extend(names.iter().cloned());
+                } else if !t.sum {
+                    wild.extend(names.iter().cloned());
+                }
                 found.extend(names);
                 // As in `sort -oFILE`.
                 if matches!(name, "sort" | "tree") && short(&t.text, 'o') {
-                    found.extend(t.text.split_once('o').into_iter().flat_map(|(_, file)| parts(file)));
+                    let files: Vec<_> = t.text.split_once('o').into_iter().flat_map(|(_, file)| parts(file)).collect();
+                    wild.extend(files.iter().cloned());
+                    found.extend(files);
                 }
             }
             // The `w FILE` command of sed writes, also where sed otherwise only reads. Whatever follows a `w` counts, up
@@ -190,12 +211,140 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
             if name == "sed" {
                 for line in words.iter().flat_map(|t| t.text.lines()) {
                     let after = line.rmatch_indices('w').take(32).map(|(i, _)| line[i + 1..].trim());
-                    found.extend(after.filter(|f| !f.is_empty()).map(String::from));
+                    let files: Vec<_> = after.filter(|f| !f.is_empty()).map(String::from).collect();
+                    wild.extend(files.iter().cloned());
+                    found.extend(files);
                 }
             }
         }
+        // With two pieces of code, one may run what the other prints.
+        if passes_on && (codes > 1 || !others_read) {
+            wild.extend(from_code);
+        }
     }
-    (unique(found), moved)
+    (unique(found), moved, wild)
+}
+
+/// The words of a command, by number, that are code in which `*`, `?` and `[` stand for no files, as in
+/// `sqlite3 db 'select * from t'`. Only for programs known not to expand them, and only what they take as code: another
+/// argument, as in `awk -v c='rm *' 'BEGIN { system(c) }'`, may be a command by its content.
+fn code(words: &[Token]) -> Vec<usize> {
+    const BEFORE: &[&str] = &[
+        "sudo", "env", "nohup", "time", "command", "exec", "timeout", "then", "do", "else", "if", "while", "until", "elif", "!",
+    ];
+    let all: Vec<_> = words.iter().enumerate().filter(|(_, t)| !t.file).collect();
+    let sets = |w: &str| w.split_once('=').is_some_and(|(n, _)| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    // No options, since the word after one may be its value and not the program.
+    let before = |w: &str| BEFORE.contains(&w) || w.parse::<u64>().is_ok() || sets(w);
+    let Some(at) = all.iter().position(|(_, t)| !before(&t.text)) else { return vec![] };
+    let (name, rest) = (program(&all[at].1.text).to_lowercase(), &all[at + 1..]);
+    let version = name.strip_prefix("python").or(name.strip_prefix("py"));
+    let mut found = Vec::new();
+    if version.is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.')) {
+        // After the name of a file, `-c` is an option of that program.
+        let flag = |w: &str| matches!(w, "-B" | "-E" | "-I" | "-O" | "-P" | "-q" | "-s" | "-S" | "-u" | "-v");
+        let mut rest = rest.iter().skip_while(|(_, t)| flag(&t.text));
+        found.extend(rest.next().filter(|(_, t)| t.text == "-c").and(rest.next()));
+    } else if matches!(name.as_str(), "awk" | "gawk" | "mawk" | "nawk") {
+        let mut rest = rest.iter();
+        while let Some(word) = rest.next() {
+            match word.1.text.as_str() {
+                "-F" | "-v" => _ = rest.next(),
+                w if w.starts_with("-F") || w.starts_with("-v") => {}
+                // Others may load or run something.
+                w if w.starts_with('-') => break,
+                _ => {
+                    found.push(word);
+                    break;
+                }
+            }
+        }
+    } else if name == "jq" {
+        found.extend(rest);
+    } else if name == "sqlite3" {
+        // A line with a dot first is no SQL. `.shell` runs a command, and `.once |sh` one with what the SQL prints.
+        let mut dots = rest.iter().flat_map(|(_, t)| t.text.split(['\n', '\r'])).filter(|l| l.trim_start().starts_with('.'));
+        if !dots.any(|l| l.contains(['|', '*', '?', '['])) {
+            found.extend(rest);
+        }
+    }
+    found.into_iter().filter(|(_, t)| only_operators(t)).map(|(i, _)| *i).collect()
+}
+
+/// Whether each `*`, `?` and `[` in this piece of code stands outside the texts in it. One in a text may be for a shell, as
+/// in `os.system("rm *")`. Where it is not sure what is a text, the answer is no.
+fn only_operators(t: &Token) -> bool {
+    // A variable could hold the quotes. A comment is no operator, and `@/rm *.md/` is a text in gawk.
+    let unsure = t.bare || t.live.contains(['$', '`']) || ["#", "\\", "/*", "--", "@"].iter().any(|s| t.text.contains(s));
+    let quoted = t.text.contains(['\'', '"']);
+    // A quote can stand in a pattern of awk, in a name in SQL, and in a longer quote of Python.
+    if unsure || (quoted && (t.text.contains(['/', '[']) || t.text.contains("'''") || t.text.contains("\"\"\""))) {
+        return false;
+    }
+    let mut quote = None;
+    for c in t.text.chars() {
+        match quote {
+            Some(q) if q == c => quote = None,
+            Some(_) if matches!(c, '*' | '?' | '[') => return false,
+            None if matches!(c, '\'' | '"') => quote = Some(c),
+            _ => {}
+        }
+    }
+    quote.is_none()
+}
+
+/// The text without what is in quotes, but with the `$` of variables there. `None` if it is not sure where quotes end.
+fn outside(text: &str, escape: char) -> Option<String> {
+    let (mut all, mut quote, mut sum_to) = (String::new(), None, 0);
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let rest = &text[at..];
+        // PowerShell takes these for the plain ones.
+        if matches!(c, '\u{2018}'..='\u{201e}') {
+            return None;
+        } else if c == escape && quote != Some('\'') {
+            chars.next();
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+                all.push(c);
+            } else if q == '"' && matches!(c, '$' | '`') {
+                // Quotes in these begin anew.
+                if c == '`' || rest.starts_with("$(") || rest.starts_with("${") {
+                    return None;
+                }
+                all.push(c);
+            }
+        } else if let Some(len) = sum(rest) {
+            sum_to = at + len;
+        } else if at >= sum_to {
+            quote = matches!(c, '\'' | '"').then_some(c);
+            all.push(c);
+        }
+    }
+    quote.is_none().then_some(all)
+}
+
+/// Whether the text outside quotes has nothing that lets quotes end elsewhere in one of the shells, such as `$'\''`, a
+/// comment or a here-document, that gives a program another meaning, or that writes to a file whose name is worked out.
+fn is_clear(outside: &str) -> bool {
+    let text: String = outside.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect();
+    let short = |w: &str| w.eq_ignore_ascii_case("sal") || w.eq_ignore_ascii_case("nal");
+    !["$'", "@'", "@\"", "#", "<<", "--%", "alias", "hash", ">$", ">("].iter().any(|s| text.contains(s))
+        && !outside.split(|c: char| !c.is_alphanumeric()).any(short)
+}
+
+/// How long the sum is that this text begins with, such as `$((2 * 3))`. It must begin with a number or a variable:
+/// PowerShell runs `$((rm * 2))` as a command.
+fn sum(text: &str) -> Option<usize> {
+    let rest = text.strip_prefix("$((")?;
+    let inner = &rest[..rest.find(|c: char| !(c.is_ascii_alphanumeric() || " _$+-*/%".contains(c)))?];
+    let first = inner.trim_start_matches(' ').split([' ', '+', '-', '*', '/', '%']).next()?;
+    let begins = match first.strip_prefix('$') {
+        Some(name) => name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && !name.contains('$'),
+        None => !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()),
+    };
+    (begins && rest[inner.len()..].starts_with("))")).then_some(inner.len() + 5)
 }
 
 /// What a program that copies or moves may replace or take away, by its arguments: where it puts things, and what it moves.
@@ -304,9 +453,21 @@ fn unique(mut all: Vec<String>) -> Vec<String> {
     all
 }
 
-/// The names in a word such as `file=@a,b`, or `x>>a`.
+/// The names in a word such as `file=@a,b`, or `x>>a`. A name can hold `@`, `=` and `,` itself, as folders of npm do, so
+/// what is cut at them also counts whole, and from each of its first few on.
 fn parts(word: &str) -> impl Iterator<Item = String> + '_ {
-    word.split(['=', '@', ',', ';', '<', '>']).map(str::trim).filter(|p| !p.is_empty()).map(String::from)
+    let cut = word.split(['=', '@', ',', ';', '<', '>']);
+    // Longer texts are no paths.
+    let lists = word.split([';', '<', '>']).filter(|list| list.len() < 1000 && list.contains(['=', '@', ',']));
+    let whole = lists.flat_map(|list| {
+        let items = list.contains(',').then(|| list.split(','));
+        items.into_iter().flatten().chain([list])
+    });
+    let whole = whole.flat_map(|name| {
+        let after = name.match_indices(['=', '@']).take(8).map(|(at, _)| &name[at + 1..]);
+        std::iter::once(name).chain(after)
+    });
+    cut.chain(whole).map(str::trim).filter(|p| !p.is_empty()).map(String::from)
 }
 
 /// Whether a word looks like a path, and not like any other word.
@@ -352,6 +513,10 @@ struct Token {
     /// The part of the text in which this shell runs `$(` and backticks. Not what is in single quotes or escaped, or in a
     /// here-document whose name is quoted.
     live: String,
+    /// It has a `*`, `?` or `[` outside quotes.
+    bare: bool,
+    /// It is a part of a sum such as `$((2 * 3))`, where a `*` stands for no files.
+    sum: bool,
 }
 
 /// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
@@ -362,8 +527,9 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
     // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line,
     // each with whether it is quoted.
     let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool)>) = Default::default();
+    let mut sum_to = 0;
     while let Some((at, c)) = chars.next() {
-        let start = |file: &mut bool| Token { file: std::mem::take(file), ..Token::default() };
+        let start = |file: &mut bool| Token { file: std::mem::take(file), sum: at < sum_to, ..Token::default() };
         if c == escape && quote != Some('\'') {
             match chars.next() {
                 // The line goes on.
@@ -425,7 +591,7 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                         }
                     }
                     let live = if literal { "" } else { &text[from..to] };
-                    words.push(Token { text: text[from..to].into(), file: false, live: live.into() });
+                    words.push(Token { text: text[from..to].into(), live: live.into(), ..Token::default() });
                     while chars.next_if(|(i, _)| *i < to).is_some() {}
                 }
             }
@@ -436,6 +602,10 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
             let w = word.get_or_insert_with(|| start(&mut file));
             w.text.push(c);
             w.live.push(c);
+            w.bare |= matches!(c, '*' | '?' | '[');
+            if c == '$' {
+                sum_to = sum(&text[at..]).map_or(sum_to, |len| at + len);
+            }
         }
     }
     words.extend(word);
