@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 /// Everything a session can be given. Only the first three have no default.
@@ -272,6 +272,17 @@ impl Drop for Unstarted {
     fn drop(&mut self) {
         self.0.iter().for_each(|jobs| jobs.stop_all());
     }
+}
+
+/// The worktree that the session is in. `None` if that is not known yet: a call that was left behind may still make or
+/// remove one, which can take git long. Nobody waits for that, and what was saved of it stays until that call has ended.
+fn works_in(place: &worktree::Place) -> Option<Option<PathBuf>> {
+    let place = match place.try_lock() {
+        Ok(place) => place,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    Some(place.as_ref().map(|t| t.path().to_path_buf()))
 }
 
 pub async fn start(mut c: Config) -> io::Result<Agent> {
@@ -533,6 +544,15 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let make: Arc<agents::Make> = Arc::new(make);
     let team = agents::Team::new(make.clone(), running.clone(), notices.clone());
     let place = worktree::Place::default();
+    let keep: worktree::Keep = {
+        let (saver, place) = (saver.as_ref().map(Arc::downgrade), place.clone());
+        Arc::new(move || {
+            if let Some(s) = saver.as_ref().and_then(Weak::upgrade) {
+                // If that fails, the next step saves it.
+                let _ = s.write(&[], |_| works_in(&place).map(|p| ("worktree".into(), json(&p))).into_iter().collect());
+            }
+        })
+    };
 
     let mut tools = common;
     let connected = background::shells(running.clone(), notices.clone());
@@ -547,8 +567,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Arc::new(talk::EnterPlanMode::new(shared.clone())),
         Arc::new(talk::ExitPlanMode::new(shared.clone())),
         Arc::new(talk::AskUserQuestion::new(user.clone())),
-        Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone())),
-        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team.clone())),
+        Arc::new(worktree::EnterWorktree::new(place.clone(), running.clone(), keep.clone())),
+        Arc::new(worktree::ExitWorktree::new(place.clone(), running.clone(), servers, team.clone(), keep)),
         Arc::new(workflow::Workflow::new(make, running.clone(), notices, settings.clone(), shared.clone(), role_names)),
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
@@ -592,14 +612,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let prompt = json(&prompt);
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
     let more = move |untold: bool, _: &Saved| {
-        // A call that was left behind may still make or remove a worktree, which can take git long. Nobody waits for that
-        // here, and what was saved of the worktree stays until the next time.
-        let place = match place.try_lock() {
-            Ok(place) => Some(place),
-            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
-            Err(TryLockError::WouldBlock) => None,
-        };
-        let mut place = place.map(|p| p.as_ref().map(|t| t.path().to_path_buf()));
+        let mut place = works_in(&place);
         let mut all = of_all(if untold { tasks_before.clone() } else { vec![] });
         if untold {
             place = place.map(|p| p.or_else(|| worktree_before.clone()));
