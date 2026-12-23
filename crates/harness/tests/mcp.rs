@@ -427,7 +427,8 @@ async fn request(s: &mut tokio::net::TcpStream) -> Option<(String, Value)> {
     }
 }
 
-/// An MCP server over HTTP that wants a key. With `elsewhere`, it sends everyone there instead.
+/// An MCP server over HTTP that wants a key. With `elsewhere`, it sends everyone there instead. A path such as
+/// `/moved/301` leads on to `/mcp` with that status.
 async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = l.local_addr().unwrap().to_string();
@@ -440,8 +441,12 @@ async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
                 let Some((head, m)) = request(&mut s).await else { return };
                 log.lock().unwrap().push(head.clone());
                 let answer = |r: Value| json!({"jsonrpc": "2.0", "id": m["id"], "result": r}).to_string();
+                let mut moved = ["301 X", "302 X", "303 X", "307 X", "308 X"].into_iter();
+                let moved = moved.find(|s| head.split(' ').nth(1) == Some(&format!("/moved/{}", &s[..3])));
                 let (status, more, body) = if let Some(to) = elsewhere {
                     ("307 X", format!("location: http://{to}/mcp\r\n"), String::new())
+                } else if let Some(status) = moved {
+                    (status, "location: /mcp\r\n".into(), String::new())
                 } else if head.contains("/key%3d%2bsecret/") {
                     ("401 X", String::new(), "no user tok-user-name-99 with pass+word/long, path key=+secret".into())
                 } else if !head.contains("x-key: very-private-value-2") {
@@ -534,6 +539,24 @@ async fn keys_for_a_web_server_stay_with_it() {
     assert!(notes.contains("wrong") && notes.contains("401") && notes.contains("away"), "{notes}");
     assert!(!notes.contains("very-private"), "{notes}");
     assert!(heads.lock().unwrap().iter().all(|h| !h.contains("value-2")), "the key did not follow the redirect");
+}
+
+#[tokio::test]
+async fn a_moved_server_is_followed_only_where_the_message_goes_along() {
+    for status in [301, 302, 303, 307, 308] {
+        let (address, heads) = http(None).await;
+        let url = format!("http://{address}/moved/{status}");
+        let server = Server::url("w", &url).with("X-Key", "very-private-value-2");
+        let (tools, notes) = misan_harness::tools::mcp::connect(&[server], &std::env::temp_dir()).await;
+        let heads = heads.lock().unwrap();
+        if status >= 307 {
+            assert!(tools.len() == 1 && notes.is_empty(), "{status}: {notes:?}");
+        } else {
+            let notes = notes.join(" ");
+            assert!(tools.is_empty() && notes.contains("has moved") && notes.contains("address"), "{status}: {notes}");
+            assert!(heads.iter().all(|h| h.starts_with("post /moved/")), "{status}: {heads:?}");
+        }
+    }
 }
 
 #[tokio::test]

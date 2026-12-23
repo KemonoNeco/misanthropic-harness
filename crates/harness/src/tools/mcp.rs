@@ -14,7 +14,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
 use rmcp::model::{self as wire, CallToolRequestParams, ContentBlock, ReadResourceDirectoryRequestParams, ReadResourceRequestParams, ResourceContents};
 use rmcp::service::{ClientInitializeError, RunningService};
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
+use rmcp::transport::streamable_http_client::{StreamableHttpClientTransportConfig, StreamableHttpError};
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{serve_client_with_lifecycle, ClientLifecycleMode, RoleClient, ServiceError};
 use serde::Deserialize;
@@ -283,16 +283,24 @@ struct Connection {
     process: Option<Process>,
 }
 
+/// What caused an error. The library's error for a failed request shows it but does not say that it is the cause.
+fn cause<'a>(e: &'a (dyn Error + 'static)) -> Option<&'a (dyn Error + 'static)> {
+    match e.downcast_ref::<StreamableHttpError<reqwest::Error>>() {
+        Some(StreamableHttpError::Client(e)) => Some(e),
+        _ => e.source(),
+    }
+}
+
 /// An error with what caused it.
 fn chain(e: &(dyn Error + 'static)) -> String {
     let mut text = e.to_string();
-    let mut at = e.source();
+    let mut at = cause(e);
     while let Some(e) = at {
         let more = e.to_string();
         if !text.contains(&more) {
             text += &format!(": {more}");
         }
-        at = e.source();
+        at = cause(e);
     }
     text
 }
@@ -313,11 +321,17 @@ fn whose(server: &str) -> String {
 /// Stands before an error, which can hold what the server wrote.
 const ERROR: &str = "The error, not from the user:\n";
 
-/// Follows a server that moved to another path, but never takes the user's headers to another host.
+/// Why a redirect is not followed.
+const MOVED: &str = "the server has moved, to a place that the message is not sent on to. Its address in the settings of \
+                     this program has to be changed to the new one";
+
+/// Follows a server that moved to another path, but never takes the user's headers to another host. After 301, 302 and
+/// 303 the client would ask for the new address without the message, so only 307 and 308 are followed.
 fn web_client() -> Result<reqwest::Client, String> {
     let same = Policy::custom(|a| {
         let stays = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());
-        if stays && a.previous().len() <= 5 { a.follow() } else { a.stop() }
+        let whole = matches!(a.status().as_u16(), 307 | 308);
+        if stays && whole && a.previous().len() <= 5 { a.follow() } else { a.error(MOVED) }
     });
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(same).build();
     client.map_err(|e| chain(&e))
