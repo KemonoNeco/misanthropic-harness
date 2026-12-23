@@ -3,7 +3,7 @@
 //!
 //! This prevents accidents. It is no wall: a command runs as the user, and can still read a file that holds a key.
 
-use crate::secrets::has_secret;
+use crate::secrets::{has_secret, keys, unescaped};
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -60,6 +60,12 @@ fn holds_key(name: &str, value: &str) -> bool {
     named || has_secret(value) || !passwords(value).is_empty()
 }
 
+/// The words with the form of a key, also where an escape such as `%20` stands before one.
+fn keys_in(value: &str) -> Vec<String> {
+    let plain = unescaped(value);
+    [Some(value), plain.as_deref()].into_iter().flatten().flat_map(keys).map(String::from).collect()
+}
+
 fn lossy(s: &OsStr) -> Cow<'_, str> {
     s.to_string_lossy()
 }
@@ -73,10 +79,7 @@ impl Env {
             if !holds_key(&name, &value) {
                 continue;
             }
-            match &passwords(&value)[..] {
-                [] => env.hidden.add(&name, &value),
-                all => all.iter().for_each(|p| env.hidden.add(&name, p)),
-            }
+            env.hidden.learn(&name, &value);
         }
         env
     }
@@ -128,8 +131,23 @@ impl std::fmt::Debug for Hidden {
 }
 
 impl Hidden {
-    /// Hides this value from now on. One that is short, or a plain word, would take other text with it and stays.
+    /// Learns what to hide of a variable with a key. Of an address with a password, the rest stays readable.
+    fn learn(&self, name: &str, value: &str) {
+        match &passwords(value)[..] {
+            [] => self.add(name, value),
+            all => all.iter().copied().chain(keys_in(value).iter().map(String::as_str)).for_each(|p| self.add(name, p)),
+        }
+    }
+
+    /// Hides this value from now on, and each key or password inside it, which can also stand alone.
     pub fn add(&self, name: &str, value: &str) {
+        self.add_one(name, value);
+        passwords(value).into_iter().for_each(|p| self.add_one(name, p));
+        keys_in(value).iter().for_each(|k| self.add_one(name, k));
+    }
+
+    /// One that is short, or a plain word, would take other text with it and stays.
+    fn add_one(&self, name: &str, value: &str) {
         let value = value.trim();
         if value.len() < SHORTEST || value.chars().all(|c| c.is_ascii_lowercase()) {
             return;
@@ -219,6 +237,34 @@ mod tests {
             ("GOOGLE_APPLICATION_CREDENTIALS", env!("CARGO_MANIFEST_DIR")),
         ] {
             assert!(!holds_key(name, value), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_key_inside_a_longer_value_is_hidden_wherever_it_stands() {
+        let (gh, sk) = (format!("ghp_{}", "a1B2".repeat(9)), format!("sk-{}", "c3d4".repeat(9)));
+        let hidden = Hidden::default();
+        hidden.learn("REMOTE", &format!("https://{gh}@github.com/some-owner/repository"));
+        hidden.learn("HEADERS", &format!("Authorization: Bearer {sk}"));
+        hidden.learn("BOTH", &format!("postgres://some_user:geheim-pw1@database.internal/x?key=sk-{}", "e5f6".repeat(9)));
+        hidden.learn("ESCAPED", &format!("Authorization=Bearer%20sk-{}", "g7h8".repeat(9)));
+        hidden.learn("SHORTPW", "redis://admin:pw1@cache.internal");
+        hidden.add("FROM_A_FILE", "mysql://some_user:other-pw-2@database.internal/x");
+        for (text, shown) in [
+            (gh.clone(), "[hidden: REMOTE]"),
+            (format!("x {sk}."), "x [hidden: HEADERS]."),
+            (format!("sk-{}", "e5f6".repeat(9)), "[hidden: BOTH]"),
+            (format!("sk-{}", "g7h8".repeat(9)), "[hidden: ESCAPED]"),
+            ("geheim-pw1".into(), "[hidden: BOTH]"),
+            ("other-pw-2".into(), "[hidden: FROM_A_FILE]"),
+        ] {
+            assert_eq!(hidden.hide(text), shown);
+        }
+        // Words of the value, names of hosts and users, and short passwords stay.
+        let plain = "Authorization Bearer github.com some-owner repository postgres some_user database.internal admin pw1";
+        assert_eq!(hidden.hide(plain.into()), plain);
+        for mark in hidden.marks() {
+            assert!(["REMOTE", "HEADERS", "BOTH", "ESCAPED", "SHORTPW", "FROM_A_FILE"].iter().any(|n| mark.contains(n)));
         }
     }
 

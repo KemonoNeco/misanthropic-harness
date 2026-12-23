@@ -268,7 +268,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 **Limits of the tools** that a program using the harness should know:
 - Keys are kept out of the environment of commands by the names of variables and the known shapes of keys. One that looks like
   neither is passed on, and a command can still read a key from a file. Values that are hidden in what the model sees have at least 8
-  bytes. One that a command changes, for example by encoding it, is not recognised. A tool that needs a key, such as gh with
+  bytes. A key of a known shape and the password of an address are also hidden where they stand alone, not only as part of
+  the variable that held them (`a_key_inside_a_longer_value_is_hidden_wherever_it_stands`); another secret inside a longer
+  value is only hidden with all of it. One that a command changes, for example by encoding it, is not recognised. A tool that needs a key, such as gh with
   `GH_TOKEN`, gets it only after `Settings::pass_env_to`, and then the whole command that runs it does.
 - The user's messages outlive summaries word for word up to 40,000 bytes in all and 200 messages, or less for a small model. Longer ones are cut in the
   middle, and older ones counted in one line. The service rejects a single

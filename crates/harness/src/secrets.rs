@@ -44,7 +44,12 @@ fn holds_secret(text: &str) -> bool {
     if text.contains("PRIVATE KEY-----") {
         return true;
     }
-    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).any(|word| {
+    keys(text).next().is_some()
+}
+
+/// The words of a text that have the known form of a key.
+pub(crate) fn keys(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).filter(|word| {
         let long = |p: &&str| word.strip_prefix(*p).is_some_and(|r| r.len() >= 20 && r.contains(|c: char| c.is_ascii_digit()));
         let aws = word.len() == 20 && (word.starts_with("AKIA") || word.starts_with("ASIA"));
         PREFIXES.iter().any(long) || (aws && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
