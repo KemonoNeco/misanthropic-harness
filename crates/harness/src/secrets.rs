@@ -41,7 +41,7 @@ pub fn unescaped(text: &str) -> Option<String> {
 }
 
 fn holds_secret(text: &str) -> bool {
-    if text.contains("PRIVATE KEY-----") {
+    if ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"].iter().any(|end| text.contains(end)) {
         return true;
     }
     keys(text).next().is_some()
@@ -54,4 +54,21 @@ pub(crate) fn keys(text: &str) -> impl Iterator<Item = &str> {
         let aws = word.len() == 20 && (word.starts_with("AKIA") || word.starts_with("ASIA"));
         PREFIXES.iter().any(long) || (aws && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_keys_of_every_kind_are_recognised() {
+        for kind in ["", "RSA ", "EC ", "OPENSSH ", "ENCRYPTED "] {
+            assert!(has_secret(&format!("-----BEGIN {kind}PRIVATE KEY-----")), "{kind}");
+        }
+        let pgp = "-----BEGIN PGP PRIVATE KEY BLOCK-----";
+        assert!(has_secret(pgp) && has_secret(&format!("{{\"a\": \"{pgp}\\nlQOY\"}}")));
+        for text in ["-----BEGIN PGP PUBLIC KEY BLOCK-----", "-----BEGIN PUBLIC KEY-----", "a private key block"] {
+            assert!(!has_secret(text), "{text}");
+        }
+    }
 }
