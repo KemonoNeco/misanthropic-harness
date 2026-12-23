@@ -20,7 +20,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::Duration;
 
 /// Everything a session can be given. Only the first three have no default.
@@ -589,10 +589,17 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let prompt = json(&prompt);
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
     let more = move |untold: bool, _: &Saved| {
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| t.path().to_path_buf());
+        // A call that was left behind may still make or remove a worktree, which can take git long. Nobody waits for that
+        // here, and what was saved of the worktree stays until the next time.
+        let place = match place.try_lock() {
+            Ok(place) => Some(place),
+            Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let mut place = place.map(|p| p.as_ref().map(|t| t.path().to_path_buf()));
         let mut all = of_all(if untold { tasks_before.clone() } else { vec![] });
         if untold {
-            place = place.or_else(|| worktree_before.clone());
+            place = place.map(|p| p.or_else(|| worktree_before.clone()));
         } else {
             // Not a name that a new agent has now: if that one is gone too in a later run, it has to be told.
             all.push(("gone".into(), json(&team.not_reused(&agents_before))));
@@ -600,8 +607,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         all.extend([
             ("prompt".into(), prompt.clone()),
             ("agents".into(), json(&team.names())),
-            ("worktree".into(), json(&place)),
         ]);
+        all.extend(place.map(|p| ("worktree".into(), json(&p))));
         all
     };
     Ok(agent.kept_by(Keep { saver, more: Arc::new(more) }))

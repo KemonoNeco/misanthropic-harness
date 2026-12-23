@@ -6,6 +6,7 @@ use misan_harness::guard::Answer;
 use misan_harness::model::{Message, ToolResult};
 use misan_harness::session::{start, Config};
 use misan_harness::settings::{display, Settings};
+use misan_harness::store::{Store, Which};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -515,4 +516,47 @@ async fn an_idle_agent_is_gone_with_the_worktree_it_worked_in() {
     // Also when a new worktree is in the same place.
     assert!(sent_to.error && sent_to.text.contains("worktree was removed"), "{}", sent_to.text);
     assert!(list.text.contains("home") && !list.text.contains("away"), "{}", list.text);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_session_does_not_wait_for_a_worktree_that_a_dropped_turn_still_makes() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let config = |s: &Set, resume| {
+        let mut c = Config::new(s.model.clone(), Settings::new(s.dir.path()).unwrap(), s.user.clone());
+        c.skills.clear();
+        c.hold_back.clear();
+        c.store = Some(Store::open(&marks.path().join("store")).unwrap());
+        c.resume = resume;
+        c
+    };
+    s.agent = start(config(&s, None)).await.unwrap();
+    s.turn(vec![]).await;
+    let mark = |name: &str| marks.path().join(name);
+    let (started, go, ended) = (mark("started"), mark("go"), mark("ended"));
+    // It ends by itself after 20 seconds, so that a session that waits for it goes on, and the test fails.
+    let script = format!(
+        "#!/bin/sh\necho > '{}'; n=0\nwhile [ ! -e '{}' ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done\necho > '{}'\n",
+        display(&started), display(&go), display(&ended)
+    );
+    let path = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    dropped(&mut s, enter()).await;
+    until(|| started.exists()).await;
+    s.turn(vec![]).await;
+    assert!(!ended.exists(), "the session waited for git");
+
+    // Once it is made, it is saved with the next step.
+    std::fs::write(&go, "").unwrap();
+    assert!(s.turn(vec![enter()]).await[0].text.contains("already"));
+    let store = Store::open(&marks.path().join("store")).unwrap();
+    let id = store.list(&Which::default()).unwrap()[0].id.clone();
+    s.agent = start(config(&s, None)).await.unwrap();
+    s.agent = start(config(&s, Some(id))).await.unwrap();
+    s.turn(vec![]).await;
+    let sent = format!("{:?}", s.model.sent.lock().unwrap().last().unwrap());
+    assert!(sent.contains(&format!("worktree {}", display(&s.tree()))), "{sent}");
 }
