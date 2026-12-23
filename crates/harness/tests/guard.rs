@@ -2053,3 +2053,31 @@ async fn options_of_shells_hide_nothing_that_a_command_changes_runs_or_starts() 
         assert!(programs(c).contains(&"gh".to_string()), "{c}");
     }
 }
+
+#[tokio::test]
+async fn a_variable_or_redirection_before_the_program_hides_it_from_no_rule() {
+    for c in [
+        "PATH=$PATH:/x git push origin", "X=$HOME git push origin", "A=$B git push origin", "KUBECONFIG=${K} git push origin",
+        "X=$(date) git push origin", "X=\"a b\" git push origin", "X+=$Y git push origin", "X=\"$(echo \"a b\")\" git push origin",
+        ">/dev/null git push origin", "2>/dev/null git push origin", "2>&1 git push origin", ">&2 git push origin",
+        "> \"$f\" git push origin", "< in git push origin", "A=$B 2>x sudo -u bob C=$D git push origin",
+        "bash -c 'X=$HOME git push origin'", "bash <<EOF\nX=$A git push origin\nEOF", "$env:X='1'; git push origin",
+        "X=`date` git push origin", "cd a && X=$HOME git push origin",
+    ] {
+        assert_eq!(decided("Bash(git push *)", c), Decision::Deny, "{c}");
+    }
+    for c in ["X=$HOME echo git push", "echo '2>x' git push", "git log 2>/dev/null"] {
+        assert_eq!(decided("Bash(git push *)", c), Decision::Allow, "{c}");
+    }
+    assert!(misan_harness::effects::runs_any("PYTHONPATH=$PWD pytest"));
+    assert!(misan_harness::effects::programs("GH_HOST=$H gh pr list").contains(&"gh".to_string()));
+    assert!(commits_in("2>/dev/null git commit -m x"));
+}
+
+fn has_effect(c: &str, want: fn(&misan_gate::XEffect) -> bool) -> bool {
+    misan_harness::effects::of_command(c).iter().any(want)
+}
+
+fn commits_in(c: &str) -> bool {
+    has_effect(c, |e| matches!(e, misan_gate::XEffect::GitCommit))
+}

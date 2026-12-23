@@ -593,7 +593,7 @@ pub fn runs_any(text: &str) -> bool {
     ];
     // These start another program, or a module after `-m`.
     const STARTERS: &[&str] = &["poetry", "uv", "pipenv", "hatch", "pdm", "rye", "coverage", "conda"];
-    simple(text).iter().any(|words| {
+    simple(text).iter().chain(&spoken(text)).any(|words| {
         let end = behind_options(words).end;
         let words: Vec<_> = words.iter().map(|w| w.to_lowercase()).collect();
         // For each place, the module after the first `-m` from there on. Once for the whole command.
@@ -671,14 +671,17 @@ const STARTS_TOO: &[&str] = &[
 
 fn led(i: usize, w: &str) -> bool {
     let option = i > 0 && (w.starts_with(['-', '/']) || w.starts_with(|c: char| c.is_ascii_digit()));
-    let sets = w.split_once('=').is_some_and(|(n, _)| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    // Also `X+=1`.
+    let sets = w.split_once('=')
+        .is_some_and(|(n, _)| n.strip_suffix('+').unwrap_or(n).chars().all(|c| c.is_alphanumeric() || c == '_'));
     option || sets || BEFORE.contains(&program(w).to_lowercase().as_str())
 }
 
 /// The same for what `changed_files` must not take to mean that a program only reads.
 fn added(i: usize, w: &str) -> bool {
-    // As in `bash +e`.
-    (i > 0 && w.starts_with('+')) || STARTS_TOO.contains(&program(w).to_lowercase().as_str())
+    // As in `bash +e`, and the number in `2>x cmd` and `2>&1 cmd`, which is no program.
+    let number = !w.is_empty() && w.bytes().all(|b| b.is_ascii_digit());
+    number || (i > 0 && w.starts_with('+')) || STARTS_TOO.contains(&program(w).to_lowercase().as_str())
 }
 
 /// How many of the words may be the program: the first, and those after `X=1`, `sudo` and the like.
@@ -802,8 +805,39 @@ pub fn plain(text: &str) -> Vec<String> {
     let from = |words: &[String], i: usize| {
         std::iter::once(program(&words[i])).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
     };
-    let all = |words: &Vec<String>| (0..starts(words)).chain(behind_options(words)).map(|i| from(words, i)).collect::<Vec<_>>();
-    simple(text).iter().flat_map(all).collect()
+    let all = |words: &Vec<String>| (0..behind_options(words).end).map(|i| from(words, i)).collect::<Vec<_>>();
+    simple(text).iter().chain(&spoken(text)).flat_map(all).collect()
+}
+
+/// The words of each command as a shell reads them, also of the scripts in it. Unlike in `simple`, a `$` stays in its word
+/// and what a redirection names is left out, so neither is taken for the program in `X=$Y >z cmd`.
+fn spoken(text: &str) -> Vec<Vec<String>> {
+    let mut all = Vec::new();
+    for escape in ['\\', '`'] {
+        hear(text, escape, 0, &mut all);
+    }
+    let mut seen = HashSet::new();
+    all.retain(|words| seen.insert(words.clone()));
+    all
+}
+
+fn hear(text: &str, escape: char, depth: u32, all: &mut Vec<Vec<String>>) {
+    for command in tokens(text, escape) {
+        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
+        if words.is_empty() {
+            continue;
+        }
+        if depth < 4 {
+            let before = &words[..behind_options(&words).end];
+            let scripts = before.iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
+            for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
+                if scripts || w.contains("$(") || w.contains('`') {
+                    hear(w, escape, depth + 1, all);
+                }
+            }
+        }
+        all.push(words);
+    }
 }
 
 /// The programs that a command seems to start, in lower case.
@@ -811,7 +845,7 @@ pub fn programs(text: &str) -> Vec<String> {
     let of = |words: Vec<String>| {
         (0..behind_options(&words).end).map(|i| program(&words[i]).to_lowercase()).collect::<Vec<_>>()
     };
-    unique(simple(text).into_iter().flat_map(of).collect())
+    unique(simple(text).into_iter().chain(spoken(text)).flat_map(of).collect())
 }
 
 /// The name of one program, in lower case.
