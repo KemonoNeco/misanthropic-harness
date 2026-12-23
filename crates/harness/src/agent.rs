@@ -3,7 +3,7 @@
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
-use crate::model::{stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then, Told, CARRIED_BYTES};
 use crate::record::{ms, Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
@@ -280,6 +280,8 @@ pub struct Agent {
     record: Arc<Recorder>,
     /// The name of a sub-agent.
     name: Option<Arc<str>>,
+    /// The service said that the model can't see pictures, so none are sent to it.
+    blind: bool,
     /// Only ever added to until it is summed up, so that a service can reuse its cache of the earlier part.
     messages: Vec<Message>,
     /// Each message that the user sent, as it was. After summing up, they are taken from here.
@@ -394,6 +396,7 @@ impl Agent {
             next_try: 0,
             summed: false,
             last_summary: String::new(),
+            blind: false,
             halted: None,
             told: vec![],
             news: None,
@@ -654,6 +657,7 @@ impl Agent {
         }
         // Another one may answer what this one was stopped at.
         self.halted.take_if(|h| h.stopped);
+        self.blind = false;
         self.untell(self.unanswered(), |h| h.stopped);
         self.model = model;
     }
@@ -872,7 +876,12 @@ impl Agent {
             // If that fails, the long conversation goes on. The service will say when it is too long.
             self.sum_up(None).await;
         }
-        let mut reply = match self.ask(About::Talk, heard).await {
+        let mut asked = self.ask(About::Talk, heard).await;
+        if matches!(&asked, Err(e) if !self.blind && says_no_pictures(&e.message)) && self.holds_pictures() {
+            self.blind = true;
+            asked = self.ask(About::Talk, heard).await;
+        }
+        let mut reply = match asked {
             Err(e) if e.kind == ErrorKind::Rejected => {
                 let too_long = self.size() >= self.limit() || says_too_long(&e.message);
                 // Else what is too long came last, and a summary makes no room.
@@ -1023,6 +1032,10 @@ impl Agent {
         self.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(large)))
     }
 
+    fn holds_pictures(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(|r| !r.images.is_empty())))
+    }
+
     /// How many messages were answered. What came after them stays as it is when the conversation is summed up.
     fn answered(&self) -> Option<usize> {
         self.messages.iter().rposition(|m| matches!(m, Message::Assistant(_) | Message::Results(_))).map(|i| i + 1)
@@ -1043,7 +1056,24 @@ impl Agent {
         let (limit, size) = (self.limit(), self.size());
         // On a copy, since the turn may be dropped before the summary is there.
         let mut talk = self.messages[..old].to_vec();
-        compact::lighten(&mut talk, rejected.is_some() || size > limit.saturating_add(limit / 10));
+        let over = size > limit.saturating_add(limit / 10);
+        let cuts = rejected.is_some() || over;
+        match talk.split_last_mut() {
+            // No reply followed these results, so they have not been read. What is cut from them now is never seen.
+            Some((unread @ Message::Results(_), older)) if cuts => {
+                compact::lighten(older, true);
+                let most = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN);
+                let before = older.iter().map(whole_bytes).sum();
+                // At most two thirds of the limit, and a sixth stays for the instructions and the summary. A service
+                // that rejected the request holds less than was thought.
+                let room = match rejected {
+                    Some(_) => 0,
+                    None => (most / 6 * 5).saturating_sub(before).min(most / 3 * 2),
+                };
+                compact::fit(std::slice::from_mut(unread), room);
+            }
+            _ => compact::lighten(&mut talk, cuts),
+        }
         // An earlier summary is no step, and nothing that the user said.
         let first = (self.summed as usize).min(old);
         let gist = match self.summary(talk).await {
@@ -1154,10 +1184,11 @@ impl Agent {
             About::Talk => &self.messages,
             About::Shorter(m) | About::Summary(m) => m,
         };
+        let seen = self.blind.then(|| compact::without_pictures(messages));
         let request = Request {
             system: &self.options.system,
             tools: &self.specs,
-            messages,
+            messages: seen.as_deref().unwrap_or(messages),
             max_output: self.options.max_output,
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
