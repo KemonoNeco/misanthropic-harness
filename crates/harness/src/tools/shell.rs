@@ -32,6 +32,9 @@ struct Args {
     description: Option<String>,
     #[serde(default)]
     run_in_background: bool,
+    /// Claude Code's models can send this. There is no sandbox here, and the guard decides in any case.
+    #[serde(default, rename = "dangerouslyDisableSandbox")]
+    _no_sandbox: serde::de::IgnoredAny,
 }
 
 fn schema() -> Value {

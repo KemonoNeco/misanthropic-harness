@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::guard::{Approver, Choice, Shared};
+use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::atomic::Ordering;
@@ -79,6 +80,9 @@ pub struct AskUserQuestion(Spec, Arc<dyn Approver>);
 #[serde(deny_unknown_fields)]
 struct AskArgs {
     questions: Vec<Choice>,
+    /// Claude Code's models can send this. It says nothing to the user.
+    #[serde(default, rename = "metadata")]
+    _metadata: IgnoredAny,
 }
 
 impl AskUserQuestion {
@@ -157,7 +161,7 @@ impl ToolSearch {
         let names: Vec<_> = held.iter().map(|(s, _)| s.name.as_str()).collect();
         let text = format!(
             "Loads tools that are not in your list yet, so that you can call them. Query: \"select:Name,Name\" for exact \
-             names, or words to search for. Available: {}",
+             names, or words to search for; +word must be in the name. Available: {}",
             names.join(", ")
         );
         let schema = json!({
@@ -183,7 +187,12 @@ impl ToolSearch {
         let query = a.query.to_lowercase();
         let score = |s: &Spec| -> usize {
             let (name, text) = (s.name.to_lowercase(), s.description.to_lowercase());
-            query.split_whitespace().map(|w| 3 * name.contains(w) as usize + text.contains(w) as usize).sum()
+            let needed = |w: &str| w.strip_prefix('+').is_none_or(|w| name.contains(w));
+            if !query.split_whitespace().all(needed) {
+                return 0;
+            }
+            let words = query.split_whitespace().map(|w| w.trim_start_matches('+')).filter(|w| !w.is_empty());
+            words.map(|w| 3 * name.contains(w) as usize + text.contains(w) as usize).sum()
         };
         let mut hits: Vec<_> = self.held.iter().map(|t| (score(&t.0), t)).filter(|(n, _)| *n > 0).collect();
         hits.sort_by_key(|(n, _)| std::cmp::Reverse(*n));

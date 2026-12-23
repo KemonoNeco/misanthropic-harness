@@ -103,6 +103,8 @@ pub struct TaskStop(Spec, Arc<Jobs>);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StopArgs {
+    /// The number of a task or, as in Claude Code, the name of an agent that works in the background.
+    #[serde(alias = "shell_id")]
     task_id: String,
 }
 
@@ -120,7 +122,9 @@ impl TaskStop {
     fn id(&self, input: &Value) -> Result<u64, String> {
         let a: StopArgs = args("TaskStop", input)?;
         let running = self.1.running();
-        let id = a.task_id.trim().parse().ok().filter(|id| running.iter().any(|(r, _)| r == id));
+        let agent = format!("agent {}", a.task_id.trim());
+        let by_number = running.iter().find(|(id, _)| id.to_string() == a.task_id.trim());
+        let id = by_number.or_else(|| running.iter().find(|(_, what)| *what == agent)).map(|(id, _)| *id);
         id.ok_or_else(|| {
             let all: Vec<_> = running.iter().map(|(id, what)| format!("{id} ({what})")).collect();
             let all = if all.is_empty() { "none".into() } else { all.join(", ") };

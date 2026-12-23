@@ -21,6 +21,8 @@ use std::sync::MutexGuard;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
+use futures::future::Shared;
+use futures::FutureExt;
 use tokio::task::AbortHandle;
 use tokio::time::{sleep, timeout};
 use url::Url;
@@ -43,6 +45,8 @@ const QUEUE: usize = 2 * OPEN;
 const QUIET: Duration = Duration::from_secs(2);
 /// Work in progress for longer than this is not taken for getting started.
 const LONGEST_START: Duration = Duration::from_secs(600);
+/// A server may take as long as this many calls to start.
+const CALLS_TO_START: u32 = 10;
 
 /// Error codes for work that a change or the server itself broke off.
 const TRY_AGAIN: std::ops::RangeInclusive<i64> = -32802..=-32800;
@@ -55,7 +59,7 @@ pub struct Server {
     pub args: Vec<String>,
     /// The language of each file ending, such as `rs` to `rust`.
     pub extensions: BTreeMap<String, String>,
-    /// How long one call may take, starting the server included.
+    /// How long one call may take. A server that takes longer to start goes on with it, and later calls wait for it.
     pub timeout_ms: u64,
 }
 
@@ -483,12 +487,44 @@ impl Client {
 }
 
 /// A server for one folder. Empty until it runs, and locked while it starts.
-type Slot = Arc<tokio::sync::Mutex<Option<Arc<Client>>>>;
+/// A server that starts in a task of its own, so that it outlives a call that can't wait for it.
+struct Start {
+    client: Shared<BoxFuture<'static, Result<Arc<Client>, String>>>,
+    task: AbortHandle,
+}
+
+impl Start {
+    fn new(server: Server, folder: PathBuf) -> Start {
+        let task = tokio::spawn(async move {
+            let limit = Duration::from_millis(server.timeout_ms).saturating_mul(CALLS_TO_START);
+            let late = |_| Err(format!("The language server {} did not start within {limit:?}. Use Grep.", server.command));
+            timeout(limit, Client::start(&server, &folder)).await.unwrap_or_else(late).map(Arc::new)
+        });
+        let handle = task.abort_handle();
+        let client = task.map(|r| r.unwrap_or_else(|_| Err("The language server was stopped while it started.".into())));
+        Start { client: client.boxed().shared(), task: handle }
+    }
+
+    /// The server if it has started.
+    fn ready(&self) -> Option<Arc<Client>> {
+        self.client.peek().and_then(|r| r.as_ref().ok()).cloned()
+    }
+
+    fn is_starting(&self) -> bool {
+        !self.task.is_finished()
+    }
+}
+
+impl Drop for Start {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
 
 /// The language servers of a session. They run from their first use until the session ends.
 pub struct Servers {
     list: Vec<Server>,
-    running: Mutex<HashMap<(usize, PathBuf), Slot>>,
+    running: Mutex<HashMap<(usize, PathBuf), Start>>,
 }
 
 impl Servers {
@@ -520,42 +556,61 @@ impl Servers {
     }
 
     async fn client(&self, n: usize, folder: &Path) -> Result<Arc<Client>, String> {
-        let slot = lock(&self.running).entry((n, folder.into())).or_default().clone();
-        let mut slot = slot.lock().await;
-        if let Some(c) = slot.as_ref().filter(|c| !c.is_over()) {
-            return Ok(c.clone());
-        }
-        let new = Arc::new(Client::start(&self.list[n], folder).await?);
-        *slot = Some(new.clone());
-        Ok(new)
+        let client = {
+            let mut running = lock(&self.running);
+            let new = || Start::new(self.list[n].clone(), folder.into());
+            let start = running.entry((n, folder.into())).or_insert_with(new);
+            // One that failed or ended is started again. Until someone has waited for it, how it went is not known.
+            let failed = matches!(start.client.peek(), Some(Err(_)));
+            if failed || start.ready().is_some_and(|c| c.is_over()) {
+                *start = new();
+            }
+            start.client.clone()
+        };
+        client.await
     }
 
     /// What to tell the model when time ran out. Stops a server that shows no sign of life.
     fn too_slow(&self, n: usize, folder: &Path) -> String {
         let (name, ms) = (&self.list[n].command, self.list[n].timeout_ms);
-        let slot = lock(&self.running).get(&(n, folder.into())).cloned();
-        let client = slot.and_then(|s| s.try_lock().ok()?.clone());
+        let (starting, client) = match lock(&self.running).get(&(n, folder.into())) {
+            Some(s) => (s.is_starting(), s.ready()),
+            None => (false, None),
+        };
         let busy = client.as_ref().is_some_and(|c| c.is_busy());
         if let Some(c) = client.filter(|_| !busy) {
             if lock(&c.state).heard.elapsed() >= Duration::from_millis(ms / 2) {
                 c.end();
             }
         }
-        let hint = if busy { "It is still indexing: try again later" } else { "Try again" };
+        let hint = match (starting, busy) {
+            (true, _) => "It is still starting: try again later",
+            (_, true) => "It is still indexing: try again later",
+            _ => "Try again",
+        };
         format!("The language server {name} gave no answer within {ms} ms. {hint}, or use Grep.")
     }
 
     /// Ends the servers for a folder and waits until they let go of it. For threads that may block.
     pub fn leave(&self, folder: &Path) {
         let mut gone = vec![];
-        lock(&self.running).retain(|(_, f), slot| {
+        lock(&self.running).retain(|(_, f), start| {
             let stays = !f.starts_with(folder);
             if !stays {
-                gone.extend(slot.try_lock().ok().and_then(|s| s.clone()));
+                start.task.abort();
+                gone.push((start.task.clone(), start.client.clone()));
             }
             stays
         });
-        for c in gone {
+        for (task, client) in gone {
+            // A server that was still starting ends with its task.
+            for _ in 0..40 {
+                if task.is_finished() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let Some(Ok(c)) = client.now_or_never() else { continue };
             c.end();
             for _ in 0..40 {
                 if !matches!(lock(&c.child).try_wait(), Ok(None)) {

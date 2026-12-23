@@ -5,7 +5,6 @@ use super::*;
 use crate::agent::{Agent, Ended};
 use crate::model::stopped;
 use crate::settings::{display, Settings};
-use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -27,7 +26,7 @@ pub struct Team {
 #[derive(Default)]
 struct Members {
     all: BTreeMap<String, Member>,
-    /// The names of those that were stopped or had to make room.
+    /// The names of those that were stopped, had to make room, or worked in a worktree that was removed.
     gone: BTreeSet<String>,
     /// How often an agent became idle.
     rests: u64,
@@ -79,7 +78,8 @@ impl Members {
 }
 
 fn is_gone(name: &str) -> String {
-    format!("{name} is gone with its conversation: it was stopped, or {IDLE} others became idle after it. Start a new agent.")
+    format!("{name} is gone with its conversation: it was stopped, its worktree was removed, or {IDLE} others \
+             became idle after it. Start a new agent.")
 }
 
 impl Team {
@@ -91,10 +91,22 @@ impl Team {
         self.members.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The same for the tools. Whoever was stopped is gone at once, though its work may take a moment to end.
+    /// Takes idle agents off the team that worked in a folder which is no more. A new one in its place is not theirs.
+    pub fn leave(&self, folder: &Path) {
+        let mut members = self.members();
+        let there = |m: &Member| m.agent.is_some() && m.folder.starts_with(folder);
+        let names: Vec<_> = members.all.iter().filter(|(_, m)| there(m)).map(|(n, _)| n.clone()).collect();
+        names.iter().for_each(|n| members.remove(n));
+    }
+
+    /// The same for the tools. Whoever was stopped is gone at once, though its work may take a moment to end. So is an idle
+    /// one whose folder is away: what it wrote there would be in no worktree.
     fn current(&self) -> std::sync::MutexGuard<'_, Members> {
         let mut members = self.members();
-        let stopped = |m: &Member| m.agent.is_none() && m.job.is_some_and(|id| !self.jobs.is_running(id));
+        let stopped = |m: &Member| match m.agent {
+            Some(_) => !m.folder.is_dir(),
+            None => m.job.is_some_and(|id| !self.jobs.is_running(id)),
+        };
         let names: Vec<_> = members.all.iter().filter(|(_, m)| stopped(m)).map(|(n, _)| n.clone()).collect();
         names.iter().for_each(|n| members.remove(n));
         members
@@ -168,9 +180,13 @@ struct AgentArgs {
     name: Option<String>,
     #[serde(default)]
     run_in_background: bool,
-    /// Models that know Claude Code send this. There is only one kind of agent here.
-    #[serde(default, rename = "subagent_type")]
-    _kind: IgnoredAny,
+    /// Models that know Claude Code send this. Not in the schema.
+    subagent_type: Option<String>,
+}
+
+/// Whether the call is for one of Claude Code's agents that only look, which don't get the tools that change files.
+pub fn only_looks(input: &Value) -> bool {
+    input["subagent_type"].as_str().is_some_and(|k| ["explore", "plan"].contains(&k.to_lowercase().as_str()))
 }
 
 impl AgentTool {
@@ -203,6 +219,11 @@ impl Tool for AgentTool {
         let a: AgentArgs = args("Agent", input)?;
         if a.prompt.trim().is_empty() {
             return Err("prompt is empty.".into());
+        }
+        const KINDS: [&str; 4] = ["general-purpose", "claude", "Explore", "Plan"];
+        if let Some(k) = a.subagent_type.filter(|k| !KINDS.iter().any(|known| k.eq_ignore_ascii_case(known))) {
+            let why = if k == "fork" { " An agent here never knows this conversation, so put all it needs into prompt." } else { "" };
+            return Err(format!("There is no subagent_type {k:?}. There are: {}.{why}", KINDS.join(", ")));
         }
         if let Some(n) = a.name.filter(|n| n.trim().is_empty() || self.1.current().all.contains_key(n)) {
             return Err(format!("The name {n:?} is empty or taken. Use SendMessage to go on with an agent."));
@@ -250,6 +271,9 @@ pub struct SendMessage(Spec, Arc<Team>);
 struct SendArgs {
     to: String,
     message: String,
+    /// For the display in Claude Code.
+    #[serde(default, rename = "summary")]
+    _summary: serde::de::IgnoredAny,
 }
 
 impl SendMessage {

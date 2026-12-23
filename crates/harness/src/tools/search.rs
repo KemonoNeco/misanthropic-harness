@@ -170,8 +170,17 @@ fn split(glob: &str) -> Vec<&str> {
     glob.split(ends).filter(|p| !p.is_empty()).collect()
 }
 
-/// Files under `root` that git would not ignore and that the user's rules let a search see. `closed` counts the files
-/// and folders that the rules turned down.
+/// Whether git ignores all that is in this folder. Python's `.venv`, for one, has a `.gitignore` that says so.
+fn is_all_ignored(root: &Path) -> bool {
+    let Ok(all) = std::fs::read_dir(root) else { return false };
+    let mut seen = ignore::WalkBuilder::new(root).hidden(false).max_depth(Some(1)).build().filter_map(Result::ok);
+    // The .gitignore itself may be let through.
+    let own = |name: &std::ffi::OsStr| name == ".git" || name == ".gitignore";
+    all.filter_map(Result::ok).any(|e| !own(&e.file_name())) && !seen.any(|e| e.depth() > 0 && !own(e.file_name()))
+}
+
+/// Files under `root` that git would not ignore, or all of them if git ignores everything in it, since then the call named
+/// an ignored folder. Only those that the user's rules let a search see. `closed` counts what the rules turned down.
 fn walk(
     at: &Paths,
     tool: &'static str,
@@ -181,8 +190,11 @@ fn walk(
 ) -> impl Iterator<Item = PathBuf> {
     let (rules, at, until, closed) = (settings.clone(), at.clone(), until.clone(), closed.clone());
     let root = at.real()[0].clone();
-    ignore::WalkBuilder::new(&root)
-        .hidden(false)
+    let mut all = ignore::WalkBuilder::new(&root);
+    if root != settings.project() && is_all_ignored(&root) {
+        all.standard_filters(false);
+    }
+    all.hidden(false)
         .filter_entry(move |e| {
             if e.depth() == 0 || e.file_name() == ".git" {
                 return e.depth() == 0;
@@ -340,6 +352,9 @@ struct GrepArgs {
     /// Line numbers are always shown.
     #[serde(rename = "-n")]
     _numbers: Option<bool>,
+    /// Only the matches themselves, without the rest of their lines.
+    #[serde(default, rename = "-o")]
+    only_matches: bool,
     #[serde(rename = "-A")]
     after: Option<usize>,
     #[serde(rename = "-B")]
@@ -406,6 +421,8 @@ struct Lines<'a> {
     mode: Mode,
     re: &'a RegexMatcher,
     until: &'a Until,
+    /// Show the matches without the rest of their lines.
+    only: bool,
     /// Matches, or in the other modes files, that are still to be left out, for `offset`.
     skip: &'a mut usize,
     out: &'a mut String,
@@ -432,6 +449,19 @@ impl Lines<'_> {
             }
             let (n, l) = (first + i as u64, part(self.re, l));
             self.out.push_str(&format!("{}{sep}{n}{sep}{l}\n", self.name));
+        }
+    }
+
+    /// Shows each match in these lines on its own.
+    fn parts(&mut self, first: u64, bytes: &[u8]) {
+        let mut found = vec![];
+        let _ = self.re.find_iter(bytes, |m| {
+            found.push(m);
+            true
+        });
+        for m in found.into_iter().filter(|m| !m.is_empty()) {
+            let above = bytes[..m.start()].iter().filter(|b| **b == b'\n').count() as u64;
+            self.line(':', Some(first + above), &bytes[m.start()..m.end()]);
         }
     }
 
@@ -477,7 +507,10 @@ impl Sink for Lines<'_> {
                         self.line('-', n, &bytes);
                     }
                 }
-                self.line(':', m.line_number(), m.bytes());
+                match self.only {
+                    true => self.parts(first, m.bytes()),
+                    false => self.line(':', m.line_number(), m.bytes()),
+                }
             }
         }
         self.hits += found;
@@ -546,6 +579,8 @@ impl Tool for Grep {
                 Err(e) => return Output::error(e),
             };
             let around = a.around.or(a.context).unwrap_or(0);
+            // There is nothing around a match that is shown alone.
+            let lines = |n: Option<usize>| if a.only_matches { 0 } else { n.unwrap_or(around).min(50) };
             let mut searcher = SearcherBuilder::new()
                 // A file that was named is searched whatever it holds. Among many, a zero byte marks a binary one.
                 .binary_detection(if root.is_file() { BinaryDetection::none() } else { BinaryDetection::quit(0) })
@@ -553,8 +588,8 @@ impl Tool for Grep {
                 .line_terminator(LineTerminator::crlf())
                 .multi_line(a.multiline)
                 .heap_limit(Some(HEAP))
-                .before_context(a.before.unwrap_or(around).min(50))
-                .after_context(a.after.unwrap_or(around).min(50))
+                .before_context(lines(a.before))
+                .after_context(lines(a.after))
                 .build();
             // 0 is no limit, as in Claude Code.
             let limit = match a.head_limit {
@@ -580,6 +615,7 @@ impl Tool for Grep {
                     mode: a.output_mode,
                     re: &re,
                     until,
+                    only: a.only_matches,
                     skip: &mut skip,
                     out: &mut out,
                     room: limit - total,
@@ -613,6 +649,8 @@ impl Tool for Grep {
             }
             if total == 0 {
                 out += "No matches found.\n";
+            } else if a.only_matches && a.output_mode == Mode::Content && total > a.offset && out.is_empty() {
+                out += "[The pattern matches, but only empty text.]\n";
             } else if total <= a.offset {
                 out = format!("[No results after offset {}.]\n", a.offset);
             }

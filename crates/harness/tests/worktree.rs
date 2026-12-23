@@ -5,7 +5,7 @@ use misan_harness::agent::Agent;
 use misan_harness::guard::Answer;
 use misan_harness::model::{Message, ToolResult};
 use misan_harness::session::{start, Config};
-use misan_harness::settings::Settings;
+use misan_harness::settings::{display, Settings};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -342,4 +342,177 @@ async fn the_question_for_a_removal_names_the_folder() {
     assert!(asked[1].contains(".claude/worktrees/t ") && !asked[1].contains("PermanentDelete"), "{}", asked[1]);
     assert!(asked[1].contains("git ignores"), "{}", asked[1]);
     assert!(asked[3].contains(".claude/worktrees/t ") && asked[3].contains("saved nowhere else"), "{}", asked[3]);
+}
+
+#[tokio::test]
+async fn a_full_path_in_a_worktree_is_written_without_a_question() {
+    let mut s = set("").await;
+    let full = display(&s.tree().components().collect::<PathBuf>()) + "/full.txt";
+    let r = s.turn(vec![enter(), write("rel.txt"), write(&full), ("Read", json!({ "file_path": full }))]).await;
+    assert!(s.tree().join("rel.txt").exists() && s.tree().join("full.txt").exists(), "{}", r[2].text);
+    let asked: Vec<_> = s.user.asked.lock().unwrap().iter().map(|q| q.to_string()).collect();
+    assert_eq!(asked.len(), 1, "only for the worktree itself: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_worktree_that_git_could_not_make_leaves_nothing_behind() {
+    let mut s = set("").await;
+    let dir = s.dir.path().to_path_buf();
+    let branches = || git(&dir, &["branch", "--list", "worktree-*"]);
+    // A filter that the repository needs, and that fails.
+    std::fs::write(dir.join(".gitattributes"), "a.txt filter=bad\n").unwrap();
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-qm", "filter"]);
+    git(&dir, &["config", "filter.bad.smudge", "false"]);
+    git(&dir, &["config", "filter.bad.required", "true"]);
+    let r = s.turn(vec![enter()]).await;
+    assert!(r[0].error && r[0].text.contains("a.txt"), "{}", r[0].text);
+    assert_eq!(branches(), "");
+    // A hook that fails, after which git leaves the folder as well.
+    git(&dir, &["config", "filter.bad.smudge", "cat"]);
+    std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+    let hook = dir.join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert!(s.turn(vec![enter()]).await[0].error);
+    assert!(branches().is_empty() && !s.tree().exists());
+    std::fs::remove_file(&hook).unwrap();
+    let r = s.turn(vec![enter()]).await;
+    assert!(!r[0].error, "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn a_failure_removes_no_branch_or_folder_that_was_there_before() {
+    let mut s = set("").await;
+    let dir = s.dir.path().to_path_buf();
+    git(&dir, &["branch", "worktree-t"]);
+    assert!(s.turn(vec![enter()]).await[0].error);
+    assert!(!git(&dir, &["branch", "--list", "worktree-t"]).is_empty());
+    git(&dir, &["branch", "-D", "worktree-t"]);
+    git(&dir, &["worktree", "add", "-q", "-b", "mine", ".claude/worktrees/t"]);
+    std::fs::write(s.tree().join("unsaved.txt"), "x").unwrap();
+    assert!(s.turn(vec![enter()]).await[0].error);
+    assert!(s.tree().join("unsaved.txt").exists());
+    assert_eq!(git(&dir, &["branch", "--list", "worktree-t"]), "");
+}
+
+#[tokio::test]
+async fn a_project_that_is_a_worktree_itself_is_never_removed() {
+    let main = tempfile::tempdir().unwrap();
+    git(main.path(), &["init", "-q"]);
+    std::fs::write(main.path().join("a.txt"), "a").unwrap();
+    git(main.path(), &["add", "."]);
+    git(main.path(), &["commit", "-qm", "a"]);
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("p");
+    git(main.path(), &["worktree", "add", "-q", "-b", "mine", &display(&project)]);
+    std::fs::write(project.join("unsaved.txt"), "x").unwrap();
+    let mut s = session(dir, &project).await;
+    let remove = || ("ExitWorktree", json!({"action": "remove", "discard_changes": true}));
+    let r = s.turn(vec![remove()]).await;
+    assert!(r[0].error && r[0].text.contains("not in a worktree"), "{}", r[0].text);
+    let r = s.turn(vec![enter(), write("b.txt"), remove(), remove()]).await;
+    assert!(!r[2].error && r[3].error, "{} {}", r[2].text, r[3].text);
+    assert!(project.join("unsaved.txt").exists() && !project.join(".claude/worktrees/t").exists());
+    assert_eq!(git(main.path(), &["worktree", "list"]).lines().count(), 2);
+    assert!(!git(main.path(), &["branch", "--list", "mine"]).is_empty());
+    // Nor can the session go into its own folder or the repository that it belongs to, and leave them by removal.
+    for path in [&project, main.path()] {
+        let r = s.turn(vec![("EnterWorktree", json!({"path": display(path)}))]).await;
+        assert!(r[0].error, "{}", r[0].text);
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_that_was_there_before_can_be_entered_but_not_removed() {
+    let mut s = set("").await;
+    let dir = s.dir.path().to_path_buf();
+    let beside = tempfile::tempdir().unwrap();
+    let old = beside.path().join("old");
+    git(&dir, &["worktree", "add", "-q", "-b", "mine", &display(&old)]);
+    let go = ("EnterWorktree", json!({"path": display(&old)}));
+    let remove = ("ExitWorktree", json!({"action": "remove", "discard_changes": true}));
+    let r = s.turn(vec![go, write("new.txt"), remove, ("ExitWorktree", json!({"action": "keep"})), write("here.txt")]).await;
+    assert!(!r[0].error && r[0].text.contains("on branch mine"), "{}", r[0].text);
+    assert!(s.user.asked.lock().unwrap()[0].to_string().contains("old"), "the question names the folder");
+    assert!(r[2].error && r[2].text.contains("not removed"), "{}", r[2].text);
+    assert!(!r[3].error && old.join("new.txt").exists(), "{}", r[3].text);
+    assert!(dir.join("here.txt").exists());
+    let other = tempfile::tempdir().unwrap();
+    for bad in [json!({"path": display(other.path())}), json!({"path": display(&old), "name": "x"})] {
+        assert!(s.turn(vec![("EnterWorktree", bad)]).await[0].error);
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_gets_a_name_if_the_call_has_none() {
+    let mut s = set("").await;
+    let r = s.turn(vec![("EnterWorktree", json!({}))]).await;
+    assert!(!r[0].error && r[0].text.contains("on branch worktree-work-"), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn a_worktree_whose_folder_is_away_stays_known_to_git() {
+    let mut s = set("").await;
+    let dir = s.dir.path().to_path_buf();
+    git(&dir, &["worktree", "add", "-q", "--detach", ".claude/worktrees/t"]);
+    std::fs::rename(s.tree(), dir.join("away")).unwrap();
+    let r = s.turn(vec![enter()]).await;
+    assert!(r[0].error && r[0].text.contains("already"), "{}", r[0].text);
+    assert_eq!(git(&dir, &["worktree", "list"]).lines().count(), 2);
+    assert_eq!(git(&dir, &["branch", "--list", "worktree-t"]), "");
+}
+
+#[tokio::test]
+async fn going_into_a_worktree_opens_nothing_that_a_rule_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q"]);
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/a.txt"), "a").unwrap();
+    git(dir.path(), &["add", "."]);
+    git(dir.path(), &["commit", "-qm", "a"]);
+    let root = dir.path().join("sub");
+    let (closed, linked) = (root.join("trees/x"), dir.path().join("y"));
+    git(dir.path(), &["worktree", "add", "-q", "--detach", &display(&closed)]);
+    git(dir.path(), &["worktree", "add", "-q", "--detach", &display(&linked)]);
+    let other = dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::remove_dir_all(linked.join("sub")).unwrap();
+    link(&linked.join("sub"), &other);
+    let (user, model) = (Arc::new(Script::default()), Arc::new(Fake::default()));
+    let settings = Settings::new(&root).unwrap().deny("Edit(trees/**)").unwrap();
+    let mut c = Config::new(model.clone(), settings, user.clone());
+    c.skills.clear();
+    c.hold_back.clear();
+    let agent = start(c).await.unwrap();
+    let mut s = Set { dir, user, model, agent };
+    let go = |p: &Path| ("EnterWorktree", json!({"path": display(p)}));
+    let r = s.turn(vec![go(&linked)]).await;
+    assert!(r[0].error && r[0].text.contains("leads out"), "{}", r[0].text);
+    let r = s.turn(vec![go(&closed), write("new.txt")]).await;
+    assert!(!r[0].error && r[1].error && !closed.join("sub/new.txt").exists(), "{} {}", r[0].text, r[1].text);
+}
+
+#[tokio::test]
+async fn an_idle_agent_is_gone_with_the_worktree_it_worked_in() {
+    let mut s = set("").await;
+    let agent = |n: &str| ("Agent", json!({"description": "d", "prompt": "p", "name": n}));
+    let send = |n: &str| ("SendMessage", json!({"to": n, "message": "add a file"}));
+    let one = |c: (&str, Value)| calls(std::slice::from_ref(&c));
+    let list = vec![
+        one(agent("home")), says("report"), one(enter()), one(agent("away")), says("report"), one(exit("remove")), one(enter()),
+        one(send("away")), one(("ListAgents", json!({}))), says("done"),
+    ];
+    *s.model.replies.lock().unwrap() = list;
+    (0..4).for_each(|_| s.user.will(Answer::Yes));
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    let of = |m: &Message| if let Message::Results(r) = m { Some(r[0].clone()) } else { None };
+    let all: Vec<_> = sent.last().unwrap().iter().filter_map(of).collect();
+    let [.., removed, _, sent_to, list] = &all[..] else { panic!("{all:?}") };
+    assert!(removed.text.contains("Removed the worktree"), "{}", removed.text);
+    // Also when a new worktree is in the same place.
+    assert!(sent_to.error && sent_to.text.contains("worktree was removed"), "{}", sent_to.text);
+    assert!(list.text.contains("home") && !list.text.contains("away"), "{}", list.text);
 }

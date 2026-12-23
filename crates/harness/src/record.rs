@@ -94,9 +94,19 @@ impl Recorder {
     /// Starts a new file in `dir` for this session.
     pub fn to(dir: &Path) -> io::Result<Recorder> {
         static N: AtomicU64 = AtomicU64::new(0);
-        std::fs::create_dir_all(dir)?;
+        // Only for this user, since other users of the computer may not read what is in the files.
+        let mut folder = std::fs::DirBuilder::new();
+        folder.recursive(true);
+        let mut file = std::fs::OpenOptions::new();
+        file.create_new(true).append(true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::DirBuilderExt::mode(&mut folder, 0o700);
+            std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+        }
+        folder.create(dir)?;
         let name = format!("{}-{}-{}.jsonl", now(), std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-        let file = std::fs::OpenOptions::new().create_new(true).append(true).open(dir.join(name))?;
+        let file = file.open(dir.join(name))?;
         let (to, from) = sync_channel::<Line>(WAITING);
         let lost = Arc::new(AtomicU64::new(0));
         let missed = lost.clone();

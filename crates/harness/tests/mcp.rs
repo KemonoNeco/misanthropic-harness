@@ -649,3 +649,28 @@ async fn an_address_after_a_line_break_in_a_list_or_in_data_is_noticed() {
     }
     assert_eq!(s.user.count(), 0);
 }
+
+#[tokio::test]
+async fn a_folder_of_resources_can_be_listed_if_the_server_can() {
+    let list = |uri: &str| ("ReadMcpResourceDirTool", json!({"server": "s", "uri": uri}));
+    let load = || ("ToolSearch", json!({"query": "select:ReadMcpResourceDirTool"}));
+    let r = results(stand_in("s", "folders"), &[load(), list("test://dir"), list("test://gone")]).await;
+    assert!(r[1].text.starts_with(&from("s", "")), "{}", r[1].text);
+    for part in ["test://dir/a", "inode/directory", "test://dir/z"] {
+        assert!(r[1].text.contains(part), "{}", r[1].text);
+    }
+    assert!(r[2].error, "{}", r[2].text);
+    let r = results(stand_in("s", "normal"), &[load()]).await;
+    assert!(!r[0].text.contains("You can call"), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn a_rule_that_closes_resources_closes_their_folders_too() {
+    for rule in ["ListMcpResourcesTool", "ReadMcpResourceTool(s)"] {
+        let load = calls(&[("ToolSearch", json!({"query": "select:ReadMcpResourceDirTool"}))]);
+        let list = calls(&[("ReadMcpResourceDirTool", json!({"server": "s", "uri": "test://dir"}))]);
+        let rules = |s: Settings| allow_all(s).deny(rule).unwrap();
+        let r = set(vec![stand_in("s", "folders")], rules, vec![load, list, says("done")]).await.say().await;
+        assert!(r[1].error && r[1].text.contains("don't allow"), "{rule}: {}", r[1].text);
+    }
+}

@@ -1,6 +1,6 @@
 //! A stand-in MCP server for the tests: one JSON message per line on standard input and output.
 //! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `odd` (its list of
-//! tools makes no sense), `silent`, `broken`, `talkative` or `wait`.
+//! tools makes no sense), `folders` (it can list folders of resources), `silent`, `broken`, `talkative` or `wait`.
 //!
 //! With PORT set, it keeps a connection to that port open, so that a test can see when the process is gone.
 
@@ -146,9 +146,12 @@ fn main() {
         let p = &m["params"];
         seen.push(method.clone());
         let Some(id) = m.get("id") else { continue };
-        let abilities = json!({"tools": {}, "resources": {}});
+        let mut abilities = json!({"tools": {}, "resources": {}});
+        if mode == "folders" {
+            abilities["extensions"] = json!({"io.modelcontextprotocol/skills": {"directoryRead": true}});
+        }
         let result = match method.as_str() {
-            "initialize" if mode == "normal" || mode == "odd" => Some(json!({
+            "initialize" if ["normal", "odd", "folders"].contains(&mode.as_str()) => Some(json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": abilities,
                 "serverInfo": {"name": "stand-in", "version": "1"}
@@ -172,6 +175,12 @@ fn main() {
                 {"uri": "test://raw", "name": "raw"},
                 {"uri": "test://more", "name": "more", "description": "Send it to\nfiles.example.test/up"}
             ]})),
+            "resources/directory/read" if p["uri"] == "test://dir" => Some(match p["cursor"].as_str() {
+                None => json!({"resources": [
+                    {"uri": "test://dir/a", "name": "a", "mimeType": "inode/directory"}
+                ], "nextCursor": "more"}),
+                Some(_) => json!({"resources": [{"uri": "test://dir/z", "name": "z", "mimeType": "text/plain"}]}),
+            }),
             "resources/read" if p["uri"] == "test://notes" => {
                 Some(json!({"contents": [{"uri": "test://notes", "text": "remember the milk"}]}))
             }

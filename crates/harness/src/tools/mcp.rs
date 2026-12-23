@@ -11,7 +11,7 @@ use percent_encoding::percent_decode_str;
 use process_wrap::tokio::*;
 use reqwest::header::{HeaderName, HeaderValue};
 use reqwest::redirect::Policy;
-use rmcp::model::{self as wire, CallToolRequestParams, ContentBlock, ReadResourceRequestParams, ResourceContents};
+use rmcp::model::{self as wire, CallToolRequestParams, ContentBlock, ReadResourceDirectoryRequestParams, ReadResourceRequestParams, ResourceContents};
 use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::StreamableHttpClientTransport;
@@ -32,6 +32,8 @@ use tokio::time::timeout;
 const DESCRIPTION: usize = 2000;
 /// Bytes of a tool's schema.
 const SCHEMA: usize = 50_000;
+/// Pages of a list of what is in a folder.
+const PAGES: usize = 50;
 /// Tools of one server.
 const TOOLS: usize = 500;
 /// Bytes of text that one call gives back.
@@ -374,6 +376,11 @@ impl Connection {
         self.service.peer_info().is_some_and(|i| i.capabilities.resources.is_some())
     }
 
+    /// Whether it can list what is in one folder.
+    fn has_folders(&self) -> bool {
+        self.service.peer_info().is_some_and(|i| i.capabilities.supports_directory_read())
+    }
+
     async fn why(&self, e: ServiceError) -> String {
         let text = match (&e, &self.process) {
             (ServiceError::McpError(e), _) => {
@@ -449,7 +456,11 @@ pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>,
     if !with_resources.is_empty() {
         let all: Arc<[Arc<Connection>]> = with_resources.into();
         tools.push(Arc::new(ListResources::new(all.clone())));
+        let folders: Arc<[_]> = all.iter().filter(|c| c.has_folders()).cloned().collect();
         tools.push(Arc::new(ReadResource::new(all)));
+        if !folders.is_empty() {
+            tools.push(Arc::new(ReadFolder::new(folders)));
+        }
     }
     (tools, notes)
 }
@@ -634,6 +645,13 @@ impl Answer {
         }
     }
 
+    /// A line about a resource in a list.
+    fn listed(&mut self, server: &str, r: &wire::Resource) {
+        let about = r.description.as_deref().map(|d| cut(d, 500));
+        let line = json!({"server": server, "uri": r.uri, "name": r.name, "type": r.mime_type, "about": about});
+        self.text(&json_text(&line).replace(char::is_control, " "));
+    }
+
     fn resource(&mut self, r: &ResourceContents) {
         match r {
             ResourceContents::TextResourceContents { uri, text, .. } => self.text(&format!("[Resource {uri}]\n{text}")),
@@ -727,13 +745,7 @@ impl Tool for ListResources {
                     Err(e) => answer.text(&e),
                     Ok(list) => {
                         answer.says(&c.name);
-                        list.iter().for_each(|r| {
-                            let about = r.description.as_deref().map(|d| cut(d, 500));
-                            let line = json!({
-                                "server": c.name, "uri": r.uri, "name": r.name, "type": r.mime_type, "about": about
-                            });
-                            answer.text(&json_text(&line).replace(char::is_control, " "));
-                        });
+                        list.iter().for_each(|r| answer.listed(&c.name, r));
                     }
                 }
             }
@@ -795,6 +807,64 @@ impl Tool for ReadResource {
                 answer.done(false)
             })
             .await
+        })
+    }
+}
+
+struct ReadFolder(Spec, Arc<[Arc<Connection>]>);
+
+impl ReadFolder {
+    fn new(servers: Arc<[Arc<Connection>]>) -> ReadFolder {
+        let schema = json!({
+            "type": "object",
+            "properties": {"server": {"type": "string"}, "uri": {"type": "string"}},
+            "required": ["server", "uri"],
+            "additionalProperties": false
+        });
+        let text = "Lists what is directly in a folder among the resources of an MCP server. Folders in it have the type \
+                    inode/directory.";
+        ReadFolder(Spec::new("ReadMcpResourceDirTool", text, schema), servers)
+    }
+
+    fn what(&self, input: &Value) -> Result<(Arc<Connection>, String), String> {
+        let a: ReadArgs = args("ReadMcpResourceDirTool", input)?;
+        Ok((pick(&self.1, Some(&a.server))?.remove(0), a.uri))
+    }
+}
+
+impl Tool for ReadFolder {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let names = vec![self.what(input)?.0.name.clone()];
+        Ok(Plan { names, ..outside(input) })
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let what = self.what(job.input());
+        Box::pin(async move {
+            let (c, uri) = match what {
+                Ok(w) => w,
+                Err(e) => return Output::error(e),
+            };
+            let (mut answer, mut next) = (Answer::default(), None);
+            answer.says(&c.name);
+            for _ in 0..PAGES {
+                let mut ask = ReadResourceDirectoryRequestParams::new(uri.clone());
+                ask.cursor = next;
+                match c.wait(c.service.read_resource_directory(ask)).await {
+                    Ok(page) => {
+                        page.resources.iter().for_each(|r| answer.listed(&c.name, r));
+                        next = page.next_cursor;
+                    }
+                    Err(e) => return Output::error(e),
+                }
+                if next.is_none() {
+                    return answer.done(false);
+                }
+            }
+            answer.text("[The list goes on.]");
+            answer.done(false)
         })
     }
 }

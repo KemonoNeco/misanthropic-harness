@@ -2,6 +2,7 @@
 
 use crate::effects;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use std::collections::HashMap;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -81,12 +82,13 @@ pub enum Subject<'a> {
     Nothing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
 pub enum Decision {
     Deny,
     Ask,
     Allow,
     /// No rule says anything about this call.
+    #[default]
     Unset,
 }
 
@@ -170,7 +172,13 @@ fn covers(r: &Rule, tool: &str) -> bool {
     let runs = r.name == "Bash" && tool == "Monitor";
     let serves = server_of(&r.name).is_some_and(|s| server_of(tool).is_some_and(|t| t.eq_ignore_ascii_case(s)))
         && r.name.matches("__").count() == 1;
-    r.tool.is_match(tool) || reads || edits || runs || serves
+    is_named(r, tool) || reads || edits || runs || serves
+}
+
+/// Whether a rule names this tool. One for the resources of MCP servers also counts for folders of them.
+fn is_named(r: &Rule, tool: &str) -> bool {
+    let folder = tool == "ReadMcpResourceDirTool" && matches!(r.name.as_str(), "ListMcpResourcesTool" | "ReadMcpResourceTool");
+    folder || r.tool.is_match(tool)
 }
 
 /// The server in names such as `mcp__server__tool`.
@@ -277,11 +285,13 @@ impl Settings {
 
     /// The same rules for another project folder. Patterns without a full path count there too. Deny and ask rules also
     /// keep their meaning in the old folder. But a worktree lies in the old folder's `.claude`, and a rule about all of
-    /// that is not meant for the files in the worktree. Made again for the new folder, it covers what it should.
+    /// that is not meant for the files in the worktree. Made again for the new folder, it covers what it should. A
+    /// worktree in another place has no such excuse.
     pub fn moved(&self, project: &Path) -> Result<Settings, String> {
         let new = PathBuf::from(fold(&display(project)));
+        let usual = new.starts_with(fold(&display(&self.project.join(".claude").join("worktrees"))));
         let keep = |r: &mut Rule| {
-            if !r.fixed.starts_with(&new) && r.pattern.as_ref().is_some_and(|p| p.is_match(&new)) {
+            if usual && !r.fixed.starts_with(&new) && r.pattern.as_ref().is_some_and(|p| p.is_match(&new)) {
                 r.not_in = Some(new.clone());
             }
         };
@@ -316,7 +326,7 @@ impl Settings {
 
     /// Deny wins over ask, and ask over allow. For `names`, see `Plan`.
     pub fn decide(&self, tool: &str, on: &Subject, names: &[String]) -> Decision {
-        let named = |r: &Rule, n: &String| r.tool.is_match(tool) && r.pattern.as_ref().is_some_and(|p| p.is_match(fold(n)));
+        let named = |r: &Rule, n: &String| is_named(r, tool) && r.pattern.as_ref().is_some_and(|p| p.is_match(fold(n)));
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
                 covers(r, tool) && matches_any(r, on) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
@@ -340,13 +350,15 @@ impl Settings {
         path.starts_with(&self.project)
     }
 
-    /// The part of a path that rules about names look at. Where the project itself lies doesn't count.
-    fn inside<'a>(&self, path: &'a Path) -> &'a Path {
-        path.strip_prefix(&self.project).unwrap_or(path)
+    /// The part of a path that rules about names look at. Where the project itself lies doesn't count, in whatever
+    /// spelling the path has it.
+    fn inside(&self, path: &Path) -> PathBuf {
+        let (whole, project) = (fold(&display(path)), fold(&display(&self.project)));
+        Path::new(&whole).strip_prefix(&project).map_or(path.into(), PathBuf::from)
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        has_part(self.inside(path), PROTECTED) || self.is_sensitive(path)
+        has_part(&self.inside(path), PROTECTED) || self.is_sensitive(path)
     }
 
     /// Files in the project that are not protected, wherever links lead.
@@ -372,19 +384,106 @@ impl Settings {
             n.starts_with(".env.") && !["example", "sample", "template"].iter().any(|e| n.ends_with(e))
         });
         let same = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
-        env || has_part(path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
+        env || has_part(&path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
     }
 
-    /// What the rules for reading say about a file that a command names.
-    pub fn decide_reading(&self, file: &str) -> Decision {
-        let Ok(paths) = Paths::of(&self.project, [file]) else { return Decision::Unset };
-        let on = Subject::Paths(&paths);
-        let any = |rules: &[Rule]| rules.iter().any(|r| r.pattern.is_some() && covers(r, "Read") && matches_any(r, &on));
-        match () {
-            _ if any(&self.deny) => Decision::Deny,
-            _ if any(&self.ask) => Decision::Ask,
-            _ => Decision::Unset,
+    /// The files on disk that words of a command with `*`, `?` or `[` stand for, from the project or one of `folders`, to
+    /// which the command goes. `dots` says whether a `*` also stands for names that begin with a dot, as in PowerShell. The
+    /// second part is a word that stands for too much to look through.
+    pub fn expand(&self, words: &[String], folders: &[String], dots: bool) -> (Vec<String>, Option<String>) {
+        let (mut found, mut left) = (Vec::new(), MOST_ENTRIES);
+        let start = |f: &str| self.quick(&fold(&display(&self.project)), f, &mut Folders::default()).into_iter().next();
+        let mut bases = vec![display(&self.project)];
+        bases.extend(folders.iter().filter(|f| !has_wildcard(f)).filter_map(|f| start(f)));
+        for word in words.iter().filter(|w| has_wildcard(w)) {
+            let text = if cfg!(windows) { word.replace('\\', "/") } else { word.clone() };
+            // What comes before the first part that varies, and the rest.
+            let at = text.split_inclusive('/').take_while(|p| !has_wildcard(p)).map(str::len).sum();
+            let (fixed, rest) = text.split_at(at);
+            let whole = fixed.starts_with(['/', '~']) || Path::new(fixed).is_absolute();
+            let from: Vec<PathBuf> = match whole {
+                true => start(fixed).into_iter().map(PathBuf::from).collect(),
+                false => bases.iter().map(|b| Path::new(b).join(fixed)).collect(),
+            };
+            for base in from {
+                let Some(all) = matching(base, rest, dots, &mut left) else { return (found, Some(word.clone())) };
+                found.extend(all.iter().map(|p| display(p)));
+            }
         }
+        (found, None)
+    }
+
+    /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
+    pub fn may_hold_credentials(&self, word: &str) -> bool {
+        has_wildcard(word) && word.split(['/', '\\']).any(|part| {
+            // `*` and `i*` could be anything. What they stand for on disk is looked up.
+            let known: String = part.chars().take_while(|c| !matches!(c, '*' | '?' | '[')).collect();
+            let tells = known.starts_with('.') || known.len() > 2;
+            let fits = |g: GlobMatcher| SENSITIVE.iter().chain(&[".env.local"]).any(|n| g.is_match(n));
+            tells && has_wildcard(part) && glob(&fold(part), true).is_ok_and(fits)
+        })
+    }
+
+    /// What the rules for reading say about the files that a command names, and the file that decides it.
+    pub fn decide_reading(&self, files: &[String]) -> (Decision, Option<String>) {
+        let about = |rules: &'_ [Rule]| rules.iter().filter(|r| r.pattern.is_some() && covers(r, "Read")).cloned().collect();
+        let (deny, ask): (Vec<Rule>, Vec<Rule>) = (about(&self.deny), about(&self.ask));
+        let (project, mut folders, mut asks) = (fold(&display(&self.project)), Folders::default(), None);
+        for file in files {
+            let texts = self.quick(&project, file, &mut folders);
+            let any = |rules: &[Rule]| rules.iter().any(|r| texts.iter().any(|t| matches_path(r, t)));
+            if any(&deny) {
+                return (Decision::Deny, Some(file.clone()));
+            }
+            if asks.is_none() && any(&ask) {
+                asks = Some(file.clone());
+            }
+        }
+        (if asks.is_some() { Decision::Ask } else { Decision::Unset }, asks)
+    }
+
+    /// Where a word of a command leads if it is a path, as text for matching: the full path, and where links lead it if
+    /// there are some. A long command has thousands of words, so this lists each folder once instead of asking the disk
+    /// about each word, and puts paths in the project together as text. `project` is the project's folder as such text.
+    fn quick(&self, project: &str, text: &str, folders: &mut Folders) -> Vec<String> {
+        let text = if cfg!(windows) { text.replace('\\', "/") } else { text.into() };
+        let bytes = text.as_bytes();
+        let mut other = None;
+        let full = match text.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/')) {
+            Some(rest) => match &self.home {
+                Some(home) => home.join(rest.trim_start_matches('/')),
+                None => return vec![],
+            },
+            // Git Bash writes C:/a as /c/a.
+            None if cfg!(windows)
+                && bytes.len() > 1
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && matches!(bytes.get(2), None | Some(b'/')) =>
+            {
+                // For PowerShell it is a folder of the project's drive.
+                other = Some(clean(&self.project.join(&text)));
+                format!("{}:/{}", &text[1..2], text[2..].trim_start_matches('/')).into()
+            }
+            None if is_network(&text) || text.contains('\0') => return vec![],
+            None => {
+                let plain = !text.starts_with('/') && !text.contains(':') && !text.split('/').any(|p| p == "..");
+                if plain {
+                    let parts: Vec<_> = text.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+                    let first = parts.first().map(|p| fold(p));
+                    // The first part alone tells it for most words: it is not there, and then nothing below it is a link.
+                    let there = |l: &HashMap<String, bool>| first.as_ref().is_some_and(|f| l.contains_key(f) || f.contains('~'));
+                    if folders.list(&self.project).is_some_and(|l| !there(l)) {
+                        let below = parts.iter().map(|p| format!("/{}", fold(p))).collect::<String>();
+                        return vec![format!("{}{below}", project.trim_end_matches('/'))];
+                    }
+                }
+                self.project.join(&text)
+            }
+        };
+        let named = clean(&full);
+        let real = folders.follow(&self.project, &named);
+        [Some(named), real, other].into_iter().flatten().map(|p| fold(&display(&p))).collect()
     }
 
     /// Whether a rule keeps this tool from some files, whichever they are.
@@ -406,16 +505,55 @@ impl Settings {
     }
 }
 
+/// Files and folders that the wildcards of one command may make the harness look at.
+const MOST_ENTRIES: usize = 100_000;
+
+fn has_wildcard(text: &str) -> bool {
+    text.contains(['*', '?', '['])
+}
+
+/// The paths below a folder that these parts, some with wildcards, stand for. `None` if there is too much to look at.
+fn matching(base: PathBuf, parts: &str, dots: bool, left: &mut usize) -> Option<Vec<PathBuf>> {
+    let mut all = vec![base];
+    let mut parts = parts.split('/').filter(|p| !p.is_empty()).peekable();
+    while let Some(part) = parts.next() {
+        if !has_wildcard(part) {
+            all.iter_mut().for_each(|p| p.push(part));
+            continue;
+        }
+        // A shell takes a wrong pattern as it is.
+        let Ok(fits) = glob(&fold(part), true) else { return Some(vec![]) };
+        let mut next = Vec::new();
+        for folder in all {
+            *left = left.checked_sub(1)?;
+            for e in std::fs::read_dir(native(&folder)).into_iter().flatten().filter_map(Result::ok) {
+                *left = left.checked_sub(1)?;
+                let name = e.file_name().to_string_lossy().into_owned();
+                let hidden = name.starts_with('.') && !dots && !part.starts_with('.');
+                let leads_on = parts.peek().is_none() || e.file_type().is_ok_and(|t| !t.is_file());
+                if !hidden && leads_on && fits.is_match(fold(&name)) {
+                    next.push(folder.join(name));
+                }
+            }
+        }
+        all = next;
+    }
+    Some(all)
+}
+
 fn has_part(path: &Path, names: &[&str]) -> bool {
     path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| names.iter().any(|n| s.eq_ignore_ascii_case(n))))
+}
+
+/// Whether a rule with a pattern is about this path, which must be folded.
+fn matches_path(r: &Rule, path: &str) -> bool {
+    r.pattern.as_ref().is_some_and(|p| p.is_match(path)) && !r.not_in.as_ref().is_some_and(|d| Path::new(path).starts_with(d))
 }
 
 fn matches_any(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
-        Subject::Paths(ps) => ps.both().map(|x| fold(&display(x))).any(|x| {
-            p.is_match(&x) && !r.not_in.as_ref().is_some_and(|d| Path::new(&x).starts_with(d))
-        }),
+        Subject::Paths(ps) => ps.both().any(|x| matches_path(r, &fold(&display(x)))),
         Subject::Command(c) => {
             let hit = |s: &str| p.is_match(fold(s));
             let all = effects::readings(c);
@@ -505,6 +643,48 @@ fn is_odd_name(name: &str) -> bool {
     let port = ["COM", "LPT"].iter().any(|p| stem.strip_prefix(p).is_some_and(digit));
     let device = port || matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$");
     device || (name.ends_with(['.', ' ']) && !matches!(name, "." | ".."))
+}
+
+/// What is in the folders that were looked at: each name, as it counts for matching, and whether it is a link. `None` for
+/// a folder that can't be listed.
+#[derive(Default)]
+struct Folders(HashMap<PathBuf, Option<HashMap<String, bool>>>);
+
+impl Folders {
+    fn list(&mut self, folder: &Path) -> Option<&HashMap<String, bool>> {
+        let read = |folder: &Path| {
+            let one = |e: io::Result<std::fs::DirEntry>| {
+                let e = e?;
+                Ok((fold(&e.file_name().to_string_lossy()), e.file_type()?.is_symlink()))
+            };
+            std::fs::read_dir(folder).ok()?.map(one).collect::<io::Result<_>>().ok()
+        };
+        self.0.entry(folder.into()).or_insert_with(|| read(folder)).as_ref()
+    }
+
+    /// Where links lead a full path. `None` if there are none in it, or if that can't be found out.
+    fn follow(&mut self, project: &Path, plain: &Path) -> Option<PathBuf> {
+        let slow = || follow(plain).ok();
+        // The project's own path has no links.
+        let (mut at, rest) = match plain.strip_prefix(project) {
+            Ok(rest) => (project.to_path_buf(), rest),
+            Err(_) => (PathBuf::new(), plain),
+        };
+        for c in rest.components() {
+            if let Component::Normal(name) = c {
+                let name = fold(&name.to_string_lossy());
+                match self.list(&at).map(|l| l.get(&name).copied()) {
+                    // A short name such as PROGRA~1 is in no list.
+                    None | Some(Some(true)) => return slow(),
+                    Some(None) if name.contains('~') => return slow(),
+                    Some(None) => return None,
+                    Some(Some(false)) => {}
+                }
+            }
+            at.push(c);
+        }
+        None
+    }
 }
 
 /// The real path of a file that may not exist yet, and its full path as the text named it. Paths on other computers are

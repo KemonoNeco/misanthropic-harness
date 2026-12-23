@@ -701,3 +701,203 @@ async fn null_stands_for_an_argument_that_is_not_given() {
     let e = r.call("Grep", json!({"pattern": null})).await.unwrap_err();
     assert!(e.message.contains("missing field `pattern`"), "{}", e.message);
 }
+
+#[tokio::test]
+async fn grep_can_show_only_the_matches() {
+    let mut r = Rig::new();
+    r.put("a.rs", "x id=1 id=22\nnone\nid=3\n");
+    let c = json!({"pattern": "id=\\d+", "output_mode": "content", "-o": true, "-C": 1});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "a.rs:1:id=1\na.rs:1:id=22\na.rs:3:id=3\n");
+    r.put("b.txt", "one\ntwo\nthree\n");
+    let c = json!({"pattern": "o\\nthr", "path": "b.txt", "output_mode": "content", "-o": true, "multiline": true});
+    assert_eq!(search(&mut r, "Grep", c).await.text, "b.txt:2:o\nb.txt:3:thr\n");
+}
+
+/// A PDF with a line of text on each page.
+fn pdf(pages: usize) -> Vec<u8> {
+    let kids: String = (0..pages).map(|i| format!("{} 0 R ", 4 + 2 * i)).collect();
+    let mut parts = vec![
+        "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+        format!("<</Type/Pages/Kids[{kids}]/Count {pages}/MediaBox[0 0 300 300]>>"),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>".into(),
+    ];
+    for i in 1..=pages {
+        let text = format!("BT /F1 12 Tf 20 200 Td (Words of page {i}.) Tj ET");
+        parts.push(format!("<</Type/Page/Parent 2 0 R/Contents {} 0 R/Resources<</Font<</F1 3 0 R>>>>>>", 3 + 2 * i));
+        parts.push(format!("<</Length {}>>stream\n{text}\nendstream", text.len()));
+    }
+    let (mut all, mut places) = (String::from("%PDF-1.4\n"), vec![]);
+    for (i, p) in parts.iter().enumerate() {
+        places.push(all.len());
+        all += &format!("{} 0 obj\n{p}\nendobj\n", i + 1);
+    }
+    let start = all.len();
+    all += &format!("xref\n0 {}\n0000000000 65535 f \n", parts.len() + 1);
+    places.iter().for_each(|p| all += &format!("{p:010} 00000 n \n"));
+    all += &format!("trailer<</Size {}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n", parts.len() + 1);
+    all.into_bytes()
+}
+
+#[tokio::test]
+async fn read_shows_the_text_of_a_pdf_by_pages() {
+    let mut r = Rig::new();
+    std::fs::write(r.root.join("a.pdf"), pdf(2)).unwrap();
+    std::fs::write(r.root.join("long.pdf"), pdf(12)).unwrap();
+    std::fs::write(r.root.join("bad.pdf"), "%PDF-1.4\nnothing").unwrap();
+    r.put("a.txt", "x");
+    let mut read = async |file: &str, pages: Option<&str>| {
+        match r.call("Read", json!({"file_path": file, "pages": pages})).await {
+            Ok(o) => (o.error, o.text),
+            Err(e) => (true, e.message),
+        }
+    };
+    let (error, text) = read("a.pdf", None).await;
+    assert!(!error && text.contains("[Page 1 of 2]") && text.contains("Words of page 2."), "{text}");
+    let (error, text) = read("long.pdf", Some("3-4")).await;
+    assert!(!error && text.contains("page 3.") && text.contains("page 4.") && !text.contains("page 5."), "{text}");
+    for (file, pages, says) in [
+        ("long.pdf", None, "12 pages"), ("long.pdf", Some("13"), "only 12"), ("long.pdf", Some("1-21"), "at most 20"),
+        ("long.pdf", Some("4-3"), "range"), ("a.txt", Some("1"), "only for PDF"), ("bad.pdf", None, "can't be read"),
+    ] {
+        let (error, text) = read(file, pages).await;
+        assert!(error && text.contains(says), "{file} {pages:?}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn read_gives_more_at_once_when_asked_to() {
+    let mut r = Rig::new();
+    r.put("a.txt", &"line\n".repeat(3000));
+    let all = r.call("Read", json!({"file_path": "a.txt", "allow_large": true})).await.unwrap().text;
+    assert!(all.contains("3000\tline") && !all.contains("More lines"));
+    r.put("a.txt", &"a longer line\n".repeat(100_000));
+    let all = r.call("Read", json!({"file_path": "a.txt", "allow_large": true})).await.unwrap().text;
+    assert!(all.len() < 510_000 && all.contains("More lines follow"), "{}", all.len());
+}
+
+#[tokio::test]
+async fn a_pdf_that_draws_itself_does_not_end_the_program() {
+    let mut r = Rig::new();
+    let text = String::from_utf8(pdf(1)).unwrap();
+    // The page draws a part that draws itself, and has a parent that is its own. The library finds the objects again
+    // without the table of places.
+    let form = "<</Type/XObject/Subtype/Form/BBox[0 0 9 9]/Length 5>>stream\n/F Do\nendstream";
+    let own = text.replace("/Resources<<", "/Resources<</XObject<</F 9 0 R>>").replace("BT /F1", "/F Do BT /F1");
+    let old = own.find("<</Length ").unwrap();
+    let len = own[own.find("stream\n").unwrap() + 7..own.find("\nendstream").unwrap()].len();
+    let end = old + own[old..].find(">>").unwrap();
+    let own = format!("{}<</Length {len}{}", &own[..old], &own[end..]);
+    let own = own.replacen("xref\n0 6\n", &format!("9 0 obj\n{form}\nendobj\nxref\n0 6\n"), 1);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&own)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+    let long = text.replace("/Count 1/MediaBox[0 0 300 300]", "/Count 1/Parent 2 0 R");
+    std::fs::write(r.root.join("b.pdf"), rebuilt(&long)).unwrap();
+    let out = r.call("Read", json!({"file_path": "b.pdf"})).await.unwrap().text;
+    assert!(out.contains("could not be read"), "{out}");
+}
+
+/// The same PDF with a right table of where its objects are.
+fn rebuilt(text: &str) -> String {
+    let body = &text[..text.rfind("xref\n0 ").unwrap()];
+    let place = |n: usize| body.find(&format!("\n{n} 0 obj")).map(|at| at + 1);
+    let row = |n| place(n).map_or("0000000000 65535 f \n".into(), |at| format!("{at:010} 00000 n \n"));
+    let rows: String = (0..10).map(row).collect();
+    format!("{body}xref\n0 10\n{rows}trailer<</Size 10/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n", body.len())
+}
+
+fn packed(data: &[u8]) -> Vec<u8> {
+    let mut to = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::best());
+    std::io::Write::write_all(&mut to, data).unwrap();
+    to.finish().unwrap()
+}
+
+/// A PDF whose only page shows these streams, each with what its dictionary says about it.
+fn pdf_of(contents: &str, streams: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut all = b"%PDF-1.4\n".to_vec();
+    let mut places = vec![];
+    let page = format!("<</Type/Page/Parent 2 0 R/Contents {contents}/Resources<</Font<</F1 3 0 R>>>>>>");
+    for text in [
+        "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[4 0 R]/Count 1/MediaBox[0 0 300 300]>>",
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", &page,
+    ] {
+        places.push(all.len());
+        all.extend(format!("{} 0 obj\n{text}\nendobj\n", places.len()).bytes());
+    }
+    for (says, data) in streams {
+        places.push(all.len());
+        all.extend(format!("{} 0 obj\n<<{says}/Length {}>>stream\n", places.len(), data.len()).bytes());
+        all.extend(data);
+        all.extend(b"\nendstream\nendobj\n");
+    }
+    let start = all.len();
+    let rows: String = places.iter().map(|p| format!("{p:010} 00000 n \n")).collect();
+    let size = places.len() + 1;
+    all.extend(format!("xref\n0 {size}\n0000000000 65535 f \n{rows}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").bytes());
+    all
+}
+
+#[tokio::test]
+async fn a_small_pdf_that_unpacks_to_a_huge_one_is_not_read() {
+    let mut r = Rig::new();
+    let words = b"BT /F1 12 Tf 20 200 Td (Packed words.) Tj ET";
+    let bomb = packed(&vec![b' '; 120_000_000]);
+    let megabyte = packed(&vec![b' '; 1_000_000]);
+    let hex = |d: &[u8]| {
+        // ASCII85 of whole groups, which is enough here.
+        let mut d = d.to_vec();
+        d.resize(d.len().next_multiple_of(4), 0);
+        let group = |g: &[u8]| {
+            let n = u32::from_be_bytes(g.try_into().unwrap());
+            (0..5).rev().map(|i| b'!' + (n / 85u32.pow(i) % 85) as u8).collect::<Vec<_>>()
+        };
+        let mut all: Vec<u8> = d.chunks(4).flat_map(group).collect();
+        all.extend(b"~>");
+        all
+    };
+    let mut read = async |file: Vec<u8>| {
+        std::fs::write(r.root.join("a.pdf"), file).unwrap();
+        r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap()
+    };
+    for (says, data) in [
+        ("/Filter/FlateDecode", packed(words)), ("/Filter[/FlateDecode/FlateDecode]", packed(&packed(words))),
+        ("/Filter[/ASCII85Decode /FlateDecode]", hex(&packed(words))),
+    ] {
+        let out = read(pdf_of("5 0 R", &[(says, data)])).await;
+        assert!(!out.error && out.text.contains("Packed words."), "{says}: {}", out.text);
+    }
+    for (says, data) in [
+        ("/Filter/FlateDecode", bomb.clone()), ("/F#69lter/Fl#61teDecode", bomb.clone()),
+        ("/Filter[/FlateDecode %]\n/FlateDecode]", packed(&bomb)), ("/Filter[/ASCII85Decode/FlateDecode]", hex(&bomb)),
+        ("/Type/ObjStm/N 1/First 4/Filter/FlateDecode", bomb.clone()), ("/Type/XRef/W[0 0 0]/Size 9", vec![]),
+        ("/Type/XRef/W[1 99999999999 1]/Size 9", vec![]),
+        ("/Filter[/FlateDecode/FlateDecode/FlateDecode/FlateDecode/FlateDecode]", packed(words)),
+    ] {
+        let out = read(pdf_of("5 0 R", &[(says, data)])).await;
+        assert!(out.error && out.text.contains("too much"), "{says}: {}", out.text);
+    }
+    // One that is small enough by itself, shown many times.
+    let often = format!("[{}]", "5 0 R ".repeat(1000));
+    let out = read(pdf_of(&often, &[("/Filter/FlateDecode", megabyte)])).await;
+    assert!(out.text.contains("could not be read"), "{}", out.text);
+    let out = read(pdf_of("5 0 R", &[("/Type/ObjStm/Encrypt 9 0 R", vec![])])).await;
+    assert!(out.error && out.text.contains("encrypted"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_folder_that_ignores_itself_is_searched_when_it_is_named() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".gitignore", "*.log\n");
+    r.put(".venv/.gitignore", "*\n");
+    r.put(".venv/lib/a.py", "def here");
+    r.put("src/b.py", "def here");
+    r.put("src/b.log", "def here");
+    let grep = |path: Option<&str>| json!({"pattern": "def here", "path": path});
+    assert_eq!(search(&mut r, "Grep", grep(None)).await.text, "src/b.py\n");
+    assert_eq!(search(&mut r, "Grep", grep(Some("src"))).await.text, "src/b.py\n");
+    for path in [".venv", ".venv/lib"] {
+        assert_eq!(search(&mut r, "Grep", grep(Some(path))).await.text, ".venv/lib/a.py\n");
+        assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.py", "path": path})).await.text, ".venv/lib/a.py\n");
+    }
+}

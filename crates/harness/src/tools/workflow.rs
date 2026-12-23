@@ -182,6 +182,11 @@ struct WorkflowArgs {
     script: Option<String>,
     script_path: Option<String>,
     args: Option<Value>,
+    // Claude Code ignores these two as well: the script says them itself.
+    #[serde(default, rename = "title")]
+    _title: serde::de::IgnoredAny,
+    #[serde(default, rename = "description")]
+    _description: serde::de::IgnoredAny,
 }
 
 impl WorkflowArgs {
