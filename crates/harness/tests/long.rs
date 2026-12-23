@@ -419,7 +419,11 @@ async fn pings(parts: Vec<String>, gap: Duration) -> String {
 }
 
 async fn reply_of(url: String, stall: Duration) -> Result<Reply, ModelError> {
-    let model = Http::new(Api::ChatCompletions, &url, "m").stall(stall);
+    reply_by(Api::ChatCompletions, url, stall).await
+}
+
+async fn reply_by(api: Api, url: String, stall: Duration) -> Result<Reply, ModelError> {
+    let model = Http::new(api, &url, "m").stall(stall);
     let messages = [Message::User("hi".into())];
     let request = Request { system: "", tools: &[], messages: &messages, max_output: None };
     let reply = tokio::time::timeout(Duration::from_secs(20), model.reply(request, &mut |_: &str| {})).await;
@@ -532,4 +536,25 @@ async fn unread_results_leave_room_for_what_came_before_them() {
     s.say("read it").await.unwrap();
     let asked = format!("{:?}", model.sent.lock().unwrap()[2]);
     assert!(asked.contains("Sum up") && asked.len() < 30_000, "{}", asked.len());
+}
+
+#[tokio::test]
+async fn a_reply_is_not_stalled_while_the_model_reasons_out_of_sight() {
+    let event = |v: Value| format!("data: {v}\n\n");
+    let text = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First."}]});
+    let begun = event(json!({"type": "response.output_text.delta", "delta": "First."}))
+        + &event(json!({"type": "response.output_item.done", "item": text}));
+    let thinks = event(json!({"type": "response.output_item.added", "item": {"type": "reasoning", "summary": []}}));
+    let thought = event(json!({"type": "response.output_item.done", "item": {"type": "reasoning", "summary": []}}));
+    let end = event(json!({"type": "response.completed", "response": {"status": "completed"}}));
+    // For much longer than the limit, only signs of life come.
+    let mut parts = vec![begun.clone() + &thinks];
+    parts.extend(vec![": keep-alive\n\n".to_string(); 15]);
+    parts.push(thought.clone() + &end);
+    let url = pings(parts, Duration::from_millis(100)).await;
+    assert_eq!(reply_by(Api::Responses, url, Duration::from_millis(700)).await.unwrap().text, "First.");
+    // Once that is over, they count for nothing again.
+    let url = pings(vec![begun + &thinks + &thought], Duration::ZERO).await;
+    let e = reply_by(Api::Responses, url, Duration::from_millis(200)).await.unwrap_err();
+    assert!(e.message.contains("stopped coming"), "{e}");
 }
