@@ -941,9 +941,261 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
     })
 }
 
+/// Programs that run nothing that they are given as words or input, so that no text there can make a commit.
+const COMMIT_NOTHING: &[&str] = &[
+    "basename", "cat", "cd", "cut", "date", "dirname", "echo", "grep", "head", "ls", "pwd", "tail", "tr", "true", "uniq", "wc",
+    "whoami",
+];
+
+/// Whether a command of these words surely makes no commit. Only the plain names count, without a path or `X=1` before.
+fn commits_none(words: &[String]) -> bool {
+    let word = |i: usize| words.get(i).map_or("", String::as_str);
+    match word(0) {
+        "gh" => matches!(word(1), "pr" | "issue" | "release")
+            && matches!(word(2), "create" | "comment" | "edit" | "review" | "list" | "view" | "status" | "close"),
+        // Some options of these name a program to run, and so does an address with `::`.
+        "git" => matches!(word(1), "add" | "branch" | "checkout" | "diff" | "fetch" | "log" | "push" | "remote" | "rev-parse"
+            | "show" | "status" | "switch")
+            && !words[2..].iter().any(|w| {
+                w.contains('$') || w.contains("::") || ["--ex", "--rec", "--upl"].iter().any(|o| w.starts_with(o))
+            }),
+        name => COMMIT_NOTHING.contains(&name),
+    }
+}
+
+/// Reads commands in the small part of the language of the shells that is understood completely here, up to the end of the
+/// text or, inside `$(`, up to its `)`. `None` for anything else, and for a command that might commit. What it accepts,
+/// PowerShell reads with the same quotes, or not at all: it runs nothing from a text with `<<` in its code.
+fn plainly_harmless(mut rest: &str, nested: u32) -> Option<&str> {
+    let (mut words, mut word): (Vec<String>, Option<String>) = Default::default();
+    // Whether the word at hand is the one that a redirection names, which is no argument.
+    let mut file = false;
+    // Here-documents that begin on the next line: their end, whether tabs may stand before it, and whether the name is
+    // quoted.
+    let mut heres: Vec<(&str, bool, bool)> = Vec::new();
+    // Whether the character before is a plain letter or digit, which is never the case after a quote.
+    let mut plain_before = false;
+    // What ends a command: `words` holds it.
+    let done = |words: &mut Vec<String>| {
+        let fine = words.is_empty() || commits_none(words);
+        words.clear();
+        fine.then_some(())
+    };
+    let take = |words: &mut Vec<String>, word: &mut Option<String>, file: &mut bool| {
+        if let Some(w) = word.take() {
+            if !std::mem::take(file) {
+                words.push(w);
+            }
+        }
+    };
+    loop {
+        let mut chars = rest.chars();
+        let Some(c) = chars.next() else {
+            take(&mut words, &mut word, &mut file);
+            done(&mut words)?;
+            return (nested == 0 && heres.is_empty() && !file).then_some("");
+        };
+        let after = chars.as_str();
+        let letter_before = std::mem::take(&mut plain_before);
+        match c {
+            ' ' | '\t' => take(&mut words, &mut word, &mut file),
+            '\'' => {
+                let (inner, after) = after.split_once('\'')?;
+                // `@'` begins a text of its own kind in PowerShell.
+                if !heres.is_empty() || word.as_deref().is_some_and(|w| w.ends_with('@')) {
+                    return None;
+                }
+                word.get_or_insert_default().push_str(inner);
+                rest = after;
+                continue;
+            }
+            '"' => {
+                if !heres.is_empty() || word.as_deref().is_some_and(|w| w.ends_with('@')) {
+                    return None;
+                }
+                let w = word.get_or_insert_default();
+                let mut inner = after;
+                rest = loop {
+                    let at = inner.find(['"', '$', '`', '\\'])?;
+                    w.push_str(&inner[..at]);
+                    let found = &inner[at..];
+                    if let Some(after) = found.strip_prefix('"') {
+                        break after;
+                    } else if let Some(sub) = found.strip_prefix("$(") {
+                        w.push('$');
+                        inner = substitution(sub, nested)?;
+                    } else if found.starts_with('$') && !found[1..].starts_with(['{', '[']) {
+                        w.push('$');
+                        inner = &found[1..];
+                    } else {
+                        return None;
+                    }
+                };
+                continue;
+            }
+            '$' if after.starts_with('(') => {
+                if !heres.is_empty() {
+                    return None;
+                }
+                word.get_or_insert_default().push('$');
+                rest = substitution(&after[1..], nested)?;
+                continue;
+            }
+            '$' if !after.starts_with(['{', '[', '\'', '"']) => word.get_or_insert_default().push('$'),
+            ')' if nested > 0 && heres.is_empty() => {
+                take(&mut words, &mut word, &mut file);
+                done(&mut words)?;
+                return (!file).then_some(after);
+            }
+            '\n' => {
+                take(&mut words, &mut word, &mut file);
+                done(&mut words)?;
+                if file {
+                    return None;
+                }
+                rest = after;
+                for (name, tabs, quoted) in std::mem::take(&mut heres) {
+                    loop {
+                        // A here-document without its end line is not understood.
+                        if rest.is_empty() {
+                            return None;
+                        }
+                        let (line, more) = rest.split_once('\n').unwrap_or((rest, ""));
+                        rest = more;
+                        let line = if tabs { line.trim_start_matches('\t') } else { line };
+                        if line == name {
+                            break;
+                        }
+                        // Bash may also end it at a line that only begins so, as in `EOF)`.
+                        if line.trim_start().starts_with(name) && line.trim_start()[name.len()..].trim_start().starts_with(')') {
+                            return None;
+                        }
+                        if !quoted && line.contains(['$', '`', '\\']) {
+                            return None;
+                        }
+                    }
+                }
+                continue;
+            }
+            ';' | '|' | '&' => {
+                take(&mut words, &mut word, &mut file);
+                done(&mut words)?;
+                if file {
+                    return None;
+                }
+            }
+            '<' | '>' => {
+                // The number in `2>x` is no argument either.
+                file |= word.as_deref().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit()));
+                take(&mut words, &mut word, &mut file);
+                if file {
+                    return None;
+                }
+                if let Some(here) = after.strip_prefix('<').filter(|h| c == '<' && !h.starts_with('<')) {
+                    let tabs = here.starts_with('-');
+                    let here = here.strip_prefix('-').unwrap_or(here).trim_start_matches([' ', '\t']);
+                    let quote = here.chars().next().filter(|q| matches!(q, '\'' | '"'));
+                    let here = &here[usize::from(quote.is_some())..];
+                    let end = here.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')).unwrap_or(here.len());
+                    let (name, more) = here.split_at(end);
+                    let more = match quote {
+                        Some(q) => more.strip_prefix(q)?,
+                        None => more,
+                    };
+                    if name.is_empty() || !(more.is_empty() || more.starts_with([' ', '\t', '\n', ';', '|', '&', '>'])) {
+                        return None;
+                    }
+                    heres.push((name, tabs, quote.is_some()));
+                    rest = more;
+                    continue;
+                }
+                // `<<<`, `>>` and `2>&1`. What follows is a word like any other, but `<(` and `>(` run commands.
+                let after = after.trim_start_matches(['<', '>']);
+                let after = after.strip_prefix('&').unwrap_or(after);
+                if after.starts_with(['(', '#']) {
+                    return None;
+                }
+                // What a redirection names is no program.
+                if words.is_empty() {
+                    return None;
+                }
+                file = true;
+                rest = after.trim_start_matches([' ', '\t']);
+                continue;
+            }
+            // A comment in one of the shells and not in the other.
+            '#' if !letter_before => return None,
+            '\\' | '`' | '(' | ')' | '{' | '}' => return None,
+            c if !c.is_ascii_graphic() => return None,
+            c => {
+                word.get_or_insert_default().push(c);
+                plain_before = c.is_ascii_alphanumeric();
+            }
+        }
+        rest = after;
+    }
+}
+
+/// The same for what follows a `$(`. Arithmetic is not read.
+fn substitution(rest: &str, nested: u32) -> Option<&str> {
+    let after = (nested < 8 && !rest.starts_with('(')).then(|| plainly_harmless(rest, nested + 1)).flatten()?;
+    // The outermost one covers those inside it.
+    let end = rest.len() - after.len() - 1;
+    let agrees = |comments| old_bash_end(rest, comments).is_some_and(|at| at.is_none_or(|at| at == end));
+    (nested > 0 || agrees(false) && agrees(true)).then_some(after)
+}
+
+/// Where the Bash 3.2 of macOS ends a `$(`: it counts quotes and brackets and knows no here-documents, so a text in one
+/// can end it early, and what follows would run. `Some(None)` if it finds no end, so that nothing runs. Versions differ
+/// in whether a comment is left out. `None` for what is not known here.
+fn old_bash_end(text: &str, comments: bool) -> Option<Option<usize>> {
+    let mut open = vec![')'];
+    let mut chars = text.char_indices().peekable();
+    let mut before = ' ';
+    while let Some((at, c)) = chars.next() {
+        let Some(&end) = open.last() else { break };
+        let next = chars.peek().map(|(_, c)| *c);
+        if end == '\'' {
+            if c == end {
+                open.pop();
+            }
+        } else if c == '\\' {
+            chars.next();
+        } else if c == end {
+            open.pop();
+            if open.is_empty() {
+                return Some(Some(at));
+            }
+        } else if c == '$'
+            && (end != '`' && matches!(next, Some('{' | '[')) || end == ')' && matches!(next, Some('\'' | '"')))
+        {
+            return None;
+        } else if c == '$' && end == '"' && next == Some('(') {
+            chars.next();
+            open.push(')');
+        } else if c == '`' && end != '`' || end == ')' && matches!(c, '\'' | '"') {
+            open.push(c);
+        } else if end == ')' && c == '(' {
+            open.push(')');
+        } else if end == ')' && c == '#' && comments && (before.is_whitespace() || ";|&(".contains(before)) {
+            while chars.next_if(|(_, c)| *c != '\n').is_some() {}
+        }
+        before = c;
+    }
+    Some(None)
+}
+
+/// Whether there is surely no commit in a text, where `makes_commit` may think so: a quote inside `$(` does not end the
+/// quote around it, and what follows its `)` is not run.
+fn surely_no_commit(text: &str) -> bool {
+    // Quotes for PowerShell only, its `--%`, and line breaks of Windows are left alone.
+    let odd = |c: char| matches!(c, '\r' | '\0' | '\u{2018}'..='\u{201f}');
+    !text.contains(odd) && !text.contains("--%") && plainly_harmless(text, 0).is_some()
+}
+
 pub fn of_command(text: &str) -> Vec<XEffect> {
     let mut found = Vec::new();
-    if ['\\', '`'].iter().any(|escape| makes_commit(text, *escape, 0)) {
+    if ['\\', '`'].iter().any(|escape| makes_commit(text, *escape, 0)) && !surely_no_commit(text) {
         found.push(XEffect::GitCommit);
     }
     if ['\\', '`'].iter().any(|escape| skips_in_group(text, *escape, 0)) {
