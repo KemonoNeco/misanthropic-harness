@@ -339,3 +339,35 @@ async fn a_summary_gets_whole_what_the_model_has_not_read() {
     assert!(all.contains("the animal is the heron"), "cut from what was not read");
     assert!(!all.contains("the animal is the otter"), "what was read can be cut");
 }
+
+/// A file of about 18,000 bytes.
+fn long_file(dir: &tempfile::TempDir) -> String {
+    let path = dir.path().join("long.txt");
+    std::fs::write(&path, "filler words here\n".repeat(840)).unwrap();
+    path.display().to_string()
+}
+
+#[tokio::test]
+async fn a_rejected_request_marks_what_was_cut_unread() {
+    let model = Arc::new(Fake::default());
+    let mut s = set(model.clone(), |c| c.options = Options { events: c.options.events.take(), ..no_retries() }).await;
+    let read = calls(&[("Read", json!({ "file_path": long_file(&s.dir) }))]);
+    let no = Err(ModelError::new(ErrorKind::Rejected, "maximum context length exceeded"));
+    model.replies.lock().unwrap().extend([read, no, says("short"), says("done")]);
+    s.say("read it").await.unwrap();
+    let asked = format!("{:?}", model.sent.lock().unwrap()[2]);
+    assert!(asked.contains("cut before the agent read it"), "{asked}");
+}
+
+#[tokio::test]
+async fn unread_results_leave_room_for_what_came_before_them() {
+    let model = Arc::new(Fake::default());
+    let mut s = set(model.clone(), |c| c.options.compact_at = Some(10_000)).await;
+    let read = calls(&[("Read", json!({ "file_path": long_file(&s.dir) }))]);
+    let much = says(&"a long answer ".repeat(1_700));
+    model.replies.lock().unwrap().extend([much, read, says("short"), says("done")]);
+    s.say("talk").await.unwrap();
+    s.say("read it").await.unwrap();
+    let asked = format!("{:?}", model.sent.lock().unwrap()[2]);
+    assert!(asked.contains("Sum up") && asked.len() < 30_000, "{}", asked.len());
+}

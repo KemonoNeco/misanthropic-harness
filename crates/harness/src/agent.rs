@@ -1009,15 +1009,22 @@ impl Agent {
         // On a copy, since the turn may be dropped before the summary is there.
         let mut talk = self.messages[..old].to_vec();
         let over = size > limit.saturating_add(limit / 10);
+        let cuts = rejected.is_some() || over;
         match talk.split_last_mut() {
             // No reply followed these results, so they have not been read. What is cut from them now is never seen.
-            Some((unread @ Message::Results(_), older)) if rejected.is_none() && over => {
+            Some((unread @ Message::Results(_), older)) if cuts => {
                 compact::lighten(older, true);
-                // Two thirds of the limit, which leaves a third for the rest of the request and the summary.
-                let room = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN) / 3 * 2;
+                let most = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN);
+                let before = older.iter().map(whole_bytes).sum();
+                // At most two thirds of the limit, and a sixth stays for the instructions and the summary. A service
+                // that rejected the request holds less than was thought.
+                let room = match rejected {
+                    Some(_) => 0,
+                    None => (most / 6 * 5).saturating_sub(before).min(most / 3 * 2),
+                };
                 compact::fit(std::slice::from_mut(unread), room);
             }
-            _ => compact::lighten(&mut talk, rejected.is_some() || over),
+            _ => compact::lighten(&mut talk, cuts),
         }
         let gist = match self.summary(talk).await {
             Some(summary) => Gist::Summary(summary),
