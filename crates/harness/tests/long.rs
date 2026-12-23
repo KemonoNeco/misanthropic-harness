@@ -328,6 +328,77 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     assert!(main.last().matches("PRECIOUS").count() >= 300);
 }
 
+#[tokio::test]
+async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
+    let store = tempfile::tempdir().unwrap();
+    let asked = AtomicU32::new(0);
+    let filler = "filler text. ".repeat(60);
+    let summary = format!("{filler}\nDECIDED: use sqlite, never postgres\n{filler}");
+    let model = Does::new(move |r, _| match last_of(r) {
+        t if t.starts_with("Sum up") => match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => says(&summary),
+            _ => Err(ModelError::new(ErrorKind::Service, "busy")),
+        },
+        _ => says(&"long ".repeat(1_500)),
+    });
+    let mut s = set(model.clone(), |c| {
+        c.options = Options { compact_at: Some(4_000), events: c.options.events.take(), ..no_retries() };
+        c.store = Some(Store::open(store.path()).unwrap());
+    })
+    .await;
+    let holds_it = |sent: &str| {
+        assert!(sent.contains("never postgres") && sent.contains("earlier summary"), "{sent}");
+        assert_eq!(sent.matches("was summed up").count(), 1, "nothing is nested: {sent}");
+    };
+    for i in 0..9 {
+        s.say(&format!("turn {i}")).await.unwrap();
+        if model.last().contains("No summary could be made") {
+            holds_it(&model.last());
+        }
+    }
+    let notes = s.events.lock().unwrap().iter().filter(|e| **e == Event::Compacted { summary: false }).count();
+    assert!(notes >= 2, "{notes}");
+    holds_it(&model.last());
+
+    let Set { agent, dir, .. } = s;
+    drop(agent);
+    let saved = Store::open(store.path()).unwrap();
+    let mut c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    c.skills.clear();
+    c.options = Options { compact_at: Some(4_000), ..no_retries() };
+    c.resume = Some(saved.list(&Which::default()).unwrap()[0].id.clone());
+    c.store = Some(saved);
+    let mut agent = session::start(c).await.unwrap();
+    for i in 9..13 {
+        agent.say(&format!("turn {i}"), &mut |_| {}).await.unwrap();
+        holds_it(&model.last());
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_summary_that_is_carried_along_is_cut_for_a_small_model() {
+    let asked = AtomicU32::new(0);
+    let summary = format!("START of the summary\n{}", "filler text. ".repeat(3_000));
+    let model = Does::new(move |r, _| match last_of(r) {
+        t if t.starts_with("Sum up") => match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => says(&summary),
+            _ => Err(ModelError::new(ErrorKind::Service, "busy")),
+        },
+        _ => says(&"long ".repeat(1_500)),
+    });
+    let mut s = set(model.clone(), |c| {
+        c.options = Options { compact_at: Some(4_000), events: c.options.events.take(), ..no_retries() };
+    })
+    .await;
+    for i in 0..7 {
+        s.say(&format!("turn {i}")).await.unwrap();
+    }
+    let sent = model.last();
+    assert!(sent.contains("No summary could be made") && sent.contains("START of the summary"), "{sent}");
+    assert!(sent.len() < 25_000, "{}", sent.len());
+}
+
+
 
 /// A model that can't see pictures, as llama-server says it.
 fn blind(r: &Request) -> Result<Reply, ModelError> {
