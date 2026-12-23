@@ -1,7 +1,8 @@
 //! Decides whether a tool call runs, and keeps the history that the rule check works from.
 //!
-//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the project go ahead; then a reviewer, or the
-//! user when no reviewer is set. The proven rule check in `misan-gate` has the last word on every call.
+//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the
+//! project go ahead; then a reviewer, or the user when no reviewer is set. The proven rule check in `misan-gate` has the
+//! last word on every call.
 //!
 //! What this file fills in is not proven. It reports the files, limits and visible effects of a call, keys and passwords
 //! of a known form, and web addresses that came from a tool's output. It can't tell that a call carries other private
@@ -533,25 +534,36 @@ impl Cleared {
             Access::Shell(c) => names_outside(c),
             _ => false,
         };
+        // By name, which no plugin's tool can take. A tool says itself what kind it is.
+        let asks = self.tool.spec().name == "AskUserQuestion";
         let mut output = self.tool.run(self.job).await;
         if outside {
             output.text = format!("This holds text from outside, not from the user:\n{}", output.text);
         }
-        Finished { kind, output, took: start.elapsed() }
+        output.user_said = output.user_said.filter(|_| asks);
+        Finished { kind, output, seen: true, took: start.elapsed() }
     }
 }
 
 pub struct Finished {
     kind: XTool,
     output: Output,
+    /// The model gets the output.
+    seen: bool,
     pub took: Duration,
 }
 
 impl Finished {
-    /// For a call whose output only another tool gets: the model knows neither the files nor the schemas in it.
+    /// What the call gave, and whether that is an error.
+    pub(crate) fn gave(&self) -> (String, bool) {
+        (self.output.text.clone(), self.output.error)
+    }
+
+    /// For a call whose output only another tool gets: the model knows no file, schema or skill that is in it.
     pub(crate) fn unseen(mut self) -> Finished {
         self.output.read.clear();
         self.output.loaded.clear();
+        self.seen = false;
         self
     }
 }
@@ -900,6 +912,8 @@ impl Guard {
         } else if look.opens {
             effects.push(XEffect::OpenSensitiveFolder);
         }
+        // A yes that was not spent, because the turn or an inner call was dropped after it, does not count.
+        self.spend(number, &[&effects[..], &[XEffect::RetryDeclined]].concat());
         let by_plugin = match decision {
             Decision::Deny => None,
             _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
@@ -1315,7 +1329,8 @@ impl Guard {
             self.monitor.record(XFact::Loaded { tool: *tool });
             self.loaded.insert(name.clone());
         }
-        if !done.output.error {
+        // This is what says that the model has a skill, so it has to have seen it.
+        if !done.output.error && done.seen {
             self.monitor.record(XFact::Completed { tool: done.kind });
         }
         self.saw(&done.output.text);

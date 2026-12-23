@@ -4,8 +4,8 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended};
-use misan_harness::guard::Job;
-use misan_harness::model::{Message, ToolResult};
+use misan_harness::guard::{Answer, Approver, Job, Question, Why};
+use misan_harness::model::{Message, ModelError, Reply, ToolResult};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -76,8 +76,9 @@ impl Hooks for H {
     }
 }
 
-/// Makes the calls in its arguments, all at once or in order, and returns what they gave. Says that it does nothing.
-struct Many(Spec);
+/// Makes the calls in its arguments, all at once or each some time after the one before, and returns what they gave. Says
+/// that it does nothing. The second field says whether it may run beside others.
+struct Many(Spec, bool);
 
 impl Tool for Many {
     fn spec(&self) -> &Spec {
@@ -85,6 +86,9 @@ impl Tool for Many {
     }
     fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
         Ok(Access::Own.into())
+    }
+    fn parallel(&self) -> bool {
+        self.1
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let Some(caller) = job.caller() else { return Box::pin(async { Output::error("no caller") }) };
@@ -99,7 +103,15 @@ impl Tool for Many {
                 let _ = tokio::time::timeout(Duration::from_millis(ms), one(&list[0])).await;
                 return Output::ok("gave up");
             }
-            let all = futures::future::join_all(list.iter().map(one)).await;
+            let apart = input["apart"].as_u64().unwrap_or(0);
+            let later = list.iter().enumerate().map(|(i, c)| {
+                let call = one(c);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(apart * i as u64)).await;
+                    call.await
+                }
+            });
+            let all = futures::future::join_all(later).await;
             Output::ok(all.iter().map(|a| format!("[ran {} error {}] {}\n", a.ran, a.error, a.text)).collect::<String>())
         })
     }
@@ -138,7 +150,8 @@ impl Plugin for P {
     fn register(&self, to: &mut Registry) -> std::io::Result<()> {
         let spec = |n: &str| Spec::new(n, "For tests.", json!({"type": "object"}));
         to.hooks(self.0.clone());
-        to.tool(Many(spec("Many")));
+        to.tool(Many(spec("Many"), false));
+        to.tool(Many(spec("Beside"), true));
         to.tool(Slow(spec("Slow"), self.0.log.clone(), false));
         to.tool(Slow(spec("Side"), self.0.log.clone(), true));
         Ok(())
@@ -405,4 +418,165 @@ async fn an_inner_call_that_nobody_waits_for_is_stopped() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let log = s.hooks.log();
     assert!(log.contains(&"start".into()) && !log.contains(&"end".into()), "{log:?}");
+}
+
+// Questions that are open while tools make calls
+
+/// Notes each question. Answers after a while, or never.
+#[derive(Default)]
+struct Waits {
+    after: Option<Duration>,
+    asked: Mutex<Vec<Question>>,
+    /// How many questions were taken back before an answer.
+    taken_back: Arc<Mutex<usize>>,
+}
+
+/// Counts a question that is dropped before it was answered.
+struct Open(Arc<Mutex<usize>>, bool);
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        if !self.1 {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+}
+
+impl Approver for Waits {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.asked.lock().unwrap().push(q.clone());
+        let taken_back = self.taken_back.clone();
+        Box::pin(async move {
+            let mut open = Open(taken_back, false);
+            match self.after {
+                Some(after) => tokio::time::sleep(after).await,
+                None => std::future::pending().await,
+            }
+            open.1 = true;
+            Answer::No
+        })
+    }
+}
+
+async fn asked_of(user: Arc<Waits>, replies: Vec<Result<Reply, ModelError>>, plugin: impl Plugin + 'static) -> (Agent, Arc<Fake>) {
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Fake::default());
+    *model.replies.lock().unwrap() = replies;
+    let mut c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), user);
+    c.skills.clear();
+    c.plugins.push(Arc::new(P(H::default())));
+    c.plugins.push(Arc::new(plugin));
+    (session::start(c).await.unwrap(), model)
+}
+
+struct Nothing;
+
+impl Plugin for Nothing {
+    fn name(&self) -> &str {
+        "nothing"
+    }
+    fn register(&self, _: &mut Registry) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn results_of(model: &Fake) -> Vec<ToolResult> {
+    let sent = model.sent.lock().unwrap();
+    sent.last().unwrap().iter().flat_map(|m| if let Message::Results(r) = m { r.clone() } else { vec![] }).collect()
+}
+
+async fn in_time<T>(work: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(5), work).await.expect("it hangs")
+}
+
+#[tokio::test]
+async fn an_inner_call_that_asks_while_a_call_at_work_is_asking_does_not_hang() {
+    let user = Arc::new(Waits { after: Some(Duration::from_millis(100)), ..Waits::default() });
+    let task = ("Agent", json!({"description": "d", "prompt": "p"}));
+    let both = ("Many", json!({"calls": [task, outside("b")], "apart": 50}));
+    let replies = vec![calls(&[both]), calls(&[outside("a")]), says("sub"), says("done")];
+    let (mut agent, _) = asked_of(user.clone(), replies, Nothing).await;
+    let ended = in_time(agent.say("go", &mut |_| {})).await.unwrap();
+    assert_eq!(ended, Ended::Answer("done".into()));
+    assert_eq!(user.asked.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn an_inner_call_that_is_given_up_takes_its_question_back() {
+    let user = Arc::new(Waits::default());
+    let one = ("Many", json!({"calls": [outside("a")], "give_up": 50}));
+    let (mut agent, model) = asked_of(user.clone(), vec![calls(&[one]), says("done")], Nothing).await;
+    in_time(agent.say("go", &mut |_| {})).await.unwrap();
+    assert_eq!(results_of(&model)[0].text, "gave up");
+    assert_eq!((user.asked.lock().unwrap().len(), *user.taken_back.lock().unwrap()), (1, 1));
+}
+
+#[tokio::test]
+async fn a_call_that_ended_during_a_question_keeps_its_result_if_the_turn_is_dropped() {
+    let user = Arc::new(Waits::default());
+    let asks = ("Beside", json!({"calls": [outside("a")]}));
+    let replies = vec![calls(&[("Side", json!({})), asks]), says("done")];
+    let (mut agent, model) = asked_of(user, replies, Nothing).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), agent.say("go", &mut |_| {})).await.is_err());
+    in_time(agent.say("go on", &mut |_| {})).await.unwrap();
+    let r = results_of(&model);
+    assert!(r[0].text == "slept" && !r[0].error && r[1].error, "{r:?}");
+}
+
+/// Its work before a command never ends.
+struct Stalls;
+
+impl Hooks for Stalls {
+    fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if c.tool == "Bash" {
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+impl Plugin for Stalls {
+    fn name(&self) -> &str {
+        "stalls"
+    }
+    fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+        to.hooks(Stalls);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_yes_to_a_call_that_was_given_up_does_not_count_for_the_next_one() {
+    let user = Arc::new(Script::default());
+    user.will(Answer::Yes);
+    let push = || ("Bash", json!({"command": "git push origin main"}));
+    let one = ("Many", json!({"calls": [push()], "give_up": 100}));
+    let dir = tempfile::tempdir().unwrap();
+    let model = Arc::new(Fake::default());
+    *model.replies.lock().unwrap() = vec![calls(&[one]), calls(&[push()]), says("done")];
+    let mut c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), user.clone());
+    c.skills.clear();
+    c.plugins.push(Arc::new(P(H::default())));
+    c.plugins.push(Arc::new(Stalls));
+    in_time(session::start(c).await.unwrap().say("go", &mut |_| {})).await.unwrap();
+    let asked = user.asked.lock().unwrap();
+    assert_eq!(asked.len(), 2);
+    assert!(matches!(asked[1].why, Why::NeedsYes), "{:?}", asked[1].why);
+}
+
+#[tokio::test]
+async fn a_skill_that_only_a_tool_read_does_not_count_as_loaded() {
+    let load = ("ToolSearch", json!({"query": "select:Workflow"}));
+    let skill = many(&[("Skill", json!({"skill": "workflow-authoring"}))]);
+    let script = "export const meta = {name: 'test-run', description: 'A test'}\nreturn 1";
+    let run = ("Workflow", json!({"script": script}));
+    let replies = vec![calls(&[load]), calls(&[skill]), calls(&[run]), says("done")];
+    let mut s = start(H::default(), replies).await;
+    s.go().await;
+    let r = s.results();
+    assert!(r[1].text.contains("[ran true error false]"), "{}", r[1].text);
+    assert!(r[2].error && r[2].text.contains("Load the skill workflow-authoring first"), "{}", r[2].text);
+    assert_eq!(s.user.count(), 0);
 }

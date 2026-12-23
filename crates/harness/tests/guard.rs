@@ -1290,14 +1290,31 @@ fn long_command() -> String {
     format!("cat > a.txt <<'E'\n{lines}E")
 }
 
+/// Runs a test that returns the time of its slowest check, which must be short in one of three tries: a busy computer slows
+/// down some, but slow code all of them. Only one such test runs at a time.
+async fn quick<F: std::future::Future<Output = std::time::Duration>>(test: impl Fn() -> F) {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
+    let mut took = vec![];
+    for _ in 0..3 {
+        took.push(test().await);
+        if took.last().unwrap().as_secs_f32() < 2.0 {
+            return;
+        }
+    }
+    panic!("each try took too long: {took:?}");
+}
+
 #[tokio::test]
 async fn a_long_command_is_checked_against_rules_for_reading_in_no_time() {
-    let mut r = Rig::with(|s| s.deny("Read(secret/**)").unwrap().ask("Read(plans/**)").unwrap());
-    r.put("src/w1.txt", "x");
-    let start = std::time::Instant::now();
-    question(&mut r, "Bash", &long_command()).await;
     // Without optimisation. One look at the disk for each word would take several times as long.
-    assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+    quick(|| async {
+        let mut r = Rig::with(|s| s.deny("Read(secret/**)").unwrap().ask("Read(plans/**)").unwrap());
+        r.put("src/w1.txt", "x");
+        let start = std::time::Instant::now();
+        question(&mut r, "Bash", &long_command()).await;
+        start.elapsed()
+    }).await;
 }
 
 #[tokio::test]
@@ -1608,51 +1625,59 @@ async fn harmless_commands_with_folders_run_without_a_question() {
     assert_eq!(r.user.count(), 0);
 }
 
-/// 60 times `cd` and 5000 words.
+/// 60 times `cd` and 5000 words. Nothing of it runs, since looking for so many files takes Bash a second on Windows.
 fn many_folders(word: impl Fn(usize) -> String) -> String {
     let go: String = (0..60).map(|i| format!("cd d{i}; ")).collect();
     let words: String = (0..5000).map(|i| word(i) + " ").collect();
-    format!("false && {go} cat {words}")
+    format!("exit; {go} cat {words}")
 }
 
 #[tokio::test]
 async fn many_folders_and_words_are_checked_in_no_time() {
-    for there in [false, true] {
-        let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap());
-        r.put("a/1.txt", "x");
-        for i in (0..60).filter(|_| there) {
-            r.put(&format!("d{i}/b.txt"), "x");
+    quick(|| async {
+        let mut slowest = std::time::Duration::ZERO;
+        for there in [false, true] {
+            let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap());
+            r.put("a/1.txt", "x");
+            for i in (0..60).filter(|_| there) {
+                r.put(&format!("d{i}/b.txt"), "x");
+            }
+            for word in [|i| format!("a/{i}.txt"), |i| format!("w{i}.txt"), |i| format!("x{i}/y/z.txt")] {
+                let c = many_folders(word);
+                let start = std::time::Instant::now();
+                r.call("Bash", json!({ "command": c })).await.unwrap();
+                slowest = slowest.max(start.elapsed());
+                // A rule about a folder that is not there holds all the same.
+                let start = std::time::Instant::now();
+                let e = r.call("Bash", json!({"command": c + "; cd secret; cat k.txt"})).await;
+                assert_eq!(kind(e), "deny rule");
+                slowest = slowest.max(start.elapsed());
+            }
+            assert_eq!(r.user.count(), 0);
         }
-        for word in [|i| format!("a/{i}.txt"), |i| format!("w{i}.txt"), |i| format!("x{i}/y/z.txt")] {
-            let c = many_folders(word);
-            let start = std::time::Instant::now();
-            r.call("Bash", json!({ "command": c })).await.unwrap();
-            assert!(start.elapsed().as_secs_f32() < 2.0, "{there} {}: {:?}", word(1), start.elapsed());
-            // A rule about a folder that is not there holds all the same.
-            let start = std::time::Instant::now();
-            let e = r.call("Bash", json!({"command": c + "; cd secret; cat k.txt"})).await;
-            assert_eq!(kind(e), "deny rule");
-            assert!(start.elapsed().as_secs_f32() < 2.0, "{there} {}: {:?}", word(1), start.elapsed());
-        }
-        assert_eq!(r.user.count(), 0);
-    }
+        slowest
+    }).await;
 }
 
 #[tokio::test]
 async fn too_many_words_to_look_at_from_many_folders_lead_to_a_question() {
-    // The second rule is about every folder of the project.
-    for (rule, word) in [
-        ("Read(secret/**)", (|i| format!("a/{i}.txt")) as fn(usize) -> String), ("Read(secret/**)", |i| format!("../a/{i}.txt")),
-        ("Read(secret/**)", |i| format!("*{i}.txt")), ("Read(*.pem)", |i| format!("w{i}.txt")),
-    ] {
-        let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny(rule).unwrap());
-        for i in 0..60 {
-            r.put(&format!("d{i}/a/b.txt"), "x");
+    quick(|| async {
+        let mut slowest = std::time::Duration::ZERO;
+        // The second rule is about every folder of the project.
+        for (rule, word) in [
+            ("Read(secret/**)", (|i| format!("a/{i}.txt")) as fn(usize) -> String), ("Read(secret/**)", |i| format!("../a/{i}.txt")),
+            ("Read(secret/**)", |i| format!("*{i}.txt")), ("Read(*.pem)", |i| format!("w{i}.txt")),
+        ] {
+            let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny(rule).unwrap());
+            for i in 0..60 {
+                r.put(&format!("d{i}/a/b.txt"), "x");
+            }
+            let start = std::time::Instant::now();
+            question(&mut r, "Bash", &many_folders(word)).await;
+            slowest = slowest.max(start.elapsed());
         }
-        let start = std::time::Instant::now();
-        question(&mut r, "Bash", &many_folders(word)).await;
-        assert!(start.elapsed().as_secs_f32() < 2.0, "{}: {:?}", word(1), start.elapsed());
-    }
+        slowest
+    }).await;
     let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap());
     let go: String = (0..100).map(|i| format!("cd e{i}; ")).collect();
     question(&mut r, "Bash", &format!("false && {go} cat a.txt")).await;

@@ -484,7 +484,7 @@ impl Settings {
             for folder in way {
                 let mut next = None;
                 let new = if has_wildcard(folder) {
-                    let Some(found) = self.matching(&all, &format!("{folder}/"), dots, &mut left) else {
+                    let Some(found) = self.matching(&all, &format!("{folder}/"), dots, &mut left, &mut Listed::new()) else {
                         return (all, Some(folder.clone()));
                     };
                     found.into_iter().map(|p| clean(&p)).filter(|p| native(p).is_dir()).collect()
@@ -529,16 +529,26 @@ impl Settings {
     /// `*` also stands for names that begin with a dot, as in PowerShell. The second part is a word that stands for too
     /// much to look through.
     pub fn expand(&self, words: &[String], bases: &[PathBuf], dots: bool) -> (Vec<String>, Option<String>) {
-        let (mut found, mut left) = (Vec::new(), MOST_ENTRIES);
+        // Many words can look into the same folders.
+        let (mut found, mut left, mut listed) = (Vec::new(), MOST_ENTRIES, Listed::new());
         for word in words.iter().filter(|w| has_wildcard(w)) {
-            let Some(all) = self.matching(bases, word, dots, &mut left) else { return (found, Some(word.clone())) };
+            let Some(all) = self.matching(bases, word, dots, &mut left, &mut listed) else {
+                return (found, Some(word.clone()));
+            };
             found.extend(all.iter().map(|p| display(p)));
         }
         (found, None)
     }
 
     /// The paths that a word with wildcards stands for, from one of `bases`. `None` if there is too much to look at.
-    fn matching(&self, bases: &[PathBuf], word: &str, dots: bool, left: &mut usize) -> Option<Vec<PathBuf>> {
+    fn matching(
+        &self,
+        bases: &[PathBuf],
+        word: &str,
+        dots: bool,
+        left: &mut usize,
+        listed: &mut Listed,
+    ) -> Option<Vec<PathBuf>> {
         let text = if cfg!(windows) { word.replace('\\', "/") } else { word.into() };
         // What comes before the first part that varies, and the rest.
         let at = text.split_inclusive('/').take_while(|p| !has_wildcard(p)).map(str::len).sum();
@@ -547,7 +557,7 @@ impl Settings {
             true => self.place(&self.project, fixed).into_iter().map(|(full, _)| clean(&full)).collect(),
             false => bases.iter().map(|b| b.join(fixed)).collect(),
         };
-        matching(from, rest, dots, left)
+        matching(from, rest, dots, left, listed)
     }
 
     /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
@@ -712,9 +722,31 @@ fn has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
 
+/// What is in the folders that were looked at: each name, the same as it counts for matching, and whether it can be a folder.
+type Listed = HashMap<PathBuf, Rc<[(String, String, bool)]>>;
+
+/// Lists a folder. `None` if it holds more than `left` allows.
+fn list(folder: &Path, left: usize) -> Option<Rc<[(String, String, bool)]>> {
+    let mut names = Vec::new();
+    for e in std::fs::read_dir(native(folder)).into_iter().flatten().filter_map(Result::ok) {
+        if names.len() == left {
+            return None;
+        }
+        let name = e.file_name().to_string_lossy().into_owned();
+        names.push((name.clone(), fold(&name), e.file_type().is_ok_and(|t| !t.is_file())));
+    }
+    Some(names.into())
+}
+
 /// The paths below these folders that the parts, some with wildcards, stand for. With a slash at the end, only folders
 /// count. `None` if there is too much to look at.
-fn matching(mut all: Vec<PathBuf>, parts: &str, dots: bool, left: &mut usize) -> Option<Vec<PathBuf>> {
+fn matching(
+    mut all: Vec<PathBuf>,
+    parts: &str,
+    dots: bool,
+    left: &mut usize,
+    listed: &mut Listed,
+) -> Option<Vec<PathBuf>> {
     let any_kind = !parts.ends_with('/');
     let mut parts = parts.split('/').filter(|p| !p.is_empty()).peekable();
     while let Some(part) = parts.next() {
@@ -727,12 +759,15 @@ fn matching(mut all: Vec<PathBuf>, parts: &str, dots: bool, left: &mut usize) ->
         let mut next = Vec::new();
         for folder in all {
             *left = left.checked_sub(1)?;
-            for e in std::fs::read_dir(native(&folder)).into_iter().flatten().filter_map(Result::ok) {
-                *left = left.checked_sub(1)?;
-                let name = e.file_name().to_string_lossy().into_owned();
+            let names = match listed.get(&folder) {
+                Some(names) => names.clone(),
+                None => listed.entry(folder.clone()).or_insert(list(&folder, *left)?).clone(),
+            };
+            *left = left.checked_sub(names.len())?;
+            for (name, folded, is_folder) in names.iter() {
                 let hidden = name.starts_with('.') && !dots && !part.starts_with('.');
-                let leads_on = (any_kind && parts.peek().is_none()) || e.file_type().is_ok_and(|t| !t.is_file());
-                if !hidden && leads_on && fits.is_match(fold(&name)) {
+                let leads_on = (any_kind && parts.peek().is_none()) || *is_folder;
+                if !hidden && leads_on && fits.is_match(folded) {
                     next.push(folder.join(name));
                 }
             }

@@ -168,13 +168,16 @@ struct AtWork {
     since: Instant,
     agent: Option<Arc<str>>,
     record: Arc<Recorder>,
+    /// What it gave and whether that is an error, if it ended but was not taken yet.
+    gave: Option<(String, bool)>,
 }
 
 impl Drop for AtWork {
     fn drop(&mut self) {
         let Some(ToolCall { name, input, .. }) = self.call.take() else { return };
         let took_ms = ms(self.since.elapsed());
-        let entry = || Entry::Tool { name, input, output: INTERRUPTED.into(), error: true, took_ms };
+        let (output, error) = self.gave.take().unwrap_or_else(|| (INTERRUPTED.into(), true));
+        let entry = || Entry::Tool { name, input, output, error, took_ms };
         self.record.write_for(self.agent.as_ref(), entry);
     }
 }
@@ -208,6 +211,24 @@ fn says_too_long(message: &str) -> bool {
         &["context", "window"], &["maximum", "tokens"], &["exceeds", "tokens"], &["reduce", "length"]].into_iter().any(is)
 }
 
+/// Decides about a call. It borrows only what that needs, so that calls at work can be noted meanwhile.
+async fn clear(
+    guard: &mut Guard,
+    tool: Option<Arc<dyn Tool>>,
+    specs: &[Spec],
+    call: &ToolCall,
+    msg: u64,
+) -> Result<Cleared, Refused> {
+    match tool {
+        Some(t) => guard.clear(t, call, msg).await,
+        None => {
+            let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+            let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
+            Err(Refused { kind: "unknown tool", message })
+        }
+    }
+}
+
 /// Cuts a text in the middle if it is longer than `most`, and says so.
 pub(crate) fn shorten(text: &str, most: usize) -> String {
     if text.len() <= most {
@@ -233,6 +254,8 @@ pub struct Agent {
     words: Vec<String>,
     /// The calls of the last reply, until the model gets their results.
     open: Vec<Open>,
+    /// Calls that ended while the guard decided about another one. They stay here if the turn is dropped then.
+    ended: Vec<Ran>,
     replies: u64,
     /// The size of the last request with its reply, as the service counted it, and how many messages that request had.
     tokens: u64,
@@ -322,6 +345,7 @@ impl Agent {
             messages: vec![],
             words: vec![],
             open: vec![],
+            ended: vec![],
             replies: 0,
             tokens: 0,
             counted: 0,
@@ -849,6 +873,7 @@ impl Agent {
     /// Gives the model the results of its calls. If the turn was dropped while tools ran, some have none, but need an
     /// answer all the same.
     fn close_open_calls(&mut self) {
+        self.take_ended();
         let Some(Message::Assistant(r)) = self.messages.last() else { return };
         if r.calls.is_empty() {
             return;
@@ -1063,17 +1088,6 @@ impl Agent {
         self.tools.iter().find(|t| t.spec().name == name).map(|t| (t.clone(), t.parallel()))
     }
 
-    async fn clear(&mut self, call: &ToolCall) -> Result<Cleared, Refused> {
-        match self.tool(&call.name) {
-            Some((t, _)) => self.guard.clear(t, call, self.replies).await,
-            None => {
-                let names: Vec<_> = self.specs.iter().map(|s| s.name.as_str()).collect();
-                let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
-                Err(Refused { kind: "unknown tool", message })
-            }
-        }
-    }
-
     /// Records a refusal, and returns what the caller is told.
     fn refused(&mut self, call: ToolCall, Refused { kind, message }: Refused, inner: bool) -> String {
         let ToolCall { name, input, .. } = call;
@@ -1121,7 +1135,8 @@ impl Agent {
                 self.skipped = true;
                 break;
             }
-            match self.clear(&call).await {
+            let tool = self.tool(&call.name).map(|(t, _)| t);
+            match clear(&mut self.guard, tool, &self.specs, &call, self.replies).await {
                 Ok(c) => ready.push((i, call, c)),
                 Err(e) => {
                     let id = call.id.clone();
@@ -1162,16 +1177,36 @@ impl Agent {
                     continue;
                 }
                 let call = ToolCall { id: "inner".into(), name: ask.tool, input: ask.input };
-                match self.clear(&call).await {
-                    Ok(cleared) => {
+                let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
+                // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
+                let cleared = {
+                    let clearing = clear(&mut self.guard, tool, &self.specs, &call, self.replies);
+                    tokio::pin!(clearing);
+                    loop {
+                        tokio::select! {
+                            cleared = &mut clearing => break Some(cleared),
+                            // Nobody waits for it any more, so its question is taken back.
+                            _ = to.closed() => break None,
+                            Some(mut ran) = at_work.next() => {
+                                ran.call.gave = ran.done.as_ref().map(Finished::gave);
+                                self.ended.push(ran);
+                            }
+                        }
+                    }
+                };
+                match cleared {
+                    Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
-                        at_work.push(self.work(None, call, cleared, Some(ask.to)));
+                        at_work.push(self.work(None, call, cleared, Some(to)));
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         let text = self.refused(call, e, true);
-                        let _ = ask.to.send(Answered { text, error: true, images: vec![], ran: false });
+                        let _ = to.send(Answered { text, error: true, images: vec![], ran: false });
                     }
+                    None => {}
                 }
+                inner -= self.take_ended();
+                self.save();
             }
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
@@ -1195,7 +1230,7 @@ impl Agent {
         mut to: Option<oneshot::Sender<Answered>>,
     ) -> BoxFuture<'static, Ran> {
         let (agent, record) = (self.name.clone(), self.record.clone());
-        let call = AtWork { call: Some(call), since: Instant::now(), agent, record };
+        let call = AtWork { call: Some(call), since: Instant::now(), agent, record, gave: None };
         Box::pin(async move {
             let done = match &mut to {
                 None => Some(cleared.run().await),
@@ -1206,6 +1241,14 @@ impl Agent {
             };
             Ran { at, call, done, to }
         })
+    }
+
+    /// Takes the calls that ended while another was decided. Says how many of them a tool had made.
+    fn take_ended(&mut self) -> usize {
+        let ended = std::mem::take(&mut self.ended);
+        let inner = ended.iter().filter(|r| r.at.is_none()).count();
+        ended.into_iter().for_each(|r| self.take(r));
+        inner
     }
 
     /// Records what a call gave, and hands it to whoever made it.

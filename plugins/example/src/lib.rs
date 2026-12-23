@@ -29,7 +29,7 @@ impl Plugin for Example {
 /// that `cargo update` still works.
 fn no_lock_files(call: &Look) -> Option<String> {
     let Access::Change(files) = call.access else { return None };
-    let is_lock = |p: &Path| p.extension().is_some_and(|e| e == "lock");
+    let is_lock = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lock"));
     let locked = files.real().iter().any(|p| is_lock(p));
     locked.then(|| "lock files are written by their package manager. Change the manifest and run that instead".into())
 }

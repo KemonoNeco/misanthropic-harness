@@ -80,6 +80,7 @@ calls by tools. P1 and P2 are there too, since N01 and N03. The others are missi
 | P4 | Guarded calls from the hook at the end of a turn | N17 | N17 |
 | P5 | The session's language servers | N18 | N18 |
 | P6 | The saved history, to search | N15 | N15 |
+| P7 | A plugin's refusal recorded as `Blocked`, so that C08 holds for it. Today it is not | N09 | N09 |
 
 P1 and P2 are part of the features they come with, since adding P1 later would change the saved format. The others are built
 together with the first plugin that uses them. None of them can allow a call (R1).

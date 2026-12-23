@@ -17,3 +17,20 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Checking a long command matches hundreds of thousands of paths, which takes seconds in tests without this.
+[profile.dev.package.globset]
+opt-level = 2
+debug = false
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+debug = false
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+debug = false
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug = false

@@ -31,7 +31,8 @@ pub trait Hooks: Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// A call has its result. Comes before the agent's next call, except for calls that ran at the same time.
+    /// A call has its result. Comes before the agent's next call, except for calls that ran at the same time. For calls that
+    /// a tool made it only comes once that tool is done, so [`Then::EndTurn`] can't stop a script midway.
     fn after_call<'a>(&'a self, _call: &'a Called<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async { Then::GoOn })
     }

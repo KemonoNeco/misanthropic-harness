@@ -265,6 +265,15 @@ fn since_then(old: &Old, next: Option<(u64, Vec<String>)>, agents: &[String], wo
     text
 }
 
+/// Stops the background tasks of a session that does not start, since a plugin may have started some already.
+struct Unstarted(Option<Arc<jobs::Jobs>>);
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|jobs| jobs.stop_all());
+    }
+}
+
 pub async fn start(mut c: Config) -> io::Result<Agent> {
     // What there is of the session already.
     if let Some(s) = &c.store {
@@ -336,6 +345,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let record = Arc::new(c.record);
     let (notices, from) = jobs::Notices::new();
     let running = Arc::new(jobs::Jobs::default());
+    let mut unstarted = Unstarted(Some(running.clone()));
     let model: Slot = Arc::new(Mutex::new(c.model.clone()));
     let steer = Steer::default();
     let mut retries = c.options.retries.clone();
@@ -513,6 +523,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         return Err(wrong(format!("This agent may use the tool {name:?}, but there is none of that name.")));
     }
     let tools = hold_back(only(tools, &role), &c.hold_back);
+    // From here on the agent stops the tasks when it goes away.
+    unstarted.0 = None;
     let agent = Agent::new(c.model, tools, guard, record, c.options);
     let agent = agent.background(from, running.clone()).in_session(model, place.clone());
     let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(prompt.sources.clone());

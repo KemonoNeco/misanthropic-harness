@@ -69,6 +69,8 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
   on a thread with `tokio::task::spawn_blocking`.
 - **Failure.** If a hook panics or takes too long, the work goes on, and the model is told, or the record at the end of a
   turn. If `required` returns true, a call does not run when its `before_run` failed.
+- **Calls that tools make.** `after_call` sees them only once the tool that made them is done, so `Then::EndTurn` can't stop
+  a script midway.
 - **Sending back.** `turn_ending` can do that 5 times between two messages, or as often as `most_rounds` says. The
   session's `max_steps` holds as well.
 - **Agents.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can

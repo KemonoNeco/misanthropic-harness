@@ -29,8 +29,10 @@ async fn the_guard_asks_before_the_tool_opens_a_file_with_keys() {
 async fn lock_files_are_not_edited_by_hand_but_other_files_are() {
     let kit = kit();
     let write = |name: &str| ("Write", json!({"file_path": name, "content": "x"}));
-    let run = kit.run([calls(&[write("Cargo.lock"), write("a.txt")])], []).await;
-    assert!(run.results[0].text.contains("The plugin example refused"), "{}", run.results[0].text);
-    assert!(!run.results[1].error, "{}", run.results[1].text);
-    assert!(!kit.project().join("Cargo.lock").exists());
+    let run = kit.run([calls(&[write("Cargo.lock"), write("Cargo.LOCK"), write("a.txt")])], []).await;
+    for refused in &run.results[..2] {
+        assert!(refused.text.contains("The plugin example refused"), "{}", refused.text);
+    }
+    assert!(!run.results[2].error, "{}", run.results[2].text);
+    assert!(!kit.project().join("Cargo.lock").exists() && !kit.project().join("Cargo.LOCK").exists());
 }
