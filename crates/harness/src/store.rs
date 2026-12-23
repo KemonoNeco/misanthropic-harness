@@ -473,6 +473,9 @@ impl Old {
 /// Parts of what a session knows, each under its key.
 pub(crate) type States = Vec<(String, String)>;
 
+/// The states as they were last saved.
+pub(crate) type Saved = HashMap<String, String>;
+
 /// Writes for one agent of a session. The session stays locked as long as one of these is there.
 #[derive(Clone)]
 pub(crate) struct Saver {
@@ -481,8 +484,7 @@ pub(crate) struct Saver {
     /// Empty for the main agent.
     agent: String,
     hidden: Hidden,
-    /// The states as they were last saved.
-    saved: Arc<Mutex<HashMap<String, String>>>,
+    saved: Arc<Mutex<Saved>>,
     open: Arc<Open>,
 }
 
@@ -538,7 +540,7 @@ fn without_keys(json: &str, hidden: &Hidden) -> String {
 }
 
 impl Saver {
-    fn saved(&self) -> MutexGuard<'_, HashMap<String, String>> {
+    fn saved(&self) -> MutexGuard<'_, Saved> {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -589,8 +591,14 @@ impl Saver {
     }
 
     /// Saves all of this in one step, or nothing. States that did not change are not written again.
-    pub fn write(&self, lines: &[Line], states: States) -> Result<(), String> {
+    ///
+    /// Many write at the same time: each agent, and each plugin that keeps something. So the states are only collected
+    /// once it is this one's turn, else an older one could be written over a newer one. Locks are taken in this order:
+    /// `saved`; then, to collect, the locks of what is collected, one at a time; then `open.new`; then the database.
+    /// So nothing may be locked by whoever calls this.
+    pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), String> {
         let mut saved = self.saved();
+        let states = states(&saved);
         let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
         let states: Vec<_> = states.into_iter().filter(|(k, t)| saved.get(k) != Some(t)).collect();
         if lines.is_empty() && states.is_empty() {
@@ -680,10 +688,10 @@ mod tests {
         let store = Store::open(&dir.path().join("s")).unwrap();
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
         let line = |t: &str| Line::message(&Message::User(t.into()));
-        saver.write(&[line("one")], vec![]).unwrap();
+        saver.write(&[line("one")], |_| vec![]).unwrap();
         // As another program would that does not heed the lock.
         store.db().execute_batch("DELETE FROM words; DELETE FROM events; DELETE FROM sessions").unwrap();
-        assert!(saver.write(&[line("two")], vec![("k".into(), "1".into())]).is_err());
+        assert!(saver.write(&[line("two")], |_| vec![("k".into(), "1".into())]).is_err());
         for table in ["events", "words", "state"] {
             assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
         }
@@ -694,7 +702,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("s")).unwrap();
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-        saver.write(&[Line::message(&Message::User("one".into()))], vec![]).unwrap();
+        saver.write(&[Line::message(&Message::User("one".into()))], |_| vec![]).unwrap();
         let id = saver.session().to_string();
         // Held, so whatever is not in the store just now is not looked at.
         store.db().execute_batch("DELETE FROM sessions").unwrap();

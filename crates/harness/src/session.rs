@@ -11,7 +11,7 @@ use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
-use crate::store::{json, new_id, project_name, Old, Store};
+use crate::store::{json, new_id, project_name, Old, Saved, Store};
 use crate::tools::{agents, background, computer, findings, jobs, lsp, mcp, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
@@ -488,7 +488,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: Arc::new(|_| Vec::new()) }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: Arc::new(|_, _| Vec::new()) }),
                 None => agent,
             }
         }
@@ -555,7 +555,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let Some(saver) = saver else { return Ok(agent) };
     let prompt = json(&prompt);
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
-    let more = move |untold: bool| {
+    let more = move |untold: bool, _: &Saved| {
         let mut names: Vec<_> = running.running().into_iter().map(|(id, what)| format!("{id} ({what})")).collect();
         let mut place = place.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|t| t.path().to_path_buf());
         let mut all = states.saved();
