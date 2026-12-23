@@ -652,3 +652,28 @@ async fn a_no_to_a_sub_agent_outlives_a_restart_though_the_main_agent_takes_no_s
     assert_eq!(asked, [Why::DeclinedBefore]);
     assert!(sent(&model).contains("by bob"), "{}", sent(&model));
 }
+
+#[tokio::test]
+async fn the_loss_of_an_agent_is_told_even_if_an_earlier_one_had_its_name() {
+    let p = place();
+    let scout = ("Agent", json!({"description": "d", "prompt": "look", "name": "scout"}));
+    let run = || vec![calls(std::slice::from_ref(&scout)), says("seen"), says("ok")];
+    let lost = "agents are gone: scout";
+    let (mut a, _) = p.start(run(), None).await;
+    say(&mut a, "go").await;
+    drop(a);
+    let id = p.only();
+    // Hears that the first is gone, and starts another of that name.
+    let (mut a, model) = p.start(run(), Some(&id)).await;
+    say(&mut a, "again").await;
+    assert_eq!(sent(&model).matches(lost).count(), 1);
+    drop(a);
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "third").await;
+    let told = sent(&model);
+    assert_eq!(told.matches(lost).count(), 2, "{told}");
+    drop(a);
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "fourth").await;
+    assert_eq!(sent(&model).matches(lost).count(), 2, "and only once");
+}
