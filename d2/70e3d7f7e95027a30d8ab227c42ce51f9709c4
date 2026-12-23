@@ -1,0 +1,35 @@
+crates/harness/src/compact.rs
+  s_da0d59ec89cc73::t_6c544425049195 101-106
+  s_da0d59ec89cc73::t_2ac4caa55f5c85 98,107-110,113-129
+  s_da0d59ec89cc73::t_6ac7a0a60d40f1 96-97,99-100,111-112
+crates/harness/tests/long.rs
+  s_da0d59ec89cc73::t_e5b7487e1861fa 329,332
+  s_da0d59ec89cc73::t_17e7c32c212a21 327
+  s_da0d59ec89cc73::t_4fc5f0087b5513 330
+  s_da0d59ec89cc73::t_1ef48c344e66aa 291-326,328,331,333-341
+crates/harness/src/model/http.rs
+  s_da0d59ec89cc73::t_2ac4caa55f5c85 184-185,206-208
+crates/harness/src/model/mod.rs
+  s_da0d59ec89cc73::t_2ac4caa55f5c85 189-195
+crates/harness/tests/care.rs
+  s_da0d59ec89cc73::t_2ac4caa55f5c85 111-112
+crates/harness/src/agent.rs
+  s_da0d59ec89cc73::t_4beb90fa5dcb07 6
+  s_da0d59ec89cc73::t_2ac4caa55f5c85 259-260,369,629,848-853,993-996,1011-1021,1115-1116,1120
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d270e3d7f7e95027a30d8ab227c42ce51f9709c4",
+  "prompts": {},
+  "sessions": {
+    "s_da0d59ec89cc73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1913e75-93b5-4bb7-ba9f-a8372b84f04f",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
