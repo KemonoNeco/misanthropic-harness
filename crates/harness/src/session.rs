@@ -441,7 +441,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let (layered, program, added) = (c.layered, c.options.system.clone(), plugins.instructions.clone());
     let bare = [program.as_str(), &added].join("\n\n").trim().to_string();
     let prompt = match old.as_ref().map(|o| o.state::<Prompt>("prompt")).transpose()?.flatten() {
-        Some(p) => p,
+        Some(mut p) => {
+            p.watch(settings.project());
+            p
+        }
         None if layered => around(&settings, &c.model, &program, &added, me.as_ref(), false)?,
         None => Prompt { text: bare.clone(), sources: vec![] },
     };
