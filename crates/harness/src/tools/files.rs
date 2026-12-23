@@ -307,7 +307,7 @@ impl Tool for Write {
     }
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: WriteArgs = args("Write", input)?;
-        Ok(Access::Change(one(project, &a.file_path)?).into())
+        Ok(Plan { writes: Some(a.content), ..Access::Change(one(project, &a.file_path)?).into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         blocking(move || {
@@ -362,7 +362,8 @@ impl Tool for Edit {
             return Err("old_string is empty. To create a file, use Write.".into());
         }
         let no_change = a.old_string == a.new_string;
-        Ok(Plan { no_change, ..Access::Change(one(project, &a.file_path)?).into() })
+        let (writes, replaces) = (Some(a.new_string), Some(a.old_string));
+        Ok(Plan { no_change, writes, replaces, ..Access::Change(one(project, &a.file_path)?).into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         blocking(move || {

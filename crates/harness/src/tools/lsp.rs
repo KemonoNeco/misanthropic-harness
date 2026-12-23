@@ -10,6 +10,7 @@
 use super::files::load;
 use super::shell::kill;
 use super::*;
+use crate::env::Env;
 use crate::guard::stamp;
 use crate::settings::{display, native, Settings};
 use process_wrap::tokio::*;
@@ -301,13 +302,14 @@ fn is_empty(v: &Value) -> bool {
 }
 
 impl Client {
-    async fn start(server: &Server, folder: &Path) -> Result<Client, String> {
+    async fn start(server: &Server, folder: &Path, env: &Env) -> Result<Client, String> {
         let name = &server.command;
         let program = Path::new(name);
         if !program.is_absolute() && program.components().count() > 1 {
             return Err(format!("The language server {name} must be a full path or just a name. The user can fix it."));
         }
         let mut wrap = CommandWrap::with_new(program, |c| {
+            env.strip(c, &[crate::effects::program_name(name)]);
             c.args(&server.args).current_dir(native(folder));
             c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             // Keeps scripts from running a program of the project instead of the one they mean.
@@ -495,11 +497,11 @@ struct Start {
 }
 
 impl Start {
-    fn new(server: Server, folder: PathBuf) -> Start {
+    fn new(server: Server, folder: PathBuf, env: Env) -> Start {
         let task = tokio::spawn(async move {
             let limit = Duration::from_millis(server.timeout_ms).saturating_mul(CALLS_TO_START);
             let late = |_| Err(format!("The language server {} did not start within {limit:?}. Use Grep.", server.command));
-            timeout(limit, Client::start(&server, &folder)).await.unwrap_or_else(late).map(Arc::new)
+            timeout(limit, Client::start(&server, &folder, &env)).await.unwrap_or_else(late).map(Arc::new)
         });
         let handle = task.abort_handle();
         let client = task.map(|r| r.unwrap_or_else(|_| Err("The language server was stopped while it started.".into())));
@@ -525,12 +527,18 @@ impl Drop for Start {
 /// The language servers of a session. They run from their first use until the session ends.
 pub struct Servers {
     list: Vec<Server>,
+    env: Env,
     running: Mutex<HashMap<(usize, PathBuf), Start>>,
 }
 
 impl Servers {
     pub fn new(list: Vec<Server>) -> Arc<Servers> {
-        Arc::new(Servers { list, running: Mutex::default() })
+        Servers::with(list, Env::default())
+    }
+
+    /// The same with the user's choice of the keys that servers get from the environment.
+    pub(crate) fn with(list: Vec<Server>, env: Env) -> Arc<Servers> {
+        Arc::new(Servers { list, env, running: Mutex::default() })
     }
 
     fn endings(&self) -> String {
@@ -559,7 +567,7 @@ impl Servers {
     async fn client(&self, n: usize, folder: &Path) -> Result<Arc<Client>, String> {
         let client = {
             let mut running = lock(&self.running);
-            let new = || Start::new(self.list[n].clone(), folder.into());
+            let new = || Start::new(self.list[n].clone(), folder.into(), self.env.clone());
             let start = running.entry((n, folder.into())).or_insert_with(new);
             // One that failed or ended is started again. Until someone has waited for it, how it went is not known.
             let failed = matches!(start.client.peek(), Some(Err(_)));

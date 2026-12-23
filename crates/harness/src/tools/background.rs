@@ -1,21 +1,20 @@
 //! Commands that work while the agent does something else.
 
 use super::jobs::{Jobs, Notices};
+use super::output::{Folder, FILE_BYTES};
 use super::shell::{clear, exit, exit_code, Process, Program, Shell};
 use super::*;
 use crate::settings::display;
 use serde::Deserialize;
 use serde_json::json;
+use crate::env::{Hidden, Veil};
 use std::fs::File;
 use std::io::{self, Write};
 use std::time::Duration;
-use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{ChildStderr, ChildStdout};
 use tokio::time::Instant;
 
-/// The largest output file.
-const FILE_BYTES: usize = 50_000_000;
 /// How much of the end of an output goes into a notice.
 const TAIL_BYTES: usize = 2000;
 /// How long a task is called in lists and notices.
@@ -32,34 +31,10 @@ const MINUTE_NOTICES: u32 = 60;
 
 /// Bash, PowerShell and Monitor as the main agent gets them, as far as this computer has them.
 pub fn shells(jobs: Arc<Jobs>, notices: Notices) -> Vec<Arc<dyn Tool>> {
-    let folder = Folder::default();
-    let connect = |s: Shell| Arc::new(s.in_background(jobs.clone(), notices.clone(), folder.clone())) as Arc<dyn Tool>;
+    let connect = |s: Shell| Arc::new(s.in_background(jobs.clone(), notices.clone())) as Arc<dyn Tool>;
     let mut all: Vec<_> = [Shell::bash(), Shell::powershell()].into_iter().flatten().map(connect).collect();
     all.extend(Monitor::new(jobs, notices).map(|m| Arc::new(m) as Arc<dyn Tool>));
     all
-}
-
-/// Where output files go: a temporary folder for this session only. It is made when it is first needed, and removed
-/// when the session and its commands have ended.
-#[derive(Clone, Default)]
-pub struct Folder(Arc<Mutex<Option<TempDir>>>);
-
-impl Folder {
-    fn file(&self, id: u64) -> io::Result<(PathBuf, File)> {
-        let mut dir = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        // A clean-up of temporary files may have removed it in a long session.
-        if dir.as_ref().is_none_or(|d| !d.path().is_dir()) {
-            let mut new = tempfile::Builder::new();
-            new.prefix("misan-").rand_bytes(20);
-            // On Windows, the temporary folder already belongs to the user alone.
-            #[cfg(unix)]
-            new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
-            *dir = Some(new.tempdir()?);
-        }
-        let path = dir.as_ref().ok_or(io::ErrorKind::NotFound)?.path().join(format!("{id}.txt"));
-        let file = File::create_new(&path)?;
-        Ok((path, file))
-    }
 }
 
 /// The connection that lets a shell work in the background.
@@ -67,45 +42,57 @@ impl Folder {
 pub(super) struct Background {
     jobs: Arc<Jobs>,
     notices: Notices,
-    folder: Folder,
 }
 
 impl Background {
-    pub(super) fn new(jobs: Arc<Jobs>, notices: Notices, folder: Folder) -> Background {
-        Background { jobs, notices, folder }
+    pub(super) fn new(jobs: Arc<Jobs>, notices: Notices) -> Background {
+        Background { jobs, notices }
     }
 
-    pub(super) async fn run(self, program: &Program, command: &str, what: &str, project: &Path) -> Output {
-        let Background { jobs, notices, folder } = self;
-        let (id, place) = (jobs.number(), folder.clone());
-        let (path, file) = match tokio::task::spawn_blocking(move || place.file(id)).await {
-            Ok(Ok(made)) => made,
-            Ok(Err(e)) => return Output::error(format!("Did not start: no file for the output could be made: {e}.")),
-            Err(_) => return Output::error("Did not start: no file for the output could be made."),
-        };
-        let mut process = match program.start(command, project) {
+    pub(super) async fn run(self, program: &Program, command: &str, what: &str, job: &Job) -> Output {
+        let id = self.jobs.number();
+        let mut sink = Sink::new(job.outputs());
+        if let Err(e) = sink.open(&format!("task-{id}")).await {
+            return Output::error(format!("Did not start: no file for the output could be made: {e}."));
+        }
+        let mut process = match program.start(command, job.settings()) {
             Ok(p) => p,
             Err(e) => return Output::error(e),
         };
-        let (path, what) = (display(&path), name(what));
+        let said = Said::by(&mut process, &job.settings().env.hidden);
+        let path = sink.path();
+        self.follow(id, what, process, said, sink);
         let text = format!(
             "Task {id} works in the background. Its output goes to {path}. A notice will tell when it ends, so don't wait \
              for it."
         );
-        jobs.start(id, what.clone(), async move {
-            let _folder = folder;
-            let mut log = Log { file: Some(file), size: 0, tail: String::new(), lost: String::new() };
-            let mut said = Said::by(&mut process);
+        Output { started: vec![id], ..Output::ok(text) }
+    }
+
+    /// Lets a command go on that took longer than the agent wants to wait. Returns its number and its output file.
+    pub(super) async fn take_over(self, what: &str, process: Process, said: Said, mut sink: Sink) -> (u64, String) {
+        let id = self.jobs.number();
+        // Without a file it goes on all the same, and the notice says that its output is lost.
+        if let Err(e) = sink.open(&format!("task-{id}")).await {
+            sink.log.lost = format!(" No file for its output could be made: {e}.");
+        }
+        let path = sink.path();
+        self.follow(id, what, process, said, sink);
+        (id, path)
+    }
+
+    fn follow(self, id: u64, what: &str, mut process: Process, mut said: Said, mut sink: Sink) {
+        let (path, what, notices) = (sink.path(), name(what), self.notices);
+        self.jobs.start(id, what.clone(), async move {
             while let Some((_, text)) = said.next().await {
-                log.add(text).await;
+                sink.add(text).await;
             }
             let end = end(&mut process).await;
             drop(process);
-            let Log { tail, lost, .. } = log;
-            let tail = after("The end of its output", &tail);
+            let Log { tail, lost, .. } = &sink.log;
+            let tail = after("The end of its output", tail);
             notices.send(format!("Task {id} ({what}) {end}. Its output is in {path}.{lost}{tail}"));
         });
-        Output { started: vec![id], ..Output::ok(text) }
     }
 }
 
@@ -137,6 +124,74 @@ fn keep_end(tail: &mut String, text: &str) {
     tail.drain(..tail.ceil_char_boundary(tail.len().saturating_sub(TAIL_BYTES)));
 }
 
+/// The output of a command. It is only put into a file once it is long, or when the command goes on in the background.
+pub(super) struct Sink {
+    folder: Folder,
+    /// What came before there was a file.
+    held: String,
+    path: Option<PathBuf>,
+    log: Log,
+}
+
+/// Longer output goes into a file.
+const HELD_BYTES: usize = 20_000;
+
+impl Sink {
+    pub(super) fn new(folder: &Folder) -> Sink {
+        let log = Log { file: None, size: 0, tail: String::new(), lost: String::new() };
+        Sink { folder: folder.clone(), held: String::new(), path: None, log }
+    }
+
+    /// Makes the file, if there is none yet.
+    async fn open(&mut self, name: &str) -> io::Result<()> {
+        if self.path.is_some() {
+            return Ok(());
+        }
+        let (folder, name) = (self.folder.clone(), name.to_string());
+        let made = tokio::task::spawn_blocking(move || folder.file(&name)).await;
+        let (path, file) = made.map_err(io::Error::other).flatten()?;
+        (self.path, self.log.file) = (Some(path), Some(file));
+        let held = std::mem::take(&mut self.held);
+        self.log.write(held).await;
+        Ok(())
+    }
+
+    pub(super) async fn add(&mut self, text: String) {
+        keep_end(&mut self.log.tail, &text);
+        if self.path.is_some() {
+            return self.log.write(text).await;
+        }
+        if !self.log.lost.is_empty() {
+            return;
+        }
+        self.held += &text;
+        if self.held.len() > HELD_BYTES {
+            if let Err(e) = self.open("output").await {
+                self.held.clear();
+                self.log.lost = format!(" The rest is lost, since no file could be made: {e}.");
+            }
+        }
+    }
+
+    fn path(&self) -> String {
+        self.path.as_ref().map_or("no file".into(), |p| display(p))
+    }
+
+    /// Says where the whole output is.
+    pub(super) fn whole(&self) -> String {
+        match &self.path {
+            Some(p) => super::output::whole(p, self.log.size) + &self.log.lost,
+            None => self.log.lost.trim().into(),
+        }
+    }
+
+    /// Whether the last words look like a question, which nobody can answer.
+    pub(super) fn asks(&self) -> bool {
+        let last = self.log.tail.trim_end_matches([' ', '\t']);
+        last.ends_with([':', '?', ']', '>', ')']) && last.lines().last().is_some_and(|l| l.len() < 200)
+    }
+}
+
 /// An output file with a largest size. The command goes on when the file is full.
 struct Log {
     /// Gone once nothing more can be written.
@@ -148,8 +203,7 @@ struct Log {
 }
 
 impl Log {
-    async fn add(&mut self, mut text: String) {
-        keep_end(&mut self.tail, &text);
+    async fn write(&mut self, mut text: String) {
         let Some(mut file) = self.file.take() else { return };
         let full = text.len() > FILE_BYTES - self.size;
         if full {
@@ -167,24 +221,24 @@ impl Log {
     }
 }
 
-enum Stream {
+pub(super) enum Stream {
     Out,
     Err,
 }
 
 /// What a command writes, as it comes.
-struct Said {
+pub(super) struct Said {
     out: Text<ChildStdout>,
     err: Text<ChildStderr>,
 }
 
 impl Said {
-    fn by(process: &mut Process) -> Said {
-        Said { out: Text::from(process.0.stdout().take()), err: Text::from(process.0.stderr().take()) }
+    pub(super) fn by(process: &mut Process, hidden: &Hidden) -> Said {
+        Said { out: Text::from(process.0.stdout().take(), hidden), err: Text::from(process.0.stderr().take(), hidden) }
     }
 
     /// `None` when nothing holds either stream any more. Nothing is lost when this is dropped while it waits.
-    async fn next(&mut self) -> Option<(Stream, String)> {
+    pub(super) async fn next(&mut self) -> Option<(Stream, String)> {
         tokio::select! {
             Some(t) = self.out.next() => Some((Stream::Out, t)),
             Some(t) = self.err.next() => Some((Stream::Err, t)),
@@ -193,16 +247,17 @@ impl Said {
     }
 }
 
-/// Turns a stream into text without breaking a character that arrives in two pieces.
+/// Turns a stream into text without breaking a character that arrives in two pieces, and hides keys in it.
 struct Text<R> {
+    veil: Veil,
     from: Option<R>,
     buf: Vec<u8>,
     rest: Vec<u8>,
 }
 
 impl<R: AsyncRead + Unpin> Text<R> {
-    fn from(from: Option<R>) -> Text<R> {
-        Text { from, buf: vec![0; 16 * 1024], rest: vec![] }
+    fn from(from: Option<R>, hidden: &Hidden) -> Text<R> {
+        Text { veil: Veil::new(hidden), from, buf: vec![0; 16 * 1024], rest: vec![] }
     }
 
     async fn next(&mut self) -> Option<String> {
@@ -213,9 +268,12 @@ impl<R: AsyncRead + Unpin> Text<R> {
             if n == 0 {
                 self.from = None;
             }
-            if whole > 0 {
-                let text = String::from_utf8_lossy(&self.rest[..whole]).into_owned();
-                self.rest.drain(..whole);
+            let mut text = self.veil.add(&String::from_utf8_lossy(&self.rest[..whole]));
+            self.rest.drain(..whole);
+            if n == 0 {
+                text += &self.veil.end();
+            }
+            if !text.is_empty() {
                 return Some(text);
             }
         }
@@ -292,15 +350,16 @@ impl Tool for Monitor {
         let (program, jobs, notices) = (self.program.clone(), self.jobs.clone(), self.notices.clone());
         Box::pin(async move {
             let Ok(a) = args::<WatchArgs>("Monitor", job.input()) else { return Output::error("Wrong arguments.") };
-            let mut process = match program.start(&a.command, job.settings().project()) {
+            let mut process = match program.start(&a.command, job.settings()) {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };
+            let hidden = job.settings().env.hidden.clone();
             let (id, limit, what) = (jobs.number(), a.limit(), name(&a.description));
             jobs.start(id, what.clone(), async move {
                 let (mut lines, mut errors) = (Lines::default(), String::new());
                 let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{text}"));
-                let watch = watch(&mut process, &mut lines, &mut errors, send);
+                let watch = watch(&mut process, &hidden, &mut lines, &mut errors, send);
                 let end = match limit {
                     Some(ms) => tokio::time::timeout(Duration::from_millis(ms), watch)
                         .await
@@ -319,9 +378,15 @@ impl Tool for Monitor {
 }
 
 /// Sends lines until the command ends or prints far too much, and says which it was.
-async fn watch(process: &mut Process, lines: &mut Lines, errors: &mut String, send: impl Fn(String)) -> String {
+async fn watch(
+    process: &mut Process,
+    hidden: &Hidden,
+    lines: &mut Lines,
+    errors: &mut String,
+    send: impl Fn(String),
+) -> String {
     let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
-    let mut said = Said::by(process);
+    let mut said = Said::by(process, hidden);
     let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
     let mut due = None;
     loop {

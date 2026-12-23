@@ -27,6 +27,7 @@ async fn set(replies: Vec<Result<Reply, ModelError>>) -> Set {
     let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
     let mut config = Config::new(model.clone(), Settings::new(&root).unwrap(), user.clone());
     config.skills.clear();
+    config.options = no_retries();
     let agent = session::start(config).await.unwrap();
     Set { _dir: dir, root, user, model, agent }
 }
@@ -393,7 +394,7 @@ async fn an_agent_that_did_not_finish_says_why() {
     let task = |n: &str| ("Agent", json!({"description": "d", "prompt": "p", "name": n}));
     let mut cut = says("half").unwrap();
     cut.stop = Stop::MaxTokens;
-    let gone = Err(ModelError { kind: ErrorKind::Connection, message: "line down".into() });
+    let gone = Err(ModelError::new(ErrorKind::Connection, "line down"));
     let empty = ("Agent", json!({"description": "d", "prompt": " "}));
     let none = ("SendMessage", json!({"to": "a", "message": " "}));
     let mut s = set(vec![calls(&[task("a")]), Ok(cut), calls(&[task("b")]), gone, calls(&[task("a"), empty, none]), says("end")]).await;
@@ -406,9 +407,9 @@ async fn an_agent_that_did_not_finish_says_why() {
 }
 
 #[tokio::test]
-async fn a_message_to_an_agent_at_work_waits_for_it() {
+async fn a_message_to_an_agent_at_work_waits_for_it_if_told_to() {
     let task = json!({"description": "d", "prompt": "first", "name": "scout", "run_in_background": true});
-    let more = json!({"to": "scout", "message": "second"});
+    let more = json!({"to": "scout", "message": "second", "wait": true});
     // The agent only starts once the main agent waits, so the message finds it at work.
     let mut s = set(vec![calls(&[("Agent", task), ("SendMessage", more)]), says("x"), says("x"), says("x")]).await;
     say(&mut s).await;
@@ -523,9 +524,13 @@ fn message(to: &str, text: &str) -> (&'static str, Value) {
     ("SendMessage", json!({"to": to, "message": text}))
 }
 
+fn waits(to: &str, text: &str) -> (&'static str, Value) {
+    ("SendMessage", json!({"to": to, "message": text, "wait": true}))
+}
+
 #[tokio::test]
 async fn every_answer_of_an_agent_reaches_the_main_agent() {
-    let mut s = crew(vec![calls(&[task("scout", "one", true), message("scout", "two")])], |c| c).await;
+    let mut s = crew(vec![calls(&[task("scout", "one", true), waits("scout", "two")])], |c| c).await;
     let r = s.go().await;
     assert!(r[1].text.contains("gets this message next"), "{}", r[1].text);
     let news = s.news().await;
@@ -535,8 +540,8 @@ async fn every_answer_of_an_agent_reaches_the_main_agent() {
 
 #[tokio::test]
 async fn an_early_error_of_an_agent_is_not_hidden_by_a_later_answer() {
-    let gone = Err(ModelError { kind: ErrorKind::Connection, message: "line down".into() });
-    let list = calls(&[task("scout", "one", true), message("scout", "two")]);
+    let gone = Err(ModelError::new(ErrorKind::Connection, "line down"));
+    let list = calls(&[task("scout", "one", true), waits("scout", "two")]);
     let mut s = set(vec![list, says("ok"), gone, says("fine"), says("end")]).await;
     say(&mut s).await;
     s.agent.notice().await;
@@ -656,6 +661,7 @@ async fn a_new_model_is_there_for_new_agents_and_for_pages_and_pages_are_recorde
     let allow = |mut c: Config| {
         c.settings = c.settings.allow("WebFetch").unwrap();
         c.record = misan_harness::record::Recorder::to(dir.path()).unwrap();
+        c.options = no_retries();
         c
     };
     let mut s = crew(vec![], allow).await;
@@ -663,7 +669,7 @@ async fn a_new_model_is_there_for_new_agents_and_for_pages_and_pages_are_recorde
     let list = calls(&[("Agent", json!({"description": "d", "prompt": "p"})), fetch("what?")]);
     let mut read = says("read by the new one").unwrap();
     read.usage = Usage { input: 700, cached: 0, output: 30 };
-    let broken = Err(ModelError { kind: ErrorKind::Service, message: "reader broke".into() });
+    let broken = Err(ModelError::new(ErrorKind::Service, "reader broke"));
     let list = vec![list, says("report by the new one"), Ok(read), calls(&[fetch("again?")]), broken, says("done")];
     let new = Arc::new(Fake { replies: Mutex::new(list), ..Fake::default() });
     s.agent.set_model(new.clone());

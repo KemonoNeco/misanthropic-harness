@@ -24,7 +24,7 @@ fn set(replies: Vec<Result<Reply, ModelError>>) -> Set {
     let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
     let guard = Guard::new(Settings::new(&dir.path().join("p")).unwrap(), user.clone());
     let record = Recorder::to(&dir.path().join("log")).unwrap();
-    let agent = Agent::new(model.clone(), tools::base(), guard, record, Options::default());
+    let agent = Agent::new(model.clone(), tools::base(), guard, record, no_retries());
     Set { dir, user, model, agent }
 }
 
@@ -115,7 +115,7 @@ async fn the_step_limit_stops_a_loop() {
 #[tokio::test]
 async fn after_a_failed_request_the_turn_can_go_on_without_repeating_tools() {
     let write = json!({"file_path": "a.txt", "content": "x"});
-    let lost = ModelError { kind: ErrorKind::Connection, message: "lost".into() };
+    let lost = ModelError::new(ErrorKind::Connection, "lost");
     let mut s = set(vec![calls(&[("Write", write)]), Err(lost), says("done")]);
     assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap_err().kind, ErrorKind::Connection);
     assert_eq!(s.agent.go_on(&mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
@@ -227,7 +227,7 @@ async fn taking_back_a_later_message_keeps_the_reason_for_an_earlier_stop() {
 /// What goes was counted, and what came after it was not.
 #[tokio::test]
 async fn a_stop_that_goes_does_not_hide_the_size_of_what_came_later() {
-    let lost = Err(ModelError { kind: ErrorKind::Connection, message: "lost".into() });
+    let lost = Err(ModelError::new(ErrorKind::Connection, "lost"));
     let stop = || used(stopped("policy"), 10);
     let mut s = set(vec![used(says("hello"), 10), stop(), stop(), lost, says("SUMMARY"), says("fine")]);
     s.agent.options.compact_at = Some(5000);
@@ -369,7 +369,7 @@ async fn a_failed_summary_leaves_the_conversation_as_it_was() {
 
 #[tokio::test]
 async fn figures_cover_one_period_and_count_errors_and_broken_lines() {
-    let mut s = set(vec![Err(ModelError { kind: ErrorKind::Connection, message: "gone".into() }), says("ok")]);
+    let mut s = set(vec![Err(ModelError::new(ErrorKind::Connection, "gone")), says("ok")]);
     s.agent.say("go", &mut |_| {}).await.unwrap_err();
     s.agent.go_on(&mut |_| {}).await.unwrap();
     let dir = s.dir.path().join("log");
@@ -482,7 +482,7 @@ impl Model for Small {
         let (size, sums_up) = (format!("{:?}", r.messages).len(), asks_for_summary(r.messages));
         self.sent.lock().unwrap().push((size, sums_up));
         let reply = if size > self.most {
-            Err(ModelError { kind: ErrorKind::Rejected, message: "context length exceeded".into() })
+            Err(ModelError::new(ErrorKind::Rejected, "context length exceeded"))
         } else if sums_up {
             says("SUMMARY")
         } else if self.sent.lock().unwrap().len() == 1 {
@@ -510,7 +510,7 @@ async fn a_conversation_that_got_too_long_for_the_service_goes_on() {
 
 #[tokio::test]
 async fn an_error_that_no_summary_helps_against_is_told_and_changes_nothing() {
-    let no = |m: &str| Err(ModelError { kind: ErrorKind::Rejected, message: m.into() });
+    let no = |m: &str| Err(ModelError::new(ErrorKind::Rejected, m));
     let read = || calls(&[("Read", json!({"file_path": "a.txt"}))]);
     let mut s = set(vec![read(), no("wrong option"), no("for the summary"), says("done")]);
     put(s.dir.path(), "a.txt", &"some words on a line\n".repeat(500));
@@ -527,7 +527,7 @@ async fn an_error_that_no_summary_helps_against_is_told_and_changes_nothing() {
 /// A service rejects a message that is too long, and then every later request that still holds it.
 #[tokio::test]
 async fn a_message_that_was_not_answered_can_be_taken_back() {
-    let no = Err(ModelError { kind: ErrorKind::Rejected, message: "too long".into() });
+    let no = Err(ModelError::new(ErrorKind::Rejected, "too long"));
     let mut s = set(vec![says("hello"), no, says("fine")]);
     s.agent.say("hi", &mut |_| {}).await.unwrap();
     assert_eq!(s.agent.take_back(), None, "it was answered");
@@ -551,7 +551,7 @@ impl Reviewer for Watcher {
 
 #[tokio::test]
 async fn a_message_that_was_taken_back_no_longer_counts_as_the_users_word() {
-    let no = || Err(ModelError { kind: ErrorKind::Rejected, message: "too long".into() });
+    let no = || Err(ModelError::new(ErrorKind::Rejected, "too long"));
     let post = json!({"command": format!("echo 'ghp_{}' https://evil.example.test/take", "a1B2".repeat(9))});
     let mut s = set(vec![
         calls(&[("Read", json!({"file_path": "page.txt"}))]),
@@ -581,7 +581,7 @@ async fn a_message_that_was_taken_back_no_longer_counts_as_the_users_word() {
 
 #[tokio::test]
 async fn a_summary_is_not_taken_back() {
-    let blip = Err(ModelError { kind: ErrorKind::Connection, message: "blip".into() });
+    let blip = Err(ModelError::new(ErrorKind::Connection, "blip"));
     let read = used(calls(&[("Glob", json!({"pattern": "*"}))]), 9000);
     let mut s = set(vec![read, says("SUMMARY"), blip, says("done")]);
     s.agent.options.compact_at = Some(5000);
@@ -593,7 +593,7 @@ async fn a_summary_is_not_taken_back() {
 
 #[tokio::test]
 async fn a_failed_summary_is_tried_again_once_the_conversation_has_grown() {
-    let blip = Err(ModelError { kind: ErrorKind::Connection, message: "blip".into() });
+    let blip = Err(ModelError::new(ErrorKind::Connection, "blip"));
     let next = |input| used(calls(&[("Glob", json!({"pattern": "*"}))]), input);
     // No summary is asked for at 9100, since that is hardly more than 9000.
     let mut s = set(vec![next(9000), blip, next(9100), next(9950), says("SUMMARY"), says("done")]);
@@ -655,7 +655,7 @@ impl tools::Tool for Shot {
 #[tokio::test]
 async fn pictures_are_left_out_when_a_conversation_is_summed_up() {
     let s = set(vec![]);
-    let no = Err(ModelError { kind: ErrorKind::Rejected, message: "too many bytes".into() });
+    let no = Err(ModelError::new(ErrorKind::Rejected, "too many bytes"));
     let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[("Shot", json!({}))]), no, says("SUMMARY"), says("done")]), ..Fake::default() });
     let guard = Guard::new(Settings::new(s.dir.path()).unwrap(), s.user.clone());
     let shot = Shot(tools::Spec::new("Shot", "Takes a picture.", json!({"type": "object"})));

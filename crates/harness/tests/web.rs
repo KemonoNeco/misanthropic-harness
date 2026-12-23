@@ -467,6 +467,16 @@ async fn long_pages_are_cut_and_say_so() {
 }
 
 #[tokio::test]
+async fn the_file_of_a_page_that_was_not_loaded_to_its_end_is_not_called_the_whole_text() {
+    let s = site(|path| typed("text/plain", "x".repeat(if path == "/long" { 200_000 } else { 11 << 20 }))).await;
+    let mut w = Web::new();
+    let out = w.fetch(&s.url("/long")).await.unwrap().text;
+    assert!(out.contains("The whole text, 200000 bytes"), "{out}");
+    let out = w.fetch(&s.url("/huge")).await.unwrap().text;
+    assert!(out.contains("holds only what was loaded") && !out.contains("whole text"), "{out}");
+}
+
+#[tokio::test]
 async fn a_site_that_does_not_answer_is_given_up() {
     let s = site(|_| vec![]).await;
     let mut w = Web::new();
@@ -522,7 +532,7 @@ async fn a_page_is_kept_for_fifteen_minutes() {
 
 #[tokio::test]
 async fn trouble_with_the_reader_is_reported() {
-    let failed = || Err(ModelError { kind: ErrorKind::Service, message: "it broke".into() });
+    let failed = || Err(ModelError::new(ErrorKind::Service, "it broke"));
     let ended = |stop: Stop, text: &str| {
         let r = Reply { text: text.into(), stop, ..Reply::default() };
         move || Ok(r.clone())

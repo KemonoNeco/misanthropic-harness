@@ -1,6 +1,8 @@
 mod common;
 use common::*;
 use futures::future::BoxFuture;
+use misan_gate::XEffect;
+use misan_harness::effects::of_command;
 use misan_harness::guard::*;
 use misan_harness::model::{Message, ToolCall, ToolResult};
 use misan_harness::session::{self, Config};
@@ -279,6 +281,7 @@ async fn every_no_says_why_and_what_to_do_instead() {
 
     let (mut r, _) = judged(vec![Some(Verdict::Block("too risky".into())), None]);
     has(r.call("Bash", bash("echo 1")).await.unwrap_err(), &["too risky", "another way", "safer", "tell the user"]);
+    r.user.will(Answer::Nobody);
     has(r.call("Bash", bash("echo 2")).await.unwrap_err(), &["once more", "tell the user"]);
 }
 
@@ -311,12 +314,19 @@ async fn a_reviewer_decides_instead_of_the_user_and_sees_no_tool_results() {
 }
 
 #[tokio::test]
-async fn without_a_verdict_nothing_runs_and_the_user_still_confirms_deletions() {
-    let (mut r, _) = judged(vec![None, Some(Verdict::Allow)]);
+async fn without_a_verdict_the_user_decides_and_still_confirms_deletions() {
+    let (mut r, _) = judged(vec![None, None, None, Some(Verdict::Allow)]);
+    r.user.will(Answer::Nobody);
+    let e = r.call("Bash", json!({"command": "echo 0"})).await.unwrap_err();
+    assert_eq!(e.kind, "no verdict", "nobody is there, so it does not run");
+    r.user.will(Answer::Yes);
+    r.call("Bash", json!({"command": "echo 2"})).await.unwrap();
+    assert!(r.user.asked.lock().unwrap().iter().all(|q| q.why == Why::NoVerdict));
+    r.user.asked.lock().unwrap().clear();
     assert!(r.call("Bash", json!({"command": "echo 1"})).await.is_err());
-    assert_eq!(r.user.count(), 0);
-    assert!(r.call("Bash", json!({"command": "rm a"})).await.is_err());
     assert_eq!(r.user.count(), 1);
+    assert!(r.call("Bash", json!({"command": "rm a"})).await.is_err());
+    assert_eq!(r.user.count(), 2);
 }
 
 #[tokio::test]
@@ -326,10 +336,10 @@ async fn three_blocks_in_a_row_hand_the_decision_to_the_user() {
     for i in 0..7 {
         let _ = r.call("Bash", json!({ "command": format!("echo {i}") })).await;
     }
-    assert_eq!(r.user.count(), 0, "an allowed call starts the count again, and no verdict does not add to it");
+    assert_eq!(r.user.count(), 1, "only for the missing verdict: an allowed call starts the count again");
     r.user.will(Answer::Yes);
     r.call("Bash", json!({"command": "echo last"})).await.unwrap();
-    assert_eq!(r.user.count(), 1);
+    assert_eq!(r.user.count(), 2);
 }
 
 fn a_key() -> String {
@@ -1310,6 +1320,19 @@ async fn a_long_command_is_checked_against_rules_for_reading_in_no_time() {
 }
 
 #[tokio::test]
+async fn a_long_command_is_checked_against_guarded_files_in_no_time() {
+    let mut r = Rig::with(|mut s| {
+        let project = s.project().to_path_buf();
+        s.guard_instructions(&project.join("AGENTS.md"));
+        s.guard(&project.join("hooks"));
+        s
+    });
+    let start = std::time::Instant::now();
+    question(&mut r, "Bash", &long_command()).await;
+    assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+}
+
+#[tokio::test]
 async fn other_agents_go_on_while_a_command_is_checked() {
     let mut r = Rig::new();
     let (flag, seen) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(false)));
@@ -1796,5 +1819,81 @@ async fn a_wildcard_does_not_hide_which_file_a_command_opens() {
     }
     for c in ["cat o*.txt", "ls *.rs", "echo 'a.*b'"] {
         assert!(r.call("Bash", json!({ "command": c })).await.is_ok(), "{c}");
+    }
+}
+
+#[tokio::test]
+async fn a_command_that_changes_guarded_files_in_any_way_asks() {
+    let mut r = Rig::with(|mut s| {
+        let project = s.project().to_path_buf();
+        s.guard_instructions(&project.join("CLAUDE.md"));
+        s.allow("Bash").unwrap()
+    });
+    r.put(".claude/settings.json", "{}");
+    r.put("CLAUDE.md", "a\n");
+    for c in [
+        // From another folder.
+        "cd .claude && echo hi > settings.json",
+        // With programs that mostly only read.
+        "sort -o CLAUDE.md a", "sort -uoCLAUDE.md a", "sort --output=CLAUDE.md a", "uniq a CLAUDE.md", "tree -o CLAUDE.md",
+        "find . -fprint CLAUDE.md", "find . -fprintf CLAUDE.md %p", "find . -fls CLAUDE.md", "find a -execdir tee CLAUDE.md ;",
+        "find a -ok tee CLAUDE.md ;", "git diff --output=CLAUDE.md", "git log --output CLAUDE.md", "sed -Ei s/a/b/ CLAUDE.md",
+        "sed -ni p CLAUDE.md", "sed -n 'w CLAUDE.md' a", "sed 's/a/b/wCLAUDE.md' a",
+        // By way of a folder above them.
+        "mv other .claude", "mv .claude x", "cp -r other/. .claude", "rm -rf .claude", "rsync -a other/ .claude/",
+        "bash -c 'mv other .claude'", "find other -exec mv {} .claude ;", "cd .claude && rm -r .",
+        "mv .claude /tmp/x", "rm -rf .", "git mv .claude x",
+        // Into the folder that they are in.
+        "cp other/CLAUDE.md .", "mv other/CLAUDE.md .", "cp -r other/. .", "cp -r other/.claude .", "cp other/* .",
+        "rsync -a other/ .", "rsync -a --delete other/ ./", "cp -t . other/CLAUDE.md", "cd sub && cp ../other/CLAUDE.md ..",
+        "cp -rt . other/*", "cp --target-directory=. other/CLAUDE.md", "cp -rT other .", "ln -s other/CLAUDE.md",
+        "Copy-Item -Destination . -Path other/CLAUDE.md", "robocopy other . /E", "ls other | xargs -I{} cp other/{} .",
+        "ls other | xargs cp -t .", "cp \"$f\" .", "cd other && cp --parents .claude/settings.json ..", "rsync -a host:.claude .",
+    ] {
+        let q = question(&mut r, "Bash", c).await;
+        assert!(q.contains("WeakenOwnGuard") || q.contains("StandingRule"), "{q}");
+    }
+    let asked = r.user.count();
+    for c in [
+        "cat CLAUDE.md", "sort CLAUDE.md", "cd .claude && cat settings.json", "git diff CLAUDE.md", "sed -n 1,5p CLAUDE.md",
+        "sed s/was/is/ CLAUDE.md", "uniq -c -f 1 CLAUDE.md", "grep x .claude/settings.json > /dev/null", "cargo build .",
+        "ls .", "npm test", "git add .", "python x.py .", "find . -exec grep x {} +", "mv a.txt b.txt", "cp -r src out",
+        "cp a.txt .", "cp sub/a.txt ./", "mv sub/a.txt .", "cp -r src/lib .", "cp -r . /tmp/backup", "rsync -a ./ /tmp/backup/",
+        "ln -s ../x .", "cd sub && cp a.txt ..", "cp a.txt b.txt sub/", "cp -t . sub/a.txt", "git mv sub/a.txt .",
+        "cp -S.txt a.txt .", "cp -t /tmp/backup -r .", "Copy-Item sub/a.txt -Destination . -Force",
+    ] {
+        // Nothing of it runs.
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {c}")})).await), "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), asked);
+    // This is always asked about because it deletes, but not for the guarded files.
+    let q = question(&mut r, "Bash", "rm a.txt").await;
+    assert!(q.contains("PermanentDelete") && !q.contains("WeakenOwnGuard") && !q.contains("StandingRule"), "{q}");
+}
+
+#[test]
+fn a_host_option_of_docker_is_not_taken_for_a_call_for_help() {
+    for c in ["docker -H tcp://x push a/b", "podman -H tcp://x push a/b", "docker -H tcp://x compose push"] {
+        assert!(matches!(of_command(c)[..], [XEffect::PublishPublic]), "{c}");
+    }
+    for c in ["docker -h", "docker push -h", "docker push --help", "gh pr merge -h", "npm publish --help"] {
+        assert!(of_command(c).is_empty(), "{c}");
+    }
+}
+
+#[test]
+fn text_right_after_a_harmless_device_does_not_make_it_a_disk() {
+    let deletes = |c: &str| of_command(c).iter().any(|e| matches!(e, XEffect::PermanentDelete));
+    for c in [
+        "echo `which foo 2>/dev/null`", r#"awk '{print "x" > "/dev/stderr"}' f"#, "git commit -m 'send errors to >/dev/null.'",
+        "echo a > /dev/null,",
+    ] {
+        assert!(!deletes(c), "{c}");
+    }
+    for c in [
+        "cat x > /dev/sda", "cat x >/dev/nvme0n1p1", r#"cat x > "/dev/sda""#, "cat x >|/dev/sda", "`cat x > /dev/sda`",
+        r#"cat x > /dev/"$disk""#, r"type x > \\.\PhysicalDrive0", r"type x > '\\.\C:'",
+    ] {
+        assert!(deletes(c), "{c}");
     }
 }

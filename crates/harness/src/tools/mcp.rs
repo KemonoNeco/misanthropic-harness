@@ -27,6 +27,8 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::watch;
+use crate::env::Env;
+use super::output::Keeper;
 use tokio::time::timeout;
 
 /// Characters of a tool's description.
@@ -219,12 +221,14 @@ impl Process {
         args: &[String],
         env: &[(String, String)],
         project: &Path,
+        inherited: &Env,
     ) -> Result<(Process, (ChildStdout, ChildStdin)), String> {
         let own = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.into());
         // On Windows this also finds scripts such as npx.cmd.
         let found = which::which_in(program, own.or_else(|| std::env::var_os("PATH")), project)
             .map_err(|_| format!("there is no program {program:?}"))?;
         let mut wrap = CommandWrap::with_new(found, |c| {
+            inherited.strip(c, &[crate::effects::program_name(program)]);
             c.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(project);
             c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             // Keeps scripts from running a program of the project instead of the one they mean.
@@ -349,13 +353,13 @@ impl From<String> for NoStart {
     }
 }
 
-async fn greet(s: &Server, project: &Path, how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
+async fn greet(s: &Server, project: &Path, inherited: &Env, how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
     let me = wire::Implementation::new("misan", env!("CARGO_PKG_VERSION"));
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
         At::Command { program, args, env } => {
-            let project = project.to_path_buf();
-            let start = move || Process::start(&program, &args, &env, &project);
+            let (project, inherited) = (project.to_path_buf(), inherited.clone());
+            let start = move || Process::start(&program, &args, &env, &project, &inherited);
             let started = tokio::task::spawn_blocking(start).await.map_err(|e| e.to_string())?;
             let (process, pipes) = started?;
             (serve_client_with_lifecycle(me, pipes, how).await, Some(process))
@@ -383,11 +387,11 @@ async fn greet(s: &Server, project: &Path, how: ClientLifecycleMode) -> Result<(
 }
 
 impl Connection {
-    async fn open(s: &Server, project: &Path) -> Result<(Connection, Vec<wire::Tool>), String> {
+    async fn open(s: &Server, project: &Path, env: &Env) -> Result<(Connection, Vec<wire::Tool>), String> {
         // Nearly every server knows the older greeting. Those that dropped it refuse, and get the newer one.
         let new = ClientLifecycleMode::Discover { preferred_versions: vec![wire::ProtocolVersion::LATEST] };
-        let (service, process) = match greet(s, project, ClientLifecycleMode::Initialize).await {
-            Err(old) if old.refused => greet(s, project, new).await.map_err(|_| old.why)?,
+        let (service, process) = match greet(s, project, env, ClientLifecycleMode::Initialize).await {
+            Err(old) if old.refused => greet(s, project, env, new).await.map_err(|_| old.why)?,
             other => other.map_err(|e| e.why)?,
         };
         let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process };
@@ -447,13 +451,19 @@ impl Connection {
 
 /// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
 pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    connect_with(servers, project, &Env::default()).await
+}
+
+/// The same with the user's choice of the keys that servers get from the environment. What a server is given by
+/// [`Server::with`] always reaches it.
+pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let project = crate::settings::native(project);
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
         async move {
             s.check(before)?;
             let late = || Err(format!("it did not answer within {} ms", s.connect_time.as_millis()));
-            let open = timeout(s.connect_time, Connection::open(&s, project)).await.unwrap_or_else(|_| late());
+            let open = timeout(s.connect_time, Connection::open(&s, project, env)).await.unwrap_or_else(|_| late());
             open.map_err(|e| s.private().clean(e))
         }
     };
@@ -580,7 +590,8 @@ impl Tool for McpTool {
         self.deferred
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (c, args) = (self.server.clone(), job.input().as_object().cloned().unwrap_or_default());
+        let (c, keeper) = (self.server.clone(), job.keeper());
+        let args = job.input().as_object().cloned().unwrap_or_default();
         let call = CallToolRequestParams::new(self.real.clone()).with_arguments(args);
         Box::pin(async move {
             let r = match c.wait(c.service.call_tool(call)).await {
@@ -598,7 +609,7 @@ impl Tool for McpTool {
                 if let (true, Some(v)) = (answer.is_empty(), &r.structured_content) {
                     answer.text(&json_text(v));
                 }
-                answer.done(r.is_error == Some(true))
+                answer.done(r.is_error == Some(true), &keeper)
             })
             .await
         })
@@ -617,7 +628,6 @@ fn outside(input: &Value) -> Plan {
 #[derive(Default)]
 struct Answer {
     out: Output,
-    left_out: usize,
     /// Bytes of the lines that say whose text follows.
     marks: usize,
     /// Bytes of the pictures so far.
@@ -630,12 +640,10 @@ impl Answer {
             return;
         }
         let text = &mut self.out.text;
-        if !text.is_empty() && text.len() < TEXT {
+        if !text.is_empty() {
             text.push('\n');
         }
-        let part = cut(t, TEXT.saturating_sub(text.len()));
-        text.push_str(part);
-        self.left_out += t.len() - part.len();
+        text.push_str(t);
     }
 
     /// Starts what a server says.
@@ -695,11 +703,14 @@ impl Answer {
         self.out.text.len() == self.marks && self.out.images.is_empty()
     }
 
-    fn done(self, error: bool) -> Output {
+    /// Text that is too long goes to a file as a whole.
+    fn done(self, error: bool, keeper: &Keeper) -> Output {
         let empty = self.is_empty();
         let mut out = Output { error, ..self.out };
-        if self.left_out > 0 {
-            out.text += &format!("\n[{} bytes left out. Ask for less at a time to see them.]", self.left_out);
+        let part = cut(&out.text, TEXT);
+        if part.len() < out.text.len() {
+            let where_to = keeper.keep(&out.text, true);
+            out.text = format!("{part}\n[{} bytes left out. {where_to}]", out.text.len() - part.len());
         } else if empty {
             out.text += "\n[No output]";
         }
@@ -758,7 +769,7 @@ impl Tool for ListResources {
         Ok(Plan { names, ..outside(input) })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let servers = self.servers(job.input());
+        let (servers, keeper) = (self.servers(job.input()), job.keeper());
         Box::pin(async move {
             let servers = match servers {
                 Ok(s) => s,
@@ -776,7 +787,7 @@ impl Tool for ListResources {
                     }
                 }
             }
-            answer.done(error)
+            answer.done(error, &keeper)
         })
     }
 }
@@ -817,7 +828,7 @@ impl Tool for ReadResource {
         Ok(Plan { names, ..outside(input) })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let what = self.what(job.input());
+        let (what, keeper) = (self.what(job.input()), job.keeper());
         Box::pin(async move {
             let (c, uri) = match what {
                 Ok(w) => w,
@@ -831,7 +842,7 @@ impl Tool for ReadResource {
                 let mut answer = Answer::default();
                 answer.says(&c.name);
                 r.contents.iter().for_each(|r| answer.resource(r));
-                answer.done(false)
+                answer.done(false, &keeper)
             })
             .await
         })
@@ -868,7 +879,7 @@ impl Tool for ReadFolder {
         Ok(Plan { names, ..outside(input) })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let what = self.what(job.input());
+        let (what, keeper) = (self.what(job.input()), job.keeper());
         Box::pin(async move {
             let (c, uri) = match what {
                 Ok(w) => w,
@@ -887,11 +898,11 @@ impl Tool for ReadFolder {
                     Err(e) => return Output::error(e),
                 }
                 if next.is_none() {
-                    return answer.done(false);
+                    return answer.done(false, &keeper);
                 }
             }
             answer.text("[The list goes on.]");
-            answer.done(false)
+            answer.done(false, &keeper)
         })
     }
 }

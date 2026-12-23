@@ -18,11 +18,11 @@
   const waiting = new Map()
   const agent = async (prompt, options = {}) => {
     need(typeof prompt === 'string' && prompt.trim(), 'agent needs a prompt that is a text and not empty')
-    const { label = '', schema, ...rest } = options ?? {}
-    need(!Object.keys(rest).length, `agent has no option ${Object.keys(rest)}. Its options are label and schema`)
+    const { label = '', schema, agentType, ...rest } = options ?? {}
+    need(!Object.keys(rest).length, `agent has no option ${Object.keys(rest)}. Its options are label, schema and agentType`)
     const isObject = typeof schema === 'object' && schema && (schema.type ?? 'object') === 'object'
     need(schema === undefined || isObject, 'the schema of agent must be a JSON Schema of an object')
-    const id = start(text(prompt), text(label), schema && text(JSON.stringify(schema)))
+    const id = start(text(prompt), text(label), schema && text(JSON.stringify(schema)), agentType === undefined ? undefined : text(agentType))
     const result = await new Promise((yes, no) => waiting.set(id, [yes, no]))
     if (result === null) note(`Agent ${label || id} gave no object that fits the schema, so its result is null.`, false)
     return result

@@ -44,13 +44,28 @@ which `crates/harness/tests/layers.rs` checks.
 | Module | What it does |
 |---|---|
 | `session` | Puts a session together from a `Config` |
-| `agent` | The core loop, and summing up long conversations |
+| `agent` | The core loop |
+| `steer` | Reaching an agent while it works, from the user or another session |
+| `compact`, `facts` | Summing up long conversations, and the exact details that must outlive that |
+| `retry` | Asking again when a reply breaks off |
+| `store` | Saved sessions, in one SQLite database |
+| `layers` | The system prompt, from the files of an agent and of the project |
+| `review` | A ready reviewer that is a model |
+| `loops` | Notices an agent that goes in circles |
+| `env` | Keeps keys away from commands, and out of what is shown and saved |
 | `guard`, `effects`, `secrets` | Decide about calls, and find out what commands do |
 | `settings` | The user's allow, ask and deny rules, and paths |
 | `model` | Connections to services, and the message format they translate |
 | `tools` | The tools, one file or folder each |
 | `plugin` | The seam for everything else |
 | `record` | A local log for measuring |
+
+## What is saved, and what counts after a restart
+
+Each message, the start and the end of each call, and each summary is written before the next step begins. Beside them lies what the
+session knows: refusals, addresses that content named, the task list, the system prompt and the state of plugins. When a session
+goes on, **what restricts is still known, and what permits is not**: approvals are gone, and files have to be read again. A call that
+had begun gets a result that says it was interrupted, and is not run again.
 
 ## Base or plugin?
 

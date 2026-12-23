@@ -1,7 +1,8 @@
 //! The task list of a session. All its agents share it.
 
 use super::*;
-use serde::Deserialize;
+use crate::plugin::{Hooks, Who};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -13,7 +14,7 @@ const DESCRIPTION: usize = 10_000;
 /// Blocking tasks named in a line of TaskList.
 const NAMED: usize = 5;
 
-#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Status {
     Pending,
@@ -33,6 +34,7 @@ impl Status {
     }
 }
 
+#[derive(Deserialize, Serialize)]
 struct Task {
     subject: String,
     description: String,
@@ -41,7 +43,7 @@ struct Task {
     owner: Option<String>,
 }
 
-#[derive(Default)]
+#[derive(Default, Deserialize, Serialize)]
 struct List {
     tasks: BTreeMap<u64, Task>,
     /// Pairs of a task and one that has to wait for it.
@@ -210,13 +212,49 @@ pub struct TaskTool(Spec, Which, Arc<Mutex<List>>);
 
 /// TaskCreate, TaskGet, TaskUpdate and TaskList for one new list.
 pub fn all() -> Vec<Arc<dyn Tool>> {
+    tools(&Tasks::default())
+}
+
+/// Under this name the list goes through summaries.
+pub(crate) const NAME: &str = "task list";
+
+/// A task list. All copies are the same one.
+#[derive(Clone, Default)]
+pub(crate) struct Tasks(Arc<Mutex<List>>);
+
+/// Brings the task list through a summary.
+impl Hooks for Tasks {
+    fn carries(&self, _: &Who) -> Option<String> {
+        let list = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (done, open): (Vec<_>, Vec<_>) = list.tasks.iter().partition(|(_, t)| t.status == Status::Completed);
+        let line = |(id, t): &(&u64, &Task)| list.line(**id, t);
+        // The open ones first, in case there are too many.
+        let lines: Vec<_> = open.iter().chain(&done).map(line).collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    }
+}
+
+impl Tasks {
+    /// The list for saving it.
+    pub fn saved(&self) -> String {
+        serde_json::to_string(&*self.0.lock().unwrap_or_else(PoisonError::into_inner)).unwrap_or_default()
+    }
+
+    pub fn restore(&self, old: &Value) -> serde_json::Result<()> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = List::deserialize(old)?;
+        Ok(())
+    }
+}
+
+/// The tools for this list.
+pub(crate) fn tools(tasks: &Tasks) -> Vec<Arc<dyn Tool>> {
     let object = |properties: Value, required: Value| {
         json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
     };
     let text = || json!({"type": "string"});
     let ids = |what: &str| json!({"type": "array", "items": {"type": "string"}, "description": what});
     let active = json!({"type": "string", "description": "Shown while it is worked on, such as \"Running tests\""});
-    let list = Arc::<Mutex<List>>::default();
+    let list = &tasks.0;
     let tool = |name: &str, about: &str, schema, which| {
         Arc::new(TaskTool(Spec::new(name, about, schema), which, list.clone())) as Arc<dyn Tool>
     };

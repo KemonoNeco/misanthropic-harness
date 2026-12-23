@@ -2,9 +2,11 @@
 mod common;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
+use misan_harness::retry::{Patient, Retries};
 use misan_harness::tools::Spec;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -88,7 +90,7 @@ fn tool() -> Spec {
     Spec::new("Read", "Reads.", json!({"type": "object", "properties": {}}))
 }
 
-async fn ask(m: &Http, messages: &[Message]) -> (Result<Reply, ModelError>, String) {
+async fn ask(m: &dyn Model, messages: &[Message]) -> (Result<Reply, ModelError>, String) {
     let mut heard = String::new();
     let tools = [tool()];
     let r = Request { system: "Be brief.", tools: &tools, messages, max_output: Some(500) };
@@ -207,10 +209,11 @@ async fn a_conversation_can_move_to_another_service() {
 async fn a_busy_service_is_tried_again_and_a_wrong_key_is_not() {
     let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
     let s = server(vec![(503, "{}".into()), (429, "{}".into()), (200, done)]).await;
-    assert!(ask(&Http::new(Api::Responses, &s.url, "x"), &[Message::User("hi".into())]).await.0.is_ok());
+    let patient = |m: Http| Patient::new(Arc::new(m), Retries { waits: vec![Duration::from_millis(1); 5], in_turn: 10 });
+    assert!(ask(&patient(Http::new(Api::Responses, &s.url, "x")), &[Message::User("hi".into())]).await.0.is_ok());
     assert_eq!(s.got.lock().unwrap().len(), 3);
     let s = server(vec![(401, "bad key sk-secret-1".into()), (200, String::new())]).await;
-    let m = Http::new(Api::Responses, &s.url, "x").key("sk-secret-1");
+    let m = patient(Http::new(Api::Responses, &s.url, "x").key("sk-secret-1"));
     let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
     assert_eq!(e.kind, ErrorKind::Auth);
     assert!(!e.message.contains("sk-secret-1"), "the key must not show up in messages");

@@ -13,17 +13,20 @@ pub(crate) mod hooks;
 
 pub use calls::{Answered, Caller};
 pub(crate) use calls::Ask;
-pub use hooks::{Called, Ending, Hooks, Then};
+pub use hooks::{Called, Ending, Hooks, Then, Told, CARRIED_BYTES};
 
+use crate::model::Model;
 use crate::settings::Settings;
+use crate::steer::Address;
+use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
 use crate::tools::{Access, Tool};
 pub use misan_gate::XEffect;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 pub trait Plugin: Send + Sync {
     /// For messages, such as `loop-guard`.
@@ -66,28 +69,87 @@ pub(crate) struct Say {
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
 }
 
+#[derive(Default)]
+struct Kept {
+    all: BTreeMap<String, Value>,
+    /// Only as long as the session is there, since a plugin can outlive it.
+    saver: Option<Weak<Saver>>,
+}
+
+/// What all plugins keep for a session, by their names.
+#[derive(Clone, Default)]
+pub(crate) struct States(Arc<Mutex<Kept>>);
+
+impl States {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    pub fn of(all: BTreeMap<String, Value>, saver: Option<&Arc<Saver>>) -> States {
+        States(Arc::new(Mutex::new(Kept { all, saver: saver.map(Arc::downgrade) })))
+    }
+    pub fn saved(&self) -> crate::store::States {
+        self.lock().all.iter().map(|(name, v)| (format!("{STATE}{name}"), v.to_string())).collect()
+    }
+}
+
+/// The keys of these states in the store begin with this.
+pub(crate) const STATE: &str = "plugin:";
+
+/// What a plugin keeps for a session. It is data, and never counts as an approval by the user.
+#[derive(Clone)]
+pub struct State {
+    plugin: String,
+    all: States,
+}
+
+impl State {
+    /// What was kept last, also in an earlier run of the session.
+    pub fn get(&self) -> Option<Value> {
+        self.all.lock().all.get(&self.plugin).cloned()
+    }
+
+    /// Keeps this value in place of the last one. It is saved at once if the session is, or with the agent's next step if
+    /// that fails.
+    pub fn set(&self, value: Value) {
+        let text = value.to_string();
+        let mut kept = self.all.lock();
+        kept.all.insert(self.plugin.clone(), value);
+        if let Some(s) = kept.saver.as_ref().and_then(Weak::upgrade) {
+            let _ = s.write(&[], vec![(format!("{STATE}{}", self.plugin), text)]);
+        }
+    }
+}
+
 /// Collects what plugins add to one session.
 pub struct Registry {
-    settings: Arc<Settings>,
-    notices: Notices,
-    jobs: Arc<Jobs>,
     plugin: String,
     pub(crate) tools: Vec<Arc<dyn Tool>>,
     pub(crate) main_tools: Vec<Arc<dyn Tool>>,
     pub(crate) instructions: String,
+    pub(crate) guarded: Vec<PathBuf>,
+    base: Base,
     say: Say,
 }
 
+/// What the session has for its plugins.
+pub(crate) struct Base {
+    pub settings: Arc<Settings>,
+    pub notices: Notices,
+    pub jobs: Arc<Jobs>,
+    pub address: Address,
+    pub judge: Arc<dyn Model>,
+    pub states: States,
+}
+
 impl Registry {
-    pub(crate) fn new(settings: Arc<Settings>, notices: Notices, jobs: Arc<Jobs>) -> Registry {
+    pub(crate) fn new(base: Base) -> Registry {
         Registry {
-            settings,
-            notices,
-            jobs,
+            base,
             plugin: String::new(),
             tools: vec![],
             main_tools: vec![],
             instructions: String::new(),
+            guarded: vec![],
             say: Say::default(),
         }
     }
@@ -115,20 +177,42 @@ impl Registry {
         Ok(())
     }
 
+    /// Marks a file or folder that says what the agent may do, such as the settings of a plugin that runs the user's
+    /// programs. The user is always asked before an agent changes it.
+    pub fn guard(&mut self, path: &Path) {
+        self.guarded.push(path.into());
+    }
+
     /// The session's settings, such as its project folder.
     pub fn settings(&self) -> &Arc<Settings> {
-        &self.settings
+        &self.base.settings
     }
 
     /// Sends the main agent notices, for example when long work ends.
     pub fn notices(&self) -> Notices {
-        self.notices.clone()
+        self.base.notices.clone()
     }
 
     /// The session's background tasks. They stop with the session. A tool that starts one reports its number in
     /// [`Output::started`](crate::tools::Output::started), so that the agent may stop it.
     pub fn jobs(&self) -> Arc<Jobs> {
-        self.jobs.clone()
+        self.base.jobs.clone()
+    }
+
+    /// Where other sessions can write to this one. A plugin that lets them hands it to theirs.
+    pub fn address(&self) -> Address {
+        self.base.address.clone()
+    }
+
+    /// The model that judges whether something is done: one that the user chose for this, or the session's. Its requests go
+    /// into the record.
+    pub fn judge(&self) -> Arc<dyn Model> {
+        self.base.judge.clone()
+    }
+
+    /// What this plugin keeps for the session. It is saved with it and there again when it goes on.
+    pub fn state(&self) -> State {
+        State { plugin: self.plugin.clone(), all: self.base.states.clone() }
     }
 
     /// Adds a tool for every agent of the session, sub-agents that only look around included.
@@ -155,6 +239,11 @@ impl Registry {
         self.say.rules.push((self.plugin.clone(), Box::new(rule)));
     }
 
+    /// The same for a part of the base that works like a plugin.
+    pub(crate) fn base_hooks(&mut self, name: &str, hooks: impl Hooks + 'static) {
+        self.say.hooks.push((name.into(), Box::new(hooks)));
+    }
+
     /// Adds hooks: before a call runs, after it, and when a turn ends. They hold for every agent.
     pub fn hooks(&mut self, hooks: impl Hooks + 'static) {
         self.say.hooks.push((self.plugin.clone(), Box::new(hooks)));
@@ -162,7 +251,7 @@ impl Registry {
 }
 
 /// The base harness's tools that a session may lack, depending on the computer and the configuration.
-const RESERVED: &[&str] = &[
+pub(crate) const RESERVED: &[&str] = &[
     "Bash",
     "computer",
     "ListMcpResourcesTool",

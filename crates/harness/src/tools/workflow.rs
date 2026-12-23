@@ -4,6 +4,7 @@ mod script;
 
 use super::agents::{report, Make};
 use super::jobs::{Jobs, Notices};
+use super::output::Keeper;
 use super::*;
 use crate::guard::Shared;
 use crate::settings::{display, Decision, Settings, Subject};
@@ -30,11 +31,15 @@ const PATIENCE: Duration = Duration::from_secs(script::TIME.as_secs() + 2);
 struct Crew {
     make: Arc<Make>,
     settings: Arc<Settings>,
+    /// The names of the agents that the user defined.
+    roles: Arc<[String]>,
     /// The start of each agent's name.
     name: Arc<str>,
     slots: Arc<Semaphore>,
     /// What was declined in the session, which no agent may be asked to do.
     shared: Arc<Shared>,
+    /// Where a result goes that is too long.
+    keeper: Keeper,
 }
 
 impl Crew {
@@ -61,11 +66,18 @@ impl Crew {
         // A script can join or escape what its text spells out, so what each agent is told is checked again.
         let mut told = prompt.clone();
         schema.iter().for_each(|s| words(s, &mut told));
-        if self.shared.passes_on(&told) {
+        if self.shared.passes_on(&self.settings.env.hidden.hide(told)) {
             return Err(format!("{label} asks for something that was declined or blocked here, so it did not start. \
                                 Leave that part out, or ask the user."));
         }
-        let input = json!({"description": label, "prompt": prompt});
+        let mut input = json!({"description": label, "prompt": prompt});
+        if let Some(role) = ask.role {
+            if !self.roles.contains(&role) {
+                let all = if self.roles.is_empty() { "none".into() } else { self.roles.join(", ") };
+                return Err(format!("{label}: there is no agentType {role:?}. There are: {all}."));
+            }
+            input["subagent_type"] = role.into();
+        }
         let mut agent = (self.make)(&format!("{}/{label}", self.name), &input, self.settings);
         // With a schema, an empty answer gets a second try like any answer without an object.
         let plain = schema.is_none();
@@ -126,6 +138,7 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
     if let Err(e) = script::start(script, args, to, answers, stop.0.clone()) {
         return format!("did not finish: its thread did not start: {e}.");
     }
+    let keeper = crew.keeper.clone();
     let mut at_work = FuturesUnordered::new();
     let mut asked = 0;
     // The turns that the script still has to finish, and when it was last heard of.
@@ -153,7 +166,10 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
     };
     let mut text = match result {
         Ok(r) if r.is_empty() => format!("is done, with {asked} agents. It returned nothing.\n"),
-        Ok(r) => format!("is done, with {asked} agents. It returned:\n{}\n", shortened(&r, RESULT_BYTES)),
+        Ok(r) => {
+            let rest = if r.len() > RESULT_BYTES { format!(" {}", keeper.keep(&r, false)) } else { String::new() };
+            format!("is done, with {asked} agents. It returned:\n{}{rest}\n", shortened(&r, RESULT_BYTES))
+        }
         Err(e) => format!("did not finish, with {asked} agents: {}.\n", shortened(e.trim_end_matches('.'), script::ERROR_BYTES)),
     };
     if !at_work.is_empty() {
@@ -174,6 +190,7 @@ pub struct Workflow {
     settings: Arc<Settings>,
     slots: Arc<Semaphore>,
     shared: Arc<Shared>,
+    roles: Arc<[String]>,
 }
 
 #[derive(Deserialize)]
@@ -205,6 +222,7 @@ impl Workflow {
         notices: Notices,
         settings: Arc<Settings>,
         shared: Arc<Shared>,
+        roles: Arc<[String]>,
     ) -> Workflow {
         let schema = json!({
             "type": "object",
@@ -219,7 +237,7 @@ impl Workflow {
                     asked for it. Load the skill workflow-authoring first: it explains scripts. Runs in the \
                     background; a notice brings the result.";
         let slots = Arc::new(Semaphore::new(AT_ONCE));
-        Workflow { spec: Spec::new("Workflow", text, schema), make, jobs, notices, settings, slots, shared }
+        Workflow { spec: Spec::new("Workflow", text, schema), make, jobs, notices, settings, slots, shared, roles }
     }
 
     /// Reads a script file, and says where it really is. The guard only sees that a workflow runs, so the rules for
@@ -305,8 +323,8 @@ impl Tool for Workflow {
             let id = self.jobs.number();
             let settings = job.shared_settings();
             let (make, slots) = (self.make.clone(), self.slots.clone());
-            let shared = self.shared.clone();
-            let crew = Crew { make, settings, name: format!("{name} {id}").into(), slots, shared };
+            let (shared, keeper) = (self.shared.clone(), job.keeper());
+            let crew = Crew { make, settings, name: format!("{name} {id}").into(), slots, shared, keeper, roles: self.roles.clone() };
             let (notices, what) = (self.notices.clone(), format!("workflow {name}: {}", cut(&description, 100)));
             let work = lead(crew, text, a.args.map(|v| v.to_string()));
             self.jobs.start(id, what, async move {
