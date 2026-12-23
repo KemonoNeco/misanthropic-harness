@@ -222,6 +222,17 @@ pub(crate) const NAME: &str = "task list";
 #[derive(Clone, Default)]
 pub(crate) struct Tasks(Arc<Mutex<List>>);
 
+/// The list as a summary has it, in at most `most` bytes and a line about the rest. It is cut at its end and between
+/// tasks, so that open ones go first.
+pub(crate) fn fit(list: &str, most: usize) -> String {
+    if list.len() <= most {
+        return list.into();
+    }
+    let kept = list.get(..=list.floor_char_boundary(most)).and_then(|l| l.rfind('\n')).unwrap_or(0);
+    let left = list[kept..].trim_start().lines().count();
+    format!("{}\n[{left} more tasks were left out here]", &list[..kept])
+}
+
 /// Brings the task list through a summary.
 impl Hooks for Tasks {
     fn carries(&self, _: &Who) -> Option<String> {
