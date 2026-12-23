@@ -5,6 +5,7 @@
 //! read the files, and they never lie in the project folder.
 
 use crate::env::Hidden;
+use crate::layers::is_name;
 use crate::model::{Message, ToolResult};
 use crate::record::hide_in;
 use crate::tools::output::{private_file, private_folder};
@@ -309,8 +310,18 @@ impl Store {
 
     /// Opens a session to go on with it.
     pub(crate) fn resume(&self, id: &str, hidden: Hidden) -> io::Result<(Saver, Old)> {
-        let session = self.get(id)?;
-        let saver = self.saver(id.into(), Open { _lock: self.lock(id)?, new: Mutex::new(None) }, hidden);
+        // An id names a file, so it must not lead out of the folder.
+        if !is_name(id) {
+            return Err(missing(id));
+        }
+        // Locked first, else it could be deleted between the look and the lock.
+        let lock = self.lock(id)?;
+        let session = self.get(id).inspect_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                let _ = std::fs::remove_file(self.lock_file(id));
+            }
+        })?;
+        let saver = self.saver(id.into(), Open { _lock: lock, new: Mutex::new(None) }, hidden);
         let mut old = Old { session: Some(session), ..Old::default() };
         let db = self.db();
         let read = || -> rusqlite::Result<_> {
@@ -618,12 +629,15 @@ impl Saver {
             let main = self.is_main();
             let count = lines.iter().filter(|l| main && l.kind == "message").count() as i64;
             let sql = "UPDATE sessions SET updated = ?2, messages = messages + ?3, first = coalesce(first, ?4) WHERE id = ?1";
-            t.prepare_cached(sql)?.execute(params![self.session, now, count, first.filter(|_| main)])
+            match t.prepare_cached(sql)?.execute(params![self.session, now, count, first.filter(|_| main)])? {
+                // Deleted by another program meanwhile, against the lock. An error undoes all of this.
+                0 => Err(rusqlite::Error::QueryReturnedNoRows),
+                _ => Ok(()),
+            }
         };
         match self.store.write(write) {
-            // Deleted by another program meanwhile, against the lock.
-            Ok(0) => Err("The session is no longer in the store.".into()),
-            Ok(_) => {
+            Err(rusqlite::Error::QueryReturnedNoRows) => Err("The session is no longer in the store.".into()),
+            Ok(()) => {
                 *new = None;
                 saved.extend(states);
                 if lines.iter().any(|l| l.kind == "forget") {
@@ -654,6 +668,46 @@ mod tests {
         });
         Store::open(&folder).unwrap();
         done.join().unwrap();
+    }
+
+    fn count(store: &Store, sql: &str) -> i64 {
+        store.db().query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn nothing_is_kept_of_a_step_of_a_session_that_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s")).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let line = |t: &str| Line::message(&Message::User(t.into()));
+        saver.write(&[line("one")], vec![]).unwrap();
+        // As another program would that does not heed the lock.
+        store.db().execute_batch("DELETE FROM words; DELETE FROM events; DELETE FROM sessions").unwrap();
+        assert!(saver.write(&[line("two")], vec![("k".into(), "1".into())]).is_err());
+        for table in ["events", "words", "state"] {
+            assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
+        }
+    }
+
+    #[test]
+    fn a_session_is_looked_up_only_once_no_one_else_can_delete_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s")).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&[Line::message(&Message::User("one".into()))], vec![]).unwrap();
+        let id = saver.session().to_string();
+        // Held, so whatever is not in the store just now is not looked at.
+        store.db().execute_batch("DELETE FROM sessions").unwrap();
+        let e = store.resume(&id, Hidden::default()).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        drop(saver);
+        // No file stays for an id that there is no session of, and none is made outside of its folder.
+        for unknown in [id.as_str(), "nope", "../sessions.db"] {
+            let e = store.resume(unknown, Hidden::default()).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
+        }
+        assert_eq!(std::fs::read_dir(store.folder().join("open")).unwrap().count(), 0);
+        assert!(store.folder().join("sessions.db").is_file());
     }
 
     #[test]
