@@ -233,9 +233,14 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
             while chars.next_if(|(_, c)| *c != '\n').is_some() {}
         } else if c.is_whitespace() && c != '\n' {
             words.extend(word.take());
+        } else if c == '<' && text[at..].starts_with("<<<") {
+            // The word after it is what the command reads, not a file, and no here-document begins.
+            words.extend(word.take());
+            chars.next();
+            chars.next();
         } else if matches!(c, '<' | '>') {
             words.extend(word.take());
-            let here = c == '<' && text[at..].starts_with("<<") && !text[at..].starts_with("<<<");
+            let here = c == '<' && text[at..].starts_with("<<");
             if here {
                 chars.next();
                 chars.next_if(|(_, c)| *c == '-');
@@ -541,7 +546,10 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
         let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
         let Some(at) = starts(&words).checked_sub(1) else { return false };
         let behind = behind_options(&words);
-        let scripts = words[..behind.end.max(at + 1)].iter().any(|w| TAKE_SCRIPTS.contains(&program(w)));
+        let shell = |w: &String| TAKE_SCRIPTS.contains(&program(w));
+        // Also `wsl bash -c` and `docker exec x sh -c`.
+        let told = words.windows(2).any(|w| shell(&w[0]) && w[1].starts_with('-') && w[1].ends_with('c'));
+        let scripts = told || words[..behind.end.max(at + 1)].iter().any(shell);
         if (0..=at).chain(behind).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
             return true;
         }

@@ -1859,7 +1859,9 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
     }
     let run = [
         "git add . && git commit -m x", "bash -c 'git add . && git commit -m x'", "echo \"$(git commit -m x)\"",
-        "bash <<EOF\ngit commit -m x\nEOF", "iex \"git commit -m x\"",
+        "bash <<EOF\ngit commit -m x\nEOF", "iex \"git commit -m x\"", "cat <<< \"a\"\ngit commit -m x",
+        "grep -q x <<< \"$out\"\ngit commit -m x", "bash <<< \"git commit -m x\"", "wsl bash -c \"git add . && git commit -m x\"",
+        "docker exec c sh -c \"cd /r && git commit -m x\"",
     ];
     for c in run {
         assert!(commits(c), "{c}");
