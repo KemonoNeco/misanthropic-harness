@@ -2158,3 +2158,51 @@ fn a_bit_shift_or_a_missing_end_hides_no_commit() {
         assert!(!commits_in(c), "{c:?}");
     }
 }
+
+#[tokio::test]
+async fn long_commands_have_readings_of_bounded_size() {
+    use misan_harness::effects::{of_command, plain};
+    let nums: String = (0..20_000).map(|i| format!("{} ", i % 1000)).collect();
+    let harmless = format!("ids=\"{nums}\"; echo");
+    let texts = [
+        harmless.clone(), format!("echo {}", "a ".repeat(20_000)), format!("{}rm x", "env ".repeat(20_000)),
+        format!("sudo {}rm x", "-u a ".repeat(20_000)), format!("sudo {}", "-u git ".repeat(20_000)),
+        format!("echo {}", "git ".repeat(20_000)), "cat <<x\n".repeat(20_000), "echo $((1<<4))\n".repeat(5_000),
+        format!("cp {}a b", "-t d ".repeat(10_000)), "x>".repeat(20_000), format!("echo {}", ">".repeat(100_000)),
+    ];
+    for c in &texts {
+        let all = plain(c);
+        let size: usize = all.iter().map(String::len).sum();
+        assert!(all.len() <= 2 * c.len() && size <= 16 * 1024 * 1024, "{} readings, {size} bytes: {:?}", all.len(), &c[..40]);
+    }
+    // Many rules, on those that took seconds before. Without optimisation, so with room to spare.
+    quick(|| async {
+        let mut slowest = std::time::Duration::ZERO;
+        for c in &texts[..2] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = Settings::new(dir.path()).unwrap().allow("Bash").unwrap();
+            for i in 0..50 {
+                s = s.deny(&format!("Bash(tool{i} publish *)")).unwrap();
+            }
+            let start = std::time::Instant::now();
+            of_command(c);
+            s.decide("Bash", &Subject::Command(c), &[]);
+            slowest = slowest.max(start.elapsed());
+        }
+        slowest
+    }).await;
+    // The others only have to end.
+    for c in &texts[2..] {
+        of_command(c);
+        misan_harness::effects::changed_files(c);
+        misan_harness::effects::read_files(c);
+        misan_harness::effects::runs_any(c);
+        misan_harness::effects::programs(c);
+        misan_harness::effects::goes_to(c);
+    }
+    // Past the limit, a rule for commands holds: what is not looked at is not allowed.
+    assert_eq!(decided("Bash(git push *)", &harmless), Decision::Allow);
+    for c in [format!("{}git push", "env ".repeat(20_000)), format!("{}ls", "nice ".repeat(20_000))] {
+        assert_eq!(decided("Bash(git push *)", &c), Decision::Deny);
+    }
+}
