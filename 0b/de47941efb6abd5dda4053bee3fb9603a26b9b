@@ -1,0 +1,49 @@
+crates/harness/tests/tools.rs
+  s_8871844e93d033::t_bc616bd7c2f847 834-839,845,910-1025,1172-1285
+spec/COVERAGE.md
+  s_8871844e93d033::t_bc616bd7c2f847 214,243-249,285-288,320-324,328-330
+crates/harness/src/tools/search.rs
+  s_8871844e93d033::t_bc616bd7c2f847 183-210,216,218-219,222,232,238,244-253,257,290,329-330,336,342-343,345,348,352,416,666-667,734,757-759
+crates/harness/src/tools/pdf/fonts.rs
+  s_8871844e93d033::t_bc616bd7c2f847 1-315
+crates/harness/src/tools/workflow.rs
+  s_8871844e93d033::t_bc616bd7c2f847 209-215,289,317
+crates/harness/src/tools/worktree.rs
+  s_8871844e93d033::t_bc616bd7c2f847 7-11,58-61,63-105,111,114-195,239,253-262,284,288-297,307-308,352,439-446,522-524,560-588
+crates/harness/tests/background.rs
+  s_8871844e93d033::t_bc616bd7c2f847 479-487
+crates/harness/src/tools/notebook.rs
+  s_8871844e93d033::t_bc616bd7c2f847 4,422-425
+crates/harness/src/tools/files.rs
+  s_8871844e93d033::t_bc616bd7c2f847 44-49,112-123,125-126,128-136,160-164,351-352
+crates/harness/tests/workflow.rs
+  s_8871844e93d033::t_bc616bd7c2f847 990-996
+crates/harness/tests/worktree.rs
+  s_8871844e93d033::t_c3a556dc25de0b 569
+  s_8871844e93d033::t_bc616bd7c2f847 570-644
+crates/harness/src/tools/pdf.rs
+  s_8871844e93d033::t_bc616bd7c2f847 3-4,8,123-125,234-241,271,274-282,286-289,303,315,329-340,349-353,355-393,421-423,425,440-447,459-461
+crates/harness/src/tools/mod.rs
+  s_8871844e93d033::t_bc616bd7c2f847 239-252,255
+crates/harness/src/tools/shell.rs
+  s_8871844e93d033::t_bc616bd7c2f847 173,193,413-415
+  s_8871844e93d033::t_d9afe4a15b1cfd 416-418
+crates/harness/src/tools/background.rs
+  s_8871844e93d033::t_bc616bd7c2f847 258,392-393,401-407,421,427
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0bde47941efb6abd5dda4053bee3fb9603a26b9b",
+  "prompts": {},
+  "sessions": {
+    "s_8871844e93d033": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "0e3e1ac4-92e2-4fcc-a5cd-f8a7c93be992",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
