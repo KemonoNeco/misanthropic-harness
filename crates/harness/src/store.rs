@@ -9,7 +9,7 @@ use crate::model::{Message, ToolResult};
 use crate::record::hide_in;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -18,7 +18,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The version of the tables. A store of a later one is not opened.
 const VERSION: i64 = 1;
@@ -141,8 +141,16 @@ impl Store {
         }
         let mut db = Connection::open(&path).map_err(failed)?;
         db.busy_timeout(BUSY).map_err(failed)?;
-        // Written through to the disk at each step, and what is deleted is overwritten.
-        db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;").map_err(failed)?;
+        // Written through to the disk at each step, and what is deleted is overwritten. The switch to WAL does not wait for
+        // others as `busy_timeout` says, so it is tried again.
+        let start = Instant::now();
+        let pragmas = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;";
+        while let Err(e) = db.execute_batch(pragmas) {
+            if e.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) || start.elapsed() >= BUSY {
+                return Err(failed(e));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let t = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
         match t.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
             0 => t.execute_batch(TABLES).map_err(failed)?,
@@ -631,6 +639,22 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_store_opens_while_another_holds_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("s");
+        std::fs::create_dir(&folder).unwrap();
+        // Not in WAL mode yet, and held as by another that opens it at this moment.
+        let other = Connection::open(folder.join("sessions.db")).unwrap();
+        other.execute_batch("BEGIN IMMEDIATE; CREATE TABLE t(x)").unwrap();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            other.execute_batch("ROLLBACK").unwrap();
+        });
+        Store::open(&folder).unwrap();
+        done.join().unwrap();
+    }
 
     #[test]
     fn the_list_stays_quick_with_ten_thousand_sessions() {
