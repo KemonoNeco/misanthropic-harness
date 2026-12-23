@@ -108,6 +108,8 @@ async fn a_slow_command_goes_on_in_the_background_and_does_not_start_twice() {
     assert_eq!(std::fs::read_to_string(s.dir.path().join("log")).unwrap(), "start\n");
 }
 
+// On Windows the shell waits for everything that the command started, so the stream never stays open.
+#[cfg(unix)]
 #[tokio::test]
 async fn what_came_is_kept_when_a_stream_stays_open() {
     let mut s = set(vec![calls(&[bash("echo early; sleep 30 &")]), says("ok")], |_| {}).await;
