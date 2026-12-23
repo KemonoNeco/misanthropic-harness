@@ -6,7 +6,7 @@
 
 use crate::guard::{authority, is_here};
 use misan_gate::XEffect;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Everything in a command that may be a file on this computer, such as `.env` in `curl -F file=@.env`. Not the key that a
 /// program only uses to get in, and not places on another computer, such as `host:.env`. The home folder is written `~`,
@@ -379,13 +379,30 @@ struct Token {
 }
 
 /// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
-/// text of a here-document is one word of the command that gets it.
+/// text of a here-document is one word of the command that gets it. Where it is not sure that there is one, the commands
+/// follow a second time, read without it: what may be a command counts as one.
 fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
+    let (mut all, sure) = read(text, escape, false);
+    if !sure {
+        all.extend(read(text, escape, true).0);
+    }
+    all
+}
+
+/// The same in one of two ways. The first takes every `<<` for a here-document, which ends at a line that only holds its
+/// name, spaces aside. The second takes none for one in arithmetic or without its exact end line, and ends the others
+/// only there. It also says whether both ways read the same.
+fn read(text: &str, escape: char, exact: bool) -> (Vec<Vec<Token>>, bool) {
+    let mut sure = true;
+    // How many `((` are open, and the last character outside quotes: in `((1<<n))`, the `<<` is a shift.
+    let (mut arithmetic, mut last) = (0u32, ' ');
+    // Where each line that may end a here-document last begins. Only looked for once, however many `<<` there are.
+    let mut lines: Option<[HashMap<&str, usize>; 2]> = None;
     let (mut all, mut words, mut word): (Vec<Vec<Token>>, Vec<Token>, Option<Token>) = Default::default();
     let mut chars = text.char_indices().peekable();
     // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line,
     // each with whether it is quoted.
-    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool)>) = Default::default();
+    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool, bool)>) = Default::default();
     while let Some((at, c)) = chars.next() {
         let start = |file: &mut bool| Token { file: std::mem::take(file), ..Token::default() };
         if c == escape && quote != Some('\'') {
@@ -412,6 +429,7 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                 }
             }
         } else if matches!(c, '\'' | '"') {
+            last = c;
             quote = Some(c);
             word.get_or_insert_with(|| start(&mut file));
         } else if c == '#' && word.is_none() {
@@ -424,7 +442,10 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
             chars.next();
             chars.next();
         } else if matches!(c, '<' | '>') {
+            // As in `a[1<<n]=1` and `let x=1<<n`.
+            let index = word.as_ref().is_some_and(|w| w.text.contains('['));
             words.extend(word.take());
+            let shift = arithmetic > 0 || index || words.first().is_some_and(|w| w.text == "let");
             let here = c == '<' && text[at..].starts_with("<<");
             if here {
                 chars.next();
@@ -432,19 +453,45 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                 let rest = chars.peek().map_or("", |(i, _)| &text[*i..]).trim_start_matches([' ', '\t']);
                 let name = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')).next();
                 let bare = |n: &str| (n.replace(['\'', '"', '\\'], ""), n.contains(['\'', '"', '\\']));
-                heres.extend(name.map(bare).filter(|(n, _)| !n.is_empty()));
+                if let Some((name, literal)) = name.map(bare).filter(|(n, _)| !n.is_empty()) {
+                    let tabs = text[at..].starts_with("<<-");
+                    // Also a number, as in `1<<4`, is hardly a name.
+                    let odd = shift || name.starts_with(|c: char| c.is_ascii_digit());
+                    let at_line = *lines.get_or_insert_with(|| end_lines(text))[usize::from(tabs)].get(&*name).unwrap_or(&0);
+                    let found = at_line > at;
+                    sure &= !odd && found;
+                    if !(exact && (odd || !found)) {
+                        heres.push((name, literal, tabs));
+                    }
+                }
             }
             file = !here;
         } else if ends(c) && c != '$' {
+            match c {
+                '(' if last == '(' => arithmetic += 1,
+                ')' if last == ')' => arithmetic = arithmetic.saturating_sub(1),
+                _ => {}
+            }
+            last = c;
             words.extend(word.take());
             file = false;
             if c == '\n' {
-                for (name, literal) in std::mem::take(&mut heres) {
+                for (name, literal, tabs) in std::mem::take(&mut heres) {
                     let from = chars.peek().map_or(text.len(), |(i, _)| *i);
                     let mut to = from;
                     for line in text[from..].split_inclusive('\n') {
-                        to += line.len();
-                        if line.trim() == name {
+                        let ends_here = ends_at(line, &name, tabs);
+                        // A line that the two ways take differently.
+                        sure &= ends_here.is_some() == (line.trim() == name);
+                        match ends_here {
+                            // With `EOF)`, what follows the name is read on.
+                            Some(length) if exact => {
+                                to += length;
+                                break;
+                            }
+                            _ => to += line.len(),
+                        }
+                        if !exact && line.trim() == name {
                             break;
                         }
                     }
@@ -457,6 +504,11 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                 all.push(std::mem::take(&mut words));
             }
         } else {
+            last = c;
+            if c == '[' && text[..at].ends_with('$') {
+                // The arithmetic of `$[ ]`, which `]` leaves open: from here on, `<<` is not sure.
+                arithmetic += 1;
+            }
             let w = word.get_or_insert_with(|| start(&mut file));
             w.text.push(c);
             w.live.push(c);
@@ -465,6 +517,35 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
     words.extend(word);
     all.push(words);
     all.retain(|w| !w.is_empty());
+    (all, sure)
+}
+
+/// How much of a line ends a here-document of this name: the whole line, or the name before a `)`.
+fn ends_at(line: &str, name: &str, tabs: bool) -> Option<usize> {
+    let bare = if tabs { line.trim_start_matches('\t') } else { line };
+    let rest = bare.strip_prefix(name)?;
+    if rest.trim_end_matches(['\r', '\n']).is_empty() {
+        Some(line.len())
+    } else {
+        rest.starts_with(')').then(|| line.len() - rest.len())
+    }
+}
+
+/// Where the last line begins that ends a here-document of each name, without and with tabs before it.
+fn end_lines(text: &str) -> [HashMap<&str, usize>; 2] {
+    let mut all: [HashMap<&str, usize>; 2] = Default::default();
+    let mut from = 0;
+    for line in text.split_inclusive('\n') {
+        for (tabs, found) in all.iter_mut().enumerate() {
+            let bare = if tabs == 1 { line.trim_start_matches('\t') } else { line };
+            let bare = bare.trim_end_matches(['\r', '\n']);
+            found.insert(bare, from);
+            if let Some((name, _)) = bare.split_once(')') {
+                found.insert(name, from);
+            }
+        }
+        from += line.len();
+    }
     all
 }
 
