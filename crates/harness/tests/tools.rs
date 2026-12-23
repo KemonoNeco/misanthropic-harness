@@ -987,6 +987,10 @@ async fn grep_counts_every_match_in_a_line() {
         let count = json!({"pattern": "a", "output_mode": "count", "multiline": multiline});
         assert_eq!(r.call("Grep", count).await.unwrap().text, "a.txt:4\n", "{multiline}");
     }
+    // Pages of content are of lines, so they don't repeat any.
+    let second = json!({"pattern": "a", "output_mode": "content", "head_limit": 1, "offset": 1});
+    let out = r.call("Grep", second).await.unwrap().text;
+    assert!(out.contains("a.txt:3:xa") && !out.contains("aaa"), "{out}");
 }
 
 #[tokio::test]

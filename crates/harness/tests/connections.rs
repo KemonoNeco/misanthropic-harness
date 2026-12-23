@@ -536,12 +536,14 @@ async fn openai_is_asked_for_what_only_it_takes() {
     let hi = [Message::User("hi".into())];
     if std::env::var_os(INSIDE).is_some() {
         for api in [Api::Responses, Api::ChatCompletions] {
-            ask(&Http::new(api, "http://api.openai.com/v1", "m"), &hi).await.0.unwrap();
+            ask(&Http::new(api, "http://api.openai.com/v1", "o3"), &hi).await.0.unwrap();
         }
+        ask(&Http::new(Api::Responses, "http://api.openai.com/v1", "gpt-4.1"), &hi).await.0.unwrap();
         return;
     }
     let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
-    let s = server(vec![(200, done.clone()), (200, CHAT_OK.into()), (200, done), (200, CHAT_OK.into())]).await;
+    let replies = [&done, CHAT_OK, &done, &done, CHAT_OK];
+    let s = server(replies.map(|r| (200, r.to_string())).into()).await;
     let proxy = s.url.trim_end_matches("/v1").to_string();
     let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
     child.args(["--exact", "openai_is_asked_for_what_only_it_takes"]).env(INSIDE, "1");
@@ -550,16 +552,17 @@ async fn openai_is_asked_for_what_only_it_takes() {
     let out = child.output().await.unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
     for api in [Api::Responses, Api::ChatCompletions] {
-        ask(&Http::new(api, &s.url, "m"), &hi).await.0.unwrap();
+        ask(&Http::new(api, &s.url, "o3"), &hi).await.0.unwrap();
     }
     let got = s.got.lock().unwrap();
     assert!(got[0].0.starts_with("POST http://api.openai.com/v1/responses"), "{}", got[0].0);
     assert_eq!(got[0].1["include"], json!(["reasoning.encrypted_content"]));
     assert_eq!(got[1].1["max_completion_tokens"], 500);
     assert!(got[1].1.get("max_tokens").is_none());
-    assert!(got[2].1.get("include").is_none());
-    assert_eq!(got[3].1["max_tokens"], 500);
-    assert!(got[3].1.get("max_completion_tokens").is_none());
+    assert!(got[2].1.get("include").is_none(), "a model that does not reason");
+    assert!(got[3].1.get("include").is_none());
+    assert_eq!(got[4].1["max_tokens"], 500);
+    assert!(got[4].1.get("max_completion_tokens").is_none());
 }
 
 /// An id without the reasoning it came with is rejected by OpenAI.

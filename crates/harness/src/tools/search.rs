@@ -470,6 +470,10 @@ impl Lines<'_> {
     /// How many matches the searcher handed over. With multiline, those on neighbouring lines come as one block.
     fn count(&self, searcher: &Searcher, m: &SinkMatch) -> usize {
         if !searcher.multi_line() {
+            // Pages of content are counted in lines.
+            if self.mode != Mode::Count {
+                return 1;
+            }
             // It hands over one line, which may hold several.
             let line = m.bytes().strip_suffix(b"\n").unwrap_or(m.bytes());
             let mut n = 0;

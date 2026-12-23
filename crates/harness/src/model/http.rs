@@ -89,9 +89,11 @@ impl Http {
             if Url::parse(&self.url).is_ok_and(|u| u.host_str() == Some("api.openai.com")) {
                 match self.api {
                     // Without it, the reasoning comes back in a form that can't be sent again.
-                    Api::Responses => {
+                    // Models that don't reason reject it.
+                    Api::Responses if reasons(&self.model) => {
                         b.insert("include".into(), json!(["reasoning.encrypted_content"]));
                     }
+                    Api::Responses => {}
                     // Its reasoning models reject the older name.
                     Api::ChatCompletions => {
                         if let Some(most) = b.remove("max_tokens") {
@@ -348,6 +350,12 @@ fn push_user(to: &mut Vec<Value>, text: &str) {
 
 fn stop_for(calls: &[ToolCall]) -> Stop {
     if calls.is_empty() { Stop::Done } else { Stop::Tools }
+}
+
+/// Whether a model of OpenAI is one that reasons, such as `o3` or `gpt-5`.
+fn reasons(model: &str) -> bool {
+    let o = model.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    o || (model.starts_with("gpt-5") && !model.contains("chat"))
 }
 
 mod responses {

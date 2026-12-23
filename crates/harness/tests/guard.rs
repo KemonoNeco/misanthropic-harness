@@ -1836,8 +1836,9 @@ async fn a_deny_rule_holds_behind_options_that_take_a_value() {
         assert_eq!(decide(c), Decision::Allow, "{c}");
     }
     let s = s.deny("Read(secrets)").unwrap();
-    let files = misan_harness::effects::read_files("sudo -u root cat secrets");
-    assert_eq!(s.decide_reading(&files).0, Decision::Deny);
+    for c in ["sudo -u root cat secrets", "sudo -u root bash -c 'cat secrets'", "timeout -s KILL 5 sh -c 'cat secrets'"] {
+        assert_eq!(s.decide_reading(&misan_harness::effects::read_files(c)).0, Decision::Deny, "{c}");
+    }
 }
 
 #[test]
@@ -1852,7 +1853,12 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
     let skips = |c: &str| has(c, |e| matches!(e, E::SkipGitHooks));
     assert!(skips("git commit -nm x"));
     assert!(skips("git commit -an -m x"));
-    for c in ["git commit -mnote", "git commit -m\"new\"", "git commit -am wip", "git log -n 2"] {
+    assert!(skips("bash -c 'git commit -nm x'"));
+    for c in ["sudo -u bob git commit -m x", "timeout -s KILL 60 git commit -m x", "env -u FOO git commit -m x"] {
+        assert!(commits(c), "{c}");
+    }
+    let quoted = ["git commit -m \"run in -online mode\"", "git commit -am \"-inf is a number\""];
+    for c in ["git commit -mnote", "git commit -m\"new\"", "git commit -am wip", "git log -n 2"].into_iter().chain(quoted) {
         assert!(!skips(c), "{c}");
     }
     assert!(has("git branch --delete --force topic", |e| matches!(e, E::DestructiveEdit)));

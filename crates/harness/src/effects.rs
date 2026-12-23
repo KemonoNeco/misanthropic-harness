@@ -139,7 +139,8 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
             found.extend(rest.iter().find(|w| !option(w)).cloned().or(home));
         }
         if depth < 4 {
-            let scripts = words[..=at].iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
+            let before = &words[..behind_options(&words).end.max(at + 1)];
+            let scripts = before.iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
             for (i, w) in words.iter().enumerate().filter(|(_, w)| w.contains(char::is_whitespace)) {
                 // What is only text for its program, such as a message, may still hold commands after a `;` or `$(`. A
                 // here-document ends with a line break, and each of its lines may be one.
@@ -323,7 +324,7 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
             }
             if depth < 4 {
                 let runs = |w: &String| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str());
-                let scripts = words[..=at].iter().any(runs);
+                let scripts = words[..behind_options(&words).end.max(at + 1)].iter().any(runs);
                 for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
                     match w.split_once("$(") {
                         _ if scripts => plain_files(w, depth + 1, found),
@@ -499,6 +500,34 @@ fn commits(rest: &[String]) -> bool {
     matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am") && !words.any(never)
 }
 
+/// Whether `git commit` gets `-n` in one word with other options, as in `-nm x`. The words are read with their quotes, so
+/// that those of a message don't count.
+fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
+    tokens(text, escape).into_iter().any(|command| {
+        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
+        let named = |w: &String, name: &str| program(w).eq_ignore_ascii_case(name);
+        let git = words.iter().position(|w| named(w, "git"));
+        let commit = git.and_then(|g| words[g..].iter().position(|w| w == "commit").map(|c| g + c + 1));
+        let mut value = false;
+        let skips = commit.is_some_and(|from| {
+            words[from..].iter().any(|w| {
+                let letters = w.strip_prefix('-').filter(|l| !l.starts_with('-'));
+                let Some(letters) = letters.filter(|_| !std::mem::take(&mut value)) else {
+                    value |= w == "--message";
+                    return false;
+                };
+                // After a letter that takes a value, the rest of the word is that value, or else the next word is.
+                let takes = letters.find(|c| "mFCctuS".contains(c));
+                value = takes.is_some_and(|at| at + 1 == letters.len() && !letters.ends_with(['u', 'S']));
+                letters[..takes.unwrap_or(letters.len())].contains('n')
+            })
+        });
+        let script = |w: &String| TAKE_SCRIPTS.iter().any(|s| named(w, s));
+        let inner = |w: &String| w.contains(char::is_whitespace) && skips_in_group(w, escape, depth + 1);
+        skips || (depth < 4 && words.iter().any(script) && words.iter().any(inner))
+    })
+}
+
 /// The text without its comments.
 fn uncommented(text: &str) -> String {
     let (mut all, mut quote, mut comment) = (String::with_capacity(text.len()), None, false);
@@ -528,11 +557,15 @@ fn uncommented(text: &str) -> String {
 pub fn of_command(text: &str) -> Vec<XEffect> {
     let mut found = Vec::new();
     let commit = |words: &Vec<String>| {
-        (0..starts(words)).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..]))
+        let mut at = (0..starts(words)).chain(behind_options(words));
+        at.any(|i| program(&words[i]) == "git" && commits(&words[i + 1..]))
     };
     // A `-h` in a comment is not one that git sees.
     if commands(text).iter().any(commit) || commands(&uncommented(text)).iter().any(commit) {
         found.push(XEffect::GitCommit);
+    }
+    if ['\\', '`'].iter().any(|escape| skips_in_group(text, *escape, 0)) {
+        found.push(XEffect::SkipGitHooks);
     }
     for words in commands(text) {
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
@@ -686,12 +719,7 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
             if has("push") {
                 found.push(GitPush);
             }
-            // `-nm x` is `-n -m x`. After a letter that takes a value, the rest of the word is that value.
-            let short_n = |w: &String| {
-                let letters = w.strip_prefix('-').filter(|l| !l.starts_with('-'));
-                letters.is_some_and(|l| l.chars().take_while(|c| !"mfctu".contains(*c)).any(|c| c == 'n'))
-            };
-            let skips = has("--no-verify") || rest.iter().skip_while(|w| *w != "commit").any(short_n);
+            let skips = has("--no-verify") || (has("commit") && has("-n"));
             if skips || rest.iter().any(|r| r.starts_with("core.hookspath")) {
                 found.push(SkipGitHooks);
             }
