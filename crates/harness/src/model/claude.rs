@@ -161,7 +161,15 @@ fn kind(k: ApiErrorKind) -> ErrorKind {
     match k {
         ApiErrorKind::Authentication | ApiErrorKind::PermissionDenied => ErrorKind::Auth,
         ApiErrorKind::RateLimit => ErrorKind::RateLimit,
-        ApiErrorKind::BadRequest | ApiErrorKind::ContentTooLarge | ApiErrorKind::NotFound => ErrorKind::Rejected,
+        // As `Http` takes these statuses: the same request would fail again.
+        ApiErrorKind::BadRequest
+        | ApiErrorKind::PaymentRequired
+        | ApiErrorKind::NotFound
+        | ApiErrorKind::Conflict
+        | ApiErrorKind::PreconditionFailed
+        | ApiErrorKind::ContentTooLarge
+        | ApiErrorKind::UnprocessableEntity
+        | ApiErrorKind::RequestHeaderFieldsTooLarge => ErrorKind::Rejected,
         _ => ErrorKind::Service,
     }
 }

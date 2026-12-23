@@ -1120,4 +1120,19 @@ mod claude {
         let e = ask(&m, &hi).await.unwrap_err();
         assert!(e.kind == ErrorKind::Service && e.message.contains("too busy"), "{e}");
     }
+
+    /// Payment and wrong requests stay wrong however often they are sent, also with the same words as for `Http`.
+    #[tokio::test]
+    async fn errors_that_do_not_pass_are_rejections_and_those_that_may_are_not() {
+        let api = MockHttpClient::new();
+        let m = Claude::new(api.client(), "m");
+        let hi = [Message::User("hi".into())];
+        let rejected = [400, 402, 404, 409, 412, 413, 422, 431].map(|s| (s, ErrorKind::Rejected));
+        let passing = [408, 500, 503, 529].map(|s| (s, ErrorKind::Service));
+        for (status, kind) in rejected.into_iter().chain(passing) {
+            api.push_json(status, json!({"type": "error", "error": {"type": "error", "message": "no"}}).to_string());
+            let e = ask(&m, &hi).await.unwrap_err();
+            assert_eq!((e.kind, e.may_pass()), (kind, kind != ErrorKind::Rejected), "{status}: {e}");
+        }
+    }
 }
