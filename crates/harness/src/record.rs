@@ -85,7 +85,7 @@ impl Entry {
 }
 
 /// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
-fn hide_in(v: &mut Value, keys: &Hidden) {
+pub(crate) fn hide_in(v: &mut Value, keys: &Hidden) {
     match v {
         Value::String(s) => *s = keys.hide(std::mem::take(s)),
         Value::Number(n) => {

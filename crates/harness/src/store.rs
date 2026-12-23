@@ -6,6 +6,7 @@
 
 use crate::env::Hidden;
 use crate::model::{Message, ToolResult};
+use crate::record::hide_in;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -487,9 +488,9 @@ impl Drop for Open {
     }
 }
 
-/// The text with the values of known keys hidden. A service rejects its own form of a reply once it was changed, so that
-/// goes too.
-fn without_keys(text: &str, hidden: &Hidden) -> String {
+/// The JSON with the values of known keys hidden in its texts, numbers and names, so that it stays JSON. A service rejects
+/// its own form of a reply once it was changed, so that goes too. Without a key, it stays byte for byte as it is.
+fn without_keys(json: &str, hidden: &Hidden) -> String {
     fn drop_native(v: &mut Value) {
         match v {
             Value::Array(all) => all.iter_mut().for_each(drop_native),
@@ -502,17 +503,19 @@ fn without_keys(text: &str, hidden: &Hidden) -> String {
             _ => {}
         }
     }
-    let clean = hidden.hide(text.into());
-    if clean == text {
+    let clean = hidden.hide(json.into());
+    if clean == json {
         return clean;
     }
-    match serde_json::from_str(&clean) {
-        Ok(mut v) => {
-            drop_native(&mut v);
-            v.to_string()
-        }
-        Err(_) => clean,
+    // Not in the text as it is: a key can end inside an escape, and a number can't hold the name of one.
+    let Ok(mut v) = serde_json::from_str::<Value>(json) else { return clean };
+    let was = v.clone();
+    hide_in(&mut v, hidden);
+    if v == was {
+        return json.into();
     }
+    drop_native(&mut v);
+    v.to_string()
 }
 
 impl Saver {
