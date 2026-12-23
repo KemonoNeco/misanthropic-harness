@@ -70,6 +70,9 @@ async fn lock_files_are_not_edited_by_hand_but_other_files_are() {
     let (result, _) = call(dir.path(), "Write", json!({"file_path": "Cargo.lock", "content": "x"})).await;
     assert!(result.error && result.text.contains("The plugin example refused"), "{}", result.text);
     assert!(!dir.path().join("Cargo.lock").exists());
+    let (result, _) = call(dir.path(), "Write", json!({"file_path": "Cargo.LOCK", "content": "x"})).await;
+    assert!(result.error && result.text.contains("The plugin example refused"), "{}", result.text);
+    assert!(!dir.path().join("Cargo.LOCK").exists());
     let (result, _) = call(dir.path(), "Write", json!({"file_path": "a.txt", "content": "x"})).await;
     assert!(!result.error, "{}", result.text);
 }

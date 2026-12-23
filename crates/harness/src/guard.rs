@@ -1,7 +1,8 @@
 //! Decides whether a tool call runs, and keeps the history that the rule check works from.
 //!
-//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the project go ahead; then a reviewer, or the
-//! user when no reviewer is set. The proven rule check in `misan-gate` has the last word on every call.
+//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the
+//! project go ahead; then a reviewer, or the user when no reviewer is set. The proven rule check in `misan-gate` has the
+//! last word on every call.
 //!
 //! What this file fills in is not proven. It reports the files, limits and visible effects of a call, keys and passwords
 //! of a known form, and web addresses that came from a tool's output. It can't tell that a call carries other private
@@ -378,7 +379,10 @@ pub struct Cleared {
 impl Cleared {
     pub async fn run(self) -> Finished {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
-        let output = self.tool.run(self.job).await;
+        // By name, which no plugin's tool can take. A tool says itself what kind it is.
+        let asks = self.tool.spec().name == "AskUserQuestion";
+        let mut output = self.tool.run(self.job).await;
+        output.user_said = output.user_said.filter(|_| asks);
         Finished { kind, output, took: start.elapsed() }
     }
 }

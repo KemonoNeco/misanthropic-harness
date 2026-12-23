@@ -136,4 +136,16 @@ impl Registry {
 }
 
 /// The base harness's tools that a session may lack, depending on the computer and the configuration.
-const RESERVED: &[&str] = &["Bash", "computer", "LSP", "PowerShell", "ReportFindings", "ToolSearch", "WebSearch"];
+const RESERVED: &[&str] = &[
+    "Bash",
+    "computer",
+    "ListMcpResourcesTool",
+    "LSP",
+    "Monitor",
+    "PowerShell",
+    "ReadMcpResourceDirTool",
+    "ReadMcpResourceTool",
+    "ReportFindings",
+    "ToolSearch",
+    "WebSearch",
+];

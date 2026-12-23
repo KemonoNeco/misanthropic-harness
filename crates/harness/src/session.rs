@@ -154,6 +154,15 @@ fn hold_back(tools: Vec<Arc<dyn Tool>>, names: &[String]) -> Vec<Arc<dyn Tool>> 
     tools
 }
 
+/// Stops the background tasks of a session that does not start, since a plugin may have started some already.
+struct Unstarted(Option<Arc<jobs::Jobs>>);
+
+impl Drop for Unstarted {
+    fn drop(&mut self) {
+        self.0.iter().for_each(|jobs| jobs.stop_all());
+    }
+}
+
 pub async fn start(mut c: Config) -> io::Result<Agent> {
     let questions = Arc::new(OneAtATime::new(c.approver));
     let user: Arc<dyn Approver> = questions.clone();
@@ -162,6 +171,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let record = Arc::new(c.record);
     let (notices, from) = jobs::Notices::new();
     let running = Arc::new(jobs::Jobs::default());
+    let mut unstarted = Unstarted(Some(running.clone()));
     let model: Slot = Arc::new(Mutex::new(c.model.clone()));
 
     let mut plugins = Registry::new(settings.clone(), notices.clone(), running.clone());
@@ -233,5 +243,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let guard = Guard::with(settings, user, c.reviewer, shared).plugin_rules(plugin_rules);
     by_others.iter().for_each(|t| guard.saw(t));
     let tools = hold_back(tools, &c.hold_back);
+    // From here on the agent stops the tasks when it goes away.
+    unstarted.0 = None;
     Ok(Agent::new(c.model, tools, guard, record, c.options).background(from, running).in_session(model, place))
 }
