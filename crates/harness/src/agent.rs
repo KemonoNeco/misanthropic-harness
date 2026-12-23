@@ -210,6 +210,10 @@ struct Over {
 fn says_too_long(message: &str) -> bool {
     let m = message.to_lowercase();
     let is = |words: &[&str]| words.iter().all(|w| m.contains(w));
+    // A limit on the length of the reply is no matter of the conversation, and a summary would fail on it too.
+    if !m.contains("context") && ["max_tokens", "output", "completion"].into_iter().any(|w| m.contains(w)) {
+        return false;
+    }
     [&["too long"][..], &["too large"], &["too many"], &["context", "length"], &["context", "exceed"], &["context", "size"],
         &["context", "window"], &["maximum", "tokens"], &["exceeds", "tokens"], &["reduce", "length"]].into_iter().any(is)
 }
@@ -1347,5 +1351,19 @@ impl Agent {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_of_the_context_count_as_too_long_also_if_they_name_the_reply() {
+        assert!(says_too_long("This model's maximum context length is 8192 tokens. You asked for 9000 (1000 in the completion)."));
+        assert!(says_too_long("input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"));
+        assert!(says_too_long("prompt is too long: 210000 tokens > 200000 maximum"));
+        assert!(!says_too_long("max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for m"));
+        assert!(!says_too_long("max_tokens is too large: 32000. This model supports at most 8192 completion tokens."));
     }
 }

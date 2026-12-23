@@ -524,6 +524,22 @@ async fn an_error_that_no_summary_helps_against_is_told_and_changes_nothing() {
     assert_eq!(s.model.sent.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn an_error_about_the_output_limit_is_not_taken_for_a_conversation_that_is_too_long() {
+    let answer = format!("PRECIOUS {}", "detail ".repeat(500));
+    for m in [
+        "max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for m",
+        "max_tokens is too large: 32000. This model supports at most 8192 completion tokens.",
+    ] {
+        let no = || Err(ModelError::new(ErrorKind::Rejected, m));
+        let mut s = set(vec![says(&answer), no(), no(), no()]);
+        s.agent.say("one", &mut |_| {}).await.unwrap();
+        assert_eq!(s.agent.say("two", &mut |_| {}).await.unwrap_err().message, m);
+        assert_eq!(s.model.sent.lock().unwrap().len(), 2, "{m}");
+        assert!(format!("{:?}", s.agent.messages()).contains("PRECIOUS"), "{m}");
+    }
+}
+
 /// A service rejects a message that is too long, and then every later request that still holds it.
 #[tokio::test]
 async fn a_message_that_was_not_answered_can_be_taken_back() {
