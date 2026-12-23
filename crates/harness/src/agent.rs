@@ -249,6 +249,8 @@ pub struct Agent {
     /// The size of the last request with its reply, as the service counted it, and how many messages that request had.
     tokens: u64,
     counted: usize,
+    /// The same as of the last reply that is part of the conversation.
+    kept: (u64, usize),
     /// Below this many tokens, summing up is not tried again.
     next_try: u64,
     /// The first message is a summary.
@@ -294,6 +296,7 @@ impl Agent {
             replies: 0,
             tokens: 0,
             counted: 0,
+            kept: (0, 0),
             next_try: 0,
             summed: false,
             halted: None,
@@ -427,6 +430,10 @@ impl Agent {
         }
         // A notice before the message is about an earlier one.
         self.untell(last, |_| true);
+        // A service that refused to answer has counted the message all the same.
+        if last < self.counted {
+            (self.tokens, self.counted) = self.kept;
+        }
         self.leave_out(last);
         self.halted = None;
         Some(text)
@@ -490,6 +497,7 @@ impl Agent {
                 }
                 let text = reply.text.clone();
                 if !matches!(stop, Stop::Refused(_)) && !text.trim().is_empty() {
+                    self.kept = (self.tokens, self.counted);
                     self.messages.push(Message::Assistant(reply));
                 }
                 if stop == Stop::Done && self.sent_back(&text).await {
@@ -502,6 +510,7 @@ impl Agent {
                 });
             }
             let calls = reply.calls.clone();
+            self.kept = (self.tokens, self.counted);
             self.messages.push(Message::Assistant(reply));
             self.run(calls).await;
             self.close_open_calls();
@@ -619,6 +628,7 @@ impl Agent {
         self.log(|| Entry::Compacted { summary });
         self.messages.splice(..old, [Message::User(text)]);
         (self.tokens, self.counted) = (0, 0);
+        self.kept = (0, 0);
         self.summed = true;
     }
 

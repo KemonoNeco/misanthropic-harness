@@ -181,6 +181,17 @@ fn a_declined_call_does_not_run_again_until_the_user_says_so() {
 }
 
 #[test]
+fn a_new_action_number_does_not_get_round_a_decline() {
+    let no = XFact::Declined { tool: XTool::Bash, args: 1, action: 1 };
+    let again = || XCall { action: 2, ..call(XTool::Bash) };
+    let retry = XFact::UserAuthorises { action: 2, effect: XEffect::RetryDeclined };
+    refused!(after(&[no]), again(), plain(), Rule::AlreadyDeclined);
+    refused!(after(&[no, yes(XEffect::RetryDeclined)]), again(), plain(), Rule::AlreadyDeclined);
+    assert!(after(&[no, retry]).admit(again(), plain()).is_ok());
+    refused!(after(&[retry, no]), again(), plain(), Rule::AlreadyDeclined);
+}
+
+#[test]
 fn a_blocked_action_is_not_passed_to_another_agent() {
     let ask = || XCall { delegates: Some(5), ..call(XTool::Other(1)) };
     assert!(Monitor::new().admit(ask(), plain()).is_ok());

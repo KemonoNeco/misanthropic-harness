@@ -4,7 +4,7 @@
 //! spec/COVERAGE.md). It leans towards reporting too much, which only leads to a question that shows the exact command.
 //! `GitCommit` is different: without git-ai it is a refusal, so it is only reported where git would really commit.
 
-use crate::guard::{host_of, is_here};
+use crate::guard::{authority, is_here};
 use misan_gate::XEffect;
 use std::collections::HashSet;
 
@@ -40,17 +40,44 @@ pub fn read_files(text: &str) -> Vec<String> {
     unique(found)
 }
 
-/// The folders that a command goes to, for finding what its other words stand for.
-pub fn goes_to(text: &str) -> Vec<String> {
+/// The folders that a command goes to, in order, for finding what its other words stand for. There is a list for each way
+/// to read the command, since it is not known which shell runs it.
+pub fn goes_to(text: &str) -> Vec<Vec<String>> {
+    let text = homes(text);
+    let mut ways: Vec<_> = ['\\', '`'].map(|escape| {
+        let mut found = Vec::new();
+        go(&text, escape, false, 0, &mut found);
+        found
+    }).into();
+    ways.dedup();
+    ways
+}
+
+/// Finds them also in scripts within the text. `inside` says that the text begins in the middle of a command.
+fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String>) {
     const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
-    let mut found = Vec::new();
-    for words in simple(&homes(text)) {
-        let at = starts(&words) - 1;
-        if GO.contains(&program(&words[at]).to_lowercase().as_str()) {
-            found.extend(words[at + 1..].iter().find(|w| !w.starts_with('-')).cloned());
+    for (i, command) in tokens(text, escape).into_iter().enumerate() {
+        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
+        let Some(at) = starts(&words).checked_sub(1) else { continue };
+        let name = program(&words[at]).to_lowercase();
+        if GO.contains(&name.as_str()) && !(inside && i == 0) {
+            // The `/d` of cmd also changes the drive.
+            let option = |w: &str| w.starts_with('-') || (cfg!(windows) && w.eq_ignore_ascii_case("/d"));
+            let rest = &words[at + 1..];
+            // A bare `cd` goes home. `cd -` goes back to where the command was before.
+            let home = (name == "cd" && rest.is_empty()).then(|| "~".into());
+            found.extend(rest.iter().find(|w| !option(w)).cloned().or(home));
+        }
+        if depth < 4 {
+            let scripts = words[..=at].iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
+            for (i, w) in words.iter().enumerate().filter(|(_, w)| w.contains(char::is_whitespace)) {
+                // What is only text for its program, such as a message, may still hold commands after a `;` or `$(`. A
+                // here-document ends with a line break, and each of its lines may be one.
+                let inside = !scripts && i > at && !w.ends_with('\n') && !w.trim_start().starts_with(ends);
+                go(w, escape, inside, depth + 1, found);
+            }
         }
     }
-    unique(found)
 }
 
 fn unique(mut all: Vec<String>) -> Vec<String> {
@@ -456,8 +483,21 @@ fn is_harmless(words: &[Token]) -> bool {
 
 /// Whether these words hold an address with `://` that is not on this computer.
 fn names_far(words: &[Token]) -> bool {
-    let far = |t: &str| t.match_indices("://").any(|(at, _)| !is_here(&host_of(&t[at + 3..])));
+    let far = |t: &str| t.match_indices("://").any(|(at, _)| !leads_here(&t[at + 3..]));
     words.iter().any(|t| far(&t.text))
+}
+
+/// Whether the address at the start of a text, after any `://`, is surely on this computer. A name that is cut off early
+/// could go on to another one, as in `localhost~.evil.test`.
+fn leads_here(address: &str) -> bool {
+    // None of these can be part of a host name for curl. A `%`, a bracket or a brace could.
+    let host = authority(address).split(|c: char| "!$'\"^`*<>=;,&()+".contains(c)).next().unwrap_or("");
+    let (name, port) = match host.find(']') {
+        Some(end) if host.starts_with('[') => host.split_at(end + 1),
+        _ => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()));
+    port_ok && is_here(&name.trim_end_matches('.').to_lowercase())
 }
 
 /// Whether any of these words is a program that sends, also within a longer text.
@@ -503,7 +543,7 @@ fn stays_here(words: &[Token]) -> bool {
             }
         } else {
             let address = ["http://", "https://"].iter().find_map(|s| word.strip_prefix(s)).unwrap_or(word);
-            if !is_here(&host_of(address)) {
+            if !leads_here(address) {
                 return false;
             }
             hosts += 1;

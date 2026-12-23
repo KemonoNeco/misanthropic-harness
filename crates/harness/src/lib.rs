@@ -12,6 +12,7 @@ pub mod guard;
 pub mod model;
 pub mod plugin;
 pub mod record;
+mod schema;
 pub mod secrets;
 pub mod session;
 pub mod settings;

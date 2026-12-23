@@ -1,3 +1,4 @@
+use super::files::special;
 use super::*;
 use crate::settings::{display, Settings};
 use globset::{GlobBuilder, GlobMatcher};
@@ -454,15 +455,16 @@ impl Lines<'_> {
 
     /// Shows each match in these lines on its own.
     fn parts(&mut self, first: u64, bytes: &[u8]) {
-        let mut found = vec![];
-        let _ = self.re.find_iter(bytes, |m| {
-            found.push(m);
-            true
+        // The number of the line at `seen`. Counting from the start for each match would take for ever in a long block.
+        let (re, mut number, mut seen) = (self.re, first, 0);
+        let _ = re.find_iter(bytes, |m| {
+            if !m.is_empty() {
+                number += bytes[seen..m.start()].iter().filter(|b| **b == b'\n').count() as u64;
+                seen = m.start();
+                self.line(':', Some(number), &bytes[m.start()..m.end()]);
+            }
+            !self.full && !self.until.over()
         });
-        for m in found.into_iter().filter(|m| !m.is_empty()) {
-            let above = bytes[..m.start()].iter().filter(|b| **b == b'\n').count() as u64;
-            self.line(':', Some(first + above), &bytes[m.start()..m.end()]);
-        }
     }
 
     /// How many matches the searcher handed over. With multiline, those on neighbouring lines come as one block.
@@ -555,6 +557,9 @@ impl Tool for Grep {
             let root = &job.paths()[0];
             if !root.exists() {
                 return missing(root);
+            }
+            if let Some(why) = special(root) {
+                return Output::error(why);
             }
             let mut re = RegexMatcherBuilder::new();
             // With CRLF, $ also matches before the \r of Windows line ends.

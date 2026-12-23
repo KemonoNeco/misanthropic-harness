@@ -111,8 +111,87 @@ pub(super) struct Process(pub(super) Box<dyn ChildWrapper>);
 impl Drop for Process {
     fn drop(&mut self) {
         // On Unix, KillOnDrop alone would only reach the shell itself.
-        let _ = self.0.start_kill();
+        kill(self.0.as_mut());
     }
+}
+
+/// Kills a process that was started in a group or job of its own, with everything it started.
+pub(super) fn kill(child: &mut dyn ChildWrapper) {
+    // A child can make a group of its own, as `timeout` does. It is found by its parent, so this comes first. No id
+    // means that the process was waited for, and its number may be another one's by now.
+    #[cfg(unix)]
+    let below = child.id().map_or_else(Vec::new, descendants);
+    let _ = child.start_kill();
+    #[cfg(unix)]
+    kill_each(&below);
+}
+
+/// Waits for the process itself to end. On Unix, waiting for its group too would not end while the harness inherits
+/// what the command leaves running, as the first process of a container does.
+pub(super) async fn exit(child: &mut dyn ChildWrapper) -> std::io::Result<ExitStatus> {
+    #[cfg(unix)]
+    let child = child.inner_mut();
+    child.wait().await
+}
+
+/// Stops what is left of an ended process, and collects what the harness inherited from it.
+pub(super) async fn clear(child: &mut dyn ChildWrapper) {
+    kill(child);
+    let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+}
+
+/// Each process with its parent.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(all) = std::fs::read_dir("/proc") else { return vec![] };
+    let one = |e: std::fs::DirEntry| {
+        let pid = e.file_name().to_str()?.parse().ok()?;
+        let stat = std::fs::read(e.path().join("stat")).ok()?;
+        // The name before the last bracket can hold spaces and brackets.
+        let after = String::from_utf8_lossy(&stat[stat.iter().rposition(|b| *b == b')')? + 1..]).into_owned();
+        Some((pid, after.split_whitespace().nth(1)?.parse().ok()?))
+    };
+    all.filter_map(Result::ok).filter_map(one).collect()
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+fn parents() -> Vec<(u32, u32)> {
+    let Ok(all) = std::process::Command::new("/bin/ps").args(["-axo", "pid=,ppid="]).output() else { return vec![] };
+    let one = |line: &str| {
+        let mut n = line.split_whitespace().map(str::parse);
+        Some((n.next()?.ok()?, n.next()?.ok()?))
+    };
+    String::from_utf8_lossy(&all.stdout).lines().filter_map(one).collect()
+}
+
+#[cfg(unix)]
+fn descendants(root: u32) -> Vec<u32> {
+    let mut left = parents();
+    // Never the first process, the harness, or numbers that `kill` reads as groups.
+    left.retain(|(pid, _)| *pid > 1 && *pid != std::process::id());
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        next += 1;
+        left.retain(|&(pid, of)| {
+            if of == parent {
+                found.push(pid);
+            }
+            of != parent
+        });
+    }
+    found.split_off(1)
+}
+
+/// Through the shell, whose own `kill` every Unix has.
+#[cfg(unix)]
+fn kill_each(all: &[u32]) {
+    if all.is_empty() {
+        return;
+    }
+    let mut c = std::process::Command::new("/bin/sh");
+    c.args(["-c", "kill -9 \"$@\"", "sh"]).args(all.iter().map(u32::to_string));
+    let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
 }
 
 pub(super) fn exit_code(s: ExitStatus) -> String {
@@ -267,10 +346,10 @@ impl Tool for Shell {
             let child = &mut process.0;
             let out = Reading::of(child.stdout().take());
             let err = Reading::of(child.stderr().take());
-            let ended = tokio::time::timeout(Duration::from_millis(ms), child.wait()).await;
+            let ended = tokio::time::timeout(Duration::from_millis(ms), exit(child.as_mut())).await;
             if ended.is_err() {
-                let _ = child.start_kill();
-                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+                kill(child.as_mut());
+                let _ = tokio::time::timeout(Duration::from_secs(5), exit(child.as_mut())).await;
             }
             let (mut text, mut held) = (String::new(), false);
             for part in [out, err] {
@@ -282,6 +361,7 @@ impl Tool for Shell {
                 }
                 text += &t;
             }
+            clear(process.0.as_mut()).await;
             if held {
                 if !text.is_empty() && !text.ends_with('\n') {
                     text.push('\n');
