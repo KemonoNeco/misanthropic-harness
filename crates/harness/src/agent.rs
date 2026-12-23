@@ -869,6 +869,8 @@ impl Agent {
                     if !self.steer.has_now() {
                         break Ok(Ended::Stopped);
                     }
+                    // What a plugin wanted to end is over, and the new message is for a new start.
+                    self.ended_by = None;
                 }
             }
         };

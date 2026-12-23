@@ -375,3 +375,62 @@ async fn a_message_for_now_also_stops_the_calls_that_wait_to_run_beside_each_oth
     let [.., Message::Results(r), Message::User(_)] = &last[..] else { panic!("{last:?}") };
     assert!(r.iter().all(|r| r.text.contains("new message")), "{r:?}");
 }
+
+/// Ends the turn after the first call.
+struct Ender(Mutex<bool>);
+
+/// Never comes back from looking at the first call, and says that it began.
+struct Stuck(Arc<tokio::sync::Notify>, Mutex<bool>);
+
+impl Hooks for Ender {
+    fn after_call<'a>(&'a self, _: &'a misan_harness::plugin::Called<'a>) -> BoxFuture<'a, Then> {
+        let first = !std::mem::replace(&mut *self.0.lock().unwrap(), true);
+        Box::pin(async move { if first { Then::EndTurn("enough".into()) } else { Then::GoOn } })
+    }
+}
+
+impl Hooks for Stuck {
+    fn after_call<'a>(&'a self, _: &'a misan_harness::plugin::Called<'a>) -> BoxFuture<'a, Then> {
+        let first = !std::mem::replace(&mut *self.1.lock().unwrap(), true);
+        Box::pin(async move {
+            if first {
+                self.0.notify_one();
+                std::future::pending::<()>().await;
+            }
+            Then::GoOn
+        })
+    }
+}
+
+struct EndsAndSticks(Arc<tokio::sync::Notify>);
+
+impl Plugin for EndsAndSticks {
+    fn name(&self) -> &str {
+        "ends"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(Ender(Mutex::default()));
+        to.hooks(Stuck(self.0.clone(), Mutex::default()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_end_of_the_turn_by_a_plugin_does_not_outlast_a_stop() {
+    let looking = Arc::new(tokio::sync::Notify::new());
+    let by = looking.clone();
+    let replies = vec![calls(&[bash("touch first")]), calls(&[bash("touch second")]), says("ok")];
+    let mut s = set(replies, |c| {
+        c.settings = c.settings.clone().allow("Bash").unwrap();
+        c.plugins.push(Arc::new(EndsAndSticks(by)));
+    })
+    .await;
+    let steer = s.agent.steer();
+    let talk = async {
+        looking.notified().await;
+        steer.stop_and_say("do this instead");
+    };
+    let (end, ()) = tokio::join!(s.go(), talk);
+    assert_eq!(end.unwrap(), Ended::Answer("ok".into()));
+    assert!(s.dir.path().join("second").exists());
+}
