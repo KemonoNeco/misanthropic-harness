@@ -309,7 +309,8 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   (`a_small_pdf_that_unpacks_to_a_huge_one_is_not_read`). Encrypted files that pack objects together, as most new ones do, are not
   read either, since that can't be checked for them.
 - A word of a command with `*`, `?` or `[` is looked up on disk before the command runs, from the project and the folders that it
-  names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). Braces such as `.en{v,}` are not worked out, and a file
+  names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). `**` stands for folders at any depth
+  where the command names `globstar` or `zsh` (`globstar_does_not_hide_which_file_a_command_opens_or_changes`). Braces such as `.en{v,}` are not worked out, and a file
   that the command itself makes first is not there yet.
 - Glob and Grep search a folder in which git ignores everything only if it is given as path
   (`a_folder_that_ignores_itself_is_searched_when_it_is_named`).

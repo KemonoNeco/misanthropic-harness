@@ -1791,6 +1791,32 @@ async fn a_name_that_only_starts_like_this_computer_is_another_one() {
 }
 
 #[tokio::test]
+async fn globstar_does_not_hide_which_file_a_command_opens_or_changes() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(deep/er/secret/**)").unwrap());
+    for name in ["deep/er/secret/k.txt", "deep/er/id_rsa", "src/a/b/k.rs", ".claude/settings.json"] {
+        r.put(name, "x");
+    }
+    // A link to a folder above it must not send the look round in circles.
+    link(&r.root.join("src/a/round"), &r.root.join("src"));
+    for c in [
+        "shopt -s globstar; cat **/k.txt", "set -o globstar; cat **/k.txt", "bash -O globstar -c 'cat **/k.txt'",
+        "zsh -c 'cat **/k.txt'", "shopt -s globstar; cat deep/**", "shopt -s globstar; cat deep/**/k.txt",
+        "shopt -s globstar; cd deep && cat **/k.txt", "shopt -s globstar; cd **/secret && cat k.txt",
+        "shopt -s globstar; cat **/secret/*",
+    ] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {c}")})).await), "deny rule", "{c}");
+    }
+    for c in ["cat **/k.txt", "shopt -s globstar; cat src/**/k.rs", "zsh -c 'ls src/**/*.rs'", "shopt -s globstar; ls src/**"] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {c}")})).await), "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), 0);
+    let q = question(&mut r, "Bash", "false && shopt -s globstar; cat deep/**/id_r*").await;
+    assert!(q.contains("OpenSensitiveFolder"), "{q}");
+    let q = question(&mut r, "Bash", "false && shopt -s globstar; sed -i s/a/b/ **/*.json").await;
+    assert!(q.contains("WeakenOwnGuard"), "{q}");
+}
+
+#[tokio::test]
 async fn a_wildcard_does_not_hide_which_file_a_command_opens() {
     let rules = |s: Settings| s.allow("Bash").unwrap().allow("PowerShell").unwrap().deny("Read(closed.txt)").unwrap();
     let mut r = Rig::with(rules);

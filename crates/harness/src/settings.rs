@@ -288,7 +288,8 @@ impl Settings {
             return vec![];
         }
         // Which shell runs it is not known, so a `*` may also stand for names with a dot.
-        let (bases, too_many) = self.starts_from(&effects::goes_to(command), true);
+        let deep = recurses(command);
+        let (bases, too_many) = self.starts_in(&effects::goes_to(command), true, deep);
         // What is too much to look at counts as a change.
         let mut found: Vec<_> = too_many.map(|_| XEffect::WeakenOwnGuard).into_iter().collect();
         // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
@@ -297,7 +298,7 @@ impl Settings {
         let (words, moves, wild) = written.unwrap_or_else(|| (files.clone(), moved.clone(), wild));
         let (mut entries, mut listed) = (MOST_ENTRIES, Listed::new());
         for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
-            let Some(all) = self.matching(&bases, word, true, &mut entries, &mut listed) else {
+            let Some(all) = self.matching(&bases, word, (true, deep), &mut entries, &mut listed) else {
                 found.push(XEffect::WeakenOwnGuard);
                 break;
             };
@@ -533,13 +534,18 @@ impl Settings {
     /// `goes_to` has a list for each way to read the command. For `dots`, see `expand`. The second part is a folder that
     /// leads to too many.
     pub fn starts_from(&self, goes_to: &[Vec<String>], dots: bool) -> (Vec<PathBuf>, Option<String>) {
+        self.starts_in(goes_to, dots, false)
+    }
+
+    /// The same, where `deep` says that `**` stands for folders at any depth.
+    pub(crate) fn starts_in(&self, goes_to: &[Vec<String>], dots: bool, deep: bool) -> (Vec<PathBuf>, Option<String>) {
         let (mut all, mut left) = (vec![self.project.clone()], MOST_ENTRIES);
         for way in goes_to {
             let mut at = self.project.clone();
             for folder in way {
                 let mut next = None;
                 let new = if has_wildcard(folder) {
-                    let Some(found) = self.matching(&all, &format!("{folder}/"), dots, &mut left, &mut Listed::new()) else {
+                    let Some(found) = self.matching(&all, &format!("{folder}/"), (dots, deep), &mut left, &mut Listed::new()) else {
                         return (all, Some(folder.clone()));
                     };
                     found.into_iter().map(|p| clean(&p)).filter(|p| native(p).is_dir()).collect()
@@ -584,10 +590,21 @@ impl Settings {
     /// `*` also stands for names that begin with a dot, as in PowerShell. The second part is a word that stands for too
     /// much to look through.
     pub fn expand(&self, words: &[String], bases: &[PathBuf], dots: bool) -> (Vec<String>, Option<String>) {
+        self.expand_in(words, bases, dots, false)
+    }
+
+    /// The same, where `deep` says that `**` stands for folders at any depth.
+    pub(crate) fn expand_in(
+        &self,
+        words: &[String],
+        bases: &[PathBuf],
+        dots: bool,
+        deep: bool,
+    ) -> (Vec<String>, Option<String>) {
         // Many words can look into the same folders.
         let (mut found, mut left, mut listed) = (Vec::new(), MOST_ENTRIES, Listed::new());
         for word in words.iter().filter(|w| has_wildcard(w)) {
-            let Some(all) = self.matching(bases, word, dots, &mut left, &mut listed) else {
+            let Some(all) = self.matching(bases, word, (dots, deep), &mut left, &mut listed) else {
                 return (found, Some(word.clone()));
             };
             found.extend(all.iter().map(|p| display(p)));
@@ -600,7 +617,7 @@ impl Settings {
         &self,
         bases: &[PathBuf],
         word: &str,
-        dots: bool,
+        stars: (bool, bool),
         left: &mut usize,
         listed: &mut Listed,
     ) -> Option<Vec<PathBuf>> {
@@ -612,7 +629,7 @@ impl Settings {
             true => self.place(&self.project, fixed).into_iter().map(|(full, _)| clean(&full)).collect(),
             false => bases.iter().map(|b| b.join(fixed)).collect(),
         };
-        matching(from, rest, dots, left, listed)
+        matching(from, rest, stars, left, listed)
     }
 
     /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
@@ -799,6 +816,11 @@ impl Start<'_> {
     }
 }
 
+/// Whether `**` may stand for folders at any depth in this command, as it does in zsh, and in Bash with `globstar`.
+pub(crate) fn recurses(command: &str) -> bool {
+    command.contains("globstar") || command.contains("zsh")
+}
+
 fn has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
@@ -820,11 +842,12 @@ fn list(folder: &Path, left: usize) -> Option<Rc<[(String, String, bool)]>> {
 }
 
 /// The paths below these folders that the parts, some with wildcards, stand for. With a slash at the end, only folders
-/// count. `None` if there is too much to look at.
+/// count. `stars` says whether a `*` also stands for names that begin with a dot, and `**` for folders at any depth.
+/// `None` if there is too much to look at.
 fn matching(
     mut all: Vec<PathBuf>,
     parts: &str,
-    dots: bool,
+    (dots, deep): (bool, bool),
     left: &mut usize,
     listed: &mut Listed,
 ) -> Option<Vec<PathBuf>> {
@@ -837,8 +860,13 @@ fn matching(
         }
         // A shell takes a wrong pattern as it is.
         let Ok(fits) = glob(&fold(part), true) else { return Some(vec![]) };
-        let mut next = Vec::new();
-        for folder in all {
+        // Then `**` is none or more folders, and at the end of a word also all that is in them.
+        let every = deep && part.len() > 1 && part.bytes().all(|b| b == b'*');
+        let mut next = if every { all.clone() } else { Vec::new() };
+        // The folders found by `**` are looked into too.
+        let mut at = 0;
+        while let Some(folder) = all.get(at).cloned() {
+            at += 1;
             *left = left.checked_sub(1)?;
             let names = match listed.get(&folder) {
                 Some(names) => names.clone(),
@@ -849,7 +877,12 @@ fn matching(
                 let hidden = name.starts_with('.') && !dots && !part.starts_with('.');
                 let leads_on = (any_kind && parts.peek().is_none()) || *is_folder;
                 if !hidden && leads_on && fits.is_match(folded) {
-                    next.push(folder.join(name));
+                    let path = folder.join(name);
+                    // Links to folders are not gone into, so that one can't lead round in circles.
+                    if every && *is_folder && !native(&path).is_symlink() {
+                        all.push(path.clone());
+                    }
+                    next.push(path);
                 }
             }
         }
