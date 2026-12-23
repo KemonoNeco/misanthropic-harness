@@ -549,8 +549,14 @@ async fn a_saved_session_does_not_wait_for_a_worktree_that_a_dropped_turn_still_
     s.turn(vec![]).await;
     assert!(!ended.exists(), "the session waited for git");
 
-    // Once it is made, it is saved with the next step.
+    // Once it is made, it is saved, also if no step follows.
     std::fs::write(&go, "").unwrap();
+    let saved = || {
+        let db = rusqlite::Connection::open(marks.path().join("store/sessions.db")).unwrap();
+        db.query_row("SELECT data FROM state WHERE key = 'worktree'", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    until(|| saved() != "null").await;
+    assert_eq!(saved(), json!(s.tree()).to_string());
     assert!(s.turn(vec![enter()]).await[0].text.contains("already"));
     let store = Store::open(&marks.path().join("store")).unwrap();
     let id = store.list(&Which::default()).unwrap()[0].id.clone();
