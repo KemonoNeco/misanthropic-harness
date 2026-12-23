@@ -303,7 +303,11 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   that the file or page can't be read, and the panic's message goes to the program's error output. A file is checked before the
   library gets it, since it unpacks without a limit: one with a stream of more than 100 MB is not read
   (`a_small_pdf_that_unpacks_to_a_huge_one_is_not_read`). Encrypted files that pack objects together, as most new ones do, are not
-  read either, since that can't be checked for them.
+  read either, since that can't be checked for them. The library's parsers never get what a file has for its fonts, which they
+  would follow without an end: the harness reads it and writes it anew
+  (`a_font_that_nests_without_end_does_not_end_the_program`, `fonts_with_maps_and_programs_of_their_own_are_still_read`). A file
+  with a map of more codes than Unicode has is not read, and a page whose fonts or copies of colour spaces would take too much
+  is not shown in full (`a_font_that_would_fill_the_memory_is_not_read`, `a_page_that_keeps_copies_of_a_large_colour_space_ends`).
 - A word of a command with `*`, `?` or `[` is looked up on disk before the command runs, from the project and the folders that it
   names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). Braces such as `.en{v,}` are not worked out, and a file
   that the command itself makes first is not there yet.
