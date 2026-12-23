@@ -2259,3 +2259,16 @@ fn git_commands_that_commit_nothing_are_not_taken_for_commits() {
         assert!(commits_in(c), "{c}");
     }
 }
+
+#[test]
+fn options_before_the_subcommand_hide_nothing_that_is_published() {
+    for c in [
+        "docker compose --env-file prod.env push", "docker compose --profile x push", "docker --log-level debug push a/b",
+        "docker -l debug push a/b", "docker compose --project-directory d --ansi never push", "npm --tag beta publish",
+        "npm --otp 123 publish", "npm --access public publish", "NPM --OTP 123 publish", "pnpm --tag=beta publish",
+        "npm --userconfig x --loglevel silly publish", "cargo --color never publish", "cargo -Z x --target-dir t publish",
+        "uv --directory d publish", "docker --tlscacert c push a", "npm --tag publish",
+    ] {
+        assert!(has_effect(c, |e| matches!(e, misan_gate::XEffect::PublishPublic)), "{c}");
+    }
+}
