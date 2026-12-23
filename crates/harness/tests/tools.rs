@@ -797,6 +797,23 @@ async fn a_pdf_that_draws_itself_does_not_end_the_program() {
     assert!(out.contains("could not be read"), "{out}");
 }
 
+#[tokio::test]
+async fn a_large_picture_does_not_hide_the_text_of_its_page() {
+    let mut r = Rig::new();
+    let text = String::from_utf8(pdf(1)).unwrap();
+    let data = " ".repeat(31_000_000);
+    let image = format!("<</Type/XObject/Subtype/Image/Width 1/Height 1/Length {}>>stream\n{data}\nendstream", data.len());
+    let own = text.replace("/Resources<<", "/Resources<</XObject<</I 9 0 R>>").replace("BT /F1", "/I Do BT /F1");
+    let old = own.find("<</Length ").unwrap();
+    let len = own[own.find("stream\n").unwrap() + 7..own.find("\nendstream").unwrap()].len();
+    let end = old + own[old..].find(">>").unwrap();
+    let own = format!("{}<</Length {len}{}", &own[..old], &own[end..]);
+    let own = own.replacen("xref\n0 6\n", &format!("9 0 obj\n{image}\nendobj\nxref\n0 6\n"), 1);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&own)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("Words of page 1.") && !out.contains("could not be read"), "{out}");
+}
+
 /// The same PDF with a right table of where its objects are.
 fn rebuilt(text: &str) -> String {
     let body = &text[..text.rfind("xref\n0 ").unwrap()];
