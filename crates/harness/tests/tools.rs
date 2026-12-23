@@ -991,6 +991,10 @@ async fn grep_counts_every_match_in_a_line() {
     let second = json!({"pattern": "a", "output_mode": "content", "head_limit": 1, "offset": 1});
     let out = r.call("Grep", second).await.unwrap().text;
     assert!(out.contains("a.txt:3:xa") && !out.contains("aaa"), "{out}");
+    // With only the matches shown, they are what is counted.
+    let one = json!({"pattern": "a", "output_mode": "content", "-o": true, "head_limit": 2, "offset": 3});
+    let out = r.call("Grep", one).await.unwrap().text;
+    assert!(out.contains("a.txt:3:a") && !out.contains("a.txt:1:"), "{out}");
 }
 
 #[tokio::test]

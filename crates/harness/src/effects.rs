@@ -511,9 +511,12 @@ fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
         let mut value = false;
         let skips = commit.is_some_and(|from| {
             words[from..].iter().any(|w| {
-                let letters = w.strip_prefix('-').filter(|l| !l.starts_with('-'));
-                let Some(letters) = letters.filter(|_| !std::mem::take(&mut value)) else {
-                    value |= w == "--message";
+                // Whether this word is the value of the one before.
+                if std::mem::take(&mut value) {
+                    return false;
+                }
+                let Some(letters) = w.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+                    value = w == "--message";
                     return false;
                 };
                 // After a letter that takes a value, the rest of the word is that value, or else the next word is.

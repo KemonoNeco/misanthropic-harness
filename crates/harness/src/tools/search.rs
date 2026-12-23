@@ -471,7 +471,8 @@ impl Lines<'_> {
     fn count(&self, searcher: &Searcher, m: &SinkMatch) -> usize {
         if !searcher.multi_line() {
             // Pages of content are counted in lines.
-            if self.mode != Mode::Count {
+            // With `-o`, each match is shown on a line of its own.
+            if self.mode != Mode::Count && !self.only {
                 return 1;
             }
             // It hands over one line, which may hold several.

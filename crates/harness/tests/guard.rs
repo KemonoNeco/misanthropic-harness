@@ -1853,6 +1853,9 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
     let skips = |c: &str| has(c, |e| matches!(e, E::SkipGitHooks));
     assert!(skips("git commit -nm x"));
     assert!(skips("git commit -an -m x"));
+    for c in ["git commit -m x -an", "git commit -m \"fix\" -qn", "git commit -F msg.txt -an"] {
+        assert!(skips(c), "{c}");
+    }
     assert!(skips("bash -c 'git commit -nm x'"));
     for c in ["sudo -u bob git commit -m x", "timeout -s KILL 60 git commit -m x", "env -u FOO git commit -m x"] {
         assert!(commits(c), "{c}");
