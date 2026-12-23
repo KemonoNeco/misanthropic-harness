@@ -1850,6 +1850,20 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
         assert!(commits(c), "{c}");
     }
     assert!(!commits("git commit --dry-run"));
+    let only_named = [
+        "rg \"git add|git commit\" docs", "echo \"Next: git add . && git commit\"", "grep 'a; git commit' x",
+        "cat > s.sh <<'EOF'\ngit add .\ngit commit -m x\nEOF",
+    ];
+    for c in only_named {
+        assert!(!commits(c), "{c}");
+    }
+    let run = [
+        "git add . && git commit -m x", "bash -c 'git add . && git commit -m x'", "echo \"$(git commit -m x)\"",
+        "bash <<EOF\ngit commit -m x\nEOF", "iex \"git commit -m x\"",
+    ];
+    for c in run {
+        assert!(commits(c), "{c}");
+    }
     let skips = |c: &str| has(c, |e| matches!(e, E::SkipGitHooks));
     assert!(skips("git commit -nm x"));
     assert!(skips("git commit -an -m x"));

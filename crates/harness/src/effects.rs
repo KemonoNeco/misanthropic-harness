@@ -304,7 +304,10 @@ const TAKE_FILES: &[&str] = &[
     "sls", "type",
 ];
 /// Programs that take another command as text.
-const TAKE_SCRIPTS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs"];
+const TAKE_SCRIPTS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs", "iex",
+    "invoke-expression",
+];
 
 /// Finds the plain words that name files, also in scripts within the text.
 fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
@@ -531,40 +534,31 @@ fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
     })
 }
 
-/// The text without its comments.
-fn uncommented(text: &str) -> String {
-    let (mut all, mut quote, mut comment) = (String::with_capacity(text.len()), None, false);
-    let (mut escaped, mut begins) = (false, true);
-    for c in text.chars() {
-        if comment && c != '\n' {
-            continue;
+/// Whether git would make a commit. The words are read with their quotes, since a search or a message that only names
+/// `git commit` must not count. Comments don't count either.
+fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
+    tokens(text, escape).into_iter().any(|command| {
+        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
+        let Some(at) = starts(&words).checked_sub(1) else { return false };
+        let behind = behind_options(&words);
+        let scripts = words[..behind.end.max(at + 1)].iter().any(|w| TAKE_SCRIPTS.contains(&program(w)));
+        if (0..=at).chain(behind).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
+            return true;
         }
-        comment = false;
-        if std::mem::take(&mut escaped) {
-        } else if matches!(c, '\\' | '`') && quote != Some('\'') {
-            escaped = true;
-        } else if quote.is_some() {
-            quote = quote.filter(|q| *q != c);
-        } else if matches!(c, '\'' | '"') {
-            quote = Some(c);
-        } else if c == '#' && begins {
-            comment = true;
-            continue;
-        }
-        begins = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '('));
-        all.push(c);
-    }
-    all
+        // A script that is given to a shell, and what a text has run for it.
+        depth < 4
+            && words.iter().filter(|w| w.contains(char::is_whitespace)).any(|w| match scripts {
+                true => makes_commit(w, escape, depth + 1),
+                false => w.split_once("$(").or_else(|| w.split_once('`')).is_some_and(|(_, inner)| {
+                    makes_commit(inner, escape, depth + 1)
+                }),
+            })
+    })
 }
 
 pub fn of_command(text: &str) -> Vec<XEffect> {
     let mut found = Vec::new();
-    let commit = |words: &Vec<String>| {
-        let mut at = (0..starts(words)).chain(behind_options(words));
-        at.any(|i| program(&words[i]) == "git" && commits(&words[i + 1..]))
-    };
-    // A `-h` in a comment is not one that git sees.
-    if commands(text).iter().any(commit) || commands(&uncommented(text)).iter().any(commit) {
+    if ['\\', '`'].iter().any(|escape| makes_commit(text, *escape, 0)) {
         found.push(XEffect::GitCommit);
     }
     if ['\\', '`'].iter().any(|escape| skips_in_group(text, *escape, 0)) {
