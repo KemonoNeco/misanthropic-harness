@@ -1,5 +1,4 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
-#[cfg(feature = "claude")]
 mod common;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
