@@ -158,6 +158,26 @@ impl Drop for News {
     }
 }
 
+/// What a request is about.
+#[derive(Clone, Copy)]
+enum About<'a> {
+    /// The conversation as it is.
+    Talk,
+    /// A shorter one, which takes its place only if the service takes it.
+    Shorter(&'a [Message]),
+    /// A summary, which is no part of the turn.
+    Summary(&'a [Message]),
+}
+
+/// A summed up conversation that has not taken the place of the old one yet.
+struct Shorter {
+    messages: Vec<Message>,
+    facts: Facts,
+    /// What the model wrote, or the newest steps.
+    gist: String,
+    summary: bool,
+}
+
 /// A call of the last reply.
 enum Open {
     Waits,
@@ -849,25 +869,36 @@ impl Agent {
             // If that fails, the long conversation goes on. The service will say when it is too long.
             self.sum_up(None).await;
         }
-        let mut asked = self.ask(None, heard).await;
+        let mut asked = self.ask(About::Talk, heard).await;
         if matches!(&asked, Err(e) if !self.blind && says_no_pictures(&e.message)) && self.holds_pictures() {
             self.blind = true;
-            asked = self.ask(None, heard).await;
+            asked = self.ask(About::Talk, heard).await;
         }
         let mut reply = match asked {
             Err(e) if e.kind == ErrorKind::Rejected => {
                 let too_long = self.size() >= self.limit() || says_too_long(&e.message);
                 // Else what is too long came last, and a summary makes no room.
                 let old = self.answered().map_or(0, |n| self.messages[..n].iter().map(whole_bytes).sum());
-                if !(self.holds_large_results() || (too_long && old > LARGE)) || !self.sum_up(Some(too_long)).await {
+                if !(self.holds_large_results() || (too_long && old > LARGE)) {
                     return Err(e);
                 }
-                self.ask(None, heard).await?
+                let Some(shorter) = self.summed_up(Some(too_long)).await else { return Err(e) };
+                if too_long {
+                    self.replace(shorter);
+                    self.ask(About::Talk, heard).await?
+                } else {
+                    // It may have been rejected for something else, such as an unpaid account. So the conversation stays
+                    // as it was unless the service takes the shorter one.
+                    let reply = self.ask(About::Shorter(&shorter.messages), heard).await?;
+                    self.replace(shorter);
+                    self.count(&reply);
+                    reply
+                }
             }
             // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
             Ok(r) if r.full => {
                 if self.sum_up(Some(true)).await {
-                    self.ask(None, heard).await?
+                    self.ask(About::Talk, heard).await?
                 } else {
                     r
                 }
@@ -1004,11 +1035,17 @@ impl Agent {
     }
 
     /// Replaces the conversation by a summary, the user's own words and what else must not get lost. Says whether it did.
-    /// `rejected` says that the service did not take the conversation, and whether that was for its length. If no model
-    /// can sum up, a note takes the place of the summary: at once for a conversation that is too long, else at the second
-    /// try.
     async fn sum_up(&mut self, rejected: Option<bool>) -> bool {
-        let Some(old) = self.answered() else { return false };
+        let Some(shorter) = self.summed_up(rejected).await else { return false };
+        self.replace(shorter);
+        true
+    }
+
+    /// The conversation as it would be after summing up. `rejected` says that the service did not take it, and whether
+    /// that was for its length. If no model can sum up, a note takes the place of the summary: at once for a conversation
+    /// that is too long, else at the second try.
+    async fn summed_up(&mut self, rejected: Option<bool>) -> Option<Shorter> {
+        let old = self.answered()?;
         let (limit, size) = (self.limit(), self.size());
         // On a copy, since the turn may be dropped before the summary is there.
         let mut talk = self.messages[..old].to_vec();
@@ -1036,16 +1073,43 @@ impl Agent {
                 Gist::Steps(compact::steps(&self.messages[..old], Room::of(limit).steps))
             }
             None => {
-                self.no_summary |= rejected.is_none();
-                // Once the conversation has grown clearly.
-                self.next_try = size + size / 10;
-                return false;
+                // A request that may have been rejected for something else puts nothing off.
+                if rejected.is_none() {
+                    self.no_summary = true;
+                    // Once the conversation has grown clearly.
+                    self.next_try = size + size / 10;
+                }
+                return None;
             }
         };
-        self.no_summary = false;
-        self.replace(old, gist);
-        self.next_try = self.size() + self.size() / 10;
-        true
+        let room = Room::of(limit);
+        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
+        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
+        let first = self.summed as usize;
+        let mut facts = self.facts.clone();
+        facts.collect(&self.messages[first.min(old)..old], self.guard.hidden());
+        let mut carried = vec![];
+        for (plugin, hook) in &self.guard.hooks().hooks {
+            // One that panics has nothing to bring along, but the summary goes on.
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.carries(&self.guard.who)));
+            let is_list = plugin == todo::NAME;
+            let most = if is_list { room.tasks } else { CARRIED_BYTES };
+            let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
+            carried.extend(text.map(|t| {
+                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
+                (whose, shorten(self.guard.hide(t).trim(), most))
+            }));
+        }
+        let history = match &self.keep {
+            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
+            None => "The rest of it is not saved.".into(),
+        };
+        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, history };
+        let mut messages = vec![Message::User(block.text())];
+        messages.extend_from_slice(&self.messages[old..]);
+        let summary = matches!(gist, Gist::Summary(_));
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+        Some(Shorter { messages, facts, gist, summary })
     }
 
     /// Asks the model for summaries, or the session's own.
@@ -1068,7 +1132,7 @@ impl Agent {
             }
         }
         talk.push(Message::User(compact::SUM_UP.into()));
-        self.ask(Some(&talk), &mut |_| {}).await.ok().and_then(useful)
+        self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
     }
 
     /// A summary is not worth a long wait, since there is another way to go on.
@@ -1078,37 +1142,14 @@ impl Agent {
         plan
     }
 
-    fn replace(&mut self, old: usize, gist: Gist) {
-        let room = Room::of(self.limit());
-        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
-        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
-        let first = self.summed as usize;
-        self.facts.collect(&self.messages[first.min(old)..old], self.guard.hidden());
-        let mut carried = vec![];
-        for (plugin, hook) in &self.guard.hooks().hooks {
-            // One that panics has nothing to bring along, but the summary goes on.
-            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.carries(&self.guard.who)));
-            let is_list = plugin == todo::NAME;
-            let most = if is_list { room.tasks } else { CARRIED_BYTES };
-            let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
-            carried.extend(text.map(|t| {
-                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
-                (whose, shorten(self.guard.hide(t).trim(), most))
-            }));
-        }
-        let history = match &self.keep {
-            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
-            None => "The rest of it is not saved.".into(),
-        };
-        let block = Block { said, carried, facts: self.facts.list(room.facts), gist: &gist, history };
-        let text = block.text();
-        let summary = matches!(gist, Gist::Summary(_));
-        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+    fn replace(&mut self, Shorter { messages, facts, gist, summary }: Shorter) {
         self.log(|| Entry::Compacted { summary: gist });
-        self.messages.splice(..old, [Message::User(text)]);
+        (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
         self.kept = (0, 0);
         self.summed = true;
+        self.no_summary = false;
+        self.next_try = self.size() + self.size() / 10;
         if self.keep.is_some() {
             self.unsaved.push(Line::fresh(&self.messages));
         }
@@ -1116,14 +1157,18 @@ impl Agent {
         self.tell(Event::Compacted { summary });
     }
 
-    /// Asks about the conversation, or about `other` instead. Asks again if the reply breaks off.
+    /// Asks the model, and asks again if the reply breaks off.
     async fn ask(
         &mut self,
-        other: Option<&[Message]>,
+        about: About<'_>,
         heard: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Reply, ModelError> {
-        let plan = if other.is_some() { self.few_tries() } else { self.options.retries.clone() };
-        let messages = other.unwrap_or(&self.messages);
+        let side = matches!(about, About::Summary(_));
+        let plan = if side { self.few_tries() } else { self.options.retries.clone() };
+        let messages = match about {
+            About::Talk => &self.messages,
+            About::Shorter(m) | About::Summary(m) => m,
+        };
         let seen = self.blind.then(|| compact::without_pictures(messages));
         let request = Request {
             system: &self.options.system,
@@ -1132,7 +1177,7 @@ impl Agent {
             max_output: self.options.max_output,
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
-        let events = self.options.events.clone().filter(|_| other.is_none());
+        let events = self.options.events.clone().filter(|_| !side);
         let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
             record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
             if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
@@ -1143,8 +1188,16 @@ impl Agent {
         let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
+        if let (About::Talk, Ok(r)) = (about, &result) {
+            self.count(r);
+        }
+        result
+    }
+
+    /// Takes over what the service counted for the conversation and this reply.
+    fn count(&mut self, r: &Reply) {
         // Some services don't count.
-        if let Some(r) = result.as_ref().ok().filter(|r| other.is_none() && r.usage.input > 0) {
+        if r.usage.input > 0 {
             // The first count after a summary says how much is left with the system prompt and the tools.
             let first = self.summed && self.tokens == 0;
             (self.tokens, self.counted) = (r.usage.input + r.usage.output, self.messages.len());
@@ -1152,7 +1205,6 @@ impl Agent {
                 self.next_try = self.tokens + self.tokens / 10;
             }
         }
-        result
     }
 
     /// The tool of this name, and whether it may run beside others.
