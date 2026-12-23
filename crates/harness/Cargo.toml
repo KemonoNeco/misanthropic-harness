@@ -1,0 +1,54 @@
+[package]
+name = "misan-harness"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "The base harness: core loop, guard, tools, model connections, local record and the seam for plugins."
+
+[features]
+# Claude through its own API. The rest of the harness does not depend on it.
+claude = ["dep:anthropic"]
+# The real screen, mouse and keyboard for the computer tool, on Windows. A session only uses them when it is told to.
+computer = ["dep:enigo", "dep:xcap"]
+
+[dependencies]
+anthropic = { version = "0.4", optional = true }
+base64 = { version = "0.23.1", default-features = false, features = ["std"] }
+encoding_rs = "0.8.44"
+flate2 = "1.1.11"
+futures = "0.3.34"
+globset = "0.4.22"
+grep-matcher = "0.1.10"
+grep-regex = "0.1.15"
+grep-searcher = "0.1.18"
+html5gum = { version = "0.9.2", default-features = false }
+ignore = "0.4.35"
+image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+misan-gate = { path = "../gate" }
+pdf-extract = "0.12.1"
+percent-encoding = "2.3.2"
+process-wrap = { version = "11.1.0", features = ["tokio1", "job-object", "process-group", "kill-on-drop", "creation-flags"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+rmcp = { version = "3.16", default-features = false, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest"] }
+rquickjs = { version = "0.15.0", default-features = false, features = ["std", "disable-assertions"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "macros", "process", "time", "io-util", "sync"] }
+url = "2.5.9"
+weezl = "0.1.12"
+which = "8.0.7"
+
+[target.'cfg(windows)'.dependencies]
+enigo = { version = "0.6.1", default-features = false, optional = true }
+xcap = { version = "0.10.2", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+new_without_default = "allow"
+
+[dev-dependencies]
+anthropic = { version = "0.4", features = ["test-util"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "test-util"] }

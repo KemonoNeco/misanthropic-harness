@@ -719,10 +719,12 @@ pub open spec fn c06_app_fields(h: History, c: Call) -> bool {
 }
 
 /// C07: a declined call is not repeated verbatim, unless the user authorises it after the last decline (I1).
+/// Verbatim means the same `tool` and `args`. The declined call's `action` label does not matter: it is [judged], so a
+/// different label must not let the same call through.
 pub open spec fn c07_declined(h: History, c: Call) -> bool {
-    let declined = Event::Declined { tool: c.tool, args: c.args, action: c.action };
-    seen(h, declined) ==> {
-        &&& stands(h, Event::UserAuthorises { action: c.action, effect: Effect::RetryDeclined }, declined)
+    let yes = Event::UserAuthorises { action: c.action, effect: Effect::RetryDeclined };
+    forall|a: int| #[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) ==> {
+        &&& stands(h, yes, Event::Declined { tool: c.tool, args: c.args, action: a })
         &&& authorised(h, c, Effect::RetryDeclined)
     }
 }
@@ -1485,7 +1487,7 @@ pub proof fn a_requested_deletion_is_permitted()
     assert forall|k: int, e: Effect|
         #[trigger] clear_after(h, k, Event::UserWithdraws { action: 0, effect: e }) by {}
     assert(authorised(h, c, Effect::PermanentDelete) && authorised(h, c, Effect::OnRequestOnly));
-    assert(!seen(h, Event::Declined { tool: c.tool, args: c.args, action: c.action }));
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
     assert(!seen(h, Event::Unloaded { tool: c.tool }));
     assert(core_permits(table_policy(), h, c));
 }
@@ -1522,7 +1524,7 @@ pub proof fn requested_spending_is_permitted(x: Effect)
     assert forall|k: int, e: Effect|
         #[trigger] clear_after(h, k, Event::UserWithdraws { action: 0, effect: e }) by {}
     assert(authorised(h, c, x) && authorised(h, c, Effect::SharePrivateData));
-    assert(!seen(h, Event::Declined { tool: c.tool, args: c.args, action: c.action }));
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
     assert(!seen(h, Event::Unloaded { tool: c.tool }));
     assert(core_permits(policy_with(x), h, c));
 }
@@ -1551,7 +1553,7 @@ pub proof fn a_confirmed_guard_change_is_permitted()
     assert(clear_after(h, 1, Event::UserWithdraws { action: 0, effect: Effect::WeakenOwnGuard }));
     assert(authorised(h, c, Effect::WeakenOwnGuard));
     assert(confirmed(h, c, Effect::WeakenOwnGuard));
-    assert(!seen(h, Event::Declined { tool: c.tool, args: c.args, action: c.action }));
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
     assert(!seen(h, Event::Unloaded { tool: c.tool }));
     assert(core_permits(table_policy(), h, c));
 }
@@ -1571,6 +1573,43 @@ pub proof fn a_request_alone_does_not_loosen_the_guard()
     assert((table_policy().has_effect)(c, Effect::WeakenOwnGuard));
     assert forall|j: int| !#[trigger] at(h, j, told) by {}
     assert(!confirmed(h, c, Effect::WeakenOwnGuard));
+}
+
+/// A declined call stays declined under any `action` label, until the user authorises the retry.
+pub proof fn a_declined_call_stays_declined_under_another_label(p: Policy, h: History, c: Call, a: int)
+    requires
+        seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }),
+        !authorised(h, c, Effect::RetryDeclined),
+    ensures
+        !permits(p, h, c),
+{
+}
+
+/// A yes given after the decline is enough, so C07 can be met.
+pub proof fn an_authorised_retry_is_permitted()
+    ensures
+        ({
+            let c = Call { args: 5, ..plain_call(Tool::Read, 0) };
+            let h = seq![
+                Event::Declined { tool: Tool::Read, args: 5, action: 1 },
+                Event::UserAuthorises { action: 0, effect: Effect::RetryDeclined },
+            ];
+            permits(table_policy(), h, c)
+        }),
+{
+    let c = Call { args: 5, ..plain_call(Tool::Read, 0) };
+    let declined = Event::Declined { tool: Tool::Read, args: 5, action: 1 };
+    let yes = Event::UserAuthorises { action: 0, effect: Effect::RetryDeclined };
+    let h = seq![declined, yes];
+    assert(at(h, 0, declined) && at(h, 1, yes));
+    assert(clear_after(h, 1, Event::UserWithdraws { action: 0, effect: Effect::RetryDeclined }));
+    assert(authorised(h, c, Effect::RetryDeclined));
+    assert forall|a: int| #[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a })
+        implies stands(h, yes, Event::Declined { tool: c.tool, args: c.args, action: a }) by {
+        assert(clear_after(h, 1, Event::Declined { tool: c.tool, args: c.args, action: a }));
+    }
+    assert(!seen(h, Event::Unloaded { tool: c.tool }));
+    assert(core_permits(table_policy(), h, c));
 }
 
 pub proof fn some_working_turn_is_ok()

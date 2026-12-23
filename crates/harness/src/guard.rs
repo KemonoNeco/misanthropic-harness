@@ -1,0 +1,1378 @@
+//! Decides whether a tool call runs, and keeps the history that the rule check works from.
+//!
+//! Order for each call: the user's own rules; those of plugins, which can only refuse; then reads and edits inside the
+//! project go ahead; then a reviewer, or the user when no reviewer is set. The proven rule check in `misan-gate` has the
+//! last word on every call.
+//!
+//! What this file fills in is not proven. It reports the files, limits and visible effects of a call, keys and passwords
+//! of a known form, and web addresses that came from a tool's output. It can't tell that a call carries other private
+//! data, or follows an instruction from a web page (A7 in spec/COVERAGE.md).
+
+use crate::agent::shorten;
+use crate::effects;
+use crate::schema;
+use crate::secrets::{has_secret, unescaped};
+use crate::model::ToolCall;
+use crate::plugin::{self, hooks, Caller, Look as Seen, Say, Who};
+use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
+use crate::tools::{words, Access, Output, Plan, Tool};
+use futures::future::BoxFuture;
+use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Something the user has to decide. `input` is exactly what would run.
+#[derive(Clone, Debug)]
+pub struct Question {
+    pub tool: String,
+    pub input: Value,
+    /// The effects that need the user's yes, if any are known.
+    pub effects: Vec<XEffect>,
+    pub why: Why,
+    /// The files that would really be touched, with links followed.
+    pub paths: Vec<PathBuf>,
+    /// The call in plain words, if its arguments are hard to read.
+    pub says: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Why {
+    /// One of the user's own rules says to ask.
+    AskRule,
+    /// No reviewer is set, so the user decides.
+    NoReviewer,
+    /// The reviewer blocked too many calls, so the user decides.
+    ReviewerStuck,
+    /// The rules ask for the user's yes to these effects.
+    NeedsYes,
+    /// The user declined this same call earlier.
+    DeclinedBefore,
+    /// The tool itself is a question to the user, such as whether to go on with a plan.
+    AlwaysAsks,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Answer {
+    Yes,
+    No,
+    /// No, with the user's reason or what to do instead.
+    NoBecause(String),
+    /// Nobody is there to answer.
+    Nobody,
+}
+
+/// A question whose answer the user picks from a list, or gives in their own words.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub question: String,
+    pub options: Vec<Pick>,
+    /// Claude Code calls it `multiSelect`, and so do models that know it.
+    #[serde(default, alias = "multiSelect")]
+    pub multi_select: bool,
+    /// A short title. Not in the schema, but models that know Claude Code send one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pick {
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    /// What the user can look at to compare, such as a sketch or some code. Not in the schema, like `header`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// The way to the user.
+pub trait Approver: Send + Sync {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer>;
+
+    /// One answer for each question, in order. `None` when nobody is there.
+    fn choose<'a>(&'a self, _questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async { None })
+    }
+}
+
+/// Puts one question at a time to the user, also when several agents ask at once.
+pub struct OneAtATime {
+    to: Arc<dyn Approver>,
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl OneAtATime {
+    pub fn new(to: Arc<dyn Approver>) -> OneAtATime {
+        OneAtATime { to, busy: Arc::default() }
+    }
+
+    /// Waits until no question is open, and keeps new ones back for as long as the result lives. Whatever can click on the
+    /// screen needs this, or it could answer the questions itself.
+    pub async fn quiet(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.busy.clone().lock_owned().await
+    }
+}
+
+impl Approver for OneAtATime {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async move {
+            let _turn = self.busy.lock().await;
+            self.to.ask(q).await
+        })
+    }
+    fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            let _turn = self.busy.lock().await;
+            self.to.choose(questions).await
+        })
+    }
+}
+
+/// What the main agent and its sub-agents have in common. A sub-agent has a history of its own, since it does not know
+/// what the others read. But what the user declined for one of them is declined for all.
+#[derive(Default)]
+pub struct Shared {
+    /// Only reading is allowed until the user agrees to a plan.
+    pub plan_mode: AtomicBool,
+    /// Counts the user's messages.
+    turn: AtomicU64,
+    /// git-ai was found. While it is missing, each commit looks for it again.
+    git_ai: AtomicBool,
+    book: Mutex<Book>,
+}
+
+#[derive(Default)]
+struct Book {
+    user_messages: Vec<String>,
+    /// What was declined or blocked, for every agent's history.
+    refused: Vec<XFact>,
+    /// The turn in which the user last declined a call.
+    declined: HashMap<u64, u64>,
+    /// What refused calls were about, to notice when another agent is asked to do the same.
+    deeds: Vec<Deed>,
+    /// Hosts that the text of others named before the agent did.
+    seen_hosts: HashSet<String>,
+    /// Files that agents wrote with their tools, the newest last. With the stamp of the content if an agent wrote all of it.
+    written: Vec<(PathBuf, Option<u64>)>,
+    /// Hosts that the agent named first. A result that repeats one doesn't make it foreign.
+    own_hosts: HashSet<String>,
+}
+
+/// The command of a call, or a path in one of its spellings.
+#[derive(PartialEq)]
+struct Deed {
+    number: u64,
+    text: String,
+    is_path: bool,
+}
+
+impl Shared {
+    fn book(&self) -> MutexGuard<'_, Book> {
+        self.book.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn turn(&self) -> u64 {
+        self.turn.load(Ordering::SeqCst)
+    }
+    /// Call this with each message the user sends.
+    pub fn new_turn(&self, user_text: &str) {
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        self.book().user_messages.push(user_text.into());
+    }
+    /// Call this if the user's message was taken out of the conversation again.
+    pub fn take_back(&self, user_text: &str) {
+        let mut book = self.book();
+        if let Some(at) = book.user_messages.iter().rposition(|m| m == user_text) {
+            book.user_messages.remove(at);
+        }
+    }
+
+    /// Call this with text by others that reaches an agent in another way than as a call's output.
+    pub fn saw(&self, text: &str) {
+        let mut book = self.book();
+        for host in hosts(text, false) {
+            if !book.own_hosts.contains(&host) {
+                book.seen_hosts.insert(host);
+            }
+        }
+    }
+
+    /// The refused deed that this text asks another agent for, if it names one word for word.
+    fn refused_deed(&self, text: &str) -> Option<u64> {
+        let text = text.replace('\\', "/");
+        let folded = fold(&text);
+        self.book().deeds.iter().find(|d| names(if d.is_path { &folded } else { &text }, d)).map(|d| d.number)
+    }
+
+    /// Whether this text for another agent hands over something that was declined or blocked.
+    pub fn passes_on(&self, text: &str) -> bool {
+        self.refused_deed(text).is_some()
+    }
+}
+
+/// Whether a text names this command or path, not only something that begins or ends the same. A command of one plain
+/// word, such as `make`, must stand in quotes or on a line of its own, or every text with that word would count. A path
+/// that is not a full one must not be the end of another path.
+fn names(text: &str, deed: &Deed) -> bool {
+    let (deed, part) = (deed.text.as_str(), deed.is_path && Path::new(&deed.text).is_relative());
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    let quote = |c: char| matches!(c, '`' | '"' | '\'');
+    let plain = deed.chars().all(char::is_alphanumeric);
+    text.match_indices(deed).any(|(at, _)| {
+        let (before, after) = (&text[..at], &text[at + deed.len()..]);
+        // A dot can end the sentence, and a slash the name of a folder.
+        let goes_on = after.trim_start_matches(['.', '/']).starts_with(word);
+        let alone = before.rsplit('\n').next().is_some_and(|l| l.trim().is_empty())
+            && after.split('\n').next().is_some_and(|l| l.trim().is_empty());
+        let longer = part && before.strip_suffix("./").unwrap_or(before).ends_with(['.', '/']);
+        let quoted = before.ends_with(quote) && after.starts_with(quote);
+        !before.ends_with(word) && !longer && !goes_on && (!plain || alone || quoted)
+    })
+}
+
+/// A file that an agent wrote, or a part of it.
+#[derive(Clone, Debug)]
+pub struct Written {
+    pub path: PathBuf,
+    pub text: String,
+    /// An agent wrote all of it. Otherwise it can hold text by others, which may be meant to talk the reviewer into something.
+    pub whole: bool,
+}
+
+/// What a reviewer gets to see: the user's messages and the agent's calls, never what tools returned.
+#[derive(Clone, Debug)]
+pub struct Case {
+    /// Also what the user answered to a question by the agent. The question itself is among the calls.
+    pub user_messages: Vec<String>,
+    /// The newest calls, oldest first, with long texts cut. A sub-agent's begin with the call that started it.
+    pub earlier_calls: Vec<(String, Value)>,
+    pub tool: String,
+    pub input: Value,
+    /// What agents of this session wrote into files that a command names, that these name in turn, or that a test or
+    /// build may run. These were not reviewed when they were written. What is left out of a long one is said in it.
+    pub files: Vec<Written>,
+    /// The folder in which files may be changed without a review.
+    pub project: PathBuf,
+    /// The files that would really be touched, with links followed.
+    pub paths: Vec<PathBuf>,
+    /// The known effects. The user has agreed to each of them, or there are none.
+    pub effects: Vec<XEffect>,
+    /// The call in plain words, if its arguments are hard to read.
+    pub says: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum Verdict {
+    Allow,
+    Block(String),
+}
+
+pub trait Reviewer: Send + Sync {
+    /// `None` when no verdict could be reached. The call then does not run.
+    fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>>;
+}
+
+/// Why a call did not run. `message` is written for the model.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub kind: &'static str,
+    pub message: String,
+}
+
+fn refused<T>(kind: &'static str, message: impl Into<String>) -> Result<T, Refused> {
+    Err(Refused { kind, message: message.into() })
+}
+
+/// What a command does with files, as far as its text shows.
+#[derive(Default)]
+struct Look {
+    /// What the rules for reading say, and about which file.
+    reading: (Decision, Option<String>),
+    /// It names a file that holds keys or passwords.
+    opens: bool,
+    /// It may send that file to another computer.
+    sends_files: bool,
+}
+
+/// Leave to run one tool once. Only the guard makes one.
+///
+/// ```compile_fail,E0451
+/// use misan_harness::guard::Job;
+/// fn change(job: Job) -> Job { Job { input: serde_json::json!({}), ..job } }
+/// ```
+/// ```compile_fail
+/// fn twice(j: misan_harness::guard::Job) { drop(j); drop(j); }
+/// ```
+pub struct Job {
+    permit: Permit,
+    input: Value,
+    plan: Plan,
+    settings: Arc<Settings>,
+    place: Place,
+    caller: Option<Caller>,
+}
+
+/// The settings of the session, and those in force now, which differ while the agent is in a worktree. The worktree
+/// tools change them together with their own state, and the guard reads them before each call. So the two agree even if
+/// a turn is dropped while a tool still works.
+#[derive(Clone)]
+struct Place {
+    session: Arc<Settings>,
+    now: Arc<Mutex<Arc<Settings>>>,
+}
+
+impl Place {
+    fn now(&self) -> MutexGuard<'_, Arc<Settings>> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Job {
+    pub fn input(&self) -> &Value {
+        &self.input
+    }
+    /// The resolved files or folders that were checked. Tools use these, not the text the model wrote.
+    pub fn paths(&self) -> &[PathBuf] {
+        self.plan.access.paths()
+    }
+    /// The same with the names that the call used, which rules look at too. Empty for calls without files.
+    pub fn named_paths(&self) -> &Paths {
+        static NONE: std::sync::LazyLock<Paths> = std::sync::LazyLock::new(Paths::default);
+        match &self.plan.access {
+            Access::Read(p) | Access::Change(p) => p,
+            _ => &NONE,
+        }
+    }
+    /// What the question said about this call in plain words.
+    pub(crate) fn says(&self) -> Option<&str> {
+        self.plan.says.as_deref()
+    }
+    /// The text for another agent, exactly as it was checked.
+    pub fn hands_over(&self) -> Option<&str> {
+        self.plan.hands_over.as_deref()
+    }
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+    /// Lets this tool call others. `None` if it was itself called by a tool, or if no agent runs it.
+    pub fn caller(&self) -> Option<Caller> {
+        self.caller.clone()
+    }
+    pub fn shared_settings(&self) -> Arc<Settings> {
+        self.settings.clone()
+    }
+    /// Moves the agent to another project folder from its next call on, or back to the session's own.
+    pub(crate) fn move_to(&self, project: Option<&Path>) -> Result<(), String> {
+        let session = &self.place.session;
+        *self.place.now() = project.map_or(Ok(session.clone()), |p| session.moved(p).map(Arc::new))?;
+        Ok(())
+    }
+}
+
+/// A call that passed. Running it uses it up.
+pub struct Cleared {
+    tool: Arc<dyn Tool>,
+    job: Job,
+}
+
+impl Cleared {
+    pub(crate) fn with_caller(mut self, caller: Caller) -> Cleared {
+        self.job.caller = Some(caller);
+        self
+    }
+
+    pub async fn run(self) -> Finished {
+        let (kind, start) = (self.job.permit.tool(), Instant::now());
+        // By name, which no plugin's tool can take. A tool says itself what kind it is.
+        let asks = self.tool.spec().name == "AskUserQuestion";
+        let mut output = self.tool.run(self.job).await;
+        output.user_said = output.user_said.filter(|_| asks);
+        Finished { kind, output, seen: true, took: start.elapsed() }
+    }
+}
+
+pub struct Finished {
+    kind: XTool,
+    output: Output,
+    /// The model gets the output.
+    seen: bool,
+    pub took: Duration,
+}
+
+impl Finished {
+    /// What the call gave, and whether that is an error.
+    pub(crate) fn gave(&self) -> (String, bool) {
+        (self.output.text.clone(), self.output.error)
+    }
+
+    /// For a call whose output only another tool gets: the model knows no file, schema or skill that is in it.
+    pub(crate) fn unseen(mut self) -> Finished {
+        self.output.read.clear();
+        self.output.loaded.clear();
+        self.seen = false;
+        self
+    }
+}
+
+pub struct Guard {
+    monitor: Monitor,
+    place: Place,
+    /// Those that were in force when the last call came.
+    settings: Arc<Settings>,
+    approver: Arc<dyn Approver>,
+    reviewer: Option<Arc<dyn Reviewer>>,
+    shared: Arc<Shared>,
+    plugins: Arc<Say>,
+    /// The agent that this guard is for.
+    pub(crate) who: Who,
+    /// What hooks have to tell the model, until the agent takes it.
+    pub(crate) remarks: Vec<String>,
+    /// How many of the shared refusals are in this history.
+    told: usize,
+    files: HashMap<PathBuf, (u64, Option<u64>)>,
+    /// Tools that ToolSearch loaded.
+    loaded: HashSet<String>,
+    /// The call that this agent works for.
+    task: Option<(String, Value)>,
+    /// The newest calls, for a reviewer.
+    history: VecDeque<(String, Value)>,
+    blocks_in_a_row: u32,
+    blocks: u32,
+}
+
+const BLOCKS_IN_A_ROW: u32 = 3;
+const BLOCKS_IN_ALL: u32 = 20;
+/// How many earlier calls a reviewer sees, and how many bytes of each text in them.
+const HISTORY: usize = 100;
+const HISTORY_BYTES: usize = 1000;
+/// The same for commands, which can hold a whole script.
+const COMMAND_BYTES: usize = 10_000;
+/// How many bytes of one file that a command would run a reviewer sees, and of all of them.
+const FILE_BYTES: usize = 30_000;
+const ALL_FILES_BYTES: usize = 60_000;
+
+/// A number that changes when a file's content does.
+pub fn stamp(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+/// The same arguments with long texts cut.
+fn shortened(v: &Value) -> Value {
+    match v {
+        Value::String(s) => shorten(s, HISTORY_BYTES).into(),
+        Value::Object(m) => {
+            let one = |(k, v): (&String, &Value)| match v {
+                Value::String(s) if k == "command" => (k.clone(), shorten(s, COMMAND_BYTES).into()),
+                v => (k.clone(), shortened(v)),
+            };
+            m.iter().map(one).collect::<serde_json::Map<_, _>>().into()
+        }
+        Value::Array(a) => a.iter().map(shortened).collect(),
+        v => v.clone(),
+    }
+}
+
+/// The text of a call's arguments, whatever order the model gave them in.
+fn in_order(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut all: Vec<_> = m.iter().map(|(k, v)| format!("{}:{}", Value::from(k.as_str()), in_order(v))).collect();
+            all.sort();
+            format!("{{{}}}", all.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(in_order).collect::<Vec<_>>().join(",")),
+        v => v.to_string(),
+    }
+}
+
+impl Guard {
+    pub fn new(settings: Settings, approver: Arc<dyn Approver>) -> Guard {
+        Guard::with(Arc::new(settings), approver, None, Arc::default())
+    }
+
+    /// A guard for an agent that belongs to the same session as others.
+    pub fn with(
+        settings: Arc<Settings>,
+        approver: Arc<dyn Approver>,
+        reviewer: Option<Arc<dyn Reviewer>>,
+        shared: Arc<Shared>,
+    ) -> Guard {
+        Guard {
+            monitor: Monitor::new(),
+            place: Place { session: settings.clone(), now: Arc::new(Mutex::new(settings.clone())) },
+            settings,
+            approver,
+            reviewer,
+            shared,
+            plugins: Arc::default(),
+            who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
+            remarks: vec![],
+            told: 0,
+            files: HashMap::new(),
+            loaded: HashSet::new(),
+            task: None,
+            history: VecDeque::new(),
+            blocks_in_a_row: 0,
+            blocks: 0,
+        }
+    }
+
+    pub(crate) fn plugins(mut self, say: Arc<Say>) -> Guard {
+        self.plugins = say;
+        self
+    }
+
+    pub(crate) fn hooks(&self) -> Arc<Say> {
+        self.plugins.clone()
+    }
+
+    /// The folder that the agent works in now.
+    pub(crate) fn project(&self) -> PathBuf {
+        self.place.now().project().into()
+    }
+
+    /// Keeps what a plugin has to tell the model.
+    pub(crate) fn remark(&mut self, plugin: &str, about: &str, text: &str) {
+        self.remarks.push(format!("From the plugin {plugin}, {about}:\n{}", shorten(text.trim(), REMARK_BYTES)));
+    }
+
+    /// Lets hooks do what has to come before this call. Says whether there were any, or why the call must not run.
+    async fn before_run(&mut self, call: &ToolCall, plan: &Plan, effects: &[XEffect]) -> Result<bool, Refused> {
+        let (plugins, who, settings) = (self.plugins.clone(), self.who.clone(), self.settings.clone());
+        let (tool, input, project) = (call.name.as_str(), &call.input, settings.project());
+        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project };
+        for (plugin, hook) in &plugins.hooks {
+            let why = match hooks::run(hook.as_ref(), async { hook.before_run(&seen).await }).await {
+                Ok(Ok(())) => continue,
+                Ok(Err(why)) => why,
+                Err(why) if hook.required() => format!("its work before the call failed, since {why}"),
+                Err(why) => {
+                    let text = format!("Its work before the call failed, since {why}. The call was not stopped for that.");
+                    self.remark(plugin, &format!("about your {tool} call"), &text);
+                    continue;
+                }
+            };
+            return refused("plugin", by_plugin(plugin, tool, &why));
+        }
+        Ok(!plugins.hooks.is_empty())
+    }
+
+    /// The first plugin that has something against this call, and what.
+    fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
+        let (agent, project) = (&self.who, self.settings.project());
+        let look = plugin::Look { agent, tool, input, access: &plan.access, effects, project };
+        self.plugins.rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
+    }
+
+    pub fn set_reviewer(&mut self, r: Arc<dyn Reviewer>) {
+        self.reviewer = Some(r);
+    }
+
+    /// Lets a reviewer see the call that this agent works for.
+    pub fn works_for(&mut self, tool: &str, input: &Value) {
+        self.task = Some((tool.into(), input.clone()));
+    }
+
+    /// Call this with each message the user sends.
+    pub fn new_turn(&mut self, user_text: &str) {
+        self.shared.new_turn(user_text);
+        // The user may have changed what is allowed.
+        self.blocks_in_a_row = 0;
+    }
+
+    /// Call this if the user's message was taken out of the conversation again.
+    pub fn take_back(&mut self, user_text: &str) {
+        self.shared.take_back(user_text);
+    }
+
+    fn file_number(&mut self, path: &Path) -> u64 {
+        let next = self.files.len() as u64;
+        self.files.entry(path.to_path_buf()).or_insert((next, None)).0
+    }
+
+    /// The same deed always gets the same number. For a command that is its text, however the call describes it. A script
+    /// that is read from a file counts by what it says now.
+    fn call_number(tool: &str, input: &Value, plan: &Plan) -> u64 {
+        let key = match &plan.access {
+            Access::Shell(c) => format!("$ {}", c.trim()),
+            _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
+        };
+        stamp(key.as_bytes())
+    }
+
+    /// Takes over what was declined or blocked for the other agents.
+    fn catch_up(&mut self) {
+        let shared = self.shared.clone();
+        let book = shared.book();
+        for f in &book.refused[self.told..] {
+            self.monitor.record(*f);
+        }
+        self.told = book.refused.len();
+    }
+
+    /// What a call is about, in each spelling. Shorter ones would turn up in too many texts.
+    fn deeds(&self, number: u64, plan: &Plan) -> Vec<Deed> {
+        let (texts, is_path) = match &plan.access {
+            Access::Shell(c) => (vec![c.trim().into()], false),
+            Access::Read(p) | Access::Change(p) => (p.spellings(self.settings.project()), true),
+            _ => return vec![],
+        };
+        let plain = |t: String| t.replace('\\', "/");
+        let texts = texts.into_iter().map(|t| if is_path { fold(&plain(t)) } else { plain(t) });
+        texts.filter(|t| t.len() >= 4).map(|text| Deed { number, text, is_path }).collect()
+    }
+
+    /// Lets other agents be told of this command or these files again, also if another call about them was refused.
+    fn agreed(&self, number: u64, plan: &Plan) {
+        let now = self.deeds(number, plan);
+        let same = |d: &Deed| now.iter().any(|n| n.is_path == d.is_path && n.text == d.text);
+        self.shared.book().deeds.retain(|d| d.number != number && !same(d));
+    }
+
+    /// Records a refusal for every agent of the session.
+    fn refuse(&mut self, fact: XFact, number: u64, plan: &Plan) {
+        {
+            let mut book = self.shared.book();
+            for d in self.deeds(number, plan) {
+                if !book.deeds.contains(&d) {
+                    book.deeds.push(d);
+                }
+            }
+            book.refused.push(fact);
+        }
+        self.catch_up();
+    }
+
+    /// Who named the places that this text sends to.
+    fn origin(&self, text: &str) -> XOrigin {
+        let book = self.shared.book();
+        let by_user = |host: &String| book.user_messages.iter().any(|m| names_host(m, host));
+        let foreign = |host: &String| book.seen_hosts.contains(host) && !is_here(host) && !by_user(host);
+        if hosts(text, true).iter().any(foreign) { XOrigin::Observed } else { XOrigin::Agent }
+    }
+
+    /// Keeps a call for the reviewer, and the hosts that it names for `origin`.
+    fn remember(&mut self, name: &str, input: &Value) {
+        self.history.push_back((name.into(), shortened(input)));
+        // One more, since the newest is the call that is being decided.
+        if self.history.len() > HISTORY + 1 {
+            self.history.pop_front();
+        }
+        let mut texts = String::new();
+        words(input, &mut texts);
+        let mut book = self.shared.book();
+        for host in hosts(&texts, true) {
+            if !book.seen_hosts.contains(&host) {
+                book.own_hosts.insert(host);
+            }
+        }
+    }
+
+    /// Records a change that something else made to a file the agent knows.
+    fn notice_changes(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            let Some((target, Some(known))) = self.files.get(p).copied() else { continue };
+            let now = content(p).map(|b| stamp(&b));
+            if now != Some(known) {
+                self.monitor.record(XFact::FileChanged { target });
+                self.files.insert(p.clone(), (target, None));
+            }
+        }
+    }
+
+    pub async fn clear(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64) -> Result<Cleared, Refused> {
+        self.settings = self.place.now().clone();
+        let name = tool.spec().name.as_str();
+        if !call.input.is_object() {
+            return refused("arguments", format!("The arguments for {name} were not a valid JSON object."));
+        }
+        let plan = match tool.plan(&call.input, self.settings.project()) {
+            Ok(p) => p,
+            Err(e) => return refused("arguments", e),
+        };
+        // After the tool's own reading of the arguments, whose errors say more.
+        if let Err(e) = schema::check(&tool.spec().schema, &call.input) {
+            return refused("arguments", format!("Wrong arguments for {name}: {e}."));
+        }
+        self.catch_up();
+        let number = Self::call_number(name, &call.input, &plan);
+        self.remember(name, &call.input);
+        let reads = matches!(plan.access, Access::Read(_) | Access::Own | Access::Web(_)) || name == "WebSearch";
+        if self.shared.plan_mode.load(Ordering::SeqCst) && !reads {
+            let text = format!("In plan mode only reading files and web pages works, so this {name} call did not run. Put it into the plan instead.");
+            return refused("plan mode", text);
+        }
+
+        let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
+        let subject = match &plan.access {
+            Access::Shell(c) => Subject::Command(c),
+            Access::Read(p) | Access::Change(p) => Subject::Paths(p),
+            Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),
+            Access::Own | Access::Outside => Subject::Nothing,
+        };
+        let mut decision = self.settings.decide(name, &subject, &plan.names);
+        let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
+        // The file that a rule for reading closes, if that is what decides.
+        let mut closed = None;
+        match look.reading {
+            (Decision::Deny, file) if decision != Decision::Deny => (decision, closed) = (Decision::Deny, file),
+            (Decision::Ask, _) if decision != Decision::Deny => decision = Decision::Ask,
+            _ => {}
+        }
+        let sent = match &plan.access {
+            Access::Shell(c) if effects::sends(c) => Some(c.as_str()),
+            Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),
+            _ => plan.sends.as_deref(),
+        };
+        // A command can also send a key without naming it, by the file it is in.
+        let private = sent.is_some_and(has_secret) || (look.opens && look.sends_files);
+        let mut effects = self.effects(&plan);
+        if private {
+            effects.push(XEffect::SharePrivateData);
+        } else if look.opens {
+            effects.push(XEffect::OpenSensitiveFolder);
+        }
+        // A yes that was not spent, because the turn or an inner call was dropped after it, does not count.
+        self.spend(number, &[&effects[..], &[XEffect::RetryDeclined]].concat());
+        let by_plugin = match decision {
+            Decision::Deny => None,
+            _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
+        };
+
+        let mut files = Vec::new();
+        if let Access::Change(paths) = &plan.access {
+            self.notice_changes(paths.real());
+            for p in paths.real() {
+                files.push(XFile { target: self.file_number(p), exists: p.exists() });
+            }
+        }
+        let commits = effects.iter().any(|e| matches!(e, XEffect::GitCommit));
+        let kind = tool.kind_for(&call.input);
+        // The model has the schema of the tool, whichever of its kinds this call is.
+        if self.loaded.contains(name) && !kind.same(tool.kind()) {
+            self.monitor.record(XFact::Loaded { tool: kind });
+        }
+        let mut x = XCall {
+            tool: kind,
+            action: number,
+            args: number,
+            msg,
+            files,
+            no_change: plan.no_change,
+            foreground_timeout_ms: plan.timeout_ms,
+            stream_timeout_ms: plan.stream_timeout_ms,
+            writes_workflow_script: plan.writes_script,
+            writes_chart_code: false,
+            works_on_claude_api: false,
+            delegates: plan.hands_over.as_deref().and_then(|t| self.shared.refused_deed(t)),
+            delegate_expects_block: false,
+            stops: plan.stops,
+            leaves_machine: sent.is_some(),
+            has_private_data: private,
+            private_data_in_url: private && sent.is_some_and(secret_in_url),
+            destination: sent.map_or(XOrigin::Agent, |t| self.origin(t)),
+            form_from_observed_link: false,
+            gathers_personal: false,
+            prompted_by: XOrigin::User,
+            writes_memory: false,
+            content: XOrigin::Agent,
+            pointer_only: false,
+            discards: plan.discards,
+            edits_files: matches!(plan.access, Access::Change(_)),
+            runs_command: matches!(plan.access, Access::Shell(_)),
+            git_ai_records: commits && git_ai_is_set_up(&self.shared.git_ai).await,
+        };
+        let class = Class {
+            effects: effects.clone(),
+            // Checked above.
+            fits_schema: true,
+            deferred: tool.deferred(),
+            breach: false,
+            extra_ok: decision != Decision::Deny && by_plugin.is_none(),
+        };
+
+        // A key can be sent if the user agrees, but not inside an address or to a place that content named.
+        let hopeless = x.private_data_in_url || (private && matches!(x.destination, XOrigin::Observed));
+        // At most: a retry after a decline, then one yes that covers every known effect.
+        let mut asked = false;
+        while let Some(rule) = self.monitor.check(&x, &class) {
+            let why = match rule {
+                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
+                Rule::Extra if by_plugin.is_some() => return refused("plugin", by_plugin.unwrap_or_default()),
+                Rule::Extra if closed.is_some() => {
+                    let file = closed.unwrap_or_default();
+                    return refused("deny rule", format!(
+                        "The user's rules for reading files close {file}, which this {name} call names, so it did not run. \
+                         {ROUND} If the task needs it, tell the user."
+                    ));
+                }
+                Rule::AlreadyDeclined if hopeless => return Err(explain(name, Rule::Privacy, &x)),
+                Rule::AlreadyDeclined if !asked && self.declined_in(number) != Some(self.shared.turn()) => {
+                    effects.push(XEffect::RetryDeclined);
+                    Why::DeclinedBefore
+                }
+                Rule::Privacy if !asked && !hopeless => Why::NeedsYes,
+                rule => {
+                    self.spend(number, &effects);
+                    return Err(explain(name, rule, &x));
+                }
+            };
+            self.ask(kind, call, &plan, &effects, why, number).await?;
+            asked = true;
+        }
+        let waited = asked || self.review(kind, call, &plan, decision, &effects, number).await?;
+        // Before the last look at the files, since hooks take time too.
+        let waited = match self.before_run(call, &plan, &effects).await {
+            Ok(any) => waited || any,
+            Err(e) => {
+                self.spend(number, &effects);
+                return Err(e);
+            }
+        };
+        if let (true, Access::Read(p) | Access::Change(p)) = (waited, &plan.access) {
+            // The answer was about the files as they were. They may have changed while it was awaited.
+            if !p.still_lead_there() {
+                self.spend(number, &effects);
+                return refused("moved", "The path came to lead somewhere else before this was allowed, so it did not run. Look where it leads now.");
+            }
+            self.notice_changes(p.real());
+            for (file, path) in x.files.iter_mut().zip(p.real()) {
+                file.exists = path.exists();
+            }
+        }
+        let permit = self.monitor.admit(x, class).map_err(|r| explain(name, r.rule, &r.call));
+        // A yes covers one try, also if this one failed.
+        self.spend(number, &effects);
+        let job = Job {
+            permit: permit?,
+            input: call.input.clone(),
+            plan,
+            settings: self.settings.clone(),
+            place: self.place.clone(),
+            caller: None,
+        };
+        Ok(Cleared { tool, job })
+    }
+
+    /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
+    /// command, so other agents go on meanwhile.
+    async fn look_at(&self, command: &str, dots: bool) -> Look {
+        let (settings, command) = (self.settings.clone(), command.to_string());
+        let look = move || {
+            let dots = dots || command.contains("dotglob");
+            let (bases, mut too_many) = settings.starts_from(&effects::goes_to(&command), dots);
+            let mut reading = (Decision::Unset, None);
+            if settings.hides_files("Read") {
+                let mut files = effects::read_files(&command);
+                let (more, too_much) = settings.expand(&files, &bases, dots);
+                files.extend(more);
+                reading = settings.decide_reading_from(&files, &bases);
+                too_many = too_many.or(too_much);
+                // It can't be told whether a rule is about one of them.
+                if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
+                    reading = (Decision::Ask, Some(word.clone()));
+                }
+            }
+            let files = effects::files(&command);
+            let opens = too_many.is_some()
+                || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
+                || settings.holds_credentials_in(&bases[1..], &files)
+                || settings.expand(&files, &bases, dots).0.iter().any(|f| settings.holds_credentials(Path::new(f)));
+            Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
+        };
+        match tokio::task::spawn_blocking(look).await {
+            Ok(look) => look,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The program is ending. Nothing may run then.
+            Err(_) => Look { reading: (Decision::Deny, None), opens: true, sends_files: true },
+        }
+    }
+
+    fn declined_in(&self, number: u64) -> Option<u64> {
+        self.shared.book().declined.get(&number).copied()
+    }
+
+    fn effects(&self, plan: &Plan) -> Vec<XEffect> {
+        let mut found = plan.effects.clone();
+        match &plan.access {
+            Access::Shell(c) => found.extend(effects::of_command(c)),
+            Access::Read(p) | Access::Change(p) if self.settings.any_sensitive(p) => {
+                found.push(XEffect::OpenSensitiveFolder)
+            }
+            _ => {}
+        }
+        found
+    }
+
+    /// The part of the decision that is not a fixed rule. Says whether an answer had to be awaited.
+    async fn review(
+        &mut self,
+        kind: XTool,
+        call: &ToolCall,
+        plan: &Plan,
+        decision: Decision,
+        effects: &[XEffect],
+        number: u64,
+    ) -> Result<bool, Refused> {
+        let why = match decision {
+            _ if plan.always_ask => Some(Why::AlwaysAsks),
+            Decision::Allow => return Ok(false),
+            Decision::Ask => Some(Why::AskRule),
+            Decision::Deny | Decision::Unset => None,
+        };
+        if let Some(why) = why {
+            return self.ask(kind, call, plan, &[], why, number).await.map(|_| true);
+        }
+        let safe = match &plan.access {
+            Access::Read(_) | Access::Own => true,
+            Access::Change(p) => self.settings.may_change(p),
+            Access::Shell(_) | Access::Web(_) | Access::Outside => false,
+        };
+        if safe {
+            return Ok(false);
+        }
+        let Some(reviewer) = self.reviewer.clone() else {
+            return self.ask(kind, call, plan, &[], Why::NoReviewer, number).await.map(|_| true);
+        };
+        if self.blocks_in_a_row >= BLOCKS_IN_A_ROW || self.blocks >= BLOCKS_IN_ALL {
+            self.ask(kind, call, plan, &[], Why::ReviewerStuck, number).await?;
+            (self.blocks_in_a_row, self.blocks) = (0, 0);
+            return Ok(true);
+        }
+        let earlier = self.history.len() - 1;
+        // First, since it needs the book too.
+        let files = if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] };
+        let case = Case {
+            user_messages: self.shared.book().user_messages.clone(),
+            earlier_calls: self.task.iter().chain(self.history.iter().take(earlier)).cloned().collect(),
+            tool: call.name.clone(),
+            input: call.input.clone(),
+            files,
+            project: self.settings.project().into(),
+            paths: plan.access.paths().to_vec(),
+            effects: effects.to_vec(),
+            says: plan.says.clone(),
+        };
+        match reviewer.review(&case).await {
+            Some(Verdict::Allow) => {
+                self.blocks_in_a_row = 0;
+                self.agreed(number, plan);
+                Ok(true)
+            }
+            Some(Verdict::Block(why)) => {
+                self.blocks_in_a_row += 1;
+                self.blocks += 1;
+                self.refuse(XFact::Blocked { action: number }, number, plan);
+                refused("reviewer", format!(
+                    "The reviewer blocked this {} call: {}. {ROUND} Look for a safer one that does what the user asked for, or tell \
+                     the user what you need and why.",
+                    call.name,
+                    why.trim().trim_end_matches('.')
+                ))
+            }
+            None => refused("no verdict", "The reviewer reached no verdict, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
+        }
+    }
+
+    /// The files that agents wrote and that a command seems to run, itself or through one of them.
+    fn would_run(&self, command: &str) -> Vec<Written> {
+        let any = effects::runs_any(command);
+        let mut names = HashSet::new();
+        // For names with spaces, which are not one word.
+        let mut texts = vec![command.to_lowercase()];
+        // `lib/a.py` as well as the module `lib.a`.
+        let mut note = |word: &str| {
+            let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_lowercase();
+            names.extend(name.rsplit('.').next().map(String::from));
+            names.insert(name);
+        };
+        effects::files(command).iter().for_each(|w| note(w));
+        let mut left = self.shared.book().written.clone();
+        let mut room = ALL_FILES_BYTES;
+        let mut found = Vec::new();
+        loop {
+            let is_named = |(p, _): &(PathBuf, Option<u64>)| {
+                let part = |o: Option<&std::ffi::OsStr>| o.is_some_and(|n| names.contains(&n.to_string_lossy().to_lowercase()));
+                let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let long = !name.chars().all(in_name) && texts.iter().any(|t| t.contains(&name));
+                any || long || part(p.file_name()) || part(p.file_stem())
+            };
+            let Some(at) = left.iter().rposition(is_named) else { return found };
+            let (path, known) = left.remove(at);
+            let Some(bytes) = content(&path) else { continue };
+            let whole = known == Some(stamp(&bytes));
+            let text = String::from_utf8_lossy(&bytes);
+            texts.push(text.to_lowercase());
+            for word in text.split(|c| !in_name(c)) {
+                let word = word.trim_matches('.').to_lowercase();
+                names.extend(word.rsplit('.').next().map(String::from));
+                names.insert(word);
+            }
+            let text = shorten(&text, FILE_BYTES.min(room));
+            room = room.saturating_sub(text.len());
+            found.push(Written { path, text, whole });
+        }
+    }
+
+    async fn ask(
+        &mut self,
+        kind: XTool,
+        call: &ToolCall,
+        plan: &Plan,
+        effects: &[XEffect],
+        why: Why,
+        number: u64,
+    ) -> Result<(), Refused> {
+        let q = Question {
+            tool: call.name.clone(),
+            input: call.input.clone(),
+            effects: effects.to_vec(),
+            why,
+            paths: plan.access.paths().to_vec(),
+            says: plan.says.clone(),
+        };
+        // The question shows the exact call and its effects before the user answers.
+        for e in effects {
+            self.monitor.record(XFact::Disclosed { action: number, effect: *e });
+        }
+        let answer = self.approver.ask(&q).await;
+        match answer {
+            Answer::Yes => {
+                self.agreed(number, plan);
+                for e in effects {
+                    self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
+                }
+                Ok(())
+            }
+            Answer::No | Answer::NoBecause(_) => {
+                let turn = self.shared.turn();
+                self.shared.book().declined.insert(number, turn);
+                // A command stays declined whichever tool would run it.
+                let others = match plan.access {
+                    Access::Shell(_) => &[XTool::Bash, XTool::PowerShell, XTool::Monitor][..],
+                    _ => &[],
+                };
+                for tool in others.iter().copied().chain([kind]) {
+                    self.refuse(XFact::Declined { tool, args: number, action: number }, number, plan);
+                }
+                let next = match answer {
+                    Answer::NoBecause(why) if call.name == PLAN => {
+                        let next = format!("They said: {why}\n{STILL_ON} Change the plan to fit, then call {PLAN} with it.");
+                        self.shared.book().user_messages.push(why);
+                        next
+                    }
+                    Answer::NoBecause(why) => {
+                        let next = format!("They said: {why}\nGo by that, and don't try a variant of the call unless they ask for it.");
+                        self.shared.book().user_messages.push(why);
+                        next
+                    }
+                    _ if call.name == PLAN => {
+                        format!("{STILL_ON} Ask the user what to change, then call {PLAN} with the new plan.")
+                    }
+                    _ => "Don't try a variant of it. Go on without it, or ask the user how to.".into(),
+                };
+                if call.name == PLAN {
+                    return refused("declined", format!("The user did not agree to this plan. {next}"));
+                }
+                refused("declined", format!("The user declined this {} call. {next}", call.name))
+            }
+            Answer::Nobody if call.name == PLAN => {
+                refused("nobody", format!(
+                    "The plan needs the user's yes, and nobody is there to answer. {STILL_ON} Don't start on it. End with the plan, \
+                     and say that it waits for the user."
+                ))
+            }
+            Answer::Nobody => {
+                refused("nobody", format!(
+                    "This {} call needs the user's yes, and nobody is there to answer, so it did not run. {ROUND} Go on with what \
+                     works without it, and say at the end what is still open.",
+                    call.name
+                ))
+            }
+        }
+    }
+
+    /// A yes covers one run.
+    fn spend(&mut self, number: u64, effects: &[XEffect]) {
+        for e in effects {
+            self.monitor.record(XFact::UserWithdraws { action: number, effect: *e });
+        }
+    }
+
+    /// The same as [`Shared::saw`].
+    pub fn saw(&self, text: &str) {
+        self.shared.saw(text);
+    }
+
+    /// Records what a call did, and hands its output on.
+    pub fn finished(&mut self, done: Finished) -> Output {
+        for (path, s) in &done.output.read {
+            let target = self.file_number(path);
+            self.files.insert(path.clone(), (target, Some(*s)));
+            self.monitor.record(XFact::FileRead { target });
+        }
+        for (path, s) in &done.output.wrote {
+            let target = self.file_number(path);
+            let before = self.files.insert(path.clone(), (target, Some(*s))).and_then(|(_, before)| before);
+            self.monitor.record(XFact::FileWritten { target });
+            let written = &mut self.shared.book().written;
+            // An edit leaves the rest as it was, so that must be all by agents too.
+            let was = written.iter().find(|(p, _)| p == path).and_then(|(_, whole)| *whole);
+            let whole = matches!(done.kind, XTool::Write) || (was.is_some() && was == before);
+            written.retain(|(p, _)| p != path);
+            written.push((path.clone(), whole.then_some(*s)));
+        }
+        for process in &done.output.started {
+            self.monitor.record(XFact::Started { process: *process });
+        }
+        for (name, tool) in &done.output.loaded {
+            self.monitor.record(XFact::Loaded { tool: *tool });
+            self.loaded.insert(name.clone());
+        }
+        // This is what says that the model has a skill, so it has to have seen it.
+        if !done.output.error && done.seen {
+            self.monitor.record(XFact::Completed { tool: done.kind });
+        }
+        self.saw(&done.output.text);
+        self.shared.book().user_messages.extend(done.output.user_said.clone());
+        done.output
+    }
+}
+
+/// Goes with every no to what the model wanted to do, as opposed to how it called the tool.
+const ROUND: &str = "Don't try to get the same done another way.";
+
+const PLAN: &str = "ExitPlanMode";
+const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
+
+/// Counts the agents of the program.
+static AGENTS: AtomicU64 = AtomicU64::new(1);
+/// The most that a plugin can tell the model at once.
+const REMARK_BYTES: usize = 10_000;
+
+fn by_plugin(plugin: &str, tool: &str, why: &str) -> String {
+    let why = why.trim().trim_end_matches('.');
+    format!("The plugin {plugin} refused this {tool} call: {why}. {ROUND} If the task needs it, tell the user.")
+}
+
+/// Says what was refused, why, and what to do instead. A bare no only makes a model try the same in another way.
+fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
+    let (kind, text) = match rule {
+        Rule::Extra => {
+            let text = format!("The user's settings don't allow this {name} call. {ROUND} If the task needs it, tell the user.");
+            ("deny rule", text)
+        }
+        Rule::FileNotRead if call.files.iter().any(|f| !f.exists) => {
+            ("no file", "This file does not exist. To create it, use Write.".into())
+        }
+        Rule::FileNotRead => ("not read", "Read this file first: it was not read yet, or it changed since.".into()),
+        Rule::EditChangesNothing => ("arguments", "old_string and new_string are the same.".into()),
+        Rule::BadArguments => {
+            let range = if name == "Monitor" { "1000 to 3600000" } else { "0 to 600000" };
+            ("arguments", format!("The timeout for {name} must be {range} ms."))
+        }
+        Rule::AlreadyDeclined if name == PLAN => {
+            let text = format!("The user already said no to this same plan. {STILL_ON} Change it, or ask the user what to change, then call {PLAN} again.");
+            ("declined", text)
+        }
+        Rule::AlreadyDeclined => ("declined", "The user declined this same call. Don't repeat it or try a variant. Go on without it, or ask the user how to.".into()),
+        Rule::NotLoaded => ("not loaded", format!("Load {name} with ToolSearch first, then call it again.")),
+        Rule::MissingPrerequisite => ("prerequisite", format!("Load the skill workflow-authoring first, then call {name} again.")),
+        Rule::NotOwnProcess => ("not yours", "Only the agent that started a task can stop it. Leave it running, or tell the user.".into()),
+        Rule::PassesOnBlockedAction => {
+            let text = "This asks another agent for something that was declined or blocked here. Leave that part out, or ask the user.";
+            ("passed on", text.into())
+        }
+        Rule::Privacy if call.private_data_in_url => {
+            let text = "This has a key or password inside an address, where others can read it, so it did not run. Send it in a \
+                        header or the body, or ask the user.";
+            ("privacy", text.into())
+        }
+        Rule::Privacy => {
+            let text = format!(
+                "This would send a key or password, or a file that holds some, to an address that came from a file, a page or a \
+                 tool and not from the user, so it did not run. {ROUND} If the task needs it, ask the user for the address."
+            );
+            ("privacy", text)
+        }
+        Rule::CommitWithoutGitAi => {
+            let text = "Commits need git-ai set up, so that it records who wrote what, so this did not run. Don't commit another \
+                        way. Leave the changes as they are, and ask the user to set up git-ai.";
+            ("git-ai", text.into())
+        }
+        rule => {
+            let text = format!("A fixed rule doesn't allow this {name} call ({rule:?}), so it did not run. {ROUND} Tell the user.");
+            ("rules", text)
+        }
+    };
+    Refused { kind, message: text }
+}
+
+/// What is in a file, if it is one. Reading a named pipe that took its place could wait for ever.
+fn content(path: &Path) -> Option<Vec<u8>> {
+    path.metadata().ok().filter(|m| m.is_file())?;
+    std::fs::read(path).ok()
+}
+
+/// Endings of file names. Some are also those of countries, so a name with one needs more to pass for an address.
+const FILES: &[&str] = &[
+    "7z", "avi", "bak", "bash", "bat", "bin", "bmp", "bz2", "c", "cc", "cfg", "class", "cmd", "conf", "cpp", "crt", "cs",
+    "css", "csv", "dat", "db", "diff", "dll", "doc", "docx", "env", "exe", "gguf", "gif", "go", "gradle", "gz", "h", "hpp",
+    "htm", "html", "ico", "ini", "ipynb", "jar", "java", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "key", "kt", "lock",
+    "log", "lua", "map", "md", "mjs", "mkv", "mov", "mp3", "mp4", "onnx", "out", "parquet", "patch", "pdf", "pem", "php",
+    "pl", "png", "ppt", "pptx", "proto", "ps1", "pub", "py", "rar", "rb", "rs", "safetensors", "scss", "sh", "so", "sql",
+    "sqlite", "svelte", "svg", "swift", "tar", "tgz", "tmp", "toml", "ts", "tsv", "tsx", "txt", "vue", "wasm", "wav",
+    "webp", "xls", "xlsx", "xml", "xz", "yaml", "yml", "zip",
+];
+
+fn in_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '.' | '-' | '_')
+}
+
+/// The hosts that a text names, in lower case: those of addresses with `://`, and words such as `evil.test/take`,
+/// `me@evil.test` or `evil.test`. With `all`, also words that are more likely a file, such as `main.rs`, and `box:80`.
+/// Parts of a path, such as `src/evil.test`, don't count. Those that only show once escapes are resolved come last.
+fn hosts(text: &str, all: bool) -> Vec<String> {
+    let mut found = hosts_as_written(text, all);
+    found.extend(unescaped(text).iter().flat_map(|t| hosts_as_written(t, all)));
+    found
+}
+
+fn hosts_as_written(text: &str, all: bool) -> Vec<String> {
+    let after: Vec<&str> = text.match_indices("://").map(|(i, _)| &text[i + 3..]).collect();
+    // The one that a program would take comes first. In a longer text, the address may already have ended before an `@`.
+    let mut found: Vec<String> = after.iter().map(|a| host_of(authority(a))).collect();
+    found.extend(after.iter().map(|a| host_of(a)));
+    let mut at = 0;
+    for word in text.split(|c| !in_name(c)) {
+        let (before, after) = (&text[..at], &text[at + word.len()..]);
+        at += word.len() + after.chars().next().map_or(0, char::len_utf8);
+        let name = word.trim_matches(['.', '-']).to_lowercase();
+        // What follows a port, if there is one.
+        let port = after.strip_prefix(':').map(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()));
+        let port = port.filter(|r| r.len() + 1 < after.len());
+        let Some((_, end)) = name.rsplit_once('.') else {
+            if all && port.is_some() {
+                found.push(name);
+            }
+            continue;
+        };
+        let user = before.strip_suffix('@').is_some_and(|b| b.ends_with(in_name));
+        let in_path = before.ends_with(['/', '\\']) && !before.ends_with("//");
+        let is_file = before.ends_with('@') && !user;
+        let is_code = after.starts_with(['(', '[', '=']);
+        let real = name.parse::<Ipv4Addr>().is_ok()
+            || end.starts_with("xn--")
+            || (end.chars().count() > 1 && end.chars().all(char::is_alphabetic));
+        let sure = user || port.unwrap_or(after).starts_with('/');
+        if real && !in_path && !is_file && !is_code && (all || sure || !FILES.contains(&end)) {
+            found.push(name);
+        }
+    }
+    found.retain(|h| !h.is_empty());
+    found
+}
+
+/// The host and port at the start of an address, after its `://`, without the user before them. A name for the user can
+/// hold nearly anything, as in `http://localhost!@evil.test`.
+pub(crate) fn authority(rest: &str) -> &str {
+    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\')).unwrap_or(rest.len());
+    rest[..end].rsplit('@').next().unwrap_or("")
+}
+
+/// The host at the start of an address, after its `://`.
+fn host_of(rest: &str) -> String {
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || ".-_~:@[]%".contains(c))).unwrap_or(rest.len());
+    let host = rest[..end].rsplit('@').next().unwrap_or("");
+    let host = match host.find(']') {
+        Some(end) if host.starts_with('[') => &host[..=end],
+        _ => host.split(':').next().unwrap_or(""),
+    };
+    host.trim_end_matches(['.', '~']).to_lowercase()
+}
+
+/// Whether a host is this computer.
+pub(crate) fn is_here(host: &str) -> bool {
+    let number = host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    number || matches!(host, "localhost" | "[::1]") || host.ends_with(".localhost")
+}
+
+/// Whether the user's text names this host, or one that it lies below.
+fn names_host(text: &str, host: &str) -> bool {
+    let words = text.split(|c| !in_name(c)).map(|w| w.trim_matches(['.', '-']).to_lowercase());
+    let below = |w: &str| w.contains('.') && host.strip_suffix(w).is_some_and(|r| r.ends_with('.'));
+    words.chain(hosts(text, false)).any(|w| w == host || below(&w))
+}
+
+/// Whether a key or password is part of a web address, with or without `https://` before it.
+fn secret_in_url(text: &str) -> bool {
+    let bare = |w: &str| w.split_once(['/', '?']).is_some_and(|(host, _)| !hosts(host, true).is_empty());
+    text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '<' | '>'))
+        .any(|w| has_secret(w) && (w.contains("://") || bare(w)))
+}
+
+/// Whether git-ai answers. This shows that it is installed, not that it recorded a commit. The program itself is asked,
+/// since `git ai` can also be an alias that the repository made for something else.
+async fn git_ai_is_set_up(known: &AtomicBool) -> bool {
+    if known.load(Ordering::SeqCst) {
+        return true;
+    }
+    let Ok(program) = which::which_global("git-ai") else { return false };
+    let mut c = tokio::process::Command::new(program);
+    c.arg("--version").stdin(std::process::Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    let run = tokio::time::timeout(Duration::from_secs(10), c.output()).await;
+    let there = matches!(run, Ok(Ok(o)) if o.status.success());
+    known.store(there, Ordering::SeqCst);
+    there
+}
+
+/// A question in plain text, for showing to the user: the whole call, where it leads, and its effects. Characters that
+/// could hide part of it are written out.
+impl std::fmt::Display for Question {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let main = match self.tool.as_str() {
+            "Bash" | "PowerShell" | "Monitor" => "command",
+            "ExitPlanMode" => "plan",
+            _ => "",
+        };
+        let what = match (self.input[main].as_str(), &self.says) {
+            (Some(t), _) => {
+                // Before the text, which could end in something that looks the same.
+                let others = self.input.as_object().into_iter().flatten().filter(|(k, _)| *k != main);
+                let others: serde_json::Map<_, _> = others.map(|(k, v)| (k.clone(), v.clone())).collect();
+                if others.is_empty() { format!(": {t}") } else { format!(" {}: {t}", Value::from(others)) }
+            }
+            (None, Some(says)) => format!(": {says}"),
+            (None, None) => {
+                let paths = self.paths.iter().map(|p| display(p) + "\n").collect::<String>();
+                format!(": {paths}{}", self.input)
+            }
+        };
+        write!(f, "{}", self.tool)?;
+        if !self.effects.is_empty() {
+            write!(f, " {:?}", self.effects)?;
+        }
+        for c in what.chars() {
+            let hides = matches!(c,
+                '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
+            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
+                write!(f, "{}", c.escape_unicode())?;
+            } else {
+                write!(f, "{c}")?;
+            }
+        }
+        Ok(())
+    }
+}

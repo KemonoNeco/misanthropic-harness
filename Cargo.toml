@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+# The base harness is in crates/. Features built on it are in plugins/, one crate each.
+members = ["crates/*", "plugins/*"]
+
+[workspace.package]
+edition = "2021"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+# Full debug data makes the build folder several times larger.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Checking a long command matches hundreds of thousands of paths, which takes seconds in tests without this.
+[profile.dev.package.globset]
+opt-level = 2
+debug = false
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+debug = false
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+debug = false
+
+[profile.dev.package.memchr]
+opt-level = 2
+debug = false
