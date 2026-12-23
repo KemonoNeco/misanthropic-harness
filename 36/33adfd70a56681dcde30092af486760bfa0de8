@@ -1,0 +1,27 @@
+crates/harness/src/compact.rs
+  s_da0d59ec89cc73::t_074d3a9083635b 262-290
+  s_da0d59ec89cc73::t_7f87461f37abf1 59-61,71-78,102,112-113,115
+crates/harness/tests/long.rs
+  s_da0d59ec89cc73::t_074d3a9083635b 342-373
+crates/harness/src/agent.rs
+  s_da0d59ec89cc73::t_7f87461f37abf1 1012,1015,1017-1024,1027
+crates/harness/src/model/mod.rs
+  s_da0d59ec89cc73::t_074d3a9083635b 212-228
+  s_da0d59ec89cc73::t_7f87461f37abf1 193-195
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3633adfd70a56681dcde30092af486760bfa0de8",
+  "prompts": {},
+  "sessions": {
+    "s_da0d59ec89cc73": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e1913e75-93b5-4bb7-ba9f-a8372b84f04f",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
