@@ -228,7 +228,9 @@ pub(crate) fn fit(list: &str, most: usize) -> String {
     if list.len() <= most {
         return list.into();
     }
-    let kept = list.get(..=list.floor_char_boundary(most)).and_then(|l| l.rfind('\n')).unwrap_or(0);
+    let (head, tail) = list.split_at(list.floor_char_boundary(most));
+    // The task before may end just here.
+    let kept = if tail.starts_with('\n') { head.len() } else { head.rfind('\n').unwrap_or(0) };
     let left = list[kept..].trim_start().lines().count();
     format!("{}\n[{left} more tasks were left out here]", &list[..kept])
 }
@@ -382,5 +384,21 @@ impl Tool for TaskTool {
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let done = self.ask(job.input()).and_then(|ask| self.answer(ask));
         Box::pin(async move { done.into() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_list_is_cut_after_the_last_whole_task_that_fits_in_any_script() {
+        for tasks in [["#1 a", "#2 bc", "#3 d"], ["#1 é", "#2 日本語", "#3 🦀🦀"], ["задача", "ещё одна", "третья"]] {
+            let list = tasks.join("\n");
+            for most in 0..list.len() {
+                let whole = (0..tasks.len()).rev().find(|n| tasks[..*n].join("\n").len() <= most).unwrap();
+                let end = format!("\n[{} more tasks were left out here]", tasks.len() - whole);
+                assert_eq!(super::fit(&list, most), tasks[..whole].join("\n") + &end, "{most} of {list:?}");
+            }
+            assert_eq!(super::fit(&list, list.len()), list);
+        }
     }
 }
