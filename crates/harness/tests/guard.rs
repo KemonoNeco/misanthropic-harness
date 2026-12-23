@@ -2081,3 +2081,25 @@ fn has_effect(c: &str, want: fn(&misan_gate::XEffect) -> bool) -> bool {
 fn commits_in(c: &str) -> bool {
     has_effect(c, |e| matches!(e, misan_gate::XEffect::GitCommit))
 }
+
+#[test]
+fn words_in_a_comment_or_a_quoted_text_excuse_no_command() {
+    use misan_gate::XEffect as E;
+    let publish = |c: &str| has_effect(c, |e| matches!(e, E::PublishPublic));
+    for c in [
+        "npm publish # --dry-run was fine", "cargo publish  # -h", "docker push a/b # -h", "gh pr merge 5 # see --help",
+        "npm publish;# --help", "npm publish $X # --dry-run", "npm publish # <<E --help", "npm publish <# --dry-run #>",
+        "bash -c 'npm publish # --dry-run'", "gh pr merge 5 --body \"see --help\"", "gh pr merge 5 -b '# see --help'",
+        "echo \"$(npm publish # -h\n)\"", "npm publish # it's --help", "docker push a#b",
+    ] {
+        assert!(publish(c), "{c}");
+    }
+    for c in ["npm publish --dry-run # really", "cargo publish -n", "gh pr merge --help", "npm publish '--dry-run'"] {
+        assert!(!publish(c), "{c}");
+    }
+    let stands = |c: &str| has_effect(c, |e| matches!(e, E::StandingRule));
+    for c in ["git config --global user.name x # list", "git config --global user.name 'x # --get'"] {
+        assert!(stands(c), "{c}");
+    }
+    assert!(!stands("git config --global --list # user.name x"));
+}
