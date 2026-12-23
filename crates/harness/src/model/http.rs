@@ -28,7 +28,7 @@ pub struct Http {
     key: Option<String>,
     extra: serde_json::Map<String, Value>,
     window: Option<u64>,
-    /// How long a reply may pause once it has begun.
+    /// How long a reply that has begun may go on without a new part of it.
     stall: Duration,
 }
 
@@ -84,7 +84,9 @@ impl Http {
         self
     }
 
-    /// How long a reply may pause once it has begun. After that it counts as broken off. Default: 2 minutes.
+    /// How long a reply that has begun may go on without a new part of it: text, reasoning or a piece of a call. After
+    /// that it counts as broken off, also if the service still sends signs of life, unless it said that the model reasons
+    /// out of sight. Default: 2 minutes.
     pub fn stall(mut self, most: Duration) -> Http {
         self.stall = most;
         self
@@ -168,6 +170,11 @@ impl Http {
         Err(ModelError::new(kind, self.hide_key(message.into())))
     }
 
+    fn stalled<T>(&self) -> Result<T, ModelError> {
+        let most = self.stall.as_secs_f32();
+        self.fail(ErrorKind::Connection, format!("The reply stopped coming for {most} seconds."))
+    }
+
     /// Sends the request once.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
         let mut q = self.client.post(&self.url).json(body);
@@ -235,13 +242,20 @@ impl Model for Http {
             let mut response = self.send(&self.body(&r)).await?;
             let mut events = Events::default();
             let mut first = None;
+            // When the last part of the reply came.
+            let mut last_part = tokio::time::Instant::now();
+            // Whether the model reasons out of sight: the service then opens a part and sends nothing of it until it is done.
+            let mut thinks = false;
             let (mut responses, mut chat) = (responses::State::default(), chat::State::default());
             // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
             'reply: loop {
                 // Before its first word, a model may read for long. The client's own limit holds then.
-                let limit = if first.is_some() { self.stall } else { Duration::MAX };
-                let Ok(chunk) = tokio::time::timeout(limit, response.chunk()).await else {
-                    return self.fail(ErrorKind::Connection, format!("The reply stopped coming for {} seconds.", limit.as_secs_f32()));
+                let limit = if first.is_some() { self.stall.saturating_sub(last_part.elapsed()) } else { Duration::MAX };
+                let chunk = match tokio::time::timeout(limit, response.chunk()).await {
+                    Ok(chunk) => chunk,
+                    // Only the end of the connection was missing.
+                    Err(_) if chat.ended() => break,
+                    Err(_) => return self.stalled(),
                 };
                 let bytes = match chunk {
                     Ok(Some(b)) => b,
@@ -264,8 +278,14 @@ impl Model for Http {
                         let error = error.unwrap_or(&v);
                         return self.fail(kind_in_stream(error), self.start_of(error.to_string()));
                     }
+                    match v["type"].as_str() {
+                        Some("response.output_item.added") => thinks = v["item"]["type"] == "reasoning",
+                        Some("response.output_item.done") => thinks = false,
+                        _ => {}
+                    }
                     if has_content(self.api, &v) {
                         first.get_or_insert_with(|| start.elapsed());
+                        last_part = tokio::time::Instant::now();
                     }
                     let last = matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"));
                     if last && !(v["response"].is_object() || v["response"].is_null()) {
@@ -278,6 +298,16 @@ impl Model for Http {
                     if last {
                         break 'reply;
                     }
+                }
+                if thinks {
+                    last_part = tokio::time::Instant::now();
+                }
+                // Keep-alive lines and empty events can come without a break, so that the wait above never ends.
+                if first.is_some() && last_part.elapsed() >= self.stall {
+                    if chat.ended() {
+                        break;
+                    }
+                    return self.stalled();
                 }
             }
             let reply = match self.api {
@@ -573,6 +603,11 @@ mod chat {
     }
 
     impl State {
+        /// Whether the service has said why the reply ended.
+        pub fn ended(&self) -> bool {
+            self.end.is_some()
+        }
+
         pub fn event(&mut self, v: &Value, heard: &mut Heard) {
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 self.usage = Usage {

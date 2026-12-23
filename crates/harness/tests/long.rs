@@ -398,6 +398,61 @@ async fn an_earlier_summary_that_is_carried_along_is_cut_for_a_small_model() {
     assert!(sent.len() < 25_000, "{}", sent.len());
 }
 
+/// Answers one request with these events, one after each `gap`, and then only says that it is still there.
+async fn pings(parts: Vec<String>, gap: Duration) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let _ = s.read(&mut [0; 65536]).await;
+        s.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n").await.unwrap();
+        for part in parts {
+            tokio::time::sleep(gap).await;
+            s.write_all(part.as_bytes()).await.unwrap();
+        }
+        // Until the other side goes away.
+        while s.write_all(b": keep-alive\n\ndata: {\"choices\": []}\n\n").await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    url
+}
+
+async fn reply_of(url: String, stall: Duration) -> Result<Reply, ModelError> {
+    reply_by(Api::ChatCompletions, url, stall).await
+}
+
+async fn reply_by(api: Api, url: String, stall: Duration) -> Result<Reply, ModelError> {
+    let model = Http::new(api, &url, "m").stall(stall);
+    let messages = [Message::User("hi".into())];
+    let request = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    let reply = tokio::time::timeout(Duration::from_secs(20), model.reply(request, &mut |_: &str| {})).await;
+    reply.expect("signs of life keep nothing waiting for ever")
+}
+
+#[tokio::test]
+async fn signs_of_life_without_a_part_of_the_reply_do_not_keep_a_stalled_one_alive() {
+    let url = pings(vec![chat(json!({"content": "The ans"}), None)], Duration::ZERO).await;
+    let e = reply_of(url, Duration::from_millis(200)).await.unwrap_err();
+    assert!(e.kind == ErrorKind::Connection && e.message.contains("stopped coming"), "{e}");
+}
+
+#[tokio::test]
+async fn a_reply_that_goes_on_thinking_or_calling_is_not_stalled_and_one_that_is_complete_does_not_fail() {
+    let think = chat(json!({"reasoning": "hm "}), None);
+    let call = |args: &str| chat(json!({"tool_calls": [{"index": 0, "function": {"arguments": args}}]}), None);
+    let start = chat(json!({"tool_calls": [{"index": 0, "id": "c", "function": {"name": "Write", "arguments": "{"}}]}), None);
+    // Together they take much longer than the limit, and after the end nothing but pings comes.
+    let mut parts = vec![think; 15];
+    parts.push(start);
+    parts.extend(vec![call(" "); 15]);
+    parts.push(call("}") + &chat(json!({}), Some("tool_calls")));
+    let url = pings(parts, Duration::from_millis(100)).await;
+    let reply = reply_of(url, Duration::from_secs(1)).await.unwrap();
+    assert_eq!((reply.calls.len(), reply.stop), (1, Stop::Tools));
+}
+
+
 
 
 /// A model that can't see pictures, as llama-server says it.
@@ -481,4 +536,25 @@ async fn unread_results_leave_room_for_what_came_before_them() {
     s.say("read it").await.unwrap();
     let asked = format!("{:?}", model.sent.lock().unwrap()[2]);
     assert!(asked.contains("Sum up") && asked.len() < 30_000, "{}", asked.len());
+}
+
+#[tokio::test]
+async fn a_reply_is_not_stalled_while_the_model_reasons_out_of_sight() {
+    let event = |v: Value| format!("data: {v}\n\n");
+    let text = json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "First."}]});
+    let begun = event(json!({"type": "response.output_text.delta", "delta": "First."}))
+        + &event(json!({"type": "response.output_item.done", "item": text}));
+    let thinks = event(json!({"type": "response.output_item.added", "item": {"type": "reasoning", "summary": []}}));
+    let thought = event(json!({"type": "response.output_item.done", "item": {"type": "reasoning", "summary": []}}));
+    let end = event(json!({"type": "response.completed", "response": {"status": "completed"}}));
+    // For much longer than the limit, only signs of life come.
+    let mut parts = vec![begun.clone() + &thinks];
+    parts.extend(vec![": keep-alive\n\n".to_string(); 15]);
+    parts.push(thought.clone() + &end);
+    let url = pings(parts, Duration::from_millis(100)).await;
+    assert_eq!(reply_by(Api::Responses, url, Duration::from_millis(700)).await.unwrap().text, "First.");
+    // Once that is over, they count for nothing again.
+    let url = pings(vec![begun + &thinks + &thought], Duration::ZERO).await;
+    let e = reply_by(Api::Responses, url, Duration::from_millis(200)).await.unwrap_err();
+    assert!(e.message.contains("stopped coming"), "{e}");
 }
