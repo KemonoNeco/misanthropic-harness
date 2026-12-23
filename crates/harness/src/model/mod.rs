@@ -186,6 +186,13 @@ pub(crate) fn stopped(whose: &str, why: &str) -> String {
     )
 }
 
+/// Whether a service says that its model can't see pictures. Not every one rejects such a request: llama-server calls it
+/// an error of its own.
+pub(crate) fn says_no_pictures(message: &str) -> bool {
+    let m = message.to_lowercase();
+    ["image input is not supported", "does not support image", "not a multimodal model"].iter().any(|w| m.contains(w))
+}
+
 /// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.
 fn note_text(t: &str) -> String {
     let mark = end_mark(t);

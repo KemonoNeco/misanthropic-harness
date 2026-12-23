@@ -288,3 +288,54 @@ async fn a_model_for_summaries_is_used_and_no_other_sees_the_text_unless_the_use
         assert!(helper.last().contains("turn 0, read"));
     }
 }
+
+/// A model that can't see pictures, as llama-server says it.
+fn blind(r: &Request) -> Result<Reply, ModelError> {
+    let pictures = r.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(|r| !r.images.is_empty())));
+    match r.messages.last() {
+        _ if pictures => Err(ModelError::new(ErrorKind::Service, "500: image input is not supported - hint: provide the mmproj")),
+        Some(Message::User(t)) if t.starts_with("read ") => calls(&[("Read", json!({ "file_path": &t[5..] }))]),
+        _ => says("fine"),
+    }
+}
+
+#[tokio::test]
+async fn a_model_without_vision_goes_on_after_a_picture() {
+    let model = Does::new(|r, _| blind(r));
+    let mut s = set(model.clone(), |c| c.options = Options { events: c.options.events.take(), ..no_retries() }).await;
+    let path = s.dir.path().join("dot.png");
+    image::RgbImage::new(4, 4).save(&path).unwrap();
+    assert_eq!(s.say(&format!("read {}", path.display())).await.unwrap(), Ended::Answer("fine".into()));
+    assert!(model.last().contains("can't see pictures"), "{}", model.last());
+    let before = model.sent.lock().unwrap().len();
+    assert_eq!(s.say("what is 2+2?").await.unwrap(), Ended::Answer("fine".into()));
+    // Once it is known, no request with a picture is tried again.
+    assert_eq!(model.sent.lock().unwrap().len(), before + 1);
+}
+
+#[tokio::test]
+async fn a_service_that_says_it_can_not_see_is_not_asked_the_same_again() {
+    let error = "data: {\"error\":{\"code\":500,\"message\":\"image input is not supported\"}}\n\n";
+    let url = server(vec![Act::Drop(error.into())]).await;
+    let mut s = set(Arc::new(Http::new(Api::ChatCompletions, &url, "m")), |_| {}).await;
+    assert_eq!(s.say("hello").await.unwrap_err().kind, ErrorKind::Rejected);
+    assert!(s.restarts().is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_gets_whole_what_the_model_has_not_read() {
+    let model = Does::new(|r, _| works(r, says("short")));
+    let mut s = set(model.clone(), |c| c.options.compact_at = Some(10_000)).await;
+    for (i, word) in ["otter", "heron"].into_iter().enumerate() {
+        let filler = "filler words here\n".repeat(420);
+        let path = s.dir.path().join(format!("file{i}.txt"));
+        std::fs::write(&path, format!("{filler}the animal is the {word}\n{filler}")).unwrap();
+        s.say(&format!("turn {i}, read {}", path.display())).await.unwrap();
+    }
+    // The second file made the conversation too long by far before the model had seen it.
+    let sent = model.sent.lock().unwrap();
+    let summed = sent.iter().find(|(_, m)| matches!(m.last(), Some(Message::User(t)) if t.starts_with("Sum up"))).unwrap();
+    let all = format!("{:?}", summed.1);
+    assert!(all.contains("the animal is the heron"), "cut from what was not read");
+    assert!(!all.contains("the animal is the otter"), "what was read can be cut");
+}

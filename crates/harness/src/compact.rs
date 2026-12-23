@@ -93,6 +93,40 @@ pub(crate) fn lighten(messages: &mut [Message], all: bool) {
     }
 }
 
+/// Readies results that the model has not read for a summary: whole if together they take no more than this many bytes,
+/// and else each cut to its share, with a line that says so. Pictures are left out either way.
+pub(crate) fn fit(messages: &mut [Message], room: usize) {
+    // These are the newest, so only their pictures go.
+    lighten(messages, false);
+    let mut all = vec![];
+    for m in messages {
+        if let Message::Results(results) = m {
+            all.extend(results);
+        }
+    }
+    if all.iter().map(|r| r.text.len()).sum::<usize>() <= room {
+        return;
+    }
+    let share = (room / all.len()).max(LARGE);
+    for r in all.into_iter().filter(|r| r.text.len() > share) {
+        r.text = shorten(&r.text, share) + "\n[This was cut before the agent read it. Read it again for what is left out.]";
+    }
+}
+
+/// Puts a line in the place of every picture, for a model that can't see them.
+pub(crate) fn without_pictures(messages: &[Message]) -> Vec<Message> {
+    let mut messages = messages.to_vec();
+    for m in &mut messages {
+        let Message::Results(results) = m else { continue };
+        for r in results {
+            if !std::mem::take(&mut r.images).is_empty() {
+                r.text.push_str("\n[A picture was left out here, since this model can't see pictures.]");
+            }
+        }
+    }
+    messages
+}
+
 /// About how much room a message takes. A reply whose tokens were counted is part of that count.
 pub(crate) fn bytes(m: &Message) -> usize {
     match m {
