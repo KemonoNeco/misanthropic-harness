@@ -2004,3 +2004,52 @@ async fn a_link_to_a_file_with_credentials_counts_as_that_file() {
     r.call("Bash", json!({"command": "false && cat plain.txt"})).await.unwrap();
     assert_eq!(r.user.count(), before);
 }
+
+/// What a rule that allows every command and one that denies some decide.
+fn decided(deny: &str, c: &str) -> Decision {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Settings::new(dir.path()).unwrap().allow("Bash").unwrap().deny(deny).unwrap();
+    s.decide("Bash", &Subject::Command(c), &[])
+}
+
+#[tokio::test]
+async fn a_deny_rule_holds_behind_the_options_and_starters_of_shells() {
+    for c in [
+        "bash -euo pipefail -c 'git push origin'", "bash -o pipefail -c \"git push origin\"", "bash +e -c \"git push origin\"",
+        "bash +o posix -O extglob -c 'git push origin'", "bash --rcfile x -c 'git push origin'", "sh -oe x -c 'git push origin'",
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command \"git push origin\"",
+        "powershell -NoProfile -ExecutionPolicy Bypass -Command git push origin",
+        "pwsh -nop -EP bypass -w hidden -c git push origin", "PowerShell.exe -executionpolicy Bypass git push origin",
+        "powershell /ExecutionPolicy Bypass /c git push origin", "powershell -Version 5.1 -WindowStyle Hidden git push origin",
+        "iex \"git push origin\"", "Invoke-Expression -Command 'git push origin'", "su -c \"git push origin\"",
+        "su root -c 'git push origin'", "su - bob -c 'git push origin'", "watch git push origin", "watch -n 5 git push origin",
+        "ssh host git push origin", "ssh -p 22 -i key me@host git push origin", "wsl -d Ubuntu git push origin",
+        "sudo bash -o pipefail -c 'git push origin'", "flock /tmp/l git push origin",
+    ] {
+        assert_eq!(decided("Bash(git push *)", c), Decision::Deny, "{c}");
+    }
+    for c in ["ssh host echo git push", "bash -c 'echo git push'", "watch echo git push", "powershell -NoProfile -c echo git push"] {
+        assert_eq!(decided("Bash(git push *)", c), Decision::Allow, "{c}");
+    }
+}
+
+#[tokio::test]
+async fn options_of_shells_hide_nothing_that_a_command_changes_runs_or_starts() {
+    use misan_harness::effects::{changed_files, programs, runs_any};
+    for c in [
+        "bash -euo pipefail -c 'mv other .claude'", "sudo -u root mv other .claude", "watch mv other .claude",
+        "su -c 'mv other .claude'", "iex 'mv other .claude'", "sudo -u a -u b -u c mv other .claude",
+        "powershell -ExecutionPolicy Bypass -Command mv other .claude",
+    ] {
+        assert!(changed_files(c).1.contains(".claude"), "{c}");
+    }
+    for c in ["watch cat notes", "ssh host cat notes", "2>&1 cat notes"] {
+        assert!(changed_files(c).0.contains(&"notes".to_string()), "{c}");
+    }
+    for c in ["bash -euo pipefail -c 'npm test'", "sudo -u bob make", "watch pytest", "powershell -ExecutionPolicy Bypass make"] {
+        assert!(runs_any(c), "{c}");
+    }
+    for c in ["bash -euo pipefail -c 'gh pr list'", "sudo -u bob gh pr list", "watch gh pr list"] {
+        assert!(programs(c).contains(&"gh".to_string()), "{c}");
+    }
+}

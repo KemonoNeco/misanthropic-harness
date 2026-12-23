@@ -112,6 +112,9 @@ pub fn read_files(text: &str) -> Vec<String> {
     unique(found)
 }
 
+/// How many places in one command are looked at as the program that changes files.
+const MOST_PLACES: usize = 16;
+
 /// The files that a command may change: those it names, unless its program only reads, and those it writes to with `>`.
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
 pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
@@ -148,30 +151,50 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
                 "sed" => any(&|w| short(w, 'i') || w.starts_with("--in-place")),
                 _ => false,
             };
+            // Behind a starter that was added later, all words still count, as they did when it was taken for the program.
             let reads = !writes
+                && !plain[..at].iter().enumerate().any(|(i, w)| !led(i, w))
                 && (READ.contains(&name) && !any(&|w| w == "-delete" || w == "-exec")
                     || name == "sed"
                     || (name == "git" && READ_GIT.contains(&next)));
-            // The program may also be in a script in quotes, as in `bash -c "mv a b"`.
-            let inner = |w: &String| w.contains(' ') && commands(w).iter().any(|c| moves(&c[starts(c) - 1]));
-            let replaces = moves(name)
-                || plain.get(at).is_some_and(inner)
-                || (name == "git" && matches!(next, "mv" | "rm"))
-                || (name == "find" && (any(&|w| w == "-delete")
-                    || plain.windows(2).any(|w| (w[0].starts_with("-exec") || w[0].starts_with("-ok")) && moves(&w[1]))));
-            // One that copies or moves tells what it replaces by where it puts things.
-            let args = words.iter().filter(|t| !t.file).map(|t| t.text.as_str());
-            let puts = match name {
-                "git" if next == "mv" => Some(replaced("mv", &args.skip(at + 2).collect::<Vec<_>>())),
-                "cp" | "mv" | "rsync" | "ln" | "install" | "move" | "move-item" | "mi" | "copy" | "copy-item" | "cpi" | "xcopy"
-                | "robocopy" => Some(replaced(name, &args.skip(at + 1).collect::<Vec<_>>())),
-                _ => None,
+            // It may also stand behind an option that takes a value, as in `sudo -u root mv a b`.
+            let given: Vec<String> = words.iter().filter(|t| !t.file).map(|t| t.text.clone()).collect();
+            let changes = |i: &usize| {
+                let w = plain[*i].as_str();
+                moves(w) || w.contains(' ') || matches!(program(w), "git" | "find" | "sed" | "sort" | "tree")
             };
-            let replaces = replaces && puts.is_none();
-            for file in puts.into_iter().flatten() {
-                found.push(file.clone());
-                moved.insert(file);
+            let behind = behind_options(&given).filter(|i| *i != at).filter(changes);
+            let mut places: Vec<_> = (at < plain.len()).then_some(at).into_iter().chain(behind).take(MOST_PLACES + 1).collect();
+            // Past that many, every word counts as replaced.
+            let too_many = places.len() > MOST_PLACES;
+            places.truncate(MOST_PLACES);
+            // One that copies or moves tells what it replaces by where it puts things.
+            let args: Vec<&str> = given.iter().map(String::as_str).collect();
+            let mut replaces = too_many;
+            for &at in &places {
+                let name = program(&plain[at]);
+                let next = plain.get(at + 1).map_or("", String::as_str);
+                // The program may also be in a script in quotes, as in `bash -c "mv a b"`.
+                let inner = |w: &String| w.contains(' ') && commands(w).iter().any(|c| moves(&c[starts(c) - 1]));
+                let takes = moves(name)
+                    || inner(&plain[at])
+                    || (name == "git" && matches!(next, "mv" | "rm"))
+                    || (name == "find" && (any(&|w| w == "-delete")
+                        || plain.windows(2).any(|w| (w[0].starts_with("-exec") || w[0].starts_with("-ok")) && moves(&w[1]))));
+                let puts = match name {
+                    "git" if next == "mv" => Some(replaced("mv", &args[(at + 2).min(args.len())..])),
+                    "cp" | "mv" | "rsync" | "ln" | "install" | "move" | "move-item" | "mi" | "copy" | "copy-item" | "cpi"
+                    | "xcopy" | "robocopy" => Some(replaced(name, &args[at + 1..])),
+                    _ => None,
+                };
+                replaces |= takes && puts.is_none();
+                for file in puts.into_iter().flatten() {
+                    found.push(file.clone());
+                    moved.insert(file);
+                }
             }
+            let is = |names: &[&str]| places.iter().any(|at| names.contains(&program(&plain[*at])));
+            let (sorts, edits) = (is(&["sort", "tree"]), is(&["sed"]));
             for t in words.iter().filter(|t| t.file || !reads) {
                 // A script in quotes holds commands of its own.
                 let inner = t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts);
@@ -181,13 +204,13 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>) {
                 }
                 found.extend(names);
                 // As in `sort -oFILE`.
-                if matches!(name, "sort" | "tree") && short(&t.text, 'o') {
+                if sorts && short(&t.text, 'o') {
                     found.extend(t.text.split_once('o').into_iter().flat_map(|(_, file)| parts(file)));
                 }
             }
             // The `w FILE` command of sed writes, also where sed otherwise only reads. Whatever follows a `w` counts, up
             // to the end of the line, but not after very many of them.
-            if name == "sed" {
+            if edits {
                 for line in words.iter().flat_map(|t| t.text.lines()) {
                     let after = line.rmatch_indices('w').take(32).map(|(i, _)| line[i + 1..].trim());
                     found.extend(after.filter(|f| !f.is_empty()).map(String::from));
@@ -229,7 +252,8 @@ fn replaced(name: &str, args: &[&str]) -> Vec<String> {
     let more = matches!(name, "xcopy" | "robocopy")
         || args.iter().any(|w| ["--no-t", "--parents", "--relative"].iter().any(|o| w.starts_with(o)))
         || args.iter().any(|w| (unix && short(w, 'T')) || (name == "rsync" && short(w, 'R')));
-    let from: Vec<_> = plain.iter().filter(|w| !to.contains(w)).flat_map(|w| parts(w)).collect();
+    let targets: HashSet<&str> = to.iter().copied().collect();
+    let from: Vec<_> = plain.iter().filter(|w| !targets.contains(*w)).flat_map(|w| parts(w)).collect();
     // The name that each gets there, unless that is not known or it stands for what is in a folder.
     let named = |w: &String| {
         // With a slash at the end, rsync and the cp of macOS copy what is in the folder.
@@ -493,27 +517,36 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
             let Some(at) = starts(&words).checked_sub(1) else { continue };
             let name = program(&words[at]).to_lowercase();
             let remote = REMOTE.contains(&name.as_str());
-            for later in behind_options(&words) {
-                let name = program(&words[later]).to_lowercase();
-                if TAKE_FILES.contains(&name.as_str()) {
-                    let all = arguments(&name, &words[later + 1..]);
-                    found.extend(all.flat_map(|w| names(w, REMOTE.contains(&name.as_str()))));
+            let takes = |i: &usize| TAKE_FILES.contains(&program(&words[*i]).to_lowercase().as_str());
+            for (nth, later) in behind_options(&words).filter(takes).enumerate() {
+                // Past that many, all that follows counts as files, once.
+                if nth == MOST_PLACES {
+                    found.extend(words[later + 1..].iter().flat_map(|w| names(w, false)));
+                    break;
                 }
+                let name = program(&words[later]).to_lowercase();
+                let all = arguments(&name, &words[later + 1..]);
+                found.extend(all.flat_map(|w| names(w, REMOTE.contains(&name.as_str()))));
             }
             if depth < 4 {
                 let runs = |w: &String| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str());
                 let scripts = words[..behind_options(&words).end.max(at + 1)].iter().any(runs);
                 for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
-                    match w.split_once("$(") {
-                        _ if scripts => plain_files(w, depth + 1, found),
-                        Some((_, inner)) => plain_files(inner, depth + 1, found),
-                        None => {}
+                    if scripts {
+                        plain_files(w, depth + 1, found);
+                    }
+                    if let Some((_, inner)) = w.split_once("$(") {
+                        plain_files(inner, depth + 1, found);
                     }
                 }
             }
             // `bash name` runs that file, and `curl -T name` sends it.
-            if at > 0 && TAKE_SCRIPTS.contains(&program(&words[at - 1]).to_lowercase().as_str()) {
-                found.extend(names(&words[at], false));
+            for i in 1..=at {
+                // Not behind `ssh host` or `su user`, whose command is not the name of a file to run.
+                let given = TAKE_SCRIPTS.contains(&program(&words[i - 1]).to_lowercase().as_str()) && led(i - 1, &words[i - 1]);
+                if given && (i == at || !words[i].starts_with('-')) {
+                    found.extend(names(&words[i], false));
+                }
             }
             let sent = words.windows(2).filter(|w| matches!(w[0].as_str(), "-T" | "--upload-file"));
             found.extend(sent.flat_map(|w| names(&w[1], false)));
@@ -560,14 +593,23 @@ pub fn runs_any(text: &str) -> bool {
     ];
     // These start another program, or a module after `-m`.
     const STARTERS: &[&str] = &["poetry", "uv", "pipenv", "hatch", "pdm", "rye", "coverage", "conda"];
-    commands(text).iter().any(|words| {
-        let at = starts(words) - 1;
-        let (name, rest) = (program(&words[at]), &words[at + 1..]);
-        let python = name.starts_with("python") || matches!(name, "py" | "pypy" | "coverage");
-        let module = rest.iter().skip_while(|w| *w != "-m").nth(1).filter(|_| python);
-        RUNNERS.contains(&name)
-            || module.is_some_and(|m| RUNNERS.contains(&m.as_str()))
-            || (STARTERS.contains(&name) && rest.iter().any(|w| w == "run") && module.is_none())
+    simple(text).iter().any(|words| {
+        let end = behind_options(words).end;
+        let words: Vec<_> = words.iter().map(|w| w.to_lowercase()).collect();
+        // For each place, the module after the first `-m` from there on. Once for the whole command.
+        let mut modules = vec![None; words.len() + 1];
+        for i in (0..words.len()).rev() {
+            modules[i] = if words[i] == "-m" { words.get(i + 1) } else { modules[i + 1] };
+        }
+        let last_run = words.iter().rposition(|w| w == "run");
+        (0..end).any(|at| {
+            let name = program(&words[at]);
+            let python = name.starts_with("python") || matches!(name, "py" | "pypy" | "coverage");
+            let module = modules[at + 1].filter(|_| python);
+            RUNNERS.contains(&name)
+                || module.is_some_and(|m| RUNNERS.contains(&m.as_str()))
+                || (STARTERS.contains(&name) && last_run > Some(at) && module.is_none())
+        })
     })
 }
 
@@ -612,14 +654,31 @@ fn simple(text: &str) -> Vec<Vec<String>> {
 
 /// Whether a program may still come after this word, the first of which has number 0.
 fn leads_on(i: usize, w: &str) -> bool {
-    const BEFORE: &[&str] = &[
-        "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "xargs", "nice", "timeout", "stdbuf", "bash",
-        "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "start", "eval", "then", "do", "else", "!", "if", "while",
-        "setsid", "until", "elif",
-    ];
+    led(i, w) || added(i, w)
+}
+
+/// Programs that start another one, and those of the next list that only do so: a command that changes files still
+/// names all of its words after them.
+const BEFORE: &[&str] = &[
+    "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "xargs", "nice", "timeout", "stdbuf", "bash", "sh",
+    "zsh", "dash", "cmd", "powershell", "pwsh", "start", "eval", "then", "do", "else", "!", "if", "while", "setsid", "until",
+    "elif",
+];
+const STARTS_TOO: &[&str] = &[
+    "iex", "invoke-expression", "su", "watch", "ssh", "wsl", "busybox", "ksh", "ash", "fish", "csh", "tcsh", "ionice", "flock",
+    "chroot", "unbuffer", "pkexec", "runuser", "strace", "ltrace", "chronic", "call",
+];
+
+fn led(i: usize, w: &str) -> bool {
     let option = i > 0 && (w.starts_with(['-', '/']) || w.starts_with(|c: char| c.is_ascii_digit()));
     let sets = w.split_once('=').is_some_and(|(n, _)| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
     option || sets || BEFORE.contains(&program(w).to_lowercase().as_str())
+}
+
+/// The same for what `changed_files` must not take to mean that a program only reads.
+fn added(i: usize, w: &str) -> bool {
+    // As in `bash +e`.
+    (i > 0 && w.starts_with('+')) || STARTS_TOO.contains(&program(w).to_lowercase().as_str())
 }
 
 /// How many of the words may be the program: the first, and those after `X=1`, `sudo` and the like.
@@ -627,46 +686,114 @@ fn starts(words: &[String]) -> usize {
     words.len().min(words.iter().enumerate().take_while(|(i, w)| leads_on(*i, w)).count() + 1)
 }
 
+/// Programs with options whose value is the next word, with the letters and names of those options.
+const WITH_VALUES: &[(&str, &str, &[&str])] = &[
+    ("sudo", "ughpCDRrtTU", &[
+        "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--role", "--type",
+        "--command-timeout", "--other-user",
+    ]),
+    ("doas", "uC", &[]),
+    ("env", "uC", &["--unset", "--chdir"]),
+    ("nice", "n", &["--adjustment"]),
+    ("timeout", "sk", &["--signal", "--kill-after"]),
+    ("stdbuf", "ioe", &["--input", "--output", "--error"]),
+    ("xargs", "adEILnPsJRS", &["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"]),
+    ("time", "fo", &["--format", "--output"]),
+    ("exec", "a", &[]),
+    ("bash", "oO", &["--rcfile", "--init-file"]),
+    ("sh", "oO", &[]),
+    ("zsh", "oO", &["--rcfile"]),
+    ("dash", "o", &[]),
+    ("ksh", "o", &[]),
+    ("powershell", "", &[]),
+    ("pwsh", "", &[]),
+    ("ssh", "BbcDEeFIiJLlmOoPpQRSWw", &[]),
+    ("su", "sgGw", &["--shell", "--group", "--supp-group", "--whitelist-environment"]),
+    ("runuser", "usgGw", &["--user", "--shell", "--group"]),
+    ("watch", "nq", &["--interval", "--equexit"]),
+    ("flock", "wE", &["--timeout", "--conflict-exit-code"]),
+    ("chroot", "", &["--userspec", "--groups"]),
+    ("ionice", "cnpPu", &["--class", "--classdata", "--pid"]),
+    ("wsl", "du", &["--distribution", "--user", "--cd"]),
+];
+/// Those that take a word of their own before the command, such as the host of ssh.
+const OWN_WORD: &[&str] = &["ssh", "su", "runuser", "flock", "chroot"];
+
+/// Whether this is an option of PowerShell whose value is the next word. Its names may be cut short, in any letter case.
+fn parameter(word: &str) -> bool {
+    // Each with how much of it has to be written, so that `-c` stays the command.
+    const NAMES: &[(&str, usize)] = &[
+        ("executionpolicy", 1), ("windowstyle", 1), ("version", 1), ("outputformat", 1), ("inputformat", 2),
+        ("psconsolefile", 2), ("configurationname", 6), ("workingdirectory", 2), ("settingsfile", 3), ("custompipename", 2),
+    ];
+    let Some(name) = word.strip_prefix(['-', '/']) else { return false };
+    let name = name.trim_start_matches('-').to_lowercase();
+    ["ep", "ex", "wd", "of", "if"].contains(&name.as_str()) || NAMES.iter().any(|(n, min)| name.len() >= *min && n.starts_with(&name))
+}
+
+/// Whether the word after this option is its value, for any of these programs: bit `i` stands for `WITH_VALUES[i]`.
+fn takes_value(programs: u32, option: &str) -> bool {
+    WITH_VALUES.iter().enumerate().filter(|(i, _)| programs & (1 << i) != 0).any(|(_, (name, letters, names))| {
+        if matches!(*name, "powershell" | "pwsh") {
+            return parameter(option);
+        }
+        // The shells take the next word wherever such a letter stands in the group, and also after a `+`.
+        let shell = matches!(*name, "bash" | "sh" | "zsh" | "dash" | "ksh");
+        match option.strip_prefix('-').or_else(|| option.strip_prefix('+').filter(|_| shell)) {
+            Some(_) if option.starts_with("--") => names.contains(&option),
+            Some(group) if shell => group.contains(|c| letters.contains(c)),
+            // In a group, what follows such a letter is its value already.
+            Some(group) => group.find(|c| letters.contains(c)).is_some_and(|at| at + 1 == group.len()),
+            None => false,
+        }
+    })
+}
+
+/// Which of those programs a command has named so far, and whether one still waits for its own word.
+#[derive(Clone, Copy, Default)]
+struct Named {
+    programs: u32,
+    waits: bool,
+}
+
+impl Named {
+    fn add(&mut self, before: Option<&String>, word: &str) {
+        if let Some(i) = WITH_VALUES.iter().position(|(name, ..)| program(word).eq_ignore_ascii_case(name)) {
+            self.programs |= 1 << i;
+            self.waits |= OWN_WORD.contains(&WITH_VALUES[i].0);
+        } else if !word.starts_with('-') && !before.is_some_and(|b| takes_value(self.programs, b)) {
+            self.waits = false;
+        }
+    }
+}
+
 /// Where else the program may be, after an option that takes the next word as its value, as in `sudo -u root`.
 fn behind_options(words: &[String]) -> std::ops::Range<usize> {
     let from = starts(words);
     let mut end = from;
+    // What the words before the last option named. It is kept, so that a long command is only read once.
+    let (mut named, mut read) = (Named::default(), 0);
     // The last word so far is the program, unless it is a value.
-    while end < words.len() && takes_next(&words[..end - 1]) {
+    while end < words.len() && end > 1 {
+        let (option, last) = (end - 2, &words[end - 1]);
+        while read < option {
+            named.add(read.checked_sub(1).map(|i| &words[i]), &words[read]);
+            read += 1;
+        }
+        let value = takes_value(named.programs, &words[option]) || {
+            let mut with = named;
+            with.add(option.checked_sub(1).map(|i| &words[i]), &words[option]);
+            with.waits && !last.starts_with('-') && !takes_value(with.programs, &words[option])
+        };
+        if !value {
+            break;
+        }
         end += 1;
         while end < words.len() && leads_on(end - 1, &words[end - 1]) {
             end += 1;
         }
     }
     from..end
-}
-
-/// Whether the last of these words is an option whose value is the next word.
-fn takes_next(words: &[String]) -> bool {
-    // The letters and names of such options.
-    const WITH_VALUES: &[(&str, &str, &[&str])] = &[
-        ("sudo", "ughpCDRrtTU", &[
-            "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--role", "--type",
-            "--command-timeout", "--other-user",
-        ]),
-        ("doas", "uC", &[]),
-        ("env", "uC", &["--unset", "--chdir"]),
-        ("nice", "n", &["--adjustment"]),
-        ("timeout", "sk", &["--signal", "--kill-after"]),
-        ("stdbuf", "ioe", &["--input", "--output", "--error"]),
-        ("xargs", "adEILnPsJRS", &["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"]),
-        ("time", "fo", &["--format", "--output"]),
-        ("exec", "a", &[]),
-    ];
-    let Some((option, before)) = words.split_last() else { return false };
-    let of = |w: &String| WITH_VALUES.iter().find(|(name, ..)| program(w).eq_ignore_ascii_case(name));
-    let Some((_, letters, names)) = before.iter().rev().find_map(of) else { return false };
-    match option.strip_prefix('-') {
-        Some(_) if option.starts_with("--") => names.contains(&option.as_str()),
-        // In a group, what follows such a letter is its value already.
-        Some(group) => group.find(|c| letters.contains(c)).is_some_and(|at| at + 1 == group.len()),
-        None => false,
-    }
 }
 
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
@@ -681,8 +808,10 @@ pub fn plain(text: &str) -> Vec<String> {
 
 /// The programs that a command seems to start, in lower case.
 pub fn programs(text: &str) -> Vec<String> {
-    let of = |words: Vec<String>| (0..starts(&words)).map(|i| program(&words[i]).to_string()).collect::<Vec<_>>();
-    unique(commands(text).into_iter().flat_map(of).collect())
+    let of = |words: Vec<String>| {
+        (0..behind_options(&words).end).map(|i| program(&words[i]).to_lowercase()).collect::<Vec<_>>()
+    };
+    unique(simple(text).into_iter().flat_map(of).collect())
 }
 
 /// The name of one program, in lower case.
@@ -770,12 +899,10 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
         }
         // A script that is given to a shell, and what a text has run for it.
         depth < 4
-            && words.iter().zip(live).filter(|(w, _)| w.contains(char::is_whitespace)).any(|(w, live)| match scripts {
-                true => makes_commit(w, escape, depth + 1),
-                false => {
-                    let first = live.find("$(").into_iter().chain(live.find('`')).min();
-                    first.is_some_and(|at| makes_commit(&live[at + 1..], escape, depth + 1))
-                }
+            && words.iter().zip(live).filter(|(w, _)| w.contains(char::is_whitespace)).any(|(w, live)| {
+                let first = live.find("$(").into_iter().chain(live.find('`')).min();
+                (scripts && makes_commit(w, escape, depth + 1))
+                    || first.is_some_and(|at| makes_commit(&live[at + 1..], escape, depth + 1))
             })
     })
 }
