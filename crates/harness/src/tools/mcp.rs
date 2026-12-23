@@ -3,6 +3,7 @@
 //! What a server says about its tools is shown to the model, but never decides anything: the guard treats every call as
 //! one that acts on another program, whatever the server claims about it.
 
+use super::shell::kill;
 use super::*;
 use crate::secrets::has_secret;
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -108,8 +109,14 @@ impl Server {
 
     fn private(&self) -> Private {
         let (mut values, mut origin) = (Vec::<String>::new(), None);
+        let read = |v: &String| percent_decode_str(v).decode_utf8_lossy().into_owned();
         let list = match &self.at {
-            At::Command { env, .. } => env,
+            At::Command { env, args, .. } => {
+                values.extend(secrets_in(args));
+                let decoded: Vec<String> = values.iter().map(read).collect();
+                values.extend(decoded);
+                env
+            }
             At::Url { url, headers } => {
                 if let Ok(u) = reqwest::Url::parse(url) {
                     origin = Some(u.origin().ascii_serialization()).filter(|o| o != "null");
@@ -120,7 +127,6 @@ impl Server {
                     let path = u.path_segments().into_iter().flatten();
                     let login = [u.username()].into_iter().chain(u.password());
                     values.extend(u.query().into_iter().chain(written).chain(path).chain(login).map(String::from));
-                    let read = |v: &String| percent_decode_str(v).decode_utf8_lossy().into_owned();
                     let decoded: Vec<String> = values.iter().map(read).collect();
                     values.extend(decoded);
                 }
@@ -135,10 +141,31 @@ impl Server {
     }
 }
 
+/// The arguments of a program that must stay private: user names and passwords in addresses, and what a flag such as
+/// --api-key is given. Other arguments, such as names of packages, stay readable.
+fn secrets_in(args: &[String]) -> Vec<String> {
+    let mut found = vec![];
+    for (i, arg) in args.iter().enumerate() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        for u in [Some(arg.as_str()), value].into_iter().flatten().filter_map(|a| reqwest::Url::parse(a).ok()) {
+            found.extend([u.username()].into_iter().chain(u.password()).map(String::from));
+        }
+        let low = name.to_ascii_lowercase();
+        if ["key", "token", "secret", "password", "passwd"].iter().any(|word| low.contains(word)) {
+            let next = || args.get(i + 1).map(String::as_str).filter(|n| name.starts_with('-') && !n.starts_with('-'));
+            found.extend(value.or_else(next).map(String::from));
+        }
+    }
+    found
+}
+
 /// What must not show up in messages to the model and in the record.
 struct Private {
-    /// The values of variables and headers, and the parts of a web address. Those of 8 bytes and more are hidden;
-    /// shorter ones are not, since hiding them would take ordinary words out of the messages.
+    /// The values of variables and headers, secrets among the arguments and the parts of a web address. Those of 8
+    /// bytes and more are hidden; shorter ones are not, since hiding them would take ordinary words out of messages.
     values: Vec<String>,
     /// Scheme, host and port of a web address. What follows them in a message is left out, since it can hold a key.
     origin: Option<String>,
@@ -181,7 +208,7 @@ struct Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        kill(self.child.as_mut());
     }
 }
 

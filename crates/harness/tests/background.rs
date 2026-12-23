@@ -401,3 +401,30 @@ async fn an_address_from_a_notice_does_not_count_as_the_users_wish() {
     let r = s.call("Bash", json!({ "command": c })).await;
     assert!(r.error && r.text.contains("not from the user"), "{}", r.text);
 }
+
+/// With job control on, each job gets a process group of its own.
+#[cfg(unix)]
+#[tokio::test]
+async fn stopping_a_task_stops_also_what_made_a_group_of_its_own() {
+    let mut s = allowed().await;
+    for (n, tool) in ["Bash", "Monitor"].into_iter().enumerate() {
+        let sleep = format!("sleep 33.{n}{}", std::process::id());
+        let command = format!("set -m; {sleep} | cat & wait");
+        let id = match tool {
+            "Bash" => s.start(tool, &command).await.0,
+            _ => s.monitor(&command, json!({})).await,
+        };
+        until("the sleep started", || runs(&sleep)).await;
+        let r = s.call("TaskStop", json!({ "task_id": id })).await;
+        assert!(!r.error, "{}", r.text);
+        until("the sleep is gone", || !runs(&sleep)).await;
+    }
+}
+
+/// Whether a command line is this one.
+#[cfg(unix)]
+fn runs(line: &str) -> bool {
+    let all = std::process::Command::new("ps").args(["-axww", "-o", "args="]).output().unwrap();
+    assert!(all.status.success());
+    String::from_utf8_lossy(&all.stdout).lines().any(|l| l.trim_end() == line)
+}
