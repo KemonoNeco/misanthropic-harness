@@ -298,6 +298,8 @@ pub struct Agent {
     next_try: u64,
     /// The first message is a summary.
     summed: bool,
+    /// The last summary that a model made, to carry along when a later one fails.
+    last_summary: String,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
     /// What it was told of that. It stands in the conversation as notices.
@@ -353,6 +355,9 @@ struct Rest {
     kept: (u64, usize),
     next_try: u64,
     summed: bool,
+    /// Not in sessions that were saved before it was kept.
+    #[serde(default)]
+    last_summary: String,
     halted: Option<Halted>,
     told: Vec<Halted>,
     /// The tools that it loaded, in order.
@@ -388,6 +393,7 @@ impl Agent {
             kept: (0, 0),
             next_try: 0,
             summed: false,
+            last_summary: String::new(),
             halted: None,
             told: vec![],
             news: None,
@@ -510,7 +516,7 @@ impl Agent {
         let known = rest.counted.min(old.messages.len());
         (self.messages, self.replies) = (old.messages, rest.replies);
         (self.tokens, self.counted, self.kept) = (rest.tokens, known, rest.kept);
-        (self.next_try, self.summed) = (rest.next_try, rest.summed);
+        (self.next_try, self.summed, self.last_summary) = (rest.next_try, rest.summed, rest.last_summary);
         (self.halted, self.told) = (rest.halted, rest.told);
         Ok(self)
     }
@@ -527,6 +533,7 @@ impl Agent {
             kept: self.kept,
             next_try: self.next_try,
             summed: self.summed,
+            last_summary: self.last_summary.clone(),
             halted: self.halted.clone(),
             told: self.told.clone(),
             loaded,
@@ -1037,10 +1044,12 @@ impl Agent {
         // On a copy, since the turn may be dropped before the summary is there.
         let mut talk = self.messages[..old].to_vec();
         compact::lighten(&mut talk, rejected.is_some() || size > limit.saturating_add(limit / 10));
+        // An earlier summary is no step, and nothing that the user said.
+        let first = (self.summed as usize).min(old);
         let gist = match self.summary(talk).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
-                Gist::Steps(compact::steps(&self.messages[..old], Room::of(limit).steps))
+                Gist::Steps(compact::steps(&self.messages[first..old], Room::of(limit).steps))
             }
             None => {
                 // A request that may have been rejected for something else puts nothing off.
@@ -1055,9 +1064,8 @@ impl Agent {
         let room = Room::of(limit);
         let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
         let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
-        let first = self.summed as usize;
         let mut facts = self.facts.clone();
-        facts.collect(&self.messages[first.min(old)..old], self.guard.hidden());
+        facts.collect(&self.messages[first..old], self.guard.hidden());
         let mut carried = vec![];
         for (plugin, hook) in &self.guard.hooks().hooks {
             // One that panics has nothing to bring along, but the summary goes on.
@@ -1074,7 +1082,11 @@ impl Agent {
             Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
             None => "The rest of it is not saved.".into(),
         };
-        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, history };
+        let earlier = match gist {
+            Gist::Summary(_) => String::new(),
+            Gist::Steps(_) => shorten(&self.last_summary, room.summary),
+        };
+        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, earlier, history };
         let mut messages = vec![Message::User(block.text())];
         messages.extend_from_slice(&self.messages[old..]);
         let summary = matches!(gist, Gist::Summary(_));
@@ -1113,6 +1125,9 @@ impl Agent {
     }
 
     fn replace(&mut self, Shorter { messages, facts, gist, summary }: Shorter) {
+        if summary {
+            self.last_summary = shorten(&gist, compact::KEPT_SUMMARY);
+        }
         self.log(|| Entry::Compacted { summary: gist });
         (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
