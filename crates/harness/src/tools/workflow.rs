@@ -207,6 +207,13 @@ struct WorkflowArgs {
 }
 
 impl WorkflowArgs {
+    fn read(input: &Value) -> Result<WorkflowArgs, String> {
+        let mut a: WorkflowArgs = args("Workflow", input)?;
+        // The script gets them as they were given, with the nulls in them.
+        a.args = input.get("args").filter(|v| !v.is_null()).cloned();
+        Ok(a)
+    }
+
     /// The texts in the arguments, which a script can hand to its agents.
     fn words(&self) -> String {
         let mut all = String::new();
@@ -280,7 +287,7 @@ impl Tool for Workflow {
         &self.spec
     }
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
-        let a: WorkflowArgs = args("Workflow", input)?;
+        let a = WorkflowArgs::read(input)?;
         let (text, from) = match (&a.script, &a.script_path) {
             (Some(s), None) => (s.clone(), String::new()),
             (None, Some(p)) => {
@@ -308,7 +315,7 @@ impl Tool for Workflow {
         })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let a = args::<WorkflowArgs>("Workflow", job.input());
+        let a = WorkflowArgs::read(job.input());
         // The text that was checked, since the file may have changed since.
         let text = a.as_ref().ok().and_then(|a| Some(job.hands_over()?.strip_suffix(&a.words())?.to_string()));
         let started = (|| {
