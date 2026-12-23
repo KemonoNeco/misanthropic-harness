@@ -202,6 +202,8 @@ struct Token {
     text: String,
     /// It stands after `<` or `>`.
     file: bool,
+    /// The shell runs nothing in it: it is in single quotes, or a here-document whose name is quoted.
+    literal: bool,
 }
 
 /// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
@@ -209,15 +211,18 @@ struct Token {
 fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
     let (mut all, mut words, mut word): (Vec<Vec<Token>>, Vec<Token>, Option<Token>) = Default::default();
     let mut chars = text.char_indices().peekable();
-    // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line.
-    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<String>) = Default::default();
+    // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line,
+    // each with whether it is quoted.
+    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool)>) = Default::default();
     while let Some((at, c)) = chars.next() {
-        let start = |file: &mut bool| Token { text: String::new(), file: std::mem::take(file) };
+        let start = |file: &mut bool| Token { file: std::mem::take(file), ..Token::default() };
         if c == escape && quote != Some('\'') {
             match chars.next() {
                 // The line goes on.
                 Some((_, '\n')) | None => {}
                 Some((_, '\r')) => _ = chars.next_if(|(_, c)| *c == '\n'),
+                // In double quotes, Bash runs nothing for these.
+                Some((_, '`' | '$')) if escape == '\\' && quote == Some('"') => {}
                 Some((_, c)) => word.get_or_insert_with(|| start(&mut file)).text.push(c),
             }
         } else if quote.is_some() {
@@ -228,7 +233,7 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
             }
         } else if matches!(c, '\'' | '"') {
             quote = Some(c);
-            word.get_or_insert_with(|| start(&mut file));
+            word.get_or_insert_with(|| start(&mut file)).literal |= c == '\'';
         } else if c == '#' && word.is_none() {
             while chars.next_if(|(_, c)| *c != '\n').is_some() {}
         } else if c.is_whitespace() && c != '\n' {
@@ -246,14 +251,15 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                 chars.next_if(|(_, c)| *c == '-');
                 let rest = chars.peek().map_or("", |(i, _)| &text[*i..]).trim_start_matches([' ', '\t']);
                 let name = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')).next();
-                heres.extend(name.map(|n| n.replace(['\'', '"', '\\'], "")).filter(|n| !n.is_empty()));
+                let bare = |n: &str| (n.replace(['\'', '"', '\\'], ""), n.contains(['\'', '"', '\\']));
+                heres.extend(name.map(bare).filter(|(n, _)| !n.is_empty()));
             }
             file = !here;
         } else if ends(c) && c != '$' {
             words.extend(word.take());
             file = false;
             if c == '\n' {
-                for name in std::mem::take(&mut heres) {
+                for (name, literal) in std::mem::take(&mut heres) {
                     let from = chars.peek().map_or(text.len(), |(i, _)| *i);
                     let mut to = from;
                     for line in text[from..].split_inclusive('\n') {
@@ -262,7 +268,7 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                             break;
                         }
                     }
-                    words.push(Token { text: text[from..to].into(), file: false });
+                    words.push(Token { text: text[from..to].into(), file: false, literal });
                     while chars.next_if(|(i, _)| *i < to).is_some() {}
                 }
             }
@@ -313,6 +319,11 @@ const TAKE_SCRIPTS: &[&str] = &[
     "bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs", "iex",
     "invoke-expression",
 ];
+
+/// Whether a program takes a command as one text. `xargs` takes it as separate words.
+fn takes_text(program: &str) -> bool {
+    program != "xargs" && TAKE_SCRIPTS.contains(&program)
+}
 
 /// Finds the plain words that name files, also in scripts within the text.
 fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
@@ -533,7 +544,7 @@ fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
                 letters[..takes.unwrap_or(letters.len())].contains('n')
             })
         });
-        let script = |w: &String| TAKE_SCRIPTS.iter().any(|s| named(w, s));
+        let script = |w: &String| takes_text(&program(w).to_lowercase());
         let inner = |w: &String| w.contains(char::is_whitespace) && skips_in_group(w, escape, depth + 1);
         skips || (depth < 4 && words.iter().any(script) && words.iter().any(inner))
     })
@@ -543,10 +554,11 @@ fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
 /// `git commit` must not count. Comments don't count either.
 fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
     tokens(text, escape).into_iter().any(|command| {
-        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
+        let (words, literal): (Vec<_>, Vec<_>) =
+            command.into_iter().filter(|t| !t.file).map(|t| (t.text.to_lowercase(), t.literal)).unzip();
         let Some(at) = starts(&words).checked_sub(1) else { return false };
         let behind = behind_options(&words);
-        let shell = |w: &String| TAKE_SCRIPTS.contains(&program(w));
+        let shell = |w: &String| takes_text(program(w));
         // Also `wsl bash -c` and `docker exec x sh -c`.
         let told = words.windows(2).any(|w| shell(&w[0]) && w[1].starts_with('-') && w[1].ends_with('c'));
         let scripts = told || words[..behind.end.max(at + 1)].iter().any(shell);
@@ -555,9 +567,9 @@ fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
         }
         // A script that is given to a shell, and what a text has run for it.
         depth < 4
-            && words.iter().filter(|w| w.contains(char::is_whitespace)).any(|w| match scripts {
+            && words.iter().zip(literal).filter(|(w, _)| w.contains(char::is_whitespace)).any(|(w, literal)| match scripts {
                 true => makes_commit(w, escape, depth + 1),
-                false => w.split_once("$(").or_else(|| w.split_once('`')).is_some_and(|(_, inner)| {
+                false => !literal && w.split_once("$(").or_else(|| w.split_once('`')).is_some_and(|(_, inner)| {
                     makes_commit(inner, escape, depth + 1)
                 }),
             })

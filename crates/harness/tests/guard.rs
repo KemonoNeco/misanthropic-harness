@@ -1853,6 +1853,9 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
     let only_named = [
         "rg \"git add|git commit\" docs", "echo \"Next: git add . && git commit\"", "grep 'a; git commit' x",
         "cat > s.sh <<'EOF'\ngit add .\ngit commit -m x\nEOF",
+        "find . -name '*.sh' | xargs grep -n \"git commit\"", "git ls-files | xargs rg \"git merge\"",
+        "cat > C.md <<'EOF'\nCommit with `git commit -s`.\nEOF", "echo 'Use `git commit -s`' >> C.md",
+        "gh pr create --body \"use \\`git commit\\`\"",
     ];
     for c in only_named {
         assert!(!commits(c), "{c}");
@@ -1861,7 +1864,8 @@ fn git_is_seen_to_commit_skip_hooks_and_delete_in_every_spelling() {
         "git add . && git commit -m x", "bash -c 'git add . && git commit -m x'", "echo \"$(git commit -m x)\"",
         "bash <<EOF\ngit commit -m x\nEOF", "iex \"git commit -m x\"", "cat <<< \"a\"\ngit commit -m x",
         "grep -q x <<< \"$out\"\ngit commit -m x", "bash <<< \"git commit -m x\"", "wsl bash -c \"git add . && git commit -m x\"",
-        "docker exec c sh -c \"cd /r && git commit -m x\"",
+        "docker exec c sh -c \"cd /r && git commit -m x\"", "ls | xargs sh -c 'git commit -m x'",
+        "cat <<EOF\n`git commit -m x`\nEOF", "echo \"`git commit -m x`\"",
     ];
     for c in run {
         assert!(commits(c), "{c}");
