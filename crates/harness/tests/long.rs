@@ -2,6 +2,7 @@
 
 mod common;
 use common::*;
+use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener, Options, Summaries};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
@@ -451,6 +452,59 @@ async fn a_reply_that_goes_on_thinking_or_calling_is_not_stalled_and_one_that_is
     let reply = reply_of(url, Duration::from_secs(1)).await.unwrap();
     assert_eq!((reply.calls.len(), reply.stop), (1, Stop::Tools));
 }
+
+/// Says part of an answer, and then finds the conversation too long: with a reply that is full, or with a rejection.
+struct Overflows {
+    rejects: bool,
+    n: AtomicU32,
+}
+
+impl Model for Overflows {
+    fn name(&self) -> &str {
+        "overflows"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let reply = match self.n.fetch_add(1, Ordering::SeqCst) {
+            0 => says(&"long ".repeat(1_000)),
+            1 => {
+                heard("The answer is");
+                match self.rejects {
+                    true => Err(ModelError::new(ErrorKind::Rejected, "context length exceeded")),
+                    false => Ok(Reply { text: "The answer is".into(), stop: Stop::MaxTokens, full: true, ..Reply::default() }),
+                }
+            }
+            _ if last_of(&r).starts_with("Sum up") => says("SUMMARY"),
+            _ => {
+                heard("The answer is 42");
+                says("The answer is 42")
+            }
+        };
+        Box::pin(async move { reply })
+    }
+}
+
+#[tokio::test]
+async fn text_that_was_heard_before_summing_up_is_declared_void() {
+    for rejects in [false, true] {
+        let heard = Arc::new(Mutex::new(String::new()));
+        let shown = heard.clone();
+        let mut s = set(Arc::new(Overflows { rejects, n: AtomicU32::new(0) }), |c| {
+            c.options.events = Some(Listener::new(move |e: &Event| {
+                if let Event::Restarted { wait, .. } = e {
+                    assert_eq!(*wait, Duration::ZERO);
+                    shown.lock().unwrap().clear();
+                }
+            }));
+        })
+        .await;
+        s.say("one").await.unwrap();
+        let to = heard.clone();
+        let end = s.agent.say("two", &mut |t| to.lock().unwrap().push_str(t)).await.unwrap();
+        assert_eq!(end, Ended::Answer("The answer is 42".into()));
+        assert_eq!(*heard.lock().unwrap(), "The answer is 42", "rejects {rejects}");
+    }
+}
+
 
 
 

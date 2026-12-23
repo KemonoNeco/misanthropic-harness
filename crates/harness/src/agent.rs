@@ -45,8 +45,8 @@ pub struct Options {
 /// Something that a program may want to show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The reply broke off, or none came. The text of it that was heard so far is void: the model is asked again after
-    /// this wait.
+    /// The reply broke off, none came, or the conversation had to be summed up for it. The text of it that was heard so
+    /// far is void: the model is asked again after this wait.
     Restarted { why: String, wait: Duration },
     /// The conversation was summed up to make room. Without a summary, no model could make one, and the agent goes on
     /// with a note about its newest steps.
@@ -564,6 +564,11 @@ impl Agent {
         }
     }
 
+    /// Tells the program that the text of the reply so far is void, since it is asked for again at once.
+    fn void(&self, why: String) {
+        self.tell(Event::Restarted { why, wait: Duration::ZERO });
+    }
+
     fn tell(&self, e: Event) {
         if let Some(l) = &self.options.events {
             (l.0)(&e);
@@ -878,10 +883,24 @@ impl Agent {
             // If that fails, the long conversation goes on. The service will say when it is too long.
             self.sum_up(None).await;
         }
-        let mut asked = self.ask(About::Talk, heard).await;
-        if matches!(&asked, Err(e) if !self.blind && says_no_pictures(&e.message)) && self.holds_pictures() {
+        // Whether the program got text of a reply that may still be asked for again.
+        let mut said = false;
+        let mut hear = |t: &str| {
+            said |= !t.is_empty();
+            heard(t)
+        };
+        let mut asked = self.ask(About::Talk, &mut hear).await;
+        let sees_none = |e: &&ModelError| !self.blind && says_no_pictures(&e.message) && self.holds_pictures();
+        if let Some(why) = asked.as_ref().err().filter(sees_none).map(ToString::to_string) {
             self.blind = true;
-            asked = self.ask(About::Talk, heard).await;
+            if said {
+                self.void(why);
+                said = false;
+            }
+            asked = self.ask(About::Talk, &mut |t: &str| {
+                said |= !t.is_empty();
+                heard(t)
+            }).await;
         }
         let mut reply = match asked {
             Err(e) if e.kind == ErrorKind::Rejected => {
@@ -892,6 +911,9 @@ impl Agent {
                     return Err(e);
                 }
                 let Some(shorter) = self.summed_up(Some(too_long)).await else { return Err(e) };
+                if said {
+                    self.void(e.to_string());
+                }
                 if too_long {
                     self.replace(shorter);
                     self.ask(About::Talk, heard).await?
@@ -907,6 +929,9 @@ impl Agent {
             // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
             Ok(r) if r.full => {
                 if self.sum_up(Some(true)).await {
+                    if said {
+                        self.void("The window of the model was full.".into());
+                    }
                     self.ask(About::Talk, heard).await?
                 } else {
                     r
