@@ -668,7 +668,7 @@ impl Guard {
     fn notice_changes(&mut self, paths: &[PathBuf]) {
         for p in paths {
             let Some((target, Some(known))) = self.files.get(p).copied() else { continue };
-            let now = std::fs::read(p).ok().map(|b| stamp(&b));
+            let now = content(p).map(|b| stamp(&b));
             if now != Some(known) {
                 self.monitor.record(XFact::FileChanged { target });
                 self.files.insert(p.clone(), (target, None));
@@ -848,22 +848,25 @@ impl Guard {
     async fn look_at(&self, command: &str, dots: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let folders = effects::goes_to(&command);
             let dots = dots || command.contains("dotglob");
+            let (bases, mut too_many) = settings.starts_from(&effects::goes_to(&command), dots);
             let mut reading = (Decision::Unset, None);
             if settings.hides_files("Read") {
                 let mut files = effects::read_files(&command);
-                let (more, too_much) = settings.expand(&files, &folders, dots);
+                let (more, too_much) = settings.expand(&files, &bases, dots);
                 files.extend(more);
-                reading = settings.decide_reading(&files);
+                reading = settings.decide_reading_from(&files, &bases);
+                too_many = too_many.or(too_much);
                 // It can't be told whether a rule is about one of them.
-                if reading.0 == Decision::Unset && too_much.is_some() {
-                    reading = (Decision::Ask, too_much);
+                if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
+                    reading = (Decision::Ask, Some(word.clone()));
                 }
             }
             let files = effects::files(&command);
-            let opens = files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
-                || settings.expand(&files, &folders, dots).0.iter().any(|f| settings.holds_credentials(Path::new(f)));
+            let opens = too_many.is_some()
+                || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
+                || settings.holds_credentials_in(&bases[1..], &files)
+                || settings.expand(&files, &bases, dots).0.iter().any(|f| settings.holds_credentials(Path::new(f)));
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {
@@ -985,7 +988,7 @@ impl Guard {
             };
             let Some(at) = left.iter().rposition(is_named) else { return found };
             let (path, known) = left.remove(at);
-            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Some(bytes) = content(&path) else { continue };
             let whole = known == Some(stamp(&bytes));
             let text = String::from_utf8_lossy(&bytes);
             texts.push(text.to_lowercase());
@@ -1193,6 +1196,12 @@ fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
     Refused { kind, message: text }
 }
 
+/// What is in a file, if it is one. Reading a named pipe that took its place could wait for ever.
+fn content(path: &Path) -> Option<Vec<u8>> {
+    path.metadata().ok().filter(|m| m.is_file())?;
+    std::fs::read(path).ok()
+}
+
 /// Endings of file names. Some are also those of countries, so a name with one needs more to pass for an address.
 const FILES: &[&str] = &[
     "7z", "avi", "bak", "bash", "bat", "bin", "bmp", "bz2", "c", "cc", "cfg", "class", "cmd", "conf", "cpp", "crt", "cs",
@@ -1218,7 +1227,10 @@ fn hosts(text: &str, all: bool) -> Vec<String> {
 }
 
 fn hosts_as_written(text: &str, all: bool) -> Vec<String> {
-    let mut found: Vec<String> = text.match_indices("://").map(|(i, _)| host_of(&text[i + 3..])).collect();
+    let after: Vec<&str> = text.match_indices("://").map(|(i, _)| &text[i + 3..]).collect();
+    // The one that a program would take comes first. In a longer text, the address may already have ended before an `@`.
+    let mut found: Vec<String> = after.iter().map(|a| host_of(authority(a))).collect();
+    found.extend(after.iter().map(|a| host_of(a)));
     let mut at = 0;
     for word in text.split(|c| !in_name(c)) {
         let (before, after) = (&text[..at], &text[at + word.len()..]);
@@ -1249,15 +1261,22 @@ fn hosts_as_written(text: &str, all: bool) -> Vec<String> {
     found
 }
 
+/// The host and port at the start of an address, after its `://`, without the user before them. A name for the user can
+/// hold nearly anything, as in `http://localhost!@evil.test`.
+pub(crate) fn authority(rest: &str) -> &str {
+    let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\')).unwrap_or(rest.len());
+    rest[..end].rsplit('@').next().unwrap_or("")
+}
+
 /// The host at the start of an address, after its `://`.
-pub(crate) fn host_of(rest: &str) -> String {
-    let end = rest.find(|c: char| !(c.is_alphanumeric() || ".-_:@[]%".contains(c))).unwrap_or(rest.len());
+fn host_of(rest: &str) -> String {
+    let end = rest.find(|c: char| !(c.is_alphanumeric() || ".-_~:@[]%".contains(c))).unwrap_or(rest.len());
     let host = rest[..end].rsplit('@').next().unwrap_or("");
     let host = match host.find(']') {
         Some(end) if host.starts_with('[') => &host[..=end],
         _ => host.split(':').next().unwrap_or(""),
     };
-    host.trim_end_matches('.').to_lowercase()
+    host.trim_end_matches(['.', '~']).to_lowercase()
 }
 
 /// Whether a host is this computer.
