@@ -1226,3 +1226,23 @@ async fn bash_shows_the_last_characters_though_something_keeps_its_output_open()
     let out = r.call("Bash", json!({"command": "printf 'price: 5 \\xe2\\x82'; sleep 30 &"})).await.unwrap();
     assert!(out.text.starts_with("price: 5 \u{fffd}"), "{}", out.text);
 }
+
+#[tokio::test]
+async fn notebook_edit_keeps_what_was_written_after_the_call_was_allowed() {
+    let mut r = Rig::new();
+    let book = |text: &str| {
+        let cell = json!({"cell_type": "markdown", "id": "x", "metadata": {}, "source": [text]});
+        json!({"cells": [cell], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}).to_string()
+    };
+    let p = r.put("a.ipynb", &book("old"));
+    r.read("a.ipynb").await;
+    let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == "NotebookEdit").unwrap();
+    let input = json!({"notebook_path": p, "cell_id": "x", "new_source": "mine"});
+    let call = misan_harness::model::ToolCall { id: "n".into(), name: "NotebookEdit".into(), input };
+    let cleared = r.guard.clear(tool, &call, 9).await.unwrap();
+    r.put("a.ipynb", &book("theirs"));
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(out.error && out.text.contains("changed just now"), "{}", out.text);
+    assert_eq!(r.text("a.ipynb"), book("theirs"));
+}

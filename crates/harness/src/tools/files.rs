@@ -41,6 +41,12 @@ pub(super) fn special(path: &Path) -> Option<String> {
     is.then(|| format!("{} is a pipe, device or socket, not a file.", display(path)))
 }
 
+/// Why a change to a file must not be saved: another agent may have written it since this call was allowed.
+pub(super) fn changed(job: &Job, path: &Path) -> Option<Output> {
+    let changed = path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b));
+    changed.then(|| Output::error("The file changed just now, so nothing was written. Read it again first."))
+}
+
 /// Reads a file, but never more than the largest size, whatever the system says its size is.
 fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
@@ -321,9 +327,8 @@ impl Tool for Write {
             let Ok(a) = args::<WriteArgs>("Write", job.input()) else { return Output::error("Wrong arguments.") };
             let path = &job.paths()[0];
             let _held = changing();
-            // Another agent may have written since this one was allowed to.
-            if path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b)) {
-                return Output::error("The file changed just now, so nothing was written. Read it again first.");
+            if let Some(no) = changed(&job, path) {
+                return no;
             }
             saved(path, &a.content, format!("Wrote {}.", display(path)))
         })
