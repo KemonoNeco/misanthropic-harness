@@ -1169,3 +1169,33 @@ async fn write_keeps_what_was_written_after_the_call_was_allowed() {
     assert!(out.error, "{}", out.text);
     assert_eq!(r.text("a.txt"), "theirs");
 }
+
+#[tokio::test]
+async fn a_folder_inside_an_ignored_one_is_searched_in_full_when_it_is_named() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".git/info/exclude", "private/\n");
+    r.put(".gitignore", "node_modules/\ndist/\n*.log\nbuild/*\n!build/kept/\n");
+    r.put("node_modules/left/dist/index.js", "def here");
+    r.put("private/sub/a.log", "def here");
+    r.put("build/made/sub/a.log", "def here");
+    r.put("build/kept/sub/a.log", "def here");
+    r.put("build/kept/sub/a.py", "def here");
+    r.put("src/b.py", "def here");
+    r.put("src/b.log", "def here");
+    let grep = |path: &str| json!({"pattern": "def here", "path": path});
+    for (path, finds) in [
+        ("node_modules", "node_modules/left/dist/index.js\n"), ("node_modules/left", "node_modules/left/dist/index.js\n"),
+        ("private/sub", "private/sub/a.log\n"), ("build/made/sub", "build/made/sub/a.log\n"),
+        // What a rule with ! takes back is not ignored, so the other rules still hold in it.
+        ("build/kept/sub", "build/kept/sub/a.py\n"), ("src", "src/b.py\n"),
+    ] {
+        assert_eq!(search(&mut r, "Grep", grep(path)).await.text, finds, "{path}");
+        assert_eq!(search(&mut r, "Glob", json!({"pattern": "**/*", "path": path})).await.text, finds, "{path}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(r.root.join("node_modules/left"), r.root.join("link")).unwrap();
+        assert_eq!(search(&mut r, "Grep", grep("link")).await.text, "node_modules/left/dist/index.js\n");
+    }
+}

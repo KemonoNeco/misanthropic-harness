@@ -180,8 +180,26 @@ fn is_all_ignored(root: &Path) -> bool {
     all.filter_map(Result::ok).any(|e| !own(&e.file_name())) && !seen.any(|e| e.depth() > 0 && !own(e.file_name()))
 }
 
-/// Files under `root` that git would not ignore, or all of them if git ignores everything in it, since then the call named
-/// an ignored folder. Only those that the user's rules let a search see. `closed` counts what the rules turned down.
+/// Whether git ignores this folder, or one that it is in. Inside such a folder the rule that names it matches nothing
+/// any more, so the folder itself does not show it. The ignore crate is asked on the way down from the repository.
+fn is_in_ignored(root: &Path, project: &Path) -> bool {
+    let repo = root.ancestors().find(|a| a.join(".git").exists());
+    // Without one, only `.ignore` files count.
+    let above = || root.ancestors().filter(|a| a.join(".ignore").exists()).last();
+    let Some(mut top) = repo.or_else(above) else { return false };
+    // Whether the project is ignored does not matter for what is inside it.
+    if root.starts_with(project) && project.starts_with(top) {
+        top = project;
+    }
+    let to = root.to_path_buf();
+    let mut way = ignore::WalkBuilder::new(top);
+    way.hidden(false).filter_entry(move |e| to.starts_with(e.path()));
+    !way.build().filter_map(Result::ok).any(|e| e.path() == root)
+}
+
+/// Files under `root` that git would not ignore, or all of them if git ignores everything in it or the folder itself,
+/// since then the call named an ignored folder. Only those that the user's rules let a search see. `closed` counts what
+/// the rules turned down.
 fn walk(
     at: &Paths,
     tool: &'static str,
@@ -192,7 +210,7 @@ fn walk(
     let (rules, at, until, closed) = (settings.clone(), at.clone(), until.clone(), closed.clone());
     let root = at.real()[0].clone();
     let mut all = ignore::WalkBuilder::new(&root);
-    if root != settings.project() && is_all_ignored(&root) {
+    if root != settings.project() && (is_all_ignored(&root) || is_in_ignored(&root, settings.project())) {
         all.standard_filters(false);
     }
     all.hidden(false)
@@ -253,7 +271,7 @@ impl Glob {
         Glob(Spec {
             name: "Glob".into(),
             description: "Finds files by name pattern, such as **/*.rs. Oldest change first, up to 100. Leaves out files \
-                          that git ignores, unless path names the ignored folder or file."
+                          that git ignores, unless path names the ignored folder or file, or one in it."
                 .into(),
             schema: json!({
                 "type": "object",
@@ -379,7 +397,7 @@ impl Grep {
         Grep(Spec {
             name: "Grep".into(),
             description: "Searches file contents with a regular expression. Leaves out files that git ignores, unless \
-                          path names the ignored folder or file."
+                          path names the ignored folder or file, or one in it."
                 .into(),
             schema: json!({
                 "type": "object",
