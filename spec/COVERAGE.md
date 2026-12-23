@@ -282,7 +282,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
   message that is too long, and the program can take it back with `Agent::take_back`. A reviewer then no longer sees it either.
 - On Windows an existing file is written in place, so that it keeps its access rights. A copy of the old content waits in the
   temporary folder meanwhile. If the computer stops in between, the file can be half written, and the copy stays there. On Unix a
-  saved file keeps its mode, but not an owner, group or access list of its own.
+  saved file keeps its mode, but not an owner, group or access list of its own. A file that may not be written is left alone.
+  One with other names (hard links) or mounted by itself is written in place, as on Windows
+  (`saving_keeps_the_other_names_of_a_file_and_leaves_one_that_may_not_be_written`).
 - Glob and Grep say how many folders or files they could not open (`searches_say_when_a_folder_could_not_be_opened`).
 - Glob and Grep stop after 60 seconds or when the call is dropped. Grep skips a file, and says so, if it would have to hold more
   than 64 MB of it. Among many files, one with a zero byte may not be searched in full, and the result says how many there were; a
