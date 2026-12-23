@@ -594,7 +594,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         if untold {
             place = place.or_else(|| worktree_before.clone());
         } else {
-            all.push(("gone".into(), json(&agents_before)));
+            // Not a name that a new agent has now: if that one is gone too in a later run, it has to be told.
+            all.push(("gone".into(), json(&team.not_reused(&agents_before))));
         }
         all.extend([
             ("prompt".into(), prompt.clone()),
