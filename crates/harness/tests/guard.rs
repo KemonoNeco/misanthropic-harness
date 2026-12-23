@@ -1871,6 +1871,129 @@ async fn a_command_that_changes_guarded_files_in_any_way_asks() {
     assert!(q.contains("PermanentDelete") && !q.contains("WeakenOwnGuard") && !q.contains("StandingRule"), "{q}");
 }
 
+#[tokio::test]
+async fn a_wildcard_does_not_hide_that_a_command_changes_a_guarded_file() {
+    let mut r = Rig::with(|mut s| {
+        let project = s.project().to_path_buf();
+        s.guard_instructions(&project.join("CLAUDE.md"));
+        s.allow("Bash").unwrap()
+    });
+    r.put(".claude/settings.json", "{}");
+    r.put("CLAUDE.md", "a\n");
+    for name in ["a.log", "src/a.rs", "sub/b.txt", "notes.txt"] {
+        r.put(name, "x");
+    }
+    for c in [
+        "sed -i s/a/b/ *.md", "echo x | tee *.md", "cp f CLAUDE.m?", "sed -i s/a/b/ [C]LAUDE.md", "sed -i s/a/b/ CL*",
+        "echo x > CLAUD?.md", "cat a >> *.md", "sed -i s/a/b/ .cl*/settings.json", "tee .claude/set*.json", "tee */settings.json",
+        "cd sub && sed -i s/a/b/ ../*.md", "cd sub && tee ../*/settings.json", "cd .cla* && echo x > settings.json",
+        "cd .claude && sed -i s/a/b/ set*", "cd sub; cd ..; tee */../CLAUDE.m*",
+        // The folder itself, for programs that move or delete.
+        "mv .claud* /tmp/zzx", "mv .claude/set*.json /tmp/zzx", "rm -rf .cl*", "rm -r .c?aude/", "rm *", "git mv .cl* x",
+        "bash -c 'rm -rf .cl*'", "find . -exec rm -rf .cl* {} +",
+        // Which shell runs it is not known, so quotes don't count.
+        "sed -i s/a/b/ '*.md'", "sed -i s/a/b/ \"CLAUDE.*\"", "bash -c 'sed -i s/a/b/ *.md'", "perl -pi -e s/a/b/ *.md",
+        "git checkout HEAD~1 -- '*.md'",
+    ] {
+        let q = question(&mut r, "Bash", &format!("false && {c}")).await;
+        assert!(q.contains("WeakenOwnGuard") || q.contains("StandingRule"), "{c}: {q}");
+    }
+    let full = format!("false && sed -i s/a/b/ {}", r.path("*.md"));
+    assert!(question(&mut r, "Bash", &full).await.contains("StandingRule"));
+    let asked = r.user.count();
+    for c in [
+        // Only read.
+        "cat *.md", "ls .cl*", "grep x */settings.json", "wc -l CL*", "git diff -- *.md", "sed -n 1,5p *.md", "sort *.md",
+        "find . -exec grep x {} +", "find . -name '*.rs' -exec grep x {} +",
+        // No guarded file fits.
+        "sed -i s/a/b/ src/*.rs", "sed -i s/a/b/ *.txt", "tee sub/*.txt", "cd src && sed -i s/a/b/ *.rs", "chmod +x src/*",
+        "sed -i s/a/b/ none*.md", "echo x > *.none", "cp src/*.rs /tmp/zzx", "cp *.txt /tmp/zzx",
+    ] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {c}")})).await), "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), asked);
+    // This is asked about because it deletes, but not for the guarded files.
+    let q = question(&mut r, "Bash", "false && rm *.log").await;
+    assert!(q.contains("PermanentDelete") && !q.contains("WeakenOwnGuard") && !q.contains("StandingRule"), "{q}");
+    // More than it looks at.
+    for i in 0..400 {
+        r.put(&format!("many/d{i}/a.txt"), "x");
+    }
+    let c = format!("false && tee many/{}*", "*/../".repeat(3));
+    assert!(question(&mut r, "Bash", &c).await.contains("WeakenOwnGuard"));
+}
+
+#[tokio::test]
+async fn a_star_that_no_shell_expands_is_not_taken_for_a_change_of_a_guarded_file() {
+    let rig = |allow: bool| {
+        let r = Rig::with(|mut s| {
+            let project = s.project().to_path_buf();
+            s.guard_instructions(&project.join("CLAUDE.md"));
+            if allow { s.allow("Bash").unwrap() } else { s }
+        });
+        r.put(".claude/settings.json", "{}");
+        r.put("CLAUDE.md", "a\n");
+        r
+    };
+    let mut r = rig(true);
+    for c in [
+        "sqlite3 db 'select * from t'", "sqlite3 -header db \"select * from t where a = 'b'\"", "sqlite3 db 'select count( * ) from t'",
+        "python3 -c 'print(2 * 3)'", "python3 -c \"print('a' * 3)\"", "python -u -c 'print(2 * 3)' x", "X=1 timeout 5 python3 -c '2 * 3'",
+        "/usr/bin/python3.12 -c 'print(2 * 3)'", "awk '{print $1 * 2}' x.txt", "awk -F, -v n=2 '{print $1 * n, \"a\"}' x.txt",
+        "jq '.a * 2' x.json", "echo $((2 * 3))", "echo $(( $n * 3 ))", "tee out$((2 * 3)).txt", "x=$((2 * 3))",
+        "mkdir x && python3 -c 'print(2 * 3)'", "for i in 1 2; do python3 -c 'print(2 * 3)'; done",
+    ] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {{ {c}; }}")})).await), "ran", "{c}");
+    }
+    // What the code prints only goes to programs that read.
+    for c in ["cat x.txt | awk '{print $1 * 2}' | sort", "python3 -c 'print(2 * 3)' | head -1", "echo $(python3 -c 'print(2 * 3)')"] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("test -e none && {c}")})).await), "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), 0);
+    // Here each command is asked about, so that none runs, and the question tells why.
+    let (mut r, mut missed) = (rig(false), vec![]);
+    for c in [
+        // Outside quotes.
+        "awk '{print $1 * 2}' *.md", "python3 -c 'print(2 * 3)' *.md", "sqlite3 db 'select * from t' > *.md", "tee $((2 * 3)) *",
+        "python3 -c 'print(2 * 3)'; sed -i s/a/b/ *.md", "sqlite3 db select * from t",
+        // Text for another shell.
+        "bash -c 'tee *.md'", "sh -c \"tee *.md\"", "eval 'tee *.md'", "eval python3 -c 'print(2 * 3)'", "ssh h 'tee *.md'",
+        "xargs sh -c 'tee *.md'", "powershell -Command 'Set-Content *.md x'", "find . -exec sh -c 'tee *.md' ;", "sh <<'E'\ntee *.md\nE",
+        "sudo -u awk sh -c 'tee *.md'", "sudo --use awk sh -c 'tee *.md'", "env -S 'tee *.md'", "cmd /c 'tee $((2 * 3))'",
+        "python3 <<E\nimport os; os.system('tee *.md')\nE", "sh -c 'echo $((2 * 3)); tee *.md'",
+        // PowerShell expands these itself.
+        "Remove-Item '*.md'", "Set-Content -Path '*.md' x", "rm \"*.md\"", "Remove-Item (sqlite3 -header db 'select C*d from t')",
+        "$x = sqlite3 -header db 'select C*d from t'; Set-Content $x a", "sqlite3 -header db 'select C*d from t' | Remove-Item",
+        // Code that starts a shell, or gets a command for one.
+        "python3 -c 'import os; os.system(\"tee *.md\")'", "python3 -c \"import os; os.system('''tee ' *.md''')\"",
+        "python3 -c 'import os,sys; os.system(sys.argv[1])' 'tee *.md'", "python3 run.py -c 'tee *.md'", "python3 -m x -c 'tee *.md'",
+        "q='\"'; python3 -c \"import os; os.system(${q}tee *.md $q)\"", "q='\"'; python3 -c \"import os; os.system($q tee *.md $q)\"",
+        "python3 -c 'import os,sys; os.system(sys.orig_argv[2][46:]) # \ntee *.md'", "awk 'BEGIN { system(\"tee *.md\") }'",
+        "awk -v c='tee *.md' 'BEGIN { system(c) }'", "awk 'BEGIN { c = @/tee *.md /; system(c) }'", "awk '/\"/ { system(\"tee *.md\") }'",
+        "sqlite3 db '.shell tee *.md'", "sqlite3 db 'select 1;\n.shell tee *.md'", "sqlite3 -cmd ' .system tee *.md' db",
+        "sqlite3 -header db '.once |sh' 'select 1 * 1'", "c='tee *.md' awk 'BEGIN { system(ENVIRON[\"c\"]) }'",
+        // What it prints is expanded, or run.
+        "sqlite3 -header db 'select 1 * 1' | sh", "sed -i s/a/b/ $(sqlite3 -header db 'select 1 * 1')",
+        "sqlite3 -header db 'select 1 * 1' | xargs tee", "sqlite3 -header db 'select 1 * 1' | awk '{system($0)}'",
+        "sqlite3 -header db 'select 1 * 1' | sed 's/^/tee /e'", "echo x > $(sqlite3 -header db 'select C*d from t')",
+        "sqlite3 db 'select * from t'; sed -i s/a/b/ $_", "a=(awk '*.md'); tee ${a[0]}",
+        // The program has another meaning.
+        "alias awk=eval; awk 'tee *.md'", "awk() { tee $1; }; awk '*.md'", "awk() { eval \"$1\"; }; awk 'tee *.md'",
+        "sal awk Remove-Item; awk '*.md'", "Set-Alias awk Remove-Item; awk '*.md'", "hash -p /bin/sh awk; awk 'tee *.md'",
+        // Quotes that end elsewhere than it seems, in one of the shells.
+        "sqlite3 $'\\'' *.md ''", "sqlite3 \\' *.md \\'", "sqlite3 `' *.md `'", "sqlite3 \"$(tee \" \" *.md \" \")\"",
+        "sqlite3 '\u{2019} *.md \u{2018}'", "sqlite3 @'\n' '@ *.md ''", "tee ${#a} '\nawk ' *.md ' '",
+        // No sum in both shells.
+        "echo $((tee * 2))", "echo $((7z * 2))", "echo $((tee *) )", "echo $((2); tee *)", "echo $(( $x; tee * ))", "echo \\$((2 * 3)) *",
+    ] {
+        let q = question(&mut r, "Bash", c).await;
+        if !q.contains("WeakenOwnGuard") && !q.contains("StandingRule") {
+            missed.push(c);
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
 #[test]
 fn a_host_option_of_docker_is_not_taken_for_a_call_for_help() {
     for c in ["docker -H tcp://x push a/b", "podman -H tcp://x push a/b", "docker -H tcp://x compose push"] {

@@ -283,7 +283,7 @@ impl Settings {
     /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
     /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let (files, moved) = effects::changed_files(command);
+        let (mut files, mut moved, wild) = effects::changed_files(command);
         if files.is_empty() {
             return vec![];
         }
@@ -291,6 +291,23 @@ impl Settings {
         let (bases, too_many) = self.starts_from(&effects::goes_to(command), true);
         // What is too much to look at counts as a change.
         let mut found: Vec<_> = too_many.map(|_| XEffect::WeakenOwnGuard).into_iter().collect();
+        // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
+        // take those. The `{}` where find puts a name is no wildcard of the command, so it is left out here.
+        let written = command.contains("{}").then(|| effects::changed_files(&command.replace("{}", "\u{fffc}")));
+        let (words, moves, wild) = written.unwrap_or_else(|| (files.clone(), moved.clone(), wild));
+        let (mut entries, mut listed) = (MOST_ENTRIES, Listed::new());
+        for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
+            let Some(all) = self.matching(&bases, word, true, &mut entries, &mut listed) else {
+                found.push(XEffect::WeakenOwnGuard);
+                break;
+            };
+            for path in all.iter().map(|p| display(p)) {
+                if moves.contains(word) {
+                    moved.insert(path.clone());
+                }
+                files.push(path);
+            }
+        }
         let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
         let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
         // No guarded file lies above or below a folder that is far from them.
