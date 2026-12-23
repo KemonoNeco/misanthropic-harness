@@ -644,7 +644,7 @@ impl Guard {
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
-        let look = if let Access::Shell(c) = &plan.access { self.look_at(c).await } else { Look::default() };
+        let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
         // The file that a rule for reading closes, if that is what decides.
         let mut closed = None;
         match look.reading {
@@ -780,14 +780,25 @@ impl Guard {
 
     /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
     /// command, so other agents go on meanwhile.
-    async fn look_at(&self, command: &str) -> Look {
+    async fn look_at(&self, command: &str, dots: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let reading = match settings.hides_files("Read") {
-                true => settings.decide_reading(&effects::read_files(&command)),
-                false => (Decision::Unset, None),
-            };
-            let opens = effects::files(&command).iter().any(|f| settings.holds_credentials(Path::new(f)));
+            let folders = effects::goes_to(&command);
+            let dots = dots || command.contains("dotglob");
+            let mut reading = (Decision::Unset, None);
+            if settings.hides_files("Read") {
+                let mut files = effects::read_files(&command);
+                let (more, too_much) = settings.expand(&files, &folders, dots);
+                files.extend(more);
+                reading = settings.decide_reading(&files);
+                // It can't be told whether a rule is about one of them.
+                if reading.0 == Decision::Unset && too_much.is_some() {
+                    reading = (Decision::Ask, too_much);
+                }
+            }
+            let files = effects::files(&command);
+            let opens = files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
+                || settings.expand(&files, &folders, dots).0.iter().any(|f| settings.holds_credentials(Path::new(f)));
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {

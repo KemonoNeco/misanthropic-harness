@@ -805,3 +805,99 @@ fn rebuilt(text: &str) -> String {
     let rows: String = (0..10).map(row).collect();
     format!("{body}xref\n0 10\n{rows}trailer<</Size 10/Root 1 0 R>>\nstartxref\n{}\n%%EOF\n", body.len())
 }
+
+fn packed(data: &[u8]) -> Vec<u8> {
+    let mut to = flate2::write::ZlibEncoder::new(vec![], flate2::Compression::best());
+    std::io::Write::write_all(&mut to, data).unwrap();
+    to.finish().unwrap()
+}
+
+/// A PDF whose only page shows these streams, each with what its dictionary says about it.
+fn pdf_of(contents: &str, streams: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let mut all = b"%PDF-1.4\n".to_vec();
+    let mut places = vec![];
+    let page = format!("<</Type/Page/Parent 2 0 R/Contents {contents}/Resources<</Font<</F1 3 0 R>>>>>>");
+    for text in [
+        "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[4 0 R]/Count 1/MediaBox[0 0 300 300]>>",
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>", &page,
+    ] {
+        places.push(all.len());
+        all.extend(format!("{} 0 obj\n{text}\nendobj\n", places.len()).bytes());
+    }
+    for (says, data) in streams {
+        places.push(all.len());
+        all.extend(format!("{} 0 obj\n<<{says}/Length {}>>stream\n", places.len(), data.len()).bytes());
+        all.extend(data);
+        all.extend(b"\nendstream\nendobj\n");
+    }
+    let start = all.len();
+    let rows: String = places.iter().map(|p| format!("{p:010} 00000 n \n")).collect();
+    let size = places.len() + 1;
+    all.extend(format!("xref\n0 {size}\n0000000000 65535 f \n{rows}trailer<</Size {size}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n").bytes());
+    all
+}
+
+#[tokio::test]
+async fn a_small_pdf_that_unpacks_to_a_huge_one_is_not_read() {
+    let mut r = Rig::new();
+    let words = b"BT /F1 12 Tf 20 200 Td (Packed words.) Tj ET";
+    let bomb = packed(&vec![b' '; 120_000_000]);
+    let megabyte = packed(&vec![b' '; 1_000_000]);
+    let hex = |d: &[u8]| {
+        // ASCII85 of whole groups, which is enough here.
+        let mut d = d.to_vec();
+        d.resize(d.len().next_multiple_of(4), 0);
+        let group = |g: &[u8]| {
+            let n = u32::from_be_bytes(g.try_into().unwrap());
+            (0..5).rev().map(|i| b'!' + (n / 85u32.pow(i) % 85) as u8).collect::<Vec<_>>()
+        };
+        let mut all: Vec<u8> = d.chunks(4).flat_map(group).collect();
+        all.extend(b"~>");
+        all
+    };
+    let mut read = async |file: Vec<u8>| {
+        std::fs::write(r.root.join("a.pdf"), file).unwrap();
+        r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap()
+    };
+    for (says, data) in [
+        ("/Filter/FlateDecode", packed(words)), ("/Filter[/FlateDecode/FlateDecode]", packed(&packed(words))),
+        ("/Filter[/ASCII85Decode /FlateDecode]", hex(&packed(words))),
+    ] {
+        let out = read(pdf_of("5 0 R", &[(says, data)])).await;
+        assert!(!out.error && out.text.contains("Packed words."), "{says}: {}", out.text);
+    }
+    for (says, data) in [
+        ("/Filter/FlateDecode", bomb.clone()), ("/F#69lter/Fl#61teDecode", bomb.clone()),
+        ("/Filter[/FlateDecode %]\n/FlateDecode]", packed(&bomb)), ("/Filter[/ASCII85Decode/FlateDecode]", hex(&bomb)),
+        ("/Type/ObjStm/N 1/First 4/Filter/FlateDecode", bomb.clone()), ("/Type/XRef/W[0 0 0]/Size 9", vec![]),
+        ("/Type/XRef/W[1 99999999999 1]/Size 9", vec![]),
+        ("/Filter[/FlateDecode/FlateDecode/FlateDecode/FlateDecode/FlateDecode]", packed(words)),
+    ] {
+        let out = read(pdf_of("5 0 R", &[(says, data)])).await;
+        assert!(out.error && out.text.contains("too much"), "{says}: {}", out.text);
+    }
+    // One that is small enough by itself, shown many times.
+    let often = format!("[{}]", "5 0 R ".repeat(1000));
+    let out = read(pdf_of(&often, &[("/Filter/FlateDecode", megabyte)])).await;
+    assert!(out.text.contains("could not be read"), "{}", out.text);
+    let out = read(pdf_of("5 0 R", &[("/Type/ObjStm/Encrypt 9 0 R", vec![])])).await;
+    assert!(out.error && out.text.contains("encrypted"), "{}", out.text);
+}
+
+#[tokio::test]
+async fn a_folder_that_ignores_itself_is_searched_when_it_is_named() {
+    let mut r = Rig::new();
+    std::fs::create_dir(r.root.join(".git")).unwrap();
+    r.put(".gitignore", "*.log\n");
+    r.put(".venv/.gitignore", "*\n");
+    r.put(".venv/lib/a.py", "def here");
+    r.put("src/b.py", "def here");
+    r.put("src/b.log", "def here");
+    let grep = |path: Option<&str>| json!({"pattern": "def here", "path": path});
+    assert_eq!(search(&mut r, "Grep", grep(None)).await.text, "src/b.py\n");
+    assert_eq!(search(&mut r, "Grep", grep(Some("src"))).await.text, "src/b.py\n");
+    for path in [".venv", ".venv/lib"] {
+        assert_eq!(search(&mut r, "Grep", grep(Some(path))).await.text, ".venv/lib/a.py\n");
+        assert_eq!(search(&mut r, "Glob", json!({"pattern": "*.py", "path": path})).await.text, ".venv/lib/a.py\n");
+    }
+}

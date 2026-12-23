@@ -818,3 +818,15 @@ async fn what_claude_codes_models_send_along_does_no_harm() {
     assert!(r[2].text.contains("Nobody is there"), "{}", r[2].text);
     assert!(r[3].error && r[3].text.contains("answers"), "only the user can answer: {}", r[3].text);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn other_users_can_not_read_the_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("a/log");
+    let _record = misan_harness::record::Recorder::to(&log).unwrap();
+    let mode = |p: &std::path::Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let file = std::fs::read_dir(&log).unwrap().next().unwrap().unwrap().path();
+    assert_eq!((mode(&log), mode(&file)), (0o700, 0o600));
+}

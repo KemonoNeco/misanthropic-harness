@@ -275,10 +275,21 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - After a summary that makes too little room, the next one waits until the conversation has grown by ten percent, so it can go over
   `compact_at` by that much (`a_summary_that_makes_too_little_room_is_not_repeated_at_every_step`).
 - Read shows only the text of a PDF. Scanned pages have none. The library for it stops with a panic on some files; Read then says
-  that the file or page can't be read, and the panic's message goes to the program's error output.
+  that the file or page can't be read, and the panic's message goes to the program's error output. A file is checked before the
+  library gets it, since it unpacks without a limit: one with a stream of more than 100 MB is not read
+  (`a_small_pdf_that_unpacks_to_a_huge_one_is_not_read`). Encrypted files that pack objects together, as most new ones do, are not
+  read either, since that can't be checked for them.
+- A word of a command with `*`, `?` or `[` is looked up on disk before the command runs, from the project and the folders that it
+  names after `cd` (`a_wildcard_does_not_hide_which_file_a_command_opens`). Braces such as `.en{v,}` are not worked out, and a file
+  that the command itself makes first is not there yet.
+- Glob and Grep search a folder in which git ignores everything only if it is given as path
+  (`a_folder_that_ignores_itself_is_searched_when_it_is_named`).
+- A language server may take ten times `timeout_ms` to start; calls meanwhile say that it is still starting
+  (`a_server_that_starts_slower_than_a_call_may_take_is_used_later`).
+- On Unix only the user can read new record files. A record folder that was there before keeps its rights.
 - Nothing was run on Unix, against a real model, or with a real MCP or language server.
 
-**Test coverage**: 520 tests pass on 2026-12-22. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
+**Test coverage**: 525 tests pass on 2026-12-22. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
 the `claude` feature). The lowest are `vocab.rs`, a plain list of names (62%), and `claude.rs` (92%). `tools/desktop.rs`, the
 real screen, mouse and keyboard, is not part of this: reading the screen was tried once by hand, clicking and typing never.
 

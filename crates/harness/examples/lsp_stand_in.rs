@@ -138,6 +138,9 @@ impl Server {
         let list = |all: Vec<Value>| if all.is_empty() { Value::Null } else { all.into() };
         Ok(match method {
             "initialize" => {
+                if self.mode == "late" {
+                    sleep(2500);
+                }
                 self.root = Url::parse(p["rootUri"].as_str().unwrap()).unwrap().to_file_path().unwrap();
                 let mut can = json!({"textDocumentSync": 1, "definitionProvider": true, "referencesProvider": true,
                     "hoverProvider": {}, "documentSymbolProvider": true, "workspaceSymbolProvider": true,

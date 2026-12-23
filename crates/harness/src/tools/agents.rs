@@ -26,7 +26,7 @@ pub struct Team {
 #[derive(Default)]
 struct Members {
     all: BTreeMap<String, Member>,
-    /// The names of those that were stopped or had to make room.
+    /// The names of those that were stopped, had to make room, or worked in a worktree that was removed.
     gone: BTreeSet<String>,
     /// How often an agent became idle.
     rests: u64,
@@ -78,7 +78,8 @@ impl Members {
 }
 
 fn is_gone(name: &str) -> String {
-    format!("{name} is gone with its conversation: it was stopped, or {IDLE} others became idle after it. Start a new agent.")
+    format!("{name} is gone with its conversation: it was stopped, its worktree was removed, or {IDLE} others \
+             became idle after it. Start a new agent.")
 }
 
 impl Team {
@@ -90,10 +91,22 @@ impl Team {
         self.members.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The same for the tools. Whoever was stopped is gone at once, though its work may take a moment to end.
+    /// Takes idle agents off the team that worked in a folder which is no more. A new one in its place is not theirs.
+    pub fn leave(&self, folder: &Path) {
+        let mut members = self.members();
+        let there = |m: &Member| m.agent.is_some() && m.folder.starts_with(folder);
+        let names: Vec<_> = members.all.iter().filter(|(_, m)| there(m)).map(|(n, _)| n.clone()).collect();
+        names.iter().for_each(|n| members.remove(n));
+    }
+
+    /// The same for the tools. Whoever was stopped is gone at once, though its work may take a moment to end. So is an idle
+    /// one whose folder is away: what it wrote there would be in no worktree.
     fn current(&self) -> std::sync::MutexGuard<'_, Members> {
         let mut members = self.members();
-        let stopped = |m: &Member| m.agent.is_none() && m.job.is_some_and(|id| !self.jobs.is_running(id));
+        let stopped = |m: &Member| match m.agent {
+            Some(_) => !m.folder.is_dir(),
+            None => m.job.is_some_and(|id| !self.jobs.is_running(id)),
+        };
         let names: Vec<_> = members.all.iter().filter(|(_, m)| stopped(m)).map(|(n, _)| n.clone()).collect();
         names.iter().for_each(|n| members.remove(n));
         members
