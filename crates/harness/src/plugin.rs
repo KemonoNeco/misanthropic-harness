@@ -111,11 +111,14 @@ impl State {
     /// Keeps this value in place of the last one. It is saved at once if the session is, or with the agent's next step if
     /// that fails.
     pub fn set(&self, value: Value) {
-        let text = value.to_string();
-        let mut kept = self.all.lock();
-        kept.all.insert(self.plugin.clone(), value);
-        if let Some(s) = kept.saver.as_ref().and_then(Weak::upgrade) {
-            let _ = s.write(&[], vec![(format!("{STATE}{}", self.plugin), text)]);
+        let saver = {
+            let mut kept = self.all.lock();
+            kept.all.insert(self.plugin.clone(), value);
+            kept.saver.as_ref().and_then(Weak::upgrade)
+        };
+        // Read again once it is this one's turn to write, so that another value set meanwhile is not undone.
+        if let Some(s) = saver {
+            let _ = s.write(&[], |_| self.get().map(|v| (format!("{STATE}{}", self.plugin), v.to_string())).into_iter().collect());
         }
     }
 }
@@ -264,3 +267,46 @@ pub(crate) const RESERVED: &[&str] = &[
     "ToolSearch",
     "WebSearch",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::Hidden;
+    use crate::model::Message;
+    use crate::store::{Line, Store};
+    use serde_json::json;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn a_value_set_while_a_step_is_saved_is_not_overwritten_by_the_older_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("s")).unwrap();
+        let saver = Arc::new(store.begin(dir.path(), None, Hidden::default()).unwrap());
+        saver.write(&[Line::message(&Message::User("go".into()))], |_| vec![]).unwrap();
+        let states = States::of(BTreeMap::new(), Some(&saver));
+        let state = State { plugin: "p".into(), all: states.clone() };
+        state.set(json!(1));
+        let (done, is_done) = channel();
+        let mut setter = None;
+        let step = saver.write(&[], |_| {
+            let taken = states.saved();
+            let other = state.clone();
+            setter = Some(std::thread::spawn(move || {
+                other.set(json!(2));
+                let _ = done.send(());
+            }));
+            while state.get() != Some(json!(2)) {
+                std::thread::yield_now();
+            }
+            // It waits for this step. If it did not, it would be done by now, and then the older value would follow it.
+            let _ = is_done.recv_timeout(Duration::from_millis(500));
+            taken
+        });
+        step.unwrap();
+        setter.unwrap().join().unwrap();
+        let db = rusqlite::Connection::open(store.folder().join("sessions.db")).unwrap();
+        let kept: String = db.query_row("SELECT data FROM state WHERE key = 'plugin:p'", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, "2");
+    }
+}

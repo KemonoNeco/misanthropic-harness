@@ -14,7 +14,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
 use crate::plugin::{self, hooks, Caller, Look as Seen, Say, Who};
-use crate::settings::{display, fold, Decision, Paths, Settings, Subject};
+use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
 use crate::tools::output::{is_outside, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
@@ -1095,12 +1095,12 @@ impl Guard {
     async fn look_at(&self, command: &str, dots: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let dots = dots || command.contains("dotglob");
-            let (bases, mut too_many) = settings.starts_from(&effects::goes_to(&command), dots);
+            let (dots, deep) = (dots || command.contains("dotglob"), recurses(&command));
+            let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), dots, deep);
             let mut reading = (Decision::Unset, None);
             if settings.hides_files("Read") {
                 let mut files = effects::read_files(&command);
-                let (more, too_much) = settings.expand(&files, &bases, dots);
+                let (more, too_much) = settings.expand_in(&files, &bases, dots, deep);
                 files.extend(more);
                 reading = settings.decide_reading_from(&files, &bases);
                 too_many = too_many.or(too_much);
@@ -1114,7 +1114,7 @@ impl Guard {
                 || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
                 || settings.holds_credentials_in(&bases[1..], &files)
                 || {
-                    let more = settings.expand(&files, &bases, dots).0;
+                    let more = settings.expand_in(&files, &bases, dots, deep).0;
                     more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                         || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
                 };

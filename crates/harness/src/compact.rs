@@ -13,6 +13,8 @@ pub(crate) const LARGE: usize = 2_000;
 const NEWEST: usize = 4;
 /// How many of the user's messages stay.
 const USER_MESSAGES: usize = 200;
+/// The most of a summary that is kept for when a later one fails.
+pub(crate) const KEPT_SUMMARY: usize = 16_000;
 
 pub(crate) const SUM_UP: &str = "Sum up this conversation so that you can go on with the work from the summary alone. Use these \
     headings, and write \"none\" under one that has nothing:\n\
@@ -42,6 +44,7 @@ pub(crate) struct Room {
     pub facts: usize,
     pub steps: usize,
     pub tasks: usize,
+    pub summary: usize,
 }
 
 impl Room {
@@ -52,17 +55,15 @@ impl Room {
             facts: (all / 16).clamp(2_000, 12_000),
             steps: (all / 12).clamp(3_000, 16_000),
             tasks: (all / 8).clamp(8_000, 40_000),
+            summary: (all / 12).clamp(2_000, KEPT_SUMMARY),
         }
     }
 }
 
-/// The user's messages, oldest first. The longest are cut if there is too little room, so that none hides another.
-pub(crate) fn in_short(words: &[String], room: usize) -> String {
-    let older = words.len().saturating_sub(USER_MESSAGES);
-    let words = &words[older..];
-    let mut sizes: Vec<_> = words.iter().map(String::len).collect();
+/// How many bytes one of the texts of these sizes may take, if all have this much room: an equal share, and what shorter
+/// ones leave of theirs.
+fn most_of_each(mut sizes: Vec<usize>, room: usize) -> usize {
     sizes.sort();
-    // What one message may take: an equal share, and what shorter ones leave of theirs.
     let (mut most, mut room) = (room, room);
     for (i, size) in sizes.iter().enumerate() {
         most = room / (sizes.len() - i);
@@ -71,6 +72,14 @@ pub(crate) fn in_short(words: &[String], room: usize) -> String {
         }
         room -= size;
     }
+    most
+}
+
+/// The user's messages, oldest first. The longest are cut if there is too little room, so that none hides another.
+pub(crate) fn in_short(words: &[String], room: usize) -> String {
+    let older = words.len().saturating_sub(USER_MESSAGES);
+    let words = &words[older..];
+    let most = most_of_each(words.iter().map(String::len).collect(), room);
     let left_out = (older > 0).then(|| format!("[{older} older messages were left out]"));
     let all: Vec<_> = left_out.into_iter().chain(words.iter().map(|w| shorten(w, most))).collect();
     all.join("\n---\n")
@@ -91,6 +100,38 @@ pub(crate) fn lighten(messages: &mut [Message], all: bool) {
             }
         }
     }
+}
+
+/// Readies results that the model has not read for a summary: whole if together they take no more than this many bytes,
+/// and else the long ones cut, with a line that says so. Pictures are left out either way.
+pub(crate) fn fit(messages: &mut [Message], room: usize) {
+    // These are the newest, so only their pictures go.
+    lighten(messages, false);
+    let mut all = vec![];
+    for m in messages {
+        if let Message::Results(results) = m {
+            all.extend(results);
+        }
+    }
+    // Never less than a result is cut to anyway.
+    let share = most_of_each(all.iter().map(|r| r.text.len()).collect(), room).max(LARGE);
+    for r in all.into_iter().filter(|r| r.text.len() > share) {
+        r.text = shorten(&r.text, share) + "\n[This was cut before the agent read it. What is left out was never seen, so don't guess it.]";
+    }
+}
+
+/// Puts a line in the place of every picture, for a model that can't see them.
+pub(crate) fn without_pictures(messages: &[Message]) -> Vec<Message> {
+    let mut messages = messages.to_vec();
+    for m in &mut messages {
+        let Message::Results(results) = m else { continue };
+        for r in results {
+            if !std::mem::take(&mut r.images).is_empty() {
+                r.text.push_str("\n[A picture was left out here, since this model can't see pictures.]");
+            }
+        }
+    }
+    messages
 }
 
 /// About how much room a message takes. A reply whose tokens were counted is part of that count.
@@ -177,6 +218,8 @@ pub(crate) struct Block<'a> {
     pub carried: Vec<(String, String)>,
     pub facts: String,
     pub gist: &'a Gist,
+    /// The last summary that a model made, if the gist is none. Empty if there is nothing to carry along.
+    pub earlier: String,
     /// Where the whole conversation is.
     pub history: String,
 }
@@ -200,6 +243,10 @@ impl Block<'_> {
             let mark = end_mark(collected);
             text += &format!("Collected by the harness, not from me, up to the mark {mark}:\n{collected}\n[{mark}]\n\n");
         }
+        if !self.earlier.is_empty() {
+            let mark = end_mark(&self.earlier);
+            text += &format!("Your earlier summary, up to the mark {mark}:\n{}\n[{mark}]\n\n", self.earlier);
+        }
         let (title, gist) = match self.gist {
             Gist::Summary(s) => ("Your summary, up to the mark", s),
             Gist::Steps(s) => ("No summary could be made. The newest steps instead, not from me, up to the mark", s),
@@ -221,5 +268,34 @@ mod tests {
         assert_eq!(limit(None), 256_000);
         // A very small one still gets something done between two summaries.
         assert_eq!(limit(Some(8_192)), 2_048);
+    }
+
+    use crate::model::ToolResult;
+
+    fn fitted(sizes: &[usize], room: usize) -> Vec<String> {
+        let one = |n: &usize| ToolResult { id: "id".into(), text: "x".repeat(*n), error: false, images: vec![] };
+        let mut all = [Message::Results(sizes.iter().map(one).collect())];
+        fit(&mut all, room);
+        let Message::Results(results) = &all[0] else { unreachable!() };
+        results.iter().map(|r| r.text.clone()).collect()
+    }
+
+    #[test]
+    fn what_small_results_leave_of_the_room_goes_to_large_ones() {
+        let mut sizes = vec![200; 9];
+        sizes.push(19_000);
+        let all = fitted(&sizes, 20_000);
+        assert!(all[..9].iter().all(|t| t.len() == 200));
+        assert!(all[9].len() > 18_000, "{}", all[9].len());
+    }
+
+    #[test]
+    fn a_result_that_is_cut_says_so_and_asks_for_no_second_call() {
+        let all = fitted(&[9_000, 9_000], 6_000);
+        for text in all {
+            assert!(text.len() < 3_500 && text.contains("cut before the agent read it"), "{text}");
+            assert!(!text.contains("again"), "a command must not be run twice for this: {text}");
+        }
+        assert_eq!(fitted(&[500, 700], 6_000), ["x".repeat(500), "x".repeat(700)]);
     }
 }

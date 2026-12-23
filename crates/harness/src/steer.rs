@@ -2,9 +2,10 @@
 
 use crate::guard::Job;
 use crate::guard::Shared;
+use crate::store::{json, Saver};
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::Notify;
 
 /// When an agent gets a message.
@@ -157,6 +158,8 @@ impl Steer {
 pub struct Address {
     pub(crate) steer: Steer,
     pub(crate) shared: Arc<Shared>,
+    /// Saves what comes in while the session is idle, only as long as it is there.
+    pub(crate) saver: Option<Weak<Saver>>,
 }
 
 impl Address {
@@ -170,6 +173,10 @@ impl Address {
     pub fn deliver(&self, job: &Job, when: When) -> Result<u64, String> {
         let text = job.hands_over().filter(|t| !t.trim().is_empty()).ok_or("There is no message to send.")?;
         self.shared.adopt(&job.shared().refusals());
+        if let Some(s) = self.saver.as_ref().and_then(Weak::upgrade) {
+            // If that fails, the next step saves it.
+            let _ = s.write(&[], |_| vec![("refused".into(), json(&self.shared.refusals()))]);
+        }
         Ok(self.steer.add(when, Word::Letter(job.sender(), text.into())))
     }
 }

@@ -555,3 +555,125 @@ async fn the_record_holds_no_known_key() {
     assert_eq!(Summary::read(&log).unwrap().unreadable, 0);
     nowhere_in(&log, "Zebra-77");
 }
+
+#[tokio::test]
+async fn hiding_a_key_never_leaves_a_session_that_can_not_be_read() {
+    // A number that is a key, and a key that ends in a backslash right before a quote in what is saved.
+    let number = ("TaskCreate", json!({"subject": "s", "description": "d", "n": 31415926}));
+    for (key, said, reply) in [
+        ("31415926", "go", calls(&[number])),
+        ("abcdEFGH1\\", "the name is abcdEFGH1\" here", says("ok")),
+    ] {
+        let p = place();
+        let c = p.config(Arc::new(Fake { replies: Mutex::new(vec![reply, says("ok")]), ..Fake::default() }), None);
+        c.settings.hide_key("DB_PASSWORD", key);
+        let mut a = session::start(c).await.unwrap();
+        say(&mut a, said).await;
+        assert_eq!(a.is_saved(), Some(true));
+        drop(a);
+        let (a, _) = p.start(vec![], Some(&p.only())).await;
+        let now = format!("{:?}", a.messages());
+        if key == "31415926" {
+            assert!(!now.contains(key) && now.contains("[hidden: DB_PASSWORD]"), "{now}");
+        } else {
+            // It holds no key, so it is as it was.
+            assert!(now.contains("abcdEFGH1\\\" here"), "{now}");
+        }
+    }
+}
+
+/// Never answers the sub-agent that was told to do it.
+struct Stuck(Arc<Does>);
+
+impl Model for Stuck {
+    fn name(&self) -> &str {
+        "stuck"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if matches!(r.messages.first(), Some(Message::User(t)) if t == "do it") {
+            return Box::pin(std::future::pending());
+        }
+        self.0.reply(r, heard)
+    }
+}
+
+#[tokio::test]
+async fn a_session_is_free_as_soon_as_its_agent_is_dropped_though_another_still_works() {
+    let p = place();
+    let agent = ("Agent", json!({"description": "d", "prompt": "do it", "name": "bob", "run_in_background": true}));
+    let model = Does::new(move |_, n| if n == 0 { calls(std::slice::from_ref(&agent)) } else { says("started") });
+    let mut a = session::start(p.config(Arc::new(Stuck(model)), None)).await.unwrap();
+    say(&mut a, "go").await;
+    let id = p.only();
+    drop(a);
+    // At once: the thread sleeps rather than yields, so the sub-agent's task can't end meanwhile. It only tries again since a
+    // program that another test starts just now holds every lock for a moment.
+    let store = Store::open(&p.folder).unwrap();
+    let again = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(10));
+        store.delete(&id).is_ok()
+    });
+    assert!(again, "{:?}", store.delete(&id));
+}
+
+#[tokio::test]
+async fn a_no_to_a_sub_agent_outlives_a_restart_though_the_main_agent_takes_no_step_after_it() {
+    let p = place();
+    let agent = ("Agent", json!({"description": "d", "prompt": "do it", "name": "bob", "run_in_background": true}));
+    let bash = ("Bash", json!({"command": "echo 1"}));
+    let task = ("TaskCreate", json!({"subject": "by bob", "description": "d"}));
+    let of_bob = [bash.clone(), task];
+    let model = Does::new(move |r, _| match (&r.messages[0], r.messages.last()) {
+        (Message::User(t), Some(Message::User(_))) if t == "do it" => calls(&of_bob),
+        (_, Some(Message::Results(_))) => says("done"),
+        _ => calls(std::slice::from_ref(&agent)),
+    });
+    p.user.will(Answer::No);
+    let mut a = session::start(p.config(model, None)).await.unwrap();
+    say(&mut a, "go").await;
+    // Until bob is done. The program ends before the main agent goes on.
+    a.notice().await;
+    assert_eq!(p.user.count(), 1);
+    drop(a);
+    let db = rusqlite::Connection::open(p.folder.join("sessions.db")).unwrap();
+    let state = |key: &str| db.query_row("SELECT data FROM state WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap();
+    // What is the main agent's own stays its own.
+    assert_eq!(state("words"), r#"["go"]"#);
+
+    p.user.asked.lock().unwrap().clear();
+    let replies = vec![calls(&[bash, ("TaskList", json!({}))]), says("ok")];
+    let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    let mut c = p.config(model.clone(), Some(&p.only()));
+    // Even with a rule that lets all commands through.
+    c.settings = c.settings.allow("Bash").unwrap();
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "again").await;
+    let asked: Vec<_> = p.user.asked.lock().unwrap().iter().map(|q| q.why).collect();
+    assert_eq!(asked, [Why::DeclinedBefore]);
+    assert!(sent(&model).contains("by bob"), "{}", sent(&model));
+}
+
+#[tokio::test]
+async fn the_loss_of_an_agent_is_told_even_if_an_earlier_one_had_its_name() {
+    let p = place();
+    let scout = ("Agent", json!({"description": "d", "prompt": "look", "name": "scout"}));
+    let run = || vec![calls(std::slice::from_ref(&scout)), says("seen"), says("ok")];
+    let lost = "agents are gone: scout";
+    let (mut a, _) = p.start(run(), None).await;
+    say(&mut a, "go").await;
+    drop(a);
+    let id = p.only();
+    // Hears that the first is gone, and starts another of that name.
+    let (mut a, model) = p.start(run(), Some(&id)).await;
+    say(&mut a, "again").await;
+    assert_eq!(sent(&model).matches(lost).count(), 1);
+    drop(a);
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "third").await;
+    let told = sent(&model);
+    assert_eq!(told.matches(lost).count(), 2, "{told}");
+    drop(a);
+    let (mut a, model) = p.start(vec![says("ok")], Some(&id)).await;
+    say(&mut a, "fourth").await;
+    assert_eq!(sent(&model).matches(lost).count(), 2, "and only once");
+}

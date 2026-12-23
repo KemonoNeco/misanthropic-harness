@@ -3,13 +3,13 @@
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
-use crate::model::{stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then, Told, CARRIED_BYTES};
 use crate::record::{ms, Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, Line, Old, Saver, States};
+use crate::store::{self, Line, Old, Saved, Saver, States};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Spec, Tool};
@@ -45,8 +45,8 @@ pub struct Options {
 /// Something that a program may want to show.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    /// The reply broke off, or none came. The text of it that was heard so far is void: the model is asked again after
-    /// this wait.
+    /// The reply broke off, none came, or the conversation had to be summed up for it. The text of it that was heard so
+    /// far is void: the model is asked again after this wait.
     Restarted { why: String, wait: Duration },
     /// The conversation was summed up to make room. Without a summary, no model could make one, and the agent goes on
     /// with a note about its newest steps.
@@ -158,6 +158,26 @@ impl Drop for News {
     }
 }
 
+/// What a request is about.
+#[derive(Clone, Copy)]
+enum About<'a> {
+    /// The conversation as it is.
+    Talk,
+    /// A shorter one, which takes its place only if the service takes it.
+    Shorter(&'a [Message]),
+    /// A summary, which is no part of the turn.
+    Summary(&'a [Message]),
+}
+
+/// A summed up conversation that has not taken the place of the old one yet.
+struct Shorter {
+    messages: Vec<Message>,
+    facts: Facts,
+    /// What the model wrote, or the newest steps.
+    gist: String,
+    summary: bool,
+}
+
 /// A call of the last reply.
 enum Open {
     Waits,
@@ -210,6 +230,10 @@ struct Over {
 fn says_too_long(message: &str) -> bool {
     let m = message.to_lowercase();
     let is = |words: &[&str]| words.iter().all(|w| m.contains(w));
+    // A limit on the length of the reply is no matter of the conversation, and a summary would fail on it too.
+    if !m.contains("context") && ["max_tokens", "output", "completion"].into_iter().any(|w| m.contains(w)) {
+        return false;
+    }
     [&["too long"][..], &["too large"], &["too many"], &["context", "length"], &["context", "exceed"], &["context", "size"],
         &["context", "window"], &["maximum", "tokens"], &["exceeds", "tokens"], &["reduce", "length"]].into_iter().any(is)
 }
@@ -256,6 +280,8 @@ pub struct Agent {
     record: Arc<Recorder>,
     /// The name of a sub-agent.
     name: Option<Arc<str>>,
+    /// The service said that the model can't see pictures, so none are sent to it.
+    blind: bool,
     /// Only ever added to until it is summed up, so that a service can reuse its cache of the earlier part.
     messages: Vec<Message>,
     /// Each message that the user sent, as it was. After summing up, they are taken from here.
@@ -274,6 +300,8 @@ pub struct Agent {
     next_try: u64,
     /// The first message is a summary.
     summed: bool,
+    /// The last summary that a model made, to carry along when a later one fails.
+    last_summary: String,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
     /// What it was told of that. It stands in the conversation as notices.
@@ -313,11 +341,13 @@ pub struct Agent {
     pub options: Options,
 }
 
+/// What the session wants saved besides an agent. It is told whether the model has yet to hear what `first` holds.
+pub(crate) type More = dyn Fn(bool, &Saved) -> States + Send + Sync;
+
 /// Where an agent is saved.
 pub(crate) struct Keep {
     pub saver: Arc<Saver>,
-    /// What the session wants saved besides the agent. It is told whether the model has yet to hear what `first` holds.
-    pub more: Arc<dyn Fn(bool) -> States + Send + Sync>,
+    pub more: Arc<More>,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -329,6 +359,9 @@ struct Rest {
     kept: (u64, usize),
     next_try: u64,
     summed: bool,
+    /// Not in sessions that were saved before it was kept.
+    #[serde(default)]
+    last_summary: String,
     halted: Option<Halted>,
     told: Vec<Halted>,
     /// The tools that it loaded, in order.
@@ -364,6 +397,8 @@ impl Agent {
             kept: (0, 0),
             next_try: 0,
             summed: false,
+            last_summary: String::new(),
+            blind: false,
             halted: None,
             told: vec![],
             news: None,
@@ -430,7 +465,8 @@ impl Agent {
 
     /// Where other sessions can write to this one.
     pub fn address(&self) -> Address {
-        Address { steer: self.steer.clone(), shared: self.guard.shared().clone() }
+        let saver = self.keep.as_ref().map(|k| Arc::downgrade(&k.saver));
+        Address { steer: self.steer.clone(), shared: self.guard.shared().clone(), saver }
     }
 
     /// The way to reach the agent while a turn runs.
@@ -486,7 +522,7 @@ impl Agent {
         let known = rest.counted.min(old.messages.len());
         (self.messages, self.replies) = (old.messages, rest.replies);
         (self.tokens, self.counted, self.kept) = (rest.tokens, known, rest.kept);
-        (self.next_try, self.summed) = (rest.next_try, rest.summed);
+        (self.next_try, self.summed, self.last_summary) = (rest.next_try, rest.summed, rest.last_summary);
         (self.halted, self.told) = (rest.halted, rest.told);
         Ok(self)
     }
@@ -503,19 +539,22 @@ impl Agent {
             kept: self.kept,
             next_try: self.next_try,
             summed: self.summed,
+            last_summary: self.last_summary.clone(),
             halted: self.halted.clone(),
             told: self.told.clone(),
             loaded,
         };
-        let mut states = vec![];
-        // No one goes on with a sub-agent.
-        if keep.saver.is_main() {
-            let text = |v: serde_json::Result<String>| v.unwrap_or_default();
-            states = (keep.more)(!self.first.is_empty());
-            states.push(("agent".into(), text(serde_json::to_string(&rest))));
-            states.push(("words".into(), text(serde_json::to_string(&self.words))));
-            states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
-        }
+        let states = |saved: &Saved| {
+            let mut states = (keep.more)(!self.first.is_empty(), saved);
+            // No one goes on with a sub-agent.
+            if keep.saver.is_main() {
+                let text = |v: serde_json::Result<String>| v.unwrap_or_default();
+                states.push(("agent".into(), text(serde_json::to_string(&rest))));
+                states.push(("words".into(), text(serde_json::to_string(&self.words))));
+                states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
+            }
+            states
+        };
         // What can't be saved now waits for the next time.
         match keep.saver.write(&self.unsaved, states) {
             Ok(()) => {
@@ -528,6 +567,11 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Tells the program that the text of the reply so far is void, since it is asked for again at once.
+    fn void(&self, why: String) {
+        self.tell(Event::Restarted { why, wait: Duration::ZERO });
     }
 
     fn tell(&self, e: Event) {
@@ -623,7 +667,10 @@ impl Agent {
         }
         // Another one may answer what this one was stopped at.
         self.halted.take_if(|h| h.stopped);
+        self.blind = false;
         self.untell(self.unanswered(), |h| h.stopped);
+        // It can hold more or less than the old one, and has not failed to sum up.
+        (self.next_try, self.no_summary) = (0, false);
         self.model = model;
     }
 
@@ -827,6 +874,8 @@ impl Agent {
                     if !self.steer.has_now() {
                         break Ok(Ended::Stopped);
                     }
+                    // What a plugin wanted to end is over, and the new message is for a new start.
+                    self.ended_by = None;
                 }
             }
         };
@@ -841,20 +890,56 @@ impl Agent {
             // If that fails, the long conversation goes on. The service will say when it is too long.
             self.sum_up(None).await;
         }
-        let mut reply = match self.ask(None, heard).await {
+        // Whether the program got text of a reply that may still be asked for again.
+        let mut said = false;
+        let mut hear = |t: &str| {
+            said |= !t.is_empty();
+            heard(t)
+        };
+        let mut asked = self.ask(About::Talk, &mut hear).await;
+        let sees_none = |e: &&ModelError| !self.blind && says_no_pictures(&e.message) && self.holds_pictures();
+        if let Some(why) = asked.as_ref().err().filter(sees_none).map(ToString::to_string) {
+            self.blind = true;
+            if said {
+                self.void(why);
+                said = false;
+            }
+            asked = self.ask(About::Talk, &mut |t: &str| {
+                said |= !t.is_empty();
+                heard(t)
+            }).await;
+        }
+        let mut reply = match asked {
             Err(e) if e.kind == ErrorKind::Rejected => {
                 let too_long = self.size() >= self.limit() || says_too_long(&e.message);
                 // Else what is too long came last, and a summary makes no room.
                 let old = self.answered().map_or(0, |n| self.messages[..n].iter().map(whole_bytes).sum());
-                if !(self.holds_large_results() || (too_long && old > LARGE)) || !self.sum_up(Some(too_long)).await {
+                if !(self.holds_large_results() || (too_long && old > LARGE)) {
                     return Err(e);
                 }
-                self.ask(None, heard).await?
+                let Some(shorter) = self.summed_up(Some(too_long)).await else { return Err(e) };
+                if said {
+                    self.void(e.to_string());
+                }
+                if too_long {
+                    self.replace(shorter);
+                    self.ask(About::Talk, heard).await?
+                } else {
+                    // It may have been rejected for something else, such as an unpaid account. So the conversation stays
+                    // as it was unless the service takes the shorter one.
+                    let reply = self.ask(About::Shorter(&shorter.messages), heard).await?;
+                    self.replace(shorter);
+                    self.count(&reply);
+                    reply
+                }
             }
             // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
             Ok(r) if r.full => {
                 if self.sum_up(Some(true)).await {
-                    self.ask(None, heard).await?
+                    if said {
+                        self.void("The window of the model was full.".into());
+                    }
+                    self.ask(About::Talk, heard).await?
                 } else {
                     r
                 }
@@ -981,37 +1066,99 @@ impl Agent {
         self.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(large)))
     }
 
+    fn holds_pictures(&self) -> bool {
+        self.messages.iter().any(|m| matches!(m, Message::Results(all) if all.iter().any(|r| !r.images.is_empty())))
+    }
+
     /// How many messages were answered. What came after them stays as it is when the conversation is summed up.
     fn answered(&self) -> Option<usize> {
         self.messages.iter().rposition(|m| matches!(m, Message::Assistant(_) | Message::Results(_))).map(|i| i + 1)
     }
 
     /// Replaces the conversation by a summary, the user's own words and what else must not get lost. Says whether it did.
-    /// `rejected` says that the service did not take the conversation, and whether that was for its length. If no model
-    /// can sum up, a note takes the place of the summary: at once for a conversation that is too long, else at the second
-    /// try.
     async fn sum_up(&mut self, rejected: Option<bool>) -> bool {
-        let Some(old) = self.answered() else { return false };
+        let Some(shorter) = self.summed_up(rejected).await else { return false };
+        self.replace(shorter);
+        true
+    }
+
+    /// The conversation as it would be after summing up. `rejected` says that the service did not take it, and whether
+    /// that was for its length. If no model can sum up, a note takes the place of the summary: at once for a conversation
+    /// that is too long, else at the second try.
+    async fn summed_up(&mut self, rejected: Option<bool>) -> Option<Shorter> {
+        let old = self.answered()?;
         let (limit, size) = (self.limit(), self.size());
         // On a copy, since the turn may be dropped before the summary is there.
         let mut talk = self.messages[..old].to_vec();
-        compact::lighten(&mut talk, rejected.is_some() || size > limit.saturating_add(limit / 10));
+        let over = size > limit.saturating_add(limit / 10);
+        let cuts = rejected.is_some() || over;
+        match talk.split_last_mut() {
+            // No reply followed these results, so they have not been read. What is cut from them now is never seen.
+            Some((unread @ Message::Results(_), older)) if cuts => {
+                compact::lighten(older, true);
+                let most = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN);
+                let before = older.iter().map(whole_bytes).sum();
+                // At most two thirds of the limit, and a sixth stays for the instructions and the summary. A service
+                // that rejected the request holds less than was thought.
+                let room = match rejected {
+                    Some(_) => 0,
+                    None => (most / 6 * 5).saturating_sub(before).min(most / 3 * 2),
+                };
+                compact::fit(std::slice::from_mut(unread), room);
+            }
+            _ => compact::lighten(&mut talk, cuts),
+        }
+        // An earlier summary is no step, and nothing that the user said.
+        let first = (self.summed as usize).min(old);
         let gist = match self.summary(talk).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
-                Gist::Steps(compact::steps(&self.messages[..old], Room::of(limit).steps))
+                Gist::Steps(compact::steps(&self.messages[first..old], Room::of(limit).steps))
             }
             None => {
-                self.no_summary |= rejected.is_none();
-                // Once the conversation has grown clearly.
-                self.next_try = size + size / 10;
-                return false;
+                // A request that may have been rejected for something else puts nothing off.
+                if rejected.is_none() {
+                    self.no_summary = true;
+                    // Once the conversation has grown clearly.
+                    self.next_try = size + size / 10;
+                }
+                return None;
             }
         };
-        self.no_summary = false;
-        self.replace(old, gist);
-        self.next_try = self.size() + self.size() / 10;
-        true
+        let room = Room::of(limit);
+        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
+        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
+        let mut facts = self.facts.clone();
+        facts.collect(&self.messages[first..old], self.guard.hidden());
+        let mut carried = vec![];
+        for (plugin, hook) in &self.guard.hooks().hooks {
+            // One that panics has nothing to bring along, but the summary goes on.
+            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.carries(&self.guard.who)));
+            let is_list = plugin == todo::NAME;
+            let most = if is_list { room.tasks } else { CARRIED_BYTES };
+            let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
+            carried.extend(text.map(|t| {
+                let t = self.guard.hide(t);
+                match is_list {
+                    true => ("The task list".into(), todo::fit(t.trim(), most)),
+                    false => (format!("From the plugin {plugin}"), shorten(t.trim(), most)),
+                }
+            }));
+        }
+        let history = match &self.keep {
+            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
+            None => "The rest of it is not saved.".into(),
+        };
+        let earlier = match gist {
+            Gist::Summary(_) => String::new(),
+            Gist::Steps(_) => shorten(&self.last_summary, room.summary),
+        };
+        let block = Block { said, carried, facts: facts.list(room.facts), gist: &gist, earlier, history };
+        let mut messages = vec![Message::User(block.text())];
+        messages.extend_from_slice(&self.messages[old..]);
+        let summary = matches!(gist, Gist::Summary(_));
+        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
+        Some(Shorter { messages, facts, gist, summary })
     }
 
     /// Asks the model for summaries, or the session's own.
@@ -1034,7 +1181,7 @@ impl Agent {
             }
         }
         talk.push(Message::User(compact::SUM_UP.into()));
-        self.ask(Some(&talk), &mut |_| {}).await.ok().and_then(useful)
+        self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
     }
 
     /// A summary is not worth a long wait, since there is another way to go on.
@@ -1044,37 +1191,17 @@ impl Agent {
         plan
     }
 
-    fn replace(&mut self, old: usize, gist: Gist) {
-        let room = Room::of(self.limit());
-        let unanswered = self.messages[old..].iter().filter(|m| matches!(m, Message::User(_))).count();
-        let said = compact::in_short(&self.words[..self.words.len() - unanswered], room.words);
-        let first = self.summed as usize;
-        self.facts.collect(&self.messages[first.min(old)..old], self.guard.hidden());
-        let mut carried = vec![];
-        for (plugin, hook) in &self.guard.hooks().hooks {
-            // One that panics has nothing to bring along, but the summary goes on.
-            let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.carries(&self.guard.who)));
-            let is_list = plugin == todo::NAME;
-            let most = if is_list { room.tasks } else { CARRIED_BYTES };
-            let text = text.ok().flatten().filter(|t| !t.trim().is_empty());
-            carried.extend(text.map(|t| {
-                let whose = if is_list { "The task list".into() } else { format!("From the plugin {plugin}") };
-                (whose, shorten(self.guard.hide(t).trim(), most))
-            }));
+    fn replace(&mut self, Shorter { messages, facts, gist, summary }: Shorter) {
+        if summary {
+            self.last_summary = shorten(&gist, compact::KEPT_SUMMARY);
         }
-        let history = match &self.keep {
-            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
-            None => "The rest of it is not saved.".into(),
-        };
-        let block = Block { said, carried, facts: self.facts.list(room.facts), gist: &gist, history };
-        let text = block.text();
-        let summary = matches!(gist, Gist::Summary(_));
-        let (Gist::Summary(gist) | Gist::Steps(gist)) = gist;
         self.log(|| Entry::Compacted { summary: gist });
-        self.messages.splice(..old, [Message::User(text)]);
+        (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
         self.kept = (0, 0);
         self.summed = true;
+        self.no_summary = false;
+        self.next_try = self.size() + self.size() / 10;
         if self.keep.is_some() {
             self.unsaved.push(Line::fresh(&self.messages));
         }
@@ -1082,21 +1209,27 @@ impl Agent {
         self.tell(Event::Compacted { summary });
     }
 
-    /// Asks about the conversation, or about `other` instead. Asks again if the reply breaks off.
+    /// Asks the model, and asks again if the reply breaks off.
     async fn ask(
         &mut self,
-        other: Option<&[Message]>,
+        about: About<'_>,
         heard: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Reply, ModelError> {
-        let plan = if other.is_some() { self.few_tries() } else { self.options.retries.clone() };
+        let side = matches!(about, About::Summary(_));
+        let plan = if side { self.few_tries() } else { self.options.retries.clone() };
+        let messages = match about {
+            About::Talk => &self.messages,
+            About::Shorter(m) | About::Summary(m) => m,
+        };
+        let seen = self.blind.then(|| compact::without_pictures(messages));
         let request = Request {
             system: &self.options.system,
             tools: &self.specs,
-            messages: other.unwrap_or(&self.messages),
+            messages: seen.as_deref().unwrap_or(messages),
             max_output: self.options.max_output,
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
-        let events = self.options.events.clone().filter(|_| other.is_none());
+        let events = self.options.events.clone().filter(|_| !side);
         let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
             record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
             if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
@@ -1107,8 +1240,16 @@ impl Agent {
         let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
+        if let (About::Talk, Ok(r)) = (about, &result) {
+            self.count(r);
+        }
+        result
+    }
+
+    /// Takes over what the service counted for the conversation and this reply.
+    fn count(&mut self, r: &Reply) {
         // Some services don't count.
-        if let Some(r) = result.as_ref().ok().filter(|r| other.is_none() && r.usage.input > 0) {
+        if r.usage.input > 0 {
             // The first count after a summary says how much is left with the system prompt and the tools.
             let first = self.summed && self.tokens == 0;
             (self.tokens, self.counted) = (r.usage.input + r.usage.output, self.messages.len());
@@ -1116,7 +1257,6 @@ impl Agent {
                 self.next_try = self.tokens + self.tokens / 10;
             }
         }
-        result
     }
 
     /// The tool of this name, and whether it may run beside others.
@@ -1192,6 +1332,12 @@ impl Agent {
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
         let mut at_work = FuturesUnordered::new();
         let (to, mut asks) = unbounded_channel::<Ask>();
+        // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
+        // waits like the calls after it. A yes for it is used up all the same.
+        if !ready.is_empty() && self.steer.has_now() {
+            self.skipped = true;
+            ready.clear();
+        }
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;
             if self.keep.is_some() {
@@ -1347,5 +1493,19 @@ impl Agent {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn limits_of_the_context_count_as_too_long_also_if_they_name_the_reply() {
+        assert!(says_too_long("This model's maximum context length is 8192 tokens. You asked for 9000 (1000 in the completion)."));
+        assert!(says_too_long("input length and `max_tokens` exceed context limit: 188240 + 21333 > 200000"));
+        assert!(says_too_long("prompt is too long: 210000 tokens > 200000 maximum"));
+        assert!(!says_too_long("max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for m"));
+        assert!(!says_too_long("max_tokens is too large: 32000. This model supports at most 8192 completion tokens."));
     }
 }

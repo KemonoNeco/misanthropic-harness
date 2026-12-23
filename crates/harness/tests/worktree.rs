@@ -6,6 +6,7 @@ use misan_harness::guard::Answer;
 use misan_harness::model::{Message, ToolResult};
 use misan_harness::session::{start, Config};
 use misan_harness::settings::{display, Settings};
+use misan_harness::store::{Store, Which};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -515,4 +516,129 @@ async fn an_idle_agent_is_gone_with_the_worktree_it_worked_in() {
     // Also when a new worktree is in the same place.
     assert!(sent_to.error && sent_to.text.contains("worktree was removed"), "{}", sent_to.text);
     assert!(list.text.contains("home") && !list.text.contains("away"), "{}", list.text);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_saved_session_does_not_wait_for_a_worktree_that_a_dropped_turn_still_makes() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let config = |s: &Set, resume| {
+        let mut c = Config::new(s.model.clone(), Settings::new(s.dir.path()).unwrap(), s.user.clone());
+        c.skills.clear();
+        c.hold_back.clear();
+        c.store = Some(Store::open(&marks.path().join("store")).unwrap());
+        c.resume = resume;
+        c
+    };
+    s.agent = start(config(&s, None)).await.unwrap();
+    s.turn(vec![]).await;
+    let mark = |name: &str| marks.path().join(name);
+    let (started, go, ended) = (mark("started"), mark("go"), mark("ended"));
+    // It ends by itself after 20 seconds, so that a session that waits for it goes on, and the test fails.
+    let script = format!(
+        "#!/bin/sh\necho > '{}'; n=0\nwhile [ ! -e '{}' ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done\necho > '{}'\n",
+        display(&started), display(&go), display(&ended)
+    );
+    let path = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    dropped(&mut s, enter()).await;
+    until(|| started.exists()).await;
+    s.turn(vec![]).await;
+    assert!(!ended.exists(), "the session waited for git");
+
+    // Once it is made, it is saved, also if no step follows.
+    std::fs::write(&go, "").unwrap();
+    let saved = || {
+        let db = rusqlite::Connection::open(marks.path().join("store/sessions.db")).unwrap();
+        db.query_row("SELECT data FROM state WHERE key = 'worktree'", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    until(|| saved() != "null").await;
+    assert_eq!(saved(), json!(s.tree()).to_string());
+    assert!(s.turn(vec![enter()]).await[0].text.contains("already"));
+    let store = Store::open(&marks.path().join("store")).unwrap();
+    let id = store.list(&Which::default()).unwrap()[0].id.clone();
+    s.agent = start(config(&s, None)).await.unwrap();
+    s.agent = start(config(&s, Some(id))).await.unwrap();
+    s.turn(vec![]).await;
+    let sent = format!("{:?}", s.model.sent.lock().unwrap().last().unwrap());
+    assert!(sent.contains(&format!("worktree {}", display(&s.tree()))), "{sent}");
+}
+
+/// Puts a `post-checkout` hook into the repository.
+fn hook(s: &Set, script: &str) {
+    let path = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+/// A shell loop that lasts until the file is there, or two minutes if the test fails.
+fn wait_for(file: &Path) -> String {
+    let file = display(file);
+    format!("n=0; while [ ! -e '{file}' ] && [ $n -lt 1200 ]; do sleep 0.1; n=$((n+1)); done")
+}
+
+#[tokio::test]
+async fn a_program_that_a_hook_leaves_running_does_not_hold_up_the_worktree_tools() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let (go, ended) = (marks.path().join("go"), marks.path().join("ended"));
+    // It keeps the output of git open.
+    hook(&s, &format!("({}; echo > '{}') &", wait_for(&go), display(&ended)));
+    let r = s.turn(vec![enter()]).await;
+    assert!(!r[0].error && !ended.exists(), "{}", r[0].text);
+    std::fs::write(&go, "").unwrap();
+    until(|| ended.exists()).await;
+}
+
+#[tokio::test]
+async fn a_worktree_that_is_still_being_made_is_said_to_be_so() {
+    let mut s = set("").await;
+    let marks = tempfile::tempdir().unwrap();
+    let (go, started) = (marks.path().join("go"), marks.path().join("started"));
+    hook(&s, &format!("echo > '{}'; {}", display(&started), wait_for(&go)));
+    dropped(&mut s, enter()).await;
+    until(|| started.exists()).await;
+    // Asking does not wait, which would hold up everything else on this thread.
+    let r = s.turn(vec![exit("remove")]).await;
+    assert!(r[0].error && r[0].text.contains("still being made or removed"), "{}", r[0].text);
+    assert!(!go.exists() && s.tree().join("a.txt").exists());
+    std::fs::write(&go, "").unwrap();
+    // This one waits until it is made.
+    let r = s.turn(vec![exit("keep")]).await;
+    assert!(!r[0].error && r[0].text.contains("Left the worktree"), "{}", r[0].text);
+}
+
+#[tokio::test]
+async fn changes_that_git_was_told_to_overlook_are_not_thrown_away_unasked() {
+    for mark in ["--skip-worktree", "--assume-unchanged"] {
+        let mut s = set("").await;
+        // A name that git would quote, and one that is checked out with other line ends than it is saved with.
+        std::fs::write(s.dir.path().join(" né w.txt"), "a\nb\n").unwrap();
+        std::fs::write(s.dir.path().join("gone.txt"), "g").unwrap();
+        std::fs::write(s.dir.path().join(".gitattributes"), "*.txt text eol=crlf\n").unwrap();
+        git(s.dir.path(), &["add", "."]);
+        git(s.dir.path(), &["commit", "-qm", "more"]);
+        assert!(!s.turn(vec![enter()]).await[0].error);
+        let tree = s.tree();
+        git(&tree, &["update-index", mark, "a.txt", " né w.txt", "gone.txt"]);
+        // As in a sparse checkout, where a marked file is not there.
+        std::fs::remove_file(tree.join("gone.txt")).unwrap();
+        std::fs::write(tree.join("a.txt"), "my work").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(r[0].error && r[0].text.contains("a.txt") && tree.exists(), "{mark}: {}", r[0].text);
+        assert!(!r[0].text.contains("né") && !r[0].text.contains("gone.txt"), "{}", r[0].text);
+        std::fs::write(tree.join(" né w.txt"), "a\r\nmy work\r\n").unwrap();
+        std::fs::write(tree.join("a.txt"), "a").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(r[0].error && r[0].text.contains("né w.txt") && tree.exists(), "{mark}: {}", r[0].text);
+        // What is marked but as it was saved is no reason to keep the worktree.
+        std::fs::write(tree.join(" né w.txt"), "a\r\nb\r\n").unwrap();
+        let r = s.turn(vec![exit("remove")]).await;
+        assert!(!r[0].error && !tree.exists(), "{mark}: {}", r[0].text);
+    }
 }

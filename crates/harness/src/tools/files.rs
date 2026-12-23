@@ -41,6 +41,12 @@ pub(super) fn special(path: &Path) -> Option<String> {
     is.then(|| format!("{} is a pipe, device or socket, not a file.", display(path)))
 }
 
+/// Why a change to a file must not be saved: another agent may have written it since this call was allowed.
+pub(super) fn changed(job: &Job, path: &Path) -> Option<Output> {
+    let changed = path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b));
+    changed.then(|| Output::error("The file changed just now, so nothing was written. Read it again first."))
+}
+
 /// Reads a file, but never more than the largest size, whatever the system says its size is.
 fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
@@ -103,11 +109,31 @@ fn encoded(path: &Path, text: &str) -> Vec<u8> {
     std::iter::once(0xfeff).chain(bare.encode_utf16()).flat_map(unit).collect()
 }
 
+/// Whether the file has other names, which would keep the old text if a new file took its place.
+fn is_linked(path: &Path) -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(path).is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 1);
+    // Windows writes into every file that is there.
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// A new file is written beside its place and then moved there, so that a failure never leaves half a file. So is an
-/// existing one, except on Windows: there the new file would lose the old one's access rights.
+/// existing one, except on Windows, where the new file would lose the old one's access rights, and where the file has
+/// other names or is mounted by itself.
 fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if cfg!(windows) && path.is_file() {
-        return overwrite(path, bytes);
+    if path.is_file() {
+        if cfg!(windows) || is_linked(path) {
+            return overwrite(path, bytes);
+        }
+        // Moving a file there would also replace one that may not be written. A running program may be replaced.
+        match OpenOptions::new().write(true).open(path) {
+            Err(e) if e.kind() != io::ErrorKind::ExecutableFileBusy => return Err(e),
+            _ => {}
+        }
     }
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
@@ -131,10 +157,11 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(f);
         std::fs::rename(&temp, path)
     })();
-    if done.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    done
+    let Err(e) = done else { return Ok(()) };
+    let _ = std::fs::remove_file(&temp);
+    // What is mounted by itself can't be moved over, and may lie in a folder where nothing can be made.
+    let mounted = matches!(e.kind(), io::ErrorKind::ResourceBusy | io::ErrorKind::ReadOnlyFilesystem);
+    if mounted && path.is_file() { overwrite(path, bytes) } else { Err(e) }
 }
 
 /// Writes into the file itself, which keeps its access rights and other names. A copy of the old content waits in the
@@ -321,9 +348,8 @@ impl Tool for Write {
             let Ok(a) = args::<WriteArgs>("Write", job.input()) else { return Output::error("Wrong arguments.") };
             let path = &job.paths()[0];
             let _held = changing();
-            // Another agent may have written since this one was allowed to.
-            if path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b)) {
-                return Output::error("The file changed just now, so nothing was written. Read it again first.");
+            if let Some(no) = changed(&job, path) {
+                return no;
             }
             saved(path, &a.content, format!("Wrote {}.", display(path)))
         })

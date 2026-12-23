@@ -29,6 +29,8 @@ struct Members {
     all: BTreeMap<String, Member>,
     /// The names of those that were stopped, had to make room, or worked in a worktree that was removed.
     gone: BTreeSet<String>,
+    /// The names of those that were started since the program was, also if an earlier run had one of the same name.
+    started: BTreeSet<String>,
     /// How often an agent became idle.
     rests: u64,
 }
@@ -119,6 +121,12 @@ impl Team {
     pub(crate) fn names(&self) -> Vec<String> {
         let members = self.members();
         members.all.keys().chain(&members.gone).cloned().collect()
+    }
+
+    /// Those of these names that no agent got since the program was started.
+    pub(crate) fn not_reused(&self, names: &[String]) -> Vec<String> {
+        let members = self.members();
+        names.iter().filter(|n| !members.started.contains(*n)).cloned().collect()
     }
 
     /// Counts these agents of an earlier run as gone.
@@ -282,6 +290,7 @@ impl Tool for AgentTool {
                     return Output::error(format!("The name {name:?} was just taken."));
                 }
                 members.gone.remove(&name);
+                members.started.insert(name.clone());
                 members.all.insert(name.clone(), member);
                 name
             };

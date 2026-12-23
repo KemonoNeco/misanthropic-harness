@@ -1,8 +1,11 @@
 //! The text of PDF files. Pictures in them, such as scanned pages, are not shown.
 
+mod fonts;
+
 use flate2::bufread::{DeflateDecoder, ZlibDecoder};
 use pdf_extract::content::Content;
 use pdf_extract::{output_doc_page, Dictionary, Document, Object, ObjectId, PlainTextOutput, Stream};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use weezl::{decode::Decoder, BitOrder};
@@ -117,6 +120,9 @@ impl Packing {
                 b"ObjStm" => p.in_streams = true,
                 b"Filter" => p.layers = p.layers.max(count_names(bytes, end)),
                 b"W" => p.wrong_table |= is_wrong_table(bytes, end),
+                // How a picture or a table was packed. The library makes room for a whole row at once.
+                b"Columns" => p.wrong_table |= is_above(bytes, end, 1_000_000),
+                b"Colors" | b"BitsPerComponent" => p.wrong_table |= is_above(bytes, end, 32),
                 _ => {}
             }
         }
@@ -225,6 +231,14 @@ fn is_wrong_table(bytes: &[u8], at: usize) -> bool {
     }
 }
 
+/// Whether a whole number above `most` begins here.
+fn is_above(bytes: &[u8], at: usize, most: u64) -> bool {
+    let i = skip(bytes, at);
+    let i = i + usize::from(bytes.get(i) == Some(&b'+'));
+    let digits = bytes.get(i..).unwrap_or_default().iter().take_while(|b| b.is_ascii_digit());
+    digits.fold(0u64, |n, d| n.saturating_mul(10).saturating_add(u64::from(d - b'0'))) > most
+}
+
 /// Undoes ASCII85.
 fn from_ascii(data: &[u8], to: &mut Bounded) {
     let (mut group, mut count) = (0u32, 0);
@@ -254,12 +268,25 @@ fn from_ascii(data: &[u8], to: &mut Bounded) {
 }
 
 /// What drawing a page may take. The library follows parts within parts without an end, which would end the program.
-struct Room {
+struct Room<'a> {
     parts: usize,
     bytes: usize,
+    /// What the fonts that the page has used so far have in their maps, and their names. The library keeps one for
+    /// each name until the page is done.
+    fonts: usize,
+    used: HashSet<Vec<u8>>,
+    costs: &'a HashMap<ObjectId, usize>,
+    /// States that were put aside with `q`, and the bytes of the largest thing that one of them can hold. The library
+    /// copies it each time.
+    saved: usize,
+    held: usize,
 }
 
 const DEEPEST: usize = 20;
+/// Entries in the maps of all fonts of a page, states put aside at once, and bytes of their copies.
+const FONTS: usize = 4_000_000;
+const SAVED: usize = 1000;
+const COPIES: usize = 500_000_000;
 /// Bytes of drawing in one page. The library needs many times as much memory for them.
 const PAGE: usize = 30_000_000;
 
@@ -273,7 +300,7 @@ fn at<'a>(doc: &'a Document, from: &'a Dictionary, key: &[u8]) -> Option<&'a Obj
 }
 
 /// Whether the library can draw this page and be done with it.
-fn ends(doc: &Document, page: ObjectId) -> bool {
+fn ends(doc: &Document, page: ObjectId, costs: &HashMap<ObjectId, usize>) -> bool {
     let Ok(mut from) = doc.get_dictionary(page) else { return false };
     let mut above = vec![from];
     while let Some(parent) = at(doc, from, b"Parent").and_then(|p| p.as_dict().ok()) {
@@ -285,7 +312,7 @@ fn ends(doc: &Document, page: ObjectId) -> bool {
     }
     let none = Dictionary::new();
     let resources = above.iter().find_map(|d| at(doc, d, b"Resources")?.as_dict().ok()).unwrap_or(&none);
-    let mut room = Room { parts: 2000, bytes: PAGE };
+    let mut room = Room { parts: 2000, bytes: PAGE, fonts: 0, used: HashSet::new(), costs, saved: 0, held: 0 };
     // The page may name the same stream many times, so they are added up before the library does it.
     let mut content = Vec::new();
     for part in doc.get_page_contents(page) {
@@ -299,6 +326,18 @@ fn ends(doc: &Document, page: ObjectId) -> bool {
     part_ends(doc, &content, resources, DEEPEST, &mut room)
 }
 
+/// Roughly the bytes of a colour space or a mask, with the streams that it names.
+fn weigh(doc: &Document, object: &Object, deeper: usize) -> usize {
+    let Ok((_, object)) = doc.dereference(object) else { return 0 };
+    match object {
+        Object::Stream(s) => unpacked(s).len(),
+        // A colour space has no more than five parts.
+        Object::Array(a) if deeper > 0 => a.iter().take(8).map(|o| weigh(doc, o, deeper - 1)).sum(),
+        Object::Dictionary(d) => d.len() * 200,
+        _ => 0,
+    }
+}
+
 fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usize, room: &mut Room) -> bool {
     if deeper == 0 || room.parts == 0 || content.len() > room.bytes {
         return false;
@@ -307,14 +346,51 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
     room.bytes -= content.len();
     // The library fails on what is wrong here, but does not go on for ever.
     let Ok(content) = Content::decode(content) else { return true };
-    let parts = at(doc, resources, b"XObject").and_then(|x| x.as_dict().ok());
-    content.operations.iter().filter(|o| o.operator == "Do").all(|o| {
+    let within = |key: &[u8]| at(doc, resources, key).and_then(|x| x.as_dict().ok());
+    let [parts, faces, colours, states] = [b"XObject".as_slice(), b"Font", b"ColorSpace", b"ExtGState"].map(within);
+    let before = room.saved;
+    let mut weighed = HashSet::new();
+    for o in &content.operations {
         let name = o.operands.first().and_then(|n| n.as_name().ok());
-        let part = name.zip(parts).and_then(|(n, all)| at(doc, all, n)).and_then(|p| p.as_stream().ok());
-        let Some(part) = part else { return true };
-        let own = at(doc, &part.dict, b"Resources").and_then(|r| r.as_dict().ok()).unwrap_or(resources);
-        part_ends(doc, &unpacked(part), own, deeper - 1, room)
-    })
+        match o.operator.as_str() {
+            "Do" => {
+                let part = name.zip(parts).and_then(|(n, all)| at(doc, all, n)).and_then(|p| p.as_stream().ok());
+                let Some(part) = part else { continue };
+                let own = at(doc, &part.dict, b"Resources").and_then(|r| r.as_dict().ok()).unwrap_or(resources);
+                if !part_ends(doc, &unpacked(part), own, deeper - 1, room) {
+                    return false;
+                }
+            }
+            "Tf" => {
+                let font = name.zip(faces).and_then(|(n, all)| at(doc, all, n)).and_then(|f| f.as_dict().ok());
+                if let Some((name, font)) = name.zip(font) {
+                    if room.used.insert(name.to_vec()) {
+                        room.fonts = room.fonts.saturating_add(fonts::cost(doc, font, room.costs));
+                    }
+                }
+            }
+            "q" => room.saved += 1,
+            "Q" => room.saved = room.saved.saturating_sub(1).max(before),
+            "cs" | "CS" => {
+                if let Some((name, all)) = name.zip(colours).filter(|(n, _)| weighed.insert(n.to_vec())) {
+                    room.held = room.held.max(all.get(name).map_or(0, |c| weigh(doc, c, 3)));
+                }
+            }
+            "gs" => {
+                let state = name.zip(states).and_then(|(n, all)| at(doc, all, n)).and_then(|s| s.as_dict().ok());
+                let mask = state.and_then(|s| at(doc, s, b"SMask"));
+                room.held = room.held.max(mask.map_or(0, |m| weigh(doc, m, 0)));
+            }
+            "sc" | "SC" | "scn" | "SCN" => room.held = room.held.max(o.operands.len() * 8),
+            _ => continue,
+        }
+        if room.fonts > FONTS || room.saved > SAVED || room.saved.saturating_mul(room.held) > COPIES {
+            return false;
+        }
+    }
+    // What is still put aside is dropped with this part.
+    room.saved = before;
+    true
 }
 
 /// The text of these pages, each under a line with its number.
@@ -342,9 +418,11 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
                 part.set_content(Vec::new());
             }
         }
-        Ok::<_, String>(doc)
+        // The parsers of the library never see what the file has for its fonts.
+        let costs = fonts::rewrite(&mut doc)?;
+        Ok::<_, String>((doc, costs))
     };
-    let doc = careful(open).ok_or("This PDF can't be read.")??;
+    let (doc, costs) = careful(open).ok_or("This PDF can't be read.")??;
     let numbers = doc.get_pages();
     let count = numbers.len() as u32;
     let (first, last) = match pages {
@@ -359,8 +437,14 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
     }
     let (mut all, mut empty) = (String::new(), true);
     for n in first..=last.min(count) {
-        let mut page = String::new();
-        let done = careful(|| numbers.get(&n).is_some_and(|id| ends(&doc, *id)) && output_doc_page(&doc, &mut PlainTextOutput::new(&mut page), n).is_ok());
+        // A map can give a long text for each code, so what comes out has an end too.
+        let mut out = Bounded::default();
+        let done = careful(|| {
+            let to: &mut dyn Write = &mut out;
+            numbers.get(&n).is_some_and(|id| ends(&doc, *id, &costs))
+                && output_doc_page(&doc, &mut PlainTextOutput::new(to), n).is_ok()
+        });
+        let page = String::from_utf8_lossy(&out.bytes);
         all += &format!("[Page {n} of {count}]\n");
         // The library puts many empty lines between parts.
         let lines = page.lines().map(str::trim_end).filter(|l| !l.is_empty());
@@ -371,6 +455,9 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
         });
         if done != Some(true) {
             all += "[A part of this page could not be read.]\n";
+        }
+        if all.len() > STREAM {
+            break;
         }
     }
     if empty {

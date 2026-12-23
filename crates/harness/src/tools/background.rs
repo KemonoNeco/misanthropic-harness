@@ -255,7 +255,7 @@ impl Said {
     }
 
     /// Gives up on the streams, and returns what of them was held back, one after the other.
-    fn left(&mut self) -> Option<(Stream, String)> {
+    pub(super) fn left(&mut self) -> Option<(Stream, String)> {
         let out = self.out.left().map(|t| (Stream::Out, t));
         out.or_else(|| self.err.left().map(|t| (Stream::Err, t)))
     }
@@ -389,7 +389,8 @@ impl Tool for Monitor {
             jobs.start(id, what.clone(), async move {
                 let (mut lines, mut errors) = (Lines::default(), String::new());
                 let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{text}"));
-                let watch = watch(&mut process, &hidden, &mut lines, &mut errors, send);
+                let mut said = Said::by(&mut process, &hidden);
+                let watch = watch(&mut process, &mut said, &mut lines, &mut errors, send);
                 let end = match limit {
                     Some(ms) => tokio::time::timeout(Duration::from_millis(ms), watch)
                         .await
@@ -397,6 +398,13 @@ impl Tool for Monitor {
                     None => watch.await,
                 };
                 drop(process);
+                // At the time limit, what was held back for more has not come yet.
+                while let Some((from, text)) = said.left() {
+                    match from {
+                        Stream::Out => lines.add(&text),
+                        Stream::Err => keep_end(&mut errors, &text),
+                    }
+                }
                 lines.end_line();
                 let (last, errors) = (after("Its last lines", &lines.take()), after("The end of its error output", &errors));
                 notices.send(format!("Monitor {id} ({what}) {end}.{last}{errors}"));
@@ -410,13 +418,13 @@ impl Tool for Monitor {
 /// Sends lines until the command ends or prints far too much, and says which it was.
 async fn watch(
     process: &mut Process,
-    hidden: &Hidden,
+    said: &mut Said,
     lines: &mut Lines,
     errors: &mut String,
     send: impl Fn(String),
 ) -> String {
     let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
-    let (mut said, mut until) = (Said::by(process, hidden), None);
+    let mut until = None;
     let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
     let mut due = None;
     loop {

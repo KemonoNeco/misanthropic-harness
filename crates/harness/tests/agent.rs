@@ -524,6 +524,22 @@ async fn an_error_that_no_summary_helps_against_is_told_and_changes_nothing() {
     assert_eq!(s.model.sent.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn an_error_about_the_output_limit_is_not_taken_for_a_conversation_that_is_too_long() {
+    let answer = format!("PRECIOUS {}", "detail ".repeat(500));
+    for m in [
+        "max_tokens: 32000 > 8192, which is the maximum allowed number of output tokens for m",
+        "max_tokens is too large: 32000. This model supports at most 8192 completion tokens.",
+    ] {
+        let no = || Err(ModelError::new(ErrorKind::Rejected, m));
+        let mut s = set(vec![says(&answer), no(), no(), no()]);
+        s.agent.say("one", &mut |_| {}).await.unwrap();
+        assert_eq!(s.agent.say("two", &mut |_| {}).await.unwrap_err().message, m);
+        assert_eq!(s.model.sent.lock().unwrap().len(), 2, "{m}");
+        assert!(format!("{:?}", s.agent.messages()).contains("PRECIOUS"), "{m}");
+    }
+}
+
 /// A service rejects a message that is too long, and then every later request that still holds it.
 #[tokio::test]
 async fn a_message_that_was_not_answered_can_be_taken_back() {
@@ -601,6 +617,22 @@ async fn a_failed_summary_is_tried_again_once_the_conversation_has_grown() {
     assert_eq!(s.agent.say("go", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
     let asked: Vec<_> = s.model.sent.lock().unwrap().iter().map(|m| asks_for_summary(m)).collect();
     assert_eq!(asked, [false, true, false, false, true, false]);
+}
+
+#[tokio::test]
+async fn after_a_change_of_the_model_a_summary_that_is_due_is_not_put_off() {
+    let blip = || Err(ModelError::new(ErrorKind::Connection, "blip"));
+    let next = |input| used(says("a"), input);
+    let mut s = set(vec![next(9000), blip(), next(9100), blip(), next(9200)]);
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("first", &mut |_| {}).await.unwrap();
+    s.agent.say("second", &mut |_| {}).await.unwrap();
+    s.agent.set_model(s.model.clone());
+    s.agent.say("third", &mut |_| {}).await.unwrap();
+    let asked: Vec<_> = s.model.sent.lock().unwrap().iter().map(|m| asks_for_summary(m)).collect();
+    assert_eq!(asked, [false, true, false, true, false]);
+    // The new model has not failed yet, so no note takes the place of the conversation at its first failure.
+    assert!(!last(&s).contains("No summary could be made"), "{}", last(&s));
 }
 
 /// Services count the system prompt and the tools too, of which the harness knows nothing until then.
