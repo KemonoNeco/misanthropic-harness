@@ -245,6 +245,8 @@ The tools wait for git, not for what a hook leaves running
 stopped, and what was half made is removed (`a_worktree_that_git_takes_too_long_to_make_leaves_nothing_behind`). While a call
 that was left behind still makes or removes a worktree, a removal is refused instead of waiting
 (`a_worktree_that_is_still_being_made_is_said_to_be_so`).
+Unsaved work includes tracked files that git was told to overlook (`--skip-worktree`, `--assume-unchanged`), which are
+compared by their content (`changes_that_git_was_told_to_overlook_are_not_thrown_away_unasked`).
 
 **Every no says what was refused, why, and what to do instead**, since a bare one only makes a model try the same in another way
 (`every_no_says_why_and_what_to_do_instead`). A refused call has this as its result, as in Claude Code. If a safety check of the
