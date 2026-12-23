@@ -8,6 +8,9 @@ more. Before a tool runs, the call has to pass a rule check that is proven to fo
 - **It asks instead of refusing.** The rules are there for accidents and prompt injection. What is risky goes to the
   user, with the exact call.
 - **Tools that models know.** Names and arguments follow Claude Code's.
+- **Work that lasts.** Sessions are saved as they happen and go on after a crash. Long conversations are summed up without losing
+  exact details, and replies that break off are asked for again.
+- **Agents with a role.** Instructions, personality, tools and models for each agent lie in a [folder of its own](#agents).
 - **A base to build on.** New features are [plugins](docs/plugins.md): crates of their own that add tools,
   instructions and stricter rules, and can't loosen any.
 
@@ -66,6 +69,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+A few things that a program can set in its `Config`:
+
+| Field | What for |
+|---|---|
+| `store`, `resume` | `Store::open(folder)` saves sessions there, and lists, searches, branches and deletes them. `resume` goes on with one |
+| `agents`, `agent` | The folder with the user's agents, and which one this session is with |
+| `models` | Models that the settings of an agent can name |
+| `summaries`, `review`, `page_reader`, `judge` | Other models for side tasks, such as a local one |
+| `loops` | When to step in if the agent repeats itself |
+| `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
+
+For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
+hands the agent a message before its next step, keeps one for later, or stops it.
+
+Commands don't get variables that look like they hold a key. If one needs it, say so: `settings.pass_env_to("gh", "GH_TOKEN")`.
+
+### Agents
+
+Each agent has a folder in the one that `Config::agents` names. Every file may be missing:
+
+| File | What it holds |
+|---|---|
+| `IDENTITY.md` | Name and a line about it |
+| `SOUL.md` | Personality: tone, opinions, style |
+| `AGENTS.md` | Its role: tasks, way of working, when to ask |
+| `USER.md` | What you prefer |
+| `skills/` | Skills of its own |
+| `agent.toml` | `model`, `reviewer`, `summaries`, `page_reader`, `judge`, `tools`, `max_steps`, `max_output`, `compact_at` |
+
+The rules of the project come from its `AGENTS.md`, or else `CLAUDE.md`. No agent changes any of these files without asking you. Other
+agents can start one by its name, and then it gets its role but not its personality.
+
+## Features of the crate
 
 Features of the `misan-harness` crate, both off by default:
 

@@ -1301,6 +1301,19 @@ async fn a_long_command_is_checked_against_rules_for_reading_in_no_time() {
 }
 
 #[tokio::test]
+async fn a_long_command_is_checked_against_guarded_files_in_no_time() {
+    let mut r = Rig::with(|mut s| {
+        let project = s.project().to_path_buf();
+        s.guard_instructions(&project.join("AGENTS.md"));
+        s.guard(&project.join("hooks"));
+        s
+    });
+    let start = std::time::Instant::now();
+    question(&mut r, "Bash", &long_command()).await;
+    assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
+}
+
+#[tokio::test]
 async fn other_agents_go_on_while_a_command_is_checked() {
     let mut r = Rig::new();
     let (flag, seen) = (Arc::new(Mutex::new(false)), Arc::new(Mutex::new(false)));

@@ -1,7 +1,8 @@
 # Next phase: features to build
 
 Requirements for the harness, chosen by the developer on 2026-12-22 after a review of PenguinHarness and Hermes Agent.
-**Nothing here is built yet.** What the harness does today is in [COVERAGE.md](COVERAGE.md).
+**All that goes into the base was built on 2026-12-23**, and is marked so in the overview. The plugins and N19 are not built yet. What
+the harness does today is in [COVERAGE.md](COVERAGE.md).
 
 This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is, and it is unchanged.
 
@@ -29,28 +30,28 @@ How to read an entry:
 The last column says whether a feature goes into the base or becomes a plugin. The reasons, and what the base has to offer
 plugins for it, are under [Base and plugins](#base-and-plugins).
 
-| ID | Feature | Needs | Size | Place |
-|---|---|---|---|---|
-| N01 | Save, resume and manage sessions | | large | base |
-| N02 | Retry replies that break off | | small | base |
-| N03 | Safer compaction | N20 for a helper model | small | base |
-| N04 | Layered instructions, roles and personality | | medium | base |
-| N05 | Cut output is kept in a file | | small | base |
-| N06 | Steer an agent while it works | | small | base |
-| N07 | Slow commands move to the background | N05 | small | base |
-| N08 | Keys stay out of command environments | | small | base |
-| N09 | Hooks | | medium | split |
-| N10 | Goal mode | N12 | medium | plugin |
-| N11 | More dangerous commands recognised | | small | base |
-| N12 | Loop guard | | small | base |
-| N13 | Undo | | medium | plugin, normally on |
-| N14 | Scripts that call tools | | medium to large | plugin |
-| N15 | Searchable history | N01, N03 | medium | plugin |
-| N16 | Messages between sessions and agents | N01, N04, N06 | medium | split |
-| N17 | Goal checks | N10 | small | plugin, with N10 |
-| N18 | Errors shown after an edit | | small to medium | plugin |
-| N19 | Trap tests | | medium, outside the core | a program of its own |
-| N20 | Helper models for side tasks | | small | base |
+| ID | Feature | Needs | Size | Place | Built |
+|---|---|---|---|---|---|
+| N01 | Save, resume and manage sessions | | large | base | yes |
+| N02 | Retry replies that break off | | small | base | yes |
+| N03 | Safer compaction | N20 for a helper model | small | base | yes |
+| N04 | Layered instructions, roles and personality | | medium | base | yes |
+| N05 | Cut output is kept in a file | | small | base | yes |
+| N06 | Steer an agent while it works | | small | base | yes |
+| N07 | Slow commands move to the background | N05 | small | base | yes |
+| N08 | Keys stay out of command environments | | small | base | yes |
+| N09 | Hooks | | medium | split | base half |
+| N10 | Goal mode | N12 | medium | plugin | |
+| N11 | More dangerous commands recognised | | small | base | yes |
+| N12 | Loop guard | | small | base | yes |
+| N13 | Undo | | medium | plugin, normally on | |
+| N14 | Scripts that call tools | | medium to large | plugin | |
+| N15 | Searchable history | N01, N03 | medium | plugin | |
+| N16 | Messages between sessions and agents | N01, N04, N06 | medium | split | base half |
+| N17 | Goal checks | N10 | small | plugin, with N10 | |
+| N18 | Errors shown after an edit | | small to medium | plugin | |
+| N19 | Trap tests | | medium, outside the core | a program of its own | |
+| N20 | Helper models for side tasks | | small | base | yes |
 
 ## Base and plugins
 
@@ -69,7 +70,7 @@ Undo (N13) is a plugin that programs should turn on unless they have a reason no
 | N16 | Marking who sent a message, and refusals that hold across sessions | The tools for messages |
 
 **What the base has to offer plugins.** The hooks before a call, after it and at the end of a turn are there, and so are guarded
-calls by tools. These are missing:
+calls by tools. P1 and P2 are there too, since N01 and N03. The others are missing:
 
 | ID | Service | First needed by | Comes with |
 |---|---|---|---|
