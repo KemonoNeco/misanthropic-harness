@@ -539,6 +539,32 @@ impl Settings {
         (if asks.is_some() { Decision::Ask } else { Decision::Unset }, asks)
     }
 
+    /// Whether a word of a command leads to a file with keys, as a link does whatever its own name is.
+    pub fn links_to_credentials(&self, words: &[String], bases: &[PathBuf]) -> bool {
+        let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
+        let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
+        for word in words {
+            let text = if cfg!(windows) { word.replace('\\', "/") } else { word.clone() };
+            let below = plain_below(&text);
+            for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
+                // What is not in the folder is no link there.
+                if below.as_ref().is_some_and(|(first, _)| start.has_no(first)) {
+                    continue;
+                }
+                let cost = if i > 0 { ON_DISK } else { 0 };
+                // Too much to look through, so it can't be told.
+                if left < cost {
+                    return true;
+                }
+                left -= cost;
+                if self.leads(start.folder, &text, &mut folders).iter().any(|p| self.holds_credentials(Path::new(p))) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// The full path that a word of a command stands for if it is a path, with any `..` still in it. A relative word starts
     /// at `from`. The second part is another path that it can stand for on Windows.
     fn place(&self, from: &Path, text: &str) -> Option<(PathBuf, Option<PathBuf>)> {

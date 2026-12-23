@@ -528,6 +528,65 @@ async fn no_limit_is_sent_that_nobody_set() {
     }
 }
 
+/// Only a request to OpenAI itself gets what only it is known to take. A proxy stands in for it, which only a process of
+/// its own can have, since it is set for all of the process.
+#[tokio::test]
+async fn openai_is_asked_for_what_only_it_takes() {
+    const INSIDE: &str = "MISAN_TEST_THROUGH_PROXY";
+    let hi = [Message::User("hi".into())];
+    if std::env::var_os(INSIDE).is_some() {
+        for api in [Api::Responses, Api::ChatCompletions] {
+            ask(&Http::new(api, "http://api.openai.com/v1", "m"), &hi).await.0.unwrap();
+        }
+        return;
+    }
+    let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
+    let s = server(vec![(200, done.clone()), (200, CHAT_OK.into()), (200, done), (200, CHAT_OK.into())]).await;
+    let proxy = s.url.trim_end_matches("/v1").to_string();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "openai_is_asked_for_what_only_it_takes"]).env(INSIDE, "1");
+    child.env("http_proxy", &proxy).env("HTTP_PROXY", &proxy);
+    child.env_remove("no_proxy").env_remove("NO_PROXY").env_remove("REQUEST_METHOD");
+    let out = child.output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    for api in [Api::Responses, Api::ChatCompletions] {
+        ask(&Http::new(api, &s.url, "m"), &hi).await.0.unwrap();
+    }
+    let got = s.got.lock().unwrap();
+    assert!(got[0].0.starts_with("POST http://api.openai.com/v1/responses"), "{}", got[0].0);
+    assert_eq!(got[0].1["include"], json!(["reasoning.encrypted_content"]));
+    assert_eq!(got[1].1["max_completion_tokens"], 500);
+    assert!(got[1].1.get("max_tokens").is_none());
+    assert!(got[2].1.get("include").is_none());
+    assert_eq!(got[3].1["max_tokens"], 500);
+    assert!(got[3].1.get("max_completion_tokens").is_none());
+}
+
+/// An id without the reasoning it came with is rejected by OpenAI.
+#[tokio::test]
+async fn items_lose_their_ids_with_the_reasoning_that_is_left_out() {
+    let mut kept = call_items();
+    kept[0]["encrypted_content"] = json!("x");
+    let done = |items: Vec<Value>| events(&[json!({"type": "response.completed", "response": {"output": items}})]);
+    let s = server(vec![(200, done(call_items())), (200, done(kept)), (200, done(vec![])), (200, done(vec![]))]).await;
+    let m = Http::new(Api::Responses, &s.url, "m");
+    let hi = Message::User("hi".into());
+    let lost = ask(&m, std::slice::from_ref(&hi)).await.0.unwrap();
+    let whole = ask(&m, std::slice::from_ref(&hi)).await.0.unwrap();
+    for reply in [lost, whole] {
+        let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![] };
+        ask(&m, &[hi.clone(), Message::Assistant(reply), Message::Results(vec![result])]).await.0.unwrap();
+    }
+    let got = s.got.lock().unwrap();
+    let ids = |at: usize| {
+        let input = got[at].1["input"].as_array().unwrap();
+        input.iter().filter_map(|i| i["id"].as_str()).collect::<Vec<_>>()
+    };
+    assert_eq!(ids(2), [""; 0]);
+    assert_eq!(got[2].1["input"][2]["call_id"], "c1");
+    assert_eq!(ids(3), ["r1", "m1", "f1"]);
+}
+
 const CHAT_OK: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
 
 #[tokio::test]
@@ -996,6 +1055,34 @@ mod claude {
         }
         api.push_events(reply("x", "refusal"));
         assert!(matches!(ask(&m, &hi).await.unwrap().stop, Stop::Refused(_)));
+    }
+
+    /// Trying again with the same conversation would end the same way, so it is summed up first, but only once.
+    #[tokio::test]
+    async fn a_full_context_window_is_summed_up() {
+        use misan_harness::{agent::Ended, session, settings::Settings};
+        let dir = tempfile::tempdir().unwrap();
+        let api = MockHttpClient::new();
+        let full = "model_context_window_exceeded";
+        for (text, stop) in [("ok", "end_turn"), ("ha", full), ("SUMMARY", "end_turn"), ("done", "end_turn")] {
+            api.push_events(reply(text, stop));
+        }
+        for (text, stop) in [("ha", full), ("SUMMARY", "end_turn"), ("ha", full)] {
+            api.push_events(reply(text, stop));
+        }
+        let model = Arc::new(Claude::new(api.client(), "m"));
+        let settings = Settings::new(dir.path()).unwrap();
+        let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
+        config.skills.clear();
+        let mut agent = session::start(config).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        assert_eq!(agent.say("more", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+        let sent: Vec<_> = api.requests().iter().map(|r| r.json().to_string()).collect();
+        assert_eq!(sent.len(), 4);
+        assert!(sent[2].contains("Sum up this conversation") && sent[3].contains("SUMMARY"), "{sent:?}");
+        // Summing up does not help here.
+        assert_eq!(agent.say("again", &mut |_| {}).await.unwrap(), Ended::CutOff);
+        assert_eq!(api.requests().len(), 7);
     }
 
     #[tokio::test]

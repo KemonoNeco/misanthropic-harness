@@ -21,6 +21,9 @@ const TAIL_BYTES: usize = 2000;
 /// How long a task is called in lists and notices.
 const NAME_BYTES: usize = 100;
 
+/// How long output is still read after a command ended, while something it left running holds it open.
+const LEFT_OPEN: Duration = Duration::from_secs(5);
+
 const WATCH_MS: u64 = 300_000;
 /// Lines that a monitor prints within this time go into one notice.
 const TOGETHER: Duration = Duration::from_millis(200);
@@ -95,8 +98,8 @@ impl Background {
         jobs.start(id, what.clone(), async move {
             let _folder = folder;
             let mut log = Log { file: Some(file), size: 0, tail: String::new(), lost: String::new() };
-            let mut said = Said::by(&mut process);
-            while let Some((_, text)) = said.next().await {
+            let (mut said, mut until) = (Said::by(&mut process), None);
+            while let Some((_, text)) = said.next_of(&mut process, &mut until).await {
                 log.add(text).await;
             }
             let end = end(&mut process).await;
@@ -181,6 +184,19 @@ struct Said {
 impl Said {
     fn by(process: &mut Process) -> Said {
         Said { out: Text::from(process.0.stdout().take()), err: Text::from(process.0.stderr().take()) }
+    }
+
+    /// Like `next`, but also `None` some time after the command ended, since what it left running may never let go of
+    /// the streams. `until` keeps that time from one call to the next.
+    async fn next_of(&mut self, process: &mut Process, until: &mut Option<Instant>) -> Option<(Stream, String)> {
+        loop {
+            let at = *until;
+            tokio::select! {
+                said = self.next() => return said,
+                _ = exit(process.0.as_mut()), if at.is_none() => *until = Some(Instant::now() + LEFT_OPEN),
+                () = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => return None,
+            }
+        }
     }
 
     /// `None` when nothing holds either stream any more. Nothing is lost when this is dropped while it waits.
@@ -321,12 +337,12 @@ impl Tool for Monitor {
 /// Sends lines until the command ends or prints far too much, and says which it was.
 async fn watch(process: &mut Process, lines: &mut Lines, errors: &mut String, send: impl Fn(String)) -> String {
     let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
-    let mut said = Said::by(process);
+    let (mut said, mut until) = (Said::by(process), None);
     let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
     let mut due = None;
     loop {
         let next = async {
-            match said.next().await {
+            match said.next_of(process, &mut until).await {
                 Some(s) => Ok(s),
                 None => Err(end(process).await),
             }

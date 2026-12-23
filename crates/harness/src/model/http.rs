@@ -85,6 +85,21 @@ impl Http {
             Api::ChatCompletions => chat::body(&self.model, r),
         };
         if let Value::Object(b) = &mut body {
+            // Only OpenAI itself is known to take these. Others may reject what they don't know.
+            if Url::parse(&self.url).is_ok_and(|u| u.host_str() == Some("api.openai.com")) {
+                match self.api {
+                    // Without it, the reasoning comes back in a form that can't be sent again.
+                    Api::Responses => {
+                        b.insert("include".into(), json!(["reasoning.encrypted_content"]));
+                    }
+                    // Its reasoning models reject the older name.
+                    Api::ChatCompletions => {
+                        if let Some(most) = b.remove("max_tokens") {
+                            b.insert("max_completion_tokens".into(), most);
+                        }
+                    }
+                }
+            }
             b.extend(self.extra.clone());
         }
         body
@@ -363,9 +378,17 @@ mod responses {
                     .filter(|_| r.calls.iter().all(|c| c.input.is_object() && safe(&c.name) == c.name))
                 {
                     // The service keeps nothing, so reasoning is only of use to it when it sent the content along.
-                    Some(items) => input.extend(
-                        items.iter().filter(|i| i["type"] != "reasoning" || i["encrypted_content"].is_string()).cloned(),
-                    ),
+                    Some(items) => {
+                        let lost = |i: &Value| i["type"] == "reasoning" && !i["encrypted_content"].is_string();
+                        // OpenAI rejects the id of an item whose reasoning is missing.
+                        let bare = items.iter().any(lost);
+                        input.extend(items.iter().filter(|i| !lost(i)).cloned().map(|mut i| {
+                            if bare && (i["type"] == "message" || i["type"] == "function_call") {
+                                i.as_object_mut().expect("it has a type").remove("id");
+                            }
+                            i
+                        }));
+                    }
                     None => {
                         if !r.text.is_empty() {
                             input.push(json!({"role": "assistant", "content": r.text}));
@@ -601,7 +624,7 @@ mod chat {
                 model: model.into(),
                 value: json!({self.field: self.reasoning}),
             });
-            Some(Reply { text: self.text, calls, stop, usage: self.usage, first: None, native })
+            Some(Reply { text: self.text, calls, stop, usage: self.usage, native, ..Reply::default() })
         }
     }
 }

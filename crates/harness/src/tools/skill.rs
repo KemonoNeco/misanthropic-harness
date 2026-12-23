@@ -83,6 +83,11 @@ fn front(text: &str) -> (HashMap<&str, String>, &str) {
     (HashMap::new(), text)
 }
 
+/// Such skills are only for the user to start.
+fn user_only(front: &HashMap<&str, String>) -> bool {
+    front.get("disable-model-invocation").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+}
+
 fn is_name(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_alphanumeric() || "-_.:".contains(c))
 }
@@ -120,8 +125,7 @@ fn find(folders: &[PathBuf], settings: &Settings) -> BTreeMap<String, Found> {
             let file = display(&place.join(FILE));
             let Some(text) = start_of(&file, settings) else { continue };
             let (mut front, _) = front(&text);
-            // Such skills are only for the user to start.
-            let hidden = front.get("disable-model-invocation").is_some_and(|v| !v.eq_ignore_ascii_case("false"));
+            let hidden = user_only(&front);
             let of_folder = place.file_name().unwrap_or_default().to_string_lossy().into_owned();
             let name = front.remove("name").filter(|n| is_name(n)).unwrap_or(of_folder);
             if is_name(&name) {
@@ -220,7 +224,11 @@ impl Tool for Skill {
                     (String::from_utf8_lossy(&bytes).into_owned(), place)
                 }
             };
-            let (_, body) = front(&whole);
+            let (front, body) = front(&whole);
+            // The list may have been made without reading this far, or at all.
+            if user_only(&front) {
+                return Output::error("This skill is only for the user to start.");
+            }
             let short = cut(body, TEXT_BYTES);
             let mut text = place + short;
             if more || short.len() < body.len() {

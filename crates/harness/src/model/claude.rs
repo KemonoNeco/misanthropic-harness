@@ -219,6 +219,7 @@ impl Model for Claude {
                 // Anything else, known or new, may have left a call unfinished.
                 _ => Stop::MaxTokens,
             };
+            let full = matches!(m.stop_reason, Some(StopReason::ModelContextWindowExceeded));
             let count = |n: Option<i64>| n.unwrap_or(0).max(0) as u64;
             let cached = count(m.usage.cache_read_input_tokens);
             let usage = Usage {
@@ -234,7 +235,7 @@ impl Model for Claude {
             }
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT, model: self.model.clone(), value });
-            Ok(Reply { text, calls, stop, usage, first, native })
+            Ok(Reply { text, calls, stop, usage, first, native, full })
         })
     }
 }

@@ -15,20 +15,90 @@ pub fn files(text: &str) -> Vec<String> {
     let text = homes(text);
     let mut found = Vec::new();
     for words in simple(&text) {
-        let enters = words.iter().any(|w| matches!(program(w).to_lowercase().as_str(), "ssh" | "scp" | "sftp"));
+        let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
+        let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
         for (i, word) in words.iter().enumerate() {
             // `$env:TEMP/a` in PowerShell is a place here. Its `$` is gone by now.
-            let away = word.find(':').is_some_and(|at| {
+            let away = remote && word.find(':').is_some_and(|at| {
                 at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
             });
             if !away && !(i > 0 && uses(&words[i - 1])) {
-                found.extend(parts(word));
+                found.extend(names(word, remote));
+                found.extend(uploaded(word).filter(|_| curl).into_iter().flat_map(|f| names(f, remote)));
             }
         }
     }
     found.extend(spaced(&text));
+    if cfg!(windows) {
+        let also: Vec<_> = found.iter().filter_map(|f| without_dots(f)).collect();
+        found.extend(also);
+    }
     unique(found)
+}
+
+/// Programs that read `host:path` as a place on another computer.
+const REMOTE: &[&str] = &["ssh", "scp", "sftp", "rsync"];
+
+/// The names in a word, also those around a `:`, as in `-Path:a` or `a:/b`, unless it could be a place on another
+/// computer. An address is no file, except one of `file://`.
+fn names(word: &str, remote: bool) -> Vec<String> {
+    let mut all = Vec::new();
+    for part in parts(word) {
+        if part.contains("://") {
+            all.extend(part.strip_prefix("file://").map(String::from));
+            continue;
+        }
+        if !remote {
+            let mut from = 0;
+            for (at, _) in part.match_indices(':') {
+                let before = &part[from..at];
+                // The colon of a drive, and of `$env:TEMP`.
+                let drive = before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic();
+                if !drive && !before.eq_ignore_ascii_case("env") {
+                    all.push(before.to_string());
+                    from = at + 1;
+                }
+            }
+            if from > 0 {
+                all.push(part[from..].to_string());
+            }
+        }
+        all.push(part);
+    }
+    all.retain(|n| !n.is_empty());
+    all
+}
+
+/// The file in curl's `-T<file>`, also behind other short options.
+fn uploaded(word: &str) -> Option<&str> {
+    let letters = word.strip_prefix('-')?.trim_start_matches(|c| "sSfikvGI".contains(c));
+    letters.strip_prefix('T').filter(|f| !f.is_empty())
+}
+
+/// The path as Windows opens it, which drops dots and spaces at the end of each name. `None` if nothing changes.
+fn without_dots(path: &str) -> Option<String> {
+    let trim = |name: &'_ str| -> String {
+        let short = name.trim_end_matches(['.', ' ']);
+        // `.` and `..` are folders of their own.
+        if name.chars().all(|c| c == '.') { name.into() } else { short.into() }
+    };
+    let all: String = path.split_inclusive(['/', '\\']).map(|p| {
+        let name = p.trim_end_matches(['/', '\\']);
+        trim(name) + &p[name.len()..]
+    }).collect();
+    (all != path).then_some(all)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_drops_dots_and_spaces_at_the_end_of_names() {
+        let same = |p: &str, q: Option<&str>| assert_eq!(super::without_dots(p).as_deref(), q, "{p}");
+        same("secret.txt.", Some("secret.txt"));
+        same(r"a. \id_rsa .", Some(r"a\id_rsa"));
+        same("../a/./.env", None);
+    }
 }
 
 /// Those that a rule for reading should hold for. A word that could be anything, such as `build`, only counts where the
@@ -239,10 +309,18 @@ const TAKE_SCRIPTS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell"
 fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
     for escape in ['\\', '`'] {
         for command in tokens(text, escape) {
-            found.extend(command.iter().filter(|t| t.file).flat_map(|t| parts(&t.text)));
+            found.extend(command.iter().filter(|t| t.file).flat_map(|t| names(&t.text, false)));
             let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
             let Some(at) = starts(&words).checked_sub(1) else { continue };
             let name = program(&words[at]).to_lowercase();
+            let remote = REMOTE.contains(&name.as_str());
+            for later in behind_options(&words) {
+                let name = program(&words[later]).to_lowercase();
+                if TAKE_FILES.contains(&name.as_str()) {
+                    let all = arguments(&name, &words[later + 1..]);
+                    found.extend(all.flat_map(|w| names(w, REMOTE.contains(&name.as_str()))));
+                }
+            }
             if depth < 4 {
                 let runs = |w: &String| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str());
                 let scripts = words[..=at].iter().any(runs);
@@ -256,12 +334,15 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
             }
             // `bash name` runs that file, and `curl -T name` sends it.
             if at > 0 && TAKE_SCRIPTS.contains(&program(&words[at - 1]).to_lowercase().as_str()) {
-                found.extend(parts(&words[at]));
+                found.extend(names(&words[at], false));
             }
             let sent = words.windows(2).filter(|w| matches!(w[0].as_str(), "-T" | "--upload-file"));
-            found.extend(sent.flat_map(|w| parts(&w[1])));
+            found.extend(sent.flat_map(|w| names(&w[1], false)));
+            if words.iter().any(|w| program(w) == "curl") {
+                found.extend(words.iter().filter_map(|w| uploaded(w)).flat_map(|f| names(f, false)));
+            }
             if TAKE_FILES.contains(&name.as_str()) {
-                found.extend(arguments(&name, &words[at + 1..]).flat_map(parts));
+                found.extend(arguments(&name, &words[at + 1..]).flat_map(|w| names(w, remote)));
             }
         }
     }
@@ -284,7 +365,7 @@ fn arguments<'a>(name: &str, words: &'a [String]) -> impl Iterator<Item = &'a st
         if w.starts_with('-') {
             let names = ["-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-type"];
             named = is_find && names.contains(&w.as_str());
-            let (option, value) = w.split_once('=')?;
+            let (option, value) = w.split_once(['=', ':'])?;
             let picks = ["--exclude", "--include", "--ignore", "--glob", "--color"].iter().any(|o| option.starts_with(o));
             return (!picks).then_some(value);
         }
@@ -355,6 +436,7 @@ fn starts(words: &[String]) -> usize {
     const BEFORE: &[&str] = &[
         "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "xargs", "nice", "timeout", "stdbuf", "bash",
         "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "start", "eval", "then", "do", "else", "!", "if", "while",
+        "setsid", "until", "elif",
     ];
     let before = |(i, w): (usize, &String)| {
         let option = i > 0 && (w.starts_with(['-', '/']) || w.starts_with(|c: char| c.is_ascii_digit()));
@@ -364,13 +446,26 @@ fn starts(words: &[String]) -> usize {
     words.len().min(words.iter().enumerate().take_while(|w| before(*w)).count() + 1)
 }
 
+/// Where else the program may be, after a program such as `sudo -u root`: whether an option takes the next word as its
+/// value is not known here. This is only for rules that stop or ask, where too much does no harm.
+fn behind_options(words: &[String]) -> std::ops::Range<usize> {
+    const WITH_VALUES: &[&str] = &["sudo", "doas", "env", "nice", "timeout", "stdbuf", "xargs", "time", "exec"];
+    // Options are few, and a long command has thousands of words.
+    const MOST: usize = 16;
+    let from = starts(words);
+    let wrapper = words[..from].iter().position(|w| WITH_VALUES.contains(&program(w).to_lowercase().as_str()));
+    let options = wrapper.is_some_and(|at| words[at..from].iter().any(|w| w.starts_with('-')));
+    from..if options { words.len().min(from + MOST) } else { from }
+}
+
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
 /// quotes, no folder before the program, and nothing before it such as `X=1` or `sudo`.
 pub fn plain(text: &str) -> Vec<String> {
     let from = |words: &[String], i: usize| {
         std::iter::once(program(&words[i])).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
     };
-    simple(text).iter().flat_map(|words| (0..starts(words)).map(|i| from(words, i))).collect()
+    let all = |words: &Vec<String>| (0..starts(words)).chain(behind_options(words)).map(|i| from(words, i)).collect::<Vec<_>>();
+    simple(text).iter().flat_map(all).collect()
 }
 
 /// The name of a program without its folder and without the ending that Windows lets people leave out.
@@ -404,12 +499,42 @@ fn commits(rest: &[String]) -> bool {
     matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am") && !words.any(never)
 }
 
+/// The text without its comments.
+fn uncommented(text: &str) -> String {
+    let (mut all, mut quote, mut comment) = (String::with_capacity(text.len()), None, false);
+    let (mut escaped, mut begins) = (false, true);
+    for c in text.chars() {
+        if comment && c != '\n' {
+            continue;
+        }
+        comment = false;
+        if std::mem::take(&mut escaped) {
+        } else if matches!(c, '\\' | '`') && quote != Some('\'') {
+            escaped = true;
+        } else if quote.is_some() {
+            quote = quote.filter(|q| *q != c);
+        } else if matches!(c, '\'' | '"') {
+            quote = Some(c);
+        } else if c == '#' && begins {
+            comment = true;
+            continue;
+        }
+        begins = quote.is_none() && (c.is_whitespace() || matches!(c, ';' | '|' | '&' | '('));
+        all.push(c);
+    }
+    all
+}
+
 pub fn of_command(text: &str) -> Vec<XEffect> {
     let mut found = Vec::new();
+    let commit = |words: &Vec<String>| {
+        (0..starts(words)).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..]))
+    };
+    // A `-h` in a comment is not one that git sees.
+    if commands(text).iter().any(commit) || commands(&uncommented(text)).iter().any(commit) {
+        found.push(XEffect::GitCommit);
+    }
     for words in commands(text) {
-        if (0..starts(&words)).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
-            found.push(XEffect::GitCommit);
-        }
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
         for (i, word) in words.iter().enumerate() {
             of_program(program(word), &words[i + 1..], &mut found);
@@ -561,12 +686,17 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
             if has("push") {
                 found.push(GitPush);
             }
-            let skips = has("--no-verify") || (has("commit") && has("-n"));
+            // `-nm x` is `-n -m x`. After a letter that takes a value, the rest of the word is that value.
+            let short_n = |w: &String| {
+                let letters = w.strip_prefix('-').filter(|l| !l.starts_with('-'));
+                letters.is_some_and(|l| l.chars().take_while(|c| !"mfctu".contains(*c)).any(|c| c == 'n'))
+            };
+            let skips = has("--no-verify") || rest.iter().skip_while(|w| *w != "commit").any(short_n);
             if skips || rest.iter().any(|r| r.starts_with("core.hookspath")) {
                 found.push(SkipGitHooks);
             }
             let drops = has("checkout") || has("restore") || has("clean") || has("stash");
-            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && has("-d")) {
+            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && (has("-d") || has("--delete"))) {
                 found.push(DestructiveEdit);
             }
             // With a name and a value it writes a setting for all projects.

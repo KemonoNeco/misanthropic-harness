@@ -978,3 +978,41 @@ async fn showing_the_matches_of_a_long_block_is_quick() {
     assert!(out.contains("Stopped at the limit"));
     assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
 }
+
+#[tokio::test]
+async fn grep_counts_every_match_in_a_line() {
+    let mut r = Rig::new();
+    r.put("a.txt", "aaa\r\nb\nxa\n");
+    for multiline in [false, true] {
+        let count = json!({"pattern": "a", "output_mode": "count", "multiline": multiline});
+        assert_eq!(r.call("Grep", count).await.unwrap().text, "a.txt:4\n", "{multiline}");
+    }
+}
+
+#[tokio::test]
+async fn edit_does_not_make_a_file_larger_than_can_be_read() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", &"a".repeat(10_000));
+    r.read("a.txt").await;
+    let edit = json!({"file_path": p, "old_string": "a", "new_string": "b".repeat(10_000), "replace_all": true});
+    let out = r.call("Edit", edit).await.unwrap();
+    assert!(out.error && out.text.contains("larger than"), "{}", out.text);
+    assert_eq!(r.text("a.txt").len(), 10_000);
+}
+
+/// Another agent may write between the moment a call is allowed and the moment it runs.
+#[tokio::test]
+async fn write_keeps_what_was_written_after_the_call_was_allowed() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "old");
+    r.read("a.txt").await;
+    let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == "Write").unwrap();
+    let input = json!({"file_path": p, "content": "mine"});
+    let call = misan_harness::model::ToolCall { id: "w".into(), name: "Write".into(), input };
+    let cleared = r.guard.clear(tool, &call, 9).await.unwrap();
+    r.put("a.txt", "theirs");
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(out.error, "{}", out.text);
+    assert_eq!(r.text("a.txt"), "theirs");
+}
