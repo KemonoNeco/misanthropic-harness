@@ -20,6 +20,40 @@ struct Link {
     lines: usize,
     space: bool,
     fresh: bool,
+    due: Vec<&'static str>,
+}
+
+/// An open element of MathML whose parts would run together.
+struct Parts {
+    name: &'static str,
+    /// What stands before the second part, the third and so on.
+    marks: &'static [&'static str],
+    /// The parts so far, and how deep inside the last one.
+    count: usize,
+    depth: usize,
+    /// Whether the last part is in parentheses.
+    grouped: bool,
+}
+
+/// How many of them inside each other are looked at.
+const PARTS: usize = 32;
+
+/// Adds a mark that is due. Few can stand before one text, so that a page of nothing but tags costs little.
+fn owe(due: &mut Vec<&'static str>, mark: &'static str) {
+    if due.len() < 8 {
+        due.push(mark);
+    }
+}
+
+fn parts(name: &str) -> Option<Parts> {
+    let (name, marks): (_, &[_]) = match name {
+        "mfrac" => ("mfrac", &["/"]),
+        "msup" => ("msup", &["^"]),
+        "msub" => ("msub", &["_"]),
+        "msubsup" => ("msubsup", &["_", "^"]),
+        _ => return None,
+    };
+    Some(Parts { name, marks, count: 0, depth: 0, grouped: false })
 }
 
 #[derive(Default)]
@@ -37,6 +71,11 @@ struct Writer {
     space: bool,
     /// Right after a marker such as `- `, where neither is wanted.
     fresh: bool,
+    /// Marks that are written before the next text, so that an empty element leaves none.
+    due: Vec<&'static str>,
+    /// How deep inside struck-out text.
+    struck: usize,
+    parts: Vec<Parts>,
     link: Option<Link>,
     /// The open lists, with the next number if they have numbers.
     lists: Vec<Option<u32>>,
@@ -130,6 +169,59 @@ impl Writer {
             }
         }
         (self.lines, self.space, self.fresh) = (0, false, false);
+        for mark in self.due.drain(..) {
+            // Raised or lowered text only needs a mark where it would read as part of what comes before.
+            let apart = self.out.is_empty() || self.out.ends_with(char::is_whitespace);
+            if !(apart && matches!(mark, "^" | "_")) {
+                self.out.push_str(mark);
+            }
+        }
+    }
+
+    /// Takes back a mark that is still due, and says whether there was one.
+    fn unmark(&mut self, mark: &str) -> bool {
+        let found = self.due.iter().rposition(|m| *m == mark);
+        found.map(|at| self.due.remove(at)).is_some()
+    }
+
+    /// Before an element of MathML, which may be the next part of the one around it.
+    fn part(&mut self, name: &str, complete: bool) {
+        // These never have an end.
+        let complete = complete || matches!(name, "br" | "img" | "wbr" | "input" | "hr");
+        if let Some(p) = self.parts.last_mut() {
+            if p.depth == 0 {
+                p.count += 1;
+                if let Some(mark) = p.count.checked_sub(2).and_then(|i| p.marks.get(i)) {
+                    // Spaces between the parts mean nothing.
+                    self.space = false;
+                    owe(&mut self.due, mark);
+                }
+                if name == "mrow" && !complete {
+                    p.grouped = true;
+                    owe(&mut self.due, "(");
+                }
+            }
+            p.depth += usize::from(!complete);
+        }
+        if let Some(p) = parts(name).filter(|_| !complete && self.parts.len() < PARTS) {
+            self.parts.push(p);
+        }
+    }
+
+    fn end_part(&mut self, name: &str) {
+        if name == "math" {
+            self.parts.clear();
+        }
+        // Also ends what was never closed inside it.
+        if let Some(at) = self.parts.iter().rposition(|p| p.name == name) {
+            self.parts.truncate(at);
+        }
+        let Some(p) = self.parts.last_mut().filter(|p| p.depth > 0) else { return };
+        p.depth -= 1;
+        if p.depth == 0 && std::mem::take(&mut p.grouped) && !self.unmark("(") {
+            self.out.push(')');
+            self.fresh = false;
+        }
     }
 
     fn mark(&mut self, marker: &str) {
@@ -160,6 +252,7 @@ impl Writer {
         if self.out[l.text..].chars().all(|c| c.is_whitespace() || c == '|') {
             self.out.truncate(l.start);
             (self.lines, self.space, self.fresh) = (l.lines.max(self.lines), l.space || self.space, l.fresh);
+            self.due = l.due;
         } else {
             self.out.push_str(&format!("]({})", l.href));
             self.fresh = false;
@@ -175,6 +268,9 @@ impl Writer {
         let name = String::from_utf8_lossy(&tag.name);
         let get = |k: &str| tag.attributes.get(k.as_bytes()).map(|v| String::from_utf8_lossy(v).into_owned());
         self.gap(block(&name));
+        if self.drawing > 0 && !self.pre {
+            self.part(&name, self.complete(tag));
+        }
         match &*name {
             "script" | "style" | "iframe" | "noembed" | "noframes" | "title" if self.complete(tag) => {}
             "script" | "style" | "iframe" | "noembed" | "noframes" => self.skip = true,
@@ -228,10 +324,23 @@ impl Writer {
             "pre" if !self.pre => {
                 self.end_link();
                 self.gap(2);
+                // A mark before the block must not stand on the line that opens it.
+                if !self.due.is_empty() {
+                    self.lead();
+                    self.out.push('\n');
+                }
                 self.mark("```\n");
                 self.pre = true;
             }
             "code" if !self.pre => self.mark("`"),
+            "sup" if !self.pre && !self.complete(tag) => owe(&mut self.due, "^"),
+            "sub" if !self.pre && !self.complete(tag) => owe(&mut self.due, "_"),
+            "s" | "strike" | "del" if !self.pre && !self.complete(tag) => {
+                if self.struck == 0 {
+                    owe(&mut self.due, "~~");
+                }
+                self.struck += 1;
+            }
             "img" if !self.pre => {
                 if let Some(alt) = get("alt").filter(|a| !a.trim().is_empty()) {
                     self.text(&format!("[image: {}]", alt.trim()));
@@ -245,9 +354,10 @@ impl Writer {
                 let known = |u: &Url| matches!(u.scheme(), "http" | "https" | "mailto");
                 if let Some(to) = to.filter(|u| known(u) && u.as_str().len() <= HREF_BYTES) {
                     let (start, lines, space, fresh) = (self.out.len(), self.lines, self.space, self.fresh);
+                    let due = self.due.clone();
                     self.mark("[");
                     let text = self.out.len();
-                    self.link = Some(Link { href: to.into(), start, text, lines, space, fresh });
+                    self.link = Some(Link { href: to.into(), start, text, lines, space, fresh, due });
                 }
             }
             _ => {}
@@ -257,7 +367,27 @@ impl Writer {
     fn close(&mut self, name: &str) {
         self.skip = false;
         self.in_title = false;
+        if self.drawing > 0 && !self.pre {
+            self.end_part(name);
+        }
         match name {
+            "sup" => {
+                self.unmark("^");
+            }
+            "sub" => {
+                self.unmark("_");
+            }
+            "s" | "strike" | "del" if self.struck > 0 => {
+                self.struck -= 1;
+                if self.struck == 0 && !self.unmark("~~") {
+                    // After a block of code, on a line of its own.
+                    if self.out.ends_with("```") {
+                        self.lead();
+                    }
+                    self.out.push_str("~~");
+                    self.fresh = false;
+                }
+            }
             "svg" | "math" => self.drawing = self.drawing.saturating_sub(1),
             "a" => self.end_link(),
             "ul" | "ol" => {

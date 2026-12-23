@@ -222,6 +222,40 @@ async fn table_rows_stay_apart_when_cells_are_empty() {
     assert!(text.contains(" | 2023\nCost | 5\n | 7\nSum | \n | 12\n\n | b\n"), "{text}");
 }
 
+/// Without a mark, 10 to the power of 6 would read as 106.
+#[tokio::test]
+async fn raised_lowered_struck_and_divided_text_is_marked() {
+    for (page, want) in [
+        ("10<sup>6</sup> cells, 2<sup>10</sup> bytes, 10<sup>-6</sup>, x<sub>1</sub>2", "10^6 cells, 2^10 bytes, 10^-6, x_12"),
+        ("on the 1<sup>st</sup>", "on the 1^st"),
+        ("<p>price <s>10</s> <del>20</del><ins>30</ins> <del><s>old</s> text</del></p>", "price ~~10~~ ~~20~~30 ~~old text~~"),
+        ("<math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>", "1/2"),
+        ("<math>\n<mfrac>\n  <mrow><mi>a</mi><mo>+</mo><mn>1</mn></mrow>\n  <mn>2</mn>\n</mfrac>\n</math>", "(a+1)/2"),
+        ("<math><mfrac><mfrac><mn>1</mn><mn>2</mn></mfrac><mn>3</mn></mfrac><mo>+</mo><mn>4</mn></math>", "1/2/3+4"),
+        ("<math><msup><mn>10</mn><mn>6</mn></msup><msub><mi>x</mi><mn>1</mn></msub></math>", "10^6x_1"),
+        ("<math><msubsup><mi>x</mi><mi>i</mi><mn>2</mn></msubsup></math>", "x_i^2"),
+        // Footnotes stay readable, also as links.
+        ("seen<sup><a href='#n1'>[1]</a></sup> and<sup><a href='/n'>[2]</a></sup>",
+         "seen^[1] and^[[2]](https://a.test/n)"),
+        // Nothing is marked where nothing is glued together or there is nothing to mark.
+        ("a <sup>note</sup><ul><li><sub>small</sub></li></ul>", "a note\n\n- small"),
+        ("a<sup></sup>b<sub> </sub>c<s></s> <del> </del>d", "ab c d"),
+        // A link with nothing but marks is still empty.
+        ("x<a href='/e'><sup> </sup><s></s></a>y<sup><a href='/e'></a></sup>z", "x yz"),
+        // A tag that is never closed marks what follows it once.
+        ("2<sup>8 is<p>more</p>", "2^8 is\n\nmore"),
+        ("<pre>10<sup>6</sup> <del>x</del></pre>", "```\n106 x\n```"),
+        ("<del><pre>x = 1</pre></del>", "~~\n```\nx = 1\n```\n\n~~"),
+    ] {
+        let all = seen(html(page)).await;
+        let text = all.split_once('\n').and_then(|(_, t)| t.split_once("\n</page-")).unwrap().0;
+        // The addresses of links are those of the page.
+        let host = text.split("](http://").nth(1).and_then(|s| s.split('/').next());
+        let text = host.map_or(text.into(), |h| text.replace(&format!("http://{h}"), "https://a.test"));
+        assert_eq!(text, want, "{page}");
+    }
+}
+
 #[tokio::test]
 async fn links_keep_their_text_and_lead_where_the_page_says() {
     let text = seen(html(
