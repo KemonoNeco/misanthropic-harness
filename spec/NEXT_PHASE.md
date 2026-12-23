@@ -26,8 +26,8 @@ How to read an entry:
 
 ## Overview
 
-**Proposed:** the last column says whether a feature goes into the base or becomes a plugin ([plugins.md](../docs/plugins.md)),
-and what the plugin seam lacks for it today.
+The last column says whether a feature goes into the base or becomes a plugin. The reasons, and what the base has to offer
+plugins for it, are under [Base and plugins](#base-and-plugins).
 
 | ID | Feature | Needs | Size | Place |
 |---|---|---|---|---|
@@ -39,18 +39,49 @@ and what the plugin seam lacks for it today.
 | N06 | Steer an agent while it works | | small | base |
 | N07 | Slow commands move to the background | N05 | small | base |
 | N08 | Keys stay out of command environments | | small | base |
-| N09 | Hooks | | medium | plugin; needs a seam for messages of the user |
+| N09 | Hooks | | medium | split |
 | N10 | Goal mode | N12 | medium | plugin |
 | N11 | More dangerous commands recognised | | small | base |
-| N12 | Loop guard | | small | plugin |
-| N13 | Undo | | medium | plugin |
+| N12 | Loop guard | | small | base |
+| N13 | Undo | | medium | plugin, normally on |
 | N14 | Scripts that call tools | | medium to large | plugin |
-| N15 | Searchable history | N01, N03 | medium | plugin, on N01 |
-| N16 | Messages between sessions and agents | N01, N04, N06 | medium | plugin, on N01 and N06 |
-| N17 | Goal checks | N10 | small | part of the N10 plugin |
+| N15 | Searchable history | N01, N03 | medium | plugin |
+| N16 | Messages between sessions and agents | N01, N04, N06 | medium | split |
+| N17 | Goal checks | N10 | small | plugin, with N10 |
 | N18 | Errors shown after an edit | | small to medium | plugin |
 | N19 | Trap tests | | medium, outside the core | a program of its own |
-| N20 | Helper models for side tasks | | small | base, with the ready reviewer as a plugin |
+| N20 | Helper models for side tasks | | small | base |
+
+## Base and plugins
+
+Agreed with the developer on 2026-12-22. How plugins work is in [plugins.md](../docs/plugins.md).
+
+A feature belongs in the **base** if every session needs it, if other features depend on it, or if it affects what the guard can
+trust. Everything else is a **plugin**. The base never depends on a plugin.
+
+Undo (N13) is a plugin that programs should turn on unless they have a reason not to. The base can't do that itself.
+
+**Split features**
+
+| ID | In the base | In the plugin |
+|---|---|---|
+| N09 | A hook for messages by the user, and the protection of the hook settings from the agent | Running the user's programs |
+| N16 | Marking who sent a message, and refusals that hold across sessions | The tools for messages |
+
+**What the base has to offer plugins.** The hooks before a call, after it and at the end of a turn are there, and so are guarded
+calls by tools. These are missing:
+
+| ID | Service | First needed by | Comes with |
+|---|---|---|---|
+| P1 | A plugin's state is saved with the session. It is data, and never counts as an approval (R3) | N10 | N01 |
+| P2 | A plugin's text comes through compaction whole, within a limit | N10 | N03 |
+| P3 | Tokens used, with those of sub-agents, scripts and helper models | N10 | N10 |
+| P4 | Guarded calls from the hook at the end of a turn | N17 | N17 |
+| P5 | The session's language servers | N18 | N18 |
+| P6 | The saved history, to search | N15 | N15 |
+
+P1 and P2 are part of the features they come with, since adding P1 later would change the saved format. The others are built
+together with the first plugin that uses them. None of them can allow a call (R1).
 
 ## Sessions and context
 
@@ -60,7 +91,7 @@ and what the plugin seam lacks for it today.
 
 **Must**
 - Save each complete message, call, result, summary and refusal as it happens, with everything needed to go on: call ids, the
-  service's own form of a reply, loaded tools, the instruction layers in force (N04), and the state of a goal (N10).
+  service's own form of a reply, loaded tools, the instruction layers in force (N04), and the state of plugins (P1), such as a goal (N10).
 - Resume after a normal end, a crash or a power cut. A call without a result gets one that says it was interrupted. It is
   never run again by itself.
 - Restore the guard under R3. Store refused calls themselves and not only their numbers, so that a later version still
@@ -110,7 +141,7 @@ edit; opening the list with 10,000 saved sessions stays quick.
 - Ask for a summary with fixed sections: request, decisions and limits, progress, errors and fixes, files, next steps. It
   says that earlier approvals don't carry over.
 - Add a list of exact ids, paths, addresses, hashes and error texts, collected by the program and not by the model.
-- Keep the user's words apart from the model's, as today. The task list and an active goal come through whole.
+- Keep the user's words apart from the model's, as today. The task list and the texts of plugins (P2), such as an active goal, come through whole.
 - Shorten old tool results before the summary, and leave the full ones in the saved session (N15).
 
 **Proposed:** compact at the smaller of 256,000 tokens and the window less an eighth, where that eighth is at least 8,192 and at most 32,768.
@@ -374,6 +405,9 @@ The agent can suggest checks, but not add, change or remove them. It can still c
 
 ### N12. Loop guard
 
+**Place:** in the base and on by default, as a module that uses the hook after a call like a plugin does. The core loop needs no
+code of its own for it. A program can change the limits or turn it off.
+
 **Asked:** "copy this" (loop guard: notice when the model repeats the same call or cycle, warn it, then stop)
 
 **Must**
@@ -449,11 +483,12 @@ session goes on.
 
 ## Order of work
 
-1. **Base:** N19 as a first small set, to measure the rest; N01; N02; N03; N20.
-2. **Safety and small gains:** N08, N11, N12, N05, N07, N18.
-3. **Agents:** N04, N06, N15, N16.
-4. **Working alone:** N09, N13, N10, N17.
-5. **N14** last, since every call in a script has to pass the guard, and it gains from N05 and N15.
+1. **Loop guard:** N12. It needs nothing new.
+2. **Base:** N19 as a first small set, to measure the rest; N01 with P1; N02; N03 with P2; N20.
+3. **Safety and small gains:** N08, N11, N05, N07, then N18 with P5 as the first real plugin.
+4. **Agents:** N04, N06, N15 with P6, N16.
+5. **Working alone:** N09, N13, N10 with P3, N17 with P4.
+6. **N14** last, since it gains from N05 and N15.
 
 ## What this means for the proven rules
 
