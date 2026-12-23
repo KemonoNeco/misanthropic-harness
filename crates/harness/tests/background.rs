@@ -429,6 +429,19 @@ fn runs(line: &str) -> bool {
     String::from_utf8_lossy(&all.stdout).lines().any(|l| l.trim_end() == line)
 }
 
+/// What a command leaves running may hold its output open for good.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_background_command_ends_though_it_left_something_running() {
+    let mut s = allowed().await;
+    s.start("Bash", "sleep 600 & echo started").await;
+    let n = s.news().await;
+    assert!(n.contains("ended with exit code 0") && n.contains("started"), "{n}");
+    s.monitor("sleep 600 & echo seen", json!({"persistent": true})).await;
+    let n = s.news_until("exit code 0").await;
+    assert!(n.contains("seen"), "{n}");
+}
+
 /// The lines of the output file that a text names.
 fn lines_of_the_file_in(text: &str) -> Vec<u32> {
     let file = text.split_whitespace().find(|w| w.contains(".txt")).unwrap().trim_end_matches('.');

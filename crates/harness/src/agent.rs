@@ -851,6 +851,14 @@ impl Agent {
                 }
                 self.ask(None, heard).await?
             }
+            // Room is made and it is asked once more. A reply that is full again ends the turn as cut off.
+            Ok(r) if r.full => {
+                if self.sum_up(Some(true)).await {
+                    self.ask(None, heard).await?
+                } else {
+                    r
+                }
+            }
             r => r?,
         };
         let stop = std::mem::take(&mut reply.stop);

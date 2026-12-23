@@ -75,6 +75,9 @@ pub struct Reply {
     /// How long until the first part of the reply arrived.
     pub first: Option<Duration>,
     pub native: Option<Native>,
+    /// It stopped with `MaxTokens` since the model can't hold more of this conversation.
+    #[serde(default)]
+    pub full: bool,
 }
 
 #[derive(Clone, Copy)]

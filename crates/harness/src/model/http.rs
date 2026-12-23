@@ -102,6 +102,25 @@ impl Http {
             Api::ChatCompletions => chat::body(&self.model, r),
         };
         if let Value::Object(b) = &mut body {
+            // Only OpenAI itself is known to take these. Others may reject what they don't know.
+            if Url::parse(&self.url).is_ok_and(|u| u.host_str() == Some("api.openai.com")) {
+                match self.api {
+                    // Without it, the reasoning comes back in a form that can't be sent again.
+                    // Models that don't reason reject it.
+                    Api::Responses if reasons(&self.model) => {
+                        b.insert("include".into(), json!(["reasoning.encrypted_content"]));
+                    }
+                    Api::Responses => {}
+                    // Its reasoning models reject the older name.
+                    Api::ChatCompletions => {
+                        let own = b.remove("max_tokens");
+                        // It rejects both names together, and the one that the program set counts.
+                        if let Some(most) = own.filter(|_| !self.extra.contains_key("max_tokens")) {
+                            b.insert("max_completion_tokens".into(), most);
+                        }
+                    }
+                }
+            }
             b.extend(self.extra.clone());
         }
         body
@@ -347,6 +366,12 @@ fn stop_for(calls: &[ToolCall]) -> Stop {
     if calls.is_empty() { Stop::Done } else { Stop::Tools }
 }
 
+/// Whether a model of OpenAI is one that reasons, such as `o3` or `gpt-5`.
+fn reasons(model: &str) -> bool {
+    let o = model.strip_prefix('o').is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    o || (model.starts_with("gpt-5") && !model.contains("chat"))
+}
+
 mod responses {
     use super::*;
 
@@ -375,9 +400,17 @@ mod responses {
                     .filter(|_| r.calls.iter().all(|c| c.input.is_object() && safe(&c.name) == c.name))
                 {
                     // The service keeps nothing, so reasoning is only of use to it when it sent the content along.
-                    Some(items) => input.extend(
-                        items.iter().filter(|i| i["type"] != "reasoning" || i["encrypted_content"].is_string()).cloned(),
-                    ),
+                    Some(items) => {
+                        let lost = |i: &Value| i["type"] == "reasoning" && !i["encrypted_content"].is_string();
+                        // OpenAI rejects the id of an item whose reasoning is missing.
+                        let bare = items.iter().any(lost);
+                        input.extend(items.iter().filter(|i| !lost(i)).cloned().map(|mut i| {
+                            if bare && (i["type"] == "message" || i["type"] == "function_call") {
+                                i.as_object_mut().expect("it has a type").remove("id");
+                            }
+                            i
+                        }));
+                    }
                     None => {
                         if !r.text.is_empty() {
                             input.push(json!({"role": "assistant", "content": r.text}));
@@ -613,7 +646,7 @@ mod chat {
                 model: model.into(),
                 value: json!({self.field: self.reasoning}),
             });
-            Some(Reply { text: self.text, calls, stop, usage: self.usage, first: None, native })
+            Some(Reply { text: self.text, calls, stop, usage: self.usage, native, ..Reply::default() })
         }
     }
 }

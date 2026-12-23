@@ -453,11 +453,20 @@ impl Lines<'_> {
         }
     }
 
-    /// Shows each match in these lines on its own.
-    fn parts(&mut self, first: u64, bytes: &[u8]) {
+    /// Shows each match in these lines on its own, without the first `skip` and at most `most` of the others.
+    fn parts(&mut self, first: u64, bytes: &[u8], mut skip: usize, mut most: usize) {
         // The number of the line at `seen`. Counting from the start for each match would take for ever in a long block.
         let (re, mut number, mut seen) = (self.re, first, 0);
         let _ = re.find_iter(bytes, |m| {
+            if skip > 0 {
+                skip -= 1;
+                return true;
+            }
+            if most == 0 {
+                self.full = true;
+                return false;
+            }
+            most -= 1;
             if !m.is_empty() {
                 number += bytes[seen..m.start()].iter().filter(|b| **b == b'\n').count() as u64;
                 seen = m.start();
@@ -470,7 +479,19 @@ impl Lines<'_> {
     /// How many matches the searcher handed over. With multiline, those on neighbouring lines come as one block.
     fn count(&self, searcher: &Searcher, m: &SinkMatch) -> usize {
         if !searcher.multi_line() {
-            return 1;
+            // Pages of content are counted in lines.
+            // With `-o`, each match is shown on a line of its own.
+            if self.mode != Mode::Count && !self.only {
+                return 1;
+            }
+            // It hands over one line, which may hold several.
+            let line = m.bytes().strip_suffix(b"\n").unwrap_or(m.bytes());
+            let mut n = 0;
+            let found = self.re.find_iter(line.strip_suffix(b"\r").unwrap_or(line), |_| {
+                n += 1;
+                true
+            });
+            return found.map_or(1, |()| n.max(1));
         }
         let (block, mut n) = (m.bytes_range_in_buffer(), 0);
         let found = self.re.find_iter_at(m.buffer(), block.start, |found| {
@@ -500,8 +521,9 @@ impl Sink for Lines<'_> {
                 *self.skip -= found;
                 self.held.clear();
             } else {
-                // A block is not split: it is shown whole if any of it belongs to this page.
-                *self.skip = 0;
+                // A block is not split: it is shown whole if any of it belongs to this page. Matches that are shown alone
+                // are, unless they come as a block.
+                let skip = std::mem::take(self.skip);
                 self.shown = true;
                 let first = m.line_number().unwrap_or(0);
                 for (n, bytes) in std::mem::take(&mut self.held) {
@@ -510,7 +532,11 @@ impl Sink for Lines<'_> {
                     }
                 }
                 match self.only {
-                    true => self.parts(first, m.bytes()),
+                    true if searcher.multi_line() => self.parts(first, m.bytes(), 0, usize::MAX),
+                    true => {
+                        let most = (self.room - self.hits).saturating_sub(skip);
+                        self.parts(first, m.bytes(), skip, most);
+                    }
                     false => self.line(':', m.line_number(), m.bytes()),
                 }
             }

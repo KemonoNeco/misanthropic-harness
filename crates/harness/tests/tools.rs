@@ -797,6 +797,23 @@ async fn a_pdf_that_draws_itself_does_not_end_the_program() {
     assert!(out.contains("could not be read"), "{out}");
 }
 
+#[tokio::test]
+async fn a_large_picture_does_not_hide_the_text_of_its_page() {
+    let mut r = Rig::new();
+    let text = String::from_utf8(pdf(1)).unwrap();
+    let data = " ".repeat(31_000_000);
+    let image = format!("<</Type/XObject/Subtype/Image/Width 1/Height 1/Length {}>>stream\n{data}\nendstream", data.len());
+    let own = text.replace("/Resources<<", "/Resources<</XObject<</I 9 0 R>>").replace("BT /F1", "/I Do BT /F1");
+    let old = own.find("<</Length ").unwrap();
+    let len = own[own.find("stream\n").unwrap() + 7..own.find("\nendstream").unwrap()].len();
+    let end = old + own[old..].find(">>").unwrap();
+    let own = format!("{}<</Length {len}{}", &own[..old], &own[end..]);
+    let own = own.replacen("xref\n0 6\n", &format!("9 0 obj\n{image}\nendobj\nxref\n0 6\n"), 1);
+    std::fs::write(r.root.join("a.pdf"), rebuilt(&own)).unwrap();
+    let out = r.call("Read", json!({"file_path": "a.pdf"})).await.unwrap().text;
+    assert!(out.contains("Words of page 1.") && !out.contains("could not be read"), "{out}");
+}
+
 /// The same PDF with a right table of where its objects are.
 fn rebuilt(text: &str) -> String {
     let body = &text[..text.rfind("xref\n0 ").unwrap()];
@@ -977,4 +994,56 @@ async fn showing_the_matches_of_a_long_block_is_quick() {
     assert!(out.starts_with("a.txt:1:ab\na.txt:1:cd\na.txt:2:ab\n"), "{}", &out[..200]);
     assert!(out.contains("Stopped at the limit"));
     assert!(start.elapsed() < std::time::Duration::from_secs(3), "{:?}", start.elapsed());
+}
+
+#[tokio::test]
+async fn grep_counts_every_match_in_a_line() {
+    let mut r = Rig::new();
+    r.put("a.txt", "aaa\r\nb\nxa\n");
+    for multiline in [false, true] {
+        let count = json!({"pattern": "a", "output_mode": "count", "multiline": multiline});
+        assert_eq!(r.call("Grep", count).await.unwrap().text, "a.txt:4\n", "{multiline}");
+    }
+    // Pages of content are of lines, so they don't repeat any.
+    let second = json!({"pattern": "a", "output_mode": "content", "head_limit": 1, "offset": 1});
+    let out = r.call("Grep", second).await.unwrap().text;
+    assert!(out.contains("a.txt:3:xa") && !out.contains("aaa"), "{out}");
+    // With only the matches shown, they are what is counted.
+    let one = json!({"pattern": "a", "output_mode": "content", "-o": true, "head_limit": 2, "offset": 3});
+    let out = r.call("Grep", one).await.unwrap().text;
+    assert!(out.contains("a.txt:3:a") && !out.contains("a.txt:1:"), "{out}");
+    // A page can begin and end within a line.
+    for (offset, lines) in [(0, 2), (2, 1)] {
+        let page = json!({"pattern": "a", "output_mode": "content", "-o": true, "head_limit": 2, "offset": offset});
+        let out = r.call("Grep", page).await.unwrap().text;
+        assert_eq!(out.matches("a.txt:1:a").count(), lines, "{offset}: {out}");
+    }
+}
+
+#[tokio::test]
+async fn edit_does_not_make_a_file_larger_than_can_be_read() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", &"a".repeat(10_000));
+    r.read("a.txt").await;
+    let edit = json!({"file_path": p, "old_string": "a", "new_string": "b".repeat(10_000), "replace_all": true});
+    let out = r.call("Edit", edit).await.unwrap();
+    assert!(out.error && out.text.contains("larger than"), "{}", out.text);
+    assert_eq!(r.text("a.txt").len(), 10_000);
+}
+
+/// Another agent may write between the moment a call is allowed and the moment it runs.
+#[tokio::test]
+async fn write_keeps_what_was_written_after_the_call_was_allowed() {
+    let mut r = Rig::new();
+    let p = r.put("a.txt", "old");
+    r.read("a.txt").await;
+    let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == "Write").unwrap();
+    let input = json!({"file_path": p, "content": "mine"});
+    let call = misan_harness::model::ToolCall { id: "w".into(), name: "Write".into(), input };
+    let cleared = r.guard.clear(tool, &call, 9).await.unwrap();
+    r.put("a.txt", "theirs");
+    let out = cleared.run().await;
+    let out = r.guard.finished(out);
+    assert!(out.error, "{}", out.text);
+    assert_eq!(r.text("a.txt"), "theirs");
 }

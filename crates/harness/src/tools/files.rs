@@ -7,6 +7,7 @@ use serde_json::json;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek as _, Write as _};
+use std::sync::MutexGuard;
 
 const LINES: usize = 2000;
 const LINE_BYTES: usize = 2000;
@@ -16,6 +17,12 @@ const LARGE_BYTES: usize = 500_000;
 
 /// Larger files are for other tools. Text of this size is far more than a model can hold.
 const LARGEST: u64 = 64 * 1024 * 1024;
+
+/// Held from reading a file to writing it, so that two agents can't both change the same old text and lose one change.
+pub(super) fn changing() -> MutexGuard<'static, ()> {
+    static CHANGING: Mutex<()> = Mutex::new(());
+    CHANGING.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The mark that some programs on Windows put before UTF-8 text.
 const MARK: char = '\u{feff}';
@@ -313,6 +320,11 @@ impl Tool for Write {
         blocking(move || {
             let Ok(a) = args::<WriteArgs>("Write", job.input()) else { return Output::error("Wrong arguments.") };
             let path = &job.paths()[0];
+            let _held = changing();
+            // Another agent may have written since this one was allowed to.
+            if path.is_file() && job.seen() != bytes(path).ok().flatten().map(|b| stamp(&b)) {
+                return Output::error("The file changed just now, so nothing was written. Read it again first.");
+            }
             saved(path, &a.content, format!("Wrote {}.", display(path)))
         })
     }
@@ -369,6 +381,7 @@ impl Tool for Edit {
         blocking(move || {
             let Ok(a) = args::<EditArgs>("Edit", job.input()) else { return Output::error("Wrong arguments.") };
             let path = &job.paths()[0];
+            let _held = changing();
             let text = match load(path) {
                 Ok(t) => t,
                 Err(e) => return Output::error(e),
@@ -400,6 +413,10 @@ impl Tool for Edit {
                 1 if !a.replace_all && text.find(&old) != text.rfind(&old) => Output::error(
                     "old_string has more than one match, which overlap. Add surrounding text to pick one.",
                 ),
+                // Many matches and a long new_string could need more memory than there is.
+                n if (text.len() - n * old.len()).saturating_add(n.saturating_mul(new.len())) as u64 > LARGEST => {
+                    Output::error(format!("Nothing was replaced: the file would be larger than {} MB.", LARGEST >> 20))
+                }
                 n => saved(path, &text.replace(&old, &new), format!("Replaced {n} in {}.", display(path))),
             }
         })

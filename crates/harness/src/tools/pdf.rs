@@ -334,6 +334,14 @@ pub fn text(bytes: &[u8], pages: Option<&str>) -> Result<String, String> {
         if packing.encrypted && !streams.all(|s| packing.fits(&s.content, packing.layers, &mut all)) {
             return Err("This PDF is not read, since it would unpack to too much.".into());
         }
+        // The library reads through a picture as if it were drawing, and a large one would use up the room of its page.
+        for part in doc.objects.values_mut().filter_map(|o| o.as_stream_mut().ok()) {
+            if part.dict.get(b"Subtype").and_then(Object::as_name).is_ok_and(|n| n == b"Image") {
+                part.dict.remove(b"Filter");
+                part.dict.remove(b"DecodeParms");
+                part.set_content(Vec::new());
+            }
+        }
         Ok::<_, String>(doc)
     };
     let doc = careful(open).ok_or("This PDF can't be read.")??;

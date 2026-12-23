@@ -179,7 +179,11 @@ impl Writer {
             "script" | "style" | "iframe" | "noembed" | "noframes" | "title" if self.complete(tag) => {}
             "script" | "style" | "iframe" | "noembed" | "noframes" => self.skip = true,
             "svg" | "math" if !tag.self_closing => self.drawing += 1,
-            "base" if self.base.is_none() => self.base = get("href").and_then(|h| base.join(&h).ok()),
+            "base" if self.base.is_none() => {
+                // Every link is put together with it, so a long one would cost much for each.
+                let to = get("href").and_then(|h| base.join(&h).ok());
+                self.base = to.filter(|u| u.as_str().len() <= HREF_BYTES);
+            }
             // Pictures in a page can have titles too.
             "title" if self.title.is_empty() && self.drawing == 0 => self.in_title = true,
             "title" => self.skip = true,
@@ -236,7 +240,8 @@ impl Writer {
             "a" if !self.pre => {
                 self.end_link();
                 let from = self.base.as_ref().unwrap_or(base);
-                let to = get("href").filter(|h| !h.trim().starts_with('#')).and_then(|h| from.join(&h).ok());
+                let href = get("href").filter(|h| h.len() <= HREF_BYTES && !h.trim().starts_with('#'));
+                let to = href.and_then(|h| from.join(&h).ok());
                 let known = |u: &Url| matches!(u.scheme(), "http" | "https" | "mailto");
                 if let Some(to) = to.filter(|u| known(u) && u.as_str().len() <= HREF_BYTES) {
                     let (start, lines, space, fresh) = (self.out.len(), self.lines, self.space, self.fresh);
@@ -274,5 +279,16 @@ impl Writer {
             _ => {}
         }
         self.gap(block(name));
+    }
+}
+
+#[cfg(test)]
+mod long_addresses {
+    #[test]
+    fn a_long_base_is_not_joined_to_every_link() {
+        let url = url::Url::parse("https://a.test/").unwrap();
+        let page = format!("<base href=\"/{}/\">{}", "a".repeat(100_000), "<a href=x>y</a>".repeat(3));
+        let text = super::text(&page, &url, false, usize::MAX).0;
+        assert!(text.contains("(https://a.test/x)"), "{text}");
     }
 }

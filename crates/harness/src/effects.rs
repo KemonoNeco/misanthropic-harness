@@ -15,20 +15,92 @@ pub fn files(text: &str) -> Vec<String> {
     let text = homes(text);
     let mut found = Vec::new();
     for words in simple(&text) {
-        let enters = words.iter().any(|w| matches!(program(w).to_lowercase().as_str(), "ssh" | "scp" | "sftp"));
+        let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
+        let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
         for (i, word) in words.iter().enumerate() {
             // `$env:TEMP/a` in PowerShell is a place here. Its `$` is gone by now.
-            let away = word.find(':').is_some_and(|at| {
+            let away = remote && word.find(':').is_some_and(|at| {
                 at > 1 && !word[..at].contains(['=', '/', '\\']) && !word[..at].eq_ignore_ascii_case("env")
             });
             if !away && !(i > 0 && uses(&words[i - 1])) {
-                found.extend(parts(word));
+                found.extend(names(word, remote));
+                found.extend(uploaded(word).filter(|_| curl).into_iter().flat_map(|f| names(f, remote)));
             }
         }
     }
     found.extend(spaced(&text));
+    if cfg!(windows) {
+        let also: Vec<_> = found.iter().filter_map(|f| without_dots(f)).collect();
+        found.extend(also);
+    }
     unique(found)
+}
+
+/// Programs that read `host:path` as a place on another computer.
+const REMOTE: &[&str] = &["ssh", "scp", "sftp", "rsync"];
+
+/// The names in a word, also those around a `:`, as in `-Path:a` or `a:/b`, unless it could be a place on another
+/// computer. An address is no file, except one of `file://`.
+fn names(word: &str, remote: bool) -> Vec<String> {
+    let mut all = Vec::new();
+    for part in parts(word) {
+        if part.contains("://") {
+            let is_file = part.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("file://"));
+            all.extend(is_file.then(|| part[7..].to_string()));
+            continue;
+        }
+        if !remote {
+            let mut from = 0;
+            for (at, _) in part.match_indices(':') {
+                let before = &part[from..at];
+                // The colon of a drive, and of `$env:TEMP`.
+                let drive = before.len() == 1 && before.as_bytes()[0].is_ascii_alphabetic();
+                if !drive && !before.eq_ignore_ascii_case("env") {
+                    all.push(before.to_string());
+                    from = at + 1;
+                }
+            }
+            if from > 0 {
+                all.push(part[from..].to_string());
+            }
+        }
+        all.push(part);
+    }
+    all.retain(|n| !n.is_empty());
+    all
+}
+
+/// The file in curl's `-T<file>`, also behind other short options.
+fn uploaded(word: &str) -> Option<&str> {
+    // All that take no value.
+    let letters = word.strip_prefix('-')?.trim_start_matches(|c| "012346aBfgGiIjJklLMnNOpqRsSvVZ#:".contains(c));
+    letters.strip_prefix('T').filter(|f| !f.is_empty())
+}
+
+/// The path as Windows opens it, which drops dots and spaces at the end of each name. `None` if nothing changes.
+fn without_dots(path: &str) -> Option<String> {
+    let trim = |name: &'_ str| -> String {
+        let short = name.trim_end_matches(['.', ' ']);
+        // `.` and `..` are folders of their own.
+        if name.chars().all(|c| c == '.') { name.into() } else { short.into() }
+    };
+    let all: String = path.split_inclusive(['/', '\\']).map(|p| {
+        let name = p.trim_end_matches(['/', '\\']);
+        trim(name) + &p[name.len()..]
+    }).collect();
+    (all != path).then_some(all)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn windows_drops_dots_and_spaces_at_the_end_of_names() {
+        let same = |p: &str, q: Option<&str>| assert_eq!(super::without_dots(p).as_deref(), q, "{p}");
+        same("secret.txt.", Some("secret.txt"));
+        same(r"a. \id_rsa .", Some(r"a\id_rsa"));
+        same("../a/./.env", None);
+    }
 }
 
 /// Those that a rule for reading should hold for. A word that could be anything, such as `build`, only counts where the
@@ -214,7 +286,8 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
             found.extend(rest.iter().find(|w| !option(w)).cloned().or(home));
         }
         if depth < 4 {
-            let scripts = words[..=at].iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
+            let before = &words[..behind_options(&words).end.max(at + 1)];
+            let scripts = before.iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
             for (i, w) in words.iter().enumerate().filter(|(_, w)| w.contains(char::is_whitespace)) {
                 // What is only text for its program, such as a message, may still hold commands after a `;` or `$(`. A
                 // here-document ends with a line break, and each of its lines may be one.
@@ -276,6 +349,9 @@ struct Token {
     text: String,
     /// It stands after `<` or `>`.
     file: bool,
+    /// The part of the text in which this shell runs `$(` and backticks. Not what is in single quotes or escaped, or in a
+    /// here-document whose name is quoted.
+    live: String,
 }
 
 /// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
@@ -283,22 +359,33 @@ struct Token {
 fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
     let (mut all, mut words, mut word): (Vec<Vec<Token>>, Vec<Token>, Option<Token>) = Default::default();
     let mut chars = text.char_indices().peekable();
-    // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line.
-    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<String>) = Default::default();
+    // What a quote began with, whether a file comes next, and the ends of here-documents that begin on the next line,
+    // each with whether it is quoted.
+    let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool)>) = Default::default();
     while let Some((at, c)) = chars.next() {
-        let start = |file: &mut bool| Token { text: String::new(), file: std::mem::take(file) };
+        let start = |file: &mut bool| Token { file: std::mem::take(file), ..Token::default() };
         if c == escape && quote != Some('\'') {
             match chars.next() {
                 // The line goes on.
                 Some((_, '\n')) | None => {}
                 Some((_, '\r')) => _ = chars.next_if(|(_, c)| *c == '\n'),
-                Some((_, c)) => word.get_or_insert_with(|| start(&mut file)).text.push(c),
+                Some((_, c)) => {
+                    let w = word.get_or_insert_with(|| start(&mut file));
+                    w.text.push(c);
+                    // In double quotes, Bash runs nothing for these. A shell that gets the text does.
+                    if !(escape == '\\' && quote == Some('"') && matches!(c, '`' | '$')) {
+                        w.live.push(c);
+                    }
+                }
             }
         } else if quote.is_some() {
             if quote == Some(c) {
                 quote = None;
             } else if let Some(w) = &mut word {
                 w.text.push(c);
+                if quote == Some('"') {
+                    w.live.push(c);
+                }
             }
         } else if matches!(c, '\'' | '"') {
             quote = Some(c);
@@ -307,22 +394,28 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
             while chars.next_if(|(_, c)| *c != '\n').is_some() {}
         } else if c.is_whitespace() && c != '\n' {
             words.extend(word.take());
+        } else if c == '<' && text[at..].starts_with("<<<") {
+            // The word after it is what the command reads, not a file, and no here-document begins.
+            words.extend(word.take());
+            chars.next();
+            chars.next();
         } else if matches!(c, '<' | '>') {
             words.extend(word.take());
-            let here = c == '<' && text[at..].starts_with("<<") && !text[at..].starts_with("<<<");
+            let here = c == '<' && text[at..].starts_with("<<");
             if here {
                 chars.next();
                 chars.next_if(|(_, c)| *c == '-');
                 let rest = chars.peek().map_or("", |(i, _)| &text[*i..]).trim_start_matches([' ', '\t']);
                 let name = rest.split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')')).next();
-                heres.extend(name.map(|n| n.replace(['\'', '"', '\\'], "")).filter(|n| !n.is_empty()));
+                let bare = |n: &str| (n.replace(['\'', '"', '\\'], ""), n.contains(['\'', '"', '\\']));
+                heres.extend(name.map(bare).filter(|(n, _)| !n.is_empty()));
             }
             file = !here;
         } else if ends(c) && c != '$' {
             words.extend(word.take());
             file = false;
             if c == '\n' {
-                for name in std::mem::take(&mut heres) {
+                for (name, literal) in std::mem::take(&mut heres) {
                     let from = chars.peek().map_or(text.len(), |(i, _)| *i);
                     let mut to = from;
                     for line in text[from..].split_inclusive('\n') {
@@ -331,7 +424,8 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                             break;
                         }
                     }
-                    words.push(Token { text: text[from..to].into(), file: false });
+                    let live = if literal { "" } else { &text[from..to] };
+                    words.push(Token { text: text[from..to].into(), file: false, live: live.into() });
                     while chars.next_if(|(i, _)| *i < to).is_some() {}
                 }
             }
@@ -339,7 +433,9 @@ fn tokens(text: &str, escape: char) -> Vec<Vec<Token>> {
                 all.push(std::mem::take(&mut words));
             }
         } else {
-            word.get_or_insert_with(|| start(&mut file)).text.push(c);
+            let w = word.get_or_insert_with(|| start(&mut file));
+            w.text.push(c);
+            w.live.push(c);
         }
     }
     words.extend(word);
@@ -378,19 +474,35 @@ const TAKE_FILES: &[&str] = &[
     "sls", "type",
 ];
 /// Programs that take another command as text.
-const TAKE_SCRIPTS: &[&str] = &["bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs"];
+const TAKE_SCRIPTS: &[&str] = &[
+    "bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs", "iex",
+    "invoke-expression",
+];
+
+/// Whether a program takes a command as one text. `xargs` takes it as separate words.
+fn takes_text(program: &str) -> bool {
+    program != "xargs" && TAKE_SCRIPTS.contains(&program)
+}
 
 /// Finds the plain words that name files, also in scripts within the text.
 fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
     for escape in ['\\', '`'] {
         for command in tokens(text, escape) {
-            found.extend(command.iter().filter(|t| t.file).flat_map(|t| parts(&t.text)));
+            found.extend(command.iter().filter(|t| t.file).flat_map(|t| names(&t.text, false)));
             let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
             let Some(at) = starts(&words).checked_sub(1) else { continue };
             let name = program(&words[at]).to_lowercase();
+            let remote = REMOTE.contains(&name.as_str());
+            for later in behind_options(&words) {
+                let name = program(&words[later]).to_lowercase();
+                if TAKE_FILES.contains(&name.as_str()) {
+                    let all = arguments(&name, &words[later + 1..]);
+                    found.extend(all.flat_map(|w| names(w, REMOTE.contains(&name.as_str()))));
+                }
+            }
             if depth < 4 {
                 let runs = |w: &String| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str());
-                let scripts = words[..=at].iter().any(runs);
+                let scripts = words[..behind_options(&words).end.max(at + 1)].iter().any(runs);
                 for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
                     match w.split_once("$(") {
                         _ if scripts => plain_files(w, depth + 1, found),
@@ -401,12 +513,15 @@ fn plain_files(text: &str, depth: u32, found: &mut Vec<String>) {
             }
             // `bash name` runs that file, and `curl -T name` sends it.
             if at > 0 && TAKE_SCRIPTS.contains(&program(&words[at - 1]).to_lowercase().as_str()) {
-                found.extend(parts(&words[at]));
+                found.extend(names(&words[at], false));
             }
             let sent = words.windows(2).filter(|w| matches!(w[0].as_str(), "-T" | "--upload-file"));
-            found.extend(sent.flat_map(|w| parts(&w[1])));
+            found.extend(sent.flat_map(|w| names(&w[1], false)));
+            if words.iter().any(|w| program(w) == "curl") {
+                found.extend(words.iter().filter_map(|w| uploaded(w)).flat_map(|f| names(f, false)));
+            }
             if TAKE_FILES.contains(&name.as_str()) {
-                found.extend(arguments(&name, &words[at + 1..]).flat_map(parts));
+                found.extend(arguments(&name, &words[at + 1..]).flat_map(|w| names(w, remote)));
             }
         }
     }
@@ -429,7 +544,7 @@ fn arguments<'a>(name: &str, words: &'a [String]) -> impl Iterator<Item = &'a st
         if w.starts_with('-') {
             let names = ["-name", "-iname", "-path", "-ipath", "-wholename", "-regex", "-type"];
             named = is_find && names.contains(&w.as_str());
-            let (option, value) = w.split_once('=')?;
+            let (option, value) = w.split_once(['=', ':'])?;
             let picks = ["--exclude", "--include", "--ignore", "--glob", "--color"].iter().any(|o| option.starts_with(o));
             return (!picks).then_some(value);
         }
@@ -495,18 +610,63 @@ fn simple(text: &str) -> Vec<Vec<String>> {
     plain.lines().map(words).filter(|w| !w.is_empty()).collect()
 }
 
-/// How many of the words may be the program: the first, and those after `X=1`, `sudo` and the like.
-fn starts(words: &[String]) -> usize {
+/// Whether a program may still come after this word, the first of which has number 0.
+fn leads_on(i: usize, w: &str) -> bool {
     const BEFORE: &[&str] = &[
         "sudo", "doas", "env", "nohup", "time", "command", "exec", "builtin", "xargs", "nice", "timeout", "stdbuf", "bash",
         "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "start", "eval", "then", "do", "else", "!", "if", "while",
+        "setsid", "until", "elif",
     ];
-    let before = |(i, w): (usize, &String)| {
-        let option = i > 0 && (w.starts_with(['-', '/']) || w.starts_with(|c: char| c.is_ascii_digit()));
-        let sets = w.split_once('=').is_some_and(|(n, _)| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        option || sets || BEFORE.contains(&program(w).to_lowercase().as_str())
-    };
-    words.len().min(words.iter().enumerate().take_while(|w| before(*w)).count() + 1)
+    let option = i > 0 && (w.starts_with(['-', '/']) || w.starts_with(|c: char| c.is_ascii_digit()));
+    let sets = w.split_once('=').is_some_and(|(n, _)| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    option || sets || BEFORE.contains(&program(w).to_lowercase().as_str())
+}
+
+/// How many of the words may be the program: the first, and those after `X=1`, `sudo` and the like.
+fn starts(words: &[String]) -> usize {
+    words.len().min(words.iter().enumerate().take_while(|(i, w)| leads_on(*i, w)).count() + 1)
+}
+
+/// Where else the program may be, after an option that takes the next word as its value, as in `sudo -u root`.
+fn behind_options(words: &[String]) -> std::ops::Range<usize> {
+    let from = starts(words);
+    let mut end = from;
+    // The last word so far is the program, unless it is a value.
+    while end < words.len() && takes_next(&words[..end - 1]) {
+        end += 1;
+        while end < words.len() && leads_on(end - 1, &words[end - 1]) {
+            end += 1;
+        }
+    }
+    from..end
+}
+
+/// Whether the last of these words is an option whose value is the next word.
+fn takes_next(words: &[String]) -> bool {
+    // The letters and names of such options.
+    const WITH_VALUES: &[(&str, &str, &[&str])] = &[
+        ("sudo", "ughpCDRrtTU", &[
+            "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot", "--role", "--type",
+            "--command-timeout", "--other-user",
+        ]),
+        ("doas", "uC", &[]),
+        ("env", "uC", &["--unset", "--chdir"]),
+        ("nice", "n", &["--adjustment"]),
+        ("timeout", "sk", &["--signal", "--kill-after"]),
+        ("stdbuf", "ioe", &["--input", "--output", "--error"]),
+        ("xargs", "adEILnPsJRS", &["--arg-file", "--delimiter", "--max-args", "--max-procs", "--max-chars"]),
+        ("time", "fo", &["--format", "--output"]),
+        ("exec", "a", &[]),
+    ];
+    let Some((option, before)) = words.split_last() else { return false };
+    let of = |w: &String| WITH_VALUES.iter().find(|(name, ..)| program(w).eq_ignore_ascii_case(name));
+    let Some((_, letters, names)) = before.iter().rev().find_map(of) else { return false };
+    match option.strip_prefix('-') {
+        Some(_) if option.starts_with("--") => names.contains(&option.as_str()),
+        // In a group, what follows such a letter is its value already.
+        Some(group) => group.find(|c| letters.contains(c)).is_some_and(|at| at + 1 == group.len()),
+        None => false,
+    }
 }
 
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
@@ -515,7 +675,8 @@ pub fn plain(text: &str) -> Vec<String> {
     let from = |words: &[String], i: usize| {
         std::iter::once(program(&words[i])).chain(words[i + 1..].iter().map(String::as_str)).collect::<Vec<_>>().join(" ")
     };
-    simple(text).iter().flat_map(|words| (0..starts(words)).map(|i| from(words, i))).collect()
+    let all = |words: &Vec<String>| (0..starts(words)).chain(behind_options(words)).map(|i| from(words, i)).collect::<Vec<_>>();
+    simple(text).iter().flat_map(all).collect()
 }
 
 /// The programs that a command seems to start, in lower case.
@@ -560,12 +721,74 @@ fn commits(rest: &[String]) -> bool {
     matches!(command, "commit" | "merge" | "rebase" | "cherry-pick" | "revert" | "am") && !words.any(never)
 }
 
+/// Whether `git commit` gets `-n` in one word with other options, as in `-nm x`. The words are read with their quotes, so
+/// that those of a message don't count.
+fn skips_in_group(text: &str, escape: char, depth: u32) -> bool {
+    tokens(text, escape).into_iter().any(|command| {
+        let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
+        let named = |w: &String, name: &str| program(w).eq_ignore_ascii_case(name);
+        let git = words.iter().position(|w| named(w, "git"));
+        let commit = git.and_then(|g| words[g..].iter().position(|w| w == "commit").map(|c| g + c + 1));
+        let mut value = false;
+        let skips = commit.is_some_and(|from| {
+            words[from..].iter().any(|w| {
+                // Whether this word is the value of the one before.
+                if std::mem::take(&mut value) {
+                    return false;
+                }
+                let Some(letters) = w.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+                    value = w == "--message";
+                    return false;
+                };
+                // After a letter that takes a value, the rest of the word is that value, or else the next word is.
+                let takes = letters.find(|c| "mFCctuS".contains(c));
+                value = takes.is_some_and(|at| at + 1 == letters.len() && !letters.ends_with(['u', 'S']));
+                letters[..takes.unwrap_or(letters.len())].contains('n')
+            })
+        });
+        let script = |w: &String| takes_text(&program(w).to_lowercase());
+        let inner = |w: &String| w.contains(char::is_whitespace) && skips_in_group(w, escape, depth + 1);
+        skips || (depth < 4 && words.iter().any(script) && words.iter().any(inner))
+    })
+}
+
+/// Whether git would make a commit. The words are read with their quotes, since a search or a message that only names
+/// `git commit` must not count. Comments don't count either.
+fn makes_commit(text: &str, escape: char, depth: u32) -> bool {
+    tokens(text, escape).into_iter().any(|command| {
+        let (words, live): (Vec<_>, Vec<_>) = command.into_iter().filter(|t| !t.file).map(|t| (t.text, t.live)).unzip();
+        let Some(at) = starts(&words).checked_sub(1) else { return false };
+        // Letter case matters for options.
+        let behind = behind_options(&words);
+        let words: Vec<_> = words.iter().map(|w| w.to_lowercase()).collect();
+        let shell = |w: &String| takes_text(program(w));
+        // Also `wsl bash -c` and `docker exec x sh -c`.
+        let told = words.windows(2).any(|w| shell(&w[0]) && w[1].starts_with('-') && w[1].ends_with('c'));
+        let scripts = told || words[..behind.end.max(at + 1)].iter().any(shell);
+        if (0..=at).chain(behind).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
+            return true;
+        }
+        // A script that is given to a shell, and what a text has run for it.
+        depth < 4
+            && words.iter().zip(live).filter(|(w, _)| w.contains(char::is_whitespace)).any(|(w, live)| match scripts {
+                true => makes_commit(w, escape, depth + 1),
+                false => {
+                    let first = live.find("$(").into_iter().chain(live.find('`')).min();
+                    first.is_some_and(|at| makes_commit(&live[at + 1..], escape, depth + 1))
+                }
+            })
+    })
+}
+
 pub fn of_command(text: &str) -> Vec<XEffect> {
     let mut found = Vec::new();
+    if ['\\', '`'].iter().any(|escape| makes_commit(text, *escape, 0)) {
+        found.push(XEffect::GitCommit);
+    }
+    if ['\\', '`'].iter().any(|escape| skips_in_group(text, *escape, 0)) {
+        found.push(XEffect::SkipGitHooks);
+    }
     for words in commands(text) {
-        if (0..starts(&words)).any(|i| program(&words[i]) == "git" && commits(&words[i + 1..])) {
-            found.push(XEffect::GitCommit);
-        }
         // Any word may be the program: `sudo rm`, `xargs rm`, `bash -c "rm a"`, `X=1 rm`.
         for (i, word) in words.iter().enumerate() {
             of_program(program(word), &words[i + 1..], &mut found);
@@ -774,7 +997,7 @@ fn of_program(name: &str, rest: &[String], found: &mut Vec<XEffect>) {
                 found.push(SkipGitHooks);
             }
             let drops = has("checkout") || has("restore") || has("clean") || has("stash");
-            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && has("-d")) {
+            if drops || (has("reset") && has("--hard")) || ((has("branch") || has("update-ref")) && (has("-d") || has("--delete"))) {
                 found.push(DestructiveEdit);
             }
             // With a name and a value it writes a setting for all projects.

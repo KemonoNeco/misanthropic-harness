@@ -441,6 +441,7 @@ pub struct Job {
     settings: Arc<Settings>,
     place: Place,
     caller: Option<Caller>,
+    seen: Option<u64>,
     shared: Arc<Shared>,
     who: Who,
 }
@@ -463,6 +464,11 @@ impl Place {
 impl Job {
     pub fn input(&self) -> &Value {
         &self.input
+    }
+    /// The stamp of the first of these files as the agent last saw all of it, if it did and it did not change until the
+    /// call was allowed.
+    pub fn seen(&self) -> Option<u64> {
+        self.seen
     }
     /// The resolved files or folders that were checked. Tools use these, not the text the model wrote.
     pub fn paths(&self) -> &[PathBuf] {
@@ -1069,7 +1075,9 @@ impl Guard {
         let permit = self.monitor.admit(x, class).map_err(|r| explain(name, r.rule, &r.call));
         // A yes covers one try, also if this one failed.
         self.spend(number, &effects);
+        let seen = plan.access.paths().first().and_then(|p| self.files.get(p)?.1);
         let job = Job {
+            seen,
             permit: permit?,
             input: call.input.clone(),
             plan,
@@ -1105,7 +1113,11 @@ impl Guard {
             let opens = too_many.is_some()
                 || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
                 || settings.holds_credentials_in(&bases[1..], &files)
-                || settings.expand(&files, &bases, dots).0.iter().any(|f| settings.holds_credentials(Path::new(f)));
+                || {
+                    let more = settings.expand(&files, &bases, dots).0;
+                    more.iter().any(|f| settings.holds_credentials(Path::new(f)))
+                        || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
+                };
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {

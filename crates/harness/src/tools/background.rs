@@ -20,6 +20,9 @@ const TAIL_BYTES: usize = 2000;
 /// How long a task is called in lists and notices.
 const NAME_BYTES: usize = 100;
 
+/// How long output is still read after a command ended, while something it left running holds it open.
+const LEFT_OPEN: Duration = Duration::from_secs(5);
+
 const WATCH_MS: u64 = 300_000;
 /// Lines that a monitor prints within this time go into one notice.
 const TOGETHER: Duration = Duration::from_millis(200);
@@ -84,7 +87,8 @@ impl Background {
     fn follow(self, id: u64, what: &str, mut process: Process, mut said: Said, mut sink: Sink) {
         let (path, what, notices) = (sink.path(), name(what), self.notices);
         self.jobs.start(id, what.clone(), async move {
-            while let Some((_, text)) = said.next().await {
+            let mut until = None;
+            while let Some((_, text)) = said.next_of(&mut process, &mut until).await {
                 sink.add(text).await;
             }
             let end = end(&mut process).await;
@@ -237,6 +241,25 @@ impl Said {
         Said { out: Text::from(process.0.stdout().take(), hidden), err: Text::from(process.0.stderr().take(), hidden) }
     }
 
+    /// Like `next`, but also `None` some time after the command ended, since what it left running may never let go of
+    /// the streams. `until` keeps that time from one call to the next.
+    async fn next_of(&mut self, process: &mut Process, until: &mut Option<Instant>) -> Option<(Stream, String)> {
+        loop {
+            let at = *until;
+            tokio::select! {
+                said = self.next() => return said,
+                _ = exit(process.0.as_mut()), if at.is_none() => *until = Some(Instant::now() + LEFT_OPEN),
+                () = tokio::time::sleep_until(at.unwrap_or_else(Instant::now)), if at.is_some() => return self.left(),
+            }
+        }
+    }
+
+    /// Gives up on the streams, and returns what of them was held back, one after the other.
+    fn left(&mut self) -> Option<(Stream, String)> {
+        let out = self.out.left().map(|t| (Stream::Out, t));
+        out.or_else(|| self.err.left().map(|t| (Stream::Err, t)))
+    }
+
     /// `None` when nothing holds either stream any more. Nothing is lost when this is dropped while it waits.
     pub(super) async fn next(&mut self) -> Option<(Stream, String)> {
         tokio::select! {
@@ -258,6 +281,13 @@ struct Text<R> {
 impl<R: AsyncRead + Unpin> Text<R> {
     fn from(from: Option<R>, hidden: &Hidden) -> Text<R> {
         Text { veil: Veil::new(hidden), from, buf: vec![0; 16 * 1024], rest: vec![] }
+    }
+
+    /// Stops reading, and returns what waited for more.
+    fn left(&mut self) -> Option<String> {
+        self.from = None;
+        let text = self.veil.add(&String::from_utf8_lossy(&std::mem::take(&mut self.rest))) + &self.veil.end();
+        Some(text).filter(|t| !t.is_empty())
     }
 
     async fn next(&mut self) -> Option<String> {
@@ -386,12 +416,12 @@ async fn watch(
     send: impl Fn(String),
 ) -> String {
     let too_much = "was stopped because it printed far too much. Start it again with a command that prints less";
-    let mut said = Said::by(process, hidden);
+    let (mut said, mut until) = (Said::by(process, hidden), None);
     let mut minute = Minute { since: Instant::now(), notices: 0, bytes: 0 };
     let mut due = None;
     loop {
         let next = async {
-            match said.next().await {
+            match said.next_of(process, &mut until).await {
                 Some(s) => Ok(s),
                 None => Err(end(process).await),
             }
@@ -494,6 +524,18 @@ impl Minute {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn what_was_held_back_is_kept_when_a_stream_is_left_open() {
+        let hidden = Hidden::default();
+        hidden.add("K", "abc12345xyz");
+        let (mut to, from) = tokio::io::duplex(64);
+        tokio::io::AsyncWriteExt::write_all(&mut to, b"one abc123").await.unwrap();
+        let mut text = Text::from(Some(from), &hidden);
+        assert_eq!(text.next().await.as_deref(), Some("one "));
+        assert_eq!(text.left().as_deref(), Some("abc123"));
+        assert_eq!((text.left(), text.next().await), (None, None));
+    }
 
     #[test]
     fn a_monitor_may_send_so_much_in_each_minute() {

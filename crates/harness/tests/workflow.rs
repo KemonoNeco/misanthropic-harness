@@ -194,6 +194,18 @@ async fn skills_are_listed_and_give_their_text() {
     assert_eq!(s.user.count(), 0);
 }
 
+/// The list is made from the start of each file, which may end before the line that keeps the skill from the model.
+#[tokio::test]
+async fn a_skill_for_the_user_stays_so_behind_long_front_matter() {
+    let front = format!("description: {}\ndisable-model-invocation: true", "word ".repeat(4000));
+    let text = skill(&front, "secret words");
+    let files = [(".claude/skills/long/SKILL.md", &*text)];
+    let mut s = set(&files, echo(), vec![calls(&[("Skill", json!({"skill": "long"}))])]).await;
+    s.go().await;
+    let r = s.results();
+    assert!(r[0].error && r[0].text.contains("only for the user"), "{}", r[0].text);
+}
+
 #[tokio::test]
 async fn many_skills_and_long_ones_are_cut_and_say_so() {
     let files: Vec<_> = (0..150)
