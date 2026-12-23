@@ -170,7 +170,7 @@ fn parents() -> Vec<(u32, u32)> {
 }
 
 #[cfg(unix)]
-fn descendants(root: u32) -> Vec<u32> {
+pub(super) fn descendants(root: u32) -> Vec<u32> {
     let mut left = parents();
     // Never the first process, the harness, or numbers that `kill` reads as groups.
     left.retain(|(pid, _)| *pid > 1 && *pid != std::process::id());
@@ -190,7 +190,7 @@ fn descendants(root: u32) -> Vec<u32> {
 
 /// Through the shell, whose own `kill` every Unix has.
 #[cfg(unix)]
-fn kill_each(all: &[u32]) {
+pub(super) fn kill_each(all: &[u32]) {
     if all.is_empty() {
         return;
     }

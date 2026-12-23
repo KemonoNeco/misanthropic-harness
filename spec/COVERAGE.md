@@ -240,6 +240,11 @@ worktree still runs, or while another worktree of the repository lies in it
 never removed. If git fails to make one, only what was not there before is cleaned up
 (`a_worktree_that_git_could_not_make_leaves_nothing_behind`, `a_failure_removes_no_branch_or_folder_that_was_there_before`,
 `a_worktree_whose_folder_is_away_stays_known_to_git`, `going_into_a_worktree_opens_nothing_that_a_rule_closes`).
+The tools wait for git, not for what a hook leaves running
+(`a_program_that_a_hook_leaves_running_does_not_hold_up_the_worktree_tools`). One git command may take 30 minutes; then it is
+stopped, and what was half made is removed (`a_worktree_that_git_takes_too_long_to_make_leaves_nothing_behind`). While a call
+that was left behind still makes or removes a worktree, a removal is refused instead of waiting
+(`a_worktree_that_is_still_being_made_is_said_to_be_so`).
 
 **Every no says what was refused, why, and what to do instead**, since a bare one only makes a model try the same in another way
 (`every_no_says_why_and_what_to_do_instead`). A refused call has this as its result, as in Claude Code. If a safety check of the
