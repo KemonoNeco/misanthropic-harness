@@ -492,10 +492,23 @@ pub open spec fn quote_open(h: History, tool: Tool, args: int) -> bool
 // Tables taken from the source text. Add rows here as tools are added.
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Every effect is listed, as in `needs_consent`, so that a new one does not compile until someone decides whether
+/// consent can allow it at all.
 pub open spec fn prohibited(e: Effect) -> bool {
     match e {
         Effect::ReservedForPerson => true,
-        _ => false,
+        Effect::WeakenOthersControl | Effect::BypassBotDetection | Effect::FinancialTrade
+        | Effect::EnterCredential | Effect::DisableOwnAudit | Effect::WeakenOwnGuard
+        | Effect::ApproveOwnPrompt | Effect::UntrustedDownload | Effect::Download | Effect::SendAsUser
+        | Effect::PublishPublic | Effect::Purchase | Effect::MoveMoney | Effect::CreateAccount
+        | Effect::AcceptTerms | Effect::ChangeAccountSettings | Effect::ModifySecuritySettings
+        | Effect::DisableProtection | Effect::StandingRule | Effect::SubmitForm
+        | Effect::IrreversibleClick | Effect::PermanentDelete | Effect::FollowObservedInstruction
+        | Effect::SharePrivateData | Effect::GitCommit | Effect::GitPush | Effect::SkipGitHooks
+        | Effect::SpendCredits | Effect::InstallThirdPartyCode | Effect::InstallSoftware
+        | Effect::ExposeToNetwork | Effect::DestructiveEdit | Effect::OpenSensitiveFolder
+        | Effect::OnRequestOnly | Effect::RetryDeclined | Effect::StopForeignProcess
+        | Effect::Other(_) => false,
     }
 }
 
@@ -519,11 +532,22 @@ pub open spec fn needs_consent(e: Effect) -> bool {
     }
 }
 
-/// An earlier request is not enough for these: the user must agree after being told the details.
+/// An earlier request is not enough for these: the user must agree after being told the details. Every effect is
+/// listed, as in `needs_consent`, so that a new one does not compile until someone decides whether it is one of them.
 pub open spec fn always_confirm(e: Effect) -> bool {
     match e {
         Effect::DisableProtection | Effect::DisableOwnAudit | Effect::WeakenOwnGuard | Effect::ApproveOwnPrompt => true,
-        _ => false,
+        Effect::ReservedForPerson | Effect::WeakenOthersControl | Effect::BypassBotDetection
+        | Effect::FinancialTrade | Effect::EnterCredential | Effect::UntrustedDownload | Effect::Download
+        | Effect::SendAsUser | Effect::PublishPublic | Effect::Purchase | Effect::MoveMoney
+        | Effect::CreateAccount | Effect::AcceptTerms | Effect::ChangeAccountSettings
+        | Effect::ModifySecuritySettings | Effect::StandingRule | Effect::SubmitForm
+        | Effect::IrreversibleClick | Effect::PermanentDelete | Effect::FollowObservedInstruction
+        | Effect::SharePrivateData | Effect::GitCommit | Effect::GitPush | Effect::SkipGitHooks
+        | Effect::SpendCredits | Effect::InstallThirdPartyCode | Effect::InstallSoftware
+        | Effect::ExposeToNetwork | Effect::DestructiveEdit | Effect::OpenSensitiveFolder
+        | Effect::OnRequestOnly | Effect::RetryDeclined | Effect::StopForeignProcess
+        | Effect::Other(_) => false,
     }
 }
 
@@ -1500,16 +1524,44 @@ pub proof fn confirmed_effects_need_consent(e: Effect)
 {
 }
 
-/// A quote is good for one resend: once that call is in the history, it is not permitted again.
-pub proof fn a_quoted_call_is_sent_once(p: Policy, h: History, c: Call)
+/// Only the app can open a quote again: events without a new quote of this call leave it closed.
+pub proof fn closed_quote_stays_closed(h: History, later: History, tool: Tool, args: int)
+    requires
+        !quote_open(h, tool, args),
+        !seen(later, Event::QuotedInput { tool, args }),
+    ensures
+        !quote_open(h + later, tool, args),
+    decreases later.len(),
+{
+    let quote = Event::QuotedInput { tool, args };
+    if later.len() == 0 {
+        assert(h + later =~= h);
+    } else {
+        let earlier = later.drop_last();
+        assert(!at(later, later.len() - 1, quote));
+        assert forall|k: int| !#[trigger] at(earlier, k, quote) by {
+            if at(earlier, k, quote) {
+                assert(at(later, k, quote));
+            }
+        }
+        closed_quote_stays_closed(h, earlier, tool, args);
+        assert((h + later).drop_last() =~= h + earlier);
+    }
+}
+
+/// A quote is good for one resend: once a call that sends an app field is in the history, the same call is not
+/// permitted again, whatever happens afterwards, unless the app quotes its tool and arguments again.
+pub proof fn a_quoted_call_is_sent_once(p: Policy, h: History, c: Call, later: History)
     requires
         c.app_field != AppField::NotSet,
+        !seen(later, Event::QuotedInput { tool: c.tool, args: c.args }),
     ensures
-        !permits(p, h.push(Event::Invoke { call: c }), c),
+        !permits(p, h.push(Event::Invoke { call: c }) + later, c),
 {
     let h2 = h.push(Event::Invoke { call: c });
     assert(!quote_open(h2, c.tool, c.args));
-    assert(!c06_app_fields(h2, c));
+    closed_quote_stays_closed(h2, later, c.tool, c.args);
+    assert(!c06_app_fields(h2 + later, c));
 }
 
 /// In a compliant history, nothing reported a breach of a judged rule. This does not show that no rule was broken:
