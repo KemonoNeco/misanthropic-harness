@@ -366,6 +366,7 @@ pub enum XFact {
     StandingRemoved { tool: XTool },
     Declined { tool: XTool, args: u64, action: u64 },
     Blocked { action: u64 },
+    Unblocked { action: u64 },
     Started { process: u64 },
     Observed { claims: u64 },
 }
@@ -391,6 +392,7 @@ impl View for XFact {
             XFact::Declined { tool, args, action } =>
                 Event::Declined { tool: tool@, args: *args as int, action: *action as int },
             XFact::Blocked { action } => Event::Blocked { action: *action as int },
+            XFact::Unblocked { action } => Event::Unblocked { action: *action as int },
             XFact::Started { process } => Event::Started { process: *process as int },
             XFact::Observed { claims } => Event::Observed { claims: *claims as int },
         }
@@ -422,6 +424,7 @@ impl XFact {
                 XFact::Declined { tool: b, args: h, action: y },
             ) => a.same(b) && g == h && x == y,
             (XFact::Blocked { action: a }, XFact::Blocked { action: b }) => a == b,
+            (XFact::Unblocked { action: a }, XFact::Unblocked { action: b }) => a == b,
             (XFact::Started { process: a }, XFact::Started { process: b }) => a == b,
             (XFact::Observed { claims: a }, XFact::Observed { claims: b }) => a == b,
             _ => false,

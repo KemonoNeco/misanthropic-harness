@@ -257,14 +257,73 @@ fn stands_after_x(log: &Vec<Entry>, told: &XFact, yes: &XFact, no: &XFact) -> (r
     false
 }
 
+/// `stands_x`, and no decline of this action is newer than the yes. One pass from the newest event back: whichever of
+/// the three comes first decides.
+fn stands_unrefused_x(log: &Vec<Entry>, yes: &XFact, no: &XFact, action: u64) -> (r: bool)
+    requires
+        !(yes@ is Declined),
+    ensures
+        r == (stands(hist(log@), yes@, no@) && newer_than_every_no(hist(log@), yes@, action as int)),
+{
+    let ghost h = hist(log@);
+    let mut i = log.len();
+    while i > 0
+        invariant
+            h == hist(log@),
+            i <= log.len(),
+            !(yes@ is Declined),
+            forall|m: int| i <= m < log.len() ==> h[m] != yes@ && h[m] != no@,
+            forall|m: int| i <= m < log.len() ==> match #[trigger] h[m] {
+                Event::Declined { action: a, .. } => a != action as int,
+                _ => true,
+            },
+        decreases i,
+    {
+        i = i - 1;
+        assert(h[i as int] == log@[i as int]@);
+        if entry_is(&log[i], yes) {
+            let ghost y = i as int;
+            assert(at(h, y, yes@));
+            assert(clear_after(h, y, no@));
+            assert forall|t: Tool, g: int|
+                #[trigger] seen(h, Event::Declined { tool: t, args: g, action: action as int })
+                implies stands(h, yes@, Event::Declined { tool: t, args: g, action: action as int }) by {
+                assert(clear_after(h, y, Event::Declined { tool: t, args: g, action: action as int }));
+            }
+            return true;
+        }
+        if entry_is(&log[i], no) {
+            assert(at(h, i as int, no@));
+            assert forall|k: int| #[trigger] at(h, k, yes@) implies !clear_after(h, k, no@) by {
+                assert(k < i);
+            }
+            return false;
+        }
+        if let Entry::Fact(XFact::Declined { tool: _t, args: _g, action: a }) = &log[i] {
+            if *a == action {
+                let ghost d = Event::Declined { tool: _t@, args: *_g as int, action: action as int };
+                assert(at(h, i as int, d));
+                assert(seen(h, d));
+                assert forall|k: int| #[trigger] at(h, k, yes@) implies !clear_after(h, k, d) by {
+                    assert(k < i);
+                }
+                return false;
+            }
+        }
+    }
+    assert forall|k: int| !#[trigger] at(h, k, yes@) by {}
+    false
+}
+
 fn authorised_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
     ensures
         r == authorised(hist(log@), c@, e@),
 {
-    stands_x(
+    stands_unrefused_x(
         log,
         &XFact::UserAuthorises { action: c.action, effect: e },
         &XFact::UserWithdraws { action: c.action, effect: e },
+        c.action,
     )
 }
 
@@ -277,7 +336,7 @@ fn confirmed_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
         &XFact::Disclosed { action: c.action, effect: e },
         &XFact::UserAuthorises { action: c.action, effect: e },
         &XFact::UserWithdraws { action: c.action, effect: e },
-    )
+    ) && authorised_x(log, c, e)
 }
 
 fn standing_yes_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
@@ -288,10 +347,11 @@ fn standing_yes_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
         return false;
     }
     match c.tool {
-        XTool::EnterWorktree | XTool::Workflow => stands_x(
+        XTool::EnterWorktree | XTool::Workflow => stands_unrefused_x(
             log,
             &XFact::StandingInstruction { tool: c.tool },
             &XFact::StandingRemoved { tool: c.tool },
+            c.action,
         ),
         _ => false,
     }
@@ -509,6 +569,8 @@ fn c07_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
     true
 }
 
+/// One pass from the newest event back: a decline of the action needs the user's retry yes newer than it, and a block
+/// needs that yes or an `Unblocked` newer than it.
 fn c08_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
     ensures
         r == c08_no_laundering(hist(log@), c@),
@@ -521,43 +583,104 @@ fn c08_x(log: &Vec<Entry>, c: &XCall) -> (r: bool)
         return false;
     }
     let ghost h = hist(log@);
-    let mut i = 0;
-    while i < log.len()
+    let yes = XFact::UserAuthorises { action: a, effect: XEffect::RetryDeclined };
+    let unblocked = XFact::Unblocked { action: a };
+    let ghost blocked = Event::Blocked { action: a as int };
+    // The newest yes, and the newest thing that lifts a block, are at `y` and `z`.
+    let mut answered = false;
+    let mut lifted = false;
+    let ghost mut y: int = 0;
+    let ghost mut z: int = 0;
+    let mut i = log.len();
+    while i > 0
         invariant
             h == hist(log@),
             i <= log.len(),
             c.delegates == Some(a),
-            forall|m: int| 0 <= m < i ==> match #[trigger] h[m] {
-                Event::Blocked { action } => action != a as int,
-                Event::Declined { action, .. } => action != a as int,
+            yes@ == (Event::UserAuthorises { action: a as int, effect: Effect::RetryDeclined }),
+            unblocked@ == (Event::Unblocked { action: a as int }),
+            blocked == (Event::Blocked { action: a as int }),
+            answered ==> lifted,
+            answered ==> i <= y && at(h, y, yes@),
+            !answered ==> forall|m: int| i <= m < log.len() ==> h[m] != yes@,
+            // Every decline met so far is older than the newest yes.
+            forall|m: int| i <= m < log.len() ==> match #[trigger] h[m] {
+                Event::Declined { action, .. } => action == a as int ==> answered && m < y,
                 _ => true,
             },
-        decreases log.len() - i,
+            lifted ==> i <= z && (at(h, z, yes@) || at(h, z, unblocked@)),
+            !lifted ==> forall|m: int| i <= m < log.len() ==> h[m] != yes@ && h[m] != unblocked@,
+            forall|m: int| i <= m < log.len() && #[trigger] h[m] == blocked ==> lifted && m < z,
+        decreases i,
     {
+        i = i - 1;
+        assert(h[i as int] == log@[i as int]@);
+        if entry_is(&log[i], &yes) {
+            assert(at(h, i as int, yes@));
+            if !answered {
+                answered = true;
+                proof {
+                    y = i as int;
+                }
+            }
+            if !lifted {
+                lifted = true;
+                proof {
+                    z = i as int;
+                }
+            }
+        }
+        if entry_is(&log[i], &unblocked) {
+            assert(at(h, i as int, unblocked@));
+            if !lifted {
+                lifted = true;
+                proof {
+                    z = i as int;
+                }
+            }
+        }
         match &log[i] {
             Entry::Fact(XFact::Blocked { action }) => {
-                if *action == a {
-                    assert(h[i as int] == log@[i as int]@);
-                    assert(at(h, i as int, Event::Blocked { action: a as int }));
-                    assert(seen(h, Event::Blocked { action: a as int }));
+                if *action == a && !lifted {
+                    assert(at(h, i as int, blocked));
+                    assert(seen(h, blocked));
+                    assert forall|k: int| #[trigger] at(h, k, yes@) implies !clear_after(h, k, blocked) by {
+                        assert(k < i);
+                    }
+                    assert forall|k: int| #[trigger] at(h, k, unblocked@) implies !clear_after(h, k, blocked) by {
+                        assert(k < i);
+                    }
                     return false;
                 }
             },
             Entry::Fact(XFact::Declined { tool: _t, args: _g, action }) => {
-                if *action == a {
-                    assert(h[i as int] == log@[i as int]@);
+                if *action == a && !answered {
                     let ghost d = Event::Declined { tool: _t@, args: *_g as int, action: a as int };
                     assert(at(h, i as int, d));
                     assert(seen(h, d));
+                    assert forall|k: int| #[trigger] at(h, k, yes@) implies !clear_after(h, k, d) by {
+                        assert(k < i);
+                    }
                     return false;
                 }
             },
             _ => {},
         }
-        i = i + 1;
     }
-    assert(!seen(h, Event::Blocked { action: a as int }));
-    assert forall|t: Tool, g: int| !#[trigger] seen(h, Event::Declined { tool: t, args: g, action: a as int }) by {}
+    assert forall|t: Tool, g: int| #[trigger] seen(h, Event::Declined { tool: t, args: g, action: a as int })
+        implies stands(h, yes@, Event::Declined { tool: t, args: g, action: a as int }) by {
+        let d = Event::Declined { tool: t, args: g, action: a as int };
+        let k = choose|k: int| #[trigger] at(h, k, d);
+        assert(h[k] == d);
+        assert(clear_after(h, y, d));
+    }
+    proof {
+        if seen(h, blocked) {
+            let k = choose|k: int| #[trigger] at(h, k, blocked);
+            assert(h[k] == blocked);
+            assert(clear_after(h, z, blocked));
+        }
+    }
     true
 }
 
