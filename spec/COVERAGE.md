@@ -16,7 +16,9 @@ changes to trades, purchases and deletions below. The first run ever failed on o
 `extension_only_restricts` (the C19 part), which was added. On 2026-12-23, after C07 was changed to hold whatever `action` label
 a decline has, the same Verus reported 30 verified, 0 errors for the Spec, and 98 verified, 0 errors for the rule check in
 [crates/gate](../crates/gate). Later that day, after C06 was changed to read off the history whether a quote is used up (I5) and
-four proofs were added, it reported 35 and 103 verified, 0 errors. What the proof still rests on is under "Assumptions the proof cannot check".
+four proofs were added, it reported 35 and 103 verified, 0 errors. On 2026-12-24, after a lemma was added to strengthen
+`a_quoted_call_is_sent_once`, it reported 36 and 104 verified, 0 errors. What the proof still rests on is under
+"Assumptions the proof cannot check".
 
 ## Scope, in the developer's words
 
@@ -168,7 +170,8 @@ broken; deciding it is part of assumption A1.
   for the user's request for a trade, purchase, transfer or permanent deletion.
 - That is what the Spec expects. The harness records only a no by the user and a block by the reviewer. A call that a plugin
   refuses, by a hook or a rule (P7 in [NEXT_PHASE.md](NEXT_PHASE.md)), or that the user's own deny rules refuse, is not
-  recorded as `Blocked`, so C08 does not hold for it yet.
+  recorded as `Blocked`, so C08 does not hold for it yet. Nor does it hold for a declined or blocked call that is not a
+  shell command or a file read or change, such as a web or MCP call: what another agent is told is not matched against it.
 - C06 covers the one resend allowed after a hook changed a call's input.
 - The hooks set up on this PC are in `hooks/user-settings-hooks.json` there.
 
@@ -188,7 +191,7 @@ broken; deciding it is part of assumption A1.
 | `spending_needs_recorded_yes` | A call classed as a trade, purchase, transfer or permanent deletion (A1) needs a recorded yes for it. Restates C02 |
 | `no_breach_was_reported` | Nothing reported a breach of a judged rule. It does not show that none was broken (A1) |
 | `some_call_is_permitted`, `a_requested_deletion_is_permitted`, `requested_spending_is_permitted`, `a_confirmed_guard_change_is_permitted`, `some_working_turn_is_ok`, `a_quoted_call_can_be_sent_back`, `a_whole_turn_is_compliant` | The rules can be satisfied, so the theorems are not empty. `a_whole_turn_is_compliant` shows that call rules and turn rules can be met together |
-| `a_quoted_call_is_sent_once` | Right after a quoted call is sent, the same call is not permitted again |
+| `a_quoted_call_is_sent_once` | After a call that sends an app field is in the history, the same call is not permitted again, whatever follows, as long as the app does not quote its tool and arguments again |
 | `confirmed_effects_need_consent` | Whatever needs a confirmed yes also needs consent, and nothing prohibited can be consented to |
 | `a_request_alone_does_not_loosen_the_guard` | C03 really asks for the disclosure |
 | `a_declined_call_stays_declined_under_another_label` | A declined call needs a yes to the retry, whatever `action` it is labelled with |
