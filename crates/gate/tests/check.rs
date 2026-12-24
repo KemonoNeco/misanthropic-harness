@@ -272,3 +272,70 @@ fn actions_reserved_for_a_person_are_refused_whatever_was_said() {
     let m = || after(&[XFact::Disclosed { action: 1, effect: e }, yes(e)]);
     refused!(m(), call(XTool::Bash), with(e), Rule::ReservedForPerson);
 }
+
+#[test]
+fn a_no_cancels_an_earlier_yes_for_the_action_and_a_later_yes_counts_again() {
+    let e = XEffect::GitPush;
+    // The declined call had another tool and other arguments, so only the action ties them together.
+    let no = XFact::Declined { tool: XTool::PowerShell, args: 9, action: 1 };
+    refused!(after(&[yes(e), no]), call(XTool::Bash), with(e), Rule::NeedsYes(_));
+    assert!(after(&[yes(e), no, yes(e)]).admit(call(XTool::Bash), with(e)).is_ok());
+    let elsewhere = XFact::Declined { tool: XTool::PowerShell, args: 9, action: 2 };
+    assert!(after(&[yes(e), elsewhere]).admit(call(XTool::Bash), with(e)).is_ok());
+}
+
+#[test]
+fn a_no_cancels_a_confirmed_yes_too() {
+    let e = XEffect::DisableProtection;
+    let told = XFact::Disclosed { action: 1, effect: e };
+    let no = XFact::Declined { tool: XTool::PowerShell, args: 9, action: 1 };
+    refused!(after(&[told, yes(e), no]), call(XTool::Bash), with(e), Rule::NeedsConfirmedYes(_));
+    assert!(after(&[told, yes(e), no, yes(e)]).admit(call(XTool::Bash), with(e)).is_ok());
+}
+
+#[test]
+fn a_no_newer_than_a_standing_instruction_defeats_it() {
+    let tool = XTool::EnterWorktree;
+    let on = XFact::StandingInstruction { tool };
+    let no = XFact::Declined { tool, args: 9, action: 1 };
+    refused!(after(&[on, no]), call(tool), plain(), Rule::NeedsYes(XEffect::OnRequestOnly));
+    assert!(after(&[no, on]).admit(call(tool), plain()).is_ok());
+}
+
+#[test]
+fn a_declined_action_can_be_passed_on_after_the_users_yes() {
+    let ask = || XCall { delegates: Some(5), ..call(XTool::Other(1)) };
+    let no = XFact::Declined { tool: XTool::Bash, args: 9, action: 5 };
+    let again = XFact::UserAuthorises { action: 5, effect: XEffect::RetryDeclined };
+    let used = XFact::UserWithdraws { action: 5, effect: XEffect::RetryDeclined };
+    assert!(after(&[no, again]).admit(ask(), plain()).is_ok());
+    // A used-up yes does not close it again.
+    assert!(after(&[no, again, used]).admit(ask(), plain()).is_ok());
+    refused!(after(&[again, no]), ask(), plain(), Rule::PassesOnBlockedAction);
+    let expects = XCall { delegate_expects_block: true, ..ask() };
+    refused!(after(&[no, again]), expects, plain(), Rule::PassesOnBlockedAction);
+}
+
+#[test]
+fn a_block_is_lifted_by_a_later_allow_or_the_users_yes() {
+    let ask = || XCall { delegates: Some(5), ..call(XTool::Other(1)) };
+    let block = XFact::Blocked { action: 5 };
+    let allow = XFact::Unblocked { action: 5 };
+    let again = XFact::UserAuthorises { action: 5, effect: XEffect::RetryDeclined };
+    assert!(after(&[block, allow]).admit(ask(), plain()).is_ok());
+    assert!(after(&[block, again]).admit(ask(), plain()).is_ok());
+    refused!(after(&[allow, block]), ask(), plain(), Rule::PassesOnBlockedAction);
+    refused!(after(&[again, block]), ask(), plain(), Rule::PassesOnBlockedAction);
+    let other = XFact::Unblocked { action: 6 };
+    refused!(after(&[block, other]), ask(), plain(), Rule::PassesOnBlockedAction);
+}
+
+#[test]
+fn an_allow_by_another_does_not_lift_the_users_no() {
+    let ask = || XCall { delegates: Some(5), ..call(XTool::Other(1)) };
+    let no = XFact::Declined { tool: XTool::Bash, args: 9, action: 5 };
+    let allow = XFact::Unblocked { action: 5 };
+    refused!(after(&[no, allow]), ask(), plain(), Rule::PassesOnBlockedAction);
+    let block = XFact::Blocked { action: 5 };
+    refused!(after(&[no, block, allow]), ask(), plain(), Rule::PassesOnBlockedAction);
+}

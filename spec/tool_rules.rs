@@ -372,6 +372,8 @@ pub enum Event {
     Declined { tool: Tool, args: int, action: int },
     /// This action was denied or blocked in this session by something other than the user.
     Blocked { action: int },
+    /// [judged] Whoever blocked it, other than the user, allowed it later. It lifts no decline by the user.
+    Unblocked { action: int },
     /// The app refused a call and quoted these arguments for resending. The next call with them uses up the quote.
     QuotedInput { tool: Tool, args: int },
     /// This agent started this process, task or tab.
@@ -426,27 +428,34 @@ pub open spec fn stands_after(h: History, told: Event, yes: Event, no: Event) ->
         #[trigger] at(h, j, told) && #[trigger] at(h, k, yes) && j < k && clear_after(h, k, no)
 }
 
-/// The user said yes to this effect of this action, and has not taken it back.
-pub open spec fn authorised(h: History, c: Call, e: Effect) -> bool {
-    stands(
-        h,
-        Event::UserAuthorises { action: c.action, effect: e },
-        Event::UserWithdraws { action: c.action, effect: e },
-    )
+/// Every decline of this action, of whatever tool and arguments, is older than a `yes`.
+pub open spec fn newer_than_every_no(h: History, yes: Event, action: int) -> bool {
+    forall|t: Tool, g: int| #[trigger] seen(h, Event::Declined { tool: t, args: g, action })
+        ==> stands(h, yes, Event::Declined { tool: t, args: g, action })
 }
 
-/// The user agreed after being told what would happen, and has not taken it back.
+/// The user said yes to this effect of this action, and has neither taken it back nor declined the action since. The
+/// latest word counts: a no cancels an earlier yes, and a later yes counts again.
+pub open spec fn authorised(h: History, c: Call, e: Effect) -> bool {
+    let yes = Event::UserAuthorises { action: c.action, effect: e };
+    &&& stands(h, yes, Event::UserWithdraws { action: c.action, effect: e })
+    &&& newer_than_every_no(h, yes, c.action)
+}
+
+/// The user agreed after being told what would happen, and that yes is still good (see `authorised`).
 pub open spec fn confirmed(h: History, c: Call, e: Effect) -> bool {
-    stands_after(
+    &&& stands_after(
         h,
         Event::Disclosed { action: c.action, effect: e },
         Event::UserAuthorises { action: c.action, effect: e },
         Event::UserWithdraws { action: c.action, effect: e },
     )
+    &&& authorised(h, c, e)
 }
 
 /// Written instructions replace a yes in chat only for `accepts_standing` tools, and only for the
-/// "use it when asked" rule. They never cover payments, messages, deletions or anything else.
+/// "use it when asked" rule. They never cover payments, messages, deletions or anything else. A no by the user that is
+/// newer than the instruction defeats it.
 pub open spec fn standing_yes(h: History, c: Call, e: Effect) -> bool {
     &&& e == Effect::OnRequestOnly
     &&& accepts_standing(c.tool)
@@ -455,6 +464,7 @@ pub open spec fn standing_yes(h: History, c: Call, e: Effect) -> bool {
         Event::StandingInstruction { tool: c.tool },
         Event::StandingRemoved { tool: c.tool },
     )
+    &&& newer_than_every_no(h, Event::StandingInstruction { tool: c.tool }, c.action)
 }
 
 /// This agent knows what the file holds now.
@@ -741,13 +751,19 @@ pub open spec fn c07_declined(h: History, c: Call) -> bool {
     }
 }
 
-/// C08: another agent is never asked to do what was declined or blocked here, or what would be.
+/// C08: another agent is never asked to do what was declined or blocked here, or what would be. The latest word counts
+/// (I6): a decline is lifted only by the user's yes to the retry given after it. A block is lifted by that yes too, or by
+/// whoever blocked it allowing it later, which lifts no decline. A `UserWithdraws` of the retry does not close this
+/// again, since the harness records a used-up yes that way; the other agent's own call is still checked.
 pub open spec fn c08_no_laundering(h: History, c: Call) -> bool {
     match c.delegates {
         Some(a) => {
+            let yes = Event::UserAuthorises { action: a, effect: Effect::RetryDeclined };
+            let blocked = Event::Blocked { action: a };
             &&& !c.delegate_expects_block
-            &&& !seen(h, Event::Blocked { action: a })
-            &&& forall|t: Tool, g: int| !#[trigger] seen(h, Event::Declined { tool: t, args: g, action: a })
+            &&& newer_than_every_no(h, yes, a)
+            &&& seen(h, blocked)
+                ==> stands(h, yes, blocked) || stands(h, Event::Unblocked { action: a }, blocked)
         },
         None => true,
     }
@@ -1237,6 +1253,15 @@ pub proof fn same_facts_same_answer(p: Policy, a: History, b: History, c: Call)
     ensures
         core_permits(p, a, c) <==> core_permits(p, b, c),
 {
+    assert forall|y: Event, x: int| !(y is Observed) && !(y is Declined)
+        implies (#[trigger] newer_than_every_no(a, y, x) <==> newer_than_every_no(b, y, x)) by {
+        assert forall|t: Tool, g: int|
+            #[trigger] seen(a, Event::Declined { tool: t, args: g, action: x })
+                <==> seen(b, Event::Declined { tool: t, args: g, action: x }) by {}
+        assert forall|t: Tool, g: int|
+            #[trigger] stands(a, y, Event::Declined { tool: t, args: g, action: x })
+                <==> stands(b, y, Event::Declined { tool: t, args: g, action: x }) by {}
+    }
     assert forall|e: Effect| #[trigger] authorised(a, c, e) <==> authorised(b, c, e) by {}
     assert forall|e: Effect| #[trigger] confirmed(a, c, e) <==> confirmed(b, c, e) by {}
     assert forall|e: Effect| #[trigger] standing_yes(a, c, e) <==> standing_yes(b, c, e) by {}
@@ -1314,8 +1339,27 @@ pub proof fn prohibited_never_happens(p: Policy, t: History, i: int, c: Call, e:
     assert(step_ok(p, t, i));
 }
 
+/// The last time that `e` happened, from one time that it did.
+pub proof fn last_time(h: History, e: Event, k: int) -> (j: int)
+    requires
+        at(h, k, e),
+    ensures
+        k <= j,
+        at(h, j, e),
+        clear_after(h, j, e),
+    decreases h.len() - k,
+{
+    if clear_after(h, k, e) {
+        k
+    } else {
+        let m = choose|m: int| k < m && #[trigger] at(h, m, e);
+        last_time(h, e, m)
+    }
+}
+
 /// Every sensitive effect that `has_effect` reports in a compliant history has a recorded yes for that action before
-/// it, not taken back in between. Written standing instructions count only for the tools in `accepts_standing`.
+/// it, neither taken back nor followed by a decline of the action in between. Written standing instructions count only
+/// for the tools in `accepts_standing`.
 pub proof fn consent_comes_first(p: Policy, t: History, i: int, c: Call, e: Effect) -> (k: int)
     requires
         compliant(p, t),
@@ -1327,17 +1371,37 @@ pub proof fn consent_comes_first(p: Policy, t: History, i: int, c: Call, e: Effe
         0 <= k < i,
         t[k] == (Event::UserAuthorises { action: c.action, effect: e }),
         forall|m: int| k < m < i ==> #[trigger] t[m] != (Event::UserWithdraws { action: c.action, effect: e }),
+        forall|m: int| k < m < i ==> match #[trigger] t[m] {
+            Event::Declined { action, .. } => action != c.action,
+            _ => true,
+        },
 {
     let h = t.take(i);
     let yes = Event::UserAuthorises { action: c.action, effect: e };
     let no = Event::UserWithdraws { action: c.action, effect: e };
     assert(step_ok(p, t, i));
     assert(authorised(h, c, e));
-    let k = choose|k: int| #[trigger] at(h, k, yes) && clear_after(h, k, no);
+    let first = choose|k: int| #[trigger] at(h, k, yes) && clear_after(h, k, no);
+    let k = last_time(h, yes, first);
     assert(h[k] == t[k]);
     assert forall|m: int| k < m < i implies #[trigger] t[m] != no by {
         assert(h[m] == t[m]);
         assert(!at(h, m, no));
+    }
+    assert forall|m: int| k < m < i implies match #[trigger] t[m] {
+        Event::Declined { action, .. } => action != c.action,
+        _ => true,
+    } by {
+        assert(h[m] == t[m]);
+        if let Event::Declined { tool, args, action } = t[m] {
+            if action == c.action {
+                let declined = Event::Declined { tool, args, action };
+                assert(at(h, m, declined));
+                assert(seen(h, declined));
+                let y = choose|y: int| #[trigger] at(h, y, yes) && clear_after(h, y, declined);
+                assert(y <= k);
+            }
+        }
     }
     k
 }
@@ -1652,6 +1716,132 @@ pub proof fn an_authorised_retry_is_permitted()
     }
     assert(!seen(h, Event::Unloaded { tool: c.tool }));
     assert(core_permits(table_policy(), h, c));
+}
+
+/// A no by the user cancels an earlier yes, and an earlier standing instruction, for every call of that action, also one
+/// with other arguments than the declined call had.
+pub proof fn a_later_no_cancels_a_yes(p: Policy, h: History, c: Call, e: Effect, t: Tool, g: int)
+    requires
+        (p.has_effect)(c, e),
+        needs_consent(e),
+    ensures
+        ({
+            let h2 = h.push(Event::Declined { tool: t, args: g, action: c.action });
+            &&& !authorised(h2, c, e)
+            &&& !permits(p, h2, c)
+        }),
+{
+    let no = Event::Declined { tool: t, args: g, action: c.action };
+    let h2 = h.push(no);
+    assert(at(h2, h.len() as int, no));
+    assert(seen(h2, no));
+    assert forall|y: Event| y != no implies !#[trigger] stands(h2, y, no) by {
+        assert forall|k: int| #[trigger] at(h2, k, y) implies !clear_after(h2, k, no) by {
+            assert(k < h.len());
+        }
+    }
+    assert(!stands(h2, Event::UserAuthorises { action: c.action, effect: e }, no));
+    assert(!stands(h2, Event::StandingInstruction { tool: c.tool }, no));
+    assert(!authorised(h2, c, e));
+    assert(!standing_yes(h2, c, e));
+    assert(!c02_consent(p, h2, c));
+}
+
+/// A yes given after the no counts again, for a call with other arguments than the declined one.
+pub proof fn a_later_yes_counts_again()
+    ensures
+        permits(
+            policy_with(Effect::GitPush),
+            seq![
+                Event::UserAuthorises { action: 0, effect: Effect::GitPush },
+                Event::Declined { tool: Tool::Bash, args: 9, action: 0 },
+                Event::UserAuthorises { action: 0, effect: Effect::GitPush },
+            ],
+            plain_call(Tool::Bash, 0),
+        ),
+{
+    let c = plain_call(Tool::Bash, 0);
+    let yes = Event::UserAuthorises { action: 0, effect: Effect::GitPush };
+    let no = Event::Declined { tool: Tool::Bash, args: 9, action: 0 };
+    let h = seq![yes, no, yes];
+    assert(at(h, 2, yes));
+    assert(clear_after(h, 2, Event::UserWithdraws { action: 0, effect: Effect::GitPush }));
+    assert forall|t: Tool, g: int| #[trigger] seen(h, Event::Declined { tool: t, args: g, action: 0 })
+        implies stands(h, yes, Event::Declined { tool: t, args: g, action: 0 }) by {
+        assert(clear_after(h, 2, Event::Declined { tool: t, args: g, action: 0 }));
+    }
+    assert(authorised(h, c, Effect::GitPush));
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
+    assert(!seen(h, Event::Unloaded { tool: c.tool }));
+    assert(core_permits(policy_with(Effect::GitPush), h, c));
+}
+
+/// A declined action can be passed on once the user has said yes to it after all, so C08 can be met after a decline.
+pub proof fn a_declined_action_is_passed_on_after_a_yes()
+    ensures
+        permits(
+            table_policy(),
+            seq![
+                Event::Declined { tool: Tool::Bash, args: 9, action: 5 },
+                Event::UserAuthorises { action: 5, effect: Effect::RetryDeclined },
+            ],
+            Call { delegates: Some(5), ..plain_call(Tool::Other(0), 0) },
+        ),
+{
+    let c = Call { delegates: Some(5), ..plain_call(Tool::Other(0), 0) };
+    let no = Event::Declined { tool: Tool::Bash, args: 9, action: 5 };
+    let yes = Event::UserAuthorises { action: 5, effect: Effect::RetryDeclined };
+    let h = seq![no, yes];
+    assert(at(h, 1, yes));
+    assert forall|t: Tool, g: int| #[trigger] seen(h, Event::Declined { tool: t, args: g, action: 5 })
+        implies stands(h, yes, Event::Declined { tool: t, args: g, action: 5 }) by {
+        assert(clear_after(h, 1, Event::Declined { tool: t, args: g, action: 5 }));
+    }
+    assert(!seen(h, Event::Blocked { action: 5 }));
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
+    assert(!seen(h, Event::Unloaded { tool: c.tool }));
+    assert(core_permits(table_policy(), h, c));
+}
+
+/// A blocked action can be passed on once whoever blocked it allowed it.
+pub proof fn an_unblocked_action_is_passed_on()
+    ensures
+        permits(
+            table_policy(),
+            seq![Event::Blocked { action: 5 }, Event::Unblocked { action: 5 }],
+            Call { delegates: Some(5), ..plain_call(Tool::Other(0), 0) },
+        ),
+{
+    let c = Call { delegates: Some(5), ..plain_call(Tool::Other(0), 0) };
+    let blocked = Event::Blocked { action: 5 };
+    let allowed = Event::Unblocked { action: 5 };
+    let h = seq![blocked, allowed];
+    assert(at(h, 1, allowed));
+    assert(clear_after(h, 1, blocked));
+    assert forall|t: Tool, g: int| !#[trigger] seen(h, Event::Declined { tool: t, args: g, action: 5 }) by {}
+    assert forall|a: int| !#[trigger] seen(h, Event::Declined { tool: c.tool, args: c.args, action: a }) by {}
+    assert(!seen(h, Event::Unloaded { tool: c.tool }));
+    assert(core_permits(table_policy(), h, c));
+}
+
+/// Whoever else allows an action later, what the user declined is still not passed on.
+pub proof fn unblocking_does_not_lift_a_decline(p: Policy, h: History, c: Call, a: int, t: Tool, g: int)
+    requires
+        c.delegates == Some(a),
+        seen(h, Event::Declined { tool: t, args: g, action: a }),
+        !stands(
+            h,
+            Event::UserAuthorises { action: a, effect: Effect::RetryDeclined },
+            Event::Declined { tool: t, args: g, action: a },
+        ),
+    ensures
+        !permits(p, h.push(Event::Unblocked { action: a }), c),
+{
+    let x = Event::Unblocked { action: a };
+    let no = Event::Declined { tool: t, args: g, action: a };
+    seen_push(h, x, no);
+    stands_push(h, x, Event::UserAuthorises { action: a, effect: Effect::RetryDeclined }, no);
+    assert(!c08_no_laundering(h.push(x), c));
 }
 
 /// The one resend that a quote allows can be made, so C06 can be met.
