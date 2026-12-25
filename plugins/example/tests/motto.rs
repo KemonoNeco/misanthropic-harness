@@ -81,6 +81,8 @@ async fn its_memories_have_a_kind_with_a_field() {
     let told = later.notes.join("\n");
     assert!(told.contains("- chili (recipe, to cook): with beans") && !told.contains("soup"), "{told}");
     assert!(later.results[0].text.contains("## soup (recipe, for all projects") && later.results[0].text.contains("done: yes"));
+    let again = kit.run([save("soup", None), save("chili", None)], []).await;
+    assert!(again.results[0].text.contains("this recipe was cooked") && !again.results[1].text.contains("was cooked"), "{:?}", again.results);
 }
 
 #[tokio::test]

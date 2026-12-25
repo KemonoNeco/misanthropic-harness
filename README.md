@@ -217,6 +217,9 @@ It remembers these options. `--help` shows the others.
   And if you go on with an old conversation, the model gets all of that conversation.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
+- **The private life of others stays out.** Before it saves a text, the model is asked whether something in it is private about someone
+  else, such as an illness or family trouble. That is one short request for each text, a few seconds with a local model. It is a judgement and
+  can miss something. What you ask it to remember in so many words, it may keep. In your own program: `Growth::discreet`.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
   that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
   change after a conversation with text by others is marked, and shown to you first.

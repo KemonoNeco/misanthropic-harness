@@ -492,6 +492,28 @@ async fn what_is_private_about_others_is_not_kept_by_any_tool() {
 }
 
 #[tokio::test]
+async fn what_was_kept_before_goes_along_with_the_question() {
+    let mut w = World::new();
+    w.growth.discreet = true;
+    let save = |text: &str| calls(&[("MemorySave", json!({"name": "bea", "kind": "person", "description": "Bea", "text": text}))]);
+    let quote = "keep it short, my sister is ill";
+    let seen = json!({"what": "observation", "name": "short", "quote": quote, "reason": "Brief."});
+    w.put("learned/observations/short.md", "About: Likes short answers.\n- 2026-12-01 | other | talk | for | \"words from elsewhere\"\n");
+    let replies = vec![save("No nuts for Bea."), says("OK"), save("No nuts for Bea. Works on Mondays."), says("OK"),
+        calls(&[("SelfChange", seen)]), says("Private: my sister is ill"), says("Fine.")];
+    let mut agent = misan_harness::session::start(w.config(replies)).await.unwrap();
+    agent.say(&format!("Remember that Bea can't have nuts, and {quote}"), &mut |_| {}).await.unwrap();
+    let model = w.model.lock().unwrap().clone();
+    let sent = model.sent.lock().unwrap();
+    let asked = |i: usize| format!("{:?}", sent[i].2);
+    assert!(!asked(1).contains("kept before") && asked(3).contains("What was kept before") && asked(5).contains("Likes short answers"));
+    assert!(!asked(5).contains("words from elsewhere"), "it can come from a folder that this model may not see");
+    // A topic that is there already needs only a quote, and that is looked at as well.
+    assert!(!w.text("learned/observations/short.md").unwrap().contains("ill"));
+    assert!(w.journal().is_empty());
+}
+
+#[tokio::test]
 async fn a_text_that_cannot_be_checked_is_not_kept() {
     let mut w = World::new();
     w.growth.discreet = true;

@@ -248,8 +248,9 @@ impl Growth {
             to.rule(move |look| review::against(look, &talk, from, &profile));
         }
         if self.discreet && (self.memory || self.character || self.skills) {
-            let said = if let Mode::Review { from, talk, .. } = mode { review::new_words(talk, *from) } else { String::new() };
-            to.hooks(discreet::Discreet::new(to.judge(), said));
+            let said = if let Mode::Review { from, talk, .. } = mode { review::new_words(talk, *from) } else { vec![] };
+            let learned = to.agent_folder().map(|f| Learned::new(f, to.utc_offset()));
+            to.hooks(discreet::Discreet::new(to.judge(), to.memory(), learned, &said));
         }
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));

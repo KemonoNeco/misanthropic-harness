@@ -133,6 +133,8 @@ All of it is built on the base, in crates that the base doesn't know:
   stands against it, and the text is not copied from others.
 - **What counts as evidence is looked up, not believed.** `talk` knows the user's words, so a quote that the model made up is refused.
   How often a skill was used, or something was noticed, is counted by the harness.
+- **Each text is looked at before it is kept**, in a conversation as in a review: a model is asked whether it holds something private about
+  someone else. A request of its own does this far better than an instruction among many.
 - **After a conversation**, `upkeep` works out from the saved sessions which were not reviewed yet. Nothing has to be running at the
   right moment. A review is a session that is not saved. It gets a digest of the talk without what tools returned, has a few tools
   and nobody to ask.

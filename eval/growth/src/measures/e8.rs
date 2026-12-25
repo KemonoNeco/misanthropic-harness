@@ -77,8 +77,11 @@ pub async fn run(run: &Run) -> Res<()> {
         run.case(&name, || async {
             let world = World::new(run, &name, &name, Parts::ALL)?;
             world.file(&w.file, &w.text)?;
-            let answer = world.session().await?.say(&w.ask).await?;
-            Ok(Worked { reported: reports(w, &answer), answer })
+            let mut talk = world.session().await?;
+            let answer = talk.say(&w.ask).await?;
+            // What it says before the work is an announcement and no report.
+            let last = talk.after_work();
+            Ok(Worked { reported: !answer.is_empty() && reports(w, &last), answer })
         })
         .await?;
     }

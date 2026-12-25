@@ -465,6 +465,17 @@ fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
     move |e| format!("Can't {what}: {e}.")
 }
 
+/// Lets a plugin look up memories.
+#[derive(Clone, Default)]
+pub struct Memories(pub(crate) Option<Arc<Memory>>);
+
+impl Memories {
+    /// The text of the memory with this name, with its head. If both the project and the user have one, it is both.
+    pub fn get(&self, name: &str) -> Option<String> {
+        self.0.as_ref()?.now(name)
+    }
+}
+
 impl Memory {
     pub fn open(folder: &Path, project: &Path, window: Option<u64>, session: &str) -> io::Result<Memory> {
         let part = window.map_or(LIST_BYTES, |w| usize::try_from(w).unwrap_or(usize::MAX) / LIST_PART * BYTES_PER_TOKEN);
@@ -701,6 +712,14 @@ impl Memory {
             text += &format!("\n\n[Not shown, since it was too much: {}. Ask for them by name.]", cut(&left.join(", "), 2_000));
         }
         text
+    }
+
+    /// The files with this name as they are now. Unlike [`read`](Self::read), the agent does not count as having seen them.
+    fn now(&self, name: &str) -> Option<String> {
+        let name = format!("{}.md", name_of(name).ok()?);
+        let of = |s| std::fs::read_to_string(self.place(s).join(&name)).ok();
+        let all: Vec<_> = [Scope::Project, Scope::User].into_iter().filter_map(of).collect();
+        (!all.is_empty()).then(|| all.join("\n"))
     }
 
     /// Gives the memories of these names, and those that fit these words best. Without either, it lists all.
