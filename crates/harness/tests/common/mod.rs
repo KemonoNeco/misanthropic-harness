@@ -231,3 +231,25 @@ pub fn check_order(messages: &[Message]) {
     }
     assert!(open.is_none() && !matches!(messages.last(), Some(Message::Assistant(_)) | None), "{messages:?}");
 }
+
+/// Asks once, and gives the question. The command itself must be harmless.
+pub async fn question(r: &mut Rig, tool: &str, c: &str) -> String {
+    let before = r.user.count();
+    let e = r.call(tool, json!({ "command": c })).await.unwrap_err();
+    assert_eq!((e.kind, r.user.count()), ("declined", before + 1), "{c}: {}", e.message);
+    last_question(r)
+}
+
+/// A command of 100 KB that names many files, some of which are there.
+pub fn long_command() -> String {
+    let lines: String = (0..4000).map(|i| format!("some/dir/word{i} src/w{i}.txt d{i}/a\n")).collect();
+    format!("cat > a.txt <<'E'\n{lines}E")
+}
+
+pub fn last_question(r: &Rig) -> String {
+    r.user.asked.lock().unwrap().last().unwrap().to_string()
+}
+
+pub fn kind(r: Result<Output, Refused>) -> &'static str {
+    r.map_or_else(|e| e.kind, |_| "ran")
+}
