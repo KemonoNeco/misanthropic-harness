@@ -30,12 +30,17 @@ It remembers these, so you give them once:
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
   --window TOKENS   how much the model can hold
-  --clear DIR       a model that is not on this computer may later go over conversations in this folder.
-                    Without it, it learns nothing by itself from them. Can be repeated
+  --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
+                    conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
+  --folder DIR      a folder besides the project that it always works in without asking. Can be repeated
+  --unfolder DIR    takes that back
+  --key-file FILE   a file with keys or passwords that it may ask to open. All others are refused. Can be repeated
+  --no-key-files    takes all of these back
   --trust-reviews   what the model learns when it goes over a conversation counts at once, not as a draft
   --distrust-reviews  takes that back. So does another model
-  --off PART        character, skills, reviews or outcomes
+  --off PART        character, skills, reviews, outcomes, folders (asking for more), undo, scripts (in a fence) or
+                    clearance (keeping folders from services)
   --on PART         the same back on
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code when you say so, with your own login there. You see
@@ -125,6 +130,18 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 unclear.push((whole.clone(), v.clone()));
                 remembered.push(Box::new(move |c| c.cleared.retain(|f| *f != whole && !is_same(f, &v))));
             }
+            "--folder" => {
+                let v = value()?;
+                let v = std::fs::canonicalize(&v).map_err(|e| format!("{v}: {e}"))?;
+                remembered.push(Box::new(|c| if !c.working.contains(&v) { c.working.push(v) }));
+            }
+            "--unfolder" => {
+                let v = std::path::absolute(value()?)?;
+                let whole = std::fs::canonicalize(&v).unwrap_or_else(|_| v.clone());
+                remembered.push(Box::new(move |c| c.working.retain(|f| *f != whole && !is_same(f, &v))));
+            }
+            "--key-file" => { let v = std::path::absolute(value()?)?; remembered.push(Box::new(|c| if !c.key_files.contains(&v) { c.key_files.push(v) })) }
+            "--no-key-files" => remembered.push(Box::new(|c| c.key_files.clear())),
             "--distrust-reviews" => remembered.push(Box::new(|c| c.passed = false)),
             "--trust-reviews" => remembered.push(Box::new(|c| c.passed = true)),
             "--off" => { let p = part(value()?)?; remembered.push(Box::new(move |c| if !c.off.contains(&p) { c.off.push(p) })) }
@@ -171,6 +188,11 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     if chosen.url != before.url && !all.iter().any(|a| a == "--key-env") {
         chosen.key_env = None;
     }
+    // Neither is what one service may see for another.
+    if chosen.service() != before.service() {
+        chosen.cleared.retain(|f| !before.cleared.contains(f) || all.iter().any(|a| std::fs::canonicalize(a).is_ok_and(|a| a == *f)));
+        chosen.cleared.extend(chosen.cleared_before(&home)?);
+    }
     Ok((args, home, chosen))
 }
 
@@ -203,14 +225,52 @@ impl Program for Window {
     }
 }
 
+/// Asks the user in the terminal, before the window is there. Without a terminal, that is a no.
+fn agrees(question: &str) -> bool {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return false;
+    }
+    print!("{} [y/N] ", misan_tui::clean(question));
+    let mut line = String::new();
+    let _ = std::io::stdout().flush().and_then(|()| std::io::stdin().lock().read_line(&mut line));
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Has the user clear what a conversation with a model elsewhere needs. They can also do without what was learned.
+fn cleared(assistant: Assistant, choices: &Choices, resume: Option<&str>) -> Result<Assistant, Failure> {
+    let (own, learned) = assistant.missing(resume)?;
+    let service = choices.service().unwrap_or_default();
+    let list = |all: &[PathBuf]| all.iter().map(|p| misan_harness::settings::display(p)).collect::<Vec<_>>().join("\n  ");
+    if let Some(own) = own {
+        if !agrees(&format!("May {service} see what is in this folder, now and later?\n  {}\n", list(std::slice::from_ref(&own)))) {
+            return Err(format!("Nothing was sent. --clear lets {service} see what is in {}.", list(&[own])).into());
+        }
+        assistant.clear(&[own])?;
+    }
+    if learned.is_empty() {
+        return Ok(assistant);
+    }
+    if agrees(&format!("What the assistant knows also comes from these folders. May {service} see them, too?\n  {}\n", list(&learned))) {
+        assistant.clear(&learned)?;
+        return Ok(assistant);
+    }
+    println!("Then this conversation goes without what it learned in others.");
+    Ok(assistant.apart())
+}
+
 async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newest: bool) -> Result<(), Failure> {
     let resume = match newest {
         true => Some(assistant.store().list(&Which { most: 1, ..Which::default() })?.pop().ok_or("There is no conversation yet.")?.id),
         false => None,
     };
+    let assistant = cleared(assistant, &choices, resume.as_deref())?;
     let config = assistant.conversation(resume.as_deref())?;
+    if let Some(why) = assistant.no_fence() {
+        println!("Scripts can't run in a fence here, so commands ask as they always do: {why}.");
+    }
     if assistant.upkeep().is_some() && !assistant.learns(resume.as_deref()) {
-        println!("The model is not on this computer, so the assistant won't go over what you say here. --clear DIR allows it for a folder.");
+        println!("The assistant won't go over what you say here later, since {} may not see all that it knows. --clear DIR allows a folder.", choices.service().unwrap_or_default());
     }
     let upkeep = assistant.upkeep().cloned();
     let works = tokio::spawn(async move {
@@ -235,7 +295,7 @@ fn start() -> Result<(), Failure> {
     choices.save(&home)?;
     let is_new = (&before.model, &before.url, &before.key_env) != (&choices.model, &choices.url, &choices.key_env);
     if before.is_local() && !choices.is_local() {
-        println!("The new model is not on this computer. What the assistant knows already goes along: its character, notes, skills and memory.");
+        println!("The new model is not on this computer. Its service sees a folder, and what was learned there, only once you clear it.");
     }
     match args.what {
         What::Hourly(on) => {
@@ -336,7 +396,8 @@ mod tests {
         assert!(c.key_env.as_deref() == Some("A_KEY") && c.cleared.len() == 1);
         assert_eq!(given(&["--url", "https://b/v1"], c.clone()).unwrap().2.key_env, None);
         let claude = given(&["--claude"], c.clone()).unwrap().2;
-        assert!(claude.url.is_none() && claude.key_env.is_none() && !claude.passed);
+        assert!(claude.url.is_none() && claude.key_env.is_none() && !claude.passed && claude.cleared.is_empty());
+        assert_eq!(given(&["--claude", "--clear", name], c.clone()).unwrap().2.cleared.len(), 1);
         assert_eq!(given(&["--model", "x"], c.clone()).unwrap().2.key_env.as_deref(), Some("A_KEY"));
         assert!(!given(&["--distrust-reviews"], c.clone()).unwrap().2.passed);
         assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
@@ -359,6 +420,16 @@ mod tests {
         assert!(both.cleared.len() == 2 && given(&["--unclear", part.to_str().unwrap()], both.clone()).is_err());
         assert!(given(&["--unclear", part.to_str().unwrap(), "--unclear", all.to_str().unwrap()], both).unwrap().2.cleared.is_empty());
         assert!(given(&["--unclear", dir.path().join("typo").to_str().unwrap()], c).unwrap_err().to_string().contains("is not cleared"));
+    }
+
+    #[test]
+    fn folders_and_key_files_can_be_given_and_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = dir.path().to_str().unwrap();
+        let (_, _, c) = given(&["--folder", name, "--key-file", name], Choices::default()).unwrap();
+        assert!(c.working.len() == 1 && c.key_files.len() == 1);
+        let (_, _, c) = given(&["--unfolder", name, "--no-key-files"], c).unwrap();
+        assert!(c.working.is_empty() && c.key_files.is_empty());
     }
 
     #[test]

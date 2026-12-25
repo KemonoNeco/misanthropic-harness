@@ -1,0 +1,566 @@
+//! The tool, and one run of a script from the rights that it is given to when they are taken back.
+
+use crate::windows::{names, Container, Letter, Reach, Stop};
+use futures::future::BoxFuture;
+use misan_harness::guard::Job;
+use misan_harness::settings::{display, native, Paths, Settings};
+use misan_harness::tools::{args, blocking, Access, Output, Plan, Spec, Tool};
+use misan_plugin_undo::{Kept, Store, Watched};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs::File;
+use std::io;
+use std::os::windows::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+const NAME: &str = "Script";
+/// The time that a script gets unless the call names another one, and the most.
+const SECONDS: (u64, u64) = (120, 600);
+/// The most that a script can say, and the most of it that the model reads.
+const MOST_SAID: u64 = 50_000_000;
+const SHOWN: usize = 30_000;
+/// How long a script waits for another one to end.
+const WAITS: Duration = Duration::from_secs(600);
+/// The variables that a script gets as they are. All others may be private.
+const ENV: &[&str] = &[
+    "SystemRoot", "windir", "SystemDrive", "ComSpec", "PATH", "PATHEXT", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "ProgramFiles",
+    "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "LANG", "TZ",
+];
+/// And those that lead to its own folder instead of the user's.
+const HOMES: &[&str] = &["TEMP", "TMP", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA"];
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Language {
+    PowerShell,
+    Python,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Args {
+    language: Language,
+    script: String,
+    folder: Option<String>,
+    seconds: Option<u64>,
+}
+
+pub struct Script {
+    spec: Spec,
+    own: PathBuf,
+    drafts: PathBuf,
+    store: Store,
+}
+
+impl Script {
+    pub fn new(own: PathBuf, drafts: PathBuf, store: Store) -> Script {
+        let text = format!(
+            "Runs a script inside a fence. It works in one folder, reaches nothing else and no network, and needs no question where you may \
+             change files. What it changes can be put back. Prefer it to a command for work on files that needs neither the network nor \
+             other folders, such as sorting, renaming, converting or counting.\n\
+             - Without a folder, it works in {}, which is yours for this session.\n\
+             - The folder is the root of a drive of its own while the script runs, and the current folder. Use relative paths.\n\
+             - Files over 1 MB can be moved, deleted or replaced, but not written into. Files with keys are not there for it. .git, files \
+             that tell agents or programs what to do, and files with a second name elsewhere can only be read.\n\
+             - Programs that the user installed for themselves alone can't be started, apart from Python.",
+            display(&drafts)
+        );
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "language": {"type": "string", "enum": ["powershell", "python"]},
+                "script": {"type": "string", "description": "The text of the script"},
+                "folder": {"type": "string", "description": "The folder to work in, as narrow as possible. In others than your working folders, the user is asked"},
+                "seconds": {"type": "integer", "description": format!("How long it may take, {} at most. {} if not given", SECONDS.1, SECONDS.0)}
+            },
+            "required": ["language", "script"],
+            "additionalProperties": false
+        });
+        Script { spec: Spec::new(NAME, &text, schema), own, drafts, store }
+    }
+}
+
+impl Tool for Script {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        let a: Args = args(NAME, input)?;
+        let paths = match &a.folder {
+            Some(f) => Paths::of(project, [f.as_str()])?,
+            None => Paths::of(project, [display(&self.drafts).as_str()])?,
+        };
+        if !paths.real()[0].is_dir() {
+            return Err(format!("There is no folder {}.", display(&paths.real()[0])));
+        }
+        let seconds = a.seconds.unwrap_or(SECONDS.0);
+        if !(1..=SECONDS.1).contains(&seconds) {
+            return Err(format!("A script gets between 1 and {} seconds.", SECONDS.1));
+        }
+        Ok(Plan { timeout_ms: None, ..Access::Within(paths).into() })
+    }
+
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let a = match args::<Args>(NAME, job.input()) {
+            Ok(a) => a,
+            Err(e) => return Box::pin(async { Output::error(e) }),
+        };
+        let run = Run {
+            own: self.own.clone(),
+            folder: job.paths()[0].clone(),
+            is_draft: job.paths()[0].starts_with(&self.drafts),
+            store: self.store.clone(),
+            settings: job.shared_settings(),
+            args: a,
+            ended: Arc::default(),
+        };
+        // If nobody waits for the result any more, the script is stopped, and its rights are still taken back.
+        let ends = Ends(run.ended.clone());
+        Box::pin(async move {
+            let out = blocking(move || {
+                let _job = job;
+                run.go().unwrap_or_else(|e| Output::error(format!("The script did not run: {e}.")))
+            })
+            .await;
+            drop(ends);
+            out
+        })
+    }
+}
+
+/// Whether nobody waits any more, and how to stop what runs.
+#[derive(Default)]
+struct Ended {
+    over: bool,
+    stop: Option<Stop>,
+}
+
+struct Ends(Arc<Mutex<Ended>>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        let mut e = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        e.over = true;
+        if let Some(stop) = &e.stop {
+            stop.stop();
+        }
+    }
+}
+
+struct Run {
+    own: PathBuf,
+    folder: PathBuf,
+    is_draft: bool,
+    store: Store,
+    settings: Arc<Settings>,
+    args: Args,
+    ended: Arc<Mutex<Ended>>,
+}
+
+/// What has to be undone after a script, saved before anything is done. If the program is cut off, the next one does it.
+#[derive(Serialize, Deserialize)]
+struct Open {
+    container: String,
+    letter: char,
+    folder: PathBuf,
+    /// Where else files are that got rights.
+    kept: Option<PathBuf>,
+}
+
+impl Open {
+    fn at(own: &Path) -> PathBuf {
+        own.join("open.json")
+    }
+
+    fn save(&self, own: &Path) -> io::Result<()> {
+        std::fs::write(Self::at(own), serde_json::to_vec(self)?)
+    }
+
+    /// Takes all rights back. Only once nothing of the script runs any more.
+    fn close(&self, own: &Path) -> io::Result<()> {
+        let container = Container::new(&self.container)?;
+        let mut failed = None;
+        let mut left: Vec<_> = [Some(self.folder.clone()), self.kept.clone()].into_iter().flatten().collect();
+        while let Some(path) = left.pop() {
+            let Ok(kind) = std::fs::symlink_metadata(&path) else { continue };
+            // What a link leads to never got rights, and is not asked about.
+            if kind.is_symlink() {
+                continue;
+            }
+            if kind.is_dir() {
+                left.extend(std::fs::read_dir(&path).into_iter().flatten().flatten().map(|e| e.path()));
+            }
+            // It may be gone by now.
+            if let Some(e) = container.revoke(&path).err().filter(|_| path.exists()) {
+                failed = Some(io::Error::other(format!("rights to {} could not be taken back: {e}", display(&path))));
+            }
+        }
+        // The id counts for nothing without a container that has it, and none gets this name again.
+        container.forget();
+        Letter::clear(self.letter, &self.folder);
+        std::fs::remove_file(Self::at(own))?;
+        failed.map_or(Ok(()), Err)
+    }
+}
+
+/// Only one script runs at a time, in all programs that use this folder. Else two could change the rights of a file at once, and an
+/// undo of one would hold what the other did.
+fn alone(own: &Path, most: Duration, over: impl Fn() -> bool) -> io::Result<File> {
+    let file = File::options().create(true).truncate(false).write(true).open(own.join("lock"))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            _ if over() => return Err(io::Error::other("it was stopped")),
+            _ if start.elapsed() > most => return Err(io::Error::other("another script still runs")),
+            _ => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    if let Ok(text) = std::fs::read(Open::at(own)) {
+        match serde_json::from_slice::<Open>(&text) {
+            Ok(open) => open.close(own)?,
+            // Cut off while it was written, so nothing was done yet.
+            Err(_) => std::fs::remove_file(Open::at(own))?,
+        }
+    }
+    Ok(file)
+}
+
+/// Whether a script can be fenced on this computer.
+pub fn try_out(folder: &Path) -> io::Result<()> {
+    let own = folder.join("own");
+    std::fs::create_dir_all(&own)?;
+    let Ok(_lock) = alone(&own, Duration::ZERO, || false) else { return Ok(()) };
+    let place = tempfile_in(&own)?;
+    let test = place.0.join("in");
+    std::fs::create_dir(&test)?;
+    let secret = place.0.join("out.txt");
+    std::fs::write(&secret, "secret")?;
+    let inside = Inside::new(&own, &test, None)?;
+    let said = place.0.join("said.txt");
+    let line = format!("cmd.exe /d /c echo a> a.txt & type \"{}\"", native(&secret).display());
+    let ran = inside.start(&line, &test, &place.0, &said).and_then(|r| r.wait(Duration::from_secs(20)));
+    inside.close()?;
+    ran?;
+    let text = std::fs::read_to_string(&said).unwrap_or_default();
+    if !test.join("a.txt").exists() || text.contains("secret") {
+        return Err(io::Error::other("a script could not write into its folder, or read a file outside of it"));
+    }
+    Ok(())
+}
+
+/// A folder that is removed when this is dropped.
+struct Place(PathBuf);
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn tempfile_in(own: &Path) -> io::Result<Place> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let place = own.join(format!("run-{}-{now}", std::process::id()));
+    std::fs::create_dir(&place)?;
+    Ok(Place(place))
+}
+
+/// A container with its folder as a drive.
+struct Inside {
+    own: PathBuf,
+    open: Open,
+    container: Container,
+    letter: Option<Letter>,
+}
+
+impl Inside {
+    /// The rights to the folder itself and what is made in it.
+    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>) -> io::Result<Inside> {
+        let letter = Letter::new(folder)?;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept };
+        open.save(own)?;
+        let container = Container::new(&open.container)?;
+        let inside = Inside { own: own.into(), open, container, letter: Some(letter) };
+        inside.container.grant(folder, Reach::Stays)?;
+        Ok(inside)
+    }
+
+    /// `home` stands in for the folders of the user. Windows wants one of them to start anything in a container.
+    fn start(&self, line: &str, home: &Path, place: &Path, said: &Path) -> io::Result<crate::windows::Running> {
+        let nothing = place.join("nothing");
+        std::fs::write(&nothing, "")?;
+        let out = File::create(said)?;
+        let root = self.letter.as_ref().map(Letter::root).unwrap_or_default();
+        let mut env: Vec<_> = std::env::vars_os().filter(|(n, _)| ENV.iter().any(|e| n.eq_ignore_ascii_case(e))).collect();
+        env.extend(HOMES.iter().map(|n| (n.into(), native(home).into_os_string())));
+        env.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+        self.container.start(line.as_ref(), &root, &env, &File::open(nothing)?, &out)
+    }
+
+    fn close(mut self) -> io::Result<()> {
+        self.end()
+    }
+
+    fn end(&mut self) -> io::Result<()> {
+        let Some(letter) = self.letter.take() else { return Ok(()) };
+        drop(letter);
+        self.open.close(&self.own)
+    }
+}
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        // The next script tries again.
+        let _ = self.end();
+    }
+}
+
+impl Run {
+    fn over(&self) -> bool {
+        self.ended.lock().unwrap_or_else(PoisonError::into_inner).over
+    }
+
+    /// What the script must not change, but only read, if at all.
+    fn stays(&self, path: &Path) -> bool {
+        self.settings.stays_as_it_is(path)
+    }
+
+    fn go(self) -> io::Result<Output> {
+        let _lock = alone(&self.own, WAITS, || self.over())?;
+        let python = if self.args.language == Language::Python { Some(python(&self.own)?) } else { None };
+        // What is made in the folder for drafts is of no worth to the user.
+        let watched = if self.is_draft {
+            None
+        } else {
+            Some(self.store.watch("A script", std::slice::from_ref(&self.folder), |p| self.stays(p))?)
+        };
+        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place))?;
+        if self.is_draft {
+            self.grant_drafts(&inside.container)?;
+        }
+        let held = watched.as_ref().map(|w| self.grant(&inside.container, w)).transpose()?.unwrap_or_default();
+        let place = tempfile_in(&self.own)?;
+        let given = place.0.join("given");
+        std::fs::create_dir(&given)?;
+        inside.container.grant(&given, Reach::All)?;
+        let (code, said, late) = self.start(&inside, &place.0, &given, python.as_deref())?;
+        let root = inside.letter.as_ref().map(Letter::root).unwrap_or_default();
+        // First, so that nothing of it changes files after they were looked at.
+        inside.close()?;
+        for (name, mut file) in held {
+            if !name.exists() {
+                io::copy(&mut file, &mut File::create(&name)?)?;
+            }
+        }
+        let changes = watched.map(Watched::done).transpose()?.flatten();
+        let mut text = said.replace(&*root.to_string_lossy(), &format!("{}\\", native(&self.folder).display()));
+        text = text.trim_end().into();
+        if text.is_empty() {
+            text = "It wrote nothing.".into();
+        }
+        if let Some(step) = changes {
+            // Files that it could not have been given, had they been there before.
+            let bad: Vec<_> = step.changed().into_iter().filter(|p| self.stays(p)).collect();
+            // None of them was there before, since those were left out.
+            for path in bad.iter().rev() {
+                let kind = std::fs::symlink_metadata(path)?.file_type();
+                let gone = if kind.is_dir() || kind.is_symlink_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
+                gone.map_err(|e| io::Error::other(format!("it made {}, which only the user may allow, and that is still there: {e}", display(path))))?;
+            }
+            if !bad.is_empty() {
+                let bad: Vec<_> = bad.iter().map(|p| display(p)).collect();
+                text += &format!("\n\nThese were taken away again, since only the user may allow such files: {}.", bad.join(", "));
+            }
+            text += &format!("\n\nIt changed {} files. Step {} for an undo.", step.changed().len() - bad.len(), step.id);
+        }
+        Ok(match (code, late) {
+            (Some(0), _) => Output::ok(text),
+            (Some(code), _) => Output::error(format!("{text}\n\nIt ended with {code}.")),
+            (None, true) => Output::error(format!("{text}\n\nIt was stopped, since it said too much.")),
+            (None, false) => Output::error(format!("{text}\n\nIt was stopped, since the time was up.")),
+        })
+    }
+
+    /// Gives rights to what earlier scripts and the agent left there.
+    fn grant_drafts(&self, container: &Container) -> io::Result<()> {
+        let mut left = vec![self.folder.clone()];
+        while let Some(folder) = left.pop() {
+            for e in std::fs::read_dir(folder)? {
+                let e = e?;
+                let (path, kind) = (e.path(), e.file_type()?);
+                if kind.is_symlink() || (kind.is_file() && names(&path)?.iter().any(|n| !n.starts_with(&self.folder))) {
+                    continue;
+                }
+                container.grant(&path, Reach::All)?;
+                if kind.is_dir() {
+                    left.push(path);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Gives rights to each file that is there, but for those with keys.
+    ///
+    /// Rights belong to a file and not to one of its names, so a script that may delete it may do so under all of them. The kept
+    /// states of large files are such names. They are returned with the open file, from which they can be made again.
+    fn grant(&self, container: &Container, watched: &Watched) -> io::Result<Vec<(PathBuf, File)>> {
+        let mut held = vec![];
+        let holds = |folder: &Path| watched.skipped().iter().any(|s| s.starts_with(folder));
+        for (path, kept) in watched.files() {
+            let reach = match kept {
+                Kept::Not => continue,
+                // Moving it would move what is in there too.
+                Kept::Folder if holds(path) => Reach::Stays,
+                Kept::Folder => Reach::All,
+                Kept::Copied | Kept::Linked => {
+                    let mut others = names(path)?;
+                    others.retain(|n| !n.starts_with(&self.folder));
+                    if others.iter().any(|n| !n.starts_with(self.store.folder())) {
+                        Reach::Read
+                    } else if others.is_empty() {
+                        Reach::All
+                    } else {
+                        for name in others {
+                            held.push((name, File::open(path)?));
+                        }
+                        Reach::Move
+                    }
+                }
+            };
+            container.grant(path, reach).map_err(|e| io::Error::other(format!("{}: {e}", display(path))))?;
+        }
+        let mut left: Vec<_> = watched.skipped().iter().filter(|p| !self.settings.holds_credentials(p)).cloned().collect();
+        while let Some(path) = left.pop() {
+            let kind = std::fs::symlink_metadata(&path)?;
+            if kind.is_symlink() || self.settings.holds_credentials(&path) {
+                continue;
+            }
+            container.grant(&path, Reach::Read)?;
+            if kind.is_dir() {
+                left.extend(std::fs::read_dir(&path)?.flatten().map(|e| e.path()));
+            }
+        }
+        Ok(held)
+    }
+
+    /// Gives the exit code, what it said, and whether that was too much.
+    fn start(&self, inside: &Inside, place: &Path, given: &Path, python: Option<&Path>) -> io::Result<(Option<u32>, String, bool)> {
+        let shown = |p: &Path| native(p).display().to_string();
+        let (file, text, line) = match self.args.language {
+            // Without the mark, PowerShell reads the file in an old code page.
+            Language::PowerShell => (
+                "script.ps1",
+                format!("\u{feff}[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n{}", self.args.script),
+                "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File",
+            ),
+            Language::Python => ("script.py", self.args.script.clone(), ""),
+        };
+        let file = given.join(file);
+        std::fs::write(&file, text)?;
+        let line = match python {
+            Some(p) => format!("\"{}\" -X utf8 \"{}\"", shown(p), shown(&file)),
+            None => format!("{line} \"{}\"", shown(&file)),
+        };
+        let said = place.join("said.txt");
+        let running = inside.start(&line, given, place, &said)?;
+        {
+            let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
+            if ended.over {
+                return Err(io::Error::other("it was stopped"));
+            }
+            ended.stop = Some(running.stop());
+        }
+        let end = Instant::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0));
+        let (mut code, mut too_much) = (None, false);
+        while code.is_none() && !too_much && Instant::now() < end {
+            code = running.wait(Duration::from_millis(200))?;
+            too_much = std::fs::metadata(&said)?.len() > MOST_SAID;
+        }
+        drop(running);
+        Ok((code, shorten(&String::from_utf8_lossy(&std::fs::read(&said)?)), too_much && code.is_none()))
+    }
+}
+
+/// The beginning and the end of a long text.
+fn shorten(text: &str) -> String {
+    if text.len() <= SHOWN {
+        return text.into();
+    }
+    let (a, b) = (text.floor_char_boundary(SHOWN / 2), text.ceil_char_boundary(text.len() - SHOWN / 2));
+    format!("{}\n\n[{} bytes left out]\n\n{}", &text[..a], b - a, &text[b..])
+}
+
+/// The Python of the user, as a copy that every container may read. Theirs lies in a folder that is only for them, and stays as it is.
+fn python(own: &Path) -> io::Result<PathBuf> {
+    let none = || io::Error::other("Python is not installed. PowerShell is there");
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    // The one of the store is only a sign for its page, or can't be started like this.
+    let found = std::env::split_paths(&path).map(|d| d.join("python.exe")).find(|p| p.is_file() && !display(p).contains("/WindowsApps/"));
+    let real = std::process::Command::new(found.ok_or_else(none)?).args(["-I", "-c", "import sys; print(sys.base_prefix)"]).output()?;
+    let home = PathBuf::from(String::from_utf8_lossy(&real.stdout).trim());
+    let exe = home.join("python.exe");
+    let time = exe.metadata().map_err(|_| none())?.modified()?.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let stamp = format!("{}\n{time}", display(&home));
+    let copy = own.join("python");
+    if std::fs::read_to_string(copy.join("from.txt")).is_ok_and(|s| s == stamp) {
+        return Ok(copy.join("python.exe"));
+    }
+    if copy.exists() {
+        std::fs::remove_dir_all(&copy)?;
+    }
+    std::fs::create_dir(&copy)?;
+    // Before the files are there, so that they all get the right from the folder.
+    Container::any()?.grant(&copy, Reach::ReadAll)?;
+    let mut left = vec![(home, copy.clone())];
+    while let Some((from, to)) = left.pop() {
+        for e in std::fs::read_dir(&from)? {
+            let e = e?;
+            let (name, kind) = (e.file_name(), e.file_type()?);
+            if kind.is_dir() && !["__pycache__", "test", "tests", "Doc"].iter().any(|n| name == *n) {
+                std::fs::create_dir(to.join(&name))?;
+                left.push((e.path(), to.join(name)));
+            } else if kind.is_file() {
+                std::fs::copy(e.path(), to.join(name))?;
+            }
+        }
+    }
+    std::fs::write(copy.join("from.txt"), stamp)?;
+    Ok(copy.join("python.exe"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rights(folder: &Path) -> String {
+        let out = std::process::Command::new("icacls").arg(native(folder)).arg("/T").output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn what_a_cut_off_program_left_is_taken_back_by_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, folder) = (dir.path().join("own"), dir.path().canonicalize().unwrap().join("work"));
+        std::fs::create_dir_all(folder.join("a/b")).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        std::fs::write(folder.join("a/b/c.txt"), "c").unwrap();
+        let before = rights(&folder);
+        let mut inside = Inside::new(&own, &folder, None).unwrap();
+        inside.container.grant(&folder.join("a/b/c.txt"), Reach::All).unwrap();
+        let root = inside.letter.as_ref().unwrap().root();
+        assert!(rights(&folder) != before && root.join("a/b/c.txt").exists());
+        // As if the program had ended here.
+        std::mem::forget(inside.letter.take());
+        drop(inside);
+        assert!(root.exists() && Open::at(&own).exists());
+        drop(alone(&own, Duration::ZERO, || false).unwrap());
+        assert!(!root.exists() && !Open::at(&own).exists());
+        assert_eq!(rights(&folder), before);
+    }
+}

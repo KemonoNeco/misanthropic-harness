@@ -2467,6 +2467,40 @@ async fn what_was_typed_before_and_key_stores_ask_before_reading() {
 }
 
 #[tokio::test]
+async fn where_the_user_wants_it_files_with_keys_are_refused_and_not_asked_about() {
+    let files = [
+        ".env", ".env.local", ".ssh/id_ed25519", "id_rsa", ".aws/credentials", ".git-credentials", ".npmrc", ".bash_history", "a.pfx", "a.p12", "a.jks",
+        "a.ppk", "vault.kdbx", ".config/gh/hosts.yml", ".cargo/credentials.toml", "Chrome/User Data/Default/Login Data",
+        "Firefox/Profiles/x/logins.json", "Microsoft/Protect/x",
+    ];
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().allow("Read").unwrap().refuse_keys(&[]));
+    for name in files {
+        let p = r.put(name, "a=1\n");
+        for (tool, input) in [
+            ("Read", json!({"file_path": p})),
+            ("Write", json!({"file_path": p, "content": "x"})),
+            ("Bash", json!({"command": format!("cat '{name}'")})),
+        ] {
+            let e = r.call(tool, input).await.unwrap_err();
+            assert!(e.message.contains("settings refuse that"), "{tool} {name}: {}", e.message);
+        }
+    }
+    r.put("notes.txt", "a");
+    r.read("notes.txt").await;
+    r.call("Bash", json!({"command": "echo a"})).await.unwrap();
+    assert_eq!(r.user.count(), 0);
+    // One that the user named is asked about again, for tools alone.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".env");
+    std::fs::write(&file, "a=1").unwrap();
+    let mut r = Rig::with(|s| s.refuse_keys(std::slice::from_ref(&file)));
+    r.user.will(Answer::Yes);
+    r.call("Read", json!({"file_path": file})).await.unwrap();
+    let e = r.call("Bash", json!({"command": format!("cat '{}'", display(&file))})).await.unwrap_err();
+    assert!(r.user.count() == 1 && e.message.contains("settings refuse that"));
+}
+
+#[tokio::test]
 async fn the_mark_for_a_key_that_was_not_saved_is_not_written_over_the_key() {
     let mut r = Rig::new();
     r.put("a.txt", "key = something\nother = 1\n");

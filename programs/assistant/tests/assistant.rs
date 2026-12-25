@@ -33,7 +33,7 @@ impl Model for Friend {
 fn choices(home: &Path) -> Choices {
     let own = home.join("workspace");
     std::fs::create_dir_all(&own).unwrap();
-    Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared: vec![own], ..Choices::default() }
+    Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared: vec![own.canonicalize().unwrap()], ..Choices::default() }
 }
 
 fn open(home: &Path, choices: Choices, model: &Arc<Friend>) -> Assistant {
@@ -73,8 +73,7 @@ async fn a_conversation_is_gone_over_once_and_the_next_one_knows_of_it() {
 async fn a_model_elsewhere_goes_over_nothing_that_was_not_cleared_and_all_can_be_off() {
     let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
     let a = open(home.path(), Choices { cleared: vec![], ..choices(home.path()) }, &model);
-    say(&a, None, "I bought a boat!").await;
-    assert!(!a.learns(None) && a.upkeep().unwrap().run_due().await.done.is_empty());
+    assert!(a.conversation(None).is_err() && !a.learns(None) && a.upkeep().unwrap().run_due().await.done.is_empty());
 
     model.0.lock().unwrap().clear();
     let off = Choices { off: Part::ALL.iter().map(|(_, p)| *p).collect(), ..choices(home.path()) };
@@ -175,4 +174,81 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     let with = |word: &str| sent.iter().filter(|s| s.contains(word)).count();
     // Two requests for each run, and half of the runs with each version.
     assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_there() {
+    let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let how = || Reviews { rest: Duration::ZERO, ..Reviews::default() };
+    let at = |c: &Choices, p: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), p, how()).unwrap();
+    // Here, a conversation in a private folder that is gone over.
+    let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), cleared: vec![], ..choices(home.path()) };
+    let a = at(&local, Some(project.path()));
+    assert_eq!(a.missing(None).unwrap(), (None, vec![]));
+    say(&a, None, "PRIVATE").await;
+    // Elsewhere.
+    let far = choices(home.path());
+    let private = project.path().canonicalize().unwrap();
+    let a = at(&far, Some(project.path()));
+    assert_eq!(a.missing(None).unwrap().0, Some(private.clone()));
+    let Err(e) = a.conversation(None) else { panic!("it began") };
+    assert!(e.contains("models.example may not see"), "{e}");
+    // In its own folder, which is cleared, it is what it learned.
+    let a = at(&far, None);
+    assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
+    assert!(a.conversation(None).is_err() && !a.learns(None));
+    let a = a.apart();
+    model.0.lock().unwrap().clear();
+    say(&a, None, "Hi").await;
+    {
+        let sent = model.0.lock().unwrap();
+        assert!(!sent[0].0.contains("How to talk") && !format!("{sent:?}").contains("PRIVATE"));
+    }
+    a.clear(&[private.clone()]).unwrap();
+    let a = at(&far, None);
+    assert!(a.missing(None).unwrap().1.is_empty() && a.conversation(None).is_ok() && a.learns(None));
+    // It is there again at the next start, and for no other service.
+    let c = Choices { cleared: vec![], ..far };
+    std::fs::write(home.path().join("choices.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+    assert!(Choices::read(home.path()).unwrap().cleared.contains(&private));
+    let other = Choices { url: Some("https://other.example/v1".into()), ..c };
+    assert!(other.cleared_before(home.path()).unwrap().is_empty());
+}
+
+/// Says what it was told to call.
+struct Calls(Mutex<Vec<Reply>>, Mutex<Vec<String>>);
+
+impl Model for Calls {
+    fn name(&self) -> &str {
+        "calls"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{:?}", r.messages.last()));
+        let reply = self.0.lock().unwrap().pop().unwrap_or_else(|| says("ok"));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn scripts_run_in_a_fence_and_what_they_did_can_be_taken_back() {
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(project.path().join("a.txt"), "a").unwrap();
+    std::fs::write(project.path().join(".env"), "KEY=1").unwrap();
+    let script = calls(&[("Script", json!({"language": "powershell", "folder": ".", "script": "Set-Content a.txt b\nSet-Content b.txt b"}))]);
+    let draft = calls(&[("Script", json!({"language": "powershell", "script": "Set-Content b.txt b; 'drafted'"}))]);
+    let env = calls(&[("Read", json!({"file_path": project.path().join(".env")}))]);
+    let model = Arc::new(Calls(Mutex::new(vec![env, draft, script]), Mutex::default()));
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(home.path(), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
+    assert_eq!(a.no_fence(), None);
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    let heard = model.1.lock().unwrap().clone();
+    assert!(heard[1].contains("Step ") && heard[2].contains("drafted") && heard[3].contains("settings refuse"), "{heard:?}");
+    assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap().trim(), "b");
+    let undo = misan_plugin_undo::Undo::new(&home.path().join("undo")).unwrap();
+    let step = undo.store().steps().unwrap().remove(0);
+    assert_eq!(undo.store().back(step.id, None, false).unwrap().done.len(), 2);
+    assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap(), "a");
 }

@@ -35,6 +35,8 @@ project.
 | `tool` | A tool for every agent, also for Explore and Plan agents, which should not change files |
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
+| `asks` | A check of every call that can have the user asked first, whatever they allowed. `Look::leaves` says whether something may go to another computer |
+| `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant` |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
@@ -114,7 +116,10 @@ outside, the output of commands that get something from another computer (such a
 files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
 the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
 
-What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`) is marked for the model as text that is not the user's.
+`Access::Within` is for a tool that runs something in a fence. It needs no question in folders where files may be changed without one, so
+it has to make sure that nothing else is reached, no key file either.
+
+What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`, and also `Access::Within`) is marked for the model as text that is not the user's.
 An agent that wants to copy it into the memory has to ask, as with a web page.
 
 Not covered: files of the project, notices with the output of a background task, programs that nobody knows to load something, and messages from other sessions.

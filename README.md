@@ -212,9 +212,14 @@ It remembers these options. `--help` shows the others.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
   400,000 tokens a day. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
-- **A model that is not on this computer** only goes over conversations in folders that you named with `--clear`, until you take that
-  back with `--unclear`. But what the assistant already learned is part of every conversation, so it goes to whichever model you choose.
-  And if you go on with an old conversation, the model gets all of that conversation.
+- **The service of a model that is not on this computer** sees a folder only once you cleared it, by `--clear` or by a yes when it is needed.
+  `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This
+  holds for every way to a model, but a command that reads a folder without naming it is not noticed.
+- **It works in the project folder** without asking for each change, and asks for others, such as Downloads. `--folder` gives one for good.
+- **Scripts run in a fence** on Windows: PowerShell and Python reach one folder, no network and no key files, so they need no question.
+  Other commands ask as always.
+- **Files can be put back** as they were before a message or a script, for 7 days. That does not cover what other commands changed.
+- **Files with keys or passwords** are refused, unless you name one with `--key-file`.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
@@ -223,7 +228,7 @@ It remembers these options. `--help` shows the others.
 - **It can hand a coding task to Claude Code** when you say so, once you turned that on with `--handover on`. You need your own installation
   of it, with your own login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch
   that you can merge if you want it. It is told to stay there, but nothing holds it there.
-- **Each part can be off:** `--off character`, `skills`, `reviews` or `outcomes`.
+- **Each part can be off:** `--off character`, `skills`, `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
 
 The parts are crates of their own, for use in other programs:
 
@@ -233,6 +238,10 @@ The parts are crates of their own, for use in other programs:
 | [plugins/upkeep](plugins/upkeep) | Does such work on time, once, and within limits, also with several programs open |
 | [plugins/outcomes](plugins/outcomes) | Keeps how tasks turned out, compares reviewers without any effect, and gives Claude Code [cases to grade](.claude/skills/evaluate-models) |
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
+| [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
+| [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
+| [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back |
+| [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).

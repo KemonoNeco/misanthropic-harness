@@ -3,16 +3,23 @@ name = "misan-plugin-fence"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
-description = "Runs commands where they only reach the folders they were given, and no network."
-
-[[bin]]
-name = "misan-fence"
-path = "src/main.rs"
+description = "Runs scripts where they only reach the folders they were given, and no network."
 
 [dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-undo = { path = "../undo" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
-    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation",
-    "Win32_System_Threading", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_Storage_FileSystem",
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects", "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }

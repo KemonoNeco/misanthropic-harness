@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
 use std::rc::Rc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// A rule such as `Bash`, `Bash(git status *)`, `Read(secret/**)`, `Edit(docs/**)`, `WebFetch(domain:example.com)`,
 /// `computer(left_click)` or `mcp__server__*`. `Read` also covers Glob, Grep, LSP and Skill. `Edit` also covers Write and
@@ -110,7 +111,48 @@ pub struct Settings {
     /// Files and folders that say what the agent may do, and those with standing instructions for it.
     guarding: Vec<PathBuf>,
     standing: Vec<PathBuf>,
+    folders: Granted,
+    /// Files with keys are refused instead of asked about, apart from these.
+    no_keys: Option<Vec<PathBuf>>,
 }
+
+/// Folders besides the project in which files may be changed as in the project. The user grants them, never an agent. Copies
+/// share them, so what is added or taken back counts for all agents of a session at once.
+#[derive(Clone, Default, Debug)]
+pub struct Granted(Arc<RwLock<Vec<PathBuf>>>);
+
+impl Granted {
+    /// Take the folder from [`Settings::may_grant`].
+    pub fn add(&self, folder: PathBuf) {
+        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if !all.contains(&folder) {
+            all.push(folder);
+        }
+    }
+
+    /// Whether it was one of them.
+    pub fn remove(&self, folder: &Path) -> bool {
+        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let before = all.len();
+        all.retain(|f| fold(&display(f)) != fold(&display(folder)));
+        all.len() < before
+    }
+
+    pub fn all(&self) -> Vec<PathBuf> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().any(|f| path.starts_with(f))
+    }
+}
+
+/// Folders of the system and of programs, by the variables that say where they are.
+const OF_SYSTEM: &[&str] = &["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "APPDATA", "LOCALAPPDATA"];
+#[cfg(not(windows))]
+const FIXED: &[&str] = &["/bin", "/boot", "/dev", "/etc", "/lib", "/opt", "/proc", "/root", "/sbin", "/sys", "/usr", "/var", "/Library", "/System", "/Applications"];
+#[cfg(windows)]
+const FIXED: &[&str] = &[];
 
 const PROTECTED: &[&str] = &[
     ".git", ".claude", ".vscode", ".idea", ".husky", ".gitconfig", ".gitmodules", ".bashrc", ".bash_profile",
@@ -148,6 +190,10 @@ const SENSITIVE_ENDS: &[&[&str]] = &[
     &["Microsoft", "Protect"],
     &["Chrome", "User Data"],
     &["Edge", "User Data"],
+    &["Brave-Browser", "User Data"],
+    &["Vivaldi", "User Data"],
+    &["Chromium", "User Data"],
+    &["Opera Software", "Opera Stable"],
     &["Firefox", "Profiles"],
 ];
 
@@ -223,7 +269,18 @@ impl Settings {
         let home = std::env::home_dir().and_then(|h| h.canonicalize().ok());
         let project = project.canonicalize()?;
         let (env, guarding, standing) = (Env::new(), vec![], vec![]);
-        let mut s = Settings { project, home, allow: vec![], ask: vec![], deny: vec![], env, guarding, standing };
+        let mut s = Settings {
+            project,
+            home,
+            allow: vec![],
+            ask: vec![],
+            deny: vec![],
+            env,
+            guarding,
+            standing,
+            folders: Granted::default(),
+            no_keys: None,
+        };
         // Where programs with hooks like ours keep them.
         for folder in [Some(&s.project), s.home.as_ref()].into_iter().flatten().cloned().collect::<Vec<_>>() {
             for name in ["settings.json", "settings.local.json"] {
@@ -244,6 +301,56 @@ impl Settings {
     pub fn pass_env_to(mut self, program: &str, name: &str) -> Settings {
         self.env.pass(Some(program), name);
         self
+    }
+
+    /// Refuses to open files with keys and passwords instead of asking, for each tool and command. For `except`, the user is
+    /// still asked, but only by tools for files: a command does not say reliably which files it opens.
+    pub fn refuse_keys(mut self, except: &[PathBuf]) -> Settings {
+        self.no_keys = Some(except.iter().map(|p| end_of(p)).collect());
+        self
+    }
+
+    /// Whether a file or command is refused for the keys that it would open. `opens` is for a command.
+    pub(crate) fn refuses_keys(&self, paths: Option<&Paths>, opens: bool) -> bool {
+        let Some(except) = &self.no_keys else { return false };
+        opens || paths.is_some_and(|p| p.both().any(|p| self.holds_credentials(p) && !except.contains(&end_of(p))))
+    }
+
+    /// The folders besides the project that the user granted.
+    pub fn folders(&self) -> &Granted {
+        &self.folders
+    }
+
+    /// The whole path of a folder that the user could grant with [`Granted::add`], or why it can't be one.
+    pub fn may_grant(&self, folder: &Path) -> Result<PathBuf, String> {
+        let real = folder.canonicalize().map_err(|e| format!("{} can't be opened: {e}.", display(folder)))?;
+        let shown = display(&real);
+        if !real.is_dir() {
+            return Err(format!("{shown} is not a folder."));
+        }
+        let same = |p: &Path| PathBuf::from(fold(&display(p)));
+        let (own, project) = (same(&real), same(&self.project));
+        if own.starts_with(&project) {
+            return Err(format!("{shown} is in the project, where files can be changed already."));
+        }
+        let above = |p: &Path| same(p).starts_with(&own);
+        if real.parent().is_none() || self.home.as_deref().is_some_and(above) || above(&self.project) {
+            return Err(format!("{shown} is a whole drive, or holds the home folder or the project. Name the folder in it that is needed."));
+        }
+        // The folder for passing files lies among those of programs on Windows.
+        let passing = std::env::temp_dir().canonicalize().is_ok_and(|t| own.starts_with(same(&t)) && own != same(&t));
+        let set = OF_SYSTEM.iter().filter_map(std::env::var_os).map(PathBuf::from).chain(FIXED.iter().map(PathBuf::from));
+        if set.filter_map(|p| p.canonicalize().ok()).any(|p| (own.starts_with(same(&p)) && !passing) || above(&p)) {
+            return Err(format!("{shown} belongs to the system or to programs."));
+        }
+        if self.on_agent(&real, true).is_some() {
+            return Err(format!("{shown} holds what says what agents may do and know."));
+        }
+        let inside = std::fs::read_dir(&real).map_err(|e| format!("{shown} can't be read: {e}."))?;
+        if self.is_protected(&real) || inside.filter_map(Result::ok).any(|e| self.holds_credentials(&e.path())) {
+            return Err(format!("{shown} holds keys or passwords, or is a protected folder."));
+        }
+        Ok(real)
     }
 
     /// The variables with keys and passwords that commands don't get.
@@ -283,6 +390,11 @@ impl Settings {
         } else {
             None
         }
+    }
+
+    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do.
+    pub fn stays_as_it_is(&self, path: &Path) -> bool {
+        self.is_protected(path) || self.on_agent(path, false).is_some()
     }
 
     pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
@@ -523,9 +635,9 @@ impl Settings {
         has_part(&self.inside(path), PROTECTED) || self.is_sensitive(path)
     }
 
-    /// Files in the project that are not protected, wherever links lead.
+    /// Files in the project or a granted folder that are not protected, wherever links lead.
     pub fn may_change(&self, paths: &Paths) -> bool {
-        paths.real.iter().all(|p| self.in_project(p)) && !paths.both().any(|p| self.is_protected(p))
+        paths.real.iter().all(|p| self.in_project(p) || self.folders.holds(p)) && !paths.both().any(|p| self.is_protected(p))
     }
 
     /// The home folder itself, a folder above it, or a place that holds credentials.

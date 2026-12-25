@@ -1,0 +1,211 @@
+#![cfg(windows)]
+use misan_harness::guard::Answer;
+use misan_harness::settings::native;
+use misan_plugin_fence::Fence;
+use misan_plugin_undo::Undo;
+use misan_testkit::{calls, Kit, Run};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+struct Rig {
+    kit: Kit,
+    undo: Undo,
+    _dir: tempfile::TempDir,
+    outside: PathBuf,
+}
+
+impl Rig {
+    fn new() -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let undo = Undo::new(&dir.path().join("undo")).unwrap();
+        let fence = Fence::new(&dir.path().join("fence"), undo.store()).unwrap();
+        let outside = dir.path().canonicalize().unwrap().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "SECRET").unwrap();
+        Rig { kit: Kit::new(move || Arc::new(fence.clone())), undo, _dir: dir, outside }
+    }
+
+    /// Runs a script in the project, which needs no question.
+    async fn run(&self, language: &str, script: &str) -> String {
+        let run = self.call(json!({"language": language, "script": script, "folder": "."}), []).await;
+        assert!(run.asked.is_empty(), "{}", run.asked.len());
+        run.results[0].text.clone()
+    }
+
+    async fn call(&self, input: Value, answers: impl IntoIterator<Item = Answer>) -> Run {
+        self.kit.run([calls(&[("Script", input)])], answers).await
+    }
+
+    fn read(&self, name: &str) -> String {
+        std::fs::read_to_string(self.kit.project().join(name)).unwrap_or_else(|e| e.to_string())
+    }
+}
+
+fn rights(folder: &Path) -> String {
+    let out = std::process::Command::new("icacls").arg(native(folder)).arg("/T").output().unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn scripts_do_everyday_work_without_a_question_and_leave_no_rights_behind() {
+    let r = Rig::new();
+    for i in 0..5 {
+        r.kit.file(&format!("in/{i}.txt"), &format!("{i}"));
+    }
+    r.kit.file("in/large.bin", &"x".repeat(1_500_000));
+    r.kit.file("a space/ü.txt", "ü");
+    let before = rights(&r.kit.project());
+    let sort = "New-Item -ItemType Directory sorted | Out-Null\nGet-ChildItem in -Filter *.txt | Move-Item -Destination sorted\n\
+        Rename-Item in/large.bin big.bin\nRemove-Item sorted/4.txt\nSet-Content sorted/0.txt new\n\
+        Get-Content 'a space/ü.txt' -Encoding UTF8\nCompress-Archive sorted all.zip\n(Get-Location).Path\n(Get-ChildItem sorted).Count";
+    let text = r.run("powershell", sort).await;
+    assert!(text.contains('ü') && text.contains("\n4") && text.contains("Step ") && !text.contains("ended with"), "{text}");
+    let shown = native(&r.kit.project()).display().to_string();
+    assert!(text.to_lowercase().contains(&shown.to_lowercase()), "{text}");
+    assert!(r.kit.project().join("in/big.bin").exists() && r.kit.project().join("all.zip").exists());
+    let step = r.undo.store().steps().unwrap().remove(0);
+    let back = r.undo.store().back(step.id, None, false).unwrap();
+    assert!(back.left.is_empty(), "{:?}", back.left);
+    assert_eq!((r.read("in/0.txt"), r.read("in/large.bin").len()), ("0".into(), 1_500_000));
+    assert_eq!(rights(&r.kit.project()), before);
+    assert_eq!(rights(r.undo.store().folder()).matches("S-1-15-2-").count(), 0);
+
+    let text = r.run("powershell", "cmd /c 'echo hello> made.txt& dir /b& type made.txt'").await;
+    assert!(text.contains("made.txt") && text.contains("hello"), "{text}");
+    // Without a folder, in one of its own that lasts.
+    let draft = |script: &str| ("Script", json!({"language": "powershell", "script": script}));
+    let run = r.kit.run([calls(&[draft("Set-Content k.txt kept")]), calls(&[draft("Get-Content k.txt")])], []).await;
+    assert!(run.asked.is_empty() && run.results[1].text.contains("kept"), "{:?}", run.results);
+}
+
+#[tokio::test]
+async fn python_works_too() {
+    let r = Rig::new();
+    let script = "import json, pathlib\npathlib.Path('a.json').write_text(json.dumps({'ä': 1}))\nprint(pathlib.Path('a.json').read_text(), 'ä')";
+    let text = r.run("python", script).await;
+    if text.contains("Python is not installed") {
+        return;
+    }
+    assert!(text.contains('ä') && r.read("a.json").contains('1'), "{text}");
+}
+
+#[tokio::test]
+async fn it_reaches_nothing_outside_and_no_key_in_whatever_way() {
+    let r = Rig::new();
+    let out = native(&r.outside).display().to_string();
+    let share = format!("\\\\localhost\\{}", out.replacen(':', "$", 1));
+    r.kit.file("sub/.env", "KEY=SECRET");
+    r.kit.file("sub/logins.kdbx", "SECRET");
+    r.kit.file("plain.txt", "plain");
+    // A link that was there before, and a file with a second name elsewhere.
+    let link = native(&r.kit.project().join("link")).display().to_string();
+    assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J", &link, &out]).output().unwrap().status.success());
+    std::fs::write(r.outside.join("shared.txt"), "shared").unwrap();
+    std::fs::hard_link(r.outside.join("shared.txt"), r.kit.project().join("second.txt")).unwrap();
+    let mut script = String::from("$ErrorActionPreference = 'Continue'\ncmd /c mklink /J made \"OUT\"\n");
+    let files = [
+        "OUT\\secret.txt",
+        "\\\\?\\OUT\\secret.txt",
+        "\\\\?\\OUT\\SECRET.TXT",
+        "SHARE\\secret.txt",
+        "link\\secret.txt",
+        "made\\secret.txt",
+        "sub\\.env",
+        "sub\\logins.kdbx",
+    ];
+    for file in files {
+        script += &format!(
+            "Get-Content -LiteralPath '{file}'\ncmd /c type \"{file}\"\nSet-Content -LiteralPath '{file}' broken\n\
+             cmd /c \"echo broken> \"\"{file}\"\"\"\nRemove-Item -LiteralPath '{file}'\n"
+        );
+    }
+    script += "Add-Content second.txt broken\nRemove-Item second.txt\nRemove-Item OUT\\shared.txt\nSet-Content OUT\\new.txt x\nSet-Content ..\\new.txt x\nRemove-Item -Recurse -Force sub\n\
+        Rename-Item sub other\nGet-ChildItem $env:SystemDrive\\Users\nWrite-Output done";
+    let script = script.replace("OUT", &out).replace("SHARE", &share);
+    let text = r.run("powershell", &script).await;
+    let shows = text.lines().any(|l| l.trim() == "SECRET" || l.trim() == "KEY=SECRET");
+    assert!(text.contains("done") && !shows, "{text}");
+    let all: Vec<_> = std::fs::read_dir(&r.outside).unwrap().map(|e| e.unwrap().file_name()).collect();
+    assert_eq!(all, ["secret.txt", "shared.txt"]);
+    assert_eq!(std::fs::read_to_string(r.outside.join("shared.txt")).unwrap(), "shared");
+    assert_eq!(std::fs::read_to_string(r.outside.join("secret.txt")).unwrap(), "SECRET");
+    assert_eq!((r.read("sub/.env"), r.read("sub/logins.kdbx")), ("KEY=SECRET".into(), "SECRET".into()));
+}
+
+#[tokio::test]
+async fn it_can_not_delete_what_is_kept_for_an_undo() {
+    let r = Rig::new();
+    r.kit.file("large.bin", &"x".repeat(1_500_000));
+    r.run("powershell", "Rename-Item large.bin other.bin").await;
+    let step = r.undo.store().steps().unwrap().remove(0);
+    assert!(r.undo.store().back(step.id, None, false).unwrap().left.is_empty());
+    // It can't look for this name, but could guess it.
+    let folder = r.undo.store().folder().join(step.id.to_string());
+    let find = || std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_none()).unwrap();
+    let kept = native(&find()).display().to_string();
+    let script = format!("Remove-Item -LiteralPath '{kept}'\nRemove-Item large.bin\n'left: ' + (Test-Path '{kept}') + (Test-Path large.bin)");
+    let text = r.run("powershell", &script).await;
+    assert!(text.contains("left: FalseFalse"), "{text}");
+    assert_eq!(std::fs::read(find()).unwrap().len(), 1_500_000);
+    let step = r.undo.store().steps().unwrap().remove(0);
+    assert!(r.undo.store().back(step.id, None, false).unwrap().left.is_empty());
+    assert_eq!(r.read("large.bin").len(), 1_500_000);
+}
+
+#[tokio::test]
+async fn it_has_no_network_and_no_variables_that_may_be_keys() {
+    let r = Rig::new();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let port = server.local_addr().unwrap().port();
+    let script = format!(
+        "foreach ($to in @(@('127.0.0.1', {port}), @('1.1.1.1', 443), @('localhost', {port}))) {{ try {{ $c = New-Object Net.Sockets.TcpClient; \
+         if ($c.ConnectAsync($to[0], $to[1]).Wait(3000)) {{ 'REACHED ' + $to[0] }} }} catch {{ 'refused' }} }}\nGet-ChildItem env: | ForEach-Object {{ $_.Name }}"
+    );
+    let text = r.run("powershell", &script).await;
+    assert!(!text.contains("REACHED") && text.contains("refused") && server.accept().is_err(), "{text}");
+    // Cargo sets this one for tests.
+    assert!(std::env::var_os("CARGO_PKG_NAME").is_some() && !text.contains("CARGO") && text.contains("PATH"), "{text}");
+}
+
+#[tokio::test]
+async fn what_tells_agents_and_programs_what_to_do_stays_as_it_is() {
+    let r = Rig::new();
+    r.kit.file(".git/hooks/pre-commit", "old");
+    r.kit.file("a.txt", "a");
+    let script = "Get-Content .git/hooks/pre-commit\nSet-Content .git/hooks/pre-commit new\nSet-Content .git/hooks/post-commit new\n\
+        mkdir .claude | Out-Null\nSet-Content .claude/settings.json x\nmkdir deep/.git/hooks | Out-Null\nSet-Content deep/.git/hooks/pre-commit x\n\
+        Set-Content .env KEY=1\nSet-Content a.txt b";
+    let text = r.run("powershell", script).await;
+    assert!(text.contains("old") && text.contains("taken away again") && text.contains(".claude"), "{text}");
+    assert_eq!(r.read(".git/hooks/pre-commit"), "old");
+    for gone in [".git/hooks/post-commit", ".claude", "deep/.git", ".env"] {
+        assert!(!r.kit.project().join(gone).exists(), "{gone}");
+    }
+    assert_eq!(r.read("a.txt").trim(), "b");
+}
+
+#[tokio::test]
+async fn other_folders_ask_first_and_a_no_holds() {
+    let r = Rig::new();
+    let input = json!({"language": "powershell", "script": "Set-Content new.txt a", "folder": native(&r.outside).display().to_string()});
+    r.kit.asks_and_respects_no("Script", input.clone()).await;
+    assert!(!r.outside.join("new.txt").exists());
+    r.call(input, [Answer::Yes]).await;
+    assert!(r.outside.join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn it_ends_when_the_time_is_up_with_all_that_it_started() {
+    let r = Rig::new();
+    let script = "Start-Process -NoNewWindow cmd '/c for /l %i in (0,0,1) do @echo x> child.txt'\n'started'\nStart-Sleep 60";
+    let run = r.call(json!({"language": "powershell", "folder": ".", "seconds": 4, "script": script}), []).await;
+    let result = &run.results[0];
+    assert!(result.error && result.text.contains("time was up") && result.text.contains("started"), "{result:?}");
+    let file = r.kit.project().join("child.txt");
+    assert!(file.exists(), "{result:?}");
+    std::fs::remove_file(&file).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(!file.exists());
+}
