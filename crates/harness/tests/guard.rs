@@ -2441,3 +2441,38 @@ fn close_relatives_of_known_commands_are_noticed() {
         assert!(misan_harness::effects::of_command(c).is_empty(), "{c}");
     }
 }
+
+#[tokio::test]
+async fn what_was_typed_before_and_key_stores_ask_before_reading() {
+    let mut r = Rig::new();
+    let names = [".bash_history", "sub/ConsoleHost_history.txt", "a.pfx", "certs/B.P12", "vault.kdbx", ".python_history"];
+    for (i, name) in names.iter().enumerate() {
+        let p = r.put(name, "word");
+        assert!(r.call("Read", json!({ "file_path": p })).await.is_err(), "{name}");
+        assert_eq!(r.user.count(), i + 1, "{name}");
+    }
+    for name in ["history.txt", "p12", "a.p12.md", "certificate.pem", "docs/history/a.txt"] {
+        r.put(name, "word");
+        r.read(name).await;
+    }
+    assert_eq!(r.user.count(), names.len());
+    // A name in code is no file, but one that is there counts.
+    r.call("Bash", json!({"command": "grep -rn android.security.keystore src"})).await.ok();
+    assert!(!last_question(&r).contains("OpenSensitiveFolder"), "{}", last_question(&r));
+    r.put("my.app.keystore", "word");
+    r.call("Bash", json!({"command": "cat my.app.keystore"})).await.ok();
+    assert!(last_question(&r).contains("OpenSensitiveFolder"));
+    let e = r.call("Bash", json!({"command": "cat ~/.bash_history"})).await;
+    assert!(e.is_err() && last_question(&r).contains("OpenSensitiveFolder"));
+}
+
+#[tokio::test]
+async fn the_mark_for_a_key_that_was_not_saved_is_not_written_over_the_key() {
+    let mut r = Rig::new();
+    r.put("a.txt", "key = something\nother = 1\n");
+    r.read("a.txt").await;
+    let text = "key = [hidden: a key that is not saved]\nother = 2\n";
+    let e = r.call("Write", json!({"file_path": r.path("a.txt"), "content": text})).await.unwrap_err();
+    assert_eq!(e.kind, "hidden key");
+    assert!(r.text("a.txt").contains("something"));
+}

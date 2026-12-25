@@ -13,7 +13,7 @@ pub(super) const FILE_BYTES: usize = 50_000_000;
 /// Every folder for output has this at the start of its name, or lies in one of this name.
 pub(crate) const NAME: &str = "misan-output";
 /// Files with text by others begin with this.
-const OUTSIDE: &str = "outside";
+pub(super) const OUTSIDE: &str = "outside";
 /// And those with text by a connector with this.
 const CONNECTOR: &str = "outside-connector";
 

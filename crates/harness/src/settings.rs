@@ -119,8 +119,15 @@ const PROTECTED: &[&str] = &[
 
 const SENSITIVE: &[&str] = &[
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".password-store", ".netrc", "_netrc", ".git-credentials",
-    ".npmrc", ".pypirc", ".env", "id_rsa", "id_ecdsa", "id_ed25519", ".pgpass", ".vault-token",
+    ".npmrc", ".pypirc", ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk", ".pgpass",
+    ".my.cnf", ".vault-token", ".terraformrc", ".s3cfg", ".boto",
+    // What was typed before, with keys that were given to commands.
+    ".bash_history", ".zsh_history", ".sh_history", ".histfile", "fish_history", "ConsoleHost_history.txt",
+    ".python_history", ".node_repl_history", ".psql_history", ".mysql_history", ".rediscli_history",
 ];
+
+/// Endings of files that hold private keys or passwords. A `.pem` or `.key` is often only a certificate.
+const KEY_STORES: &[&str] = &["p12", "pfx", "jks", "keystore", "kdbx", "ppk"];
 
 /// The same for names that only matter inside a certain folder.
 const SENSITIVE_ENDS: &[&[&str]] = &[
@@ -129,6 +136,7 @@ const SENSITIVE_ENDS: &[&[&str]] = &[
     &[".config", "gh"],
     &[".config", "gcloud"],
     &[".config", "op"],
+    &[".config", "rclone"],
     &[".cargo", "credentials"],
     &[".cargo", "credentials.toml"],
     &[".m2", "settings.xml"],
@@ -530,15 +538,18 @@ impl Settings {
     }
 
     /// Whether this is a file or folder that programs keep keys and passwords in, by its name.
-    pub fn holds_credentials(&self, path: &Path) -> bool {
-        let path = self.inside(path);
+    pub fn holds_credentials(&self, given: &Path) -> bool {
+        let path = self.inside(given);
         let names: Vec<_> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
         let env = names.last().is_some_and(|n| {
             let n = n.to_ascii_lowercase();
             n.starts_with(".env.") && !["example", "sample", "template"].iter().any(|e| n.ends_with(e))
         });
         let same = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
-        env || has_part(&path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
+        let store = path.extension().and_then(|e| e.to_str()).is_some_and(|e| KEY_STORES.iter().any(|k| k.eq_ignore_ascii_case(e)));
+        // Names in Java, such as `android.security.keystore`, are no files unless there is one.
+        let store = store && (names.last().is_none_or(|n| n.matches('.').count() < 2) || self.project.join(given).exists());
+        env || store || has_part(&path, SENSITIVE) || SENSITIVE_ENDS.iter().any(|e| names.windows(e.len()).any(|w| same(w, e)))
     }
 
     /// The folders that a command's relative words may start from: the project, each folder it goes to as seen from there
@@ -904,7 +915,9 @@ fn matching(
 }
 
 fn has_part(path: &Path, names: &[&str]) -> bool {
-    path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| names.iter().any(|n| s.eq_ignore_ascii_case(n))))
+    // The length first: a long command has thousands of paths to look at.
+    let is = |s: &str| names.iter().any(|n| n.len() == s.len() && s.eq_ignore_ascii_case(n));
+    path.components().any(|c| c.as_os_str().to_str().is_some_and(is))
 }
 
 /// Whether a rule with a pattern is about this path, which must be folded.

@@ -360,7 +360,7 @@ impl Tool for Shell {
                 Err(e) => return Output::error(e),
             };
             let said = Said::by(&mut process, &job.settings().env.hidden);
-            let sink = Sink::new(job.outputs());
+            let sink = Sink::new(job.outputs(), &a.command);
             let mut heard = Heard { said, sink, out: Ends::default(), err: Ends::default() };
             let (until, mut open) = (Instant::now() + Duration::from_millis(ms), true);
             let ended = loop {

@@ -2,13 +2,13 @@
 
 use crate::agent::{Agent, Keep, Options, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{Approver, Guard, Job, OneAtATime, Reviewer, Shared};
+use crate::guard::{self, Approver, Guard, Job, OneAtATime, Reviewer, Shared};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
-use crate::plugin::{Base, Plugin, Registry, States, RESERVED, STATE};
+use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
 use crate::record::{Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
@@ -16,7 +16,7 @@ use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
 use crate::store::{json, new_id, project_name, Old, Saved, Store};
 use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
-use crate::tools::{cut, Output, Plan, Spec, Tool};
+use crate::tools::{cut, words, Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
 use misan_gate::XTool;
 use serde_json::Value;
@@ -43,7 +43,8 @@ pub struct Config {
     /// Folders with skills. Of several with the same name, the first counts. Default: `.claude/skills` in the home
     /// folder and in the project.
     pub skills: Vec<PathBuf>,
-    /// MCP servers to connect to when the session starts. One that fails is reported to the agent.
+    /// MCP servers to connect to when the session starts. One that fails is reported to the agent. With a `store`, the user
+    /// is asked once if a tool describes itself differently than in an earlier session of the project.
     pub mcp: Vec<mcp::Server>,
     /// Language servers for the LSP tool. Take these only from the user, never from a project.
     pub lsp: Vec<lsp::Server>,
@@ -455,11 +456,26 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
-    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.model.window());
-    let (found, (from_servers, failures)) = futures::join!(find_skills, connecting);
+    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.store.as_ref(), c.model.window());
+    let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);
     let texts = |t: &Arc<dyn Tool>| format!("{}\n{}", t.spec().description, t.spec().schema);
+    if !say.screens.is_empty() {
+        for t in std::mem::take(&mut from_servers) {
+            let mut text = t.spec().description.clone();
+            words(&t.spec().schema, &mut text);
+            let name = t.spec().name.as_str();
+            let text = Incoming { tool: name, input: None, text: &text };
+            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden).await {
+                None => from_servers.push(t),
+                Some(no) => failures.push(format!(
+                    "The tool {name} can't be used in this session, since a plugin found something in its description that may \
+                     be meant to steer you. {no}"
+                )),
+            }
+        }
+    }
     let by_others: Vec<_> = from_servers.iter().chain([&skills]).map(texts).collect();
     common.push(skills.clone());
     common.extend(from_servers);

@@ -65,7 +65,7 @@ impl Foreign {
     }
 }
 
-/// What the guard puts before text that a tool read from a file with the words of others.
+/// What the guard puts before text by others that came from a file, or by a tool whose name does not say whose words it gives.
 const OUTSIDE: &str = "This holds text from outside, not from the user:";
 const CONNECTOR: &str = "This holds text from a connector, not from the user:";
 

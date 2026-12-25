@@ -35,6 +35,7 @@ project.
 | `tool` | A tool for every agent, also for Explore and Plan agents, which should not change files |
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
+| `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
 | `notices()` | A way to tell the main agent something later |
@@ -78,6 +79,19 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
 - **State.** What has to outlive the program goes into `state()`. It is data, and never counts as an approval by the user. A value of an
   earlier version of the plugin can turn up there.
 - A turn that a plugin ended returns `Ended::EndedBy` to the program, and waits for the user.
+
+## Text by others
+
+`to.screen(|text| ..)` sees text before an agent does: web pages, searches, results of MCP servers and of plugins' tools that reach
+outside, the output of commands that get something from another computer (such as curl, `gh`, `git pull` and `npm view`), kept output
+files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
+the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
+
+What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`) is marked for the model as text that is not the user's.
+An agent that wants to copy it into the memory has to ask, as with a web page.
+
+Not covered: files of the project, notices with the output of a background task, programs that nobody knows to load something, and messages from other sessions.
+[plugins/phrase-check](../plugins/phrase-check/src/lib.rs) is an example.
 
 ## Tools that call tools
 

@@ -100,6 +100,16 @@ fn without_dots(path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn programs_for_versions_and_packages_load_text_by_others() {
+        for c in ["git pull", "git -C a fetch origin", "npm view x readme", "cd a && npx x", "python -m pip install x", "curl https://a.test/b", "cargo search x", "docker run x"] {
+            assert!(super::loads(c), "{c}");
+        }
+        for c in ["git log", "git add .", "git show HEAD", "npm run build", "cargo test", "echo git pull", "ls"] {
+            assert!(!super::loads(c), "{c}");
+        }
+    }
+
+    #[test]
     fn windows_drops_dots_and_spaces_at_the_end_of_names() {
         let same = |p: &str, q: Option<&str>| assert_eq!(super::without_dots(p).as_deref(), q, "{p}");
         same("secret.txt.", Some("secret.txt"));
@@ -1705,6 +1715,36 @@ fn may_send(text: &str) -> bool {
 /// Whether a command seems to send something to another computer.
 pub fn sends(text: &str) -> bool {
     may_send(text) && !excused(text, |words| !names_far(words) && is_harmless(words))
+}
+
+/// Whether what a command prints may come from another computer: it sends something there, or a program for versions or
+/// packages gets something.
+pub(crate) fn loads(text: &str) -> bool {
+    const ALWAYS: &[&str] = &["npx", "uvx", "pipx"];
+    const PROGRAMS: &[&str] = &[
+        "git", "npm", "pnpm", "yarn", "bun", "pip", "pip3", "uv", "cargo", "go", "gem", "composer", "docker", "podman", "brew",
+        "apt", "apt-get", "winget", "choco", "scoop",
+    ];
+    const GET: &[&str] = &[
+        "fetch", "pull", "clone", "push", "ls-remote", "submodule", "view", "info", "show", "search", "install", "i", "ci", "add",
+        "update", "upgrade", "download", "get", "index", "audit", "run",
+    ];
+    // These stay on this computer, though they are called like something that does not.
+    let here = |name: &str, does: &str| match name {
+        "git" => matches!(does, "show" | "add"),
+        "docker" | "podman" => false,
+        _ => does == "run",
+    };
+    let gets = |words: &Vec<String>| {
+        let starts = &words[..behind_options(words).end];
+        starts.iter().any(|w| ALWAYS.contains(&program(w))) || words.iter().enumerate().any(|(i, w)| {
+            let name = program(w);
+            let stands = i < starts.len() || (i > 0 && words[i - 1] == "-m");
+            stands && PROGRAMS.contains(&name) && words[i + 1..].iter().any(|d| GET.contains(&d.as_str()) && !here(name, d))
+        })
+    };
+    let lower = |w: Vec<String>| w.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>();
+    sends(text) || commands(text).iter().any(gets) || spoken(text).into_iter().map(lower).any(|w| gets(&w))
 }
 
 /// The same for the files that a command names. A program that sends nothing, such as grep, may name an address and a file.

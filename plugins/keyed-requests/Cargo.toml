@@ -1,0 +1,24 @@
+[package]
+name = "misan-plugin-keyed-requests"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lets an agent use web services with the user's keys without ever getting a key."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["time"] }
+url = "2.5.9"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+misan-testkit = { path = "../../crates/testkit" }
+tokio = { version = "1.55.0", features = ["rt", "macros", "net", "io-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
