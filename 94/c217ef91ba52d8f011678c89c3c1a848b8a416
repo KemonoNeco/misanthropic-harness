@@ -1,0 +1,84 @@
+scripts/base-alone.sh
+  s_097e6c62d40087::t_b770e0d525573a 5,9
+plugins/growth/src/drafts.rs
+  s_097e6c62d40087::t_58f498c5574964 18-20,36-52,64-68,70,73,83
+crates/harness/src/tools/memory.rs
+  s_097e6c62d40087::t_58f498c5574964 160-161
+plugins/growth/src/lib.rs
+  s_097e6c62d40087::t_58f498c5574964 208-210,291-312,320
+crates/harness/src/layers.rs
+  s_097e6c62d40087::t_58f498c5574964 374,376,415-422
+plugins/growth/src/learned.rs
+  s_097e6c62d40087::t_58f498c5574964 223,229-230,396
+crates/tui/src/tests.rs
+  s_097e6c62d40087::t_0a945ba50c9d8a 580-590
+plugins/example/src/look_back.rs
+  s_097e6c62d40087::t_e5c0c796a616cb 1-33
+plugins/growth/src/skills.rs
+  s_097e6c62d40087::t_58f498c5574964 179-181,225
+plugins/growth/src/tidy.rs
+  s_097e6c62d40087::t_58f498c5574964 144
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_0a945ba50c9d8a 7
+plugins/growth/tests/review.rs
+  s_097e6c62d40087::t_d1278076f5463b 520-529,531-566,568-586
+  s_097e6c62d40087::t_10e019f2566bf0 530,567
+crates/tui/src/lib.rs
+  s_097e6c62d40087::t_58f498c5574964 186-188
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_58f498c5574964 232-237,401,414,420-421,429-434,444-452
+programs/assistant/src/trial.rs
+  s_097e6c62d40087::t_0a945ba50c9d8a 1-47
+crates/harness/src/tools/mod.rs
+  s_097e6c62d40087::t_b770e0d525573a 81-82
+crates/harness/tests/unchanged.rs
+  s_097e6c62d40087::t_497526d722ec98 1-29,33-72,74-91
+  s_097e6c62d40087::t_544627a822ff13 30-32
+  s_097e6c62d40087::t_e5c0c796a616cb 73
+plugins/example/tests/look_back.rs
+  s_097e6c62d40087::t_e5c0c796a616cb 1-60
+crates/harness/tests/adds.rs
+  s_097e6c62d40087::t_1a9ae4523075a6 209-210
+  s_097e6c62d40087::t_e1b033b26b89ab 394
+  s_097e6c62d40087::t_d1278076f5463b 352-365,375,389-393,395-406
+  s_097e6c62d40087::t_d6f0e75207f96a 407
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_58f498c5574964 75,121,142-143,146-151
+  s_097e6c62d40087::t_0a945ba50c9d8a 24-25,57,67-68,87-90,130,144-145,252-263,272,334-343
+  s_097e6c62d40087::t_96555e65cb89b4 344
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_0a945ba50c9d8a 132-178
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_b770e0d525573a 303-319,321-337
+  s_097e6c62d40087::t_e5c0c796a616cb 320
+  s_097e6c62d40087::t_497526d722ec98 7
+  s_097e6c62d40087::t_4c1fa8a4ac00ef 338
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_e5c0c796a616cb 2-3,6
+README.md
+  s_097e6c62d40087::t_90acc42ed73676 217
+plugins/upkeep/src/local.rs
+  s_097e6c62d40087::t_58f498c5574964 108-109,117,148
+spec/COVERAGE.md
+  s_097e6c62d40087::t_90acc42ed73676 448,450,453,461-462,470
+.claude/skills/evaluate-models/SKILL.md
+  s_097e6c62d40087::t_5338daa1933645 54-59
+plugins/growth/tests/growth.rs
+  s_097e6c62d40087::t_34999b443759c2 296-297
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "94c217ef91ba52d8f011678c89c3c1a848b8a416",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
