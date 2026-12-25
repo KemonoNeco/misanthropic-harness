@@ -1,0 +1,35 @@
+Cargo.lock
+  s_097e6c62d40087::t_e36b4c05332e47 2211-2223
+plugins/router/Cargo.toml
+  s_097e6c62d40087::t_d2775a015337b7 1-21
+plugins/router/src/budget.rs
+  s_097e6c62d40087::t_e8f87bc9544f72 1-480
+plugins/router/src/choice.rs
+  s_097e6c62d40087::t_a6350751b6dc8d 1-125
+plugins/router/src/label.rs
+  s_097e6c62d40087::t_0a4a9102bb93b7 1-127
+plugins/router/src/lib.rs
+  s_097e6c62d40087::t_bf301d416957ea 1-1049
+plugins/router/src/request.rs
+  s_097e6c62d40087::t_3dd2f8f639fbbf 1-200
+plugins/router/src/tiers.rs
+  s_097e6c62d40087::t_bb08eccd583e6b 1-196
+plugins/router/tests/router.rs
+  s_097e6c62d40087::t_ea2ab27b4e98b5 1-852
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "898f7cb51af6540f54f30a8975c754d9cac7a905",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
