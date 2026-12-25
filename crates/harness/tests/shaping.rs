@@ -8,6 +8,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Plugin, Registry, XEffect};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::steer::{Address, When};
 use misan_harness::store::{Store, Which};
 use misan_harness::tools::web::{Hit, Search};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
@@ -192,4 +193,90 @@ async fn what_others_said_before_a_summary_is_still_known_after_a_restart() {
     let all = p.run(true, &[voice(PAGE)], |c| (c.store, c.resume) = (Some(store.clone()), Some(id))).await;
     assert!(all.last().unwrap().error, "{all:?}");
     assert_eq!(p.asked().len(), 1);
+}
+
+/// Sends its text to another session.
+struct Send(Spec, Address);
+
+impl Tool for Send {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        Ok(Plan { hands_over: input["text"].as_str().map(String::from), ..Access::Own.into() })
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let sent = self.1.deliver(&job, When::Now);
+        Box::pin(async move { sent.map(|_| "sent".to_string()).into() })
+    }
+}
+
+struct Post(Address);
+
+impl Plugin for Post {
+    fn name(&self) -> &str {
+        "post"
+    }
+    fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+        to.main_tool(Send(Spec::new("Send", "Sends.", json!({"type": "object"})), self.0.clone()));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes_no_agent_unasked() {
+    // A command that gets a page.
+    let p = Place::new();
+    let page = p.dir.path().join("page.txt");
+    std::fs::write(&page, PAGE).unwrap();
+    let url = format!("file:///{}", page.to_str().unwrap().replace('\\', "/").trim_start_matches('/'));
+    let program = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let get = ("Bash", json!({"command": format!("{program} -s {url}")}));
+    p.user.will(Answer::Yes);
+    let all = p.run(true, &[get, voice(PAGE)], |_| {}).await;
+    assert!(!all[0].error && all[0].text.contains(PAGE) && all[1].error, "{all:?}");
+    assert_eq!(p.asked().len(), 2);
+
+    // A sub-agent, also after a restart.
+    let p = Place::new();
+    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let model = Does::new(|r, _| match last_of(r).as_str() {
+        "go" => calls(&[("Agent", json!({"description": "d", "prompt": "look it up"}))]),
+        "look it up" => calls(&[search()]),
+        t if t.contains("Report of agent") => says("done"),
+        _ => says(PAGE),
+    });
+    let mut c = p.config(model, true);
+    c.store = Some(store.clone());
+    c.search = Some(Arc::new(Web(PAGE)));
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(format!("{:?}", agent.messages()).contains(PAGE));
+    drop(agent);
+    let id = store.list(&Which::default()).unwrap()[0].id.clone();
+    assert!(store.talk(&id).unwrap().heard_others());
+    for over in [true, false] {
+        let all = p.run(true, &[voice(PAGE)], |c| {
+            c.store = Some(store.clone());
+            *(if over { &mut c.over } else { &mut c.resume }) = Some(id.clone());
+        }).await;
+        assert!(all.last().unwrap().error && p.asked().len() == 1, "{over}: {all:?}");
+    }
+
+    // Another session.
+    let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![calls(&[voice(PAGE)]), says("no")]), ..Fake::default() }), true);
+    c.store = Some(store.clone());
+    let mut b = session::start(c).await.unwrap();
+    let to = b.address();
+    let all = p.run(true, &[("Send", json!({"text": PAGE}))], |c| c.plugins.push(Arc::new(Post(to)))).await;
+    assert!(!all[0].error, "{all:?}");
+    b.notice().await;
+    b.go_on(&mut |_| {}).await.unwrap();
+    assert_eq!(p.asked().len(), 1);
+    drop(b);
+    let ids = store.list(&Which::default()).unwrap();
+    let last = ids.iter().find(|s| s.id != id).unwrap().id.clone();
+    assert!(store.talk(&last).unwrap().heard_others());
+    let all = p.run(true, &[voice(PAGE)], |c| (c.store, c.resume) = (Some(store), Some(last))).await;
+    assert!(all.last().unwrap().error && p.asked().len() == 1);
 }

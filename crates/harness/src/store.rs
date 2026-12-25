@@ -9,12 +9,13 @@ use crate::guard::Shared;
 use crate::layers::is_name;
 use crate::model::{Message, ToolCall, ToolResult};
 use crate::history::{self, History};
-use crate::origin::of_result;
+use crate::origin::{of_letter, of_result};
 use crate::record::hide_in;
 use crate::secrets::{self, has_secret};
 use crate::talk::Talk;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
+use misan_gate::XOrigin;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -341,16 +342,19 @@ impl Store {
     pub fn talk(&self, id: &str) -> io::Result<Talk> {
         self.get(id)?;
         let db = self.db();
-        let sql = "SELECT id, at, data FROM events WHERE session = ?1 AND agent = '' AND kind = 'message' ORDER BY id";
+        let sql = "SELECT id, at, kind, data FROM events WHERE session = ?1 AND agent = '' AND kind IN ('message', 'said') ORDER BY id";
         let mut q = db.prepare_cached(sql).map_err(failed)?;
-        let one = |r: &Row| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?));
+        let one = |r: &Row| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?));
         let mut talk = Talk::default();
         for line in q.query_map([id], one).map_err(failed)? {
-            let (id, at, data) = line.map_err(failed)?;
-            if let Ok(m) = serde_json::from_str(&data) {
+            let (id, at, kind, data) = line.map_err(failed)?;
+            let m = if kind == "said" { serde_json::from_str(&data).map(Message::User) } else { serde_json::from_str(&data) };
+            if let Ok(m) = m {
                 talk.hear(id, time(at), &m);
             }
         }
+        let subs = by_sub_agents(&db, id).map_err(failed)?;
+        talk.others |= results(&subs).any(|(call, r)| of_result(call.map(|c| c.name.as_str()), &r.text).is_some());
         Ok(talk)
     }
 
@@ -389,16 +393,41 @@ impl Store {
                        (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh') ORDER BY id";
             let mut q = db.prepare(sql)?;
             let before: Vec<String> = q.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            Ok((states, lines, before))
+            Ok((states, lines, before, by_sub_agents(&db, &id)?))
         };
-        let (states, lines, before) = read().map_err(failed)?;
-        old.states = states;
+        let (states, lines, before, subs) = read().map_err(failed)?;
+        (old.states, old.by_subs) = (states, subs);
         old.summed_up = before.iter().filter_map(|m| serde_json::from_str(m).ok()).collect();
         for (kind, data) in lines {
             old.add(&kind, &data).map_err(|e| io::Error::other(format!("The saved session {id} can't be read: {e}")))?;
         }
         Ok(old)
     }
+}
+
+/// What was said among sub-agents. They saw text that the main agent only has in their reports.
+fn by_sub_agents(db: &Connection, session: &str) -> rusqlite::Result<Vec<Message>> {
+    let sql = "SELECT data FROM events WHERE session = ?1 AND agent <> '' AND kind = 'message' ORDER BY agent, id";
+    let mut q = db.prepare_cached(sql)?;
+    let all = q.query_map([session], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(all.iter().filter_map(|m| serde_json::from_str(m).ok()).collect())
+}
+
+/// All results in these messages, each with its call.
+fn results<'a>(messages: impl IntoIterator<Item = &'a Message>) -> impl Iterator<Item = (Option<&'a ToolCall>, &'a ToolResult)> {
+    let mut calls: &[ToolCall] = &[];
+    messages.into_iter().flat_map(move |m| {
+        let all: &[ToolResult] = match m {
+            Message::Assistant(r) => {
+                calls = &r.calls;
+                &[]
+            }
+            Message::Results(all) => all,
+            _ => &[],
+        };
+        let calls = calls;
+        all.iter().map(move |r| (calls.iter().find(|c| c.id == r.id), r))
+    })
 }
 
 /// The project folder as the list has it.
@@ -436,6 +465,11 @@ impl Line {
             Message::Note(_) => None,
         };
         Line { kind: "message", data: json(m), words, by_user: matches!(m, Message::User(_)) }
+    }
+
+    /// The user said this without a message.
+    pub fn said(text: &str) -> Line {
+        Line { kind: "said", data: json(&text), words: None, by_user: false }
     }
 
     /// The message at this place was taken out.
@@ -494,6 +528,8 @@ pub(crate) struct Old {
     /// The calls of the last reply that began, with their results if they ended.
     pub begun: Vec<(usize, Option<ToolResult>)>,
     pub states: HashMap<String, String>,
+    /// The messages of its sub-agents.
+    pub by_subs: Vec<Message>,
 }
 
 impl Old {
@@ -505,7 +541,6 @@ impl Old {
     /// Tells the new run which text of the conversation came from connectors and the web, also by a search of the history and
     /// before a summary.
     pub fn heard_others(&self, to: &Shared, history: Option<&History>) {
-        let mut calls: &[ToolCall] = &[];
         let hear = |call: Option<&ToolCall>, r: &ToolResult| {
             if let Some(by) = of_result(call.map(|c| c.name.as_str()), &r.text) {
                 to.heard(by, &r.text);
@@ -514,13 +549,14 @@ impl Old {
                 history.iter().flat_map(|h| h.told_before(&r.text)).for_each(|(by, theirs)| to.heard(by, &theirs));
             }
         };
-        for m in self.summed_up.iter().chain(&self.messages) {
-            match m {
-                Message::Assistant(r) => calls = &r.calls,
-                Message::Results(all) => all.iter().for_each(|r| hear(calls.iter().find(|c| c.id == r.id), r)),
-                _ => {}
-            }
+        let own = || self.summed_up.iter().chain(&self.messages);
+        // Theirs first, since the oldest are forgotten if there is too much.
+        results(self.by_subs.iter().chain(own())).for_each(|(call, r)| hear(call, r));
+        for text in self.by_subs.iter().chain(own()).filter_map(|m| if let Message::Note(t) = m { of_letter(t) } else { None }) {
+            to.heard(XOrigin::Observed, text);
         }
+        let last = own().rev().find_map(|m| if let Message::Assistant(r) = m { Some(&r.calls[..]) } else { None });
+        let calls = last.unwrap_or_default();
         for (i, r) in &self.begun {
             r.iter().for_each(|r| hear(calls.get(*i), r));
         }
