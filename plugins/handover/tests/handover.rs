@@ -296,3 +296,31 @@ async fn without_the_program_or_a_repository_nobody_is_asked() {
     let run = kit.run([call(json!({"task": "write x"}))], []).await;
     assert!(run.asked.is_empty() && run.results[0].text.contains("Git repository"), "{:?}", run.results);
 }
+
+/// With the program itself and the login of this computer, which costs some of the user's allowance.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs Claude Code, a login and Python"]
+async fn the_real_one_does_a_task_in_a_copy() {
+    let (project, copies) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let wrong = "def add(a, b):\n    return a - b\n";
+    std::fs::write(project.path().join("calc.py"), wrong).unwrap();
+    std::fs::write(project.path().join("test_calc.py"), "from calc import add\nassert add(2, 3) == 5\nprint('passed')\n").unwrap();
+    repository(project.path());
+    let user = Arc::new(User::default());
+    let task = "The test test_calc.py fails. Fix calc.py so that it passes, and run it with python to see that it does.";
+    let model = Arc::new(Scripted(Mutex::new(vec![call(json!({"task": task})), says("On its way.")].into())));
+    let mut c = Config::new(model, Settings::new(project.path()).unwrap(), user.clone());
+    c.skills.clear();
+    c.plugins.push(Arc::new(Handover::new(misan_plugin_handover::find().expect("Claude Code"), copies.path())));
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("Tell Claude to do this", &mut |_| {}).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(300), agent.notice()).await.expect("no notice came");
+    agent.go_on(&mut |_| {}).await.unwrap();
+    let told = last_note(&agent);
+    println!("{told}\n---\n{}", user.0.lock().unwrap()[0].says.clone().unwrap_or_default());
+    // Python writes files with other line ends on Windows, which says nothing here.
+    assert_eq!(std::fs::read_to_string(project.path().join("calc.py")).unwrap().replace("\r\n", "\n"), wrong, "the user's folder changed");
+    let copy = std::fs::read_dir(copies.path()).unwrap().next().expect("a copy").unwrap().path();
+    assert!(std::fs::read_to_string(copy.join("calc.py")).unwrap().contains("a + b"));
+    assert!(told.contains("calc.py"));
+}
