@@ -1,0 +1,381 @@
+//! An agent that grows with its user. It keeps a character of its own in `SELF.md`, notes on what works here, skills from
+//! earlier work, and memory about people, projects and tasks. Each change is written into a journal, is told to the user by
+//! the harness and not by the model, and can be taken back.
+//!
+//! It needs an agent with a folder. The program decides with
+//! [`Config::shapes_self`](misan_harness::session::Config::shapes_self) whether the agent may change itself unasked. Each
+//! part can be switched off alone, and then has no tools, no text in the prompt and no cost.
+
+mod digest;
+mod drafts;
+mod kinds;
+pub mod learned;
+mod prompts;
+mod review;
+pub mod signs;
+mod skills;
+mod tidy;
+mod topics;
+mod voice;
+
+pub use drafts::{of as drafts, Draft};
+pub use review::{due, review, Done, Failed, Reviews};
+pub use skills::proven;
+pub use tidy::{tidy_due, tidy_up};
+
+use futures::future::BoxFuture;
+use learned::{By, Change, Learned, Why};
+use misan_harness::guard::Job;
+use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Section, Skills, Then, Told};
+use misan_harness::talk::Talk;
+use misan_harness::tools::{Output, Plan, Spec, Tool};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io;
+use std::path::Path;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// Sizes, counts and times. They can be changed, but not by the agent.
+#[derive(Clone, Debug)]
+pub struct Limits {
+    /// Characters of `SELF.md`, of the practical notes in the prompt, and of what you did together.
+    pub self_chars: usize,
+    pub notes_chars: usize,
+    pub together_chars: usize,
+    /// Bytes of one note.
+    pub note_bytes: usize,
+    /// Learned skills, the bytes of one, and the bytes of their list.
+    pub skills: usize,
+    pub skill_bytes: usize,
+    pub skill_list: usize,
+    /// How many more conversations must speak for a trait than against it, before it becomes part of the character.
+    pub conversations: usize,
+    /// The share of `SELF.md` that a tidy-up can change, as one of so many parts.
+    pub part_of_self: usize,
+    /// Days without use until a skill is put away, and without news until a topic is.
+    pub skill_days: u64,
+    pub topic_days: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            self_chars: 3_000,
+            notes_chars: 2_000,
+            together_chars: 1_000,
+            note_bytes: 600,
+            skills: 50,
+            skill_bytes: 12_000,
+            skill_list: 4_000,
+            conversations: 3,
+            part_of_self: 5,
+            skill_days: 60,
+            topic_days: 90,
+        }
+    }
+}
+
+/// What a session with this plugin is for.
+#[derive(Clone, Default)]
+pub(crate) enum Mode {
+    /// The user talks with the agent.
+    #[default]
+    Talk,
+    /// The agent goes over a conversation. With `drafts`, what it changes about itself and its skills has to wait.
+    Review {
+        /// The last message that an earlier review saw.
+        from: i64,
+        drafts: bool,
+        /// What was said there, and the profile as it is, to check what a review adds to it.
+        talk: Arc<Talk>,
+        profile: String,
+    },
+    TidyUp { batch: String, drafts: bool },
+}
+
+impl Mode {
+    pub(crate) fn by(&self) -> By {
+        match self {
+            Mode::Talk => By::Talk,
+            Mode::Review { .. } => By::Review,
+            Mode::TidyUp { .. } => By::TidyUp,
+        }
+    }
+
+    pub(crate) fn drafts(&self) -> bool {
+        matches!(self, Mode::Review { drafts: true, .. } | Mode::TidyUp { drafts: true, .. })
+    }
+
+    pub(crate) fn batch(&self) -> Option<String> {
+        if let Mode::TidyUp { batch, .. } = self { Some(batch.clone()) } else { None }
+    }
+}
+
+/// The plugin. All parts are on by default.
+#[derive(Clone)]
+pub struct Growth {
+    /// `SELF.md`, what the agent noticed, and how it talks.
+    pub character: bool,
+    /// Learned skills, and notes on what works here.
+    pub skills: bool,
+    /// Memory about people, projects and tasks. The session needs a memory for it.
+    pub memory: bool,
+    pub limits: Limits,
+}
+
+/// The same in a session that nobody sees.
+pub(crate) struct Alone {
+    pub growth: Growth,
+    pub mode: Mode,
+}
+
+impl Plugin for Alone {
+    fn name(&self) -> &str {
+        "growth"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        self.growth.join(&self.mode, to)
+    }
+}
+
+impl Default for Growth {
+    fn default() -> Growth {
+        Growth { character: true, skills: true, memory: true, limits: Limits::default() }
+    }
+}
+
+/// What the tools of one session share.
+pub(crate) struct Here {
+    pub learned: Learned,
+    pub limits: Limits,
+    pub mode: Mode,
+    pub character: bool,
+    pub skills: bool,
+    pub session: String,
+    pub utc_offset: i32,
+    pub events: misan_harness::plugin::Events,
+    /// Changes of `SELF.md` in this session.
+    pub shaped: AtomicUsize,
+}
+
+impl Here {
+    pub fn why(&self, reason: &str, evidence: String, others: bool) -> Why {
+        let (by, session, batch) = (self.mode.by(), self.session.clone(), self.mode.batch());
+        Why { by, reason: reason.trim().into(), evidence, session, others, batch }
+    }
+
+    /// Tells the user about changes, without the model's help.
+    pub fn tell(&self, changes: &[Change], undone: bool) {
+        for c in changes {
+            self.events.tell(&says(c, undone), json!(c));
+        }
+    }
+}
+
+/// A change in a sentence for the user.
+pub fn says(c: &Change, undone: bool) -> String {
+    let what = match (c.file.as_str(), undone) {
+        (learned::SELF, false) => "I changed something about myself".to_string(),
+        (learned::SELF, true) => "I took back a change of myself".to_string(),
+        (f, _) => {
+            let mut parts = f.trim_start_matches("learned/").split('/');
+            let (kind, name) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default().trim_end_matches(".md"));
+            let kind = match kind {
+                "skills" => "a skill, ",
+                "notes" => "a note, ",
+                "observations" => "something I noticed, ",
+                _ => "",
+            };
+            let did = match (&c.after, undone) {
+                (_, true) => "I took back a change of",
+                (None, _) => "I put away",
+                (Some(_), _) => "I wrote down",
+            };
+            format!("{did} {kind}{}", if name.is_empty() { f } else { name })
+        }
+    };
+    let because = if c.evidence.is_empty() { String::new() } else { format!(" Because of: {}", c.evidence) };
+    let others = if c.others { " Careful: this conversation had read text by others before." } else { "" };
+    format!("{what} (change {}): {}{because}{others}", c.id, c.reason)
+}
+
+/// Which changes the user was already told about.
+#[derive(Default, Deserialize, Serialize)]
+struct ToldOf {
+    last: u64,
+}
+
+impl Plugin for Growth {
+    fn name(&self) -> &str {
+        "growth"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        self.join(&Mode::Talk, to)
+    }
+}
+
+impl Growth {
+    fn join(&self, mode: &Mode, to: &mut Registry) -> io::Result<()> {
+        if self.memory {
+            kinds::all().into_iter().for_each(|k| to.memory_kind(k));
+        }
+        if let Mode::Review { from, talk, profile, .. } = mode {
+            let (from, talk, profile) = (*from, talk.clone(), profile.clone());
+            to.rule(move |look| review::against(look, &talk, from, &profile));
+        }
+        if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
+            review::begin(&Learned::new(folder, to.utc_offset()));
+        }
+        if !self.character && !self.skills {
+            return Ok(());
+        }
+        let Some(folder) = to.agent_folder().map(Path::to_path_buf) else {
+            let text = "it needs an agent with a folder. Without one, only the memory part works";
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+        };
+        let here = Arc::new(Here {
+            learned: Learned::new(&folder, to.utc_offset()),
+            limits: self.limits.clone(),
+            mode: mode.clone(),
+            character: self.character,
+            skills: self.skills,
+            session: to.session().into(),
+            utc_offset: to.utc_offset(),
+            events: to.events(),
+            shaped: AtomicUsize::new(0),
+        });
+        // Only the tools here change this unasked.
+        to.guard(&folder.join(learned::SELF));
+        to.guard(&folder.join("learned"));
+        if self.character {
+            let (h, l) = (here.clone(), &self.limits);
+            let from = "You wrote this yourself, from your conversations with the user. This is your character and how you talk.";
+            let read = move || h.learned.read(learned::SELF);
+            to.section(Section::new("Who you are", from, l.self_chars, read).in_place_of(&["IDENTITY.md", "SOUL.md"]));
+            let h = here.clone();
+            let from = "One line for each conversation, the newest last. You wrote them.";
+            to.section(Section::new("What you did together", from, l.together_chars, move || topics::together(&h)));
+            let h = here.clone();
+            to.section(Section::new("How to talk", "This comes with the program.", 4_000, move || Some(prompts::talk(&h))));
+        }
+        if self.skills {
+            let h = here.clone();
+            let from = "You wrote these notes in earlier work. They can be out of date.";
+            to.section(Section::new("What works here", from, self.limits.notes_chars, move || voice::notes(&h)).for_all());
+            let h = here.clone();
+            let rank = move |name: &str| skills::rank(&h, name);
+            to.skills(Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank));
+            to.main_tool(GrowthTool::new(skills::spec(), &here, skills::plan, skills::run));
+        }
+        to.main_tool(GrowthTool::new(voice::spec(&here), &here, voice::plan, voice::run));
+        if matches!(mode, Mode::Talk) {
+            to.main_tool(GrowthTool::new(voice::undo_spec(), &here, voice::plan_undo, voice::run_undo));
+            let since = since_then(&here).map_err(io::Error::other)?;
+            if let Some(text) = since {
+                to.notices().send(text);
+            }
+            to.hooks(Watch { here, used: Mutex::default(), day: Mutex::default() });
+        }
+        Ok(())
+    }
+}
+
+/// What changed while the user was not there. The program hears of it too.
+fn since_then(here: &Here) -> Result<Option<String>, String> {
+    if !here.learned.path("learned/journal.jsonl").exists() {
+        return Ok(None);
+    }
+    let last = here.learned.kept::<ToldOf>("told").last;
+    let mut new: Vec<_> = here.learned.journal().into_iter().filter(|c| c.id > last).collect();
+    let Some(newest) = new.last().map(|c| c.id) else { return Ok(None) };
+    here.learned.keep("told", |t: &mut ToldOf| t.last = newest)?;
+    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !c.file.starts_with("learned/observations/"));
+    // What a page could have put there comes first.
+    new.sort_by_key(|c| (!c.others, c.id));
+    if new.is_empty() {
+        return Ok(None);
+    }
+    here.tell(&new, false);
+    let all: String = new.iter().take(20).map(|c| format!("\n- {}", says(c, false))).collect();
+    let more = if new.len() > 20 { format!("\n[and {} more]", new.len() - 20) } else { String::new() };
+    Ok(Some(format!(
+        "Since the last talk you went over earlier conversations and changed this. The user was shown the same list, so mention it \
+         only if it fits. LearnedUndo takes a change back.{all}{more}"
+    )))
+}
+
+/// Looks at which learned skills are used, and whether the user corrects the agent after that.
+struct Watch {
+    here: Arc<Here>,
+    /// The skills used since the user's last message.
+    used: Mutex<Vec<String>>,
+    /// The last day that the agent heard of.
+    day: Mutex<Option<String>>,
+}
+
+impl Hooks for Watch {
+    fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async move {
+            let name = c.input["skill"].as_str().map(|n| n.trim().trim_start_matches('/'));
+            if let Some(name) = name.filter(|n| c.agent.name.is_none() && c.tool == "Skill" && !c.error && learned::is_name(n)) {
+                if self.here.skills && self.here.learned.read(&skills::file(name)).is_some() {
+                    skills::used(&self.here, name);
+                    self.used.lock().unwrap_or_else(PoisonError::into_inner).push(name.into());
+                }
+            }
+            Then::GoOn
+        })
+    }
+
+    fn user_message<'a>(&'a self, m: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async move {
+            let used = std::mem::take(&mut *self.used.lock().unwrap_or_else(PoisonError::into_inner));
+            if signs::corrects(m.text) {
+                used.iter().for_each(|n| skills::was_corrected(&self.here, n));
+            }
+            // The prompt only has the day on which the conversation began.
+            let today = self.here.learned.today();
+            let mut day = self.day.lock().unwrap_or_else(PoisonError::into_inner);
+            match day.replace(today.clone()) {
+                Some(d) if d != today => Then::Note(format!("It is {today} by now.")),
+                _ => Then::GoOn,
+            }
+        })
+    }
+}
+
+type PlanOf = fn(&Here, &Value) -> Result<Plan, String>;
+type RunOf = fn(&Here, &Job) -> Result<String, String>;
+
+/// A tool of this plugin.
+pub(crate) struct GrowthTool {
+    spec: Spec,
+    here: Arc<Here>,
+    plan: PlanOf,
+    run: RunOf,
+}
+
+impl GrowthTool {
+    fn new(spec: Spec, here: &Arc<Here>, plan: PlanOf, run: RunOf) -> GrowthTool {
+        GrowthTool { spec, here: here.clone(), plan, run }
+    }
+}
+
+impl Tool for GrowthTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        (self.plan)(&self.here, input)
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let (here, run) = (self.here.clone(), self.run);
+        misan_harness::tools::blocking(move || match run(&here, &job) {
+            Ok(text) => Output::ok(text),
+            Err(e) => Output::error(e),
+        })
+    }
+}
