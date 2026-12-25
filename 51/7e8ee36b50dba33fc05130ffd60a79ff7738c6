@@ -1,0 +1,28 @@
+docs/plugins.md
+  s_c1331b05d181c9::t_e0693c3e3703ab 1,3-5
+crates/harness/Cargo.toml
+  s_c1331b05d181c9::t_e0693c3e3703ab 6
+README.md
+  s_c1331b05d181c9::t_e0693c3e3703ab 3-4,6-9,27,30
+docs/architecture.md
+  s_c1331b05d181c9::t_e0693c3e3703ab 3-5,63
+crates/harness/src/lib.rs
+  s_c1331b05d181c9::t_31642f8a4776dc 1-2
+  s_c1331b05d181c9::t_e0693c3e3703ab 7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "517e8ee36b50dba33fc05130ffd60a79ff7738c6",
+  "prompts": {},
+  "sessions": {
+    "s_c1331b05d181c9": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "4c8a9563-48e3-4cd9-b9e2-2cb7faef7334",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
