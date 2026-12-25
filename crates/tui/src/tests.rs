@@ -96,7 +96,7 @@ impl Desk {
         let agent = session::start(config).await.unwrap();
         let (wishes, wished) = unbounded_channel();
         let app = App::new(&agent, side.clone(), wishes);
-        tokio::spawn(link::work(agent, wished, side.to));
+        tokio::spawn(link::work(agent, wished, side));
         Desk { dir, model, app, news, screen: Terminal::new(TestBackend::new(80, 30)).unwrap() }
     }
 
@@ -512,6 +512,7 @@ struct Maker {
     dir: std::path::PathBuf,
     model: Arc<Script>,
     made: Mutex<Vec<(String, Option<String>)>>,
+    beside: Arc<Mutex<Vec<String>>>,
 }
 
 impl Program for Maker {
@@ -537,6 +538,43 @@ impl Program for Maker {
     fn efforts(&self) -> &[&str] {
         &["low", "high"]
     }
+    fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(Notes(self.beside.clone()))
+    }
+}
+
+/// Writes down what it is told of its session.
+struct Notes(Arc<Mutex<Vec<String>>>);
+impl Notes {
+    fn note(&self, text: &str) {
+        self.0.lock().unwrap().push(text.into());
+    }
+}
+impl Beside for Notes {
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        self.note("user");
+        user
+    }
+    fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        self.note(model.name());
+        model
+    }
+    fn ended(&self, how: &Ended) {
+        self.note(&format!("{how:?}"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_goes_along_with_a_session_hears_of_its_turns_and_its_models() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![Does::Gives(says("Hello."))], |_| Some(maker.clone())).await;
+    d.says("hi there");
+    d.until("Hello.").await;
+    d.until("Ready").await;
+    d.says("/model large");
+    d.until("The model is now large.").await;
+    let noted = maker.beside.lock().unwrap().clone();
+    assert!(noted[0] == "user" && noted[1].contains("Answer") && noted[2] == "large" && noted.len() == 3, "{noted:?}");
 }
 
 struct Named(String, Arc<Script>);
@@ -552,7 +590,7 @@ impl Model for Named {
 
 fn maker(does: Vec<Does>) -> (tempfile::TempDir, Arc<Maker>) {
     let (dir, model, _) = config(does);
-    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default() };
+    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default(), beside: Arc::default() };
     (dir, Arc::new(maker))
 }
 

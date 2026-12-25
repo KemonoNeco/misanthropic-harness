@@ -2,7 +2,7 @@
 //! arrives as [`News`], in the order in which it happened.
 
 use futures::future::BoxFuture;
-use crate::Program;
+use crate::{Beside, Program};
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Model, ModelError};
@@ -60,6 +60,7 @@ pub enum Wish {
 pub struct Side {
     pub to: UnboundedSender<News>,
     pub program: Option<Arc<dyn Program>>,
+    pub beside: Option<Arc<dyn Beside>>,
     pub store: Option<Store>,
     pub project: PathBuf,
 }
@@ -67,7 +68,9 @@ pub struct Side {
 /// Puts the window into the configuration of a session.
 pub fn connect(config: &mut Config, program: Option<Arc<dyn Program>>) -> (Side, UnboundedReceiver<News>) {
     let (to, news) = unbounded_channel();
-    config.approver = Arc::new(User(to.clone()));
+    let beside = program.as_ref().map(|p| p.beside());
+    let user: Arc<dyn Approver> = Arc::new(User(to.clone()));
+    config.approver = if let Some(b) = &beside { b.user(user) } else { user };
     let (events, before) = (to.clone(), config.options.events.take());
     config.options.events = Some(Listener::new(move |e| {
         before.iter().for_each(|b| b.hear(e));
@@ -76,7 +79,7 @@ pub fn connect(config: &mut Config, program: Option<Arc<dyn Program>>) -> (Side,
     // First, so that it also sees a message that another plugin keeps back.
     config.plugins.insert(0, Arc::new(Watch(to.clone())));
     let (store, project) = (config.store.clone(), config.settings.project().into());
-    (Side { to, program, store, project }, news)
+    (Side { to, program, beside, store, project }, news)
 }
 
 struct User(UnboundedSender<News>);
@@ -132,7 +135,8 @@ impl Hooks for Watch {
 
 /// Drives the agent until the window is gone. Messages of the user and news from background tasks wake it. Gives the worktree
 /// that the agent is still in.
-pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, to: UnboundedSender<News>) -> Option<PathBuf> {
+pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, side: Side) -> Option<PathBuf> {
+    let Side { to, beside, .. } = side;
     loop {
         let wish = tokio::select! {
             biased;
@@ -147,13 +151,16 @@ pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, to: Unb
                 News::Compacted { how, size: agent.size(), limit: agent.limit() }
             }
             Some(Wish::Model(model, said)) => {
-                agent.set_model(model);
+                agent.set_model(if let Some(b) = &beside { b.model(model) } else { model });
                 News::Model { name: agent.model().name().into(), said, size: agent.size(), limit: agent.limit() }
             }
             Some(Wish::TakeBack) => News::TookBack(agent.take_back()),
             Some(Wish::GoOn) => {
                 let _ = to.send(News::Began);
                 let how = agent.go_on(&mut |t| drop(to.send(News::Heard(t.into())))).await;
+                if let (Some(b), Ok(how)) = (&beside, &how) {
+                    b.ended(how);
+                }
                 News::Ended { how, size: agent.size(), limit: agent.limit() }
             }
         };
