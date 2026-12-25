@@ -16,6 +16,7 @@ use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
 use misan_plugin_growth::{Growth, Reviews};
+use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
@@ -45,6 +46,8 @@ pub struct Choices {
     /// The model has shown that it judges well, so what it learns in a review counts at once.
     pub passed: bool,
     pub off: Vec<Part>,
+    /// The installed `claude`, if the assistant may hand tasks to it when the user says so.
+    pub handover: Option<PathBuf>,
 }
 
 /// What can be switched off.
@@ -232,6 +235,9 @@ impl Assistant {
         c.plugins.push(Arc::new(p.growth.clone()));
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));
+        }
+        if let Some(claude) = &p.choices.handover {
+            c.plugins.push(Arc::new(Handover::new(claude, p.home.join("handovers"))));
         }
         let mut log = None;
         if p.choices.has(Part::Outcomes) {

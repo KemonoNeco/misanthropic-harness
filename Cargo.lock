@@ -2067,6 +2067,7 @@ dependencies = [
  "jiff",
  "misan-harness",
  "misan-plugin-growth",
+ "misan-plugin-handover",
  "misan-plugin-outcomes",
  "misan-plugin-upkeep",
  "misan-testkit",
@@ -2140,6 +2141,20 @@ dependencies = [
  "futures",
  "misan-harness",
  "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-handover"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "process-wrap",
  "serde",
  "serde_json",
  "tempfile",

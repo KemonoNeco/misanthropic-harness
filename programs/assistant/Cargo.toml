@@ -15,6 +15,7 @@ futures = "0.3.34"
 jiff = "1.1"
 misan-harness = { path = "../../crates/harness" }
 misan-plugin-growth = { path = "../../plugins/growth" }
+misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }

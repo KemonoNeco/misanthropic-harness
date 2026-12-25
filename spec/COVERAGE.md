@@ -468,6 +468,10 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | F3, F3c, F4 | o `the_signals_of_thirty_sessions_are_right`, `thirty_corrections_point_to_the_answers_before_and_after_and_go_with_the_session` |
 | F5, F6 | o `no_key_is_kept`, `nothing_goes_to_a_model_elsewhere_until_its_project_is_cleared`, `recording_takes_less_than_five_milliseconds_of_a_turn` |
 | F8, F10, F12 | `a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules` in [programs/assistant](../programs/assistant/tests); o `no_case_names_its_model_or_says_that_the_user_judged_it`, `the_tested_agent_reaches_the_rules_by_no_tool_or_command`, `a_change_that_fails_its_proof_is_undone_to_the_byte` |
+| J1 | N35 in NEXT_PHASE.md |
+| J2 | [plugins/handover/tests](../plugins/handover/tests) `the_user_is_asked_each_time_and_sees_all_that_goes_out`, `without_the_program_or_a_repository_nobody_is_asked`, `it_gets_no_keys_that_would_cost_extra_but_its_own_login`. That the user asked for it is their yes to the question; the model is only told not to offer it |
+| J3 | There `it_works_in_a_copy_and_the_users_folder_stays_as_it_is`, with a program that plays Claude Code. **Not tried with the real one** |
+| J4 | There `what_it_answers_approves_nothing_and_counts_as_text_by_others`, `a_limit_a_crash_and_a_lost_answer_are_told_as_what_they_are`, `it_is_stopped_at_its_limit_and_only_one_works_at_a_time`, `a_session_that_goes_on_hears_that_a_task_was_cut_off` |
 
 ### Measured with models
 

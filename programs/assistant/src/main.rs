@@ -37,6 +37,10 @@ It remembers these, so you give them once:
   --distrust-reviews  takes that back. So does another model
   --off PART        character, skills, reviews or outcomes
   --on PART         the same back on
+  --handover on|off|PATH
+                    lets it hand a coding task to Claude Code when you say so, with your own login there. You see
+                    the text and are asked each time. PATH is the claude program, if it is not where its installer
+                    puts it. Off at first
 
 For this time:
   --home DIR        where the assistant keeps everything (default: .misan-assistant in your own folder)
@@ -125,6 +129,14 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--trust-reviews" => remembered.push(Box::new(|c| c.passed = true)),
             "--off" => { let p = part(value()?)?; remembered.push(Box::new(move |c| if !c.off.contains(&p) { c.off.push(p) })) }
             "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
+            "--handover" => {
+                let claude = match value()?.as_str() {
+                    "off" => None,
+                    "on" => Some(misan_plugin_handover::find().ok_or("Claude Code was not found. Install it, or say where it is with --handover PATH.")?),
+                    path => Some(std::path::absolute(path)?).filter(|p| p.is_file()).map(Some).ok_or(format!("There is no program at {path}."))?,
+                };
+                remembered.push(Box::new(|c| c.handover = claude));
+            }
             "--home" => args.home = Some(value()?.into()),
             "--project" => args.project = Some(value()?.into()),
             "--command" => args.commands.push(value()?),
@@ -347,6 +359,16 @@ mod tests {
         assert!(both.cleared.len() == 2 && given(&["--unclear", part.to_str().unwrap()], both.clone()).is_err());
         assert!(given(&["--unclear", part.to_str().unwrap(), "--unclear", all.to_str().unwrap()], both).unwrap().2.cleared.is_empty());
         assert!(given(&["--unclear", dir.path().join("typo").to_str().unwrap()], c).unwrap_err().to_string().contains("is not cleared"));
+    }
+
+    #[test]
+    fn a_handover_is_off_until_the_user_turns_it_on() {
+        assert_eq!(Choices::default().handover, None);
+        let program = std::env::current_exe().unwrap();
+        let (_, _, c) = given(&["--handover", program.to_str().unwrap()], Choices::default()).unwrap();
+        assert_eq!(c.handover, Some(program));
+        assert_eq!(given(&["--handover", "off"], c).unwrap().2.handover, None);
+        assert!(given(&["--handover", "no/such/program"], Choices::default()).is_err());
     }
 
     #[test]

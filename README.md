@@ -33,7 +33,7 @@ still changing.
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
-| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep` and `outcomes` |
+| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover` |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -220,6 +220,9 @@ It remembers these options. `--help` shows the others.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
   that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
   change after a conversation with text by others is marked, and shown to you first.
+- **It can hand a coding task to Claude Code** when you say so, once you turned that on with `--handover on`. You need your own installation
+  of it, with your own login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, and nothing changes in
+  your folder until you take the work over.
 - **Each part can be off:** `--off character`, `skills`, `reviews` or `outcomes`.
 
 The parts are crates of their own, for use in other programs:
@@ -229,6 +232,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/growth](plugins/growth) | Character, notes, learned skills, kinds of memory, undo, and the review of a conversation |
 | [plugins/upkeep](plugins/upkeep) | Does such work on time, once, and within limits, also with several programs open |
 | [plugins/outcomes](plugins/outcomes) | Keeps how tasks turned out, compares reviewers without any effect, and gives Claude Code [cases to grade](.claude/skills/evaluate-models) |
+| [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).

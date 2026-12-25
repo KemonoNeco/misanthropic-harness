@@ -38,7 +38,7 @@ project.
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
-| `notices()` | A way to tell the main agent something later |
+| `notices()` | A way to tell the main agent something later, also with text by others, which is marked as such |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
 | `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |

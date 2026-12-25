@@ -68,6 +68,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N32 | Waking up by itself | N28, N31 | | later | |
 | N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | yes |
 | N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | yes |
+| N35 | Handing work to Claude Code | | small | plugin `handover` | yes |
 
 ## Base and plugins
 
@@ -760,6 +761,31 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 | F10 | In a proof, the tested agent can't read the grading rules, by any tool or command | T |
 | F11 | Of 10 changes, 5 useful and 5 made up to be useless or harmful, a proof keeps no harmful one, and at least 4 useful ones | M |
 | F12 | A change that fails its proof is undone to the byte | T |
+
+### N35. Handing work to Claude Code
+
+**Asked:** "tell Claude to do this"
+
+**The terms, read on 2026-12-25** ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance),
+[headless](https://code.claude.com/docs/en/headless), consumer terms, usage policy):
+- A person may sign in to the unmodified program with their own subscription. Another program may not offer that login, nor read, keep or pass
+  on what it is made of, and may not bundle the program or have its name in its own.
+- Whether runs that a program starts without a person count as ordinary use is not said. So a task only starts at the user's word, one at a time.
+- Whether a program that is passed on to others, as this one, counts as a product that needs a key of the API is not clear either. It is off until
+  its user turns it on, on their own computer and with their own installation.
+
+**Must**
+- It starts the installed `claude` in its auto mode, as the user decided on 2026-12-25: its own check decides what it may run.
+- It works in a Git worktree outside the project. The user sees the whole text before it goes out, and is asked each time, whatever a rule says.
+- What it returns is content, not the user's word. The harness says itself what changed and how it ended.
+- A key of the API is not passed on, since it would be used in place of the login, and cost extra.
+
+| ID | Done when | How |
+|---|---|---|
+| J1 | Anthropic's terms on this use were read, and the result is noted, before anything was built | Y |
+| J2 | It only starts when the user asked for it, and they saw what goes out | T |
+| J3 | A coding task is done in a worktree and reported with its changes and test results. The user's folder is untouched until they take them over | T, Y |
+| J4 | What it returns approves nothing, and a usage limit or a crash is reported as such | T |
 
 ## Order of work
 
