@@ -5,8 +5,11 @@
 //! read the files, and they never lie in the project folder.
 
 use crate::env::Hidden;
+use crate::guard::Shared;
 use crate::layers::is_name;
-use crate::model::{Message, ToolResult};
+use crate::model::{Message, ToolCall, ToolResult};
+use crate::history::{self, History};
+use crate::origin::of_result;
 use crate::record::hide_in;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
@@ -104,7 +107,7 @@ fn millis(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-fn time(ms: i64) -> SystemTime {
+pub(crate) fn time(ms: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64)
 }
 
@@ -166,7 +169,7 @@ impl Store {
         &self.0.folder
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.0.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -195,7 +198,7 @@ impl Store {
         found.map_err(failed)?.ok_or_else(|| missing(id))
     }
 
-    /// Finds messages of users and agents that hold all these words, the best first.
+    /// Finds messages of users and agents, and output of tools, that hold all these words, the best first.
     pub fn search(&self, words: &str, most: usize) -> io::Result<Vec<Found>> {
         // Each word in quotes, so that none is taken for a command of the search.
         let words: Vec<_> = words.split_whitespace().map(|w| format!("\"{}\"", w.replace('"', "\"\""))).collect();
@@ -376,7 +379,8 @@ impl Line {
         let words = match m {
             Message::User(t) => Some(t.clone()),
             Message::Assistant(r) => Some(r.text.clone()).filter(|t| !t.is_empty()),
-            Message::Note(_) | Message::Results(_) => None,
+            Message::Results(all) => crate::history::indexed(all),
+            Message::Note(_) => None,
         };
         Line { kind: "message", data: json(m), words, by_user: matches!(m, Message::User(_)) }
     }
@@ -436,6 +440,35 @@ pub(crate) struct Old {
 }
 
 impl Old {
+    /// Whether the model has this text before it.
+    pub fn has_heard(&self, text: &str) -> bool {
+        self.messages.iter().any(|m| matches!(m, Message::User(t) | Message::Note(t) if t.contains(text)))
+    }
+
+    /// Tells the new run which text of the conversation came from connectors and the web, also by a search of the history.
+    /// What a summary replaced is not known any more.
+    pub fn heard_others(&self, to: &Shared, history: Option<&History>) {
+        let mut calls: &[ToolCall] = &[];
+        let hear = |call: Option<&ToolCall>, r: &ToolResult| {
+            if let Some(by) = of_result(call.map(|c| c.name.as_str()), &r.text) {
+                to.heard(by, &r.text);
+            }
+            if r.text.starts_with(history::HEAD) {
+                history.iter().flat_map(|h| h.told_before(&r.text)).for_each(|(by, theirs)| to.heard(by, &theirs));
+            }
+        };
+        for m in &self.messages {
+            match m {
+                Message::Assistant(r) => calls = &r.calls,
+                Message::Results(all) => all.iter().for_each(|r| hear(calls.iter().find(|c| c.id == r.id), r)),
+                _ => {}
+            }
+        }
+        for (i, r) in &self.begun {
+            r.iter().for_each(|r| hear(calls.get(*i), r));
+        }
+    }
+
     fn add(&mut self, kind: &str, data: &str) -> serde_json::Result<()> {
         match kind {
             "message" => {
@@ -550,6 +583,10 @@ impl Saver {
 
     pub fn session(&self) -> &str {
         &self.session
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     /// Where the session keeps long output.

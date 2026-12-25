@@ -758,7 +758,7 @@ impl Answer {
         let mut out = Output { error, ..self.out };
         let part = cut(&out.text, TEXT);
         if part.len() < out.text.len() {
-            let where_to = keeper.keep(&out.text, true);
+            let where_to = keeper.keep_of_connector(&out.text);
             out.text = format!("{part}\n[{} bytes left out. {where_to}]", out.text.len() - part.len());
         } else if empty {
             out.text += "\n[No output]";

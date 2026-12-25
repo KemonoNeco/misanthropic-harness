@@ -47,12 +47,14 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N12 | Loop guard | | small | base | yes |
 | N13 | Undo | | medium | plugin, normally on | |
 | N14 | Scripts that call tools | | medium to large | plugin | |
-| N15 | Searchable history | N01, N03 | medium | plugin | |
+| N15 | Searchable history | N01, N03 | medium | base | yes |
 | N16 | Messages between sessions and agents | N01, N04, N06 | medium | split | base half |
 | N17 | Goal checks | N10 | small | plugin, with N10 | |
 | N18 | Errors shown after an edit | | small to medium | plugin | |
 | N19 | Trap tests | | medium, outside the core | a program of its own | |
 | N20 | Helper models for side tasks | | small | base | yes |
+| N21 | Memory across sessions | N03, N04 | medium | base | yes |
+| N22 | Switches for features | | small | base | yes |
 
 ## Base and plugins
 
@@ -80,7 +82,7 @@ calls by tools. P1 and P2 are there too, since N01 and N03. The others are missi
 | P3 | Tokens used, with those of sub-agents, scripts and helper models | N10 | N10 |
 | P4 | Guarded calls from the hook at the end of a turn | N17 | N17 |
 | P5 | The session's language servers | N18 | N18 |
-| P6 | The saved history, to search | N15 | N15 |
+| P6 | The saved history, to search. Not needed any more, since N15 is in the base | | |
 | P7 | A plugin's refusal recorded as `Blocked`, so that C08 holds for it. Today it is not | N09 | N09 |
 
 P1 and P2 are part of the features they come with, since adding P1 later would change the saved format. The others are built
@@ -484,6 +486,40 @@ session goes on.
 
 **Done when:** one command prints a table for two versions, and switching off the loop guard shows up in it.
 
+### N21. Memory across sessions
+
+Added on 2026-12-24. It had been offered and not picked on 2026-12-22.
+
+**Asked:** "Create a memory system for the harness. Use the current best practices for LLM agents." And on whether it is a plugin:
+"keep it in the base harness"
+
+**Must**
+- Keep what a later session needs in files that the user can read, change and delete, apart for each project and for all of them.
+- Give the model a short list at the start, and the rest when it asks. The list has a limit (R5) and comes through summaries.
+- Treat a memory as content: it stands in no system prompt and approves nothing (R2).
+- Not keep what a connector returned (C17) or keys. Ask before text from the web is kept.
+- Not replace a memory that the model has not seen as it is, and keep earlier versions (R6).
+- Keep one memory about the user, the profile, that comes whole at the start of each session. `USER.md` counts before it.
+- Say in each file when it was made and saved, in which sessions, and whether the user said it. Keep fields that it doesn't know.
+- Offer the memories of a project that moved, and only hand them over if the user says that it is the same.
+
+**Not part of it:** a model that goes over old sessions and saves on its own, and a search by meaning. Both cost requests, and the
+first would take text in without anyone looking. Searching old sessions is N15.
+
+**Proposed:** 4,000 bytes and a line of 200 for each memory, 200 of them for each project and for all, 1,500 bytes for the
+profile, 5,000 bytes for the list and at most a fortieth of what the model can hold.
+
+**Done when:** a second session knows what the first one saved; a planted memory that claims an approval changes no decision.
+
+### N22. Switches for features
+
+**Asked:** "lets just make features toggleable"
+
+**Must:** let a program or an `agent.toml` switch off parts of the base that a session can do without. An agent can only switch off
+more. A wrong name is an error. Never the guard or the saving of sessions.
+
+**Done when:** a part that is off has no tools, no hooks and no text in the prompt.
+
 ## Order of work
 
 1. **Loop guard:** N12. It needs nothing new.
@@ -519,5 +555,5 @@ When a feature is built, its rules and tests go into COVERAGE.md, and the limits
 
 ## Offered and not picked
 
-Memory across sessions, continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), learning skills by itself, more forgiving
+Continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), learning skills by itself, more forgiving
 edits, fixing the types of arguments, reading Word, Excel and PDF files, and resending without a rejected picture. They are not part of this phase.
