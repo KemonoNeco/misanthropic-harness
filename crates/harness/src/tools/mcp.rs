@@ -5,6 +5,7 @@
 
 use super::shell::kill;
 use super::*;
+use crate::compact::BYTES_PER_TOKEN;
 use crate::secrets::has_secret;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures::future::join_all;
@@ -48,6 +49,10 @@ const PICTURE_BYTES: usize = 5_000_000;
 const WORDS: usize = 2000;
 /// Bytes kept of that output, more than are shown, so that a key is whole when it is hidden.
 const KEPT: usize = 4 * WORDS;
+/// The most tokens that tools take which are there from the start since they are small, and the share of what the model can
+/// hold.
+const SMALL: u64 = 8_000;
+const SMALL_PART: u64 = 20;
 /// The longest tool name that all model services take.
 const NAME: usize = 64;
 
@@ -61,8 +66,11 @@ pub struct Server {
     pub connect_time: Duration,
     /// How long one call may take.
     pub call_time: Duration,
-    /// Whether the model only gets the tools' schemas through ToolSearch.
-    pub deferred: bool,
+    /// Whether the model only gets the tools' schemas through ToolSearch. `None` lets their size decide: small ones are there
+    /// from the start, since loading them later can cost the service's cache of the whole conversation. All such servers
+    /// together get up to 8,000 tokens, or a twentieth of what the model can hold if that is less, the smallest first.
+    /// Default: `None`.
+    pub deferred: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -76,7 +84,7 @@ pub enum At {
 impl Server {
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
-        Server { name: name.into(), at, connect_time, call_time, deferred: true }
+        Server { name: name.into(), at, connect_time, call_time, deferred: None }
     }
 
     pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
@@ -479,14 +487,38 @@ impl Connection {
     }
 }
 
+/// About how many tokens these tools take in a request.
+fn size(tools: &[(Spec, String)]) -> u64 {
+    let bytes = |s: &Spec| s.name.len() + s.description.len() + s.schema.to_string().len();
+    (tools.iter().map(|(s, _)| bytes(s)).sum::<usize>() / BYTES_PER_TOKEN) as u64
+}
+
+/// Which servers' tools are held back, given the size of each and what the user said about it.
+fn held(servers: &[(u64, Option<bool>)], window: Option<u64>) -> Vec<bool> {
+    let mut room = window.map_or(SMALL, |w| SMALL.min(w / SMALL_PART));
+    let mut held: Vec<_> = servers.iter().map(|(_, said)| said.unwrap_or(true)).collect();
+    let mut open: Vec<_> = (0..servers.len()).filter(|i| servers[*i].1.is_none()).collect();
+    open.sort_by_key(|i| servers[*i].0);
+    for i in open {
+        let Some(left) = room.checked_sub(servers[i].0) else { break };
+        (room, held[i]) = (left, false);
+    }
+    held
+}
+
 /// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
 pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
-    connect_with(servers, project, &Env::default()).await
+    connect_with(servers, project, &Env::default(), None).await
 }
 
 /// The same with the user's choice of the keys that servers get from the environment. What a server is given by
-/// [`Server::with`] always reaches it.
-pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+/// [`Server::with`] always reaches it. `window` is how many tokens the model can hold.
+pub(crate) async fn connect_with(
+    servers: &[Server],
+    project: &Path,
+    env: &Env,
+    window: Option<u64>,
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let project = crate::settings::native(project);
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
@@ -499,6 +531,7 @@ pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) 
     };
     let opened = join_all(servers.iter().enumerate().map(one)).await;
     let (mut tools, mut notes, mut with_resources) = (Vec::<Arc<dyn Tool>>::new(), vec![], vec![]);
+    let mut ready = vec![];
     for (s, opened) in servers.iter().zip(opened) {
         let (c, mut list) = match opened {
             Ok(o) => o,
@@ -512,12 +545,20 @@ pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) 
             list.truncate(TOOLS);
         }
         let c = Arc::new(c);
-        for (name, tool) in named(&s.name, list) {
+        let one = |(name, tool): (String, wire::Tool)| {
             let spec = Spec { description: description(&tool, &s.name), schema: schema(&tool), name };
-            tools.push(Arc::new(McpTool { spec, real: tool.name.into(), server: c.clone(), deferred: s.deferred }));
-        }
+            (spec, tool.name.into())
+        };
+        let list: Vec<(Spec, String)> = named(&s.name, list).into_iter().map(one).collect();
         if c.has_resources() {
-            with_resources.push(c);
+            with_resources.push(c.clone());
+        }
+        ready.push((c, list, s.deferred));
+    }
+    let asked: Vec<_> = ready.iter().map(|(_, list, deferred)| (size(list), *deferred)).collect();
+    for ((server, list, _), deferred) in ready.into_iter().zip(held(&asked, window)) {
+        for (spec, real) in list {
+            tools.push(Arc::new(McpTool { spec, real, server: server.clone(), deferred }));
         }
     }
     if !with_resources.is_empty() {
@@ -975,6 +1016,18 @@ impl Tool for ReadFolder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_servers_are_there_from_the_start_as_long_as_there_is_room() {
+        let auto = |sizes: &[u64]| sizes.iter().map(|n| (*n, None)).collect::<Vec<_>>();
+        assert_eq!(held(&auto(&[7_000, 2_000, 1_000]), None), [true, false, false], "the smallest first");
+        assert_eq!(held(&auto(&[8_000]), Some(1_000_000)), [false]);
+        assert_eq!(held(&auto(&[8_001]), Some(1_000_000)), [true]);
+        // A small model has less to spare.
+        assert_eq!(held(&auto(&[3_000, 3_500]), Some(65_536)), [false, true]);
+        // What the user says counts, and takes no room from the others.
+        assert_eq!(held(&[(90_000, Some(false)), (10, Some(true)), (8_000, None)], None), [false, true, false]);
+    }
 
     #[test]
     fn keys_in_header_arguments_are_hidden() {

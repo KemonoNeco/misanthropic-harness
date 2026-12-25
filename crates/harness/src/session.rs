@@ -36,9 +36,9 @@ pub struct Config {
     pub record: Recorder,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
-    /// each time a tool is loaded, the service can't use its cache for the next request, the whole conversation costs
-    /// its full price once more, and Claude loses its reasoning so far. So hold back only what most conversations never
-    /// need.
+    /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
+    /// costs its full price once more. Only newer Claude models can add a tool without that. So hold back only what most
+    /// conversations never need.
     pub hold_back: Vec<String>,
     /// Folders with skills. Of several with the same name, the first counts. Default: `.claude/skills` in the home
     /// folder and in the project.
@@ -455,7 +455,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
-    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env);
+    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.model.window());
     let (found, (from_servers, failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);

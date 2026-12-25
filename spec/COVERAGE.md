@@ -339,9 +339,21 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - A rule for a name without a slash, such as `Read(*.pem)`, counts in every folder of the project, but not outside it. On Unix a full
   path in a rule starts with two slashes (`//etc/x`).
 - Claude's thinking goes back to the service only after the same system prompt, tools and messages as when it was made, since newer
-  models reject anything else. So when ToolSearch loads a tool, Claude loses its reasoning up to then, also in the middle of a task.
-  What it said and called stays. The rule is from the documentation and was not tried against the service
+  models reject anything else. So when ToolSearch loads a tool, a Claude model that takes no tools in the middle of a conversation
+  loses its reasoning up to then, also in the middle of a task. What it said and called stays. The rule is from the documentation and was not tried against the service
   (`thinking_goes_back_only_after_what_it_was_made_after`, `a_session_that_loads_a_tool_or_sums_up_sends_no_stale_thinking`).
+- Newer Claude models get a loaded tool in the middle of the conversation, with a beta of the service, so that its cache and Claude's
+  reasoning stay (`a_tool_that_claude_loads_leaves_what_came_before_as_it_was`,
+  `a_loaded_tool_stays_where_it_came_in_until_the_conversation_is_summed_up`). This too is from the documentation and was not tried
+  against the service. A service in between that does not pass the beta on rejects the request: then turn it off with
+  `Claude::adds_tools(false)`. With any other service, a loaded tool joins the list at the start, and the cache is lost once.
+- The tools of small MCP servers are in each request from the start, up to 8,000 tokens or a twentieth of what the model can hold.
+  `Server::deferred` decides otherwise (`tools_of_a_small_server_are_there_from_the_start`).
+- A summary gets the whole conversation if the last request was sent less than five minutes ago and there is room for it, since a
+  service then reads nearly all of it from its cache. How long a service really keeps it is not known. Else old results are shortened
+  first (`a_summary_is_asked_for_with_the_conversation_as_the_service_has_it`,
+  `a_service_that_has_no_cache_of_the_conversation_gets_a_shorter_one_to_sum_up`,
+  `a_whole_conversation_that_is_too_long_to_sum_up_is_shortened_for_it`).
 - An error inside a service's stream only leads to a summary if its code is a status such as 400, or if its code or type is
   `context_length_exceeded`, `invalid_request_error` or `invalid_prompt` (`an_error_inside_the_stream_is_told_apart_like_a_status`).
 - After a summary that makes too little room, the next one waits until the conversation has grown by ten percent, so it can go over
