@@ -561,7 +561,7 @@ impl Job {
         }
     }
     /// What the question said about this call in plain words.
-    pub(crate) fn says(&self) -> Option<&str> {
+    pub fn says(&self) -> Option<&str> {
         self.plan.says.as_deref()
     }
     /// The text for another agent, exactly as it was checked.
@@ -1159,6 +1159,14 @@ impl Guard {
             (Decision::Deny, file) if decision != Decision::Deny => (decision, closed) = (Decision::Deny, file),
             (Decision::Ask, _) if decision != Decision::Deny => decision = Decision::Ask,
             _ => {}
+        }
+        let files = if let Access::Read(p) | Access::Change(p) = &plan.access { Some(p) } else { None };
+        if self.settings.refuses_keys(files, look.opens) {
+            self.refuse(&[&call.name], false, call, &plan);
+            return refused("keys", format!(
+                "This {name} call would open a file that holds keys or passwords, or it can't be told that it doesn't, and the user's settings refuse that. {ROUND} If the \
+                 task needs it, tell the user."
+            ));
         }
         let sent = match &plan.access {
             Access::Shell(c) if effects::sends(c) => Some(c.as_str()),

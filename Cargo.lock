@@ -2142,6 +2142,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-folders"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-growth"
 version = "0.1.0"
 dependencies = [
