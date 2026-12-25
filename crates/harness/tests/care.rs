@@ -137,16 +137,23 @@ async fn commands_get_no_keys_and_no_one_sees_their_values() {
 #[test]
 fn commands_that_can_not_be_taken_back_are_recognised() {
     let has = |c: &str, e: XEffect| of_command(c).iter().any(|f| std::mem::discriminant(f) == std::mem::discriminant(&e));
-    for c in ["cargo publish", "npm publish --access public", "gh pr merge 3", "twine upload dist/*", "docker push me/app:1"] {
+    for c in ["cargo publish", "npm publish --access public", "gh pr merge 3", "twine upload dist/*", "docker push me/app:1",
+        "gh release upload v1 a.zip", "gh release edit v1 --draft=false", "gh repo create me/x --public",
+        "gh repo edit me/x --visibility public", "gh repo edit --visibility=public"] {
         assert!(has(c, XEffect::PublishPublic), "{c}");
     }
-    for c in ["gh pr comment 3 -b hi", "gh issue create -t x"] {
+    for c in ["gh pr comment 3 -b hi", "gh issue create -t x", "gh pr create -t x -b y",
+        "gh pr edit 3 -t x", "gh pr ready 3", "gh pr reopen 3", "gh issue edit 3 -t x", "gh issue reopen 3"] {
         assert!(has(c, XEffect::SendAsUser), "{c}");
     }
-    for c in ["cat x > /dev/sda", "gh repo delete me/x", "npm unpublish x", "format d:", "vssadmin delete shadows /all"] {
+    for c in ["cat x > /dev/sda", "gh repo delete me/x", "npm unpublish x", "format d:", "vssadmin delete shadows /all",
+        "gh issue delete 3 --yes", "gh gist delete abc", "gh release delete-asset v1 a.zip", "gh api -X DELETE repos/me/x",
+        "gh api repos/me/x --method=DELETE", "gh api repos/me/x -XDELETE", "gh -R me/x issue delete 3"] {
         assert!(has(c, XEffect::PermanentDelete), "{c}");
     }
-    for c in ["cargo publish --dry-run", "npm run format", "echo x > /dev/null", "gh pr view 3", "docker pull x", "grep publish a.txt"] {
+    for c in ["cargo publish --dry-run", "npm run format", "echo x > /dev/null", "gh pr view 3", "docker pull x", "grep publish a.txt",
+        "gh api repos/a/b/issues", "gh api -X GET repos/a/b", "gh repo create x --private", "gh repo edit --visibility private",
+        "gh issue list", "gh release download v1", "gh issue delete --help"] {
         assert!(of_command(c).is_empty(), "{c}: {:?}", of_command(c));
     }
 }

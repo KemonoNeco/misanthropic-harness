@@ -14,6 +14,8 @@ pub(super) const FILE_BYTES: usize = 50_000_000;
 pub(crate) const NAME: &str = "misan-output";
 /// Files with text by others begin with this.
 pub(super) const OUTSIDE: &str = "outside";
+/// And those with text by a connector with this.
+const CONNECTOR: &str = "outside-connector";
 
 /// The output files of a session. Without a fixed place, they are in a temporary folder for this session only. It is made
 /// when it is first needed, and removed when the session and its commands have ended.
@@ -79,16 +81,21 @@ impl Folder {
         Err(io::ErrorKind::AlreadyExists.into())
     }
 
+    fn has_connector(&self) -> bool {
+        let temporary = self.0.temporary.lock().unwrap_or_else(PoisonError::into_inner);
+        let folder = self.0.fixed.clone().or_else(|| temporary.as_ref().map(|d| d.path().into()));
+        folder.is_some_and(|f| is_of_connector(&f))
+    }
+
     /// The same folder for a tool that hides these keys in what it keeps.
     pub(crate) fn keeper(&self, hidden: &Hidden) -> Keeper {
         Keeper(self.clone(), hidden.clone())
     }
 
-    /// Keeps a text of which the model only gets a part, and says for the model where the rest is. `outside` says that
-    /// others wrote it.
-    fn keep(&self, text: &str, outside: bool, cut: bool) -> String {
+    /// Keeps a text of which the model only gets a part, and says for the model where the rest is.
+    fn keep(&self, text: &str, name: &str, cut: bool) -> String {
         let part = super::cut(text, FILE_BYTES);
-        let written = self.file(if outside { OUTSIDE } else { "output" }).and_then(|(path, mut file)| {
+        let written = self.file(name).and_then(|(path, mut file)| {
             file.write_all(part.as_bytes())?;
             Ok(path)
         });
@@ -114,12 +121,17 @@ impl Keeper {
     /// Keeps a text of which the model only gets a part, and says for the model where the rest is. `outside` says that
     /// others wrote it.
     pub fn keep(&self, text: &str, outside: bool) -> String {
-        self.0.keep(&self.1.hide(text.into()), outside, false)
+        self.0.keep(&self.1.hide(text.into()), if outside { OUTSIDE } else { "output" }, false)
+    }
+
+    /// The same for what a connector gave.
+    pub(super) fn keep_of_connector(&self, text: &str) -> String {
+        self.0.keep(&self.1.hide(text.into()), CONNECTOR, false)
     }
 
     /// The same for a text of which the end was never loaded, so that its file is not taken for the whole.
-    pub(super) fn keep_loaded(&self, text: &str, outside: bool) -> String {
-        self.0.keep(&self.1.hide(text.into()), outside, true)
+    pub(super) fn keep_loaded(&self, text: &str) -> String {
+        self.0.keep(&self.1.hide(text.into()), OUTSIDE, true)
     }
 }
 
@@ -143,7 +155,20 @@ pub(crate) fn is_outside(path: &Path) -> bool {
     is_output(&path.to_string_lossy()) && !is_own
 }
 
-/// The same for whatever a command names.
+/// Whether a file there, or anything in a folder there, may hold what a connector gave.
+pub(crate) fn is_of_connector(path: &Path) -> bool {
+    let is_one = |p: &Path| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(CONNECTOR));
+    let list = std::fs::read_dir(path).into_iter().flatten().flatten();
+    is_outside(path) && (is_one(path) || list.map(|e| e.path()).any(|p| is_one(&p) || is_of_connector(&p)))
+}
+
+/// The same for whatever a command names, if this is the folder of the session. One that names none of the files could read
+/// all of them.
+pub(crate) fn names_connector(command: &str, folder: &Folder) -> bool {
+    names_outside(command) && (command.contains(CONNECTOR) || (!command.contains(".txt") || command.contains('*')) && folder.has_connector())
+}
+
+/// The same as [`is_outside`] for whatever a command names.
 pub(crate) fn names_outside(command: &str) -> bool {
     command.contains(NAME) && (command.contains(OUTSIDE) || command.contains('*') || !command.contains(".txt"))
 }

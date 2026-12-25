@@ -1146,7 +1146,11 @@ impl Agent {
             }));
         }
         let history = match &self.keep {
-            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
+            Some(k) => {
+                let can_search = self.tools.iter().any(|t| t.spec().name == crate::tools::history::SEARCH);
+                let how = if can_search { " HistorySearch finds what is not in here." } else { "" };
+                format!("The whole conversation is saved with the session {}.{how}", k.saver.session())
+            }
             None => "The rest of it is not saved.".into(),
         };
         let earlier = match gist {

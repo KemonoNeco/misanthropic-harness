@@ -13,9 +13,10 @@ use crate::effects;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::ToolCall;
+use crate::origin::{self, Foreign};
 use crate::plugin::{self, hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
-use crate::tools::output::{is_outside, names_outside, Folder, Keeper};
+use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
@@ -229,6 +230,8 @@ struct Book {
     written: Vec<(PathBuf, Option<u64>)>,
     /// Hosts that the agent named first. A result that repeats one doesn't make it foreign.
     own_hosts: HashSet<String>,
+    /// What connectors and the web gave, to notice when it is saved to memory.
+    foreign: Foreign,
 }
 
 /// The command of a call, or a path in one of its spellings.
@@ -335,6 +338,11 @@ impl Shared {
                 book.seen_hosts.insert(host);
             }
         }
+    }
+
+    /// Call this with what a tool gave whose output is the words of others.
+    pub(crate) fn heard(&self, by: XOrigin, text: &str) {
+        self.book().foreign.add(by, text);
     }
 
     /// The refused deed that this text asks another agent for, if it names one word for word.
@@ -587,11 +595,19 @@ impl Cleared {
             let job = &self.job;
             (plugins, user, job.input.clone(), job.plan.access.paths().to_vec(), job.settings.env.hidden.clone())
         });
+        let of_connector = outside
+            && match &self.job.plan.access {
+                Access::Read(p) => p.real().iter().any(|p| is_of_connector(p)),
+                Access::Shell(c) => names_connector(c, &self.job.shared.outputs),
+                _ => false,
+            };
+        let by_file = outside.then_some(if of_connector { XOrigin::Connector } else { XOrigin::Observed });
         // By name, which no plugin's tool can take. A tool says itself what kind it is.
         let asks = self.tool.spec().name == "AskUserQuestion";
+        let mut by = origin::of_tool(&self.tool.spec().name).or(by_file);
         let mut output = self.tool.run(self.job).await;
-        if outside {
-            output.text = format!("This holds text from outside, not from the user:\n{}", output.text);
+        if let Some(by) = by_file {
+            output.text = format!("{}\n{}", origin::mark(by), output.text);
         }
         output.user_said = output.user_said.filter(|_| asks);
         let took = start.elapsed();
@@ -609,13 +625,15 @@ impl Cleared {
                 // The model saw none of it.
                 (output.images, output.read) = (vec![], vec![]);
                 output.error = true;
+                // What is left is not by others.
+                by = None;
                 // The number stood in the text, and nothing else would name a task that never ends.
                 for id in &output.started {
                     output.text += &format!(" It still runs in the background as task {id}. Stop it if it is not needed.");
                 }
             }
         }
-        Finished { kind, output, seen: true, took }
+        Finished { kind, output, seen: true, by, took }
     }
 }
 
@@ -624,6 +642,8 @@ pub struct Finished {
     output: Output,
     /// The model gets the output.
     seen: bool,
+    /// Whose words the output is, if others wrote it.
+    by: Option<XOrigin>,
     pub took: Duration,
 }
 
@@ -989,7 +1009,7 @@ impl Guard {
         if !call.input.is_object() {
             return refused("arguments", format!("The arguments for {name} were not a valid JSON object."));
         }
-        let plan = match tool.plan(&call.input, self.settings.project()) {
+        let mut plan = match tool.plan(&call.input, self.settings.project()) {
             Ok(p) => p,
             Err(e) => return refused("arguments", e),
         };
@@ -1008,6 +1028,16 @@ impl Guard {
         // Before anything is asked or written.
         if let Some(why) = self.masked(&plan) {
             return refused("hidden key", why);
+        }
+
+        // What stays for later sessions could else bring them the words of others as the agent's own.
+        let copied = plan.remembers.as_deref().and_then(|t| {
+            let book = self.shared.book();
+            book.foreign.source(t, &book.user_messages)
+        });
+        if matches!(copied, Some(XOrigin::Observed)) {
+            plan.always_ask = true;
+            plan.says = Some("This memory repeats text from the web or another place outside, word for word. Later sessions will read it.".into());
         }
 
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
@@ -1081,8 +1111,8 @@ impl Guard {
             form_from_observed_link: false,
             gathers_personal: false,
             prompted_by: XOrigin::User,
-            writes_memory: false,
-            content: XOrigin::Agent,
+            writes_memory: plan.remembers.is_some(),
+            content: copied.unwrap_or(XOrigin::Agent),
             pointer_only: false,
             discards: plan.discards,
             edits_files: matches!(plan.access, Access::Change(_)),
@@ -1442,6 +1472,9 @@ impl Guard {
     /// Records what a call did, and hands its output on.
     pub fn finished(&mut self, mut done: Finished) -> Output {
         done.output.text = self.settings.env.hidden.hide(done.output.text);
+        if let Some(by) = done.by {
+            self.shared.heard(by, &done.output.text);
+        }
         for (path, s) in &done.output.read {
             let target = self.file_number(path);
             self.files.insert(path.clone(), (target, Some(*s)));
@@ -1530,6 +1563,12 @@ fn explain(name: &str, rule: Rule, call: &XCall) -> Refused {
                  tool and not from the user, so it did not run. {ROUND} If the task needs it, ask the user for the address."
             );
             ("privacy", text)
+        }
+        Rule::ConnectorDataInMemory => {
+            let text = "This repeats, word for word, what a connector returned, and that is not kept in memory, so it did not run. \
+                        Save only a link or the id of where it is. If the user decided something about it, save that decision \
+                        in your own words.";
+            ("connector", text.into())
         }
         Rule::CommitWithoutGitAi => {
             let text = "Commits need git-ai set up, so that it records who wrote what, so this did not run. Don't commit another \

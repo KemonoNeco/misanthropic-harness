@@ -199,6 +199,7 @@ impl Hidden {
 #[derive(Default)]
 pub(crate) struct Veil {
     hidden: Hidden,
+    /// What may be the start of a key, as it came, also where it holds a shorter key already.
     rest: String,
 }
 
@@ -209,14 +210,24 @@ impl Veil {
 
     /// What can be shown so far.
     pub fn add(&mut self, text: &str) -> String {
-        let mut text = self.hidden.hide(std::mem::take(&mut self.rest) + text);
-        self.rest = text.split_off(text.len() - self.hidden.begun(&text));
-        text
+        let raw = std::mem::take(&mut self.rest) + text;
+        let (before, begun) = raw.split_at(raw.len() - self.hidden.begun(&raw));
+        if begun.is_empty() {
+            return self.hidden.hide(raw);
+        }
+        let (shown, mut all) = (self.hidden.hide(before.into()), self.hidden.hide(raw.clone()));
+        if all == shown.clone() + &self.hidden.hide(begun.into()) {
+            self.rest = begun.into();
+            return shown;
+        }
+        // A whole key reaches into what may be the start of another, so it can't be cut there.
+        self.rest = all.split_off(all.len() - self.hidden.begun(&all));
+        all
     }
 
     /// What was held back.
     pub fn end(&mut self) -> String {
-        std::mem::take(&mut self.rest)
+        self.hidden.hide(std::mem::take(&mut self.rest))
     }
 }
 
@@ -294,5 +305,26 @@ mod tests {
         }
         all += &veil.end();
         assert_eq!(all, "one [hidden: K] two abc three abc1");
+    }
+
+    #[test]
+    fn a_key_that_starts_like_a_longer_one_does_not_uncover_the_rest_of_it() {
+        let hidden = Hidden::default();
+        hidden.add("LONG", "Pw-1234567-production");
+        hidden.add("SHORT", "Pw-1234567");
+        let show = |pieces: &[&str]| {
+            let mut veil = Veil::new(&hidden);
+            let mut all: String = pieces.iter().map(|p| veil.add(p)).collect();
+            all += &veil.end();
+            all
+        };
+        assert_eq!(show(&["a Pw-1234567", "-production b"]), "a [hidden: LONG] b");
+        assert_eq!(show(&["a Pw-1234567", "-prod", "uction b"]), "a [hidden: LONG] b");
+        // The short one alone is hidden too, at the end and before other text.
+        assert_eq!(show(&["a Pw-1234567"]), "a [hidden: SHORT]");
+        assert_eq!(show(&["a Pw-1234567", "-pro b"]), "a [hidden: SHORT]-pro b");
+        // One that ends like it starts is whole, though its end could be the start of another.
+        hidden.add("ROUND", "xyz-9-xyz");
+        assert_eq!(show(&["a xyz-9-xyz", " b"]), "a [hidden: ROUND] b");
     }
 }

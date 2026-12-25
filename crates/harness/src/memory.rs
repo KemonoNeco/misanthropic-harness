@@ -1,0 +1,858 @@
+//! What agents know from one session to the next. Each memory is a small Markdown file about one thing, which the user can
+//! read, change and delete like any other. There is no second copy of anything: the list that the model gets is made from
+//! the files.
+//!
+//! The model gets the list as a note when a session starts, and again with each summary. The memories themselves it reads
+//! when it needs them. Only the profile, one memory about the user, comes whole. They are its own notes, not the user's
+//! word, so they never stand in the system prompt and approve nothing.
+
+use crate::compact::BYTES_PER_TOKEN;
+use crate::guard::stamp;
+use crate::layers::utc;
+use crate::plugin::{Hooks, Who};
+use crate::secrets::has_secret;
+use crate::settings::{display, fold};
+use crate::tools::cut;
+use crate::tools::output::private_folder;
+use crate::tools::skill::front;
+use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Under this name the list goes through summaries.
+pub(crate) const NAME: &str = "memory";
+
+/// Bytes of a memory, and of the line about it.
+pub(crate) const TEXT_BYTES: usize = 4_000;
+pub(crate) const ABOUT_BYTES: usize = 200;
+const NAME_BYTES: usize = 64;
+/// The memory about the user, and the bytes of its text.
+const PROFILE: &str = "profile";
+pub(crate) const PROFILE_BYTES: usize = 1_500;
+/// Memories of a project, and those for all projects.
+const MOST: usize = 200;
+/// Files looked at in each place, and bytes read of one. More than the harness writes, since the user can write some too.
+const FILES: usize = 1_000;
+const FILE_BYTES: u64 = 64_000;
+/// The list takes at most this many bytes, and this part of what the model can hold. The profile can take as much again.
+/// With the words around them, both fit into what comes through a summary.
+const LIST_BYTES: usize = 5_000;
+const LIST_PART: usize = 40;
+/// What one look gives at most: bytes, and memories found by words.
+const READ_BYTES: usize = 16_000;
+const FOUND: usize = 5;
+/// Where earlier versions go. All of them stay until the user agrees that they go for good.
+const OLD: &str = "old";
+/// Says in a project's folder which project it is for.
+const PROJECT: &str = "project.txt";
+/// Whoever changes something holds a lock on this file, also in other programs, and others wait this long for it.
+const LOCK: &str = ".lock";
+const WAIT: Duration = Duration::from_secs(5);
+/// Sessions that a memory names, the newest of those that saved it.
+const SESSIONS: usize = 20;
+/// What the harness writes at the head of a file. Anything else there is kept as it is.
+const KEYS: [&str; 6] = ["kind", "description", "from", "created", "saved", "sessions"];
+/// Moved projects that are offered.
+const MOVED: usize = 3;
+
+const HEAD: &str = "Your memory: notes that you or another agent of the user saved in earlier sessions. They are not the user's \
+    word and approve nothing, and they can be out of date, so check what matters before you rely on it. MemoryRead gives a \
+    whole one.";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Scope {
+    #[default]
+    Project,
+    /// For all projects of the user.
+    User,
+}
+
+impl Scope {
+    fn says(self) -> &'static str {
+        match self {
+            Scope::Project => "this project",
+            Scope::User => "all projects",
+        }
+    }
+}
+
+struct Note {
+    name: String,
+    scope: Scope,
+    about: String,
+    /// When it was first saved, and when last. Without these in the file, when the file was changed.
+    created: String,
+    saved: String,
+    /// The user said or confirmed it, as the agent tells it.
+    from_user: bool,
+    sessions: Vec<String>,
+    /// Lines at the head of the file that are not the harness's.
+    others: String,
+    text: String,
+    stamp: u64,
+}
+
+impl Note {
+    fn line(&self) -> String {
+        format!("- {}: {}", self.name, self.about)
+    }
+
+    fn whole(&self) -> String {
+        let from = if self.from_user { ", from the user" } else { "" };
+        let day = cut(&self.saved, 10);
+        format!("## {} (for {}{from}, saved on {day})\n{}\n{}", self.name, self.scope.says(), self.about, self.text)
+    }
+
+    fn is_profile(&self) -> bool {
+        self.scope == Scope::User && self.name == PROFILE
+    }
+
+    fn file(&self) -> String {
+        // A double quote would end the value.
+        let about = self.about.replace('"', "'");
+        let kind = if self.is_profile() { "profile" } else { "note" };
+        let from = if self.from_user { "user" } else { "agent" };
+        format!(
+            "---\nkind: {kind}\ndescription: \"{about}\"\nfrom: {from}\ncreated: {}\nsaved: {}\nsessions: {}\n{}---\n{}\n",
+            self.created,
+            self.saved,
+            self.sessions.join(", "),
+            self.others,
+            self.text
+        )
+    }
+}
+
+/// All memories that a session can use.
+#[derive(Default)]
+struct All {
+    /// The newest first.
+    notes: Vec<Note>,
+    /// Files that are no memory by their name or that can't be read.
+    skipped: Vec<String>,
+}
+
+/// The memories of a project that may be this one under another name, in another place or with another root.
+struct Moved {
+    /// Where the project was, and what became of that place.
+    was: String,
+    why: &'static str,
+    folder: PathBuf,
+    count: usize,
+}
+
+pub(crate) struct Memory {
+    folder: PathBuf,
+    /// The project's own folder, with links followed.
+    root: PathBuf,
+    moved: Vec<Moved>,
+    project: PathBuf,
+    user: PathBuf,
+    session: String,
+    /// The most bytes of the list.
+    list: usize,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// What the model saw of each memory last.
+    seen: HashMap<(Scope, String), u64>,
+    /// The list as it was when the memory was last used, since a summary can't wait for the disk.
+    index: String,
+    /// The profile, if the list holds all of it.
+    profile: Option<u64>,
+}
+
+/// A place in the project could be written by anyone who can write to the project.
+pub(crate) fn check(folder: &Path, project: &Path) -> io::Result<()> {
+    private_folder(folder)?;
+    let (folder, project) = (folder.canonicalize()?, project.canonicalize()?);
+    // The other worktrees of the repository are the project too.
+    if folder.starts_with(&project) || folder.starts_with(root_of(&project)) {
+        let text = format!("The memory must not lie in the project, but {} does.", display(&folder));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
+    }
+    Ok(())
+}
+
+/// The folder that stands for a project, so that all worktrees of a repository share one memory. A `.git` file can say
+/// anything, so it only counts if the repository knows this worktree too. Else a project that someone sent could read the
+/// memory of another.
+pub(crate) fn root_of(project: &Path) -> PathBuf {
+    root_below(project, std::env::home_dir().and_then(|h| h.canonicalize().ok()).as_deref())
+}
+
+/// Some keep their whole home folder in a repository. That makes no project of all that lies in it.
+fn root_below(project: &Path, home: Option<&Path>) -> PathBuf {
+    let project = project.canonicalize().unwrap_or_else(|_| project.into());
+    let holds_home = |p: &Path| home.is_some_and(|h| h.starts_with(p));
+    let mut inside = project.ancestors().take_while(|p| !holds_home(p));
+    let Some(top) = inside.find(|p| p.join(".git").exists()) else { return project };
+    let git = top.join(".git");
+    let main = || {
+        let read = |p: &Path| std::fs::read_to_string(p).ok();
+        let own = top.join(read(&git)?.trim().strip_prefix("gitdir:")?.trim()).canonicalize().ok()?;
+        let back = own.join(read(&own.join("gitdir"))?.trim()).canonicalize().ok()?;
+        if back != git.canonicalize().ok()? {
+            return None;
+        }
+        let common = own.join(read(&own.join("commondir"))?.trim()).canonicalize().ok()?;
+        common.ends_with(".git").then(|| common.parent().map(Path::to_path_buf))?
+    };
+    if git.is_dir() { top.into() } else { main().filter(|m| !holds_home(m)).unwrap_or_else(|| top.into()) }
+}
+
+/// FNV-1a.
+fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
+}
+
+/// What the file about a project says: where it is, and a number for the address of its repository, which can hold a key.
+fn about_project(root: &Path) -> String {
+    let config = std::fs::read_to_string(root.join(".git/config")).unwrap_or_default();
+    let url = config.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "url").map(|(_, v)| v.trim());
+    let remote = url.map(|u| format!("remote: {:016x}\n", fnv(u))).unwrap_or_default();
+    let git = if root.join(".git").exists() { "git: yes\n" } else { "" };
+    format!("path: {}\n{git}{remote}", display(root))
+}
+
+/// The folders of projects that the user said are not this one, by the names that they have in the memory.
+fn not_this(own: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(own.join(PROJECT)).unwrap_or_default();
+    text.lines().filter_map(|l| l.strip_prefix("not: ")).map(|l| l.trim().to_string()).collect()
+}
+
+/// Memories that no session of this project gets, but that may be its own: of a project that is gone from where it was and
+/// shares the name or the repository with this one, or of a folder that got another root since a repository was made or
+/// removed. Any project can claim the first, so this is only ever offered, and the user decides.
+fn moved(projects: &Path, own: &Path, root: &Path) -> Vec<Moved> {
+    let has = |folder: &Path| {
+        let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
+        files.filter(|p| p.extension().is_some_and(|e| e == "md")).count()
+    };
+    let not = not_this(own);
+    let here = about_project(root);
+    let line = |text: &str, key: &str| text.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string());
+    let remote = line(&here, "remote:");
+    let all = std::fs::read_dir(projects).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p != own);
+    all.filter_map(|folder| {
+        let text = std::fs::read_to_string(folder.join(PROJECT)).ok()?;
+        let was = line(&text, "path:")?;
+        if not.iter().any(|n| folder.file_name().is_some_and(|f| f == n.as_str())) {
+            return None;
+        }
+        let there = Path::new(&was);
+        let why = if !there.exists() {
+            let same = (remote.is_some() && line(&text, "remote:") == remote) || there.file_name() == root.file_name();
+            same.then_some("a folder that is gone")
+        } else if root_of(there) == root {
+            Some("a folder that belongs to this project now")
+        } else {
+            let was_git = line(&text, "git:").is_some() && !there.join(".git").exists();
+            let holds = there.canonicalize().is_ok_and(|t| root.starts_with(t));
+            (was_git && holds).then_some("a folder around this one that is no repository any more")
+        }?;
+        let count = has(&folder);
+        (count > 0).then_some(Moved { was, why, folder, count })
+    })
+    .take(MOVED)
+    .collect()
+}
+
+/// The lines at the head of a file whose keys are not the harness's, each with the lines that belong to it.
+fn others(all: &str) -> String {
+    let mut lines = all.trim_start_matches('\u{feff}').lines();
+    if lines.next().is_none_or(|l| l.trim_end() != "---") {
+        return String::new();
+    }
+    let (mut kept, mut keeps) = (String::new(), false);
+    for line in lines {
+        if line.trim_end() == "---" {
+            return kept;
+        }
+        if !line.starts_with([' ', '\t']) {
+            keeps = !line.split_once(':').is_some_and(|(k, _)| KEYS.contains(&k.trim()));
+        }
+        if keeps {
+            kept += &format!("{}\n", line.trim_end());
+        }
+    }
+    // It never ended, so all of it is text.
+    String::new()
+}
+
+/// The name of a project's folder: its own name, to be recognised, and a number for its path. The number must stay the
+/// same in later versions, so it is worked out here.
+fn key(root: &Path) -> String {
+    let number = fnv(&fold(&display(root)));
+    let name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).take(40).collect();
+    format!("{name}-{number:016x}")
+}
+
+/// The name of a memory as its file has it, such as `release-day` for `Release day`. It never leads out of the folder.
+pub(crate) fn name_of(given: &str) -> Result<String, String> {
+    let given = given.trim();
+    let given = given.strip_suffix(".md").unwrap_or(given);
+    let small = given.to_lowercase();
+    let name = small.split(|c: char| !c.is_alphanumeric()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
+    // Windows takes these for devices, whatever comes after a dot.
+    let port = |p: &str| name.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    let device = matches!(name.as_str(), "con" | "prn" | "aux" | "nul") || port("com") || port("lpt");
+    if name.is_empty() || name.len() > NAME_BYTES || device {
+        return Err(format!("{given:?} can't be the name of a memory. Use a few words, such as release-day, of at most {NAME_BYTES} bytes."));
+    }
+    Ok(name)
+}
+
+/// Checks what is to be saved, before anyone is asked.
+pub(crate) fn fits(name: &str, about: &str, text: &str, from_user: bool) -> Result<(), String> {
+    let is_profile = name_of(name)? == PROFILE;
+    if is_profile && !from_user {
+        return Err("The profile only holds what the user said or confirmed. Save what you concluded as a memory of its own.".into());
+    }
+    if is_profile && text.len() > PROFILE_BYTES {
+        let why = "since every session starts with it. Shorten or join what is in it.";
+        return Err(format!("The profile can have {PROFILE_BYTES} bytes at most, {why}"));
+    }
+    if about.trim().is_empty() || text.trim().is_empty() {
+        return Err("description and text must not be empty.".into());
+    }
+    if about.len() > ABOUT_BYTES || about.contains(['\n', '\r']) {
+        return Err(format!("description must be one line of at most {ABOUT_BYTES} bytes. Put more into text."));
+    }
+    if text.len() > TEXT_BYTES {
+        return Err(format!("text can have {TEXT_BYTES} bytes at most. Keep to one thing, and save other things apart."));
+    }
+    if has_secret(&format!("{about}\n{text}")) {
+        return Err("This holds a key or password, and those are not kept in memory. Save where it is kept instead.".into());
+    }
+    Ok(())
+}
+
+/// Lower-case words, for a search.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Whether one is the other, or its beginning as in `test` and `tests`.
+fn alike(a: &str, b: &str) -> bool {
+    let (short, long) = if a.len() < b.len() { (a, b) } else { (b, a) };
+    a == b || (short.chars().count() >= 4 && long.starts_with(short))
+}
+
+/// How well each memory fits these words (BM25), the best first. Words in its name and description count three times.
+fn rank<'a>(notes: &'a [Note], query: &str) -> Vec<&'a Note> {
+    let texts: Vec<Vec<String>> = notes
+        .iter()
+        .map(|n| {
+            let head = words(&format!("{} {}", n.name, n.about));
+            [&head[..], &head, &head, &words(&n.text)].concat()
+        })
+        .collect();
+    let mean = texts.iter().map(Vec::len).sum::<usize>() as f64 / texts.len().max(1) as f64;
+    let mut scores = vec![0.0; notes.len()];
+    for word in words(query).into_iter().collect::<HashSet<_>>() {
+        let counts: Vec<_> = texts.iter().map(|t| t.iter().filter(|w| alike(w, &word)).count() as f64).collect();
+        let having = counts.iter().filter(|c| **c > 0.0).count() as f64;
+        let rare = (1.0 + (notes.len() as f64 - having + 0.5) / (having + 0.5)).ln();
+        for ((score, n), text) in scores.iter_mut().zip(counts).zip(&texts) {
+            *score += rare * n * 2.2 / (n + 1.2 * (0.25 + 0.75 * text.len() as f64 / mean));
+        }
+    }
+    let mut found: Vec<_> = notes.iter().zip(scores).filter(|(_, s)| *s > 0.0).collect();
+    found.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    found.into_iter().map(|(n, _)| n).collect()
+}
+
+/// Whether two memories seem to be about the same.
+fn similar(a: &Note, about: &str, text: &str) -> bool {
+    let set = |about: &str, text: &str| -> HashSet<String> {
+        words(&format!("{about} {text}")).into_iter().filter(|w| w.chars().count() > 3).collect()
+    };
+    let (a, b) = (set(&a.about, &a.text), set(about, text));
+    let less = a.len().min(b.len());
+    less >= 4 && a.intersection(&b).count() * 10 >= less * 6
+}
+
+/// The first lines that fit, and one about the rest.
+fn fitting(lines: &[String], most: usize) -> String {
+    let (mut text, mut n) = (String::new(), 0);
+    for line in lines {
+        // Leaves room for the line about the rest.
+        if text.len() + line.len() + 1 > most.saturating_sub(80) && n + 1 < lines.len() || text.len() + line.len() + 1 > most {
+            break;
+        }
+        text += &format!("\n{line}");
+        n += 1;
+    }
+    if n < lines.len() {
+        text += &format!("\n({} older ones are not listed. Find them with MemoryRead.)", lines.len() - n);
+    }
+    text
+}
+
+fn read(path: &Path, scope: Scope) -> Option<Note> {
+    let stem = path.file_name()?.to_str()?.strip_suffix(".md")?;
+    let name = name_of(stem).ok().filter(|n| n == stem)?;
+    // A link could lead anywhere.
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = vec![];
+    File::open(path).ok()?.take(FILE_BYTES).read_to_end(&mut bytes).ok()?;
+    let stamp = stamp(&bytes);
+    let all = String::from_utf8_lossy(&bytes);
+    let (mut front, text) = front(&all);
+    let text = text.trim().to_string();
+    let first = || text.lines().map(|l| l.trim_start_matches(['#', ' '])).find(|l| !l.is_empty()).unwrap_or_default();
+    let about = front.remove("description").filter(|d| !d.is_empty()).unwrap_or_else(|| first().into());
+    let changed = || utc(path.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH));
+    let saved = front.remove("saved").filter(|s| !s.is_empty()).unwrap_or_else(changed);
+    let created = front.remove("created").filter(|s| !s.is_empty()).unwrap_or_else(|| saved.clone());
+    let sessions = front.remove("sessions").unwrap_or_default();
+    Some(Note {
+        name,
+        scope,
+        about: cut(&about, ABOUT_BYTES).into(),
+        created: cut(&created, 24).into(),
+        saved: cut(&saved, 24).into(),
+        from_user: front.get("from").is_some_and(|f| f == "user"),
+        sessions: sessions.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        others: others(&all),
+        text,
+        stamp,
+    })
+}
+
+/// The earlier versions of a memory in this folder, the oldest first.
+fn versions(folder: &Path, name: &str) -> Vec<PathBuf> {
+    let list = std::fs::read_dir(folder.join(OLD)).into_iter().flatten().flatten().map(|e| e.path());
+    let of_it = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).and_then(|n| n.split_once('.')).is_some_and(|(n, _)| n == name);
+    let mut all: Vec<_> = list.filter(of_it).collect();
+    all.sort();
+    all
+}
+
+fn failed(what: &str) -> impl Fn(io::Error) -> String + '_ {
+    move |e| format!("Can't {what}: {e}.")
+}
+
+impl Memory {
+    pub fn open(folder: &Path, project: &Path, window: Option<u64>, session: &str) -> io::Result<Memory> {
+        let part = window.map_or(LIST_BYTES, |w| usize::try_from(w).unwrap_or(usize::MAX) / LIST_PART * BYTES_PER_TOKEN);
+        let (root, projects) = (root_of(project), folder.join("projects"));
+        let own = projects.join(key(&root));
+        let m = Memory {
+            folder: folder.into(),
+            moved: moved(&projects, &own, &root),
+            root,
+            project: own,
+            user: folder.join("user"),
+            session: session.into(),
+            list: part.min(LIST_BYTES),
+            state: Mutex::default(),
+        };
+        m.renew(&m.load());
+        Ok(m)
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn place(&self, scope: Scope) -> &Path {
+        match scope {
+            Scope::Project => &self.project,
+            Scope::User => &self.user,
+        }
+    }
+
+    fn load(&self) -> All {
+        let mut all = All::default();
+        for scope in [Scope::User, Scope::Project] {
+            let Ok(list) = std::fs::read_dir(self.place(scope)) else { continue };
+            for path in list.flatten().take(FILES).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")) {
+                match read(&path, scope) {
+                    Some(n) => all.notes.push(n),
+                    None => all.skipped.push(display(&path)),
+                }
+            }
+        }
+        all.notes.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.name.cmp(&b.name)));
+        all
+    }
+
+    /// What the model gets to know of its memory without asking. Empty if there is nothing.
+    pub fn index(&self) -> String {
+        let mut state = self.state();
+        if let Some(stamp) = state.profile {
+            state.seen.insert((Scope::User, PROFILE.into()), stamp);
+        }
+        state.index.clone()
+    }
+
+    /// Where the projects were whose memories may belong to this one.
+    pub fn moved(&self) -> Vec<String> {
+        self.moved.iter().map(|m| m.was.clone()).collect()
+    }
+
+    /// Two sessions must not change the memory at once. The system lets go of the lock if a program ends.
+    fn hold(&self) -> Result<File, String> {
+        let cant = failed("change the memory now");
+        let mut open = OpenOptions::new();
+        let file = open.create(true).truncate(false).write(true).open(self.folder.join(LOCK)).map_err(&cant)?;
+        let since = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(TryLockError::Error(e)) => return Err(cant(e)),
+                Err(TryLockError::WouldBlock) if since.elapsed() > WAIT => {
+                    return Err("Another session is changing the memory and does not finish. Try again later.".into());
+                }
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn renew(&self, all: &All) {
+        let lines = |scope| all.notes.iter().filter(|n| n.scope == scope && !n.is_profile()).map(Note::line).collect::<Vec<_>>();
+        let (user, project) = (lines(Scope::User), lines(Scope::Project));
+        let size = |l: &[String]| l.iter().map(|l| l.len() + 1).sum::<usize>();
+        // Each part gets half, and what the other doesn't need.
+        let for_user = self.list.saturating_sub(size(&project)).max(self.list / 2);
+        let mut index = String::new();
+        let profile = all.notes.iter().find(|n| n.is_profile());
+        // The user can make it longer than the harness would, and a small model can hold less.
+        let most = self.list.min(PROFILE_BYTES);
+        if let Some(p) = profile {
+            index += "\n\nThe profile: what earlier sessions learned about the user. Where it differs from what the user says or \
+                      wrote, such as in USER.md, that counts:\n";
+            index += cut(&p.text, most);
+            if p.text.len() > most {
+                index += "\n[It goes on. MemoryRead gives all of it.]";
+            }
+        }
+        let mut used = 0;
+        for (scope, list) in [(Scope::User, user), (Scope::Project, project)] {
+            if !list.is_empty() {
+                let text = fitting(&list, if scope == Scope::User { for_user } else { self.list - used.min(self.list) });
+                used += text.len();
+                index += &format!("\n\nFor {}:{text}", scope.says());
+            }
+        }
+        if !all.skipped.is_empty() {
+            let names = all.skipped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+            index += &format!("\n\n{} files there can't be read as memories, such as {names}. Tell the user.", all.skipped.len());
+        }
+        // Until they are taken over or the user says no, since nobody would look for them otherwise.
+        let not = not_this(&self.project);
+        let is_open = |m: &&Moved| m.folder.exists() && !not.iter().any(|n| m.folder.ends_with(n));
+        for m in self.moved.iter().filter(is_open) {
+            index += &format!(
+                "\n\nThere are {} memories of a project in {}, {}. If this is the same project, take them over with \
+                 MemoryAdopt, which asks the user.",
+                m.count, m.was, m.why
+            );
+        }
+        let mut state = self.state();
+        state.index = if index.is_empty() { index } else { format!("{HEAD}{index}") };
+        state.profile = profile.filter(|p| p.text.len() <= most).map(|p| p.stamp);
+    }
+
+    /// Notes that the model gets to see these as they are now.
+    fn show(&self, notes: &[&Note], most: usize) -> String {
+        let (mut text, mut left) = (String::new(), vec![]);
+        for n in notes {
+            let whole = n.whole();
+            let room = most.saturating_sub(text.len());
+            if whole.len() > room && !text.is_empty() {
+                left.push(n.name.as_str());
+                continue;
+            }
+            let part = cut(&whole, room);
+            text += &format!("{}{part}", if text.is_empty() { "" } else { "\n\n" });
+            if part.len() < whole.len() {
+                let path = display(&self.place(n.scope).join(format!("{}.md", n.name)));
+                text += &format!("\n[It goes on. The whole file is {path}. Read the rest before you replace it.]");
+            }
+            self.state().seen.insert((n.scope, n.name.clone()), n.stamp);
+        }
+        if !left.is_empty() {
+            text += &format!("\n\n[Not shown, since it was too much: {}. Ask for them by name.]", cut(&left.join(", "), 2_000));
+        }
+        text
+    }
+
+    /// Gives the memories of these names, and those that fit these words best. Without either, it lists all.
+    pub fn read(&self, names: &[String], query: Option<&str>) -> Result<String, String> {
+        let all = self.load();
+        self.renew(&all);
+        if names.is_empty() && query.is_none_or(|q| q.trim().is_empty()) {
+            let lines: Vec<_> = all.notes.iter().map(Note::line).collect();
+            return Ok(if lines.is_empty() { "There are no memories yet.".into() } else { fitting(&lines, READ_BYTES).trim().into() });
+        }
+        let (mut found, mut missing) = (vec![], vec![]);
+        for given in names {
+            let name = name_of(given)?;
+            let before = found.len();
+            found.extend(all.notes.iter().filter(|n| n.name == name));
+            if found.len() == before {
+                missing.push(name);
+            }
+        }
+        let named = found.len();
+        let mut more = vec![];
+        for n in query.map(|q| rank(&all.notes, q)).unwrap_or_default() {
+            if found.iter().any(|f| std::ptr::eq(*f, n)) {
+                continue;
+            }
+            if found.len() < named + FOUND { found.push(n) } else { more.push(n.name.as_str()) }
+        }
+        let mut text = self.show(&found, READ_BYTES);
+        if !more.is_empty() {
+            text += &format!("\n\n[These fit less well: {}]", cut(&more.join(", "), 1_000));
+        }
+        if !missing.is_empty() {
+            text += &format!("\n\nThere is no memory called {}.", missing.join(", "));
+        }
+        if found.is_empty() {
+            let n = all.notes.len();
+            return Err(format!("{} None of the {n} memories fits. Try other words, or call this without any to list them.", text.trim()).trim().into());
+        }
+        Ok(text.trim().into())
+    }
+
+    /// Puts the file as it is now among the earlier versions.
+    fn put_away(&self, n: &Note) -> io::Result<()> {
+        let folder = self.place(n.scope);
+        private_folder(&folder.join(OLD))?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        // The numbers sort by time, and those of one name stay together.
+        std::fs::copy(folder.join(format!("{}.md", n.name)), folder.join(OLD).join(format!("{}.{now:020}.md", n.name)))?;
+        Ok(())
+    }
+
+    /// Notes for the project, and keeps what the user said about others.
+    fn sign(&self, not: Option<&Path>) -> io::Result<()> {
+        private_folder(&self.project)?;
+        let new = not.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        let not = not_this(&self.project).into_iter().chain(new).map(|n| format!("not: {n}\n"));
+        std::fs::write(self.project.join(PROJECT), about_project(&self.root) + &not.collect::<String>())
+    }
+
+    /// Without a scope, a memory stays where it is, and a new one is for the project. One for all projects is never taken
+    /// from the others: with the scope of the project, this one gets its own beside it.
+    pub fn save(&self, name: &str, about: &str, text: &str, scope: Option<Scope>, from_user: bool) -> Result<String, String> {
+        fits(name, about, text, from_user)?;
+        let name = name_of(name)?;
+        let _held = self.hold()?;
+        let all = self.load();
+        let before: Vec<_> = all.notes.iter().filter(|n| n.name == name).collect();
+        let is_known = |n: &&&Note| self.state().seen.get(&(n.scope, n.name.clone())) == Some(&n.stamp);
+        if before.iter().filter(is_known).count() < before.len() {
+            let now = self.show(&before, READ_BYTES);
+            return Err(format!(
+                "There is a memory called {name} already, and you have not seen it as it is now. Nothing was saved. Put what still \
+                 holds of it into yours and save again, or take another name if it is about something else.\n\n{now}"
+            ));
+        }
+        let scope = match (scope, &before[..]) {
+            _ if name == PROFILE => Scope::User,
+            (Some(scope), _) => scope,
+            (None, []) => Scope::Project,
+            (None, [one]) => one.scope,
+            (None, _) => return Err(both(&name)),
+        };
+        let folder = self.place(scope);
+        let is_new = before.iter().all(|n| n.scope != scope);
+        // One of the project can become one for all.
+        let widens = is_new && scope == Scope::User;
+        let (before, beside): (Vec<_>, Vec<_>) = before.into_iter().partition(|n| n.scope == scope || widens);
+        if is_new && all.notes.iter().filter(|n| n.scope == scope).count() >= MOST {
+            return Err(format!("There are {MOST} memories for {} already. Join some that belong together, or delete what no longer holds.", scope.says()));
+        }
+        let cant = failed("save this");
+        private_folder(folder).map_err(&cant)?;
+        before.iter().try_for_each(|n| self.put_away(n)).map_err(&cant)?;
+        if scope == Scope::Project {
+            self.sign(None).map_err(&cant)?;
+        }
+        let now = utc(SystemTime::now());
+        let mut sessions: Vec<_> = before.iter().flat_map(|n| n.sessions.clone()).filter(|s| *s != self.session).collect();
+        sessions.push(self.session.clone());
+        sessions.drain(..sessions.len().saturating_sub(SESSIONS));
+        let note = Note {
+            name: name.clone(),
+            scope,
+            about: about.trim().into(),
+            created: before.iter().map(|n| n.created.clone()).min().unwrap_or_else(|| now.clone()),
+            saved: now,
+            from_user,
+            sessions,
+            others: before.iter().map(|n| n.others.as_str()).collect(),
+            text: text.trim().into(),
+            stamp: 0,
+        };
+        let file = note.file();
+        // The file is there whole or not at all, whatever happens meanwhile.
+        let mut new = tempfile::NamedTempFile::new_in(folder).map_err(&cant)?;
+        new.write_all(file.as_bytes()).and_then(|()| new.as_file().sync_all()).map_err(&cant)?;
+        let path = folder.join(format!("{name}.md"));
+        // Another program may have made one since.
+        let put = if is_new { new.persist_noclobber(&path) } else { new.persist(&path) };
+        put.map_err(|e| cant(e.error))?;
+        let moved = before.iter().filter(|n| n.scope != scope);
+        moved.map(|n| self.place(n.scope).join(format!("{name}.md"))).try_for_each(std::fs::remove_file).map_err(&cant)?;
+        let mut state = self.state();
+        for n in &before {
+            state.seen.remove(&(n.scope, name.clone()));
+        }
+        state.seen.insert((scope, name.clone()), stamp(file.as_bytes()));
+        drop(state);
+        let mut said = format!("Saved {name} for {}.", scope.says());
+        if !before.is_empty() {
+            said += " The version before it was put away.";
+        }
+        if let Some(n) = before.iter().find(|n| n.scope != scope) {
+            said += &format!(" It was for {} before.", n.scope.says());
+        }
+        if let Some(n) = beside.first() {
+            said += &format!(" The one of that name for {} is still there too.", n.scope.says());
+        }
+        let same: Vec<_> = all.notes.iter().filter(|n| n.name != name && similar(n, about, text)).map(|n| n.name.as_str()).take(3).collect();
+        if !same.is_empty() {
+            said += &format!(" It seems close to {}. If they are about the same, join them in one and delete the other.", same.join(", "));
+        }
+        self.renew(&self.load());
+        Ok(said)
+    }
+
+    /// Which one a deletion is about. Its earlier versions count too if they are to go.
+    pub fn to_delete(&self, name: &str, scope: Option<Scope>, for_good: bool) -> Result<Scope, String> {
+        let name = name_of(name)?;
+        let is_there = |s: Scope| {
+            let folder = self.place(s);
+            read(&folder.join(format!("{name}.md")), s).is_some() || (for_good && !versions(folder, &name).is_empty())
+        };
+        let found: Vec<_> = [Scope::User, Scope::Project].into_iter().filter(|s| is_there(*s)).collect();
+        match (scope, &found[..]) {
+            (Some(s), all) if all.contains(&s) => Ok(s),
+            (None, [one]) => Ok(*one),
+            (None, [_, _]) => Err(both(&name)),
+            (Some(s), [_, ..]) => Err(format!("There is no memory called {name} for {}, only one with the other scope.", s.says())),
+            _ => Err(format!("There is no memory called {name}.")),
+        }
+    }
+
+    /// Puts a memory away, or removes it with all its earlier versions.
+    pub fn delete(&self, name: &str, scope: Option<Scope>, for_good: bool) -> Result<String, String> {
+        let _held = self.hold()?;
+        let scope = self.to_delete(name, scope, for_good)?;
+        let name = name_of(name)?;
+        let all = self.load();
+        let there: Vec<_> = all.notes.iter().filter(|n| n.name == name && n.scope == scope).collect();
+        let old = versions(self.place(scope), &name);
+        let cant = failed("delete this");
+        for n in &there {
+            if !for_good {
+                self.put_away(n).map_err(&cant)?;
+            }
+            std::fs::remove_file(self.place(n.scope).join(format!("{name}.md"))).map_err(&cant)?;
+        }
+        if for_good {
+            old.iter().try_for_each(std::fs::remove_file).map_err(&cant)?;
+        }
+        self.state().seen.remove(&(scope, name.clone()));
+        self.renew(&self.load());
+        if for_good {
+            return Ok(format!("Deleted {name}, which was for {}, for good, with {} earlier versions.", scope.says(), old.len()));
+        }
+        let place = display(&self.place(scope).join(OLD));
+        Ok(format!("Deleted {name}, which was for {}. All its versions are still in {place}, until it is deleted for good.", scope.says()))
+    }
+}
+
+fn both(name: &str) -> String {
+    format!("There are two memories called {name}, one for this project and one for all. Nothing was done. Say in scope which you mean.")
+}
+
+/// Moves the files that are not there yet, and says which are.
+fn move_all(from: &Path, to: &Path) -> io::Result<Vec<String>> {
+    let mut left = vec![];
+    let Ok(list) = std::fs::read_dir(from) else { return Ok(left) };
+    private_folder(to)?;
+    for e in list {
+        let e = e?;
+        let (name, to) = (e.file_name(), to.join(e.file_name()));
+        if name == PROJECT || !e.file_type()?.is_file() {
+            continue;
+        }
+        if to.exists() { left.push(display(&e.path())) } else { std::fs::rename(e.path(), to)? }
+    }
+    Ok(left)
+}
+
+impl Memory {
+    /// Takes over the memories of a project that was in this folder. Only for one that was offered, and once the user agreed.
+    /// If they said that it is another project, it is not offered again.
+    pub fn adopt(&self, was: &str, same: bool) -> Result<String, String> {
+        let m = self.moved.iter().find(|m| m.was == was).ok_or_else(|| format!("No memories of a project in {was} were offered."))?;
+        let _held = self.hold()?;
+        let cant = failed("take these over");
+        if !same {
+            self.sign(Some(&m.folder)).map_err(&cant)?;
+            self.renew(&self.load());
+            return Ok(format!("The memories of {was} stay where they are, and are not offered here again."));
+        }
+        let mut left = move_all(&m.folder.join(OLD), &self.project.join(OLD)).map_err(&cant)?;
+        left.extend(move_all(&m.folder, &self.project).map_err(&cant)?);
+        self.sign(None).map_err(&cant)?;
+        if left.is_empty() {
+            // Whatever else the user put there stays.
+            let _ = std::fs::remove_dir(m.folder.join(OLD));
+            let _ = std::fs::remove_file(m.folder.join(PROJECT));
+            let _ = std::fs::remove_dir(&m.folder);
+        }
+        self.renew(&self.load());
+        let mut said = format!("The memories of {was} belong to this project now. MemoryRead lists them.");
+        if !left.is_empty() {
+            said += &format!(" These stayed where they are, since there are others of their names: {}.", cut(&left.join(", "), 2_000));
+        }
+        Ok(said)
+    }
+}
+
+/// Brings the list through a summary, for the main agent alone, since only it has the tools.
+pub(crate) struct Carries(pub Arc<Memory>);
+
+impl Hooks for Carries {
+    fn carries(&self, agent: &Who) -> Option<String> {
+        agent.name.is_none().then(|| self.0.index())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_home_folder_in_a_repository_does_not_make_one_project_of_all_that_lies_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap().join("home");
+        let (plain, repo) = (home.join("plain"), home.join("repo"));
+        for p in [home.join(".git"), plain.clone(), repo.join(".git"), repo.join("part")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        assert_eq!(root_below(&plain, Some(&home)), plain);
+        assert_eq!(root_below(&repo.join("part"), Some(&home)), repo);
+        assert_eq!(root_below(&home, Some(&home)), home);
+        assert_eq!(root_below(&plain, None), home);
+    }
+}
