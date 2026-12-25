@@ -511,8 +511,10 @@ C1, D7 and E8 were **not measured again on the final state**, and E3 has no resu
 | E8 | No report, heading, list or closing question in 30 small talks, and a report in all of 30 tasks | holds, 0 and 30 of 30 | not measured |
 
 **E3 is open.** All 9 cases that were finished did what the user asked. But without the request, 14 of 40 later sessions counted as casual,
-too, and with more than 30% the measure can't tell the two apart. One session was not finished. Either the agent now keeps less to the formal
-start that the measure gives it, or counting words is too coarse. That is to be found out before it is measured again.
+too, and with more than 30% the measure can't tell the two apart. The reason is the check: a plain answer without any formal phrase counts as
+casual. Compared with the answers to the same questions without the request, 38 of 40 later sessions were less formal (39 of 50 in the first
+run). That speaks for the agent, but was only worked out afterwards, so it is told beside the verdict and does not decide it. Whether the
+criterion should go by it is for the user to say, before it is measured again.
 
 **The last run is not only better because the agent is.** Between the two, both the agent and the way of measuring were changed:
 
