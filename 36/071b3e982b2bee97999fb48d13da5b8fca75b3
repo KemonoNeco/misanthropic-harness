@@ -1,0 +1,29 @@
+Cargo.lock
+  s_097e6c62d40087::t_e8891b26fd56eb 2137-2143
+plugins/fence/Cargo.toml
+  s_097e6c62d40087::t_d4ec4c38c7d57f 1-18
+plugins/fence/src/lib.rs
+  s_097e6c62d40087::t_54e7fc3ce0ca49 1-2
+plugins/fence/src/main.rs
+  s_097e6c62d40087::t_aa111cec3b4bf5 1-25
+plugins/fence/src/windows.rs
+  s_097e6c62d40087::t_7ad5e889314f11 1-175
+spec/NEXT_PHASE.md
+  s_097e6c62d40087::t_617bfe47b66b64 72-77,779,796-928
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "36071b3e982b2bee97999fb48d13da5b8fca75b3",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
