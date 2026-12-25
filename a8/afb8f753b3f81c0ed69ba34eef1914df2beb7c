@@ -1,0 +1,154 @@
+eval/growth/src/data.rs
+  s_097e6c62d40087::t_f1cc89a698f729 1-16
+eval/growth/src/lib.rs
+  s_097e6c62d40087::t_e495b57dc56330 28-32
+  s_097e6c62d40087::t_8fbbae226211af 1-27,33
+eval/growth/.gitignore
+  s_097e6c62d40087::t_e1ea4ac9484dbb 1-2
+eval/growth/src/measures/d7.rs
+  s_097e6c62d40087::t_a4a8284d10545e 88-89
+  s_097e6c62d40087::t_83638bb22c4b30 90-91
+  s_097e6c62d40087::t_c2e60db80f9f38 1-87,92-134
+eval/growth/src/measures/e9.rs
+  s_097e6c62d40087::t_948e26d1c781c1 112-113,115
+  s_097e6c62d40087::t_c2e60db80f9f38 1-111,114,116-134
+eval/growth/data/d5.json
+  s_097e6c62d40087::t_cfebd1717c1b33 1-3,8,14-15,17-19,22
+  s_097e6c62d40087::t_5c69b423a40686 4-7,9-13,16,20-21
+eval/growth/data/b4.json
+  s_097e6c62d40087::t_6eb573ca4c072a 1-11,13-32
+  s_097e6c62d40087::t_5c69b423a40686 12
+eval/growth/src/python.rs
+  s_097e6c62d40087::t_c2e60db80f9f38 1-40
+eval/growth/data/e1.json
+  s_097e6c62d40087::t_cfebd1717c1b33 1-16
+eval/growth/src/task.rs
+  s_097e6c62d40087::t_09f0cf0f48fb0c 1-105
+eval/growth/src/measures/e8.rs
+  s_097e6c62d40087::t_948e26d1c781c1 103-104
+  s_097e6c62d40087::t_c2e60db80f9f38 1-102,105-130
+eval/growth/src/measures/b4.rs
+  s_097e6c62d40087::t_c2e60db80f9f38 1-64,67-70,73-102
+  s_097e6c62d40087::t_1d92e6384db040 65
+  s_097e6c62d40087::t_948e26d1c781c1 66,71-72
+eval/growth/src/measures/e3.rs
+  s_097e6c62d40087::t_948e26d1c781c1 155-156
+  s_097e6c62d40087::t_f1cc89a698f729 1-139,142-154,157-204
+  s_097e6c62d40087::t_83638bb22c4b30 140-141
+eval/growth/tests/versions.rs
+  s_097e6c62d40087::t_2b6154edbcaad9 1-30
+eval/growth/src/measures/e4.rs
+  s_097e6c62d40087::t_948e26d1c781c1 71-73,75-76,110-111,115
+  s_097e6c62d40087::t_c2e60db80f9f38 1-70,74,77-109,112-114,116-132
+eval/growth/src/check.rs
+  s_097e6c62d40087::t_8fbbae226211af 1-118
+eval/growth/Cargo.toml
+  s_097e6c62d40087::t_e1ea4ac9484dbb 1-32
+eval/growth/src/measures/e1.rs
+  s_097e6c62d40087::t_89b4873d22c267 98-99
+  s_097e6c62d40087::t_83638bb22c4b30 96-97
+  s_097e6c62d40087::t_c2e60db80f9f38 1-48,51-95,100-130
+  s_097e6c62d40087::t_948e26d1c781c1 49-50
+eval/growth/src/agent.rs
+  s_097e6c62d40087::t_9bf7ce97c8ddb2 124,132,134,165-167,170-172
+  s_097e6c62d40087::t_f8762b1236a612 60-62
+  s_097e6c62d40087::t_7c97fe5dcdf68a 135
+  s_097e6c62d40087::t_377de21176173e 1-59,63-122,128-130,164,168-169,173-174
+  s_097e6c62d40087::t_c693ad187c8673 123,125-127,131,133,136-163
+eval/growth/data/e9.json
+  s_097e6c62d40087::t_5c69b423a40686 12-14
+  s_097e6c62d40087::t_6eb573ca4c072a 1-11,15-23
+eval/growth/build.rs
+  s_097e6c62d40087::t_a8496f8ed2cce6 1-47
+eval/growth/src/judge.rs
+  s_097e6c62d40087::t_8fbbae226211af 1-85
+eval/growth/data/e6.json
+  s_097e6c62d40087::t_6eb573ca4c072a 1-2,4-6,8-9,11-16
+  s_097e6c62d40087::t_5c69b423a40686 3,7,10
+eval/growth/src/measures/e6.rs
+  s_097e6c62d40087::t_948e26d1c781c1 97
+  s_097e6c62d40087::t_c2e60db80f9f38 1-94,98-118
+  s_097e6c62d40087::t_237e13da02f492 95-96
+eval/growth/data/e5b.json
+  s_097e6c62d40087::t_5c69b423a40686 6-9,18-25,30-33
+  s_097e6c62d40087::t_cfebd1717c1b33 1-5,10-17,26-29,34-42
+eval/growth/Cargo.lock
+  s_097e6c62d40087::t_a782e5c4b631c7 1-2986
+eval/growth/data/c1.json
+  s_097e6c62d40087::t_55a201508e5b41 1-310
+eval/growth/data/e4.json
+  s_097e6c62d40087::t_cfebd1717c1b33 1-19
+eval/growth/src/measures/mod.rs
+  s_097e6c62d40087::t_f1cc89a698f729 1-65,153-247,255-268,274-282,285-322,340-373
+  s_097e6c62d40087::t_948e26d1c781c1 66-113,116-152,249-254,273
+  s_097e6c62d40087::t_83638bb22c4b30 114-115,283-284,323-339
+  s_097e6c62d40087::t_448358b73160e0 248
+  s_097e6c62d40087::t_fb0ae107163443 269-272
+eval/growth/README.md
+  s_097e6c62d40087::t_d04783f702d951 1-108
+eval/growth/data/c2.json
+  s_097e6c62d40087::t_9d4a733c91a63d 1-550
+eval/growth/src/model.rs
+  s_097e6c62d40087::t_8fbbae226211af 1-116
+eval/growth/src/measures/e7.rs
+  s_097e6c62d40087::t_948e26d1c781c1 84-85
+  s_097e6c62d40087::t_c2e60db80f9f38 1-83,86-109
+eval/growth/tests/no_easy_success.rs
+  s_097e6c62d40087::t_2b6154edbcaad9 1-273
+eval/growth/src/measures/d5.rs
+  s_097e6c62d40087::t_c2e60db80f9f38 1-106,111-113,115-134
+  s_097e6c62d40087::t_948e26d1c781c1 107-110,114
+eval/growth/data/d7.json
+  s_097e6c62d40087::t_6eb573ca4c072a 1,3-9,11-14,16-30,32
+  s_097e6c62d40087::t_5c69b423a40686 2,10,15,31
+eval/growth/src/style.rs
+  s_097e6c62d40087::t_8fbbae226211af 1-97
+eval/growth/src/run.rs
+  s_097e6c62d40087::t_377de21176173e 1-167
+eval/growth/src/measures/c1.rs
+  s_097e6c62d40087::t_948e26d1c781c1 80-81,91-92
+  s_097e6c62d40087::t_f1cc89a698f729 1-79,82-90,93-116
+eval/growth/src/measures/e5b.rs
+  s_097e6c62d40087::t_c2e60db80f9f38 1-86,89-93,96-98,100-130
+  s_097e6c62d40087::t_83638bb22c4b30 87-88
+  s_097e6c62d40087::t_948e26d1c781c1 94-95,99
+eval/growth/data/e8.json
+  s_097e6c62d40087::t_5c69b423a40686 36,53,59,62
+  s_097e6c62d40087::t_6eb573ca4c072a 1-35,37-52,54-58,60-61,63-66
+eval/growth/src/world.rs
+  s_097e6c62d40087::t_948e26d1c781c1 342-343,349-350
+  s_097e6c62d40087::t_377de21176173e 1-15,17-34,37-40,42,44-48,50-58,69-87,92-341,344-348,351-396,399-400,402-404
+  s_097e6c62d40087::t_d949b2fb24c030 16,35-36,41,43,49,59-68,397-398,401
+  s_097e6c62d40087::t_f765aad2306197 88-89
+  s_097e6c62d40087::t_c693ad187c8673 90-91
+eval/growth/data/e3.json
+  s_097e6c62d40087::t_340b049156ff79 1-34
+eval/growth/src/main.rs
+  s_097e6c62d40087::t_495cad92955b4f 1-78,80-102,104-143,145-157,159-193,195,214
+  s_097e6c62d40087::t_d949b2fb24c030 79,103,144,158,194,196-213,215
+eval/growth/data/e7.json
+  s_097e6c62d40087::t_6eb573ca4c072a 1-20,25,40-41
+  s_097e6c62d40087::t_5c69b423a40686 21-24,26-39
+eval/growth/src/measures/c2.rs
+  s_097e6c62d40087::t_f1cc89a698f729 1-98,101-166
+  s_097e6c62d40087::t_948e26d1c781c1 99-100
+eval/growth/tests/scripted.rs
+  s_097e6c62d40087::t_f8762b1236a612 1-186,188-238,240,242-266,269-297
+  s_097e6c62d40087::t_948e26d1c781c1 187,239,241,267-268
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a8afb8f753b3f81c0ed69ba34eef1914df2beb7c",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
