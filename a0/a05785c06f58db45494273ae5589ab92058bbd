@@ -1,0 +1,127 @@
+crates/harness/src/model/claude.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 3,6,36,54-55,59-64,201
+crates/harness/src/origin.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 68
+spec/COVERAGE.md
+  s_097e6c62d40087::t_6d698bbc4b73ed 222,233-234,286,290,334-340,393-395
+crates/harness/src/tools/shell.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 363
+plugins/phrase-check/tests/phrase_check.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-92
+crates/harness/src/tools/mcp.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 4-5,10-12,26,30,56-59,498-500,502,504,522,526-527,532,535,561-568,571,573,575,583-584,700-778,785,796-798,807-808,810-812
+plugins/phrase-check/Cargo.toml
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-19
+plugins/phrase-check/src/lib.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-190
+crates/tui/src/link.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-162
+crates/harness/src/record.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 5,8,106-108,117,121,132,134,137,142,144-148,150-153,257-258
+  s_097e6c62d40087::t_fecff89310896d 125
+crates/harness/src/plugin.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 65-76,81,160-167,266-272
+crates/harness/src/model/http.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 23-24,39-40,75,77,106-147,227-231
+crates/tui/src/terminal.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-171
+plugins/keyed-requests/tests/keyed_requests.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-215
+crates/tui/src/main.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-324
+crates/tui/src/app.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-783
+crates/harness/tests/plugin.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 97-98
+crates/harness/src/session.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 5,11,19,46-47,462-463,467-481
+crates/tui/src/text.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-116
+crates/harness/src/store.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 14,20,282-303,440-441,443,574-581,596,602,702,755-773,775
+  s_097e6c62d40087::t_83b82d806c83de 774
+  s_097e6c62d40087::t_60312162136a5c 776-778
+  s_097e6c62d40087::t_e1da9a2f3e2ab2 779
+crates/harness/src/tools/background.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 57,134-135,146,148,156-157
+crates/tui/src/command.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-80
+crates/harness/tests/history.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 71-80,152,155,164,166,176-185
+  s_097e6c62d40087::t_7d00fef1cc493f 186-187
+crates/harness/tests/common/mod.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 234-255
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 69-72,128-139,501-505,511-515,613,956,1091,1096,1114-1135,1138,1145-1146,1155,1240-1245,1251-1252,1266,1276,1330
+crates/tui/src/lib.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-247
+crates/harness/src/tools/output.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 16
+crates/harness/tests/guard.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 2334-2335,2444-2478
+crates/harness/tests/speed.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-134
+crates/harness/tests/sessions.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 680-761
+crates/harness/examples/mcp_server.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 5-6,39-43
+crates/harness/tests/long.rs
+  s_097e6c62d40087::t_0fcda1a28c75e3 696
+  s_097e6c62d40087::t_6d698bbc4b73ed 6,10,643-695
+README.md
+  s_097e6c62d40087::t_6d698bbc4b73ed 22-23,32-33,100-146
+crates/tui/src/view.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-370
+crates/tui/src/ask.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-253
+docs/plugins.md
+  s_097e6c62d40087::t_6d698bbc4b73ed 38,83-94
+  s_097e6c62d40087::t_c132d8102de2ca 95
+crates/harness/src/settings.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 122-126,129-131,139,541-542,549-552,918-920
+crates/harness/tests/mcp.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 779-896
+plugins/keyed-requests/Cargo.toml
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-24
+crates/harness/src/guard.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 14,17,63-64,66-68,351,555-556,559-582,596-609,619-622,624,628-651,808-812,897,922-923,925,942,947,963,1219-1220,1230,1236
+  s_097e6c62d40087::t_8041d3d81718b0 1233-1235
+docs/architecture.md
+  s_097e6c62d40087::t_6d698bbc4b73ed 63-64,71-82,91-92
+  s_097e6c62d40087::t_303467d7897402 93
+crates/harness/tests/connections.rs
+  s_097e6c62d40087::t_0fcda1a28c75e3 1332
+  s_097e6c62d40087::t_6d698bbc4b73ed 841-882,1321-1331
+crates/tui/src/tests.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-731
+crates/tui/Cargo.toml
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-31
+plugins/keyed-requests/src/lib.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-511
+crates/harness/src/effects.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 18-20,22,37,102-111,124-129,738-739,750,1720-1748
+  s_097e6c62d40087::t_68e7c772f90d7b 1749
+crates/harness/src/secrets.rs
+  s_097e6c62d40087::t_0fcda1a28c75e3 251,267,280
+  s_097e6c62d40087::t_6d698bbc4b73ed 4-7,54-56,60-194,210-250,252-266,268-279
+crates/tui/src/menu.rs
+  s_097e6c62d40087::t_6d698bbc4b73ed 1-81
+Cargo.lock
+  s_097e6c62d40087::t_e50148f49091fc 78,118-126,200-205,222,290-295,328-336,448-461,491-499,604-631,660-721,776-784,1414,1518-1523,1601-1609,1620-1632,1648-1656,1767-1777,1810-1815,1876-1884,1909-1923,1957-1965,2039,2056,2099-2126,2138-2153,2201-2206,2216-2224,2386-2441,2557-2562,2710-2797,2842,2896,3093-3098,3274-3294,3377-3382,3394-3420,3553-3573,3841-3857,3938,4222-4237,4247-4252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a0a05785c06f58db45494273ae5589ab92058bbd",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
