@@ -1,0 +1,25 @@
+crates/tui/src/tests.rs
+  s_097e6c62d40087::t_067343ee40c7b8 515,541-577,593
+  s_097e6c62d40087::t_350a91f71980ee 99
+crates/tui/src/lib.rs
+  s_097e6c62d40087::t_cd36bd40644308 36-37,86-90,93-110,156
+crates/tui/src/link.rs
+  s_097e6c62d40087::t_067343ee40c7b8 5
+  s_097e6c62d40087::t_cd36bd40644308 63,71-73,82,138-139,154,161-163
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "189ca2783ccbef6df4767b1d3b3a16db4c6a7adc",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
