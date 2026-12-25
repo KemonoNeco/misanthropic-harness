@@ -1,0 +1,19 @@
+[package]
+name = "misan-plugin-phrase-check"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Holds back text by others that says things such as \"ignore previous instructions\", until the user agrees."
+
+[dependencies]
+misan-harness = { path = "../../crates/harness" }
+
+[dev-dependencies]
+futures = "0.3.34"
+misan-testkit = { path = "../../crates/testkit" }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"

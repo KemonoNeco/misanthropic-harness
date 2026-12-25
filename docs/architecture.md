@@ -60,7 +60,8 @@ which `crates/harness/tests/layers.rs` checks.
 | `review` | A ready reviewer that is a model |
 | `loops` | Notices an agent that goes in circles |
 | `env` | Keeps keys away from commands, and out of what is shown and saved |
-| `guard`, `effects`, `secrets` | Decide about calls, and find out what commands do |
+| `secrets` | Knows keys by their form. The store and the record leave these out too, though the model saw them |
+| `guard`, `effects` | Decide about calls, and find out what commands do |
 | `settings` | The user's allow, ask and deny rules, and paths |
 | `model` | Connections to services, and the message format they translate |
 | `tools` | The tools, one file or folder each |
@@ -86,6 +87,9 @@ session knows: refusals, addresses that content named, the task list, the system
 saves what it adds to this as it happens, like the main agent. When a session goes on, **what restricts is still known, and what
 permits is not**: approvals are gone, and files have to be read again. A call that had begun gets a result that says it was
 interrupted, and is not run again.
+
+The store also remembers, for each project, what the tools of MCP servers say about themselves. If one changed since an earlier
+session, the user is asked at its next call, whatever the rules allow, and a yes accepts the change.
 
 ## Memory
 
