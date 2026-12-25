@@ -139,6 +139,21 @@ All of it is built on the base, in crates that the base doesn't know:
 - **The prompt stays the same to the byte** within a session, since the service's cache depends on it. Changes come in with the next
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
+- **Tuning a model** (`plugins/training`) reads the corrections that `outcomes` noted. It is for the user alone: the agent has no tool for it.
+  Each step of a round is written down before it is taken, so that a crash leaves no local model switched off.
+
+## What keeps the work in bounds
+
+These are plugins too, on top of the guard, which stays the one that decides:
+
+- **`folders`** has the user asked for more folders to work in. The base knows which are granted (`Settings::folders`) and refuses some always.
+- **`undo`** keeps files before a tool or script changes them. Small ones are copied, large ones get a second name.
+- **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
+  (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
+- **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
+  that may not see one of them.
+- **`router`** is the model of a session, and passes each task on to one of several. It has one way out, which asks `clearance` and
+  takes the highest price of the request from the month's budget before anything is sent.
 
 ## Base or plugin?
 

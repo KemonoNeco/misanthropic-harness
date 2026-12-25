@@ -4,6 +4,7 @@
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
 mod jobs;
+pub mod routes;
 pub mod trial;
 
 use futures::future::BoxFuture;
@@ -22,6 +23,7 @@ use misan_plugin_folders::Folders;
 use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
+use misan_plugin_router::Router;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
@@ -226,6 +228,9 @@ pub struct Assistant {
     session: Arc<Mutex<Option<Session>>>,
     /// Conversations get nothing that was learned in others, since the service may not see all of that.
     apart: bool,
+    routes: Option<Arc<routes::Routes>>,
+    /// The router of the conversation that was made last.
+    router: Arc<Mutex<Option<Router>>>,
 }
 
 /// What goes along with one conversation in the window: nothing starts while the user waits, and it is noted how it goes.
@@ -233,6 +238,7 @@ struct Along {
     upkeep: Option<Upkeep>,
     outcomes: Option<Arc<Outcomes>>,
     clearance: Option<(Session, Option<String>)>,
+    router: Option<Router>,
 }
 
 impl Beside for Along {
@@ -249,6 +255,7 @@ impl Beside for Along {
     }
     fn ended(&self, how: &Ended) {
         self.outcomes.iter().for_each(|o| o.ended(how));
+        self.router.iter().for_each(|r| r.ended(how));
     }
 }
 
@@ -287,7 +294,7 @@ impl Assistant {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, routes: None, router: Arc::default() })
     }
 
     /// Does what is due by itself. Nothing if reviews are off.
@@ -297,6 +304,29 @@ impl Assistant {
 
     pub fn store(&self) -> &Store {
         &self.parts.store
+    }
+
+    /// Lets several models do the work. The one that it was opened with still goes over conversations later.
+    pub fn with_routes(mut self, routes: routes::Routes) -> Assistant {
+        self.routes = Some(Arc::new(routes));
+        self
+    }
+
+    /// Lets this model do everything in the conversation that was made last, or lets the router choose again. Nothing if there is
+    /// no router.
+    pub fn pin(&self, name: Option<&str>) -> Option<Result<Arc<dyn Model>, String>> {
+        let router = self.router.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        Some(router.pin(name).map(|()| Arc::new(router) as _))
+    }
+
+    /// The names of the models to choose from, if there are several.
+    pub fn models(&self) -> Option<Vec<String>> {
+        Some(self.router.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.tiers().map(|t| t.name.clone()).collect())
+    }
+
+    /// The service that conversations can't do without, or nothing if a model on this computer can go on with what others may not see.
+    pub fn service(&self) -> Option<String> {
+        self.routes.as_ref().map_or_else(|| self.parts.choices.service(), |r| r.service())
     }
 
     fn project(&self, resume: Option<&str>) -> Result<PathBuf, String> {
@@ -309,7 +339,7 @@ impl Assistant {
     /// The folders that the user has to clear for the service of the model before this conversation: that of the conversation itself, and
     /// those that something was learned from. [`Assistant::apart`] does without the second.
     pub fn missing(&self, resume: Option<&str>) -> Result<(Option<PathBuf>, Vec<PathBuf>), String> {
-        let (Some(c), Some(service)) = (&self.parts.clearance, self.parts.choices.service()) else { return Ok((None, vec![])) };
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.service()) else { return Ok((None, vec![])) };
         let project = self.project(resume)?;
         let own = c.missing(&service, &project, false).map_err(|e| format!("{}: {e}", project.display()))?.pop();
         let mut learned = if self.apart { vec![] } else { c.withheld(&service).map_err(|e| e.to_string())? };
@@ -319,7 +349,7 @@ impl Assistant {
 
     /// Clears folders for the service of the model.
     pub fn clear(&self, folders: &[PathBuf]) -> Result<(), String> {
-        let (Some(c), Some(service)) = (&self.parts.clearance, self.parts.choices.service()) else { return Ok(()) };
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.service()) else { return Ok(()) };
         folders.iter().try_for_each(|f| c.allow(&service, f)).map_err(|e| e.to_string())
     }
 
@@ -348,7 +378,7 @@ impl Assistant {
         let p = &self.parts;
         let (own, learned) = self.missing(resume)?;
         if let Some(first) = own.iter().chain(&learned).next() {
-            let service = p.choices.service().unwrap_or_default();
+            let service = self.service().unwrap_or_default();
             let first = misan_harness::settings::display(first);
             return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and start it with --clear for that folder."));
         }
@@ -394,8 +424,20 @@ impl Assistant {
         }
         *self.log.lock().unwrap_or_else(PoisonError::into_inner) = log;
         let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
+        let router = match &self.routes {
+            Some(r) => Some(r.router(&p.home, now().utc_offset, session.as_ref()).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        if let Some(router) = &router {
+            c.model = Arc::new(router.clone());
+            c.plugins.push(Arc::new(router.clone()));
+        }
+        for (name, key) in self.routes.iter().flat_map(|r| &r.keys) {
+            c.settings.hide_key(name, key);
+        }
+        *self.router.lock().unwrap_or_else(PoisonError::into_inner) = router;
         if let Some(session) = &session {
-            let service = p.choices.service();
+            let service = self.service();
             c = session.guards(c, |_| service.clone());
         }
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
@@ -412,7 +454,7 @@ impl Assistant {
     fn along(&self, with_clearance: bool) -> Along {
         let outcomes = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|_| with_clearance);
-        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.parts.choices.service())) }
+        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())), router: self.router.lock().unwrap_or_else(PoisonError::into_inner).clone() }
     }
 
     /// Whether what is said will be gone over later, in a new conversation or in the saved one with this id.

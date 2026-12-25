@@ -90,6 +90,11 @@ impl Session {
         Arc::new(Through { model, service: service.map(String::from), is_main: false, session: self.clone() })
     }
 
+    /// Whether a request could go to this service now. For what chooses between models.
+    pub fn may_see(&self, service: &str) -> bool {
+        self.against(service).is_ok_and(|all| all.is_empty())
+    }
+
     fn now(&self) -> std::sync::MutexGuard<'_, Now> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }

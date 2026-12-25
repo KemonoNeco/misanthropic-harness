@@ -228,6 +228,9 @@ It remembers these options. `--help` shows the others.
 - **It can hand a coding task to Claude Code** when you say so, once you turned that on with `--handover on`. You need your own installation
   of it, with your own login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch
   that you can merge if you want it. It is told to stay there, but nothing holds it there.
+- **Several models can share the work**, once you set them with their prices in `models.json` in its home, as
+  [routes.rs](programs/assistant/src/routes.rs) shows. A task goes to one by your rules and by how hard it is, and to the next stronger one if that
+  one fails. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows what each model cost and why it was chosen.
 - **Each part can be off:** `--off character`, `skills`, `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
 
 The parts are crates of their own, for use in other programs:
@@ -242,6 +245,8 @@ The parts are crates of their own, for use in other programs:
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
 | [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
+| [plugins/router](plugins/router) | Chooses the model for each task, and keeps a limit on what a month costs |
+| [plugins/training](plugins/training) | Tunes a model on this computer on your corrections, with a trainer that you choose. None is included, and none was tried yet |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).

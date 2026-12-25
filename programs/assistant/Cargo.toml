@@ -20,6 +20,7 @@ misan-plugin-folders = { path = "../../plugins/folders" }
 misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
+misan-plugin-router = { path = "../../plugins/router" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }

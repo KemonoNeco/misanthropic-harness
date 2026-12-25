@@ -1,11 +1,13 @@
 //! `misan-assistant`: the assistant in the terminal, and the work that it does by itself while the window is closed.
 
 use futures::future::BoxFuture;
+use misan_assistant::routes::{self, Routes};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
+use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::Reviews;
 use misan_plugin_outcomes::{log::Log, report::Report};
 use misan_plugin_upkeep::hourly::Hourly;
@@ -21,6 +23,12 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
+misan-assistant costs              what each model cost this month, and why the last tasks went to which. For several models,
+                                   which are set in models.json in its home: see programs/assistant/src/routes.rs. In the
+                                   window, /model NAME lets one do everything, and /model auto chooses again
+misan-assistant clear [SERVICE DIR]
+                                   lets a service see what is in a folder, or shows all that may be seen.
+                                   unclear SERVICE DIR takes that back
 misan-assistant try PROOF          do the next run of a proof with the model, for the skill evaluate-models.
                                    --command COMMAND lets it run exactly this one. Can be repeated
 
@@ -63,6 +71,9 @@ enum What {
     Retry,
     Hourly(bool),
     Report,
+    Costs,
+    /// The service, a folder for it, and whether it may see that.
+    Clear(Option<(String, PathBuf, bool)>),
     Try(PathBuf),
 }
 
@@ -100,6 +111,19 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("report") => {
             from.next();
             args.what = What::Report;
+        }
+        Some("costs") => {
+            from.next();
+            args.what = What::Costs;
+        }
+        Some(which @ ("clear" | "unclear")) => {
+            let may = which == "clear";
+            from.next();
+            args.what = What::Clear(match (from.next(), from.next()) {
+                (Some(service), Some(folder)) => Some((service, std::path::absolute(folder)?, may)),
+                (None, _) if may => None,
+                _ => return Err(format!("After {} come a service and a folder.", if may { "clear" } else { "unclear" }).into()),
+            });
         }
         _ => {}
     }
@@ -210,6 +234,9 @@ impl Program for Window {
         self.0.conversation(resume)
     }
     fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        if let Some(model) = self.0.pin(Some(name).filter(|n| *n != "auto")) {
+            return model;
+        }
         self.1.model(Some(name), self.2.as_deref())
     }
     fn beside(&self) -> Arc<dyn Beside> {
@@ -217,6 +244,10 @@ impl Program for Window {
     }
     fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async {
+            if let Some(mut all) = self.0.models() {
+                all.insert(0, "auto".into());
+                return Ok(all);
+            }
             let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
             let service = Http::new(Api::ChatCompletions, url, "");
             let service = if let Some(key) = &self.2 { service.key(key) } else { service };
@@ -238,9 +269,9 @@ fn agrees(question: &str) -> bool {
 }
 
 /// Has the user clear what a conversation with a model elsewhere needs. They can also do without what was learned.
-fn cleared(assistant: Assistant, choices: &Choices, resume: Option<&str>) -> Result<Assistant, Failure> {
+fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Failure> {
     let (own, learned) = assistant.missing(resume)?;
-    let service = choices.service().unwrap_or_default();
+    let service = assistant.service().unwrap_or_default();
     let list = |all: &[PathBuf]| all.iter().map(|p| misan_harness::settings::display(p)).collect::<Vec<_>>().join("\n  ");
     if let Some(own) = own {
         if !agrees(&format!("May {service} see what is in this folder, now and later?\n  {}\n", list(std::slice::from_ref(&own)))) {
@@ -264,7 +295,7 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
         true => Some(assistant.store().list(&Which { most: 1, ..Which::default() })?.pop().ok_or("There is no conversation yet.")?.id),
         false => None,
     };
-    let assistant = cleared(assistant, &choices, resume.as_deref())?;
+    let assistant = cleared(assistant, resume.as_deref())?;
     let config = assistant.conversation(resume.as_deref())?;
     if let Some(why) = assistant.no_fence() {
         println!("Scripts can't run in a fence here, so commands ask as they always do: {why}.");
@@ -312,7 +343,30 @@ fn start() -> Result<(), Failure> {
         }
         _ => {}
     }
-    // Before there are other threads. The commands of the agent must not get the key.
+    match &args.what {
+        What::Costs => {
+            println!("{}", misan_tui::clean(&routes::costs(&home, offset())?));
+            return Ok(());
+        }
+        What::Clear(which) => {
+            let clearance = Clearance::open(&home.join("clearance"), std::slice::from_ref(&home))?;
+            match which {
+                Some((service, folder, true)) => clearance.allow(service, folder)?,
+                Some((service, folder, false)) if !clearance.take_back(service, folder)? => {
+                    return Err(format!("{} is not cleared for {service} by itself.", folder.display()).into());
+                }
+                _ => {}
+            }
+            for (service, folders) in clearance.cleared()? {
+                println!("{service} may see:");
+                folders.iter().for_each(|f| println!("  {}", misan_harness::settings::display(f)));
+            }
+            return Ok(());
+        }
+        _ => {}
+    }
+    let several = Routes::read(&home, |name| std::env::var(name).map_err(|_| format!("The variable {name} is not set.")))?;
+    // Before there are other threads. The commands of the agent must not get the keys.
     let key = match &choices.key_env {
         Some(name) => {
             let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
@@ -321,6 +375,7 @@ fn start() -> Result<(), Failure> {
         }
         None => None,
     };
+    several.iter().flat_map(|r| r.names()).for_each(|name| std::env::remove_var(name));
     let model = choices.model(None, key.as_deref())?;
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let What::Try(proof) = &args.what {
@@ -335,6 +390,10 @@ fn start() -> Result<(), Failure> {
         return Ok(());
     }
     let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
+    let assistant = match several {
+        Some(routes) => assistant.with_routes(routes),
+        None => assistant,
+    };
     if is_new || args.what == What::Retry {
         let n = assistant.retry()?;
         if args.what == What::Retry {
@@ -356,6 +415,11 @@ fn start() -> Result<(), Failure> {
         }
         if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
     })
+}
+
+/// Minutes east of UTC.
+fn offset() -> i32 {
+    jiff::ZonedDateTime::now().offset().seconds() / 60
 }
 
 fn main() -> ExitCode {

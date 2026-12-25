@@ -73,8 +73,8 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N37 | Working folders | | medium | base hook and plugin `folders` | yes |
 | N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | yes |
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
-| N40 | Choosing a model, and a budget | N33, N39 | large | plugin `router` | |
-| N41 | Tuning own models | N33 | large | plugin `training` | |
+| N40 | Choosing a model, and a budget | N33, N39 | large | plugin `router` | built, H2, H5 and H6 open |
+| N41 | Tuning own models | N33 | large | plugin `training` | built, tried only with stand-ins |
 
 ## Base and plugins
 

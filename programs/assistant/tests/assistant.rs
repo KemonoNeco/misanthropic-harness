@@ -252,3 +252,74 @@ async fn scripts_run_in_a_fence_and_what_they_did_can_be_taken_back() {
     assert_eq!(undo.store().back(step.id, None, false).unwrap().done.len(), 2);
     assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap(), "a");
 }
+
+/// Says its name, and keeps what it was sent.
+struct Named(&'static str, Mutex<Vec<String>>);
+
+impl Model for Named {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{:?}", r.messages));
+        let mut reply = says(&format!("I am {}", self.0));
+        reply.usage = Usage { input: 1_000, cached: 0, output: 10 };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_several_models_one_elsewhere_gets_only_what_was_cleared_and_each_cost_is_shown() {
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let set = json!({"dollars_a_month": 1, "models": [
+        {"name": "here", "model": "h", "url": "http://127.0.0.1:1/v1", "window": 60000, "up_to": "easy"},
+        {"name": "far", "model": "f", "url": "https://far.example/v1", "key_env": "FAR_KEY", "window": 100000, "up_to": "hard",
+         "dollars": {"input": 3, "output": 15}}]});
+    std::fs::write(home.path().join("models.json"), set.to_string()).unwrap();
+    let models = [Arc::new(Named("here", Mutex::default())), Arc::new(Named("far", Mutex::default()))];
+    let open = || {
+        let routes = misan_assistant::routes::Routes::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
+        assert_eq!(routes.names().collect::<Vec<_>>(), ["FAR_KEY"]);
+        let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
+        let a = Assistant::open(home.path(), local, None, models[0].clone(), Some(project.path()), Reviews::default()).unwrap();
+        a.with_routes(routes.with(|name| models[usize::from(name == "far")].clone()))
+    };
+    let count = || models.each_ref().map(|m| m.1.lock().unwrap().len());
+    // Nobody said how hard it is, so it is for the strongest. But that may not see the folder, so nothing goes there.
+    let a = open();
+    assert_eq!(a.missing(None).unwrap(), (None, vec![]));
+    say(&a, None, "PRIVATE").await;
+    assert_eq!(count(), [1, 0]);
+    // The user clears it for the service.
+    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    clearance.allow("far.example", project.path()).unwrap();
+    let a = open();
+    say(&a, None, "Hello").await;
+    assert_eq!(count(), [1, 1]);
+    // $3 and $15 for a million: 1,000 tokens and 10.
+    let costs = misan_assistant::routes::costs(home.path(), 0).unwrap();
+    assert!(costs.contains("far") && costs.contains("$0.01") && costs.contains("to here") && costs.contains("to far"), "{costs}");
+    // The user has the last word.
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    assert!(a.pin(Some("nobody")).unwrap().is_err() && a.models().unwrap() == ["here", "far"]);
+    agent.set_model(a.beside().model(a.pin(Some("here")).unwrap().unwrap()));
+    agent.say("Hello", &mut |_| {}).await.unwrap();
+    assert_eq!(count(), [2, 1]);
+}
+
+#[test]
+fn a_model_that_costs_something_has_a_price_or_is_refused() {
+    let home = tempfile::tempdir().unwrap();
+    let read = || misan_assistant::routes::Routes::read(home.path(), |_| Err("no key".into())).map(|r| r.is_some());
+    assert_eq!(read(), Ok(false));
+    let one = |more: &str| {
+        let text = format!(r#"{{"models": [{{"name": "a", "model": "a", "url": "https://a.example", "window": 9, "up_to": "hard"{more}}}]}}"#);
+        std::fs::write(home.path().join("models.json"), text).unwrap();
+        read()
+    };
+    assert!(one("").unwrap_err().contains("costs at a.example"));
+    assert!(one(r#", "dollars": {"input": -1, "output": 1}"#).unwrap_err().contains("no sense"));
+    assert!(one(r#", "price": 1"#).unwrap_err().contains("unknown field"));
+    assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}, "key_env": "A""#), Err("no key".into()));
+    assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}"#), Ok(true));
+}
