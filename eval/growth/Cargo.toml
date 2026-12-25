@@ -1,0 +1,32 @@
+# A program of its own and no member of the main workspace, so that the harness builds without it and without plugins/growth.
+[workspace]
+
+[package]
+name = "misan-measure-growth"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Measures with real models whether an agent with plugins/growth learns from its user."
+
+[features]
+# Lets the program use the review and the tidy-up of plugins/growth. See src/agent.rs.
+review = []
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-growth = { path = "../../plugins/growth" }
+regex = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "signal", "process"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
