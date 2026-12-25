@@ -9,6 +9,17 @@ struct Part {
     words: Vec<String>,
     /// It gets what the part before it says.
     is_fed: bool,
+    /// Within `(` or the like, so going to a folder there counts for nothing after it.
+    is_inner: bool,
+}
+
+/// A command that reads whole folders.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Reads {
+    /// The words that may say which. Without any, it is the one that it runs in.
+    pub places: Vec<String>,
+    /// The whole line begins by going to a folder, so this does not run in the one where the line starts.
+    pub has_moved: bool,
 }
 
 /// What a word is in at some point.
@@ -21,23 +32,27 @@ enum In {
     Tick,
 }
 
-/// For each command that reads whole folders, the words that may say which. Without any, it is the one that it runs in. The same goes
-/// for a word that only the shell can tell the meaning of.
-pub(crate) fn whole_folders(command: &str) -> Vec<Vec<String>> {
+/// The commands in this line that read whole folders.
+pub(crate) fn whole_folders(command: &str) -> Vec<Reads> {
     // The backslash takes the meaning of the next character in Bash, and is part of a path in PowerShell. Nobody says which one it is.
     let mut all = vec![];
     for escapes in [true, false] {
         match parts(command, escapes) {
             Some(parts) => all.extend(found(&parts, command)),
-            None => all.extend(roughly(command)),
+            None => all.extend(roughly(command).map(|places| Reads { places, has_moved: false })),
         }
     }
     all
 }
 
-/// Whether only the shell can tell what a word stands for.
-pub(crate) fn is_open(word: &str) -> bool {
-    word.contains(['$', '*', '?', '[', '%'])
+/// The folder that a word with signs of the shell surely stays in, such as `src` for `src/*.rs`. Nothing if only the shell can tell.
+/// A word without such signs is given as it is.
+pub(crate) fn sure_part(word: &str) -> Option<&str> {
+    if word.contains(['$', '%', '`']) {
+        return None;
+    }
+    let Some(at) = word.find(['*', '?', '[', '{']) else { return Some(word) };
+    word[..at].rfind(['/', '\\']).map(|end| if end == 0 { "/" } else { &word[..end] })
 }
 
 /// Nothing if a quote does not end.
@@ -60,13 +75,13 @@ fn parts(command: &str, escapes: bool) -> Option<Vec<Part>> {
         ($fed:expr) => {{
             ends_word!();
             skips = false;
-            all.push(std::mem::replace(&mut part, Part { words: vec![], is_fed: $fed }));
+            all.push(std::mem::replace(&mut part, Part { words: vec![], is_fed: $fed, is_inner: false }));
         }};
     }
     while let Some(now) = c.next() {
         let next = c.peek().copied();
-        let (is_new, last) = (word.is_none(), word.as_ref().and_then(|w| w.chars().last()));
-        let in_variable = word.as_ref().is_some_and(|w| w.contains("${"));
+        let is_new = word.is_none();
+        part.is_inner |= within.iter().any(|w| matches!(w, In::Round | In::Tick));
         let mut put = |t: char| word.get_or_insert_with(String::new).push(t);
         let quote = within.last().copied().filter(|w| matches!(w, In::Single | In::Double));
         match (quote, now) {
@@ -107,13 +122,16 @@ fn parts(command: &str, escapes: bool) -> Option<Vec<Part>> {
                     within.pop();
                 }
             }
-            (None, '{') if next == Some('}') => {
-                c.next();
+            // Part of a word, as in `{}`, `${a}` and `a.{b,c}`. Else it holds commands.
+            (None, '{') if c.clone().find(|n| *n == '}' || n.is_whitespace()) == Some('}') => {
                 put('{');
+                while c.next_if(|n| *n != '}').is_some_and(|n| {
+                    put(n);
+                    true
+                }) {}
+                c.next();
                 put('}');
             }
-            (None, '{') if last == Some('$') => put('{'),
-            (None, '}') if in_variable => put('}'),
             (None, '{' | '}' | ';' | '\n') => ends_part!(false),
             (None, '|') => {
                 let is_or = next == Some('|');
@@ -160,6 +178,7 @@ const SEARCHES: &[&str] = &["grep", "egrep", "fgrep", "zgrep"];
 const DEEP_SEARCHES: &[&str] = &["rg", "ag", "ack"];
 /// To list is not to read. That takes one of these behind it.
 const READS: &[&str] = &["cat", "gc", "type", "get-content", "select-string", "sls", "cp", "copy-item", "cpi"];
+const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
 /// What only says or makes what it is given.
 const HARMLESS: &[&str] = &["echo", "printf", "write-output", "write-host", "basename", "dirname", "mkdir", "touch"];
 
@@ -177,36 +196,57 @@ fn places(words: &[String]) -> Vec<String> {
     words.iter().filter(|w| !w.starts_with('-')).cloned().collect()
 }
 
-fn found(parts: &[Part], whole: &str) -> Vec<Vec<String>> {
+/// For the programs of Windows, whose options look like folders at the root.
+fn without_switches(words: &[String]) -> Vec<String> {
+    words.iter().filter(|w| !w.strip_prefix('/').is_some_and(|w| !w.contains('/'))).cloned().collect()
+}
+
+/// Where `find` begins: what stands before its first test, but for how it treats links.
+fn begins(words: &[String]) -> Vec<String> {
+    let rest = words.iter().skip_while(|w| ["-H", "-L", "-P"].contains(&w.as_str()) || w.starts_with("-O"));
+    rest.take_while(|w| !w.starts_with(['-', '!'])).cloned().collect()
+}
+
+/// The word that is the command, behind those that only start another one.
+fn command_at(words: &[String]) -> Option<usize> {
+    const STARTERS: &[&str] = &["sudo", "doas", "env", "time", "nice", "nohup", "command", "exec", "builtin", "then", "do", "else", "if", "while", "!"];
+    let is_set = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    words.iter().position(|w| !STARTERS.contains(&name(w).as_str()) && !w.starts_with('-') && !is_set(w))
+}
+
+fn found(parts: &[Part], whole: &str) -> Vec<Reads> {
     let is = |w: &String, all: &[&str]| all.contains(&name(w).as_str());
     let reads = parts.iter().any(|p| p.words.iter().any(|w| is(w, READS) || (!p.is_fed && is(w, SEARCHES))));
-    let mut all = vec![];
+    let first = parts.iter().find(|p| !p.words.is_empty());
+    let has_moved = first.is_some_and(|p| !p.is_inner && is(&p.words[0], GO));
+    let (mut all, mut inner) = (vec![], vec![]);
     for (i, part) in parts.iter().enumerate() {
         let words = &part.words;
-        let Some(first) = words.first() else { continue };
+        let Some(at) = command_at(words) else { continue };
         let searches = [SEARCHES, DEEP_SEARCHES].concat();
-        let is_git = words.iter().any(|w| is(w, &["git"]));
+        let is_git = is(&words[at], &["git"]);
         let git_grep = words.iter().position(|w| w == "grep").filter(|_| is_git);
-        if is(first, HARMLESS) || is(first, &["gh"]) || (is_git && git_grep.is_none()) {
+        if is(&words[at], HARMLESS) || is(&words[at], &["gh"]) || (is_git && git_grep.is_none()) {
             continue;
         }
         // One command within another, such as for bash -c.
-        if !is(first, &searches) {
-            let inner = words.iter().filter(|w| w.contains(char::is_whitespace) && w.len() < whole.len());
-            all.extend(inner.flat_map(|w| whole_folders(w)));
+        if !is(&words[at], &searches) {
+            let scripts = words.iter().filter(|w| w.contains(char::is_whitespace) && w.len() < whole.len());
+            inner.extend(scripts.flat_map(|w| whole_folders(w)).map(|r| Reads { has_moved: r.has_moved || has_moved, ..r }));
         }
         if let Some(at) = words.iter().position(|w| is(w, &["xargs"])) {
             if !words[at + 1..].iter().any(|w| is(w, HARMLESS)) {
-                // It gets the names from what comes before it.
-                let from = i.checked_sub(1).filter(|_| part.is_fed).map(|i| parts[i].words.iter().skip(1).take_while(|w| !w.starts_with('-')));
-                all.push(from.into_iter().flatten().cloned().collect());
+                // It gets the names from what the row of commands begins with. Only of some is it known where they look.
+                let start = (0..=i).rev().find(|i| !parts[*i].is_fed).map_or(&[][..], |i| &parts[i].words[..]);
+                let from = command_at(start).filter(|at| is(&start[*at], &["find", "ls", "dir", "fd"]));
+                all.push(from.map(|at| begins(&start[at + 1..])).unwrap_or_default());
             }
             continue;
         }
         if let Some(at) = words.iter().position(|w| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w.as_str())) {
             if !words.get(at + 1).is_some_and(|w| is(w, HARMLESS)) {
                 let find = words.iter().position(|w| is(w, &["find"])).map_or(0, |i| i + 1);
-                all.push(words[find.min(at)..at].iter().take_while(|w| !w.starts_with('-')).cloned().collect());
+                all.push(begins(&words[find.min(at)..at]));
             }
             continue;
         }
@@ -227,28 +267,38 @@ fn found(parts: &[Part], whole: &str) -> Vec<Vec<String>> {
                     let given = search(after, true).1;
                     (!given.is_empty() || !part.is_fed, given)
                 }
+                "robocopy" => (true, places(&without_switches(after))),
                 n if ALWAYS.contains(&n) => (true, places(after)),
                 n if COPIES.contains(&n) => (any(&|w| recurses(w) || w == "--archive" || has(w, "abdfHilLnpPrRsTuvx", "rRa")), places(after)),
-                n if LISTS.contains(&n) => (reads && any(&|w| recurses(w) || has(w, "aAbcCdfFgGhHiIklLmnNopqQrRsStuUvwxXZ1", "R") || slash(w, 's')), places(after)),
+                n if LISTS.contains(&n) => {
+                    let deep = any(&|w| recurses(w) || has(w, "aAbcCdfFgGhHiIklLmnNopqQrRsStuUvwxXZ1", "R") || slash(w, 's'));
+                    (reads && deep, places(&if slash_any(after) { without_switches(after) } else { after.to_vec() }))
+                }
                 "diff" => (any(&|w| recurses(w) || has(w, "abBdeEiNpqrstTuwy", "r")), places(after)),
-                "xcopy" => (any(&|w| slash(w, 's') || slash(w, 'e')), places(after)),
+                "xcopy" => (any(&|w| slash(w, 's') || slash(w, 'e')), places(&without_switches(after))),
                 // The first is what it looks for.
-                _ => (any(&|w| slash(w, 's')), after.iter().filter(|w| !w.starts_with('/')).skip(1).cloned().collect()),
+                _ => (any(&|w| slash(w, 's')), without_switches(after).into_iter().skip(1).collect()),
             };
             if deep {
                 all.push(given);
             }
         }
     }
-    all
+    all.into_iter().map(|places| Reads { places, has_moved }).chain(inner).collect()
+}
+
+/// Whether `dir` is told to go through folders in the way of cmd.
+fn slash_any(words: &[String]) -> bool {
+    words.iter().any(|w| w.eq_ignore_ascii_case("/s"))
 }
 
 /// Whether `grep` or the like is told to go through folders, and what it is told to look through. What it looks for is none of that.
 fn search(words: &[String], other: bool) -> (bool, Vec<String>) {
     const LONG: &[&str] = &[
         "regexp", "file", "include", "exclude", "exclude-dir", "exclude-from", "max-count", "context", "after-context", "before-context", "label",
-        "directories", "devices", "binary-files", "glob", "iglob", "type", "type-not", "max-depth", "replace", "threads", "color", "colors",
+        "directories", "devices", "binary-files",
     ];
+    const LONG_OF_OTHERS: &[&str] = &["glob", "iglob", "type", "type-not", "max-depth", "replace", "threads", "color", "colors"];
     // Those with a value.
     let with_value = if other { "efABCmgtTjMdrE" } else { "efABCmdD" };
     let (mut deep, mut has_pattern, mut only_places) = (false, false, false);
@@ -262,7 +312,7 @@ fn search(words: &[String], other: bool) -> (bool, Vec<String>) {
         } else if let Some(long) = word.strip_prefix("--") {
             let (option, value) = long.split_once('=').map_or((long, None), |(o, v)| (o, Some(v.to_string())));
             deep |= option.starts_with("rec") || option.starts_with("deref");
-            let value = value.or_else(|| LONG.contains(&option).then(|| all.next().cloned()).flatten());
+            let value = value.or_else(|| (LONG.contains(&option) || (other && LONG_OF_OTHERS.contains(&option))).then(|| all.next().cloned()).flatten());
             deep |= option.starts_with("dir") && value.is_some_and(|v| v == "recurse");
             has_pattern |= option == "regexp" || option == "file" || (other && option == "files");
         } else {
@@ -300,7 +350,7 @@ mod tests {
     use super::*;
 
     fn of(command: &str) -> Vec<String> {
-        let mut all: Vec<_> = whole_folders(command).into_iter().map(|w| if w.is_empty() { "own".into() } else { w.join(" ") }).collect();
+        let mut all: Vec<_> = whole_folders(command).into_iter().map(|r| if r.places.is_empty() { "own".into() } else { r.places.join(" ") }).collect();
         all.sort();
         all.dedup();
         all
@@ -335,6 +385,20 @@ mod tests {
             ("Get-ChildItem src -Recurse | % { cat $_ }", "src"),
             ("findstr /si key *.txt", "*.txt"),
             ("diff -ru a b", "a b"),
+            ("grep --color -rn key .", "."),
+            ("grep -r --color key ../other", "../other"),
+            ("grep -rn --include=*.{ts,tsx} useState ../web", "../web"),
+            ("cp -r src/{a,b} x", "src/{a,b} x"),
+            ("ForEach-Object { grep -r key src }", "src"),
+            ("rg -i git src", "src"),
+            ("tar czf x.tgz git", "czf x.tgz git"),
+            ("sudo git grep key", "own"),
+            ("robocopy src dst /E /R:1", "src dst"),
+            ("xcopy src dst /s /e /i", "src dst"),
+            ("find -L ../other -exec cat {} +", "../other"),
+            ("find ../other -type f | head -20 | xargs cat", "../other"),
+            ("find -L ../other -type f | xargs cat", "../other"),
+            ("cat list.txt | xargs cat", "own"),
         ] {
             assert!(of(command).contains(&folders.to_string()), "{command}: {:?}", of(command));
         }
@@ -348,6 +412,20 @@ mod tests {
             "Copy-Item -Force a b", "find . -name x -prune", "cat a.txt | sort -r", "diff a b",
         ] {
             assert!(of(command).is_empty(), "{command}: {:?}", of(command));
+        }
+    }
+
+    #[test]
+    fn it_only_counts_as_elsewhere_after_going_there_first() {
+        let moved = |c: &str| whole_folders(c).iter().all(|r| r.has_moved);
+        assert!(moved("cd src && grep -r key") && moved("bash -c 'cd src; grep -r key'"));
+        assert!(!moved("grep -r key && cd src") && !moved("(cd docs && make); grep -r key") && !moved("make && cd src; grep -r key"));
+    }
+
+    #[test]
+    fn of_a_word_with_signs_the_folder_before_them_is_sure() {
+        for (word, sure) in [("src", Some("src")), ("src/*.ts", Some("src")), ("*.ts", None), ("a/b?/c", Some("a")), ("/*", Some("/")), ("$X/a", None), ("src/{a,b}", Some("src"))] {
+            assert_eq!(sure_part(word), sure, "{word}");
         }
     }
 

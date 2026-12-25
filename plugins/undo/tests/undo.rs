@@ -329,6 +329,11 @@ fn what_someone_else_made_or_moved_is_not_taken_away_and_what_was_taken_is_kept(
     assert!(root.join("app2/.env").exists() && root.join(".git").exists());
     let (taken, left) = watched.take(stays, None);
     assert!(taken.len() == 1 && taken[0].0.ends_with(".git") && left.len() == 1, "{taken:?} {left:?}");
+    // If the program ends there and goes on with it later, that replaces nothing.
+    let first = taken[0].1.clone();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let again = store.cut_off(watched.id()).unwrap().unwrap().take(stays, None).0;
+    assert!(first.exists() && again[0].1.exists() && again[0].1 != first, "{again:?}");
     // Long after that, only what was taken away is still there.
     let old = kept.path().join("1000");
     std::fs::create_dir_all(old.join("taken/0")).unwrap();

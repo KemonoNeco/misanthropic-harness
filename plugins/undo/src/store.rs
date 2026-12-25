@@ -496,7 +496,8 @@ impl Watched {
                 left.push((path, io::Error::other("it was made after the script was over")));
                 continue;
             }
-            let place = self.place().join(TAKEN).join(taken.len().to_string());
+            // There can be some from a time before, if the program was cut off in the middle of this.
+            let place = (0..).map(|i| self.place().join(TAKEN).join(i.to_string())).find(|p| !p.exists()).unwrap_or_default();
             // It keeps its name, by which others can tell what it is.
             let to = place.join(path.file_name().unwrap_or_default());
             match std::fs::create_dir_all(&place).and_then(|()| take(&path, &to)) {

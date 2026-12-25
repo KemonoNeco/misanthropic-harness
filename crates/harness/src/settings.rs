@@ -2,7 +2,7 @@
 
 use crate::effects;
 use crate::env::Env;
-use crate::reads::{is_open, whole_folders};
+use crate::reads::{sure_part, whole_folders};
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap};
@@ -353,14 +353,18 @@ impl Settings {
         if self.no_keys.is_none() {
             return false;
         }
-        // Without a name, it starts where it is.
-        let own = if bases.len() > 1 { &bases[1..] } else { bases };
+        let is_there = |p: &PathBuf| native(p).exists();
+        // If the first of them is not there, the command stays in the project.
+        let elsewhere = &bases[1.min(bases.len())..];
+        let moves = !elsewhere.is_empty() && elsewhere.iter().all(is_there);
         let mut left = BTreeSet::new();
-        for words in whole_folders(command) {
-            let there = words.iter().flat_map(|w| bases.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0)))).filter(|p| native(p).exists());
-            let there: Vec<_> = there.collect();
-            if there.is_empty() || words.iter().any(|w| is_open(w)) {
-                left.extend(own.iter().cloned());
+        for reads in whole_folders(command) {
+            let from = if reads.has_moved && moves { elsewhere } else { bases };
+            let sure: Vec<_> = reads.places.iter().map(|w| sure_part(w)).collect();
+            let there: Vec<_> = sure.iter().flatten().flat_map(|w| from.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0)))).filter(is_there).collect();
+            // Without a name, it starts where it is.
+            if there.is_empty() || sure.contains(&None) {
+                left.extend(from.iter().cloned());
             }
             left.extend(there);
         }

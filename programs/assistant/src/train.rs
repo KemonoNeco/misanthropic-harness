@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 const SETTINGS: &str = "training.json";
 const FOLDER: &str = "training";
@@ -417,6 +417,15 @@ pub struct Watch {
     place: String,
     /// The assistant itself talks with that one, and with no other.
     is_main: bool,
+    recovery: Arc<Mutex<Recovery>>,
+}
+
+/// The local model is started again beside the conversation, since that takes long.
+#[derive(Default)]
+struct Recovery {
+    tried: Option<Instant>,
+    /// For the user.
+    news: Option<String>,
 }
 
 /// Where a service is, without the ways to write it.
@@ -449,7 +458,7 @@ impl Model for Held {
         let watch = self.training.get().filter(|w| self.url.as_deref().is_some_and(|u| place_of(u) == w.place));
         let Some(watch) = watch else { return self.model.reply(r, heard) };
         Box::pin(async move {
-            if watch.waits().await.0 {
+            if watch.keeps_away() {
                 // It passes, so that a review is done later. But it takes so long that nobody waits, and a router takes another model at once.
                 return Err(ModelError { retry_after: Some(A_WHILE), ..ModelError::new(ErrorKind::Service, IN_THE_WAY) });
             }
@@ -477,6 +486,23 @@ impl Watch {
         (is_down(), news)
     }
 
+    /// The same at once. The model is started in the background, and the user hears of it with their next message.
+    fn keeps_away(&self) -> bool {
+        if !self.training.is_down().unwrap_or(false) {
+            return false;
+        }
+        let mut now = locked(&self.recovery);
+        if now.tried.is_none_or(|at| at.elapsed() > A_WHILE) {
+            now.tried = Some(Instant::now());
+            let (training, recovery) = (self.training.clone(), self.recovery.clone());
+            tokio::spawn(async move {
+                let news = training.after_a_crash().await.unwrap_or_else(Some);
+                locked(&recovery).news = news;
+            });
+        }
+        true
+    }
+
     /// For an assistant that can go on with another model.
     pub(crate) fn beside_others(mut self) -> Watch {
         self.is_main = false;
@@ -500,8 +526,9 @@ impl Plugin for Watch {
 impl Hooks for Watch {
     fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async {
-            if !self.is_main {
-                return Then::GoOn;
+            let news = locked(&self.recovery).news.take();
+            if !self.is_main || news.is_some() {
+                return news.map_or(Then::GoOn, Then::Note);
             }
             match self.waits().await {
                 (false, news) => news.map_or(Then::GoOn, Then::Note),
@@ -559,7 +586,7 @@ impl Train {
 
     /// What goes along with each conversation.
     pub fn watch(&self) -> Watch {
-        Watch { training: self.training.clone(), settings: self.home.join(SETTINGS), place: place_of(&self.url), is_main: self.choices.url.as_deref().is_some_and(|u| place_of(u) == place_of(&self.url)) }
+        Watch { training: self.training.clone(), settings: self.home.join(SETTINGS), recovery: Arc::default(), place: place_of(&self.url), is_main: self.choices.url.as_deref().is_some_and(|u| place_of(u) == place_of(&self.url)) }
     }
 
     fn pairs_of(&self, id: &str) -> PathBuf {
