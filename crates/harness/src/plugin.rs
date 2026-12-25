@@ -62,10 +62,23 @@ pub struct Look<'a> {
 /// every call of every agent of the session, so it has to be quick.
 pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
+/// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
+/// the output of a command that may get something from another computer, or what an MCP tool says about itself.
+pub struct Incoming<'a> {
+    pub tool: &'a str,
+    /// The arguments of the call that brought it. Nothing for what a tool says about itself.
+    pub input: Option<&'a Value>,
+    pub text: &'a str,
+}
+
+/// Says for the user what is wrong with such a text, or `None`. The model never sees what this says.
+pub type Screen = dyn Fn(&Incoming) -> Option<String> + Send + Sync;
+
 /// What all plugins have to say about calls and turns, each with its plugin's name.
 #[derive(Default)]
 pub(crate) struct Say {
     pub rules: Vec<(String, Box<Rule>)>,
+    pub screens: Vec<(String, Box<Screen>)>,
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
 }
 
@@ -142,6 +155,14 @@ pub(crate) struct Base {
     pub address: Address,
     pub judge: Arc<dyn Model>,
     pub states: States,
+}
+
+impl Say {
+    /// What the plugins have against this text, for the user.
+    pub fn against(&self, text: &Incoming) -> Option<String> {
+        let found = self.screens.iter().filter_map(|(plugin, s)| Some(format!("The plugin {plugin}: {}", s(text)?)));
+        Some(found.collect::<Vec<_>>().join("\n")).filter(|all| !all.is_empty())
+    }
 }
 
 impl Registry {
@@ -242,7 +263,13 @@ impl Registry {
         self.say.rules.push((self.plugin.clone(), Box::new(rule)));
     }
 
-    /// The same for a part of the base that works like a plugin.
+    /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent
+    /// may have the text. Without a yes it is held back, and the model only hears that.
+    pub fn screen(&mut self, screen: impl Fn(&Incoming) -> Option<String> + Send + Sync + 'static) {
+        self.say.screens.push((self.plugin.clone(), Box::new(screen)));
+    }
+
+    /// Hooks for a part of the base that works like a plugin.
     pub(crate) fn base_hooks(&mut self, name: &str, hooks: impl Hooks + 'static) {
         self.say.hooks.push((name.into(), Box::new(hooks)));
     }

@@ -25,7 +25,7 @@ It is a library without a program or window of its own, and still changing.
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
-| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy |
+| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -87,6 +87,15 @@ For a service with an OpenAI-style API, say with `Http::window` how much the mod
 hands the agent a message before its next step, keeps one for later, or stops it.
 
 Commands don't get variables that look like they hold a key. If one needs it, say so: `settings.pass_env_to("gh", "GH_TOKEN")`.
+Then the whole command has the key. To let an agent use a service without that, add the plugin `keyed-requests`:
+
+```rust,ignore
+// Optional: no question for requests that only read.
+let settings = settings.allow("ApiRequest(github:GET)")?;
+// ...
+let github = Service::bearer("github", "https://api.github.com", "GH_TOKEN")?;
+config.plugins.push(Arc::new(KeyedRequests::new([github])));
+```
 
 ### Agents
 

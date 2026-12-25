@@ -8,12 +8,13 @@ use crate::env::Hidden;
 use crate::layers::is_name;
 use crate::model::{Message, ToolResult};
 use crate::record::hide_in;
+use crate::secrets::{self, has_secret};
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -275,6 +276,28 @@ impl Store {
         let _ = self.db().query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
     }
 
+    /// What was kept under this key for all sessions, by name.
+    pub(crate) fn kept(&self, key: &str) -> io::Result<BTreeMap<String, String>> {
+        let sql = "SELECT data FROM state WHERE session = '' AND key = ?1";
+        let text = self.db().query_row(sql, [key], |r| r.get::<_, String>(0)).optional().map_err(failed)?;
+        // What can't be read any more is as good as gone.
+        Ok(text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default())
+    }
+
+    /// Adds to it, or replaces what has the same name.
+    pub(crate) fn keep(&self, key: &str, new: BTreeMap<String, String>) -> io::Result<()> {
+        self.write(|t| {
+            let sql = "SELECT data FROM state WHERE session = '' AND key = ?1";
+            let text = t.query_row(sql, [key], |r| r.get::<_, String>(0)).optional()?;
+            let mut all: BTreeMap<_, _> = text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            all.extend(new);
+            let sql = "INSERT INTO state VALUES('', ?1, ?2) ON CONFLICT DO UPDATE SET data = excluded.data";
+            t.execute(sql, params![key, json(&all)])
+        })
+        .map(|_| ())
+        .map_err(failed)
+    }
+
     fn outputs(&self, id: &str) -> PathBuf {
         self.0.folder.join(crate::tools::output::NAME).join(id)
     }
@@ -410,8 +433,10 @@ pub(crate) fn forget(unsaved: &mut Vec<Line>, message: &Message) {
         return;
     };
     unsaved[at] = Line { words: None, ..Line::message(&Message::User(String::new())) };
+    // `emptied` compares without keys, also those that nobody knows.
+    let clean = without_keys(&data, &Hidden::default());
     for l in unsaved[at + 1..].iter_mut().filter(|l| l.kind == "fresh") {
-        if let Some(without) = emptied(&l.data, &data, &Hidden::default()) {
+        if let Some(without) = emptied(&l.data, &clean, &Hidden::default()) {
             l.data = without;
         }
     }
@@ -513,8 +538,14 @@ impl Drop for Open {
     }
 }
 
-/// The JSON with the values of known keys hidden in its texts, numbers and names, so that it stays JSON. A service rejects
-/// its own form of a reply once it was changed, so that goes too. Without a key, it stays byte for byte as it is.
+/// The text without the values of known keys, and without what has the form of one.
+fn hide(text: String, hidden: &Hidden) -> String {
+    secrets::without_keys(hidden.hide(text))
+}
+
+/// The JSON with keys hidden in its texts, numbers and names, so that it stays JSON. The model still saw those that are not
+/// known, so only a session that goes on lacks them. A service rejects its own form of a reply once it was changed, so that
+/// goes too. Without a key, it stays byte for byte as it is.
 fn without_keys(json: &str, hidden: &Hidden) -> String {
     fn drop_native(v: &mut Value) {
         match v {
@@ -529,13 +560,13 @@ fn without_keys(json: &str, hidden: &Hidden) -> String {
         }
     }
     let clean = hidden.hide(json.into());
-    if clean == json {
+    if clean == json && !has_secret(json) {
         return clean;
     }
     // Not in the text as it is: a key can end inside an escape, and a number can't hold the name of one.
     let Ok(mut v) = serde_json::from_str::<Value>(json) else { return clean };
     let was = v.clone();
-    hide_in(&mut v, hidden);
+    hide_in(&mut v, &|t| hide(t, hidden));
     if v == was {
         return json.into();
     }
@@ -631,7 +662,7 @@ impl Saver {
                 }
                 add.execute(params![self.session, self.agent, now, l.kind, without_keys(&l.data, &self.hidden)])?;
                 if let Some(w) = &l.words {
-                    let w = self.hidden.hide(w.clone());
+                    let w = hide(w.clone(), &self.hidden);
                     index.execute(params![t.last_insert_rowid(), w])?;
                     first = first.or_else(|| l.by_user.then(|| cut(w.trim(), FIRST).to_string()));
                 }
@@ -682,6 +713,31 @@ mod tests {
         });
         Store::open(&folder).unwrap();
         done.join().unwrap();
+    }
+
+    /// Made up, and put together here so that no search for keys finds one in this file.
+    fn made_up() -> String {
+        format!("ghp_{}", "a1B2".repeat(9))
+    }
+
+    #[test]
+    fn a_message_with_a_key_that_nobody_knows_is_taken_back_from_a_summary_too() {
+        let message = Message::User(format!("walnut {}", made_up()));
+        let mut unsaved = vec![Line::message(&message), Line { kind: "fresh", data: json(&[&message]), words: None, by_user: false }];
+        forget(&mut unsaved, &message);
+        assert!(unsaved.iter().all(|l| !l.data.contains("walnut")), "{:?}", unsaved.iter().map(|l| &l.data).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn only_the_data_of_a_real_picture_is_saved_unseen() {
+        let hidden = Hidden::default();
+        hidden.add("K", "zebra-stripes-77");
+        for data in ["zebra-stripes-77".to_string(), made_up()] {
+            for media in ["x", "image/png"] {
+                let clean = without_keys(&serde_json::json!({"media": media, "data": data}).to_string(), &hidden);
+                assert!(clean.contains("[hidden"), "{media}: {clean}");
+            }
+        }
     }
 
     fn count(store: &Store, sql: &str) -> i64 {

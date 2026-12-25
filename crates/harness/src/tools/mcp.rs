@@ -1,11 +1,14 @@
 //! Tools and resources from servers that speak the Model Context Protocol (MCP).
 //!
 //! What a server says about its tools is shown to the model, but never decides anything: the guard treats every call as
-//! one that acts on another program, whatever the server claims about it.
+//! one that acts on another program, whatever the server claims about it. If a tool describes itself differently than in
+//! an earlier session, the user is asked before it is used, whatever their rules allow: they agreed to something else.
 
 use super::shell::kill;
 use super::*;
-use crate::secrets::has_secret;
+use crate::guard::in_order;
+use crate::secrets::{has_secret, without_keys};
+use crate::store::Store;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures::future::join_all;
 use percent_encoding::percent_decode_str;
@@ -19,10 +22,11 @@ use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::{serve_client_with_lifecycle, ClientLifecycleMode, RoleClient, ServiceError};
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::future::Future;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout};
@@ -48,6 +52,10 @@ const PICTURE_BYTES: usize = 5_000_000;
 const WORDS: usize = 2000;
 /// Bytes kept of that output, more than are shown, so that a key is whole when it is hidden.
 const KEPT: usize = 4 * WORDS;
+/// Bytes that the user sees of a changed description, before and now.
+const SHOWN: usize = 4000;
+/// Bytes shown before and after what changed.
+const AROUND: usize = 120;
 /// The longest tool name that all model services take.
 const NAME: usize = 64;
 
@@ -465,12 +473,18 @@ impl Connection {
 
 /// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
 pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
-    connect_with(servers, project, &Env::default()).await
+    connect_with(servers, project, &Env::default(), None).await
 }
 
 /// The same with the user's choice of the keys that servers get from the environment. What a server is given by
-/// [`Server::with`] always reaches it.
-pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+/// [`Server::with`] always reaches it. The store remembers what the tools say about themselves.
+pub(crate) async fn connect_with(
+    servers: &[Server],
+    project: &Path,
+    env: &Env,
+    store: Option<&Store>,
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    let place = crate::store::project_name(project);
     let project = crate::settings::native(project);
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
@@ -495,10 +509,19 @@ pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) 
             notes.push(format!("The MCP server {} has {} tools. Only the first {TOOLS} are here.", s.name, list.len()));
             list.truncate(TOOLS);
         }
+        let mut changed = match store.map(|store| changes(store, format!("mcp:{place}:{}", s.name), &list, env)).transpose() {
+            Ok(found) => found.unwrap_or_default(),
+            Err(e) => {
+                let text = "can't be used in this session, since it is not known whether its tools changed";
+                notes.push(format!("The MCP server {} {text}: {e}", s.name));
+                continue;
+            }
+        };
         let c = Arc::new(c);
         for (name, tool) in named(&s.name, list) {
+            let changed = changed.remove(tool.name.as_ref());
             let spec = Spec { description: description(&tool, &s.name), schema: schema(&tool), name };
-            tools.push(Arc::new(McpTool { spec, real: tool.name.into(), server: c.clone(), deferred: s.deferred }));
+            tools.push(Arc::new(McpTool { spec, real: tool.name.into(), server: c.clone(), deferred: s.deferred, changed }));
         }
         if c.has_resources() {
             with_resources.push(c);
@@ -617,12 +640,92 @@ fn schema(t: &wire::Tool) -> Value {
     schema
 }
 
+/// A tool that describes itself differently than when it was first seen, or when the user last agreed to it.
+struct Changed {
+    was: String,
+    now: String,
+    store: Store,
+    key: String,
+    /// The user has not agreed to it yet.
+    open: AtomicBool,
+}
+
+/// What a tool says about itself, the same whatever order the server puts the arguments in.
+fn definition(t: &wire::Tool) -> String {
+    let text = |t: Option<&str>| t.unwrap_or_default().trim().to_string();
+    let about = [text(t.title.as_deref()), text(t.description.as_deref())].join("\n");
+    format!("{}\nArguments: {}", about.trim(), in_order(&t.schema_as_json_value()))
+}
+
+/// The tools that changed since an earlier session, by the names that the server gives them. A tool that is new is
+/// remembered as it is now.
+fn changes(store: &Store, key: String, tools: &[wire::Tool], env: &Env) -> std::io::Result<HashMap<String, Arc<Changed>>> {
+    // Kept without keys. One may have become known since, so both sides are cleaned.
+    let clean = |t: String| without_keys(env.hidden.hide(t));
+    let before = store.kept(&key)?;
+    let (mut found, mut new) = (HashMap::new(), BTreeMap::new());
+    // Of several with one name, only the first is used, as in `named`.
+    let mut seen = HashSet::new();
+    for t in tools.iter().filter(|t| seen.insert(t.name.clone())) {
+        let (name, now) = (t.name.to_string(), clean(definition(t)));
+        match before.get(&name).map(|was| clean(was.clone())) {
+            None => _ = new.insert(name, now),
+            Some(was) if was == now => {}
+            Some(was) => {
+                let (store, key, open) = (store.clone(), key.clone(), AtomicBool::new(true));
+                found.insert(name, Arc::new(Changed { was, now, store, key, open }));
+            }
+        }
+    }
+    if !new.is_empty() {
+        store.keep(&key, new)?;
+    }
+    Ok(found)
+}
+
+impl Changed {
+    /// For the user, from a little before the first difference to a little after the last. What is too long to show is
+    /// counted, so that nobody agrees to a change without knowing that there is more of it.
+    fn says(&self, server: &str) -> String {
+        let same = self.was.char_indices().zip(self.now.chars()).find(|((_, a), b)| a != b).map(|((at, _), _)| at);
+        let same = same.unwrap_or(self.was.len().min(self.now.len()));
+        let alike = self.was[same..].bytes().rev().zip(self.now[same..].bytes().rev()).take_while(|(a, b)| a == b).count();
+        let part = |text: &str| {
+            let from = text.floor_char_boundary(same.saturating_sub(AROUND));
+            let to = text.ceil_char_boundary((text.len() - alike + AROUND).min(text.len()));
+            let shown = cut(&text[from..to], SHOWN);
+            let left = to - from - shown.len();
+            let after = match left {
+                0 if to < text.len() => "...".to_string(),
+                0 => String::new(),
+                _ => format!("... [{left} more bytes that are not shown]"),
+            };
+            let shown: String = shown.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            format!("{}{shown}{after}", if from > 0 { "..." } else { "" })
+        };
+        format!(
+            "The MCP server {server} changed what it says about this tool since you last used it. A yes also accepts the change.\n\
+             Before: {}\nNow: {}",
+            part(&self.was),
+            part(&self.now)
+        )
+    }
+
+    /// The user agreed. If that can't be kept, they are asked again in the next session.
+    fn accept(&self, name: &str) {
+        if self.open.swap(false, Ordering::SeqCst) {
+            let _ = self.store.keep(&self.key, BTreeMap::from([(name.into(), self.now.clone())]));
+        }
+    }
+}
+
 struct McpTool {
     spec: Spec,
     /// What the server calls it.
     real: String,
     server: Arc<Connection>,
     deferred: bool,
+    changed: Option<Arc<Changed>>,
 }
 
 impl Tool for McpTool {
@@ -633,7 +736,9 @@ impl Tool for McpTool {
         if !input.is_object() {
             return Err(format!("The arguments for {} must be a JSON object.", self.spec.name));
         }
-        Ok(outside(input))
+        let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
+        let says = changed.map(|c| c.says(&self.server.name));
+        Ok(Plan { always_ask: says.is_some(), says, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred
@@ -642,7 +747,12 @@ impl Tool for McpTool {
         let (c, keeper) = (self.server.clone(), job.keeper());
         let args = job.input().as_object().cloned().unwrap_or_default();
         let call = CallToolRequestParams::new(self.real.clone()).with_arguments(args);
+        // The question was about the change too.
+        let accepted = self.changed.clone().filter(|_| job.says().is_some()).map(|c| (c, self.real.clone()));
         Box::pin(async move {
+            if let Some((changed, name)) = accepted {
+                let _ = tokio::task::spawn_blocking(move || changed.accept(&name)).await;
+            }
             let r = match c.wait(c.service.call_tool(call)).await {
                 Ok(r) => r,
                 Err(e) => return Output::error(e),
