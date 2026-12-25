@@ -69,10 +69,10 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | yes |
 | N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | yes |
 | N35 | Handing work to Claude Code | | small | plugin `handover` | yes |
-| N36 | Fenced scripts | N37, N38 | large | plugin `fence` | |
-| N37 | Working folders | | medium | base hook and plugin `folders` | |
-| N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | |
-| N39 | Where content may go | N37 | large | base hook and plugin `clearance` | |
+| N36 | Fenced scripts | N37, N38 | large | base hook and plugin `fence` | yes |
+| N37 | Working folders | | medium | base hook and plugin `folders` | yes |
+| N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | yes |
+| N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
 | N40 | Choosing a model, and a budget | N33, N39 | large | plugin `router` | |
 | N41 | Tuning own models | N33 | large | plugin `training` | |
 
@@ -810,12 +810,14 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Windows is not used: its format is not published, and it may change.
 
 **Must** (`plugins/fence`)
-- A tool of its own, `Script`, for PowerShell, Python and `cmd`. The other tools for commands stay as they are, and ask as before.
-- It reads and changes only the working folders and a scratch folder. In them, files with keys can't be read, and what is protected can't be changed.
+- A tool of its own, `Script`, for PowerShell and Python. A `cmd` file can't be started inside the fence, and PowerShell can call `cmd` for a line. The other tools for commands stay as they are, and ask as before.
+- It reads and changes only one working folder at a time, or a scratch folder. In them, files with keys can't be read, and what is protected can't be changed.
   It has no network, and gets no variables with keys.
 - As it can't reach anything else, it runs without a question. What it prints counts as text by others.
 - The rights that it needs on disk are written down before they are given, and taken back after each run, or at the next start after a crash.
 - The state before it is saved first (N13), or it does not run.
+- One script runs at a time, in all programs of a home. Rights are given to each file by itself, so no list of rights is worked out anew.
+- A file with a second name elsewhere can only be read, since rights belong to the file and not to the name.
 - Where there is no fence, as on other systems so far, there is no such tool, and the user is told once.
 
 | ID | Done when | How |
@@ -862,10 +864,12 @@ What N13 says, with these changes, since a working folder is not a project with 
 
 **Must** (`plugins/clearance`)
 - Each model says whether it is on this computer, or which service it is. Each folder has a list of services that may see what is in it. At first, none.
-- A session notes from which folders it read. It is a fact of the harness, not of the model, comes through summaries and restarts, and goes on to
+- A session notes from which folders it read. For a command, these are the ones that stand in its text, and the one it runs in. It is a fact of the harness, not of the model, comes through summaries and restarts, and goes on to
   sub-agents, memories, notes, skills and the history.
 - A request to a service that may not see all of it does not go out. The user is asked once, or the work stays with the model on this computer.
-- Private content and the network together always ask.
+- Private content, which is what no service was cleared for, and the network together always ask.
+- Saved knowledge is not marked piece by piece. If something was learned from a folder that is not cleared, the user clears that too, or
+  the conversation goes without memory, history, character and learned skills.
 
 | ID | Done when | How |
 |---|---|---|
