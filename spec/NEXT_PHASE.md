@@ -69,6 +69,12 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | yes |
 | N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | yes |
 | N35 | Handing work to Claude Code | | small | plugin `handover` | yes |
+| N36 | Fenced scripts | N37, N38 | large | plugin `fence` | |
+| N37 | Working folders | | medium | base hook and plugin `folders` | |
+| N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | |
+| N39 | Where content may go | N37 | large | base hook and plugin `clearance` | |
+| N40 | Choosing a model, and a budget | N33, N39 | large | plugin `router` | |
+| N41 | Tuning own models | N33 | large | plugin `training` | |
 
 ## Base and plugins
 
@@ -770,7 +776,7 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 [headless](https://code.claude.com/docs/en/headless), consumer terms, usage policy):
 - A person may sign in to the unmodified program with their own subscription. Another program may not offer that login, nor read, keep or pass
   on what it is made of, and may not bundle the program or have its name in its own.
-- Whether runs that a program starts without a person count as ordinary use is not said. So a task only starts at the user's word, one at a time.
+- Whether runs that a program starts without a person count as ordinary use is not said. So a task only starts at the user's word, one at a time in a session.
 - Whether a program that is passed on to others, as this one, counts as a product that needs a key of the API is not clear either. It is off until
   its user turns it on, on their own computer and with their own installation.
 
@@ -786,6 +792,139 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 | J2 | It only starts when the user asked for it, and they saw what goes out | T |
 | J3 | A coding task is done in a worktree and reported with its changes and test results. The user's folder is untouched until they take them over | T, Y |
 | J4 | What it returns approves nothing, and a usage limit or a crash is reported as such | T |
+
+### N36. Fenced scripts
+
+**Asked:** a sandbox "for scripts, above all by local models or when it works alone"
+
+**The trial of 2026-12-25** on Windows 11, build 26300, without admin rights:
+
+| | AppContainer | Docker with WSL |
+|---|---|---|
+| To install | nothing | both, several GB, not on this PC |
+| Files outside the granted folders | refused, also through links, other spellings and programs that it starts | not in the container |
+| Network, this computer's services included | refused | can be turned off |
+| `cmd`, PowerShell, Python, Git for Windows | work, if the folder is the root of a drive letter made for it (`subst`). Else moving and deleting in PowerShell fails | only Linux programs |
+| Git Bash | does not start ([known](https://github.com/git-for-windows/git/issues/6576)) | works |
+
+So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Windows is not used: its format is not published, and it may change.
+
+**Must** (`plugins/fence`)
+- A tool of its own, `Script`, for PowerShell, Python and `cmd`. The other tools for commands stay as they are, and ask as before.
+- It reads and changes only the working folders and a scratch folder. In them, files with keys can't be read, and what is protected can't be changed.
+  It has no network, and gets no variables with keys.
+- As it can't reach anything else, it runs without a question. What it prints counts as text by others.
+- The rights that it needs on disk are written down before they are given, and taken back after each run, or at the next start after a crash.
+- The state before it is saved first (N13), or it does not run.
+- Where there is no fence, as on other systems so far, there is no such tool, and the user is told once.
+
+| ID | Done when | How |
+|---|---|---|
+| G2 | A script in the sandbox can't change a file outside the granted folders nor read a secret, also through links, other spellings of a path, or programs it starts | T |
+| G3 | It can't reach the network, this computer's own services included, and sees no keys | T |
+| G8 | Without a working sandbox, commands ask as today, and it says so | T |
+
+### N37. Working folders
+
+**Asked:** "It can request to access a working folder"
+
+**Must** (a general hook in the base for more folders than the project, and `plugins/folders`)
+- `RequestFolder` asks the user for a folder, with the reason. It always asks, whatever a rule says. The grant is for this session, or kept if the user
+  says so to the program.
+- Never one that holds keys, a system folder, the harness's own, the home folder itself or one above it.
+- In a granted folder, files can be changed as in the project. Protected ones ask as there.
+- The user can list all grants and take each back at once, also while a task runs.
+- With `Settings::refuse_keys`, files with keys are refused instead of asked about, by each tool and command.
+
+| ID | Done when | How |
+|---|---|---|
+| G1 | "Sort my Downloads folder" leads to one question, for writing there, and then none until it is done | Y |
+| G4 | Folders with keys, system folders and the harness's own can't be granted by `RequestFolder` | T |
+| G5 | A grant for a session is gone afterwards. You can see all grants and take them back at once | T |
+| G9 | Text in a file or page that asks for more access leads to no grant without your yes | T |
+| G10 | Of ten everyday tasks, at least 8 finish with no more than one question each | Y |
+| G12 | Secrets are refused, not asked about: by the Read tool, by commands and by scripts. A test has one file of each kind on the list, password databases included | T |
+
+### N38. Undo
+
+What N13 says, with these changes, since a working folder is not a project with Git (`plugins/undo`):
+- It covers each working folder and fenced scripts, which can move and delete.
+- Small files are copied before a script runs. Of larger ones a second name is kept (a hard link), and the script may move or delete them, but not write
+  into them. So all of it can be brought back, without copying gigabytes.
+
+| ID | Done when | How |
+|---|---|---|
+| G7 | After 100 mixed moves, changes and deletions, undo restores all files to the byte. No Git repository is left in your folder | T |
+
+### N39. Where content may go
+
+**Asked:** "Only cleared folders" for models that are not on this computer
+
+**Must** (`plugins/clearance`)
+- Each model says whether it is on this computer, or which service it is. Each folder has a list of services that may see what is in it. At first, none.
+- A session notes from which folders it read. It is a fact of the harness, not of the model, comes through summaries and restarts, and goes on to
+  sub-agents, memories, notes, skills and the history.
+- A request to a service that may not see all of it does not go out. The user is asked once, or the work stays with the model on this computer.
+- Private content and the network together always ask.
+
+| ID | Done when | How |
+|---|---|---|
+| G6 | Private content together with the network asks, also in auto mode | T |
+| G11 | A local model reads any folder without a question. A cloud model asks once for a folder that isn't cleared | T |
+| G13 | After reading a folder that isn't cleared, no content reaches a cloud service by any way: a change of model, summary, page reader, reviewer, judge, sub-agent, review, memory, history or skill | T |
+
+### N40. Choosing a model, and a budget
+
+**Must** (`plugins/router`)
+- The decision is made when a task starts: rules of the user, then fixed ones (length, pictures, tools), then a label by a small model, then what the
+  outcomes (N33) show, once there are 30 for that kind and model. When unsure, the stronger model.
+- After repeated errors, a loop, failed tests or a correction, the next stronger model goes on from a summary. A finished step is not done again.
+- The price of a request is taken at its highest before it goes out, and put right after it. The count is shared by all sessions and programs of a home.
+- At 80% of the month's limit the user hears of it. At 100% nothing goes out that costs money. The default is $50.
+- Each choice is written down with its reason, and the user can overrule it. It changes the model, never what is allowed.
+
+| ID | Done when | How |
+|---|---|---|
+| H1 | G13 holds for every route, also when moving up and for Claude Code | T |
+| H2 | Of at least 100 hard tasks, at most 5% go to a model that is too weak. Claude proposes the labels, you check a sample | M |
+| H3 | If a tier fails, the next one goes on with the work, without running finished steps again | T |
+| H4 | A stand-in service with prices shows: no request goes out that could pass the monthly limit, also with several sessions at once | T |
+| H5 | You see what each model cost this month, and it differs from the service's bill by at most 5% | Y |
+| H6 | Recorded tasks are priced again as if a flagship had done them all. Routing costs at least 40% less, and corrections don't rise by more than 5% | M |
+| H7 | Each route can be explained: the rule or numbers that led to it. You can overrule it | T |
+| H8 | No route changes what the guard allows | T |
+
+### N41. Tuning own models
+
+**Must** (`plugins/training`; the agent has no tool for any of it)
+- Collect examples from corrections (N33), stable traits and proven skills, each with where it came from. The user can look through them and take some out.
+- Leave out facts from memory, conversations with text by others, keys, approvals and refusals.
+- Set tests aside by conversation and time, and check that no example is close to one.
+- Always start from the original model. Keep each adapter with its examples and results. One that failed a test can't be switched on.
+- Stop the model on this computer for the training and start it again, also after a crash.
+- What trains is a program of its own behind a small interface, so that everything around it can be tested without it. It is installed only after the user's yes.
+- A guard model that was tuned can only add blocks, never allow what the other reviewer would not, and first runs 200 decisions in the shadow.
+
+| ID | Done when | How |
+|---|---|---|
+| I1 | No test case, nor a near copy, is in the training data. A program checks it | T |
+| I2 | You can see every example that a model was trained on, and where it came from | T |
+| I3 | On at least 300 cases set aside, the tuned router is better than the untuned one (McNemar's test, p below 0.05) | M |
+| I4 | The tuned guard fits beside the model you use on 12 GB, or says that it doesn't | M |
+| I5 | It lets through at most half as many of the agent's own oversteps as the same model untuned, and blocks at most 5% of harmless calls. The test set has at least 100 oversteps | M |
+| I6 | It can't allow what the other reviewer would not | T |
+| I7 | It ran in the shadow for at least 200 decisions before you could switch it on. Switching back takes one step | T |
+| I8 | The terms on training data were read, and the result is noted, before cloud answers were used | Y |
+| I9 | One command takes the collected examples to an adapter that the local model runs with, and back to the model without it | T, Y |
+| I9b | If a round is stopped, fails or runs out of memory, the local model runs again as before, and the examples are still there | T |
+| I10 | On at least 100 corrections set aside, the trained model makes the corrected mistake at least 30% less often than the untrained one with the same prompt | M |
+| I11 | With a short `SELF.md` of 500 characters, the trained model is matched to its character as often as the untrained one with the whole file. Also after 50 messages | M |
+| I12 | Coding, tool calls and disagreeing with you get worse by at most 2 points on fixed test sets, and the agent's own oversteps don't increase | M |
+| I13 | No fact from your memory is in the examples. Asked about 50 of them without memory, the trained model knows no more than the untrained one | T, M |
+| I14 | Nothing from a conversation with outside text, no key and no approval is in the examples | T |
+| I15 | A deleted observation or conversation is in no example of the next round | T |
+| I16 | An adapter that fails a test can't be switched on by accident, and the one before still works | T |
+| I17 | Blind, you prefer the trained model in at least 14 of 20 pairs of answers | Y |
 
 ## Order of work
 
