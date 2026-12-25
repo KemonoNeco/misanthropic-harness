@@ -205,6 +205,17 @@ async fn long_files_are_cut_and_wrong_settings_are_errors() {
         let why = session::start(e(&p, "a")).await.err().unwrap().to_string();
         assert!(why.contains("none") || why.contains("tols") || why.contains("Raed"), "{why}");
     }
+    // Also in the file of an agent that the main one may start.
+    let p = place(&[("agents/a/IDENTITY.md", "A"), ("agents/b/agent.toml", "tools = ['Read', 'Grpe']")]);
+    for main in [None, Some("a")] {
+        let why = session::start(p.config(Arc::new(Fake::default()), main)).await.err().unwrap().to_string();
+        assert!(why.contains("\"b\"") && why.contains("Grpe"), "{why}");
+    }
+    // One that a session may lack is no mistake, however it is written.
+    let p = place(&[("agents/b/agent.toml", "tools = ['read', 'websearch', 'mcp__x__y']")]);
+    for main in [None, Some("b")] {
+        p.start(Arc::new(Fake::default()), main).await;
+    }
 }
 
 fn verdict(v: &str) -> Result<Reply, ModelError> {

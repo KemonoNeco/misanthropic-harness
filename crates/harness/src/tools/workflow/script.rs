@@ -18,8 +18,9 @@ const STACK: usize = 512 * 1024;
 const THREAD_STACK: usize = 8 * 1024 * 1024;
 /// How long a script may compute before it has to wait for an agent.
 pub const TIME: Duration = Duration::from_secs(3);
-/// How long `check` waits for the compiler, which has no clock and is slow for some long scripts.
-const CHECK_TIME: Duration = Duration::from_millis(500);
+/// How long `check` waits for the compiler, which has no clock and is slow for some long scripts. Long enough for a short
+/// one on a busy computer.
+const CHECK_TIME: Duration = TIME;
 const AGENTS: u32 = 200;
 /// What `agent` takes. These are copied out of the engine's memory, so its limit does not hold for them.
 const PROMPT_BYTES: usize = 200_000;

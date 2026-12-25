@@ -144,8 +144,12 @@ impl Server {
 }
 
 /// The arguments of a program that must stay private: user names and passwords in addresses, and what a flag such as
-/// --api-key is given. Other arguments, such as names of packages, stay readable.
+/// --api-key is given or a header such as `Authorization: Bearer x` holds. Other arguments, such as names of packages, stay
+/// readable.
 fn secrets_in(args: &[String]) -> Vec<String> {
+    const WORDS: &[&str] = &["key", "token", "secret", "password", "passwd", "authorization", "cookie"];
+    let secret = |name: &str| WORDS.iter().any(|word| name.to_ascii_lowercase().contains(word));
+    let is_header = |flag: &str| flag == "-H" || flag.eq_ignore_ascii_case("--header");
     let mut found = vec![];
     for (i, arg) in args.iter().enumerate() {
         let (name, value) = match arg.split_once('=') {
@@ -155,10 +159,22 @@ fn secrets_in(args: &[String]) -> Vec<String> {
         for u in [Some(arg.as_str()), value].into_iter().flatten().filter_map(|a| reqwest::Url::parse(a).ok()) {
             found.extend([u.username()].into_iter().chain(u.password()).map(String::from));
         }
-        let low = name.to_ascii_lowercase();
-        if ["key", "token", "secret", "password", "passwd"].iter().any(|word| low.contains(word)) {
+        if secret(name) {
             let next = || args.get(i + 1).map(String::as_str).filter(|n| name.starts_with('-') && !n.starts_with('-'));
             found.extend(value.or_else(next).map(String::from));
+        }
+        // What is given as a header counts whatever its name is.
+        let (header, given) = match value.filter(|_| is_header(name)) {
+            Some(header) => (header, true),
+            None => (arg.as_str(), i > 0 && is_header(&args[i - 1])),
+        };
+        if let Some((name, value)) = header.split_once(':').filter(|(name, _)| given || secret(name)) {
+            // The colon of an address is no such colon.
+            if !name.contains(char::is_whitespace) && !value.starts_with("//") {
+                found.extend([Some(value.trim()), value.split_whitespace().last()].into_iter().flatten().map(String::from));
+                // Each cookie has a name of its own.
+                found.extend(value.split(';').filter_map(|c| c.split_once('=')).map(|(_, v)| v.trim().to_string()));
+            }
         }
     }
     found
@@ -953,5 +969,29 @@ impl Tool for ReadFolder {
             answer.text("[The list goes on.]");
             answer.done(false, &keeper)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_in_header_arguments_are_hidden() {
+        let args = [
+            "mcp-remote@1.2.3", "https://host.example/mcp", "--header", "Authorization: Bearer abcdefgh==", "--header",
+            "X-Team: team-number-7", "-H", "X-Api-Key:zyxwvuts98", "--header=Cookie: sid=qponmlkj54", "Proxy-Authorization: Basic hgfedcba11",
+            "--transport", "http-only", "key://not-a-header",
+        ];
+        let private = Server::command("s", "npx", args).private();
+        let shown = private.hide(args.join(" | "));
+        for key in ["abcdefgh==", "team-number-7", "zyxwvuts98", "qponmlkj54", "hgfedcba11"] {
+            assert!(!shown.contains(key), "{key}: {shown}");
+            // A program may repeat only the key.
+            assert_eq!(private.hide(format!("got {key}.")), "got [hidden].");
+        }
+        for word in ["mcp-remote@1.2.3", "https://host.example/mcp", "Authorization: ", "X-Team: ", "http-only", "key://not-a-header"] {
+            assert!(shown.contains(word), "{word}: {shown}");
+        }
     }
 }
