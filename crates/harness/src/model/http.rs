@@ -20,6 +20,8 @@ pub struct Http {
     client: reqwest::Client,
     api: Api,
     url: String,
+    /// Where the service lists its models.
+    list: String,
     /// The address as messages name it, without user name and password.
     address: String,
     /// The password in the address, in the forms a service could repeat it.
@@ -34,6 +36,8 @@ pub struct Http {
 
 /// How long a reply may pause, unless the program says otherwise.
 pub(super) const STALL: Duration = Duration::from_secs(120);
+/// How long a service gets to list its models.
+pub(super) const LISTS: Duration = Duration::from_secs(20);
 /// The most a service may send for one event. This keeps a broken service from filling the memory.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// The most read of the body of an error.
@@ -68,8 +72,9 @@ impl Http {
             .expect("the HTTP client has fixed settings");
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let url = format!("{}/{path}", base.trim_end_matches('/'));
+        let list = format!("{}/models", base.trim_end_matches('/'));
         let (address, password) = without_password(&url);
-        Http { client, api, url, address, password, model: model.into(), key: None, extra: Default::default(), window: None, stall: STALL }
+        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, stall: STALL }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -96,6 +101,48 @@ impl Http {
     pub fn with(mut self, field: &str, value: Value) -> Http {
         self.extra.insert(field.into(), value);
         self
+    }
+
+    /// Asks the model to think this much. Which levels there are depends on the model, and one that knows none may reject it.
+    pub fn effort(self, level: &str) -> Http {
+        match self.api {
+            Api::Responses => {
+                let mut all = self.extra.get("reasoning").and_then(Value::as_object).cloned().unwrap_or_default();
+                all.insert("effort".into(), level.into());
+                self.with("reasoning", all.into())
+            }
+            Api::ChatCompletions => self.with("reasoning_effort", level.into()),
+        }
+    }
+
+    /// The names of the models that the service has.
+    pub async fn models(&self) -> Result<Vec<String>, ModelError> {
+        let ask = async {
+            let r = self.checked(self.client.get(&self.list)).await?;
+            let body = self.whole(r).await?;
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return self.fail(ErrorKind::Service, "The service sent a list of models that is not JSON.");
+            };
+            let Some(all) = v["data"].as_array() else {
+                return self.fail(ErrorKind::Service, "The service sent no list of models.");
+            };
+            Ok(all.iter().filter_map(|m| m["id"].as_str()).map(String::from).collect())
+        };
+        let late = |_| self.fail(ErrorKind::Connection, "The service did not list its models in time.");
+        tokio::time::timeout(LISTS, ask).await.unwrap_or_else(late)
+    }
+
+    /// All of a short answer.
+    async fn whole(&self, mut r: reqwest::Response) -> Result<Vec<u8>, ModelError> {
+        let mut body = vec![];
+        loop {
+            match r.chunk().await {
+                Ok(Some(b)) if body.len() + b.len() <= EVENT_BYTES => body.extend_from_slice(&b),
+                Ok(Some(_)) => return self.fail(ErrorKind::Service, "The service sent an answer that is too large."),
+                Ok(None) => return Ok(body),
+                Err(e) => return self.fail(ErrorKind::Connection, format!("The answer broke off: {e}")),
+            }
+        }
     }
 
     fn body(&self, r: &Request) -> Value {
@@ -177,7 +224,11 @@ impl Http {
 
     /// Sends the request once.
     async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
-        let mut q = self.client.post(&self.url).json(body);
+        self.checked(self.client.post(&self.url).json(body)).await
+    }
+
+    /// Sends it with the key, and takes an answer only if it says that all is well.
+    async fn checked(&self, mut q: reqwest::RequestBuilder) -> Result<reqwest::Response, ModelError> {
         if let Some(k) = &self.key {
             q = q.bearer_auth(k);
         }

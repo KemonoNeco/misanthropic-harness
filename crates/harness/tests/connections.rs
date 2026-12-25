@@ -838,6 +838,48 @@ async fn a_service_that_is_not_there_is_named_without_the_password() {
     assert!(!e.message.contains("hunter2") && !e.message.contains("me:"), "{e}");
 }
 
+#[tokio::test]
+async fn the_effort_goes_where_each_format_has_it() {
+    let hi = [Message::User("hi".into())];
+    for api in [Api::Responses, Api::ChatCompletions] {
+        let s = server(vec![(400, "{}".into())]).await;
+        let m = Http::new(api, &s.url, "m").with("reasoning", json!({"summary": "auto"})).effort("high");
+        ask(&m, &hi).await.0.unwrap_err();
+        let sent = s.got.lock().unwrap()[0].1.clone();
+        match api {
+            Api::Responses => assert_eq!(sent["reasoning"], json!({"summary": "auto", "effort": "high"})),
+            Api::ChatCompletions => assert_eq!(sent["reasoning_effort"], "high"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_models_of_a_service_are_listed_and_the_key_is_never_told() {
+    async fn list(answer: &str) -> Result<Vec<String>, ModelError> {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/", l.local_addr().unwrap());
+        let answer = format!("HTTP/1.1 {answer}");
+        let serve = tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut b = [0; 4096];
+            let n = s.read(&mut b).await.unwrap();
+            s.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&b[..n]).to_string()
+        });
+        let found = Http::new(Api::Responses, &url, "m").key("sesame").models().await;
+        let asked = serve.await.unwrap();
+        assert!(asked.starts_with("GET /v1/models ") && asked.contains("Bearer sesame"), "{asked}");
+        found
+    }
+    let ok = "200 OK\r\nconnection: close\r\n\r\n";
+    let all = list(&format!("{ok}{}", json!({"data": [{"id": "a"}, {"id": "b:8b"}, {"name": "no id"}]}))).await.unwrap();
+    assert_eq!(all, ["a", "b:8b"]);
+    assert_eq!(list(&format!("{ok}<html>")).await.unwrap_err().kind, ErrorKind::Service);
+    assert_eq!(list(&format!("{ok}{{}}")).await.unwrap_err().kind, ErrorKind::Service);
+    let e = list("401 X\r\nconnection: close\r\n\r\nwrong key sesame").await.unwrap_err();
+    assert!(e.kind == ErrorKind::Auth && !e.message.contains("sesame"), "{e}");
+}
+
 #[cfg(feature = "claude")]
 mod claude {
     use super::*;
@@ -1275,5 +1317,17 @@ mod claude {
             let e = ask(&m, &hi).await.unwrap_err();
             assert_eq!((e.kind, e.may_pass()), (kind, kind != ErrorKind::Rejected), "{status}: {e}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_models_are_listed_and_the_effort_is_sent() {
+        let api = MockHttpClient::new();
+        let model = |id: &str| json!({"type": "model", "id": id, "display_name": id, "created_at": "2026-01-01T00:00:00Z"});
+        api.push_json(200, json!({"data": [model("new"), model("old")], "has_more": false, "first_id": "new", "last_id": "old"}).to_string());
+        let m = Claude::new(api.client(), "m").effort(String::from("high"));
+        assert_eq!(m.models().await.unwrap(), ["new", "old"]);
+        api.push_events(reply("ok", "end_turn"));
+        ask(&m, &[Message::User("hi".into())]).await.unwrap();
+        assert_eq!(api.requests()[1].json()["output_config"]["effort"], "high");
     }
 }
