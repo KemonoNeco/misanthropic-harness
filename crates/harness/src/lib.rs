@@ -1,10 +1,10 @@
-//! The base harness. It works with any language model: everything here speaks one internal message format, and
-//! `model` holds the connections that translate it.
+//! A barebones base harness, made to be built on. It works with any language model: everything here speaks one internal
+//! message format, and `model` holds the connections that translate it.
 //!
 //! Every tool call takes one path: model, core loop, `guard`, tool, result. A tool only runs with a [`guard::Job`],
 //! and only the guard makes those, after the proven rule check in `misan-gate` has let the call through.
 //!
-//! Features beyond the base are plugins, see [`plugin`].
+//! To add features without changing the base, see [`plugin`].
 
 pub mod agent;
 mod compact;

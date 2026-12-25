@@ -1,5 +1,8 @@
 # How it fits together
 
+This is a barebones base harness, made to be built on. The base is complete without anything added. Your program uses it as a
+library, and can add to it through one small interface, the `Plugin` trait.
+
 ```
         your program          model, settings, a way to ask the user, plugins
              |
@@ -61,7 +64,7 @@ which `crates/harness/tests/layers.rs` checks.
 | `settings` | The user's allow, ask and deny rules, and paths |
 | `model` | Connections to services, and the message format they translate |
 | `tools` | The tools, one file or folder each |
-| `plugin` | The seam for everything else |
+| `plugin` | The interface for what is built on the base |
 | `record` | A local log for measuring |
 
 ## What is saved, and what counts after a restart
