@@ -18,6 +18,8 @@ Before a tool runs, the call has to pass a rule check that is proven to follow [
   change](#memory).
 - **History.** An agent can search its earlier sessions of a project, and what a summary left out.
 - **Agents with a role.** Instructions, personality, tools and models for each agent lie in a [folder of its own](#agents).
+- **An assistant that learns.** With optional crates on top, an agent [grows a character, skills and habits](#an-assistant-that-learns)
+  from your conversations. The base knows nothing of them.
 
 The base is a library without a window. A [window in the terminal](#in-the-terminal) is there for those who want one. All of it is
 still changing.
@@ -31,6 +33,7 @@ still changing.
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
+| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep` and `outcomes` |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -88,6 +91,8 @@ A few things that a program can set in its `Config`:
 | `models` | Models that the settings of an agent can name |
 | `summaries`, `review`, `page_reader`, `judge` | Other models for side tasks, such as a local one |
 | `loops` | When to step in if the agent repeats itself |
+| `shapes_self` | Lets the agent change what it wrote about itself without asking, through a plugin such as `growth`. Off by default |
+| `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
 
 For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
@@ -185,6 +190,48 @@ same project, and in this one before it was summed up. Archived sessions are lef
 finds approves nothing. Output of tools is only found in sessions that were saved since this was added. To do without it:
 `off = ["history"]`.
 
+## An assistant that learns
+
+`programs/assistant` is a personal assistant that starts without a character and finds one with you. It changes how it talks and
+works through your conversations. You never have to edit a file.
+
+```bash
+cargo run -p misan-assistant -- --url http://127.0.0.1:8080/v1 --model your-model
+```
+
+It remembers these options. `--help` shows the others.
+
+| What it learns | From what | Where it lies, in the agent's folder |
+|---|---|---|
+| Who it is and how it talks | What you ask for, at once. What it only notices, after three conversations | `SELF.md` |
+| How to do things | Your corrections, and failures that it solved | `learned/skills/` |
+| What works on your computer | Its work | `learned/notes/` |
+| You, other people, projects, tasks | What you say | the [memory](#memory) |
+
+- **It tells you** of each change, with the reason. "Take that back" undoes it, and "always keep that" fixes a trait.
+- **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
+  400,000 tokens a day. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
+  while it is closed.
+- **A model that is not on this computer** only goes over conversations in folders that you named with `--clear`, until you take that
+  back with `--unclear`. But what the assistant already learned is part of every conversation, so it goes to whichever model you choose.
+- **What a model learns alone is a draft** until a trusted one or you agree. `--trust-reviews` says that yours is good enough. Your memory
+  is saved either way, with your own words as proof for what is about you.
+- **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
+  that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
+  change after a conversation with text by others is marked, and shown to you first.
+- **Each part can be off:** `--off character`, `skills`, `reviews` or `outcomes`.
+
+The parts are crates of their own, for use in other programs:
+
+| Crate | What it does |
+|---|---|
+| [plugins/growth](plugins/growth) | Character, notes, learned skills, kinds of memory, undo, and the review of a conversation |
+| [plugins/upkeep](plugins/upkeep) | Does such work on time, once, and within limits, also with several programs open |
+| [plugins/outcomes](plugins/outcomes) | Keeps how tasks turned out, compares reviewers without any effect, and gives Claude Code [cases to grade](.claude/skills/evaluate-models) |
+
+How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
+[COVERAGE.md](spec/COVERAGE.md#agents-that-learn).
+
 ## Features of the crate
 
 Features of the `misan-harness` crate, both off by default:
@@ -201,7 +248,7 @@ cargo test --workspace --features claude
 ```
 
 One of the tests, `tests/layers.rs`, fails if the base ever depends on a plugin. There is no CI, so run the tests before
-merging, and the proof below after a change to `crates/gate` or `spec/tool_rules.rs`.
+merging, `scripts/base-alone.sh` to see that the base works without the crates for learning, and the proof below after a change to `crates/gate` or `spec/tool_rules.rs`.
 
 The harness is developed on Windows. On Linux it builds and most tests pass, but 13 tests in `guard.rs` and `tools.rs`
 fail there: most need PowerShell or Windows paths.

@@ -1,7 +1,8 @@
 # Next phase: features to build
 
 Requirements for the harness, chosen by the developer on 2026-12-22 after a review of PenguinHarness and Hermes Agent.
-**All that goes into the base was built on 2026-12-23**, and is marked so in the overview. The plugins and N19 are not built yet. What
+**All that goes into the base was built on 2026-12-23**, and is marked so in the overview. N23 to N31, N33 and N34 followed on 2026-12-24. The
+other plugins, N19 and N32 are not built yet. What
 the harness does today is in [COVERAGE.md](COVERAGE.md).
 
 This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is. On 2026-12-23 its rules C07 and C06 were changed;
@@ -55,18 +56,18 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N20 | Helper models for side tasks | | small | base | yes |
 | N21 | Memory across sessions | N03, N04 | medium | base | yes |
 | N22 | Switches for features | | small | base | yes |
-| N23 | Permission to change itself | N04 | small | base | |
-| N24 | General hooks for plugins | N09 | medium | base | |
-| N25 | A character that grows | N23, N24 | medium | plugin `growth` | |
-| N26 | Notes, journal and undo | N23, N24 | medium | plugin `growth` | |
-| N27 | Learned skills | N23, N24 | medium | plugin `growth` | |
-| N28 | Memory about people, projects and tasks | N21, N24 | small | plugin `growth` | |
-| N29 | Review of a conversation | N15, N24, N25 to N28 | medium | plugin `growth` | |
-| N30 | Tidy-up | N29 | small | plugin `growth` | |
-| N31 | Upkeep on time | N29, N30 | medium | plugin `upkeep` | |
+| N23 | Permission to change itself | N04 | small | base | yes |
+| N24 | General hooks for plugins | N09 | medium | base | yes |
+| N25 | A character that grows | N23, N24 | medium | plugin `growth` | yes |
+| N26 | Notes, journal and undo | N23, N24 | medium | plugin `growth` | yes |
+| N27 | Learned skills | N23, N24 | medium | plugin `growth` | yes |
+| N28 | Memory about people, projects and tasks | N21, N24 | small | plugin `growth` | yes |
+| N29 | Review of a conversation | N15, N24, N25 to N28 | medium | plugin `growth` | yes |
+| N30 | Tidy-up | N29 | small | plugin `growth` | yes |
+| N31 | Upkeep on time | N29, N30 | medium | plugin `upkeep` | yes |
 | N32 | Waking up by itself | N28, N31 | | later | |
-| N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | |
-| N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | |
+| N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | yes |
+| N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | yes |
 
 ## Base and plugins
 

@@ -1,0 +1,30 @@
+[package]
+name = "misan-assistant"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "A personal assistant in the terminal that learns from its conversations: the harness with the plugins growth, upkeep and outcomes."
+
+[features]
+# Claude through its own API.
+claude = ["dep:anthropic", "misan-harness/claude"]
+
+[dependencies]
+anthropic = { version = "0.4", optional = true }
+futures = "0.3.34"
+jiff = "1.1"
+misan-harness = { path = "../../crates/harness" }
+misan-plugin-growth = { path = "../../plugins/growth" }
+misan-plugin-outcomes = { path = "../../plugins/outcomes" }
+misan-plugin-upkeep = { path = "../../plugins/upkeep" }
+misan-tui = { path = "../../crates/tui" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

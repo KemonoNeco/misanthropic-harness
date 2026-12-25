@@ -1,0 +1,131 @@
+//! The parts together: a conversation, what is learned from it later, and the next conversation.
+
+use futures::future::BoxFuture;
+use misan_assistant::{Assistant, Choices, Part};
+use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
+use misan_harness::session;
+use misan_plugin_growth::Reviews;
+use misan_testkit::{calls, says};
+use serde_json::json;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Answers a review with an observation, and everything else with a greeting.
+#[derive(Default)]
+struct Friend(Mutex<Vec<(String, Vec<Message>)>>);
+
+impl Model for Friend {
+    fn name(&self) -> &str {
+        "friend"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.0.lock().unwrap().push((r.system.into(), r.messages.to_vec()));
+        let is_review = matches!(r.messages, [.., Message::Note(t)] if t.contains("Go over the conversation"));
+        let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."});
+        let mut reply = if is_review { calls(&[("SelfChange", input)]) } else { says("Ahoy!") };
+        reply.usage = Usage { input: 500, cached: 0, output: 20 };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// On another computer, so that this doesn't depend on the graphics card.
+fn choices(home: &Path) -> Choices {
+    let own = home.join("workspace");
+    std::fs::create_dir_all(&own).unwrap();
+    Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared: vec![own], ..Choices::default() }
+}
+
+fn open(home: &Path, choices: Choices, model: &Arc<Friend>) -> Assistant {
+    Assistant::open(home, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
+}
+
+async fn say(a: &Assistant, resume: Option<&str>, text: &str) {
+    let mut agent = session::start(a.conversation(resume).unwrap()).await.unwrap();
+    agent.say(text, &mut |_| {}).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conversation_is_gone_over_once_and_the_next_one_knows_of_it() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let a = open(home.path(), choices(home.path()), &model);
+    say(&a, None, "I bought a boat!").await;
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert!(looked.done.len() == 1 && looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
+    assert!(a.upkeep().unwrap().run_due().await.done.is_empty(), "there is nothing new");
+    say(&a, None, "Hi again").await;
+    let sent = std::mem::take(&mut *model.0.lock().unwrap());
+    let (system, messages) = sent.last().unwrap();
+    let all = format!("{system}{messages:?}");
+    assert!(all.contains("We talked about boats.") && system.contains("no character yet"), "{all}");
+    // Both conversations are there, and nothing of the review.
+    let list = a.store().list(&Default::default()).unwrap();
+    assert_eq!(list.len(), 2);
+    // Everything that it keeps lies in its home, each part in its place.
+    for name in ["sessions", "record", "outcomes", "upkeep", "agents", "workspace"] {
+        assert!(home.path().join(name).is_dir(), "{name}");
+    }
+    say(&a, Some(&list[1].id), "About the boat").await;
+    assert_eq!(a.store().list(&Default::default()).unwrap().len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_elsewhere_goes_over_nothing_that_was_not_cleared_and_all_can_be_off() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let a = open(home.path(), Choices { cleared: vec![], ..choices(home.path()) }, &model);
+    say(&a, None, "I bought a boat!").await;
+    assert!(!a.learns(None) && a.upkeep().unwrap().run_due().await.done.is_empty());
+
+    model.0.lock().unwrap().clear();
+    let off = Choices { off: Part::ALL.iter().map(|(_, p)| *p).collect(), ..choices(home.path()) };
+    let a = open(home.path(), off, &model);
+    say(&a, None, "Hi").await;
+    let system = model.0.lock().unwrap()[0].0.clone();
+    assert!(a.upkeep().is_none() && !system.contains("How to talk") && !system.contains("no character"), "{system}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_tells_by_the_folder_of_a_conversation_whether_it_learns_from_it() {
+    let (home, notes, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    // One of the folders is gone, which keeps nobody from talking.
+    let gone = home.path().join("gone");
+    let c = Choices { cleared: vec![notes.path().into(), gone], ..choices(home.path()) };
+    let how = || Reviews { rest: Duration::ZERO, ..Reviews::default() };
+    let there = Assistant::open(home.path(), c.clone(), None, model.clone(), Some(notes.path()), how()).unwrap();
+    say(&there, None, "I bought a boat!").await;
+    let id = there.store().list(&Default::default()).unwrap()[0].id.clone();
+    let here = open(home.path(), c, &model);
+    assert!(there.learns(None) && !here.learns(None) && here.learns(Some(&id)));
+}
+
+#[test]
+fn what_was_chosen_is_there_again() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().join("new");
+    assert_eq!(Choices::read(&home).unwrap(), Choices::default());
+    let c = Choices { off: vec![Part::Skills], passed: true, window: Some(9), ..choices(&home) };
+    c.save(&home).unwrap();
+    assert_eq!(Choices::read(&home).unwrap(), c);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_hears_how_a_turn_ended() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let a = open(home.path(), choices(home.path()), &model);
+    let mut c = a.conversation(None).unwrap();
+    let beside = a.beside();
+    c.approver = beside.user(c.approver);
+    let mut agent = session::start(c).await.unwrap();
+    // A model that is chosen later counts too.
+    agent.set_model(beside.model(model.clone()));
+    let how = agent.say("Fix the boat", &mut |_| {}).await.unwrap();
+    beside.ended(&how);
+    beside.ended(&misan_harness::agent::Ended::StepLimit);
+    drop((agent, beside));
+    // Another conversation has a log of its own.
+    drop(a.conversation(None).unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let log = misan_plugin_outcomes::log::Log::open(&home.path().join("outcomes")).unwrap();
+    let all = format!("{:?}", log.all().unwrap());
+    assert!(all.contains("StepLimit") && all.contains("500"), "{all}");
+}
