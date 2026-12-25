@@ -239,8 +239,8 @@ fn tallies(home: &Path, budget: &Budget, utc_offset: i32) -> HashMap<(String, St
 
 /// The minute since 1970 that such a clock shows, as 2026-12-23T08:05.
 fn minute_of(clock: &str, utc_offset: i32) -> Option<u64> {
-    let at = clock.parse::<jiff::civil::DateTime>().ok()?.to_zoned(jiff::tz::TimeZone::UTC).ok()?;
-    u64::try_from(at.timestamp().as_second() / 60 - i64::from(utc_offset)).ok()
+    let at = clock.parse::<jiff::civil::DateTime>().ok()?;
+    u64::try_from(jiff::tz::TimeZone::UTC.to_timestamp(at).ok()?.as_second() / 60 - i64::from(utc_offset)).ok()
 }
 
 /// What was spent this month, and why the last tasks went where they did.

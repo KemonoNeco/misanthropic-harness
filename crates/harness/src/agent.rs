@@ -4,7 +4,7 @@ use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKE
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
-use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Then, Told, CARRIED_BYTES};
+use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::record::{ms, Entry, Recorder};
 use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries};
@@ -950,9 +950,17 @@ impl Agent {
     /// One request, and the calls of the reply. Says how the turn ends, if it does.
     async fn step(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Option<Ended>, ModelError> {
         self.tell_news();
+        // Asked in any case, since a plugin may note what it sees.
+        let wanted = self.is_summary_wanted();
         if self.size() >= self.limit() && self.size() >= self.next_try {
             // If that fails, the long conversation goes on. The service will say when it is too long.
             self.sum_up(None).await;
+        } else if wanted {
+            // A failure here says nothing about the time when room is needed.
+            let before = (std::mem::take(&mut self.no_summary), self.next_try);
+            if !self.sum_up(None).await {
+                (self.no_summary, self.next_try) = before;
+            }
         }
         // Whether the program got text of a reply that may still be asked for again.
         let mut said = false;
@@ -1159,6 +1167,17 @@ impl Agent {
         (self.no_summary, self.next_try) = before;
         self.steer.begin();
         if shorter.is_none() { Compacting::Stopped } else { Compacting::Failed }
+    }
+
+    /// Whether a plugin wants the conversation summed up now, and there is something new to sum up.
+    fn is_summary_wanted(&self) -> bool {
+        if self.answered().is_none_or(|n| n <= self.summed as usize) {
+            return false;
+        }
+        let next = Next { agent: &self.guard.who, messages: &self.messages };
+        // One that panics wants nothing.
+        let wants = |hook: &dyn Hooks| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook.sums_up(&next))).unwrap_or(false);
+        self.guard.hooks().hooks.iter().fold(false, |any, (_, hook)| wants(hook.as_ref()) || any)
     }
 
     /// Replaces the conversation by a summary, the user's own words and what else must not get lost. Says whether it did.

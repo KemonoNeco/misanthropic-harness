@@ -2072,6 +2072,7 @@ dependencies = [
  "misan-plugin-growth",
  "misan-plugin-handover",
  "misan-plugin-outcomes",
+ "misan-plugin-router",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
  "misan-testkit",
@@ -2241,6 +2242,19 @@ dependencies = [
  "futures",
  "misan-harness",
  "misan-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-router"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

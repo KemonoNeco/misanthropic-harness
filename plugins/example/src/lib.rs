@@ -1,11 +1,13 @@
 //! A small plugin to copy when starting a new one. It adds one of each: a tool, a rule and an instruction. The module
 //! [`motto`] shows what a plugin can keep for later sessions, [`diary`] what it can keep for one agent, [`look_back`] how a
-//! program goes over a saved session, and [`sketches`] how to give agents a folder besides the project.
+//! program goes over a saved session, [`sketches`] how to give agents a folder besides the project, and [`short`] how a plugin has
+//! the conversation summed up early.
 
 pub mod diary;
 pub mod look_back;
 pub mod motto;
 pub mod sketches;
+pub mod short;
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
