@@ -1,0 +1,47 @@
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_644ca4f4896851 9,19,639-643,646-648,814-816
+crates/harness/src/guard.rs
+  s_097e6c62d40087::t_f5af037f2dab80 241-244,358-360,371-374,382-398,653-654,1548,1553,1641-1643
+crates/harness/src/layers.rs
+  s_097e6c62d40087::t_58110db13893fd 175-181,211-213,260-266,371,397,401,412-413
+crates/harness/src/memory.rs
+  s_097e6c62d40087::t_8788f321e1bde4 12,615,628-636,638,656-664,667,673,679,781-789,798
+crates/harness/src/origin.rs
+  s_097e6c62d40087::t_b9c9ccc9dbadb5 76-83
+crates/harness/src/session.rs
+  s_097e6c62d40087::t_6f9e92c7ff0377 93,286-287,560-564,571,581-582,596-599,601-604,610,659,714-716,719-726,764
+crates/harness/src/store.rs
+  s_097e6c62d40087::t_b61583d5a448b5 12,18,345,347,350-352,356-357,396,398-399,408-432,470-474,531-532,552-556,558-559
+crates/harness/src/talk.rs
+  s_097e6c62d40087::t_f05960200ed72f 6,44-45,58,60,76
+crates/harness/tests/adds.rs
+  s_097e6c62d40087::t_98ec3eeacc8477 6,279-458
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_008d98c6969717 11,197-282
+docs/plugins.md
+  s_097e6c62d40087::t_f299ec192388d0 48-52,60-81
+plugins/example/src/diary.rs
+  s_097e6c62d40087::t_260f273583ea5f 1-105
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_711012dacff94c 2,4
+plugins/example/tests/diary.rs
+  s_097e6c62d40087::t_d1b4167a1c6d2f 1-33
+scripts/base-alone.sh
+  s_097e6c62d40087::t_4de0e0324d68ea 1-12
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "cac458c1c23347677a82d387f19773188d66706f",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
