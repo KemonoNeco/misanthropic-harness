@@ -147,7 +147,7 @@ edit; opening the list with 10,000 saved sessions stays quick.
   says that earlier approvals don't carry over.
 - Add a list of exact ids, paths, addresses, hashes and error texts, collected by the program and not by the model.
 - Keep the user's words apart from the model's, as today. The task list and the texts of plugins (P2), such as an active goal, come through whole.
-- Shorten old tool results before the summary, and leave the full ones in the saved session (N15).
+- Shorten old tool results before the summary, unless the service has the conversation in its cache, and leave the full ones in the saved session (N15).
 
 **Proposed:** compact at the smaller of 256,000 tokens and the window less an eighth, where that eighth is at least 8,192 and at most 32,768.
 For the local model with 65,536 tokens that is 57,344. A failed summary is tried again only once the conversation has grown, as now.

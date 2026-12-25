@@ -139,7 +139,7 @@ async fn responses_sends_the_whole_conversation_back() {
     let s = server(vec![(200, responses_call()), (200, done)]).await;
     let m = Http::new(Api::Responses, &s.url, "local-model");
     let first = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
-    let result = ToolResult { id: "c1".into(), text: "none".into(), error: true, images: vec![] };
+    let result = ToolResult { id: "c1".into(), text: "none".into(), error: true, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
     ask(&m, &talk).await.0.unwrap();
     let input = s.got.lock().unwrap()[1].1["input"].clone();
@@ -195,7 +195,7 @@ async fn a_conversation_can_move_to_another_service() {
     let done = events(&[chat(json!({"content": "ok"}), json!("stop"))]);
     let s = server(vec![(200, responses_call()), (200, done)]).await;
     let first = ask(&Http::new(Api::Responses, &s.url, "one"), &[Message::User("hi".into())]).await.0.unwrap();
-    let result = ToolResult { id: "c1".into(), text: "words".into(), error: false, images: vec![] };
+    let result = ToolResult { id: "c1".into(), text: "words".into(), error: false, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
     let r = ask(&Http::new(Api::ChatCompletions, &s.url, "two"), &talk).await.0.unwrap();
     assert_eq!((r.text.as_str(), &r.stop), ("ok", &Stop::Done));
@@ -330,7 +330,7 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     let first = m.reply(ask(&hi), &mut |_: &str| {}).await.unwrap();
     assert_eq!(first.calls[0].input, json!({"file_path": "a"}));
     assert_eq!(first.usage, Usage { input: 45, cached: 30, output: 12 });
-    let result = ToolResult { id: "t1".into(), text: "gone".into(), error: true, images: vec![] };
+    let result = ToolResult { id: "t1".into(), text: "gone".into(), error: true, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(first), Message::Results(vec![result])];
     m.reply(ask(&talk), &mut |_: &str| {}).await.unwrap();
     let sent = api.last_request().json();
@@ -339,13 +339,106 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     assert_eq!(sent["cache_control"]["type"], "ephemeral");
 }
 
+/// Asks for tools in turn: Read, then ToolSearch, then the tool that it loaded. Gives the requests, with their beta.
+#[cfg(feature = "claude")]
+async fn load_a_tool(m: impl FnOnce(anthropic::Client) -> misan_harness::model::claude::Claude) -> Vec<(Value, Option<String>)> {
+    let ev = |v: Value| (v["type"].as_str().unwrap().to_string(), v);
+    let api = anthropic::transport::mock::MockHttpClient::new();
+    let names = ["Read", "ToolSearch", "Late", "Read"];
+    for (i, name) in names.iter().enumerate() {
+        api.push_events(vec![
+            ev(json!({"type": "message_start", "message": {"id": "m", "type": "message", "role": "assistant", "model": "m",
+                "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 1, "output_tokens": 1}}})),
+            ev(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}})),
+            ev(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": format!("SIG{i}")}})),
+            ev(json!({"type": "content_block_stop", "index": 0})),
+            ev(json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": format!("t{i}"), "name": name, "input": {}}})),
+            ev(json!({"type": "content_block_stop", "index": 1})),
+            ev(json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"output_tokens": 1}})),
+            ev(json!({"type": "message_stop"})),
+        ]);
+    }
+    let m = m(api.client());
+    let mut tools = vec![tool(), Spec::new("ToolSearch", "Loads tools.", json!({"type": "object"}))];
+    let mut talk = vec![Message::User("hi".into())];
+    let mut sent = vec![];
+    for (i, name) in names.iter().enumerate() {
+        let r = Request { system: "Be brief.", tools: &tools, messages: &talk, max_output: Some(500) };
+        talk.push(Message::Assistant(m.reply(r, &mut |_: &str| {}).await.unwrap()));
+        let request = api.last_request();
+        sent.push((request.json(), request.header("anthropic-beta").map(String::from)));
+        let mut loaded = vec![];
+        if *name == "ToolSearch" {
+            loaded.push("Late".to_string());
+            tools.push(Spec::new("Late", "Comes late.", json!({"type": "object"})));
+        }
+        talk.push(Message::Results(vec![ToolResult { id: format!("t{i}"), text: "ok".into(), error: false, images: vec![], loaded }]));
+        if i == 1 {
+            // The tool has to stand behind all that the user says before the next reply.
+            talk.push(Message::Note("task 1 is done".into()));
+        }
+    }
+    sent
+}
+
+/// What the service reads from its cache: the tools that are not held back, and the messages.
+#[cfg(feature = "claude")]
+fn seen(body: &Value) -> (Vec<Value>, Vec<Value>) {
+    let tools = body["tools"].as_array().unwrap().iter().filter(|t| t["defer_loading"] != true);
+    (tools.cloned().collect(), body["messages"].as_array().unwrap().clone())
+}
+
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn a_tool_that_claude_loads_leaves_what_came_before_as_it_was() {
+    let sent = load_a_tool(|c| misan_harness::model::claude::Claude::new(c, "claude-opus-5-6")).await;
+    for two in sent.windows(2) {
+        let ((tools, before), (tools_after, after)) = (seen(&two[0].0), seen(&two[1].0));
+        assert_eq!((tools, &before[..]), (tools_after, &after[..before.len()]), "the cache is lost");
+        assert_eq!(two[0].0["system"], two[1].0["system"]);
+    }
+    let last = &sent[3].0;
+    let add = json!({"role": "system", "content": [{"type": "tool_addition", "tool": {"type": "tool_reference", "name": "Late"}}]});
+    let messages = last["messages"].as_array().unwrap();
+    let at: Vec<_> = (0..messages.len()).filter(|i| messages[*i]["role"] == "system").collect();
+    assert_eq!((at.len(), &messages[at[0]]), (1, &add));
+    assert_eq!((&messages[at[0] - 1]["role"], &messages[at[0] + 1]["role"]), (&json!("user"), &json!("assistant")));
+    assert!(messages[at[0] - 1].to_string().contains("task 1 is done"));
+    assert_eq!((&last["tools"][2]["name"], &last["tools"][2]["defer_loading"]), (&json!("Late"), &json!(true)));
+    for i in 0..3 {
+        assert!(last.to_string().contains(&format!("SIG{i}")), "the reasoning is lost: {last}");
+    }
+    let beta = "mid-conversation-tool-changes-2026-07-01";
+    let betas: Vec<_> = sent.iter().map(|(_, b)| b.as_deref().is_some_and(|b| b.contains(beta))).collect();
+    assert_eq!(betas, [false, false, true, true], "only where it is needed");
+}
+
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn a_claude_that_takes_no_late_tools_gets_them_at_the_start() {
+    use misan_harness::model::claude::Claude;
+    let old = load_a_tool(|c| Claude::new(c, "claude-sonnet-5")).await;
+    let off = load_a_tool(|c| Claude::new(c, "claude-opus-5-6").adds_tools(false)).await;
+    for sent in [old, off] {
+        let last = &sent[3].0;
+        assert_eq!(last["tools"].as_array().unwrap().len(), 3);
+        assert!(!last.to_string().contains("tool_addition") && !last.to_string().contains("defer_loading"), "{last}");
+        assert!(sent.iter().all(|(_, beta)| beta.is_none()));
+        // The service rejects reasoning from before another list of tools.
+        assert!(!last.to_string().contains("SIG0") && last.to_string().contains("SIG2"), "{last}");
+    }
+    // A model can be newer than the harness.
+    let new = load_a_tool(|c| Claude::new(c, "claude-next").adds_tools(true)).await;
+    assert!(new[3].0.to_string().contains("tool_addition"));
+}
+
 fn with_picture() -> Vec<Message> {
     let image = misan_harness::tools::Image { media: "image/png".into(), data: "QUJD".into() };
     let call = ToolCall { id: "c1".into(), name: "Read".into(), input: json!({}) };
     vec![
         Message::User("look".into()),
         Message::Assistant(Reply { calls: vec![call], ..Reply::default() }),
-        Message::Results(vec![ToolResult { id: "c1".into(), text: "A picture.".into(), error: false, images: vec![image] }]),
+        Message::Results(vec![ToolResult { id: "c1".into(), text: "A picture.".into(), error: false, images: vec![image], loaded: vec![] }]),
         Message::Note("task 1 is done".into()),
     ]
 }
@@ -596,7 +689,7 @@ async fn items_lose_their_ids_with_the_reasoning_that_is_left_out() {
     let lost = ask(&m, std::slice::from_ref(&hi)).await.0.unwrap();
     let whole = ask(&m, std::slice::from_ref(&hi)).await.0.unwrap();
     for reply in [lost, whole] {
-        let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![] };
+        let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![], loaded: vec![] };
         ask(&m, &[hi.clone(), Message::Assistant(reply), Message::Results(vec![result])]).await.0.unwrap();
     }
     let got = s.got.lock().unwrap();
@@ -634,7 +727,7 @@ async fn broken_arguments_do_not_go_back() {
     let m = Http::new(Api::Responses, &s.url, "m");
     let r = ask(&m, &[Message::User("a".into())]).await.0.unwrap();
     assert!(r.calls[0].input.is_string());
-    let result = ToolResult { id: "c1".into(), text: "no".into(), error: true, images: vec![] };
+    let result = ToolResult { id: "c1".into(), text: "no".into(), error: true, images: vec![], loaded: vec![] };
     ask(&m, &[Message::User("a".into()), Message::Assistant(r), Message::Results(vec![result])]).await.0.unwrap();
     assert_eq!(s.got.lock().unwrap()[1].1["input"][1]["arguments"], "{}");
 }
@@ -672,7 +765,7 @@ async fn extra_fields_go_along_and_reasoning_goes_back_to_the_same_model_only() 
     let r = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
     assert_eq!(r.calls[0].input, json!({"file_path": "x"}), "arguments that are not sent as text");
     assert_eq!((r.calls[1].name.as_str(), &r.calls[1].input), ("Glob", &json!({})), "calls without a position");
-    let result = |id: &str| ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![] };
+    let result = |id: &str| ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![], loaded: vec![] };
     let results = r.calls.iter().map(|c| result(&c.id)).collect();
     let talk = [Message::User("hi".into()), Message::Assistant(r), Message::Results(results)];
     ask(&m, &talk).await.0.unwrap();
@@ -695,7 +788,7 @@ async fn reasoning_goes_back_under_the_name_it_came_with() {
     let s = server(vec![(200, first), (200, only_thought)]).await;
     let m = Http::new(Api::ChatCompletions, &s.url, "one");
     let r = ask(&m, &[Message::User("hi".into())]).await.0.unwrap();
-    let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![] };
+    let result = ToolResult { id: "c1".into(), text: "y".into(), error: false, images: vec![], loaded: vec![] };
     let talk = [Message::User("hi".into()), Message::Assistant(r), Message::Results(vec![result])];
     assert!(ask(&m, &talk).await.0.unwrap().first.is_some(), "thinking is a part of the reply too");
     let sent = s.got.lock().unwrap()[1].1["messages"][2].clone();
@@ -913,6 +1006,54 @@ mod claude {
         assert_eq!(kept, [vec![], vec![], vec!["S2".to_string()], vec!["S2".into()], vec![]]);
     }
 
+    /// The same for a whole session that loads a tool, goes on after a restart and is summed up.
+    #[tokio::test]
+    async fn a_loaded_tool_stays_where_it_came_in_until_the_conversation_is_summed_up() {
+        use misan_harness::store::{Store, Which};
+        use misan_harness::{session, settings::Settings};
+        let (dir, saved) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let api = MockHttpClient::new();
+        let start = |resume| {
+            let model = Arc::new(Claude::new(api.client(), "claude-opus-5-6"));
+            let settings = Settings::new(dir.path()).unwrap();
+            let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
+            config.skills.clear();
+            config.store = Some(Store::open(saved.path()).unwrap());
+            config.resume = resume;
+            session::start(config)
+        };
+        api.push_events(thinks("S1", "t1", "ToolSearch", json!({"query": "select:NotebookEdit"}), 1));
+        api.push_events(thinks("S2", "t2", "Glob", json!({"pattern": "*"}), 1));
+        api.push_events(reply("one", "end_turn"));
+        let mut agent = start(None).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        drop(agent);
+        let id = Store::open(saved.path()).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+        let mut agent = start(Some(id)).await.unwrap();
+        api.push_events(reply("two", "end_turn"));
+        agent.say("go on", &mut |_| {}).await.unwrap();
+        let size = 100_000;
+        api.push_events(thinks("S3", "t3", "Glob", json!({"pattern": "*"}), size));
+        api.push_events(reply("SUMMARY", "end_turn"));
+        api.push_events(reply("three", "end_turn"));
+        agent.options.compact_at = Some(size as u64);
+        agent.say("more", &mut |_| {}).await.unwrap();
+
+        let sent: Vec<_> = api.requests().iter().map(|r| r.json()).collect();
+        assert_eq!(sent.len(), 7);
+        for two in sent[..6].windows(2) {
+            let ((tools, before), (tools_after, after)) = (super::seen(&two[0]), super::seen(&two[1]));
+            assert_eq!((tools, &before[..]), (tools_after, &after[..before.len()]));
+            assert_eq!(two[0]["system"], two[1]["system"]);
+        }
+        assert!(sent[5]["messages"].as_array().unwrap().last().unwrap().to_string().contains("Sum up"));
+        assert_eq!(signatures(&sent[5]), ["S1", "S2", "S3"]);
+        // Now nothing of it is in the cache any more, and the tool is one like the others.
+        let last = sent[6].to_string();
+        assert!(last.contains("SUMMARY") && !last.contains("tool_addition") && !last.contains("defer_loading"), "{last}");
+        assert!(sent[6]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "NotebookEdit"));
+    }
+
     #[tokio::test]
     async fn a_conversation_from_another_service_fits() {
         let api = MockHttpClient::new();
@@ -923,7 +1064,7 @@ mod claude {
         let calls = vec![call("a.b|c", json!({"x": 1})), call("d", json!("{oops"))];
         talk.push(Message::Assistant(Reply { text: "I look".into(), calls, ..Reply::default() }));
         let image = misan_harness::tools::Image { media: "image/png".into(), data: "QUJD".into() };
-        let result = |id: &str, images| ToolResult { id: id.into(), text: String::new(), error: false, images };
+        let result = |id: &str, images| ToolResult { id: id.into(), text: String::new(), error: false, images, loaded: vec![] };
         talk.push(Message::Results(vec![result("a.b|c", vec![image]), result("d", vec![])]));
         talk.push(Message::User(" ".into()));
         let r = ask(&m, &talk).await.unwrap();
@@ -949,7 +1090,7 @@ mod claude {
     }
 
     fn answered(id: &str) -> Message {
-        Message::Results(vec![ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![] }])
+        Message::Results(vec![ToolResult { id: id.into(), text: "y".into(), error: false, images: vec![], loaded: vec![] }])
     }
 
     #[tokio::test]
@@ -962,8 +1103,8 @@ mod claude {
             Message::User("go".into()),
             turn(vec![called("call_0", "functions.Read"), called("call_0", "Read")]),
             Message::Results(vec![
-                ToolResult { id: "call_0".into(), text: "first".into(), error: false, images: vec![] },
-                ToolResult { id: "call_0".into(), text: "second".into(), error: false, images: vec![] },
+                ToolResult { id: "call_0".into(), text: "first".into(), error: false, images: vec![], loaded: vec![] },
+                ToolResult { id: "call_0".into(), text: "second".into(), error: false, images: vec![], loaded: vec![] },
             ]),
             turn(vec![called("call_0", &"n".repeat(200))]),
             answered("call_0"),
