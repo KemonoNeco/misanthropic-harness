@@ -40,6 +40,11 @@ fn seen(line: &str) -> Option<Seen<'_>> {
     (!evidence.is_empty()).then_some(Seen { session, speaks_for })
 }
 
+/// The conversations of the lines of topics that are in this text.
+pub fn sessions_in(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().filter_map(seen).map(|s| s.session)
+}
+
 fn is_done(line: &str) -> bool {
     line.strip_prefix("- ").and_then(|l| l.split(" | ").nth(2)).is_some_and(|w| DONE.contains(&w.trim()))
 }

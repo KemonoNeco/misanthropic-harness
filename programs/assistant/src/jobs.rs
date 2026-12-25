@@ -45,6 +45,9 @@ impl Job for Review {
 
     fn due(&self, now: SystemTime) -> Result<Vec<Due>, String> {
         let p = &self.0;
+        if p.trains() {
+            return Ok(vec![]);
+        }
         let all = due(&p.store, &p.home.join("agents"), AGENT, &p.reviews(), now)?;
         Ok(all.into_iter().map(|(session, since)| Due { key: session.id, since }).collect())
     }
@@ -77,6 +80,9 @@ impl Job for TidyUp {
 
     fn due(&self, now: SystemTime) -> Result<Vec<Due>, String> {
         let p = &self.0;
+        if p.trains() {
+            return Ok(vec![]);
+        }
         let since = tidy_due(&p.store, &p.home.join("agents"), AGENT, &p.growth, &p.reviews(), now);
         Ok(since.into_iter().map(|since| Due { key: AGENT.into(), since }).collect())
     }

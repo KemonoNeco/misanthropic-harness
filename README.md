@@ -231,6 +231,9 @@ It remembers these options. `--help` shows the others.
 - **Several models can share the work**, once you set them with their prices in `models.json` in its home, as
   [routes.rs](programs/assistant/src/routes.rs) shows. A task goes to one by your rules and by how hard it is, and to the next stronger one if that
   one fails. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows what each model cost and why it was chosen.
+- **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
+  [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
+  `--help` the other steps. So far this was only tried with stand-ins for the trainer and the model.
 - **Each part can be off:** `--off character`, `skills`, `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
 
 The parts are crates of their own, for use in other programs:

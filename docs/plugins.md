@@ -103,6 +103,8 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
   a script midway.
 - **Sending back.** `turn_ending` can do that 5 times between two messages, or as often as `most_rounds` says. The
   session's `max_steps` holds as well.
+- **Summing up early.** `sums_up` can ask for a summary before a request goes out, though there is still room, such as when another model
+  goes on. See [short.rs](../plugins/example/src/short.rs).
 - **Agents.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can
   be used again.
 - **State.** What has to outlive the program goes into `state()`. It is data, and never counts as an approval by the user. A value of an

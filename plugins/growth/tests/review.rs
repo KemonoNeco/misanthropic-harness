@@ -559,6 +559,9 @@ async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
     assert_eq!(told.iter().filter(|e| e.contains("if you agree. Draft")).count(), 2, "{told:?}");
     assert!(t.results[0].text.contains("wait for the user's yes:\n- Draft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
     assert!(w.text(SELF).as_deref() == Some("I am brief.\n") && drafts(&w.learned()).is_empty() && !w.ada().join("learned/skills").exists());
+    // The journal still knows where the words came from.
+    let last = w.journal().pop().unwrap();
+    assert!(last.draft.as_deref() == Some(id.as_str()) && last.session != id, "{last:?}");
     w.talk(&[("Hello", vec![])]).await;
     assert!(!w.events().iter().any(|e| e.contains("Draft")), "it is told once");
 }
