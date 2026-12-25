@@ -416,7 +416,7 @@ async fn what_a_connector_gave_is_not_kept_also_after_a_restart() {
     let p = place();
     let ticket = "The rollout of the billing service was moved to the third week of March";
     let mut echo = Server::command("crm", &example("mcp_server"), ["normal"]);
-    echo.deferred = false;
+    echo.deferred = Some(false);
     let copy = save("rollout", "The rollout", ticket);
     let link = save("rollout", "Where the rollout is planned", "In the CRM: https://crm.example/t/12");
     let store = p.dir.path().join("store");
@@ -446,7 +446,7 @@ async fn the_rest_of_a_long_answer_by_a_connector_is_not_kept_either() {
     let ticket = "The rollout of the billing service was moved to the third week of March";
     let long = format!("{}{ticket}\n{}", "filler line\n".repeat(20_000), "filler line\n".repeat(20_000));
     let mut echo = Server::command("crm", &example("mcp_server"), ["normal"]);
-    echo.deferred = false;
+    echo.deferred = Some(false);
     let store = p.dir.path().join("store");
     let with = |c: &mut Config| {
         c.mcp = vec![echo.clone()];

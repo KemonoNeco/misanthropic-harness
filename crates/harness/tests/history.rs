@@ -190,7 +190,7 @@ async fn what_a_connector_gave_in_an_old_session_is_not_kept_in_the_memory_eithe
     let p = place();
     let ticket = "The rollout of the billing service was moved to the third week of March";
     let mut echo = Server::command("crm", &example("mcp_server"), ["normal"]);
-    echo.deferred = false;
+    echo.deferred = Some(false);
     let with = |c: &mut Config| {
         c.mcp = vec![echo];
         c.settings = c.settings.clone().allow("mcp__*").unwrap();

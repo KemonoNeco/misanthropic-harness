@@ -23,7 +23,14 @@ fn program() -> String {
 /// A server whose tools can be called right away.
 fn stand_in(name: &str, mode: &str) -> Server {
     let mut s = Server::command(name, &program(), [mode]);
-    s.deferred = false;
+    s.deferred = Some(false);
+    s
+}
+
+/// A server whose tools the model has to search for, however small they are.
+fn held_back(name: &str, mode: &str) -> Server {
+    let mut s = Server::command(name, &program(), [mode]);
+    s.deferred = Some(true);
     s
 }
 
@@ -92,15 +99,37 @@ async fn tools_cost_nothing_until_they_are_searched_for_and_then_ask() {
         calls(&[echo()]),
         says("done"),
     ];
-    let mut s = set(vec![Server::command("s", &program(), ["normal"])], |s| s, replies).await;
+    let mut s = set(vec![held_back("s", "normal")], |s| s, replies).await;
     s.user.will(Answer::Yes);
     let r = s.say().await;
     assert!(r[0].error && r[0].text.contains("ToolSearch"), "{}", r[0].text);
     assert!(!r[2].error && r[2].text == from("s", "hello"), "{}", r[2].text);
     assert!(!s.offered(0).iter().any(|n| n.starts_with("mcp__")));
     assert!(s.offered(2).contains(&"mcp__s__echo".into()));
+    // Where they came in is part of the conversation, so that a service can keep its cache of what was before.
+    assert_eq!((&r[0].loaded, &r[2].loaded), (&vec![], &vec![]));
+    assert!(r[1].loaded.contains(&"mcp__s__echo".into()), "{:?}", r[1].loaded);
     let asked = s.user.asked.lock().unwrap();
     assert!(asked.len() == 1 && asked[0].why == Why::NoReviewer && asked[0].tool == "mcp__s__echo");
+}
+
+#[tokio::test]
+async fn tools_of_a_small_server_are_there_from_the_start() {
+    let small = Server::command("s", &program(), ["small"]);
+    let replies = vec![calls(&[("mcp__s__echo", json!({"text": "hello"}))]), says("done")];
+    let mut s = set(vec![small, held_back("late", "small")], allow_all, replies).await;
+    assert_eq!(s.say().await[0].text, from("s", "hello"));
+    assert!(s.offered(0).contains(&"mcp__s__echo".into()));
+    assert!(!s.offered(0).iter().any(|n| n.starts_with("mcp__late__")), "the user's word counts");
+}
+
+#[tokio::test]
+async fn a_tool_that_is_loaded_twice_came_in_only_once() {
+    let search = || calls(&[("ToolSearch", json!({"query": "select:mcp__s__echo"}))]);
+    let mut s = set(vec![held_back("s", "normal")], allow_all, vec![search(), search(), says("done")]).await;
+    let r = s.say().await;
+    assert_eq!((r[0].loaded.len(), r[1].loaded.len()), (1, 0));
+    assert_eq!(s.offered(2).iter().filter(|n| *n == "mcp__s__echo").count(), 1);
 }
 
 #[tokio::test]
@@ -112,7 +141,7 @@ async fn sub_agents_can_load_and_call_them_too() {
         says("found it"),
         says("done"),
     ];
-    let mut s = set(vec![Server::command("s", &program(), ["normal"])], allow_all, replies).await;
+    let mut s = set(vec![held_back("s", "normal")], allow_all, replies).await;
     // The longest conversation is that of the sub-agent.
     let r = s.say().await;
     assert!(!r[1].error && r[1].text == from("s", "from below"), "{}", r[1].text);
@@ -513,7 +542,7 @@ async fn http(elsewhere: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
 
 fn web(name: &str, address: &str, key: &str) -> Server {
     let mut s = Server::url(name, &format!("http://{address}/mcp")).with("X-Key", key);
-    s.deferred = false;
+    s.deferred = Some(false);
     s
 }
 

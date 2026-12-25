@@ -91,6 +91,9 @@ A few things that a program can set in its `Config`:
 For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
 hands the agent a message before its next step, keeps one for later, or stops it.
 
+The tools of small MCP servers are there from the start. Those of large ones are loaded when the agent searches for them, which can
+cost the service's cache of the conversation once. `Server::deferred` decides otherwise.
+
 Commands don't get variables that look like they hold a key. If one needs it, say so: `settings.pass_env_to("gh", "GH_TOKEN")`.
 Then the whole command has the key. To let an agent use a service without that, add the plugin `keyed-requests`:
 
