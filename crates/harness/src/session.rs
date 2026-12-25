@@ -451,6 +451,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     c.options.system = prompt.text.clone();
 
     let names: Vec<_> = team_folders.iter().map(|a| (a.name.clone(), a.about.clone())).collect();
+    let of_team = team_folders.iter().map(|a| (format!("The agent {:?}", a.name), a.role.tools.clone().unwrap_or_default()));
+    let wanted: Vec<_> =
+        std::iter::once(("This agent".to_string(), role.tools.clone().unwrap_or_default())).chain(of_team).collect();
     let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
     let mut kinds = HashMap::new();
     let folders = team_folders.into_iter().zip(their_skills).map(|(a, s)| (Some(a), s)).chain([(None, None)]);
@@ -579,9 +582,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
     by_others.iter().for_each(|t| guard.saw(t));
     let is_there = |n: &&String| tools.iter().any(|t| n.eq_ignore_ascii_case(&t.spec().name)) || n.starts_with("mcp__");
-    let missing = role.tools.iter().flatten().find(|n| !is_there(n) && !RESERVED.contains(&n.as_str()));
-    if let Some(name) = missing {
-        return Err(wrong(format!("This agent may use the tool {name:?}, but there is none of that name.")));
+    let may_lack = |n: &&String| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n));
+    for (who, names) in &wanted {
+        if let Some(name) = names.iter().find(|n| !is_there(n) && !may_lack(n)) {
+            return Err(wrong(format!("{who} may use the tool {name:?}, but there is none of that name.")));
+        }
     }
     let tools = hold_back(only(tools, &role), &c.hold_back);
     // From here on the agent stops the tasks when it goes away.

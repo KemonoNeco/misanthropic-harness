@@ -329,7 +329,7 @@ The harness already asks for `Format-Volume`, `Clear-Disk`, `diskpart`, `mkfs`, 
 |---|---|
 | `format`, `Remove-Partition`, a redirect to a device, `cipher /w`, `vssadmin delete shadows` | `PermanentDelete` |
 | `gh pr merge`, `gh release create`, `cargo publish`, `npm`, `pnpm`, `yarn` and `bun publish`, `twine upload`, `uv publish`, `gem push`, `docker push` | `PublishPublic` |
-| `gh pr close`, `gh pr comment`, `gh pr review`, `gh issue create`, `close` and `comment` | `SendAsUser` |
+| `gh pr create`, `edit`, `ready`, `close`, `reopen`, `comment` and `review`, `gh issue create`, `edit`, `close`, `reopen` and `comment` | `SendAsUser` |
 | `gh release delete`, `gh repo delete`, `npm unpublish` | `PermanentDelete` |
 | `bcdedit` | `ModifySecuritySettings` |
 
