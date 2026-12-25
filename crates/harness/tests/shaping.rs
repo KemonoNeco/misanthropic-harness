@@ -139,7 +139,7 @@ async fn neither_an_agents_settings_nor_what_its_files_claim_let_it() {
 #[tokio::test]
 async fn the_usual_tools_still_ask_before_they_change_the_files_of_an_agent() {
     let p = Place::new();
-    for name in ["SELF.md", "learned/notes/a.md", "AGENTS.md", "USER.md", "agent.toml", "../bob/SOUL.md"] {
+    for name in ["VOICE.md", "own/a.md", "AGENTS.md", "USER.md", "agent.toml", "../bob/SOUL.md"] {
         let path = p.dir.path().join("agents/ada").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let text = path.to_str().unwrap();

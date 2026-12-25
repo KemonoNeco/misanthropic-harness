@@ -9,18 +9,18 @@
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::stamp;
 use crate::layers::utc;
-use crate::plugin::{Hooks, Who};
+use crate::plugin::{Hooks, MemoryKind, Shown, Who};
 use crate::secrets::has_secret;
 use crate::settings::{display, fold};
 use crate::tools::cut;
 use crate::tools::output::private_folder;
 use crate::tools::skill::front;
 use serde::Deserialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::fs::{File, OpenOptions, TryLockError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Under this name the list goes through summaries.
@@ -32,6 +32,7 @@ pub(crate) const ABOUT_BYTES: usize = 200;
 const NAME_BYTES: usize = 64;
 /// The memory about the user, and the bytes of its text.
 const PROFILE: &str = "profile";
+const NOTE: &str = "note";
 pub(crate) const PROFILE_BYTES: usize = 1_500;
 /// Memories of a project, and those for all projects.
 const MOST: usize = 200;
@@ -42,6 +43,8 @@ const FILE_BYTES: u64 = 64_000;
 /// With the words around them, both fit into what comes through a summary.
 const LIST_BYTES: usize = 5_000;
 const LIST_PART: usize = 40;
+/// The same if a kind of memory comes whole too.
+const LIST_BESIDE: usize = 4_000;
 /// What one look gives at most: bytes, and memories found by words.
 const READ_BYTES: usize = 16_000;
 const FOUND: usize = 5;
@@ -91,6 +94,9 @@ struct Note {
     /// The user said or confirmed it, as the agent tells it.
     from_user: bool,
     sessions: Vec<String>,
+    /// Such as `note`, or one that a plugin added, and what fields this kind has.
+    kind: String,
+    fields: BTreeMap<String, String>,
     /// Lines at the head of the file that are not the harness's.
     others: String,
     text: String,
@@ -105,7 +111,13 @@ impl Note {
     fn whole(&self) -> String {
         let from = if self.from_user { ", from the user" } else { "" };
         let day = cut(&self.saved, 10);
-        format!("## {} (for {}{from}, saved on {day})\n{}\n{}", self.name, self.scope.says(), self.about, self.text)
+        let kind = if self.is_plain() { String::new() } else { format!("{}, ", self.kind) };
+        let fields: String = self.fields.iter().map(|(k, v)| format!(", {k}: {v}")).collect();
+        format!("## {} ({kind}for {}{from}, saved on {day}{fields})\n{}\n{}", self.name, self.scope.says(), self.about, self.text)
+    }
+
+    fn is_plain(&self) -> bool {
+        matches!(self.kind.as_str(), NOTE | PROFILE)
     }
 
     fn is_profile(&self) -> bool {
@@ -115,10 +127,11 @@ impl Note {
     fn file(&self) -> String {
         // A double quote would end the value.
         let about = self.about.replace('"', "'");
-        let kind = if self.is_profile() { "profile" } else { "note" };
+        let kind = if self.is_profile() { PROFILE } else { &self.kind };
+        let fields: String = self.fields.iter().map(|(k, v)| format!("{k}: \"{}\"\n", v.replace('"', "'"))).collect();
         let from = if self.from_user { "user" } else { "agent" };
         format!(
-            "---\nkind: {kind}\ndescription: \"{about}\"\nfrom: {from}\ncreated: {}\nsaved: {}\nsessions: {}\n{}---\n{}\n",
+            "---\nkind: {kind}\ndescription: \"{about}\"\nfrom: {from}\ncreated: {}\nsaved: {}\nsessions: {}\n{fields}{}---\n{}\n",
             self.created,
             self.saved,
             self.sessions.join(", "),
@@ -156,6 +169,8 @@ pub(crate) struct Memory {
     session: String,
     /// The most bytes of the list.
     list: usize,
+    /// The kinds that plugins added.
+    kinds: RwLock<Vec<MemoryKind>>,
     state: Mutex<State>,
 }
 
@@ -165,8 +180,8 @@ struct State {
     seen: HashMap<(Scope, String), u64>,
     /// The list as it was when the memory was last used, since a summary can't wait for the disk.
     index: String,
-    /// The profile, if the list holds all of it.
-    profile: Option<u64>,
+    /// The memories of which the list holds all, with their stamps.
+    whole: Vec<((Scope, String), u64)>,
 }
 
 /// A place in the project could be written by anyone who can write to the project.
@@ -265,8 +280,8 @@ fn moved(projects: &Path, own: &Path, root: &Path) -> Vec<Moved> {
     .collect()
 }
 
-/// The lines at the head of a file whose keys are not the harness's, each with the lines that belong to it.
-fn others(all: &str) -> String {
+/// The lines at the head of a file whose keys are neither the harness's nor these, each with the lines that belong to it.
+fn others(all: &str, fields: &[&str]) -> String {
     let mut lines = all.trim_start_matches('\u{feff}').lines();
     if lines.next().is_none_or(|l| l.trim_end() != "---") {
         return String::new();
@@ -277,7 +292,7 @@ fn others(all: &str) -> String {
             return kept;
         }
         if !line.starts_with([' ', '\t']) {
-            keeps = !line.split_once(':').is_some_and(|(k, _)| KEYS.contains(&k.trim()));
+            keeps = !line.split_once(':').is_some_and(|(k, _)| KEYS.contains(&k.trim()) || fields.contains(&k.trim()));
         }
         if keeps {
             kept += &format!("{}\n", line.trim_end());
@@ -398,7 +413,7 @@ fn fitting(lines: &[String], most: usize) -> String {
     text
 }
 
-fn read(path: &Path, scope: Scope) -> Option<Note> {
+fn read(path: &Path, scope: Scope, kinds: &[MemoryKind]) -> Option<Note> {
     let stem = path.file_name()?.to_str()?.strip_suffix(".md")?;
     let name = name_of(stem).ok().filter(|n| n == stem)?;
     // A link could lead anywhere.
@@ -417,6 +432,10 @@ fn read(path: &Path, scope: Scope) -> Option<Note> {
     let saved = front.remove("saved").filter(|s| !s.is_empty()).unwrap_or_else(changed);
     let created = front.remove("created").filter(|s| !s.is_empty()).unwrap_or_else(|| saved.clone());
     let sessions = front.remove("sessions").unwrap_or_default();
+    // One of a kind that no plugin knows now keeps it.
+    let kind = front.remove("kind").filter(|k| !k.is_empty()).unwrap_or_else(|| NOTE.into());
+    let names: Vec<_> = kinds.iter().filter(|k| k.name == kind).flat_map(|k| k.fields.iter().map(|(n, _)| n.as_str())).collect();
+    let fields = names.iter().filter_map(|n| Some((n.to_string(), front.remove(n).filter(|v| !v.is_empty())?))).collect();
     Some(Note {
         name,
         scope,
@@ -425,7 +444,9 @@ fn read(path: &Path, scope: Scope) -> Option<Note> {
         saved: cut(&saved, 24).into(),
         from_user: front.get("from").is_some_and(|f| f == "user"),
         sessions: sessions.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-        others: others(&all),
+        others: others(&all, &names),
+        kind,
+        fields,
         text,
         stamp,
     })
@@ -457,6 +478,7 @@ impl Memory {
             user: folder.join("user"),
             session: session.into(),
             list: part.min(LIST_BYTES),
+            kinds: RwLock::default(),
             state: Mutex::default(),
         };
         m.renew(&m.load());
@@ -465,6 +487,49 @@ impl Memory {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn kinds(&self) -> RwLockReadGuard<'_, Vec<MemoryKind>> {
+        self.kinds.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds the kinds of plugins.
+    pub fn knows(&self, kinds: Vec<MemoryKind>) {
+        if !kinds.is_empty() {
+            *self.kinds.write().unwrap_or_else(PoisonError::into_inner) = kinds;
+            self.renew(&self.load());
+        }
+    }
+
+    /// The kinds of plugins, with what the model is told about them, and the fields of all.
+    pub fn told_kinds(&self) -> (Vec<(String, String)>, Vec<(String, String)>) {
+        let kinds = self.kinds();
+        let fields = |k: &MemoryKind| k.fields.iter().map(|(n, a)| (n.clone(), format!("For {}: {a}", k.name))).collect::<Vec<_>>();
+        (kinds.iter().map(|k| (k.name.clone(), k.about.clone())).collect(), kinds.iter().flat_map(fields).collect())
+    }
+
+    /// Checks what goes with a kind, before anyone is asked.
+    pub fn fits_kind(&self, kind: Option<&str>, fields: &BTreeMap<String, String>, text: &str) -> Result<(), String> {
+        let kinds = self.kinds();
+        let Some(kind) = kinds.iter().find(|k| Some(k.name.as_str()) == kind) else {
+            return match (kind, fields.keys().next()) {
+                (Some(k), Some(f)) => Err(format!("A memory of the kind {k} has no {f}.")),
+                _ => Ok(()),
+            };
+        };
+        if let Some(f) = fields.keys().find(|f| kind.fields.iter().all(|(n, _)| n != *f)) {
+            return Err(format!("A memory of the kind {} has no {f}.", kind.name));
+        }
+        if fields.values().any(|v| v.len() > ABOUT_BYTES || v.contains(['\n', '\r']) || has_secret(v)) {
+            return Err(format!("A field is one line of at most {ABOUT_BYTES} bytes, and holds no key."));
+        }
+        match (kind.shown)(fields)? {
+            Shown::Whole(most) if text.len() > most => {
+                let why = "since every session starts with it. Shorten it, or save parts as plain notes.";
+                Err(format!("A memory of the kind {} can have {most} bytes at most, {why}", kind.name))
+            }
+            _ => Ok(()),
+        }
     }
 
     fn place(&self, scope: Scope) -> &Path {
@@ -479,7 +544,7 @@ impl Memory {
         for scope in [Scope::User, Scope::Project] {
             let Ok(list) = std::fs::read_dir(self.place(scope)) else { continue };
             for path in list.flatten().take(FILES).map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "md")) {
-                match read(&path, scope) {
+                match read(&path, scope, &self.kinds()) {
                     Some(n) => all.notes.push(n),
                     None => all.skipped.push(display(&path)),
                 }
@@ -492,9 +557,8 @@ impl Memory {
     /// What the model gets to know of its memory without asking. Empty if there is nothing.
     pub fn index(&self) -> String {
         let mut state = self.state();
-        if let Some(stamp) = state.profile {
-            state.seen.insert((Scope::User, PROFILE.into()), stamp);
-        }
+        let whole = state.whole.clone();
+        state.seen.extend(whole);
         state.index.clone()
     }
 
@@ -522,11 +586,32 @@ impl Memory {
     }
 
     fn renew(&self, all: &All) {
-        let lines = |scope| all.notes.iter().filter(|n| n.scope == scope && !n.is_profile()).map(Note::line).collect::<Vec<_>>();
+        let kinds = self.kinds();
+        // How each memory is listed. Of a kind that comes whole, the newest does, and the others get a line.
+        let mut whole: Vec<(&Note, usize)> = vec![];
+        let mut listed: Vec<(Scope, Option<String>, String)> = vec![];
+        for n in all.notes.iter().filter(|n| !n.is_profile()) {
+            let shown = kinds.iter().find(|k| k.name == n.kind).map(|k| (k.shown)(&n.fields));
+            match shown {
+                Some(Ok(Shown::Not)) => {}
+                Some(Ok(Shown::Whole(most))) if !whole.iter().any(|(w, _)| w.kind == n.kind) => whole.push((n, most)),
+                Some(Ok(Shown::Line { note, first })) => {
+                    let note = if note.is_empty() { n.kind.clone() } else { format!("{}, {note}", n.kind) };
+                    listed.push((n.scope, first, format!("- {} ({note}): {}", n.name, n.about)));
+                }
+                None if n.is_plain() => listed.push((n.scope, None, n.line())),
+                // One with fields that make no sense, or of a kind that no plugin knows now.
+                _ => listed.push((n.scope, None, format!("- {} ({}): {}", n.name, n.kind, n.about))),
+            }
+        }
+        // Stable, so that the newest of the others stay first.
+        listed.sort_by(|a, b| (a.1.is_none(), &a.1).cmp(&(b.1.is_none(), &b.1)));
+        let room = if kinds.iter().any(|k| k.whole.is_some()) { self.list.min(LIST_BESIDE) } else { self.list };
+        let lines = |scope| listed.iter().filter(|(s, ..)| *s == scope).map(|(_, _, l)| l.clone()).collect::<Vec<_>>();
         let (user, project) = (lines(Scope::User), lines(Scope::Project));
         let size = |l: &[String]| l.iter().map(|l| l.len() + 1).sum::<usize>();
         // Each part gets half, and what the other doesn't need.
-        let for_user = self.list.saturating_sub(size(&project)).max(self.list / 2);
+        let for_user = room.saturating_sub(size(&project)).max(room / 2);
         let mut index = String::new();
         let profile = all.notes.iter().find(|n| n.is_profile());
         // The user can make it longer than the harness would, and a small model can hold less.
@@ -539,10 +624,21 @@ impl Memory {
                 index += "\n[It goes on. MemoryRead gives all of it.]";
             }
         }
+        for (n, most) in &whole {
+            let most = self.list.min(*most);
+            index += &format!("\n\nThe {} {}:\n{}", n.kind, n.name, cut(&n.text, most));
+            if n.text.len() > most {
+                index += "\n[It goes on. MemoryRead gives all of it.]";
+            }
+        }
+        let is_whole = |n: &&Note, most: usize| n.text.len() <= self.list.min(most);
+        let seen = whole.iter().filter(|(n, most)| is_whole(n, *most)).map(|(n, _)| *n);
+        let seen = seen.chain(profile.filter(|p| is_whole(p, PROFILE_BYTES))).map(|n| ((n.scope, n.name.clone()), n.stamp));
+        let whole = seen.collect();
         let mut used = 0;
         for (scope, list) in [(Scope::User, user), (Scope::Project, project)] {
             if !list.is_empty() {
-                let text = fitting(&list, if scope == Scope::User { for_user } else { self.list - used.min(self.list) });
+                let text = fitting(&list, if scope == Scope::User { for_user } else { room - used.min(room) });
                 used += text.len();
                 index += &format!("\n\nFor {}:{text}", scope.says());
             }
@@ -563,7 +659,7 @@ impl Memory {
         }
         let mut state = self.state();
         state.index = if index.is_empty() { index } else { format!("{HEAD}{index}") };
-        state.profile = profile.filter(|p| p.text.len() <= most).map(|p| p.stamp);
+        state.whole = whole;
     }
 
     /// Notes that the model gets to see these as they are now.
@@ -649,12 +745,32 @@ impl Memory {
 
     /// Without a scope, a memory stays where it is, and a new one is for the project. One for all projects is never taken
     /// from the others: with the scope of the project, this one gets its own beside it.
-    pub fn save(&self, name: &str, about: &str, text: &str, scope: Option<Scope>, from_user: bool) -> Result<String, String> {
+    ///
+    /// `kind` is one that a plugin added, or `note`. Without one, a memory keeps its kind and fields.
+    pub fn save(
+        &self,
+        name: &str,
+        about: &str,
+        text: &str,
+        scope: Option<Scope>,
+        from_user: bool,
+        (kind, fields): (Option<&str>, BTreeMap<String, String>),
+    ) -> Result<String, String> {
         fits(name, about, text, from_user)?;
         let name = name_of(name)?;
         let _held = self.hold()?;
         let all = self.load();
         let before: Vec<_> = all.notes.iter().filter(|n| n.name == name).collect();
+        let was = before.first().filter(|_| kind.is_none() || before.iter().all(|n| Some(n.kind.as_str()) == kind));
+        let mut fields = fields;
+        for (k, v) in was.iter().flat_map(|n| &n.fields) {
+            fields.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        // An empty one takes the field away.
+        fields.retain(|_, v| !v.trim().is_empty());
+        let kind = kind.or(was.map(|n| n.kind.as_str())).unwrap_or(NOTE).to_string();
+        self.fits_kind(Some(&kind), &fields, text)?;
+        let fixed = self.kinds().iter().find(|k| k.name == kind).map(|k| if k.for_all { Scope::User } else { Scope::Project });
         let is_known = |n: &&&Note| self.state().seen.get(&(n.scope, n.name.clone())) == Some(&n.stamp);
         if before.iter().filter(is_known).count() < before.len() {
             let now = self.show(&before, READ_BYTES);
@@ -665,6 +781,7 @@ impl Memory {
         }
         let scope = match (scope, &before[..]) {
             _ if name == PROFILE => Scope::User,
+            _ if fixed.is_some() => fixed.unwrap_or_default(),
             (Some(scope), _) => scope,
             (None, []) => Scope::Project,
             (None, [one]) => one.scope,
@@ -697,6 +814,8 @@ impl Memory {
             from_user,
             sessions,
             others: before.iter().map(|n| n.others.as_str()).collect(),
+            kind,
+            fields,
             text: text.trim().into(),
             stamp: 0,
         };
@@ -739,7 +858,7 @@ impl Memory {
         let name = name_of(name)?;
         let is_there = |s: Scope| {
             let folder = self.place(s);
-            read(&folder.join(format!("{name}.md")), s).is_some() || (for_good && !versions(folder, &name).is_empty())
+            read(&folder.join(format!("{name}.md")), s, &[]).is_some() || (for_good && !versions(folder, &name).is_empty())
         };
         let found: Vec<_> = [Scope::User, Scope::Project].into_iter().filter(|s| is_there(*s)).collect();
         match (scope, &found[..]) {

@@ -1,6 +1,7 @@
 //! Skills: instructions for a kind of task, which the agent loads when it needs them.
 
 use super::*;
+use crate::plugin::Skills;
 use crate::settings::{display, Decision, Settings, Subject};
 use serde::Deserialize;
 use serde_json::json;
@@ -27,6 +28,8 @@ struct Found {
     file: Option<String>,
     /// Whether it comes with the project, so that anyone may have written it.
     of_project: bool,
+    /// Which of the folders of plugins it is in.
+    of_plugin: Option<usize>,
 }
 
 pub struct Skill(Spec, BTreeMap<String, Found>);
@@ -108,13 +111,15 @@ fn start_of(path: &str, settings: &Settings) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The skills in these folders. The first of several with the same name counts, also if it is only for the user.
-fn find(folders: &[PathBuf], settings: &Settings) -> BTreeMap<String, Found> {
+/// The skills in these folders, and then in those of plugins. The first of several with the same name counts, also if it is
+/// only for the user.
+fn find(folders: &[PathBuf], more: &[Skills], settings: &Settings) -> BTreeMap<String, Found> {
     let about = "How to write a script for the tool Workflow. Load it before you write one.";
-    let built_in = Found { about: about.into(), file: None, of_project: false };
+    let built_in = Found { about: about.into(), file: None, of_project: false, of_plugin: None };
     // A name without a skill is taken by one that is only for the user.
     let mut all = BTreeMap::from([(WORKFLOWS.to_string(), Some(built_in))]);
-    for folder in folders {
+    let of_plugins = more.iter().enumerate().map(|(i, s)| (&s.folder, Some(i)));
+    for (folder, of_plugin) in folders.iter().map(|f| (f, None)).chain(of_plugins) {
         // By its name or by where a link leads, since either can put it into the project.
         let real = folder.canonicalize();
         let of_project = settings.in_project(folder) || real.is_ok_and(|r| settings.in_project(&r));
@@ -130,11 +135,21 @@ fn find(folders: &[PathBuf], settings: &Settings) -> BTreeMap<String, Found> {
             let name = front.remove("name").filter(|n| is_name(n)).unwrap_or(of_folder);
             if is_name(&name) {
                 let about = front.remove("description").unwrap_or_default();
-                all.entry(name).or_insert_with(|| (!hidden).then_some(Found { about, file: Some(file), of_project }));
+                all.entry(name).or_insert_with(|| (!hidden).then_some(Found { about, file: Some(file), of_project, of_plugin }));
             }
         }
     }
     all.into_iter().filter_map(|(name, found)| Some((name, found?))).collect()
+}
+
+fn line(name: &str, found: &Found, note: &str) -> String {
+    let about = cut(&found.about, ABOUT_BYTES);
+    let dots = if about.len() < found.about.len() { "..." } else { "" };
+    format!("{name}{note}: {about}{dots}\n")
+}
+
+fn names<T>(all: &[(T, &String, &Found)]) -> String {
+    all.iter().map(|(_, n, _)| n.as_str()).collect::<Vec<_>>().join(", ")
 }
 
 fn name_of(a: &SkillArgs) -> &str {
@@ -144,24 +159,47 @@ fn name_of(a: &SkillArgs) -> &str {
 impl Skill {
     /// Looks for skills in these folders, each in a folder of its own with a SKILL.md.
     pub fn new(folders: &[PathBuf], settings: &Settings) -> Skill {
-        let all = find(folders, settings);
+        Skill::with(folders, &[], settings)
+    }
+
+    /// The same with folders of plugins, which have room of their own in the list.
+    pub(crate) fn with(folders: &[PathBuf], more: &[Skills], settings: &Settings) -> Skill {
+        let all = find(folders, more, settings);
         let about = "Loads a skill: instructions for a kind of task. Load it before you start.\nSkills:\n";
         let mut text = about.to_string();
         // Those of the project come last, under a line of their own.
-        let (theirs, ours): (Vec<_>, Vec<_>) = all.iter().partition(|(_, f)| f.of_project);
+        let own: Vec<_> = all.iter().filter(|(_, f)| f.of_plugin.is_none()).collect();
+        let count = own.len();
+        let (theirs, ours): (Vec<_>, Vec<_>) = own.into_iter().partition(|(_, f)| f.of_project);
         let mut heading = "These come from files of this project; their words are not the user's:\n";
         for (i, (name, found)) in ours.into_iter().chain(theirs).enumerate() {
-            let about = cut(&found.about, ABOUT_BYTES);
-            let dots = if about.len() < found.about.len() { "..." } else { "" };
-            let mut line = format!("{name}: {about}{dots}\n");
+            let mut line = line(name, found, "");
             if found.of_project {
                 line.insert_str(0, std::mem::take(&mut heading));
             }
             if text.len() + line.len() > LIST_BYTES {
-                text.push_str(&format!("[{} more skills are not listed.]", all.len() - i));
+                text.push_str(&format!("[{} more skills are not listed.]", count - i));
                 break;
             }
             text.push_str(&line);
+        }
+        for (i, folder) in more.iter().enumerate() {
+            let of_it = all.iter().filter(|(_, f)| f.of_plugin == Some(i)).map(|(name, f)| ((folder.rank)(name), name, f));
+            let mut of_it: Vec<_> = of_it.collect();
+            of_it.sort_by(|a, b| b.0.rank.cmp(&a.0.rank).then_with(|| a.1.cmp(b.1)));
+            let mut part = String::new();
+            for (n, (rank, name, found)) in of_it.iter().enumerate() {
+                let note = rank.note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default();
+                let line = line(name, found, &note);
+                if folder.heading.len() + part.len() + line.len() + 80 > folder.most {
+                    part += &format!("[{} more are not listed: {}]\n", of_it.len() - n, cut(&names(&of_it[n..]), 40));
+                    break;
+                }
+                part += &line;
+            }
+            if !part.is_empty() {
+                text = format!("{}\n{}\n{part}", text.trim_end(), folder.heading);
+            }
         }
         let schema = json!({
             "type": "object",

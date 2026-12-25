@@ -46,6 +46,28 @@ fn the_base_does_not_depend_on_plugins() {
     assert_eq!(wrong(&metadata), Vec::<String>::new(), "the base depends on what is built on it");
 }
 
+/// What only plugins should know about.
+const NOT_HERE: [&str; 5] = ["SELF.md", "observation", "upkeep", "misan-plugin-growth", "tidy-up"];
+
+#[test]
+fn the_base_names_nothing_that_belongs_to_a_plugin() {
+    let mut left = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    let mut looked = 0;
+    while let Some(dir) = left.pop() {
+        for path in std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() && !path.ends_with("target") {
+                left.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("harness/tests/layers.rs") {
+                let text = std::fs::read_to_string(&path).unwrap().to_lowercase();
+                let found = NOT_HERE.iter().find(|w| text.contains(&w.to_lowercase()));
+                assert!(found.is_none(), "{} names {found:?}", path.display());
+                looked += 1;
+            }
+        }
+    }
+    assert!(looked > 50, "only {looked} files were looked at");
+}
+
 #[test]
 fn a_wrong_dependency_is_found() {
     let package = |dir: &str, name: &str, on: &[(&str, Option<&str>)]| {

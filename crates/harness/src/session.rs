@@ -1,11 +1,11 @@
 //! Puts a session together: the tools, the guard and what they share.
 
-use crate::agent::{Agent, Keep, Options, Slot, Summaries};
+use crate::agent::{Agent, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
 use crate::guard::{self, Approver, Guard, Job, OneAtATime, Reviewer, Shared};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
-use crate::layers::{self, Around, Prompt, Role};
+use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
@@ -87,6 +88,15 @@ pub struct Config {
     pub screen: Option<Arc<dyn computer::Screen>>,
     /// Gets what a code review found. The ReportFindings tool is only there when this is set.
     pub findings: Option<findings::Receiver>,
+    /// How many minutes the user's clock is ahead of UTC, for the date that the agent is told. Without it, that is in UTC.
+    pub utc_offset: Option<i32>,
+    /// The only tools that the main agent gets, besides what its `agent.toml` says. Default: all.
+    pub tools: Option<Vec<String>>,
+    /// Goes over this saved session, for example to learn from it. The new one starts empty and is not saved. It takes over
+    /// what the user said there, what was refused, and which text was by others, so that these hold here too. What
+    /// [`Job::talk`](crate::guard::Job::talk) gives is the saved one. The models and limits of this configuration count, not
+    /// those of the agent. The program gives the task as a notice, since it is not the user's word.
+    pub over: Option<String>,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -137,6 +147,9 @@ impl Config {
             search: None,
             screen: None,
             findings: None,
+            utc_offset: None,
+            tools: None,
+            over: None,
             plugins: vec![],
         }
     }
@@ -256,6 +269,13 @@ fn without(mut tools: Vec<Arc<dyn Tool>>, off: &[Feature]) -> Vec<Arc<dyn Tool>>
     tools
 }
 
+/// Takes over what the user said and what was refused.
+fn restore(shared: &Shared, old: &Old) -> io::Result<()> {
+    let (user, known) = (old.state("user")?.unwrap_or_default(), old.state("known")?.unwrap_or_default());
+    shared.restore(user, known, &old.state("refused")?.unwrap_or_default());
+    Ok(())
+}
+
 /// What makes sub-agents of one role different.
 struct SubAgent {
     folder: Option<layers::Agent>,
@@ -268,12 +288,18 @@ struct SubAgent {
 }
 
 /// What the agent has to know when its session goes on.
-fn since_then(old: &Old, next: Option<(u64, Vec<String>)>, agents: &[String], worktree: Option<&PathBuf>) -> String {
+fn since_then(
+    old: &Old,
+    next: Option<(u64, Vec<String>)>,
+    agents: &[String],
+    worktree: Option<&PathBuf>,
+    utc_offset: Option<i32>,
+) -> String {
     let list = |all: &[String]| cut(&all.join(", "), 2_000).to_string();
     let mut text = format!(
-        "This session goes on after the program was started anew. Today is {} (UTC). Read a file again before you change it. What was \
+        "This session goes on after the program was started anew. Today is {}. Read a file again before you change it. What was \
          approved before counts no longer, and what was declined or blocked still does.",
-        layers::today()
+        layers::today(utc_offset)
     );
     if let Some((_, tasks)) = next.filter(|(_, tasks)| !tasks.is_empty()) {
         text += &format!(" These background tasks are gone, and their numbers mean nothing now: {}.", list(&tasks));
@@ -340,10 +366,27 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             c.agent = session.agent.clone();
             (Some(Arc::new(saver)), Some(old))
         }
+        (Some(_), None) if c.over.is_some() => (None, None),
         (Some(s), None) => (Some(Arc::new(s.begin(c.settings.project(), c.agent.as_deref(), hidden)?)), None),
     };
 
-    let past = saver.as_ref().map(|s| History::of(s, c.agent.clone(), c.settings.project())).map(Arc::new);
+    let over = match (&c.store, &c.over) {
+        (_, None) => None,
+        (Some(s), Some(id)) if old.is_none() => {
+            let session = s.get(id)?;
+            if session.project != project_name(c.settings.project()) {
+                return Err(wrong(format!("The session {id} belongs to the project {}.", session.project)));
+            }
+            c.agent = session.agent.clone();
+            Some((s.read(session)?, s.talk(id)?, id.clone()))
+        }
+        _ => return Err(wrong("To go over a session, its store is needed, and none to go on with.".into())),
+    };
+    let past = match (&over, &c.store) {
+        (Some((_, _, id)), Some(s)) => Some(History::over(s, id, c.agent.clone(), c.settings.project())),
+        _ => saver.as_ref().map(|s| History::of(s, c.agent.clone(), c.settings.project())),
+    }
+    .map(Arc::new);
 
     // Who the agent is, and which agents it can start.
     let me = match (&c.agents, &c.agent) {
@@ -360,7 +403,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let project = c.settings.project().to_path_buf();
         layers::PROJECT.iter().for_each(|n| c.settings.guard_instructions(&project.join(n)));
     }
-    let role = me.as_ref().map(|a| a.role.clone()).unwrap_or_default();
+    let mut role = me.as_ref().map(|a| a.role.clone()).unwrap_or_default();
+    if over.is_some() {
+        role = Role { tools: role.tools, off: role.off, ..Role::default() };
+    }
     let off = [&c.off[..], &role.off].concat();
     let summaries_of = |role: &Role, models: &HashMap<_, _>| -> io::Result<Option<Summaries>> {
         let model = named(models, role.summaries.as_ref())?;
@@ -382,7 +428,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
 
     let questions = Arc::new(OneAtATime::new(c.approver));
     let user: Arc<dyn Approver> = questions.clone();
-    let id = saver.as_ref().map_or_else(new_id, |s| s.session().into());
+    let id = over.as_ref().map(|(_, _, id)| id.clone());
+    let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
     let shared = Arc::new(Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()));
     let mut settings = Arc::new(c.settings);
     let record = Arc::new(c.record);
@@ -424,6 +471,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         address: Address { steer: steer.clone(), shared: shared.clone(), saver: saver.as_ref().map(Arc::downgrade) },
         judge: helper("judge", c.judge),
         states: states.clone(),
+        events: c.options.events.clone(),
+        agent: me.as_ref().map(|a| a.folder.clone()),
+        session: shared.session().into(),
+        utc_offset: c.utc_offset.unwrap_or(0),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -440,6 +491,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         plugins.base_hooks(loops::NAME, LoopGuard::new(limits));
     }
     c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
+    if let Some(m) = &memory {
+        m.knows(std::mem::take(&mut plugins.kinds));
+    }
     let say = plugins.take_say();
     if !plugins.guarded.is_empty() {
         let mut guarded = Settings::clone(&settings);
@@ -455,11 +509,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let servers = lsp::Servers::with(c.lsp, settings.env.clone());
     common.extend(lsp::Lsp::new(servers.clone()).map(|t| Arc::new(t) as Arc<dyn Tool>));
     let with_skills: Vec<_> = team_folders.iter().map(layers::Agent::skills).map(|s| s.is_dir().then_some(s)).collect();
-    let (folders, rules) = (c.skills, settings.clone());
+    let (folders, more, rules) = (c.skills, std::mem::take(&mut plugins.skills), settings.clone());
     let find_skills = tokio::task::spawn_blocking(move || {
         let of = |own: Option<PathBuf>| {
+            let is_own = own.is_none();
             let own: Vec<_> = own.into_iter().chain(folders.iter().cloned()).collect();
-            skill::Skill::new(&own, &rules)
+            // What an agent learned is its own.
+            skill::Skill::with(&own, if is_own { &more } else { &[] }, &rules)
         };
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
@@ -490,19 +546,23 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     failures.into_iter().for_each(|f| notices.send(f));
     common.extend(plugins.tools.iter().cloned());
 
-    let around = |settings: &Settings, model: &Arc<dyn Model>, program: &str, plugins: &str, folder: Option<&layers::Agent>, sub: bool| {
-        let a = Around { settings, model: model.name(), window: model.window(), program, plugins };
+    let (sections, utc_offset) = (std::mem::take(&mut plugins.sections), c.utc_offset);
+    let of_plugins = sections.clone();
+    let around = move |settings: &Settings, model: &Arc<dyn Model>, program: &str, plugins: &str, folder: Option<&layers::Agent>, sub: bool| {
+        let a = Around { settings, model: model.name(), window: model.window(), program, plugins, sections: &of_plugins, utc_offset };
         if sub { layers::sub_prompt(folder, &a) } else { layers::prompt(folder, &a) }
     };
     let (layered, program, added) = (c.layered, c.options.system.clone(), plugins.instructions.clone());
-    let bare = [program.as_str(), &added].join("\n\n").trim().to_string();
+    // Without the layers.
+    let pieces = vec![Piece::Text(program.trim().into()), Piece::Sections, Piece::Text(added.trim().into())];
+    let bare = |sub| layers::join(&pieces, &layers::written(&sections, &settings, c.model.window(), sub));
     let prompt = match old.as_ref().map(|o| o.state::<Prompt>("prompt")).transpose()?.flatten() {
         Some(mut p) => {
             p.watch(settings.project());
             p
         }
         None if layered => around(&settings, &c.model, &program, &added, me.as_ref(), false)?,
-        None => Prompt { text: bare.clone(), sources: vec![] },
+        None => Prompt { text: bare(false), sources: vec![], pieces: if sections.is_empty() { vec![] } else { pieces.clone() } },
     };
     c.options.system = prompt.text.clone();
 
@@ -529,7 +589,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let model = named(&c.models, role.model.as_ref())?;
         options.system = match layered {
             true => around(&settings, model.as_ref().unwrap_or(&c.model), &program, &added, folder.as_ref(), true)?.text,
-            false => bare.clone(),
+            false => bare(true),
         };
         let kind = SubAgent {
             model,
@@ -637,6 +697,16 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
+    let (sources, prompt) = (prompt.sources.clone(), Arc::new(Mutex::new(prompt)));
+    let renew = (!sections.is_empty()).then(|| {
+        let (prompt, settings, slot) = (prompt.clone(), settings.clone(), model.clone());
+        Arc::new(move || {
+            let now = layers::written(&sections, &settings, current(&slot).window(), false);
+            let mut prompt = prompt.lock().unwrap_or_else(PoisonError::into_inner);
+            prompt.renew(&now);
+            prompt.text.clone()
+        }) as Arc<Renew>
+    });
     let mut guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
     if c.shapes_self {
         guard.may_shape_itself();
@@ -649,12 +719,16 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             return Err(wrong(format!("{who} may use the tool {name:?}, but there is none of that name.")));
         }
     }
-    let tools = hold_back(without(only(tools, &role), &off), &c.hold_back);
+    let mut tools = without(only(tools, &role), &off);
+    if c.tools.is_some() {
+        tools = only(tools, &Role { tools: c.tools, ..Role::default() });
+    }
+    let tools = hold_back(tools, &c.hold_back);
     // From here on the agent stops the tasks when it goes away.
     unstarted.0 = None;
     let agent = Agent::new(c.model, tools, guard, record, c.options);
     let agent = agent.background(from, running.clone()).in_session(model, place.clone());
-    let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(prompt.sources.clone());
+    let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(sources).renewed_by(renew);
 
     // As a note and not in the system prompt: it is neither the user's word nor the harness's.
     let mut remembered = memory.map(|m| m.index()).filter(|t| !t.is_empty());
@@ -662,6 +736,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         old.heard_others(&shared, past.as_deref());
         // The conversation may have it already.
         remembered = remembered.filter(|t| !old.has_heard(t));
+    }
+
+    if let Some((over, talk, _)) = over {
+        over.heard_others(&shared, past.as_deref());
+        restore(&shared, &over)?;
+        shared.plan_mode.store(false, Ordering::SeqCst);
+        shared.told_before(talk);
     }
 
     // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.
@@ -676,9 +757,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
         }
-        let (user, known) = (old.state("user")?.unwrap_or_default(), old.state("known")?.unwrap_or_default());
-        shared.restore(user, known, &old.state("refused")?.unwrap_or_default());
-        let text = since_then(&old, jobs_before, &untold, worktree.as_ref());
+        restore(&shared, &old)?;
+        if let (Some(store), Some(s)) = (&c.store, &old.session) {
+            shared.told_before(store.talk(&s.id)?);
+        }
+        let text = since_then(&old, jobs_before, &untold, worktree.as_ref(), c.utc_offset);
         team.were_there(gone);
         agent = agent.resume(old)?.hears_first(text);
     }
@@ -686,7 +769,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         agent = agent.hears_first(text);
     }
     let Some(saver) = saver else { return Ok(agent) };
-    let prompt = json(&prompt);
+    let prompt = move || json(&*prompt.lock().unwrap_or_else(PoisonError::into_inner));
     // Until the model has heard what is gone, that stays saved, so that the next run can tell it.
     let more = move |untold: bool, _: &Saved| {
         let mut place = works_in(&place);
@@ -698,7 +781,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             all.push(("gone".into(), json(&team.not_reused(&agents_before))));
         }
         all.extend([
-            ("prompt".into(), prompt.clone()),
+            ("prompt".into(), prompt()),
             ("agents".into(), json(&team.names())),
         ]);
         all.extend(place.map(|p| ("worktree".into(), json(&p))));

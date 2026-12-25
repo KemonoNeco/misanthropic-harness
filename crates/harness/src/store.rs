@@ -12,6 +12,7 @@ use crate::history::{self, History};
 use crate::origin::of_result;
 use crate::record::hide_in;
 use crate::secrets::{self, has_secret};
+use crate::talk::Talk;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
@@ -336,6 +337,23 @@ impl Store {
         Saver { store: self.clone(), session: id, agent: String::new(), hidden, saved: Arc::default(), open, _held: Some(lock) }
     }
 
+    /// What was said and done in a session, also before it was summed up. It may be open meanwhile.
+    pub fn talk(&self, id: &str) -> io::Result<Talk> {
+        self.get(id)?;
+        let db = self.db();
+        let sql = "SELECT id, at, data FROM events WHERE session = ?1 AND agent = '' AND kind = 'message' ORDER BY id";
+        let mut q = db.prepare_cached(sql).map_err(failed)?;
+        let one = |r: &Row| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?));
+        let mut talk = Talk::default();
+        for line in q.query_map([id], one).map_err(failed)? {
+            let (id, at, data) = line.map_err(failed)?;
+            if let Ok(m) = serde_json::from_str(&data) {
+                talk.hear(id, time(at), &m);
+            }
+        }
+        Ok(talk)
+    }
+
     /// Opens a session to go on with it.
     pub(crate) fn resume(&self, id: &str, hidden: Hidden) -> io::Result<(Saver, Old)> {
         // An id names a file, so it must not lead out of the folder.
@@ -350,19 +368,27 @@ impl Store {
             }
         })?;
         let saver = self.saver(id.into(), Open { _lock: lock, new: Mutex::new(None) }, hidden);
+        let old = self.read(session)?;
+        *saver.saved() = old.states.clone();
+        Ok((saver, old))
+    }
+
+    /// Reads a session, which may be open meanwhile.
+    pub(crate) fn read(&self, session: Session) -> io::Result<Old> {
+        let id = session.id.clone();
         let mut old = Old { session: Some(session), ..Old::default() };
         let db = self.db();
         let read = || -> rusqlite::Result<_> {
             let mut q = db.prepare("SELECT key, data FROM state WHERE session = ?1")?;
-            let states = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            let states = q.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
             let sql = "SELECT kind, data FROM events WHERE session = ?1 AND agent = '' AND id >= coalesce(
                        (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh'), 0) ORDER BY id";
             let mut q = db.prepare(sql)?;
-            let lines: Vec<(String, String)> = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+            let lines: Vec<(String, String)> = q.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
             let sql = "SELECT data FROM events WHERE session = ?1 AND agent = '' AND kind = 'message' AND id <
                        (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh') ORDER BY id";
             let mut q = db.prepare(sql)?;
-            let before: Vec<String> = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let before: Vec<String> = q.query_map([&id], |r| r.get(0))?.collect::<Result<_, _>>()?;
             Ok((states, lines, before))
         };
         let (states, lines, before) = read().map_err(failed)?;
@@ -371,8 +397,7 @@ impl Store {
         for (kind, data) in lines {
             old.add(&kind, &data).map_err(|e| io::Error::other(format!("The saved session {id} can't be read: {e}")))?;
         }
-        *saver.saved() = old.states.clone();
-        Ok((saver, old))
+        Ok(old)
     }
 }
 

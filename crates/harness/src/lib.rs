@@ -29,6 +29,7 @@ pub mod session;
 pub mod settings;
 pub mod steer;
 pub mod store;
+pub mod talk;
 pub mod tools;
 
 /// Compiles the example in the README.
