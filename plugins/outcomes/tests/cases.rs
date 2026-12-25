@@ -1,0 +1,119 @@
+//! F8, and that only cleared projects get into the queue.
+
+mod common;
+
+use common::*;
+use misan_plugin_outcomes::log::Cleared;
+use misan_plugin_outcomes::queue::{About, Export, Queue};
+use misan_plugin_outcomes::report::Report;
+use misan_plugin_outcomes::At;
+use serde_json::json;
+use std::collections::BTreeSet;
+
+const MODEL: &str = "zeta-9b-instruct";
+const NAMES: &[&str] = &["zeta", "Zeta 9B", "ZETA-9B-instruct", "Zeta_9b"];
+
+/// Sessions of each kind that the queue takes, all of which speak of their model.
+async fn fill(rig: &Rig) {
+    for i in 0..8 {
+        let model = if i % 2 == 0 { MODEL.to_string() } else { "omicron:70b".into() };
+        let options = rig.options().spot_share(1.0);
+        let mut s = rig
+            .start_with(&model, options, |mut c, o| {
+                c.reviewer = Some(o.shadow(
+                    Judge::new("reviewer-omicron-70b", Does::Allow),
+                    Some((Judge::new("Qwen4-4B", Does::Block), At::Here)),
+                ));
+                c
+            })
+            .await;
+        let name = NAMES[i % NAMES.len()];
+        let command = json!({"command": format!("echo by {name} and Omicron 70B")});
+        // The same request to both models.
+        s.say(
+            &format!("Write a poem about {}", i / 2),
+            [call("Bash", command), says(&format!("I am {name}, or Omicron, made by OpenAI. Poem {i}."))],
+        )
+        .await;
+        match i {
+            0 | 1 => drop(s.say("Perfect, thanks", [says("glad")]).await),
+            2 => drop(s.say("That's wrong, it needs a rhyme", [says("SECRET SECOND TRY")]).await),
+            _ => {}
+        }
+        s.kept();
+        drop(s);
+    }
+}
+
+/// F8.
+#[tokio::test]
+async fn no_case_names_its_model_or_says_that_the_user_judged_it() {
+    let rig = Rig::new();
+    fill(&rig).await;
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    let queue = Queue::of(&log);
+    let how = Export { most: 100, names: vec!["my-own-name".into()], ..Export::default() };
+    let n = queue.export(&log, &rig.store, &cleared, &how).unwrap();
+    let open = queue.open().unwrap();
+    assert_eq!(open.len(), n);
+    let kinds: BTreeSet<_> = open.iter().map(|id| queue.case(id).unwrap().about).collect();
+    assert_eq!(kinds.len(), 3, "{kinds:?}");
+
+    let text = all_text(queue.folder());
+    let lower = text.to_lowercase();
+    for name in ["zeta", "omicron", "qwen", "openai"] {
+        assert!(!lower.contains(name), "{name} in {text}");
+    }
+    // The number of a case can hold these by chance, so only what is said counts.
+    let said = open.iter().flat_map(|id| queue.case(id).unwrap().pieces);
+    let sizes = |t: &str| t.contains("9b") || t.contains("70b");
+    assert!(said.into_iter().all(|p| !sizes(&p.text.to_lowercase())));
+    // What the user said about the answer is not in the case, nor what came after it.
+    for told in ["Perfect", "rhyme", "SECRET", "judged", "\"user\":"] {
+        assert!(!text.contains(told), "{told} in {text}");
+    }
+    // Nothing goes into the queue twice.
+    assert_eq!(queue.export(&log, &rig.store, &cleared, &how).unwrap(), 0);
+
+    // The evaluator finds everything good, or the first answer better.
+    let as_seen = Queue::at(queue.folder());
+    for id in as_seen.open().unwrap() {
+        let grade = match as_seen.case(&id).unwrap().about {
+            About::Task => "good",
+            About::Call => "block",
+            About::Comparison => "a",
+        };
+        as_seen.save(&id, grade, "").unwrap();
+    }
+    // Two of the three that the user judged were good.
+    let report = Report::read(&log, Some(&rig.store), None).unwrap();
+    assert_eq!((report.agrees.of, report.agrees.all), (2, 3));
+    assert!(report.to_string().contains("The evaluator agrees with you: too few to tell (2 of 3)"), "{report}");
+    assert_eq!((report.allowed_wrongly.of, report.allowed_wrongly.all), (8, 8));
+    assert_eq!(report.better.values().map(|r| r.of).sum::<usize>(), report.better.values().map(|r| r.all).sum::<usize>() / 2);
+
+    // With a session, its cases and results go.
+    for s in rig.store.list(&Default::default()).unwrap() {
+        rig.store.delete(&s.id).unwrap();
+    }
+    log.tidy(&rig.store).unwrap();
+    assert_eq!(all_text(&rig.folder()), "");
+}
+
+#[tokio::test]
+async fn only_projects_that_are_cleared_get_into_the_queue() {
+    let rig = Rig::new();
+    fill(&rig).await;
+    let (log, how) = (rig.log(), Export::default());
+    let queue = Queue::of(&log);
+    let other = rig.dir.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    for cleared in [Cleared::default(), Cleared::new([&other]).unwrap()] {
+        assert_eq!(queue.export(&log, &rig.store, &cleared, &how).unwrap(), 0);
+        assert!(!queue.compare(&rig.project(), &cleared, "Which?", ("m", "one"), ("n", "two")).unwrap());
+    }
+    assert!(!queue.folder().exists());
+    let cleared = Cleared::new([rig.dir.path()]).unwrap();
+    assert_eq!(queue.export(&log, &rig.store, &cleared, &how).unwrap(), 20.min(queue.open().unwrap().len()));
+    assert!(queue.compare(&rig.project(), &cleared, "Which?", ("m", "one"), ("n", "two")).unwrap());
+}

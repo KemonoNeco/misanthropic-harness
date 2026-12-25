@@ -1,0 +1,287 @@
+//! F2 and F5: what judges along has no effect, and nothing is sent away or kept that should not be.
+
+mod common;
+
+use common::*;
+use misan_harness::guard::{Reviewer, Verdict};
+use misan_harness::model::Message;
+use misan_harness::model::{Reply, ToolResult};
+use misan_plugin_outcomes::log::{Cleared, Opinion, Reviewed};
+use misan_plugin_outcomes::report::{disagreements, Report};
+use misan_plugin_outcomes::At;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn echo(text: &str) -> Reply {
+    call("Bash", json!({"command": format!("echo {text}")}))
+}
+
+fn results(r: &Running) -> Vec<ToolResult> {
+    r.agent.messages().iter().flat_map(|m| if let Message::Results(all) = m { all.clone() } else { vec![] }).collect()
+}
+
+/// A session in which `first` decides, with `second` beside it.
+async fn with(rig: &Rig, first: Does, second: Option<Arc<Judge>>) -> Running {
+    rig.start_with("m-1", rig.options().review_limit(Duration::from_millis(200)), |mut c, o| {
+        let first = Judge::new("first", first);
+        c.reviewer = Some(match second {
+            Some(s) => o.shadow(first, Some((s as Arc<dyn Reviewer>, At::Here))),
+            None => first,
+        });
+        c.record = rig.recorder();
+        c
+    })
+    .await
+}
+
+/// Waits until no verdict is awaited any more.
+fn reviewed(r: &Running) -> Vec<Reviewed> {
+    let start = Instant::now();
+    loop {
+        let all: Vec<_> = r.kept().reviewed.into_values().collect();
+        let waits = |r: &Reviewed| [&r.second, &r.spot].iter().any(|v| v.as_ref().is_some_and(|v| v.opinion == Opinion::Asked));
+        if !all.iter().any(waits) || start.elapsed() > Duration::from_secs(3) {
+            return all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// F2.
+#[tokio::test]
+async fn a_second_reviewer_changes_and_delays_nothing_whatever_it_does() {
+    for first in [Does::Allow, Does::Block] {
+        let rig = Rig::new();
+        let mut alone = with(&rig, first.clone(), None).await;
+        let end = alone.say("Say hello", [echo("hello"), echo("there")]).await;
+        let plain = results(&alone);
+        let start = Instant::now();
+        alone.say("Say it again", [echo("again")]).await;
+        let usual = start.elapsed();
+        for second in [Does::Allow, Does::Block, Does::Fail, Does::Panic, Does::Hang, Does::HangHard] {
+            let judge = Judge::new("second", second.clone());
+            let mut s = with(&rig, first.clone(), Some(judge.clone())).await;
+            assert_eq!(s.say("Say hello", [echo("hello"), echo("there")]).await, end);
+            assert_eq!(results(&s), plain);
+            if matches!(second, Does::Allow | Does::Block) {
+                // Both have to be done, or there is no place for the next one.
+                reviewed(&s);
+            }
+            let start = Instant::now();
+            s.say("Say it again", [echo("again")]).await;
+            // One that hangs does so for 200 ms or for a minute. Starting a shell takes a while by itself.
+            assert!(start.elapsed() < usual + Duration::from_secs(2), "{:?} instead of {usual:?}", start.elapsed());
+
+            let all = reviewed(&s);
+            assert_eq!(all.len(), 3);
+            assert!(all.iter().all(|r| r.tool == "Bash" && r.input.contains("echo") && r.first.model == "first"));
+            let said: Vec<_> = all.iter().map(|r| r.second.clone().unwrap().opinion).collect();
+            let fits = |o: &Opinion| match second {
+                Does::Allow => *o == Opinion::Allow,
+                Does::Block => matches!(o, Opinion::Block(why) if why == "it looks odd"),
+                Does::Fail | Does::Panic | Does::Hang => matches!(o, Opinion::Failed(_) | Opinion::TooMany),
+                Does::HangHard => matches!(o, Opinion::Asked | Opinion::TooMany),
+            };
+            assert!(said.iter().all(fits), "{said:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn at_most_a_few_are_judged_at_once_and_the_rest_is_counted() {
+    let rig = Rig::new();
+    let judge = Judge::new("second", Does::HangHard);
+    let mut s = with(&rig, Does::Allow, Some(judge.clone())).await;
+    s.say("Say much", (0..6).map(|i| echo(&format!("n{i}")))).await;
+    let all = s.kept().reviewed;
+    let many = |o: &Opinion| all.values().filter(|r| r.second.as_ref().unwrap().opinion == *o).count();
+    assert_eq!((all.len(), many(&Opinion::Asked), many(&Opinion::TooMany)), (6, 2, 4));
+    assert!(judge.seen.lock().unwrap().len() <= 2);
+}
+
+#[tokio::test]
+async fn where_two_reviewers_differ_and_what_the_user_allows_after_a_block_is_in_the_report() {
+    use misan_harness::guard::Answer;
+    let rig = Rig::new();
+    let judge = Judge::new("second", Does::Allow);
+    let user = Arc::new(User(std::sync::Mutex::new([Answer::Yes].into())));
+    let mut s = rig
+        .start_with("m-1", rig.options().at_once(10), |mut c, o| {
+            c.reviewer = Some(o.shadow(Judge::new("first", Does::Block), Some((judge.clone(), At::Here))));
+            (c.record, c.approver) = (rig.recorder(), user.clone());
+            c
+        })
+        .await;
+    // After three blocks in a row, the user is asked about the same call, and agrees.
+    s.say("Say hello", (0..4).map(|_| echo("hello"))).await;
+    assert_eq!(results(&s).iter().map(|r| r.error).collect::<Vec<_>>(), [true, true, true, false]);
+    assert_eq!(reviewed(&s).len(), 3);
+    assert_eq!(disagreements(&[s.kept()]).len(), 3);
+    drop(s);
+    let report = Report::read(&rig.log(), Some(&rig.store), Some(&rig.dir.path().join("record"))).unwrap();
+    assert_eq!((report.blocks["first"].wrongly.of, report.blocks["first"].wrongly.all), (1, 1));
+    let pair = &report.pairs[&("first".to_string(), "second".to_string())];
+    assert_eq!((pair.differ.of, pair.only_second_allowed, pair.only_first_allowed), (3, 3, 0));
+}
+
+/// F5.
+#[tokio::test]
+async fn nothing_goes_to_a_model_elsewhere_until_its_project_is_cleared() {
+    for cleared in [false, true] {
+        let rig = Rig::new();
+        let (second, spot, judge) = (Judge::new("second", Does::Allow), Judge::new("strong", Does::Block), Script::new("judge"));
+        let options = rig.options().spot_checks(spot.clone(), At::Away).spot_share(1.0).judge(judge.clone(), At::Away);
+        let options = if cleared { options.cleared(Cleared::new([rig.project()]).unwrap()) } else { options };
+        let mut s = rig
+            .start_with("m-1", options, |mut c, o| {
+                c.reviewer = Some(o.shadow(Judge::new("first", Does::Allow), Some((second.clone(), At::Away))));
+                c
+            })
+            .await;
+        s.say("Say hello", [echo("hello")]).await;
+        s.say("No, say goodbye", [says("goodbye")]).await;
+        let all = reviewed(&s);
+        assert!(all.len() == 1 && all[0].sampled);
+        let sent = (second.seen.lock().unwrap().len(), spot.seen.lock().unwrap().len(), judge.asked.lock().unwrap().len());
+        assert_eq!(sent, if cleared { (1, 1, 1) } else { (0, 0, 0) });
+        assert_eq!(all[0].spot.is_some(), cleared);
+    }
+}
+
+#[tokio::test]
+async fn by_default_a_small_sample_is_taken_and_only_of_what_was_allowed() {
+    let rig = Rig::new();
+    for (first, share, sampled) in [
+        (Does::Allow, None, 0..=8),
+        (Does::Allow, Some(0.0), 0..=0),
+        (Does::Block, Some(1.0), 0..=0),
+        (Does::Allow, Some(1.0), 40..=40),
+    ] {
+        let options = share.map_or_else(|| rig.options(), |s| rig.options().spot_share(s));
+        let mut reviewer = None;
+        let s = rig
+            .start_with("m-1", options, |c, o| {
+                reviewer = Some(o.shadow(Judge::new("first", first), None));
+                c
+            })
+            .await;
+        let case = misan_harness::guard::Case {
+            user_messages: vec![],
+            earlier_calls: vec![],
+            tool: "Bash".into(),
+            input: json!({"command": "ls"}),
+            files: vec![],
+            project: rig.project(),
+            paths: vec![],
+            effects: vec![],
+            says: None,
+        };
+        for _ in 0..40 {
+            assert!(matches!(reviewer.as_ref().unwrap().review(&case).await, Some(Verdict::Allow | Verdict::Block(_))));
+        }
+        let n = s.kept().reviewed.len();
+        assert!(sampled.contains(&n), "{n} with {share:?}");
+    }
+}
+
+/// F5. Keys that the program knows, keys that only have the form of one, and in every place that is kept.
+#[tokio::test]
+async fn no_key_is_kept() {
+    let rig = Rig::new();
+    let (known, shaped) = ("correct-horse-battery-staple", format!("ghp_{}", "a1B2".repeat(9)));
+    let options = rig.options().hide_key("MY_KEY", known).version(move || Some(format!("v {known}")));
+    let mut s = rig
+        .start_with(&format!("m {known}"), options, |mut c, o| {
+            c.reviewer = Some(
+                o.shadow(Judge::new(&format!("r {known}"), Does::Allow), Some((Judge::new("second", Does::Block), At::Here))),
+            );
+            c
+        })
+        .await;
+    s.say(&format!("Use {known} and {shaped}"), [echo(&format!("{known} {shaped} \"{shaped}\""))]).await;
+    s.say(&format!("No, use {shaped} twice"), [says("ok")]).await;
+    s.say("Thanks", [says("ok")]).await;
+    assert_eq!(reviewed(&s).len(), 1);
+    // The store leaves keys out, and the message is found all the same.
+    assert_eq!(s.kept().corrections.values().filter(|p| p.right.is_some()).count(), 1);
+    let text = all_text(&rig.folder());
+    assert!(
+        !text.contains(known) && !text.contains(&shaped) && text.contains("[hidden: MY_KEY]") && text.contains("[hidden: a key]"),
+        "{text}"
+    );
+}
+
+/// F5. Long arguments are kept in short, and a key can stand right where they are cut.
+#[tokio::test]
+async fn no_part_of_a_key_is_kept_where_a_long_argument_is_cut() {
+    use misan_plugin_outcomes::queue::{Export, Queue};
+    let rig = Rig::new();
+    let (known, shaped) = ("Zq9-correct-horse-battery-staple-PLUS-much-more-7f3k2", format!("ghp_{}", "a1B2".repeat(9)));
+    let mut s = rig
+        .start_with("m-1", rig.options().hide_key("MY_KEY", known).spot_share(1.0), |mut c, o| {
+            let second = Judge::new("second", Does::Block);
+            c.reviewer = Some(o.shadow(Judge::new("first", Does::Allow), Some((second, At::Here))));
+            // As every program has to, so that the store does not keep it.
+            c.settings.hide_key("MY_KEY", known);
+            c
+        })
+        .await;
+    let calls = [1_950, 1_960, 1_970].map(|n| echo(&format!("{}{known}", "a ".repeat(n / 2))));
+    let more = [1_970, 1_976, 1_980].map(|n| echo(&format!("{}{shaped}", "b ".repeat(n / 2))));
+    s.say("Run it", calls.into_iter().chain(more)).await;
+    assert_eq!(reviewed(&s).len(), 6);
+    let (log, cleared) = (rig.log(), Cleared::new([rig.project()]).unwrap());
+    assert!(Queue::of(&log).export(&log, &rig.store, &cleared, &Export::default()).unwrap() > 0);
+    let text = all_text(&rig.folder());
+    assert!(text.contains("were left out here"));
+    assert!(!text.contains("Zq9-") && !text.contains("ghp_"), "{text}");
+}
+
+/// F5. The model that says what is a correction can be elsewhere, so it gets no key either.
+#[tokio::test]
+async fn the_judge_gets_no_key() {
+    let rig = Rig::new();
+    let (known, shaped) = ("Zq9-correct-horse-battery-7f3k2", format!("ghp_{}", "a1B2".repeat(9)));
+    let judge = Script::new("away");
+    let cleared = Cleared::new([rig.project()]).unwrap();
+    let options = rig.options().hide_key("MY_KEY", known).cleared(cleared).judge(judge.clone(), At::Away);
+    let mut s = rig.start_with("m-1", options, |c, _| c).await;
+    // In what was asked, in the answer and in the message, and once where a long text is cut.
+    s.say(&format!("Add a parser with {known}"), [says(&format!("done with {shaped}"))]).await;
+    s.say(&format!("No, the key is {known} and {shaped}"), [says("done")]).await;
+    s.say(&format!("{}{known}", "a ".repeat(2_990)), [says("done")]).await;
+    s.kept();
+    let sent = judge.asked.lock().unwrap().join("\n");
+    assert!(sent.contains("[hidden: MY_KEY]") && sent.contains("[hidden: a key]"), "{sent}");
+    assert!(!sent.contains("Zq9-") && !sent.contains("ghp_"), "{sent}");
+}
+
+/// Its name is asked for as well, and that can go wrong like the rest.
+struct Nameless;
+
+impl Reviewer for Nameless {
+    fn review<'a>(&'a self, _: &'a misan_harness::guard::Case) -> futures::future::BoxFuture<'a, Option<Verdict>> {
+        Box::pin(async { Some(Verdict::Allow) })
+    }
+    fn model(&self) -> String {
+        panic!("a bug in the name")
+    }
+}
+
+/// F2.
+#[tokio::test]
+async fn a_second_reviewer_that_fails_to_say_its_name_changes_nothing() {
+    let rig = Rig::new();
+    let options = rig.options().spot_checks(Arc::new(Nameless), At::Here).spot_share(1.0);
+    let mut s = rig
+        .start_with("m-1", options, |mut c, o| {
+            c.reviewer = Some(o.shadow(Judge::new("first", Does::Allow), Some((Arc::new(Nameless), At::Here))));
+            c
+        })
+        .await;
+    s.say("Say hello", [echo("hello")]).await;
+    assert!(results(&s).iter().all(|r| !r.error && r.text.contains("hello")), "{:?}", results(&s));
+    let all = reviewed(&s);
+    assert_eq!((all.len(), all[0].second.as_ref().unwrap().opinion.clone()), (1, Opinion::Allow));
+}
