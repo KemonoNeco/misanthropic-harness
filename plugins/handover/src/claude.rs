@@ -3,15 +3,20 @@
 
 use misan_harness::env::Env;
 use misan_harness::settings::native;
+use misan_harness::tools::shell::kill;
 use process_wrap::tokio::*;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::task::JoinHandle;
 
 /// More than an answer can have.
-const MOST_BYTES: u64 = 20_000_000;
+const MOST_BYTES: usize = 20_000_000;
+/// How long to wait for the rest of what it wrote once it ended.
+const REST: Duration = Duration::from_secs(5);
 
 /// How it ended.
 pub enum End {
@@ -42,9 +47,16 @@ struct Running(Box<dyn ChildWrapper>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = self.0.start_kill();
+        kill(self.0.as_mut());
     }
 }
+
+/// What would make it use another service, or another account, than the login that the user agreed to.
+const ELSEWHERE: &[&str] = &[
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+];
+/// Set if this program was itself started by Claude Code.
+const NESTED: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"];
 
 fn start(program: &Path, folder: &Path) -> Result<Running, String> {
     let mut wrap = CommandWrap::with_new(program, |c| {
@@ -54,7 +66,7 @@ fn start(program: &Path, folder: &Path) -> Result<Running, String> {
         for name in Env::default().left_out(&[]).iter().filter(|n| *n != "CLAUDE_CODE_OAUTH_TOKEN") {
             c.env_remove(name);
         }
-        for name in ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"] {
+        for name in ELSEWHERE.iter().chain(NESTED) {
             c.env_remove(name);
         }
         c.current_dir(native(folder)).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -67,12 +79,20 @@ fn start(program: &Path, folder: &Path) -> Result<Running, String> {
     wrap.spawn().map(Running).map_err(|e| format!("Claude Code could not start: {e}."))
 }
 
-async fn all(from: Option<impl AsyncRead + Unpin>) -> String {
-    let mut bytes = vec![];
-    if let Some(from) = from {
-        let _ = from.take(MOST_BYTES).read_to_end(&mut bytes).await;
-    }
-    String::from_utf8_lossy(&bytes).trim().into()
+/// Reads on its own, so that what came is there also if the end never comes.
+fn read(from: Option<impl AsyncRead + Unpin + Send + 'static>) -> (Arc<Mutex<Vec<u8>>>, JoinHandle<()>) {
+    let bytes = Arc::<Mutex<Vec<u8>>>::default();
+    let to = bytes.clone();
+    let reads = tokio::spawn(async move {
+        let (Some(mut from), mut part) = (from, vec![0; 64 * 1024]) else { return };
+        while let Ok(n @ 1..) = from.read(&mut part).await {
+            let mut all = to.lock().unwrap_or_else(PoisonError::into_inner);
+            // Read to the end all the same, or it would wait for ever to write the rest.
+            let n = n.min(MOST_BYTES - all.len());
+            all.extend_from_slice(&part[..n]);
+        }
+    });
+    (bytes, reads)
 }
 
 pub async fn run(program: &Path, folder: &Path, task: &str, limit: Duration) -> End {
@@ -80,18 +100,22 @@ pub async fn run(program: &Path, folder: &Path, task: &str, limit: Duration) -> 
         Ok(c) => c,
         Err(e) => return End::Failed(e),
     };
-    let (to, out, err) = (child.0.stdin().take(), child.0.stdout().take(), child.0.stderr().take());
+    let (out, reads_out) = read(child.0.stdout().take());
+    let (err, reads_err) = read(child.0.stderr().take());
+    let to = child.0.stdin().take();
     let tell = async move {
         if let Some(mut to) = to {
             // It may end before it read all.
             let _ = to.write_all(task.as_bytes()).await;
         }
     };
-    let ended = tokio::time::timeout(limit, async {
-        let ((), out, err) = tokio::join!(tell, all(out), all(err));
-        (child.0.wait().await, out, err)
-    });
-    let Ok((status, out, err)) = ended.await else {
+    // Only for itself, not for what it leaves running, such as a build server.
+    let ended = tokio::time::timeout(limit, async { tokio::join!(tell, child.0.inner_mut().wait()).1 }).await;
+    drop(child);
+    let _ = tokio::time::timeout(REST, async { tokio::join!(reads_out, reads_err) }).await;
+    let text = |b: &Mutex<Vec<u8>>| String::from_utf8_lossy(&b.lock().unwrap_or_else(PoisonError::into_inner)).trim().to_string();
+    let (out, err) = (text(&out), text(&err));
+    let Ok(status) = ended else {
         return End::Failed(format!("It was stopped after {} minutes.", limit.as_secs().div_ceil(60)));
     };
     let answer: Option<Answer> = serde_json::from_str(&out).ok();

@@ -121,7 +121,7 @@ impl Drop for Process {
 }
 
 /// Kills a process that was started in a group or job of its own, with everything it started.
-pub(super) fn kill(child: &mut dyn ChildWrapper) {
+pub fn kill(child: &mut dyn ChildWrapper) {
     // A child can make a group of its own, as `timeout` does. It is found by its parent, so this comes first. No id
     // means that the process was waited for, and its number may be another one's by now.
     #[cfg(unix)]

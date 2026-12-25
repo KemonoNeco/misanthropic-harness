@@ -1,6 +1,6 @@
 //! Hands a task to Claude Code when the user asks for it. That works in a copy of the project, with its own login and its own
-//! checks. The user sees all that goes out and says yes to each task, and nothing changes in their folder until they take
-//! the work over. What comes back is text by others, and approves nothing.
+//! checks. The user sees all that goes out and says yes to each task, and takes the work over from there if they want it. What
+//! comes back is text by others, and approves nothing.
 
 mod claude;
 mod copy;
@@ -24,12 +24,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 const NAME: &str = "HandToClaude";
-/// Bytes of a task with its context, of Claude's answer in the notice, and of the list of changes.
+/// Bytes of a task with its context, and of Claude's answer in the notice.
 const TASK: usize = 100_000;
 const ANSWER: usize = 8_000;
-const CHANGES: usize = 3_000;
 
-const END: &str = "You work in a copy of the project, on a Git branch of its own. Leave your changes in its files, and push nothing. Run the \
+const END: &str = "You work in a copy of the project, on a Git branch of its own. Stay in that folder and on that branch. Leave your changes in its files, and push nothing. Run the \
     tests that fit if you may. End with what you did, what is open, and which tests passed or failed.";
 
 /// The plugin. A program turns it on for a user who has Claude Code.
@@ -61,8 +60,11 @@ impl Plugin for Handover {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         let state = to.state();
         if let Some(place) = state.get().as_ref().and_then(|v| v["place"].as_str()) {
+            // On Unix, nothing ends it if this program is killed.
+            let still = if cfg!(unix) { " It may even still be at it." } else { "" };
             to.notices().send(format!(
-                "The task that you handed to Claude Code was cut off before it ended. What it did until then is in {place}. Tell the user."
+                "The task that you handed to Claude Code did not run to its end: it was stopped, or the program was closed.{still} What it did \
+                 is in {place}. Tell the user, unless they stopped it."
             ));
             state.set(json!({}));
         }
@@ -146,12 +148,16 @@ impl Tool for HandToClaude {
         let start = copy::start(project)?;
         let left = match start.left_behind {
             0 => String::new(),
-            n => format!(" {n} files with changes that are not committed are not in it as they are now."),
+            n => format!(" Not in it: changes in {n} files that are not committed."),
+        };
+        let what = match start.prefix.as_str() {
+            "" => display(project),
+            folder => format!("the whole repository {}, beginning in its folder {folder}", display(&start.top)),
         };
         let says = format!(
-            "Start Claude Code with your own login, on a copy of the last commit of {}.{left} It works there in its auto \
-             mode: its own check decides what it may run, and you are not asked again. What it reads goes to Anthropic. It gets this text:\n\n{message}",
-            display(project)
+            "Start Claude Code with your own login, on a copy of the last commit of {what}.{left} It works there in its auto \
+             mode: its own check decides what it may run, and you are not asked again. What it reads goes to Anthropic, or to the \
+             service that your own Claude Code settings name. It gets this text:\n\n{message}",
         );
         Ok(Plan {
             always_ask: true,
@@ -172,7 +178,7 @@ impl Tool for HandToClaude {
                 let with = with.clone();
                 move || {
                     let time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
-                    Copy::make(&project, &with.folder, &format!("{:x}", time.as_millis()), &copy::start(&project)?.commit)
+                    Copy::make(&project, &with.folder, &format!("{:x}", time.as_millis()))
                 }
             });
             let copy = match made.await {
@@ -185,7 +191,7 @@ impl Tool for HandToClaude {
             {
                 let mut now = running.lock().unwrap_or_else(PoisonError::into_inner);
                 if now.is_some_and(|id| jobs.is_running(id)) {
-                    copy.remove();
+                    let _ = copy.remove();
                     return Output::error("Claude Code works on another task already.");
                 }
                 *now = Some(id);
@@ -204,7 +210,7 @@ impl Tool for HandToClaude {
     }
 }
 
-/// What the harness knows about how it ended, and then Claude's own words.
+/// What the harness knows about how it ended, and then what others chose: names of files, and Claude's own words.
 fn report(copy: &Copy, message: &str, end: End, keeper: &Keeper) -> (String, String) {
     let (how, words) = match end {
         End::Done(t) => ("is done", t),
@@ -212,22 +218,23 @@ fn report(copy: &Copy, message: &str, end: End, keeper: &Keeper) -> (String, Str
     };
     let long = words.len() > ANSWER;
     let words = if long { format!("{}\n[{}]", cut(&words, ANSWER), keeper.keep(&words, true)) } else { words };
-    let changes = match copy.changes(&format!("Claude Code: {}", title(message))) {
-        Ok(None) => {
-            copy.remove();
-            return (format!("{how}. It changed no file, so its copy is gone."), words);
-        }
-        Ok(Some(stat)) => {
-            let short = if stat.len() > CHANGES { format!("{}\n...", cut(&stat, CHANGES)) } else { stat };
-            format!("What changed, as Git tells it:\n{short}")
-        }
-        Err(e) => format!("What changed can't be told: {e}"),
-    };
+    let words = format!("What Claude Code says:\n{words}");
     let (place, branch) = (display(&copy.project), &copy.branch);
-    let head = format!(
-        "{how}. {changes}\nIts work is in {place}, on the branch {branch}. Nothing changed in the user's own folder. Look at the \
-         changes there, and run the tests there yourself, before you tell the user what was done, what is open, and which tests passed. \
-         Take the work over, such as with git merge {branch}, only if the user wants it."
-    );
-    (head, words)
+    let check = "Look at the changes there, and run the tests there yourself, before you tell the user what was done, what is open, and \
+        which tests passed. It was started in that copy, but whether it changed anything elsewhere was not checked.";
+    match copy.changes(&format!("Claude Code: {}", title(message))) {
+        Ok(None) => match copy.remove() {
+            Ok(()) => (format!("{how}. It changed no file of its copy, so the copy is gone."), words),
+            Err(e) => (format!("{how}. It changed no file of its copy, which is in {place} and could not be removed."), format!("{e}\n\n{words}")),
+        },
+        Ok(Some(changes)) => {
+            let where_ = if changes.on_branch {
+                format!("Its work is in {place}, on the branch {branch}. {check} Take the work over, such as with git merge {branch}, only if the user wants it.")
+            } else {
+                format!("Its work is in {place}, but the branch {branch} does not have all of it, so merging that is not enough. {check}")
+            };
+            (format!("{how}. {where_}"), format!("What changed, as Git tells it:\n{}\n\n{words}", changes.text))
+        }
+        Err(e) => (format!("{how}. What changed can't be told. Its copy is in {place}. {check}"), format!("{e}\n\n{words}")),
+    }
 }

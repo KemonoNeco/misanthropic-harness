@@ -221,8 +221,8 @@ It remembers these options. `--help` shows the others.
   that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
   change after a conversation with text by others is marked, and shown to you first.
 - **It can hand a coding task to Claude Code** when you say so, once you turned that on with `--handover on`. You need your own installation
-  of it, with your own login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, and nothing changes in
-  your folder until you take the work over.
+  of it, with your own login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch
+  that you can merge if you want it. It is told to stay there, but nothing holds it there.
 - **Each part can be off:** `--off character`, `skills`, `reviews` or `outcomes`.
 
 The parts are crates of their own, for use in other programs:
