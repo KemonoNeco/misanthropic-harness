@@ -140,6 +140,7 @@ fn open(m: &Measure, args: &Args) -> Res<Run> {
         worlds: args.0.get("--worlds").map_or_else(std::env::temp_dir, PathBuf::from),
         python: args.has("--run-code").then(|| args.text("--python", "python")),
     };
+    std::fs::create_dir_all(&limits.worlds).map_err(|e| format!("{}: {e}", limits.worlds.display()))?;
     Run::open(&Path::new(out).join(m.id), setup, limits, models)
 }
 
