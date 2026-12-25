@@ -1,0 +1,45 @@
+Cargo.lock
+  s_097e6c62d40087::t_e0130ece04e632 2211-2225
+plugins/training/Cargo.toml
+  s_097e6c62d40087::t_58fa4a863c6977 1-29
+plugins/training/src/collect.rs
+  s_097e6c62d40087::t_872b68040e9f44 1-366
+plugins/training/src/example.rs
+  s_097e6c62d40087::t_88792cba10c842 1-180
+plugins/training/src/guard.rs
+  s_097e6c62d40087::t_4f6279fc8b02da 1-178
+plugins/training/src/lib.rs
+  s_097e6c62d40087::t_77540b4c8e4405 1-194
+plugins/training/src/measure.rs
+  s_097e6c62d40087::t_e30dc179f25567 1-245
+plugins/training/src/near.rs
+  s_097e6c62d40087::t_46826d5c96c3a3 1-217
+plugins/training/src/programs.rs
+  s_097e6c62d40087::t_557ef44520a699 1-201
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_09546d976611f0 1-581
+plugins/training/src/rules.rs
+  s_097e6c62d40087::t_b68730f24d6a78 1-236
+plugins/training/src/state.rs
+  s_097e6c62d40087::t_7e4299e9bec823 1-181
+plugins/training/stand-in/main.rs
+  s_097e6c62d40087::t_404227dcd1eaf7 1-118
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_fde5d4fe7b9d49 1-706
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "879d1d18f03b04dbbcc1939143a12b804f7609d5",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
