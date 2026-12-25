@@ -98,6 +98,8 @@ impl Training {
     /// Everything that could be trained on now, and what is left out with the reason. Texts of conversations that were deleted are
     /// also removed from what is kept of earlier rounds.
     pub fn collect(&self, from: &Sources) -> Result<Collected, String> {
+        // Else the texts of a round that crashed would be passed over as those of one that is running.
+        self.end_crashed_if_free()?;
         self.forget_deleted(from.store)?;
         let failed = |e: io::Error| format!("Can't collect the examples: {e}");
         let (found, with_facts) = collect::collect(from, &self.state()?).map_err(failed)?;

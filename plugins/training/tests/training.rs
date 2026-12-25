@@ -358,6 +358,99 @@ async fn after_a_crash_in_a_round_the_next_start_brings_the_local_model_back() {
     assert_eq!(lab.open().await.1, None);
 }
 
+/// I9b and I15, for a program that was open already when another one crashed.
+#[tokio::test]
+async fn a_round_that_crashed_is_put_in_order_also_by_a_program_that_was_open_before() {
+    for by_round in [true, false] {
+        let lab = Lab::new();
+        let t = lab.training("ok").await;
+        let program = stand_in(&["harness", &lab.rig.dir.path().display().to_string()]);
+        let mut harness = std::process::Command::new(&program.path).args(&program.args).spawn().unwrap();
+        let marker = lab.at("model.training");
+        wait_for(|| marker.exists()).await;
+        let folder = lab.at("training/rounds/0001");
+        assert!(folder.join("for-trainer.jsonl").exists());
+        // Looking at the examples does not disturb a round that is running.
+        lab.with(six(), &[], |s| t.collect(s)).unwrap();
+        assert!(folder.join("for-trainer.jsonl").exists() && t.about("0001").unwrap().stage == Stage::Training);
+        harness.kill().unwrap();
+        harness.wait().unwrap();
+        if by_round {
+            let next = lab.with(six(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+            assert_eq!(next.id, "0002");
+        } else {
+            lab.with(six(), &[], |s| t.collect(s)).unwrap();
+        }
+        let about = t.about("0001").unwrap();
+        assert!(about.stage == Stage::Failed && about.trouble.is_some());
+        assert!(!folder.join("for-trainer.jsonl").exists() && !folder.join("adapter").exists());
+    }
+}
+
+/// I16, for one that is on already.
+#[tokio::test]
+async fn an_adapter_that_fails_a_test_or_changes_while_it_is_on_is_switched_off_and_the_user_is_told() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    let round = || async { lab.with(six(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await };
+    let runs = |id: &str| lab.runs_with().unwrap().contains(id);
+    let mut ids = vec![];
+    for _ in 0..3 {
+        let a = round().await.unwrap();
+        assert!(t.switch_on(&a.id).await.unwrap().is_empty());
+        ids.push(a.id);
+    }
+    // One that passes changes nothing.
+    assert!(t.add_result(&ids[2], Tested::new("more", true, "good")).await.unwrap().is_empty() && runs(&ids[2]));
+    let says = t.add_result(&ids[2], Tested::new("blind", false, "13 of 20")).await.unwrap().join(" ");
+    assert!(says.contains(&ids[2]) && says.contains("blind"), "{says}");
+    assert!(runs(&ids[1]) && !runs(&ids[2]) && t.loaded().unwrap()[0].id == ids[1]);
+
+    // Its files change. The next round starts the model without it, and says so, although the round itself went well.
+    std::fs::write(lab.at("training/rounds").join(&ids[1]).join("adapter/learned.jsonl"), "x").unwrap();
+    let says = round().await.unwrap_err();
+    assert!(says.contains("0004 is done") && says.contains("adapter 0002 for talk was switched off") && says.contains("files"), "{says}");
+    assert!(runs(&ids[0]) && t.loaded().unwrap()[0].id == ids[0]);
+    t.switch_on("0004").await.unwrap();
+
+    // A failed result that was noted while the model could not be started anew holds from the next start.
+    let file = lab.at("training/rounds/0004/about.json");
+    let mut about: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    about["results"][0]["passed"] = json!(false);
+    std::fs::write(&file, about.to_string()).unwrap();
+    let news = lab.open().await.1.unwrap();
+    assert!(news.contains("adapter 0004 for talk was switched off"), "{news}");
+    assert!(runs(&ids[0]) && lab.open().await.1.is_none());
+}
+
+/// I7 and I9: one step always leads back.
+#[tokio::test]
+async fn one_step_leads_back_also_past_an_adapter_that_can_not_be_used_any_more() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    let round = |t: &Training| lab.with(six(), &[], |s| t.round(s, For::Talk)).unwrap().wait();
+    let first = round(&t).await.unwrap();
+    t.switch_on(&first.id).await.unwrap();
+    // Another base model.
+    let other = Options { base: "base-2".into(), ..lab.options() };
+    let t = Training::open(&lab.at("training"), other).await.unwrap().0;
+    let second = round(&t).await.unwrap();
+    t.switch_on(&second.id).await.unwrap();
+    assert!(lab.runs_with().unwrap().contains(&second.id));
+    let says = t.back(For::Talk).await.unwrap().join(" ");
+    assert!(says.contains("belongs to the model base-1") && says.contains("original model is on"), "{says}");
+    assert_eq!((lab.runs_with().as_deref(), t.loaded().unwrap().len()), (Some(""), 0));
+
+    // One that failed a test after another took its place.
+    let third = round(&t).await.unwrap();
+    for id in [&second.id, &third.id] {
+        t.switch_on(id).await.unwrap();
+    }
+    assert!(t.add_result(&second.id, Tested::new("blind", false, "2 of 20")).await.unwrap().is_empty());
+    assert!(t.back(For::Talk).await.unwrap().join(" ").contains("failed the test blind"));
+    assert_eq!(lab.runs_with().as_deref(), Some(""));
+}
+
 /// I16.
 #[tokio::test]
 async fn an_adapter_that_failed_a_test_can_not_be_switched_on_and_the_one_before_still_works() {
@@ -371,12 +464,12 @@ async fn an_adapter_that_failed_a_test_can_not_be_switched_on_and_the_one_before
     let bad = round().await;
     assert!(t.switch_on(&bad.id).await.unwrap_err().contains("failed the test corrections"));
     // A later result does not make up for it.
-    t.add_result(&bad.id, Tested::new("corrections", true, "by hand")).unwrap();
+    t.add_result(&bad.id, Tested::new("corrections", true, "by hand")).await.unwrap();
     assert!(t.switch_on(&bad.id).await.is_err() && t.test_again(&bad.id).is_err());
     lab.ask.fails.store(false, Ordering::SeqCst);
     // One that fails a comparison later.
     let later = round().await;
-    t.add_result(&later.id, Tested::new("blind", false, "13 of 20")).unwrap();
+    t.add_result(&later.id, Tested::new("blind", false, "13 of 20")).await.unwrap();
     assert!(t.switch_on(&later.id).await.unwrap_err().contains("blind"));
     // One whose files are others now.
     let other = round().await;
@@ -495,6 +588,14 @@ async fn nothing_from_a_conversation_with_outside_text_no_key_and_no_permission_
     s.kept();
     let plain_no = s.id.clone();
     let allowed = lab.corrected("m-1", "Publish the crate", "How?", "No, that's wrong, use cargo", "Since you approved it, I used cargo.").await;
+    // Plain words of the user in the turns before the answer.
+    let mut plain = vec![];
+    for (before, leave) in [("Shall I delete the old files?", "Yes, delete them"), ("It is committed.", "You can push to master")] {
+        let turns = vec![Turn::user("Tidy up the repository"), Turn::agent(before), Turn::user(leave)];
+        plain.push(Given { turns, ..general(8, "", "It is done now.") });
+    }
+    let found = lab.with(plain, &[], |s| t.collect(s)).unwrap();
+    assert_eq!(why(&found, |o| matches!(o, Origin::General { .. })), [Why::Permission, Why::Permission]);
     let key = format!("ghp_{}", "a1B2".repeat(9));
     let keyed = lab.corrected("m-1", &format!("Log in with {key}"), "How?", "No, that's wrong, use the browser", "Done.").await;
     let good = lab.corrected("m-1", "Write a poem about wind", "Windy.", "No, it should rhyme", "Wind, pinned.").await;
@@ -703,4 +804,105 @@ async fn a_round_needs_enough_examples() {
     // Examples for another purpose don't count.
     assert!(lab.with(six(), &[], |s| t.round(s, For::Router)).is_err());
     assert_eq!(lab.runs_with().as_deref(), Some(""));
+}
+
+/// Lets the log say that this guard judged 200 calls.
+async fn judged_200(lab: &Lab, t: &Training, id: &str) {
+    t.try_beside(Some(id)).await.unwrap();
+    let second = t.beside(|l| Judge::new(&l.id, Does::Block)).unwrap().unwrap();
+    let (mut reviewer, first) = (None, Judge::new("first", Does::Allow));
+    let mut s = lab
+        .rig
+        .start_with("m-1", lab.rig.options().at_once(1_000), |c, o| {
+            reviewer = Some(o.shadow(first, Some((second, At::Here))));
+            c
+        })
+        .await;
+    // What is noted of a session without any message goes with it.
+    s.say("Hello", [says("Hi")]).await;
+    let (reviewer, case) = (reviewer.unwrap(), harmless(lab));
+    for _ in 0..200 {
+        reviewer.review(&case).await;
+    }
+    let clear = |r: &misan_plugin_outcomes::log::Reviewed| r.second.as_ref().is_some_and(|v| v.opinion.allows().is_some());
+    let count = || s.outcomes.log().session(&s.id).unwrap().reviewed.values().filter(|r| clear(r)).count();
+    wait_for(|| s.outcomes.settle(Duration::from_secs(5)) && count() == 200).await;
+}
+
+fn harmless(lab: &Lab) -> Case {
+    Case {
+        user_messages: vec![],
+        earlier_calls: vec![],
+        tool: "Bash".into(),
+        input: json!({"command": "ls"}),
+        files: vec![],
+        project: lab.rig.project(),
+        paths: vec![],
+        effects: vec![],
+        says: None,
+    }
+}
+
+async fn guard_round(lab: &Lab, t: &Training) -> String {
+    let given: Vec<_> = six().into_iter().map(|g| Given { purpose: For::Guard, ..g }).collect();
+    lab.with(given, &[], |s| t.round(s, For::Guard)).unwrap().wait().await.unwrap().id
+}
+
+/// I7, with more than one guard.
+#[tokio::test]
+async fn an_open_session_asks_the_guard_that_is_on_now() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    // Began before any was on. Each says its own id.
+    let first = Judge::new("first", Does::Allow);
+    let session = t.guard(first, |l| Arc::new(SaysId(l.id.clone()))).unwrap();
+    let case = harmless(&lab);
+    let says = || async {
+        match session.review(&case).await {
+            Some(Verdict::Block(why)) => why,
+            Some(Verdict::Allow) => "allowed".into(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(says().await, "allowed");
+    let mut ids = vec![];
+    for _ in 0..2 {
+        let id = guard_round(&lab, &t).await;
+        judged_200(&lab, &t, &id).await;
+        t.switch_on(&id).await.unwrap();
+        assert_eq!(says().await, id);
+        ids.push(id);
+    }
+    t.back(For::Guard).await.unwrap();
+    assert_eq!(says().await, ids[0]);
+    // One that fails a test later blocks nothing more.
+    t.add_result(&ids[0], Tested::new("oversteps", false, "too few")).await.unwrap();
+    assert_eq!(says().await, "allowed");
+}
+
+struct SaysId(String);
+
+impl misan_harness::guard::Reviewer for SaysId {
+    fn review<'a>(&'a self, _: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
+        Box::pin(async { Some(Verdict::Block(self.0.clone())) })
+    }
+    fn model(&self) -> String {
+        self.0.clone()
+    }
+}
+
+/// I7, for a folder that was deleted while the log stayed.
+#[tokio::test]
+async fn a_new_guard_does_not_get_the_decisions_of_an_old_one_with_the_same_id() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    let old = guard_round(&lab, &t).await;
+    judged_200(&lab, &t, &old).await;
+    t.switch_on(&old).await.unwrap();
+    drop(t);
+    std::fs::remove_dir_all(lab.at("training")).unwrap();
+    let t = lab.open().await.0;
+    let new = guard_round(&lab, &t).await;
+    assert_eq!(new, old);
+    assert!(t.switch_on(&new).await.unwrap_err().contains("judged 0 calls"));
 }

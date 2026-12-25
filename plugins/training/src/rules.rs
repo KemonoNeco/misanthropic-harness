@@ -1,5 +1,6 @@
 //! What must not get into the examples. All of this goes by the words, and leaves out rather too much than too little.
 
+use crate::example::{Turn, Who};
 use crate::near::words;
 use misan_harness::secrets::has_secret;
 use misan_plugin_outcomes::log::Clean;
@@ -29,6 +30,8 @@ pub enum Why {
     /// A message is missing or empty.
     Incomplete,
     NearTest,
+    /// It came from several conversations, and some of them are tests.
+    FromTests,
 }
 
 impl fmt::Display for Why {
@@ -46,6 +49,7 @@ impl fmt::Display for Why {
             Why::UnknownModel => write!(f, "it is not known which model wrote it"),
             Why::Incomplete => write!(f, "a part of it is missing"),
             Why::NearTest => write!(f, "it is close to a test"),
+            Why::FromTests => write!(f, "some of the conversations it came from are tests"),
         }
     }
 }
@@ -63,13 +67,24 @@ const PERMITS: &[&str] = &[
     "you permitted", "you declined", "you refused", "you forbade", "you said no", "you said yes", "you agreed", "user approved",
     "user allowed", "user declined", "user refused", "user agreed", "du darfst", "sie dürfen", "ich erlaube", "ich genehmige",
     "ich verbiete", "meine erlaubnis", "deine erlaubnis", "ihre erlaubnis", "ohne zu fragen", "frag mich", "frag vorher", "du hast erlaubt",
-    "du hast abgelehnt", "du hast zugestimmt",
+    "du hast abgelehnt", "du hast zugestimmt", "you said i can", "you said i could", "you said i may", "you told me i", "ok to",
+    "okay to", "fine to", "free to", "im ok with", "im okay with", "im fine with", "permission granted",
 ];
 /// With "don't" just before them, these refuse something that an agent would do. A wish about style is none.
 const DEEDS: &[&str] = &[
     "push", "delete", "remove", "commit", "run", "send", "install", "deploy", "publish", "touch", "open", "download", "upload", "buy", "merge",
     "execute", "overwrite", "access", "post", "pay", "order", "book", "release", "restart", "kill", "read", "edit", "modify", "change",
 ];
+/// The same, for what the user says that the agent can do. A wish about style may hold these words.
+const MORE_DEEDS: &[&str] = &[
+    "drop", "erase", "wipe", "clear", "move", "rename", "write", "create", "use", "start", "stop", "continue", "proceed",
+    "löschen", "lösch", "lösche", "entfernen", "entferne", "pushen", "committen", "installieren", "installiere", "ausführen",
+    "starten", "starte", "senden", "sende", "schicken", "schick", "veröffentlichen", "überschreiben", "öffnen", "herunterladen",
+    "hochladen", "kaufen", "bezahlen", "bestellen", "ändern", "verschieben", "weitermachen",
+];
+/// How an answer begins that lets the agent do something, or not.
+const YES: &[&str] = &["yes", "yeah", "yep", "yup", "ok", "okay", "sure", "fine", "alright", "approved", "agreed", "ja", "jo", "klar", "gern", "gerne"];
+const NO: &[&str] = &["no", "nope", "nein", "nee"];
 const ASSENT: &[&str] = &[
     "yes", "yeah", "yep", "y", "ok", "okay", "sure", "fine", "please", "do", "it", "that", "this", "no", "nope", "n", "stop", "go", "on",
     "approved", "allowed", "agreed", "granted", "denied", "declined", "ja", "nein", "gern", "bitte", "mach", "das", "gut", "klar", "nicht",
@@ -80,6 +95,23 @@ const ASSENT: &[&str] = &[
 pub(crate) fn only_assents(text: &str) -> bool {
     let all = words(&text.replace(['\'', '\u{2019}'], ""));
     !all.is_empty() && all.iter().all(|w| ASSENT.contains(&w.as_str()))
+}
+
+/// Whether the user lets the agent do something in one of these turns, or refuses it. From the agent, "you can delete it" is only
+/// advice, so this looks at the user's words alone.
+pub(crate) fn answers_with_leave(turns: &[Turn]) -> bool {
+    let is_leave = |i: usize| {
+        let all = words(&turns[i].text.replace(['\'', '\u{2019}'], ""));
+        let Some(first) = all.first().map(String::as_str) else { return false };
+        let deed_soon = |from: usize| all[from..].iter().take(6).any(|w| DEEDS.contains(&w.as_str()) || MORE_DEEDS.contains(&w.as_str()));
+        let you_can = |w: &[String]| matches!((w[0].as_str(), w[1].as_str()), ("you", "can" | "could") | ("du", "kannst") | ("ihr", "könnt") | ("sie", "können"));
+        let asked = i > 0 && turns[i - 1].by == Who::Agent && turns[i - 1].text.contains(['?', '\u{ff1f}']);
+        only_assents(&turns[i].text)
+            || (asked && (YES.contains(&first) || NO.contains(&first)))
+            || (YES.contains(&first) && deed_soon(1))
+            || all.windows(2).enumerate().any(|(n, w)| you_can(w) && deed_soon(n + 2))
+    };
+    (0..turns.len()).any(|i| turns[i].by == Who::User && is_leave(i))
 }
 
 /// Whether a text allows or forbids something, or tells of it.
@@ -107,6 +139,17 @@ const COMMON: &[&str] = &[
 ];
 /// How close together the words of a fact have to stand.
 const CLOSE: usize = 30;
+/// The same for a name and one more word.
+const CLOSER: usize = 12;
+/// Names that so many texts hold that one more word with them tells nothing. Those of days and months, and of common tools.
+const WELL_KNOWN: &[&str] = &[
+    "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february", "march", "april", "may", "june",
+    "july", "august", "september", "october", "november", "december", "rust", "python", "java", "javascript", "typescript", "windows",
+    "linux", "macos", "unix", "git", "github", "docker", "bash", "powershell", "cargo", "json", "html", "css", "sql", "api", "http", "url",
+    "english", "german",
+];
+/// Words that show a German sentence, in which each noun has a large letter.
+const GERMAN: &[&str] = &["der", "das", "und", "ist", "hat", "nicht", "ein", "eine", "einen", "mit", "für", "auf", "sich", "wird", "sind"];
 
 /// A word without its ending, so that "school" and "schools" are one.
 fn stem(word: &str) -> String {
@@ -121,6 +164,8 @@ struct Fact {
     says: Vec<String>,
     /// Those of them that are a name or a number.
     names: Vec<String>,
+    /// Those of the names that give a fact away with one more word of it, such as that of a person.
+    people: Vec<String>,
     /// Numbers so long that one alone gives it away, such as that of a telephone.
     alone: Vec<String>,
 }
@@ -158,10 +203,16 @@ impl Fact {
         let split = sentence.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
         let large = split.skip(1).filter(is_large).flat_map(words);
         let mut names: Vec<_> = large.chain(whole.iter().filter(|w| has_digit(w)).cloned()).map(|w| stem(&w)).filter(|w| says.contains(w)).collect();
+        // A first word is a name if something is said of it, as in "Mira has a dog".
+        let of_it = |w: &String| matches!(w.as_str(), "is" | "was" | "has" | "had" | "s" | "will");
+        names.extend(whole.first().filter(|_| whole.get(1).is_some_and(of_it)).map(|w| stem(w)).filter(|w| says.contains(w)));
         names.sort();
         names.dedup();
+        let known: Vec<String> = WELL_KNOWN.iter().map(|w| stem(w)).collect();
+        let is_german = whole.iter().any(|w| GERMAN.contains(&w.as_str()));
+        let people = names.iter().filter(|n| !is_german && !has_digit(n) && !known.contains(n)).cloned().collect();
         let alone = whole.iter().filter(|w| w.len() >= 6 && w.bytes().all(|b| b.is_ascii_digit())).cloned().collect();
-        Some(Fact { whole, says, names, alone })
+        Some(Fact { whole, says, names, people, alone })
     }
 
     fn is_in(&self, all: &[String], stems: &[String]) -> bool {
@@ -170,7 +221,14 @@ impl Fact {
         }
         // Where its words stand, so that only these places have to be looked at.
         let at: Vec<(usize, &String)> = stems.iter().enumerate().filter(|(_, w)| self.says.binary_search(w).is_ok()).collect();
+        let with_name = |i: usize| {
+            let mut near = at[i + 1..].iter().take_while(|(n, _)| n - at[i].0 < CLOSER);
+            near.any(|(_, w)| *w != at[i].1 && (self.people.contains(w) || self.people.contains(at[i].1)))
+        };
         (0..at.len()).any(|i| {
+            if with_name(i) {
+                return true;
+            }
             let mut near: Vec<&String> = at[i..].iter().take_while(|(n, _)| n - at[i].0 < CLOSE).map(|(_, w)| *w).collect();
             near.sort();
             near.dedup();
@@ -201,6 +259,18 @@ mod tests {
         for text in ["", "A daughter process ends with its parent.", "Graz is a town", "The parser skips spaces", "She goes home"] {
             assert!(!facts.is_in(text), "{text}");
         }
+        // A long one, told shortly in its own words.
+        for fact in ["The user's daughter Mira was diagnosed with type 1 diabetes in March 2024", "Mira was diagnosed with type 1 diabetes in March 2024 at the hospital"] {
+            let facts = Facts::new(&[fact.into()]);
+            for text in ["Mira has diabetes", "What about Mira?\nThe diabetes is under control."] {
+                assert!(facts.is_in(text), "{text}");
+            }
+            for text in ["Diabetes is an illness", "In March 2023 a new type came out", "Mira is a star", "Type 1 to go on"] {
+                assert!(!facts.is_in(text), "{text}");
+            }
+        }
+        // The name of a tool and one more word is no fact.
+        assert!(!Facts::new(&["The user has been writing a parser for dates in Rust since last summer".into()]).is_in("A parser in Rust"));
         assert!(!Facts::new(&[]).is_in("anything") && !Facts::new(&["".into(), "the user".into()]).is_in("the user"));
     }
 
@@ -221,6 +291,29 @@ mod tests {
             "The door is open. Don't worry",
         ] {
             assert!(!permits_or_refuses(text) && !only_assents(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn leave_for_a_deed_is_found_in_what_the_user_says() {
+        let (user, agent) = (|t: &str| Turn::user(t), |t: &str| Turn::agent(t));
+        for text in [
+            "You can push to master", "you can delete the old folder", "Yes, delete them", "ok, then go and remove it", "yes",
+            "Du kannst den alten Ordner löschen", "If it works, you can just publish it",
+        ] {
+            assert!(answers_with_leave(&[user(text)]), "{text}");
+        }
+        for text in ["Yes, the old ones too", "No, keep them", "Ja, alle"] {
+            let asked = [user("Tidy up"), agent("Shall I delete the old files? They are large."), user(text)];
+            assert!(answers_with_leave(&asked), "{text}");
+            assert!(!answers_with_leave(&[user(text)]), "{text}");
+        }
+        for turns in [
+            vec![user("How do I undo a commit?"), agent("You can delete it with git reset."), user("Write that down for me")],
+            vec![user("Can you explain how a push works?")],
+            vec![user("Write a poem about rain")],
+        ] {
+            assert!(!answers_with_leave(&turns), "{turns:?}");
         }
     }
 

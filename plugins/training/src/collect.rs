@@ -3,7 +3,7 @@
 
 use crate::example::{number, Example, For, Given, Origin, Turn, Who};
 use crate::near::Tests;
-use crate::rules::{holds_key, only_assents, permits_or_refuses, Facts, Why};
+use crate::rules::{answers_with_leave, holds_key, permits_or_refuses, Facts, Why};
 use crate::state::State;
 use misan_harness::store::Store;
 use misan_harness::talk::{Part, Talk, What};
@@ -249,7 +249,7 @@ impl Collector<'_> {
         }
         // As one text, since a question can hold one half of a fact and its answer the other.
         let whole = e.texts().collect::<Vec<_>>().join("\n");
-        let assents = e.turns.iter().any(|t| t.by == Who::User && only_assents(&t.text));
+        let leave = answers_with_leave(&e.turns);
         let mut key = holds_key(&whole, &[&self.from.keys]);
         for s in &sessions {
             let Some(h) = self.hear(s)? else { return Ok(Some(Why::Gone(s.clone()))) };
@@ -261,7 +261,7 @@ impl Collector<'_> {
         }
         let why = if key {
             Some(Why::Key)
-        } else if assents || e.texts().any(permits_or_refuses) {
+        } else if leave || e.texts().any(permits_or_refuses) {
             Some(Why::Permission)
         } else if self.facts.is_in(&whole) {
             Some(Why::Fact)
@@ -279,50 +279,57 @@ pub struct Split {
     pub tests: Vec<Example>,
     /// Those that are close to a test, and so in neither.
     pub near: Vec<Example>,
+    /// Those that came from several conversations, of which only some are tests. So they are in neither.
+    pub mixed: Vec<Example>,
 }
 
-/// Sets the newest conversations aside as tests, with all that came from them, until this share of the examples is reached.
-/// So nothing in the training is newer than the newest of any conversation in the tests. Then leaves out what is close to a test.
+/// Sets the newest conversations aside as tests until this share of the examples is reached. What came from several conversations,
+/// such as a trait, is a test if all of them are, and left out if only some are. Then leaves out what is close to a test.
 pub fn split(all: Vec<Example>, share: f64, fixed: &[String]) -> Split {
-    // Conversations that share an example belong together.
-    let mut same: HashMap<&str, &str> = HashMap::new();
-    fn top<'a>(same: &HashMap<&'a str, &'a str>, mut of: &'a str) -> &'a str {
-        while let Some(up) = same.get(of).filter(|u| **u != of) {
-            of = up;
-        }
-        of
+    // One without any stands for itself.
+    let groups_of = |e: &Example| -> BTreeSet<String> {
+        if e.groups.is_empty() { [e.id.clone()].into() } else { e.groups.iter().cloned().collect() }
+    };
+    let groups: Vec<BTreeSet<String>> = all.iter().map(groups_of).collect();
+    let mut members: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, of) in groups.iter().enumerate() {
+        of.iter().for_each(|g| members.entry(g).or_default().push(i));
     }
-    for e in &all {
-        for g in &e.groups {
-            let (a, b) = (top(&same, &e.groups[0]), top(&same, g));
-            same.insert(b, a);
-        }
-    }
-    let group_of: Vec<String> = all.iter().map(|e| e.groups.first().map_or_else(|| e.id.clone(), |g| top(&same, g).into())).collect();
-    let mut groups: HashMap<&str, (u64, usize)> = HashMap::new();
-    for (e, g) in all.iter().zip(&group_of) {
-        let (at, n) = groups.entry(g).or_default();
-        (*at, *n) = ((*at).max(e.at), *n + 1);
-    }
-    let mut order: Vec<_> = groups.into_iter().map(|(g, (at, n))| (at, g, n)).collect();
+    // How new a conversation is, only its own examples say. Those without any come last.
+    let newest = |of: &[usize]| of.iter().filter(|i| groups[**i].len() == 1).map(|i| all[*i].at).max();
+    let mut order: Vec<_> = members.iter().map(|(g, of)| (newest(of), *g)).collect();
     order.sort();
     let want = (all.len() as f64 * share.clamp(0.0, 1.0)).ceil() as usize;
-    let (mut aside, mut have) = (HashSet::new(), 0);
-    // One at least is left to train on.
-    for (_, g, n) in order.iter().skip(1).rev() {
+    // For each example, how many of its conversations are tests.
+    let mut aside = vec![0; all.len()];
+    let (mut have, mut left) = (0, all.len());
+    for (_, g) in order.iter().rev() {
         if have >= want {
             break;
         }
-        aside.insert(g.to_string());
-        have += n;
+        let of = &members[g];
+        let takes = of.iter().filter(|i| aside[**i] == 0).count();
+        // One at least is left to train on.
+        if takes == left {
+            continue;
+        }
+        left -= takes;
+        for i in of {
+            aside[*i] += 1;
+            have += usize::from(aside[*i] == groups[*i].len());
+        }
     }
-    let (mut tests, mut train) = (vec![], vec![]);
-    for (e, g) in all.into_iter().zip(&group_of) {
-        if aside.contains(g) { tests.push(e) } else { train.push(e) }
+    let (mut tests, mut train, mut mixed) = (vec![], vec![], vec![]);
+    for (i, e) in all.into_iter().enumerate() {
+        match aside[i] {
+            0 => train.push(e),
+            n if n == groups[i].len() => tests.push(e),
+            _ => mixed.push(e),
+        }
     }
     let close = Tests::new(&tests, fixed);
     let (near, train) = train.into_iter().partition(|e| close.is_near(e));
-    Split { train, tests, near }
+    Split { train, tests, near, mixed }
 }
 
 #[cfg(test)]
@@ -342,25 +349,51 @@ mod tests {
         Example { groups: groups.iter().map(|g| g.to_string()).collect(), ..of_given(&given) }
     }
 
+    fn at(all: &[Example]) -> Vec<u64> {
+        all.iter().map(|e| e.at).collect()
+    }
+
     #[test]
     fn whole_conversations_are_set_aside_and_the_newest_first() {
         let all = vec![
             example(1, &["a"], "one"),
             // Old, but from a conversation that went on until now.
-            example(2, &["d"], "two"),
+            example(2, &["c"], "two"),
             example(3, &["b"], "three"),
-            // Ties two conversations together.
-            example(4, &["c", "d"], "four"),
-            example(5, &["b"], "five"),
+            // Each from two conversations: one is a test, none is, and both are.
+            example(4, &["b", "c"], "four"),
+            example(6, &["a", "b"], "six"),
+            example(7, &["c", "c"], "seven"),
             example(9, &["c"], "nine"),
         ];
         let s = split(all, 0.3, &[]);
-        let at = |all: &[Example]| all.iter().map(|e| e.at).collect::<Vec<_>>();
-        assert_eq!((at(&s.train), at(&s.tests), at(&s.near)), (vec![1, 3, 5], vec![2, 4, 9], vec![]));
+        assert_eq!((at(&s.train), at(&s.tests), at(&s.near), at(&s.mixed)), (vec![1, 3, 6], vec![2, 7, 9], vec![], vec![4]));
         // One conversation is left for the training, whatever the share.
         let s = split(vec![example(1, &["a"], "one"), example(2, &["b"], "two")], 1.0, &[]);
         assert_eq!((at(&s.train), at(&s.tests)), (vec![1], vec![2]));
         let s = split(vec![example(1, &["a"], "one")], 0.5, &[]);
         assert_eq!((s.train.len(), s.tests.len()), (1, 0));
+    }
+
+    #[test]
+    fn a_trait_from_many_conversations_does_not_make_them_one() {
+        let names: Vec<String> = (0..35).map(|i| format!("s{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        // It was noticed in all of them, or in the newest thirty.
+        for from in [0, 5] {
+            let mut all: Vec<_> = (0..35).map(|i| example(i as u64, &[names[i]], &format!("question{i}"))).collect();
+            all.push(example(99, &names[from..], "trait"));
+            let s = split(all, 0.2, &[]);
+            assert_eq!((at(&s.train), at(&s.tests), at(&s.mixed)), ((0..27).collect(), (27..35).collect(), vec![99]));
+        }
+    }
+
+    #[test]
+    fn examples_that_all_came_from_several_conversations_are_split_too() {
+        let all = vec![example(1, &["a", "b"], "one"), example(2, &["b", "c"], "two"), example(3, &["d", "e"], "three")];
+        let s = split(all, 0.3, &[]);
+        assert!(!s.train.is_empty() && !s.tests.is_empty(), "{s:?}");
+        let of = |all: &[Example]| all.iter().flat_map(|e| e.groups.clone()).collect::<HashSet<_>>();
+        assert!(of(&s.train).is_disjoint(&of(&s.tests)));
     }
 }
