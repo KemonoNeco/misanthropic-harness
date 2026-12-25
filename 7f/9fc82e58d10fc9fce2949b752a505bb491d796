@@ -1,0 +1,81 @@
+Cargo.lock
+  s_afa4b1a5c2de0c::t_0b7c8dd0736ec2 2099-2126
+crates/harness/examples/mcp_server.rs
+  s_afa4b1a5c2de0c::t_dc877ff42fcd8f 5-6,39-43
+crates/harness/src/effects.rs
+  s_afa4b1a5c2de0c::t_425af4afcccad6 18-20,22,37,102-111,124-129,738-739,750,1720-1749
+crates/harness/src/guard.rs
+  s_afa4b1a5c2de0c::t_e7c2c41f434098 14,17,62-63,65-67,350,547-548,551-574,588-601,611-614,616,620-643,791-795,880,905-906,908,925,930,946,1202-1203,1213,1216-1219
+crates/harness/src/origin.rs
+  s_afa4b1a5c2de0c::t_7544b5d12e9a9a 68
+crates/harness/src/plugin.rs
+  s_afa4b1a5c2de0c::t_afd5edcb7695a4 65-76,81,160-167,266-272
+crates/harness/src/record.rs
+  s_afa4b1a5c2de0c::t_2b46df1621c8f3 5,8,67-69,78,82,89,91,94,99,101-105,107-110,214-215
+crates/harness/src/secrets.rs
+  s_afa4b1a5c2de0c::t_0dcc2bf10878a7 4-7,54-56,60-194,210-280
+crates/harness/src/session.rs
+  s_afa4b1a5c2de0c::t_7e2dc8e738b4ed 5,11,19,46-47,459-460,464-478
+crates/harness/src/settings.rs
+  s_afa4b1a5c2de0c::t_dad7524bf0bdd9 122-126,129-131,139,541-542,549-552,918-920
+crates/harness/src/store.rs
+  s_afa4b1a5c2de0c::t_967700806a07c4 14,20,282-303,440-441,443,574-581,596,602,702,755-779
+crates/harness/src/tools/background.rs
+  s_afa4b1a5c2de0c::t_852369b9e9ab5c 57,134-135,146,148,156-157
+crates/harness/src/tools/mcp.rs
+  s_afa4b1a5c2de0c::t_c1cb0e15684351 4-5,10-12,26,30,56-59,498-500,502,504,522,526-527,532,535,561-568,571,573,575,583-584,700-778,785,796-798,807-808,810-812
+crates/harness/src/tools/output.rs
+  s_afa4b1a5c2de0c::t_2819f60076a643 16
+crates/harness/src/tools/shell.rs
+  s_afa4b1a5c2de0c::t_cca246bab80a81 363
+crates/harness/tests/common/mod.rs
+  s_afa4b1a5c2de0c::t_aa3f84932c2e56 234-255
+crates/harness/tests/guard.rs
+  s_afa4b1a5c2de0c::t_6755d4beaaf47b 2334-2335,2444-2478
+crates/harness/tests/history.rs
+  s_afa4b1a5c2de0c::t_d41c37c3db683e 71-80,152,155,164,166,176-187
+crates/harness/tests/mcp.rs
+  s_afa4b1a5c2de0c::t_5449340a6382b2 779-896
+crates/harness/tests/plugin.rs
+  s_afa4b1a5c2de0c::t_d99a2b87cfb98a 97-98
+crates/harness/tests/sessions.rs
+  s_afa4b1a5c2de0c::t_58ed50fb69fceb 680-761
+crates/harness/tests/speed.rs
+  s_afa4b1a5c2de0c::t_0a33ab53ed737a 1-134
+docs/architecture.md
+  s_afa4b1a5c2de0c::t_59ac7b00852ff2 63-64,91-93
+docs/plugins.md
+  s_afa4b1a5c2de0c::t_b7bf9fba86794f 38,83-95
+plugins/keyed-requests/Cargo.toml
+  s_afa4b1a5c2de0c::t_32e7241b344d68 1-24
+plugins/keyed-requests/src/lib.rs
+  s_afa4b1a5c2de0c::t_55ddcbaa011bc0 1-511
+plugins/keyed-requests/tests/keyed_requests.rs
+  s_afa4b1a5c2de0c::t_c445904d3cc7a6 1-215
+plugins/phrase-check/Cargo.toml
+  s_afa4b1a5c2de0c::t_fdb0a3579bba91 1-19
+plugins/phrase-check/src/lib.rs
+  s_afa4b1a5c2de0c::t_aadd2f1035ea52 1-190
+plugins/phrase-check/tests/phrase_check.rs
+  s_afa4b1a5c2de0c::t_aa4708e16e8e4e 1-92
+spec/COVERAGE.md
+  s_afa4b1a5c2de0c::t_4c9e9b7ed9a1f3 222,233-234,286,290,334-340,393-395
+README.md
+  s_afa4b1a5c2de0c::t_391fb634576887 33,100-108
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7f9fc82e58d10fc9fce2949b752a505bb491d796",
+  "prompts": {},
+  "sessions": {
+    "s_afa4b1a5c2de0c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5c373842-4c96-4f86-a6fb-9aba8c01335d",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
