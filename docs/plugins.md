@@ -86,6 +86,9 @@ outside, the output of commands that get something from another computer (such a
 files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
 the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
 
+What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`) is marked for the model as text that is not the user's.
+An agent that wants to copy it into the memory has to ask, as with a web page.
+
 Not covered: files of the project, notices with the output of a background task, programs that nobody knows to load something, and messages from other sessions.
 [plugins/phrase-check](../plugins/phrase-check/src/lib.rs) is an example.
 

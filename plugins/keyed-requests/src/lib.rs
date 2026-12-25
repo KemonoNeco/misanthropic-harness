@@ -422,7 +422,7 @@ impl Tool for ApiRequest {
                 Ok(done) => done,
                 Err(e) => return Output::error(e),
             };
-            let mut text = format!("{}\nFrom the service {name}, not from the user:\n", a.status);
+            let mut text = format!("{}\nFrom the service {name}:\n", a.status);
             let part = cut(&a.text, TEXT_BYTES);
             text += part;
             if part.len() < a.text.len() {

@@ -585,9 +585,13 @@ impl Cleared {
             Access::Shell(c) => names_outside(c),
             _ => false,
         };
-        let screens = self.screens.filter(|_| match &self.job.plan.access {
+        let reaches_out = match &self.job.plan.access {
             Access::Web(_) => true,
             Access::Outside => !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
+            _ => false,
+        };
+        let screens = self.screens.filter(|_| match &self.job.plan.access {
+            Access::Web(_) | Access::Outside => reaches_out,
             Access::Shell(c) => outside || effects::loads(c),
             _ => outside,
         });
@@ -604,9 +608,12 @@ impl Cleared {
         let by_file = outside.then_some(if of_connector { XOrigin::Connector } else { XOrigin::Observed });
         // By name, which no plugin's tool can take. A tool says itself what kind it is.
         let asks = self.tool.spec().name == "AskUserQuestion";
-        let mut by = origin::of_tool(&self.tool.spec().name).or(by_file);
+        let by_name = origin::of_tool(&self.tool.spec().name);
+        // Such as a tool of a plugin. The mark shows it in a saved session too, where the name says nothing.
+        let marked = by_file.or((reaches_out && by_name.is_none()).then_some(XOrigin::Observed));
+        let mut by = by_name.or(marked);
         let mut output = self.tool.run(self.job).await;
-        if let Some(by) = by_file {
+        if let Some(by) = marked {
             output.text = format!("{}\n{}", origin::mark(by), output.text);
         }
         output.user_said = output.user_said.filter(|_| asks);

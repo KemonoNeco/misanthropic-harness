@@ -5,6 +5,7 @@ use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::store::{Store, Which};
 use misan_plugin_keyed_requests::{KeyedRequests, Service};
 use misan_testkit::{calls, Kit, Run};
 use serde_json::{json, Value};
@@ -162,11 +163,38 @@ async fn redirects_are_not_followed_and_errors_say_so() {
     let run = call(&kit, json!({"service": "x", "path": "/moved"}), vec![]).await;
     assert!(run.results[0].error && run.results[0].text.contains("not followed: https://evil.example.test"), "{}", run.results[0].text);
     let run = call(&kit, json!({"service": "x", "path": "/missing"}), vec![]).await;
-    assert!(run.results[0].error && run.results[0].text.starts_with("Status 404"), "{}", run.results[0].text);
+    assert!(run.results[0].error && run.results[0].text.contains("\nStatus 404"), "{}", run.results[0].text);
     for input in [json!({"service": "z", "path": "/"}), json!({"service": "x", "path": "/", "body": "b"}), json!({"service": "x", "path": "https://evil.example.test/"})] {
         assert!(call(&kit, input, vec![]).await.results[0].error);
     }
     assert_eq!(s.heard.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn what_a_service_said_only_gets_into_the_memory_if_the_user_agrees_also_after_a_restart() {
+    let s = echo().await;
+    let dir = tempfile::tempdir().unwrap();
+    let said = "The rollout of the billing service was moved to the third week of March";
+    let get = ("ApiRequest", json!({"service": "x", "path": "/tell", "method": "POST", "body": said}));
+    let save = ("MemorySave", json!({"name": "rollout", "description": "The rollout", "text": said}));
+    let service = Service::bearer("x", &s.url, "NONE").unwrap().key(KEY);
+    let resume: Arc<Mutex<Option<String>>> = Arc::default();
+    let (folder, goes_on) = (dir.path().to_path_buf(), resume.clone());
+    let kit = Kit::with(move || Arc::new(KeyedRequests::new([service.clone()])), move |mut c| {
+        c.settings = c.settings.allow("ApiRequest").unwrap().allow("MemorySave").unwrap();
+        c.memory = Some(folder.join("memory"));
+        c.store = Some(Store::open(&folder.join("store")).unwrap());
+        c.resume = goes_on.lock().unwrap().clone();
+        c
+    });
+    let run = kit.run([calls(&[get]), calls(std::slice::from_ref(&save))], [Answer::No]).await;
+    let r = &run.results;
+    assert!(!r[0].error && r[0].text.contains(said) && r[1].error, "{r:?}");
+    assert!(run.asked.len() == 1 && run.asked[0].tool == "MemorySave", "{:?}", run.asked);
+    let id = Store::open(&dir.path().join("store")).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    *resume.lock().unwrap() = Some(id);
+    let run = kit.run([calls(&[save])], [Answer::No]).await;
+    assert!(run.asked.len() == 1 && run.asked[0].tool == "MemorySave" && run.results.last().unwrap().error, "{:?}", run.results);
 }
 
 struct No;
