@@ -1,0 +1,62 @@
+crates/tui/src/app.rs
+  s_67677344cf1a10::t_f181dbc895ab7e 4-6,9,11,15,18-20,23,28-32,62-69,72-75,77-78,89-96,116,120,123-126,134-138,152,154-158,193-196,198-219,224,230,304-320,342,369-372,403-414,418,425-427,436-457,461-472,484-489,506,518,536,539-554,562-586,588-625,627-638,640-671,676-703,705-715,717,719-760,763-782
+  s_67677344cf1a10::t_ad5759677ff74c 13,626
+  s_67677344cf1a10::t_bd50b4ea828369 197,672-674
+crates/tui/src/view.rs
+  s_67677344cf1a10::t_f181dbc895ab7e 5,7,20,141-145,148-149,151-152,158-163,206,221-223,233-267
+  s_67677344cf1a10::t_ad5759677ff74c 21,150
+  s_67677344cf1a10::t_dd5b79d76d221e 268
+crates/harness/tests/connections.rs
+  s_67677344cf1a10::t_bd50b4ea828369 748-789,1180-1191
+crates/tui/src/tests.rs
+  s_67677344cf1a10::t_bd50b4ea828369 89-92,94-95,508-730
+  s_67677344cf1a10::t_f181dbc895ab7e 98-99,362,374,383-384,502,506-507
+crates/tui/src/main.rs
+  s_67677344cf1a10::t_f181dbc895ab7e 4,24-25,46,68,87-89,93-96,107,114,120-138,141-142,147-151,155-156,168,173-175,179-188,190,194-211,227-229,233,242
+  s_67677344cf1a10::t_bd50b4ea828369 37,298-312,320
+  s_67677344cf1a10::t_c234f9e9707faa 297
+README.md
+  s_67677344cf1a10::t_faf3710b826d3d 114-128
+crates/tui/Cargo.toml
+  s_67677344cf1a10::t_f181dbc895ab7e 18
+crates/harness/src/model/claude.rs
+  s_67677344cf1a10::t_fdad3307874c59 3,6,18,34-35,39-44,145
+docs/architecture.md
+  s_67677344cf1a10::t_faf3710b826d3d 72-74
+crates/harness/src/model/http.rs
+  s_67677344cf1a10::t_fdad3307874c59 23-24,39-40,75,77,106-147,227-231
+crates/tui/src/lib.rs
+  s_67677344cf1a10::t_f181dbc895ab7e 23,25,33-35,37,39,44,47-48,60-84,92-101,103,105,108-109,111-172,174-187,197,204,206-207,210,213-227,230,237-239,242-243
+crates/harness/tests/long.rs
+  s_67677344cf1a10::t_bd50b4ea828369 6,643-696
+  s_67677344cf1a10::t_b37d3824520bf7 10
+crates/harness/src/agent.rs
+  s_67677344cf1a10::t_fdad3307874c59 124-135,503-507,946,1104-1125,1128,1135-1136,1161,1213-1217,1223-1224,1236
+crates/tui/src/terminal.rs
+  s_67677344cf1a10::t_f181dbc895ab7e 3,39-41
+  s_67677344cf1a10::t_75556ad9cccb80 42-43
+Cargo.lock
+  s_67677344cf1a10::t_0b601a0a79f2e4 78,200-205,610,1414,2056,2814,2868
+crates/tui/src/command.rs
+  s_67677344cf1a10::t_62a90d474e343b 1-80
+crates/tui/src/link.rs
+  s_67677344cf1a10::t_b7b84ed15bada5 5-6,8,11,34-38,52-64,68,78-79,144-152
+crates/tui/src/menu.rs
+  s_67677344cf1a10::t_a5798507fe7d99 1-81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "72d68122e5cff94b3735022aeda6df8d2fe05258",
+  "prompts": {},
+  "sessions": {
+    "s_67677344cf1a10": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "067ec66c-db27-45c4-9b76-e97b3e70da73",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
