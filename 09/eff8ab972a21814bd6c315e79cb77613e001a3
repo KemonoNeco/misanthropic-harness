@@ -1,0 +1,49 @@
+Cargo.lock
+  s_097e6c62d40087::t_ecaf90e69e1f09 2075,2250-2262
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_2c6414b7307cd7 7,953-954,958-963,1172-1182
+crates/harness/src/plugin.rs
+  s_097e6c62d40087::t_2688736ce39368 18
+crates/harness/src/plugin/hooks.rs
+  s_097e6c62d40087::t_173bc3d8163f9a 4,52-58,121-126
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_65a19bcc97818f 3-4,10
+plugins/example/src/short.rs
+  s_097e6c62d40087::t_b84beb439c66a0 1-27
+plugins/example/tests/short.rs
+  s_097e6c62d40087::t_72be2e77780850 1-78
+plugins/router/Cargo.toml
+  s_097e6c62d40087::t_8090469bf4a6cd 1-21
+plugins/router/src/budget.rs
+  s_097e6c62d40087::t_23da1239a27b3e 1-554
+plugins/router/src/choice.rs
+  s_097e6c62d40087::t_22cf333dbcffa7 1-125
+plugins/router/src/label.rs
+  s_097e6c62d40087::t_27ed64cf7f1b85 1-127
+plugins/router/src/lib.rs
+  s_097e6c62d40087::t_24483edceb78b9 1-1183
+plugins/router/src/request.rs
+  s_097e6c62d40087::t_417d4a89a3c169 1-200
+plugins/router/src/tiers.rs
+  s_097e6c62d40087::t_39361b64dc0e87 1-196
+plugins/router/tests/router.rs
+  s_097e6c62d40087::t_0c2460ced2c230 1-1105
+programs/assistant/src/routes.rs
+  s_097e6c62d40087::t_2d6addf1a48aa0 242-243
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "09eff8ab972a21814bd6c315e79cb77613e001a3",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
