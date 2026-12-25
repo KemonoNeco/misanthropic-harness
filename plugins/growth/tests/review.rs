@@ -475,6 +475,21 @@ async fn topics_from_folders_that_are_not_cleared_stay_here_in_a_tidy_up() {
 }
 
 #[tokio::test]
+async fn a_review_hears_of_no_topic_from_a_folder_that_is_not_cleared() {
+    let w = World::new();
+    w.talk(&[("Hello there my friend", vec![])]).await;
+    let id = w.ids().remove(0);
+    w.put("learned/observations/here.md", &format!("About: Likes boats.\n- 2026-12-01 | {id} | talk | for | \"boats\"\n"));
+    // Already part of the character, but still from elsewhere.
+    w.put("learned/observations/merger.md", "About: Plans a merger.\n- 2026-12-01 | gone | talk | for | \"merger\"\n- 2026-12-02 | x | applied\n");
+    let cleared = Reviews { folders: Some(vec![w.dir.path().join("project")]), ..w.reviews() };
+    let sent = format!("{:?}", w.review(&id, vec![], &cleared).await.1);
+    assert!(sent.contains("Likes boats") && !sent.contains("merger"), "{sent}");
+    w.learned().keep("reviewed", |r: &mut Value| r["seen"] = json!({})).unwrap();
+    assert!(format!("{:?}", w.review(&id, vec![], &w.reviews()).await.1).contains("merger"));
+}
+
+#[tokio::test]
 async fn a_change_that_failed_can_be_done_over_and_the_warning_about_others_goes_on() {
     let w = World::new();
     w.put(SELF, "I am Ada.\n");

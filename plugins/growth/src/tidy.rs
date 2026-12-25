@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 const DAY: u64 = 24 * 60 * 60;
 
 /// Whether the model may see what was taken from this conversation. Of one that is gone, nobody knows where it was.
-fn may_see(how: &Reviews, store: Option<&Store>, session: &str) -> bool {
+pub(crate) fn may_see(how: &Reviews, store: Option<&Store>, session: &str) -> bool {
     how.folders.is_none() || store.and_then(|s| s.get(session).ok()).is_some_and(|s| how.may_see(&s.project))
 }
 

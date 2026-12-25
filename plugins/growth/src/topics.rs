@@ -84,9 +84,9 @@ pub fn load(learned: &Learned) -> Vec<Topic> {
     names.iter().filter_map(|n| Some(Topic::parse(n, &learned.read(&file(n))?))).collect()
 }
 
-/// Each topic in a line.
-pub fn list(learned: &Learned) -> String {
-    load(learned).iter().map(|t| format!("- {}: {}", t.name, t.about)).collect::<Vec<_>>().join("\n")
+/// Each topic in a line, if it only comes from conversations that may be seen.
+pub fn list(learned: &Learned, may_see: impl Fn(&str) -> bool) -> String {
+    load(learned).iter().filter(|t| t.lines.iter().filter_map(|l| seen(l)).all(|s| may_see(s.session))).map(|t| format!("- {}: {}", t.name, t.about)).collect::<Vec<_>>().join("\n")
 }
 
 /// Those that enough conversations speak for.

@@ -306,7 +306,8 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| matches!(p.what, What::User(_))) {
-        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset);
+        let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
+        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset, may_see);
         c.over = Some(session.into());
         let before = learned.journal().last().map_or(0, |c| c.id);
         done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", task).await?;
@@ -325,13 +326,13 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     Ok(done)
 }
 
-fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32) -> String {
+fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32, may_see: impl Fn(&str) -> bool) -> String {
     let mut text = prompts::review(growth);
     if growth.character {
         let f = signs::Figures::of(new, offset);
         let figures: Vec<_> = signs::Figures::NAMES.iter().filter_map(|n| Some(format!("- {n}: {}", f.named(n)?))).collect();
         text += &format!("\n\nWhat the harness counted, for `figure`:\n{}", figures.join("\n"));
-        let topics = topics::list(learned);
+        let topics = topics::list(learned, may_see);
         let topics = if topics.is_empty() { "none yet".into() } else { topics };
         text += &format!("\n\nYour topics so far:\n{topics}");
         if learned.read(SELF).is_none() {
