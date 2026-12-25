@@ -36,9 +36,9 @@ pub struct Config {
     pub record: Recorder,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
-    /// each time a tool is loaded, the service can't use its cache for the next request, the whole conversation costs
-    /// its full price once more, and Claude loses its reasoning so far. So hold back only what most conversations never
-    /// need.
+    /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
+    /// costs its full price once more. Only newer Claude models can add a tool without that. So hold back only what most
+    /// conversations never need.
     pub hold_back: Vec<String>,
     /// Folders with skills. Of several with the same name, the first counts. Default: `.claude/skills` in the home
     /// folder and in the project.
@@ -455,7 +455,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
-    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env);
+    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.model.window());
     let (found, (from_servers, failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);
@@ -483,6 +483,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     c.options.system = prompt.text.clone();
 
     let names: Vec<_> = team_folders.iter().map(|a| (a.name.clone(), a.about.clone())).collect();
+    let of_team = team_folders.iter().map(|a| (format!("The agent {:?}", a.name), a.role.tools.clone().unwrap_or_default()));
+    let wanted: Vec<_> =
+        std::iter::once(("This agent".to_string(), role.tools.clone().unwrap_or_default())).chain(of_team).collect();
     let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
     let mut kinds = HashMap::new();
     let folders = team_folders.into_iter().zip(their_skills).map(|(a, s)| (Some(a), s)).chain([(None, None)]);
@@ -613,9 +616,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
     by_others.iter().for_each(|t| guard.saw(t));
     let is_there = |n: &&String| tools.iter().any(|t| n.eq_ignore_ascii_case(&t.spec().name)) || n.starts_with("mcp__");
-    let missing = role.tools.iter().flatten().find(|n| !is_there(n) && !RESERVED.contains(&n.as_str()));
-    if let Some(name) = missing {
-        return Err(wrong(format!("This agent may use the tool {name:?}, but there is none of that name.")));
+    let may_lack = |n: &&String| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n));
+    for (who, names) in &wanted {
+        if let Some(name) = names.iter().find(|n| !is_there(n) && !may_lack(n)) {
+            return Err(wrong(format!("{who} may use the tool {name:?}, but there is none of that name.")));
+        }
     }
     let tools = hold_back(without(only(tools, &role), &off), &c.hold_back);
     // From here on the agent stops the tasks when it goes away.

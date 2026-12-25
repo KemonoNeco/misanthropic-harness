@@ -1924,8 +1924,17 @@ fn published(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) {
         match (name, two) {
             // A gist is there for all who have its address, also one that is not listed.
             ("gh", ("pr", "merge") | ("release", "create") | ("gist", "create" | "edit")) => found.push(PublishPublic),
-            ("gh", ("pr", "close" | "comment" | "review") | ("issue", "create" | "close" | "comment")) => found.push(SendAsUser),
-            ("gh", ("release" | "repo", "delete")) => found.push(PermanentDelete),
+            ("gh", ("pr", "create" | "edit" | "ready" | "close" | "reopen" | "comment" | "review")
+                | ("issue", "create" | "edit" | "close" | "reopen" | "comment")) => found.push(SendAsUser),
+            ("gh", ("release" | "repo" | "issue" | "gist", "delete") | ("release", "delete-asset")) => found.push(PermanentDelete),
+            // Where the words stand is not looked at, so a `delete` elsewhere counts too.
+            ("gh", ("api", _)) if ["-xdelete", "-x=delete", "--method=delete"].iter().any(|w| has(w))
+                || ((has("-x") || has("--method")) && has("delete")) => found.push(PermanentDelete),
+            ("gh", ("release", "edit" | "upload")) => found.push(PublishPublic),
+            ("gh", ("repo", "create")) if has("--public") => found.push(PublishPublic),
+            ("gh", ("repo", "edit")) if has("--visibility=public") || (has("--visibility") && has("public")) => {
+                found.push(PublishPublic)
+            }
             ("cargo" | "npm" | "pnpm" | "yarn" | "bun" | "uv", ("publish", _)) if !tries => found.push(PublishPublic),
             ("yarn", ("workspace", _)) if !tries && words[2] == "publish" => found.push(PublishPublic),
             ("npm" | "pnpm", ("unpublish", _)) if !tries => found.push(PermanentDelete),

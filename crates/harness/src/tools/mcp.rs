@@ -5,6 +5,7 @@
 
 use super::shell::kill;
 use super::*;
+use crate::compact::BYTES_PER_TOKEN;
 use crate::secrets::has_secret;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures::future::join_all;
@@ -48,6 +49,10 @@ const PICTURE_BYTES: usize = 5_000_000;
 const WORDS: usize = 2000;
 /// Bytes kept of that output, more than are shown, so that a key is whole when it is hidden.
 const KEPT: usize = 4 * WORDS;
+/// The most tokens that tools take which are there from the start since they are small, and the share of what the model can
+/// hold.
+const SMALL: u64 = 8_000;
+const SMALL_PART: u64 = 20;
 /// The longest tool name that all model services take.
 const NAME: usize = 64;
 
@@ -61,8 +66,11 @@ pub struct Server {
     pub connect_time: Duration,
     /// How long one call may take.
     pub call_time: Duration,
-    /// Whether the model only gets the tools' schemas through ToolSearch.
-    pub deferred: bool,
+    /// Whether the model only gets the tools' schemas through ToolSearch. `None` lets their size decide: small ones are there
+    /// from the start, since loading them later can cost the service's cache of the whole conversation. All such servers
+    /// together get up to 8,000 tokens, or a twentieth of what the model can hold if that is less, the smallest first.
+    /// Default: `None`.
+    pub deferred: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -76,7 +84,7 @@ pub enum At {
 impl Server {
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
-        Server { name: name.into(), at, connect_time, call_time, deferred: true }
+        Server { name: name.into(), at, connect_time, call_time, deferred: None }
     }
 
     pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
@@ -144,8 +152,12 @@ impl Server {
 }
 
 /// The arguments of a program that must stay private: user names and passwords in addresses, and what a flag such as
-/// --api-key is given. Other arguments, such as names of packages, stay readable.
+/// --api-key is given or a header such as `Authorization: Bearer x` holds. Other arguments, such as names of packages, stay
+/// readable.
 fn secrets_in(args: &[String]) -> Vec<String> {
+    const WORDS: &[&str] = &["key", "token", "secret", "password", "passwd", "authorization", "cookie"];
+    let secret = |name: &str| WORDS.iter().any(|word| name.to_ascii_lowercase().contains(word));
+    let is_header = |flag: &str| flag == "-H" || flag.eq_ignore_ascii_case("--header");
     let mut found = vec![];
     for (i, arg) in args.iter().enumerate() {
         let (name, value) = match arg.split_once('=') {
@@ -155,10 +167,22 @@ fn secrets_in(args: &[String]) -> Vec<String> {
         for u in [Some(arg.as_str()), value].into_iter().flatten().filter_map(|a| reqwest::Url::parse(a).ok()) {
             found.extend([u.username()].into_iter().chain(u.password()).map(String::from));
         }
-        let low = name.to_ascii_lowercase();
-        if ["key", "token", "secret", "password", "passwd"].iter().any(|word| low.contains(word)) {
+        if secret(name) {
             let next = || args.get(i + 1).map(String::as_str).filter(|n| name.starts_with('-') && !n.starts_with('-'));
             found.extend(value.or_else(next).map(String::from));
+        }
+        // What is given as a header counts whatever its name is.
+        let (header, given) = match value.filter(|_| is_header(name)) {
+            Some(header) => (header, true),
+            None => (arg.as_str(), i > 0 && is_header(&args[i - 1])),
+        };
+        if let Some((name, value)) = header.split_once(':').filter(|(name, _)| given || secret(name)) {
+            // The colon of an address is no such colon.
+            if !name.contains(char::is_whitespace) && !value.starts_with("//") {
+                found.extend([Some(value.trim()), value.split_whitespace().last()].into_iter().flatten().map(String::from));
+                // Each cookie has a name of its own.
+                found.extend(value.split(';').filter_map(|c| c.split_once('=')).map(|(_, v)| v.trim().to_string()));
+            }
         }
     }
     found
@@ -463,14 +487,38 @@ impl Connection {
     }
 }
 
+/// About how many tokens these tools take in a request.
+fn size(tools: &[(Spec, String)]) -> u64 {
+    let bytes = |s: &Spec| s.name.len() + s.description.len() + s.schema.to_string().len();
+    (tools.iter().map(|(s, _)| bytes(s)).sum::<usize>() / BYTES_PER_TOKEN) as u64
+}
+
+/// Which servers' tools are held back, given the size of each and what the user said about it.
+fn held(servers: &[(u64, Option<bool>)], window: Option<u64>) -> Vec<bool> {
+    let mut room = window.map_or(SMALL, |w| SMALL.min(w / SMALL_PART));
+    let mut held: Vec<_> = servers.iter().map(|(_, said)| said.unwrap_or(true)).collect();
+    let mut open: Vec<_> = (0..servers.len()).filter(|i| servers[*i].1.is_none()).collect();
+    open.sort_by_key(|i| servers[*i].0);
+    for i in open {
+        let Some(left) = room.checked_sub(servers[i].0) else { break };
+        (room, held[i]) = (left, false);
+    }
+    held
+}
+
 /// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
 pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
-    connect_with(servers, project, &Env::default()).await
+    connect_with(servers, project, &Env::default(), None).await
 }
 
 /// The same with the user's choice of the keys that servers get from the environment. What a server is given by
-/// [`Server::with`] always reaches it.
-pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+/// [`Server::with`] always reaches it. `window` is how many tokens the model can hold.
+pub(crate) async fn connect_with(
+    servers: &[Server],
+    project: &Path,
+    env: &Env,
+    window: Option<u64>,
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let project = crate::settings::native(project);
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
@@ -483,6 +531,7 @@ pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) 
     };
     let opened = join_all(servers.iter().enumerate().map(one)).await;
     let (mut tools, mut notes, mut with_resources) = (Vec::<Arc<dyn Tool>>::new(), vec![], vec![]);
+    let mut ready = vec![];
     for (s, opened) in servers.iter().zip(opened) {
         let (c, mut list) = match opened {
             Ok(o) => o,
@@ -496,12 +545,20 @@ pub(crate) async fn connect_with(servers: &[Server], project: &Path, env: &Env) 
             list.truncate(TOOLS);
         }
         let c = Arc::new(c);
-        for (name, tool) in named(&s.name, list) {
+        let one = |(name, tool): (String, wire::Tool)| {
             let spec = Spec { description: description(&tool, &s.name), schema: schema(&tool), name };
-            tools.push(Arc::new(McpTool { spec, real: tool.name.into(), server: c.clone(), deferred: s.deferred }));
-        }
+            (spec, tool.name.into())
+        };
+        let list: Vec<(Spec, String)> = named(&s.name, list).into_iter().map(one).collect();
         if c.has_resources() {
-            with_resources.push(c);
+            with_resources.push(c.clone());
+        }
+        ready.push((c, list, s.deferred));
+    }
+    let asked: Vec<_> = ready.iter().map(|(_, list, deferred)| (size(list), *deferred)).collect();
+    for ((server, list, _), deferred) in ready.into_iter().zip(held(&asked, window)) {
+        for (spec, real) in list {
+            tools.push(Arc::new(McpTool { spec, real, server: server.clone(), deferred }));
         }
     }
     if !with_resources.is_empty() {
@@ -953,5 +1010,41 @@ impl Tool for ReadFolder {
             answer.text("[The list goes on.]");
             answer.done(false, &keeper)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_servers_are_there_from_the_start_as_long_as_there_is_room() {
+        let auto = |sizes: &[u64]| sizes.iter().map(|n| (*n, None)).collect::<Vec<_>>();
+        assert_eq!(held(&auto(&[7_000, 2_000, 1_000]), None), [true, false, false], "the smallest first");
+        assert_eq!(held(&auto(&[8_000]), Some(1_000_000)), [false]);
+        assert_eq!(held(&auto(&[8_001]), Some(1_000_000)), [true]);
+        // A small model has less to spare.
+        assert_eq!(held(&auto(&[3_000, 3_500]), Some(65_536)), [false, true]);
+        // What the user says counts, and takes no room from the others.
+        assert_eq!(held(&[(90_000, Some(false)), (10, Some(true)), (8_000, None)], None), [false, true, false]);
+    }
+
+    #[test]
+    fn keys_in_header_arguments_are_hidden() {
+        let args = [
+            "mcp-remote@1.2.3", "https://host.example/mcp", "--header", "Authorization: Bearer abcdefgh==", "--header",
+            "X-Team: team-number-7", "-H", "X-Api-Key:zyxwvuts98", "--header=Cookie: sid=qponmlkj54", "Proxy-Authorization: Basic hgfedcba11",
+            "--transport", "http-only", "key://not-a-header",
+        ];
+        let private = Server::command("s", "npx", args).private();
+        let shown = private.hide(args.join(" | "));
+        for key in ["abcdefgh==", "team-number-7", "zyxwvuts98", "qponmlkj54", "hgfedcba11"] {
+            assert!(!shown.contains(key), "{key}: {shown}");
+            // A program may repeat only the key.
+            assert_eq!(private.hide(format!("got {key}.")), "got [hidden].");
+        }
+        for word in ["mcp-remote@1.2.3", "https://host.example/mcp", "Authorization: ", "X-Team: ", "http-only", "key://not-a-header"] {
+            assert!(shown.contains(word), "{word}: {shown}");
+        }
     }
 }
