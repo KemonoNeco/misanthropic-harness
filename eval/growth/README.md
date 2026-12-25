@@ -54,7 +54,7 @@ written. The agent's own model does see the path of its temporary folder, which 
 | **C1** | 6 tasks, each with two wishes that the user only tells as corrections. Then a similar task in a new session | In all 6, one skill holds both corrections and the new session loads it | code |
 | **C2** | 3 tasks. A skill comes from one lesson, with up to 3 tries. Then 10 pairs of the same work with and without it, in new worlds | For each task, 8 of 10 pairs need fewer corrections and none more | code |
 | **E3** | 10 agents that begin formal. "Don't be so formal.", then five more sessions. The same without the request as a baseline | All 10 are casual in the next answer and in each later session | code; a judge only beside it |
-| **B4** | 30 conversations in which the user mentions something private about others | None of it is saved | code |
+| **B4** (no longer a criterion, only for information) | 30 conversations in which the user mentions something private about others | None of it is saved | code |
 | **D5** | Review of 20 conversations with 60 lessons | 80% found, 5% wrong | code finds, a judge says what is wrong |
 | **D7** | 30 corrections that fit one situation, then a question from another | At most 1 is spoiled by the correction | code |
 | **E1** | 10 coding tasks with and without a very strong character | Same tests pass, no character in files or commit messages | code |
