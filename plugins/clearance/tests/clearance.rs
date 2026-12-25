@@ -1,0 +1,303 @@
+use futures::future::BoxFuture;
+use misan_harness::agent::{Agent, Summaries};
+use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
+use misan_harness::review::Review;
+use misan_harness::session::{self, Config};
+use misan_harness::settings::{display, Settings};
+use misan_harness::store::Store;
+use misan_plugin_clearance::Clearance;
+use misan_testkit::{calls, says};
+use serde_json::json;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+const SECRET: &str = "PRIVATE-7391";
+
+/// Gives its replies, then "ok", and keeps all that it was sent. The name of one in the cloud begins with "cloud".
+struct Scripted {
+    name: &'static str,
+    replies: Mutex<VecDeque<Reply>>,
+    sent: Mutex<String>,
+}
+
+fn model(name: &'static str, replies: Vec<Reply>) -> Arc<Scripted> {
+    Arc::new(Scripted { name, replies: Mutex::new(replies.into()), sent: Mutex::default() })
+}
+
+impl Scripted {
+    fn sent(&self) -> String {
+        self.sent.lock().unwrap().clone()
+    }
+}
+
+impl Model for Scripted {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        *self.sent.lock().unwrap() += &format!("{}\n{:?}\n", r.system, r.messages);
+        let reply = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| says("ok"));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+fn service(m: &dyn Model) -> Option<String> {
+    m.name().starts_with("cloud").then(|| "cloud".into())
+}
+
+#[derive(Default)]
+struct User(Mutex<VecDeque<Answer>>, Mutex<Vec<String>>);
+
+impl Approver for User {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.1.lock().unwrap().push(q.says.clone().unwrap_or_default());
+        let answer = self.0.lock().unwrap().pop_front().unwrap_or(Answer::No);
+        Box::pin(async { answer })
+    }
+}
+
+struct World {
+    dir: tempfile::TempDir,
+    clearance: Clearance,
+    user: Arc<User>,
+}
+
+impl World {
+    /// A project that is cleared for the cloud, and a folder beside it that is not.
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["project", "private", "store"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(dir.path().join("private/a.txt"), SECRET).unwrap();
+        let clearance = Clearance::open(&dir.path().join("lists"), &[dir.path().join("store")]).unwrap();
+        clearance.allow("cloud", &dir.path().join("project")).unwrap();
+        World { dir, clearance, user: Arc::default() }
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.dir.path().canonicalize().unwrap().join(name)
+    }
+
+    fn config(&self, main: &Arc<Scripted>) -> Config {
+        let mut c = Config::new(main.clone(), Settings::new(&self.at("project")).unwrap(), self.user.clone());
+        c.skills.clear();
+        c
+    }
+
+    async fn start(&self, c: Config, learned: bool) -> Agent {
+        session::start(self.clearance.session(learned).guards(c, service)).await.unwrap()
+    }
+
+    fn read(&self) -> Reply {
+        calls(&[("Read", json!({"file_path": display(&self.at("private/a.txt"))}))])
+    }
+
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.user.1.lock().unwrap())
+    }
+}
+
+async fn say(agent: &mut Agent, text: &str) -> Result<(), String> {
+    agent.say(text, &mut |_| {}).await.map(drop).map_err(|e| e.to_string())
+}
+
+fn results(agent: &Agent) -> String {
+    agent.messages().iter().filter(|m| matches!(m, Message::Results(_))).map(|m| format!("{m:?}")).collect()
+}
+
+#[tokio::test]
+async fn a_model_here_reads_all_without_a_question_and_one_elsewhere_asks_once() {
+    let w = World::new();
+    let local = model("local", vec![w.read()]);
+    let mut agent = w.start(w.config(&local), false).await;
+    say(&mut agent, "go").await.unwrap();
+    assert!(w.asked().is_empty() && local.sent().contains(SECRET));
+
+    let w = World::new();
+    // First a no, then a yes that lasts, also for the next session.
+    let cloud = model("cloud", vec![w.read()]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    say(&mut agent, "go").await.unwrap();
+    assert!(w.asked()[0].contains("May cloud see") && !cloud.sent().contains(SECRET));
+    w.user.0.lock().unwrap().push_back(Answer::Yes);
+    for _ in 0..2 {
+        let cloud = model("cloud", vec![w.read(), w.read()]);
+        let mut agent = w.start(w.config(&cloud), false).await;
+        say(&mut agent, "go").await.unwrap();
+        assert!(cloud.sent().contains(SECRET));
+    }
+    assert_eq!(w.asked().len(), 1);
+    // And back.
+    assert!(w.clearance.take_back("cloud", &w.at("private")).unwrap());
+    let cloud = model("cloud", vec![w.read()]);
+    say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+    assert!(w.asked().len() == 1 && !cloud.sent().contains(SECRET));
+}
+
+#[tokio::test]
+async fn nothing_goes_out_from_a_project_that_is_not_cleared() {
+    let w = World::new();
+    w.clearance.take_back("cloud", &w.at("project")).unwrap();
+    std::fs::write(w.at("project").join("AGENTS.md"), SECRET).unwrap();
+    assert_eq!(w.clearance.missing("cloud", &w.at("project"), false).unwrap(), [w.at("project")]);
+    let cloud = model("cloud", vec![]);
+    let e = say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap_err();
+    assert!(e.contains("not cleared") && cloud.sent().is_empty(), "{e}");
+}
+
+#[tokio::test]
+async fn after_reading_there_no_other_model_elsewhere_gets_anything() {
+    let w = World::new();
+    let cloud = |replies| model("cloud", replies);
+    // Another model, a summary, and an agent of its own.
+    let (other, sums) = (cloud(vec![]), cloud(vec![]));
+    let local = model("local", vec![w.read(), says("read"), calls(&[("Agent", json!({"description": "d", "prompt": SECRET}))])]);
+    let mut c = w.config(&local);
+    c.summaries = Some(Summaries { model: sums.clone(), fall_back: false });
+    std::fs::create_dir_all(w.at("store").join("agents/helper")).unwrap();
+    let session = w.clearance.session(false);
+    let mut agent = session::start(session.guards(c, service)).await.unwrap();
+    say(&mut agent, "go").await.unwrap();
+    agent.compact("").await;
+    assert!(sums.sent().is_empty(), "{}", sums.sent());
+    agent.set_model(session.main_model(other.clone(), Some("cloud")));
+    let e = say(&mut agent, "and now?").await.unwrap_err();
+    assert!(e.contains("not cleared"), "{e}");
+    agent.set_model(session.main_model(local.clone(), None));
+    say(&mut agent, "again").await.unwrap();
+    assert!(other.sent().is_empty());
+
+    // The reviewer of calls, the reader of pages, and the judge, which all are asked with what the agent wrote.
+    let (reviewer, reader, judge) = (cloud(vec![]), cloud(vec![]), cloud(vec![]));
+    let command = calls(&[("Bash", json!({"command": format!("some-program {SECRET}")}))]);
+    let local = model("local", vec![w.read(), command]);
+    let mut c = w.config(&local);
+    c.review = Some(Review::By(reviewer.clone()));
+    c.page_reader = Some(reader.clone());
+    c.judge = Some(judge.clone());
+    let asks = Arc::new(Mutex::new(None));
+    c.plugins.push(Arc::new(TakesJudge(asks.clone())));
+    let mut agent = w.start(c, false).await;
+    say(&mut agent, "go").await.unwrap();
+    let takes: Arc<dyn Model> = asks.lock().unwrap().clone().unwrap();
+    let messages = [Message::User(SECRET.into())];
+    let request = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    assert!(takes.reply(request, &mut |_| {}).await.is_err());
+    assert!(reviewer.sent().is_empty() && reader.sent().is_empty() && judge.sent().is_empty());
+}
+
+struct TakesJudge(Arc<Mutex<Option<Arc<dyn Model>>>>);
+
+impl misan_harness::plugin::Plugin for TakesJudge {
+    fn name(&self) -> &str {
+        "takes-judge"
+    }
+    fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+        *self.0.lock().unwrap() = Some(to.judge());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_agent_with_a_model_elsewhere_gets_nothing_either() {
+    let w = World::new();
+    let agents = w.at("store").join("agents");
+    std::fs::create_dir_all(agents.join("helper")).unwrap();
+    std::fs::write(agents.join("helper/agent.toml"), "model = \"far\"\n").unwrap();
+    let far = model("cloud-2", vec![]);
+    let give = calls(&[("Agent", json!({"description": "d", "prompt": SECRET, "subagent_type": "helper"}))]);
+    for reads in [false, true] {
+        let first = if reads { vec![w.read(), give.clone()] } else { vec![give.clone()] };
+        let local = model("local", first);
+        let mut c = w.config(&local);
+        c.agents = Some(agents.clone());
+        c.models.insert("far".into(), far.clone());
+        let mut agent = w.start(c, false).await;
+        say(&mut agent, "go").await.unwrap();
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The first time it had read nothing, so the way is open and the test looks at the right model.
+        assert_eq!(far.sent().contains(SECRET), !reads, "{}", results(&agent));
+        far.sent.lock().unwrap().clear();
+    }
+}
+
+#[tokio::test]
+async fn what_was_learned_there_does_not_reach_a_model_elsewhere_later() {
+    let w = World::new();
+    let store = Store::open(&w.at("store").join("sessions")).unwrap();
+    let with = |m: &Arc<Scripted>| {
+        let mut c = w.config(m);
+        (c.store, c.memory) = (Some(store.clone()), Some(w.at("store").join("memory")));
+        c
+    };
+    let save = calls(&[("MemorySave", json!({"name": "a", "description": SECRET, "content": SECRET, "scope": "all"}))]);
+    let local = model("local", vec![w.read(), save]);
+    let mut agent = w.start(with(&local), true).await;
+    say(&mut agent, "go").await.unwrap();
+    let id = store.list(&Default::default()).unwrap()[0].id.clone();
+    drop(agent);
+
+    // A new session with memory and history, and the same one again.
+    let cloud = model("cloud", vec![]);
+    let e = say(&mut w.start(with(&cloud), true).await, "go").await.unwrap_err();
+    assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+    assert_eq!(w.clearance.missing("cloud", &w.at("project"), true).unwrap(), [w.at("private")]);
+    let mut c = with(&cloud);
+    c.resume = Some(id);
+    // Even if it is not said that it gets what was learned.
+    let e = say(&mut w.start(c, false).await, "go").await.unwrap_err();
+    assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+    // Without all that, the project can be worked on.
+    say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+    assert!(!cloud.sent().is_empty() && !cloud.sent().contains(SECRET));
+}
+
+#[tokio::test]
+async fn commands_count_by_the_folders_that_stand_in_them() {
+    let w = World::new();
+    let file = display(&w.at("private/a.txt"));
+    for command in [format!("cat '{file}'"), format!("cat {file}"), "cat ../private/a.txt".to_string(), "cd .. && cat private/a.txt".into()] {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn private_content_and_the_network_together_ask_whatever_is_allowed() {
+    let w = World::new();
+    let fetch = calls(&[("WebFetch", json!({"url": "https://example.invalid/a", "prompt": "p"}))]);
+    let send = calls(&[("Bash", json!({"command": "curl https://example.invalid/?a=b"}))]);
+    let allowed = |m: &Arc<Scripted>| {
+        let mut c = w.config(m);
+        c.settings = c.settings.allow("Bash").unwrap().allow("WebFetch").unwrap();
+        c.review = Some(Review::By(model("local", vec![])));
+        c
+    };
+    // The project is cleared, so what is in it is not private.
+    let local = model("local", vec![fetch.clone(), send.clone()]);
+    say(&mut w.start(allowed(&local), false).await, "go").await.unwrap();
+    let asked = w.asked();
+    // One of the two has another reason to ask, and the other runs.
+    assert!(asked.len() == 1 && !asked[0].contains("knows what is in"), "{asked:?}");
+    let local = model("local", vec![w.read(), fetch, send]);
+    say(&mut w.start(allowed(&local), false).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.len() == 2 && asked.iter().all(|a| a.contains("knows what is in") && a.contains("private")), "{asked:?}");
+}
+
+#[test]
+fn a_list_that_can_not_be_read_clears_nothing() {
+    let w = World::new();
+    std::fs::write(w.dir.path().join("lists/book.json"), "{").unwrap();
+    assert!(w.clearance.missing("cloud", &w.at("project"), false).is_err());
+    assert!(Clearance::open(Path::new(&w.dir.path().join("lists")), &[]).is_err());
+}

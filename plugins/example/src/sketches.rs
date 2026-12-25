@@ -1,7 +1,8 @@
 //! Shows how a program gives agents a folder besides the project, in which they change files without a question.
 
-use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::plugin::{Look, Plugin, Registry};
 use misan_harness::settings::display;
+use misan_harness::tools::Access;
 use std::io;
 use std::path::PathBuf;
 
@@ -15,8 +16,13 @@ impl Plugin for Sketches {
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         let folder = to.settings().may_grant(&self.0).map_err(io::Error::other)?;
-        to.instructions(&format!("Drafts go into {}.", display(&folder)));
-        to.settings().folders().add(folder);
+        to.instructions(&format!("Drafts go into {}. Those whose name begins with final are done.", display(&folder)));
+        to.settings().folders().add(folder.clone());
+        let is_final = move |p: &PathBuf| p.starts_with(&folder) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("final"));
+        to.asks(move |look: &Look| match look.access {
+            Access::Change(files) if files.real().iter().any(&is_final) => Some("This draft is marked as final.".into()),
+            _ => None,
+        });
         Ok(())
     }
 }

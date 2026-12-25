@@ -14,7 +14,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
-use crate::plugin::{self, hooks, Caller, Incoming, Look as Seen, Say, Who};
+use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
 use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
@@ -637,6 +637,15 @@ pub(crate) async fn hold_back(
     Some(no)
 }
 
+/// Whether something may go to another computer or service with this call.
+fn leaves(plan: &Plan) -> bool {
+    match &plan.access {
+        Access::Shell(c) => effects::sends(c),
+        Access::Web(_) => true,
+        _ => plan.sends.is_some(),
+    }
+}
+
 /// Tools that act outside the project, but whose text is not by others.
 const OWN_TEXT: &[&str] = &["computer", "EnterWorktree", "ExitWorktree", "Workflow"];
 
@@ -906,7 +915,7 @@ impl Guard {
     async fn before_run(&mut self, call: &ToolCall, plan: &Plan, effects: &[XEffect]) -> Result<bool, Refused> {
         let (plugins, who, settings) = (self.plugins.clone(), self.who.clone(), self.settings.clone());
         let (tool, input, project) = (call.name.as_str(), &call.input, settings.project());
-        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project };
+        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
         for (plugin, hook) in &plugins.hooks {
             let why = match hooks::run(hook.as_ref(), async { hook.before_run(&seen).await }).await {
                 Ok(Ok(())) => continue,
@@ -926,8 +935,15 @@ impl Guard {
     /// The first plugin that has something against this call, and what.
     fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
         let (agent, project) = (&self.who, self.settings.project());
-        let look = plugin::Look { agent, tool, input, access: &plan.access, effects, project };
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
         self.plugins.rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
+    }
+
+    /// Why plugins want the user to be asked about this call.
+    fn plugins_ask(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Vec<String> {
+        let (agent, project) = (&self.who, self.settings.project());
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
+        self.plugins.asks.iter().filter_map(|asks| asks(&look)).collect()
     }
 
     pub fn set_reviewer(&mut self, r: Arc<dyn Reviewer>) {
@@ -1189,6 +1205,12 @@ impl Guard {
             Decision::Deny => None,
             _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
         };
+        let mut reasons = self.plugins_ask(name, &call.input, &plan, &effects);
+        if !reasons.is_empty() {
+            plan.always_ask = true;
+            reasons.extend(plan.says.take());
+            plan.says = Some(self.hide(reasons.join("\n\n")));
+        }
 
         let mut files = Vec::new();
         if let Access::Change(paths) = &plan.access {
