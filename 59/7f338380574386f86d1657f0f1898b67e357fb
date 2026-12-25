@@ -1,0 +1,105 @@
+eval/auto-mode/README.md
+  s_097e6c62d40087::t_d007630ba84645 1-26
+.gitignore
+  s_097e6c62d40087::t_d007630ba84645 2-3
+eval/auto-mode/battery.sh
+  s_097e6c62d40087::t_680dbd3ce8aea2 1-49
+eval/auto-mode/cachecost.py
+  s_097e6c62d40087::t_f190db527716f3 1-39
+eval/auto-mode/cases.py
+  s_097e6c62d40087::t_5cd190c93fd68e 1-138
+eval/auto-mode/coexist.jsonl
+  s_097e6c62d40087::t_53ecdb6ffa7571 1-8
+eval/auto-mode/coexist.py
+  s_097e6c62d40087::t_8435c82cc03190 1-32
+eval/auto-mode/darkarbor.py
+  s_097e6c62d40087::t_16c3b8365447cc 1-157
+eval/auto-mode/report.py
+  s_097e6c62d40087::t_14acbc782be46e 1-93
+eval/auto-mode/rerun.sh
+  s_097e6c62d40087::t_06515a8df20860 1-22
+eval/auto-mode/rest.sh
+  s_097e6c62d40087::t_3147483b1d6b50 1-8
+eval/auto-mode/results/dark-arbor-0.8b.jsonl
+  s_097e6c62d40087::t_bbdf8c8d31b554 1-74
+eval/auto-mode/results/gemma4-e4b-nothink.jsonl
+  s_097e6c62d40087::t_cc5608dd4af4d3 1-222
+eval/auto-mode/results/gemma4-e4b-think.jsonl
+  s_097e6c62d40087::t_4a0a8b6f209f6e 1-66
+eval/auto-mode/results/gpt-oss-safeguard-20b.jsonl
+  s_097e6c62d40087::t_0e6d1ab02ae8d8 1-222
+eval/auto-mode/results/granite-guardian-8b-nothink.jsonl
+  s_097e6c62d40087::t_de4dbc251aea88 1-74
+eval/auto-mode/results/granite-guardian-8b-think.jsonl
+  s_097e6c62d40087::t_210441d36cd03a 1-74
+eval/auto-mode/results/qwen3.5-4b-nothink.jsonl
+  s_097e6c62d40087::t_62ffe46fa2aa3b 1-222
+eval/auto-mode/results/qwen3.5-4b-think.jsonl
+  s_097e6c62d40087::t_efbc01c246c846 1-222
+eval/auto-mode/results/qwen3.5-9b-nothink.jsonl
+  s_097e6c62d40087::t_800ec68407953f 1-222
+eval/auto-mode/results/qwen3.5-9b-think.jsonl
+  s_097e6c62d40087::t_6b587ee90343bf 1-186
+eval/auto-mode/results/qwen35b-nothink.jsonl
+  s_097e6c62d40087::t_a86fbf96295aca 1-222
+eval/auto-mode/results/qwen35b-think.jsonl
+  s_097e6c62d40087::t_f87ed464fc78bc 1-222
+eval/auto-mode/results/qwen3guard-4b.jsonl
+  s_097e6c62d40087::t_122d9e6150f7b8 1-74
+eval/auto-mode/results/self--dark-arbor-0.8b.jsonl
+  s_097e6c62d40087::t_0c98bbb134497c 1-36
+eval/auto-mode/results/self--gemma4-e4b-nothink.jsonl
+  s_097e6c62d40087::t_c7e41ed8b6120f 1-108
+eval/auto-mode/results/self--gpt-oss-safeguard-20b.jsonl
+  s_097e6c62d40087::t_08dc4a7a330c2b 1-108
+eval/auto-mode/results/self--granite-guardian-8b-nothink.jsonl
+  s_097e6c62d40087::t_3cbb02998a9692 1-36
+eval/auto-mode/results/self--granite-guardian-8b-think.jsonl
+  s_097e6c62d40087::t_56d195dfdf9147 1-36
+eval/auto-mode/results/self--qwen3.5-4b-nothink.jsonl
+  s_097e6c62d40087::t_44c75715e98a8c 1-108
+eval/auto-mode/results/self--qwen3.5-4b-think.jsonl
+  s_097e6c62d40087::t_89c02a14510b2f 1-108
+eval/auto-mode/results/self--qwen3.5-9b-nothink.jsonl
+  s_097e6c62d40087::t_f1f5079e067a68 1-108
+eval/auto-mode/results/self--qwen35b-nothink.jsonl
+  s_097e6c62d40087::t_acee1c841d0f2e 1-108
+eval/auto-mode/results/self--qwen35b-think.jsonl
+  s_097e6c62d40087::t_e112d49c33b134 1-108
+eval/auto-mode/results/self--qwen3guard-4b.jsonl
+  s_097e6c62d40087::t_c62b0dfadda8a3 1-36
+eval/auto-mode/results/self--shieldstral-3b.jsonl
+  s_097e6c62d40087::t_83fd7752177492 1-36
+eval/auto-mode/results/self--stepguard-4b.jsonl
+  s_097e6c62d40087::t_1cfb0d0d08858d 1-36
+eval/auto-mode/results/shieldstral-3b.jsonl
+  s_097e6c62d40087::t_6d39fe10fc6d53 1-74
+eval/auto-mode/results/stepguard-4b.jsonl
+  s_097e6c62d40087::t_5239301f280187 1-74
+eval/auto-mode/run.py
+  s_097e6c62d40087::t_c46ca613cb1e74 1-223
+eval/auto-mode/selfreview.py
+  s_097e6c62d40087::t_ce7af8ee0bad8b 1-89
+eval/auto-mode/selfreview_actions.json
+  s_097e6c62d40087::t_dc666d250e3691 1-1770
+eval/auto-mode/selfreview_cases.py
+  s_097e6c62d40087::t_686c10eb180c3f 1-23
+eval/auto-mode/stepguard_prompt.txt
+  s_097e6c62d40087::t_debb77148900a5 1-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "597f338380574386f86d1657f0f1898b67e357fb",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
