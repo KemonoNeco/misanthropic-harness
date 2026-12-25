@@ -135,6 +135,22 @@ impl State {
         used.at_most = used.at_most.plus(o.price);
     }
 
+    /// A text for the user if most of the limit is used up, once a month. Open requests don't count yet, since most of them will
+    /// cost far less than what was taken for them.
+    fn warning(&mut self, month: &str, limit: Money) -> Option<String> {
+        let of = self.months.get_mut(month)?;
+        let sum = |price: fn(&Used) -> Money| of.models.values().map(price).sum::<Money>();
+        let (spent, guessed) = (sum(|u| u.cost.plus(u.at_most)), sum(|u| u.at_most));
+        if !spent.reaches(WARN, limit) || std::mem::replace(&mut of.told, true) {
+            return None;
+        }
+        let guess = match guessed.is_zero() {
+            true => String::new(),
+            false => format!(" {guessed} of that is the highest price of requests whose cost is not known."),
+        };
+        Some(format!("{spent} of the {limit} for {month} are used up.{guess} At {limit}, no request goes out that costs money."))
+    }
+
     fn month(&self, month: &str, limit: Money) -> Month {
         let mut models = self.months.get(month).map(|m| m.models.clone()).unwrap_or_default();
         for o in self.open.values().filter(|o| o.month == month) {
@@ -222,8 +238,9 @@ impl Budget {
         days.into_iter().find(begins).unwrap_or(Duration::from_secs(DAY))
     }
 
-    /// Takes the highest price of a request. It goes back if the request does not go out after all.
-    pub(crate) fn reserve(&self, model: &str, at: &Place, price: Money) -> Result<Reserved, No> {
+    /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
+    /// if most of the limit is used up by what went before.
+    pub(crate) fn reserve(&self, model: &str, at: &Place, price: Money) -> (Option<String>, Result<Reserved, No>) {
         let (month, now, limit) = (self.now(), seconds((self.0.clock)()), self.0.limit);
         let taken = self.0.change(|s| {
             // No request takes a day. The program that sent these is gone, or the turn was stopped.
@@ -232,16 +249,17 @@ impl Budget {
             while s.months.len() > MONTHS {
                 s.months.pop_first();
             }
+            let warning = s.warning(&month, limit);
             let left = limit.minus(s.month(&month, limit).spent());
             if price > left {
-                return Err(No::Limit { price, left });
+                return (warning, Err(No::Limit { price, left }));
             }
             s.next += 1;
             s.open.insert(s.next, Open { month, model: model.into(), at: at.to_string(), price, since: now });
-            Ok(s.next)
+            (warning, Ok(s.next))
         });
-        let id = taken.map_err(No::Failed)??;
-        Ok(Reserved { budget: self.clone(), id, sent: false })
+        let (warning, id) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
+        (warning, id.map(|id| Reserved { budget: self.clone(), id, sent: false, over: false }))
     }
 
     /// Counts what a model did that costs nothing.
@@ -287,6 +305,8 @@ pub(crate) struct Reserved {
     budget: Budget,
     id: u64,
     sent: bool,
+    /// The count is right already.
+    over: bool,
 }
 
 impl Reserved {
@@ -302,25 +322,40 @@ impl Reserved {
 
     /// Puts the price right. Gives a text for the user if most of the limit is used up now, once a month.
     pub fn settle(self, price: &Price, usage: Usage) -> Result<Option<String>, String> {
+        self.close(|s, o| add(s.used(&o.month, &o.model, &o.at), usage, price.of(usage)))
+    }
+
+    /// Nobody knows what it cost, so it counts at its highest price for good. Gives the same text.
+    pub fn lost(self) -> Result<Option<String>, String> {
+        self.close(State::keep)
+    }
+
+    fn close(mut self, count: impl FnOnce(&mut State, Open)) -> Result<Option<String>, String> {
         let limit = self.budget.0.limit;
-        self.budget.0.change(|s| {
-            // It took longer than a day, and stays at its highest price.
+        let told = self.budget.0.change(|s| {
+            // Else it took longer than a day, and stays at its highest price.
             let o = s.open.remove(&self.id)?;
-            add(s.used(&o.month, &o.model, &o.at), usage, price.of(usage));
-            let spent = s.month(&o.month, limit).spent();
-            let told = &mut s.months.entry(o.month.clone()).or_default().told;
-            let tell = spent.reaches(WARN, limit) && !std::mem::replace(told, true);
-            tell.then(|| format!("{spent} of the {limit} for {} are used up. At {limit}, no request goes out that costs money.", o.month))
-        })
+            let month = o.month.clone();
+            count(s, o);
+            s.warning(&month, limit)
+        });
+        self.over = told.is_ok();
+        told
     }
 }
 
 impl Drop for Reserved {
     fn drop(&mut self) {
-        if !self.sent {
-            // If that fails, too much is counted, which is the safe side.
-            let _ = self.budget.0.change(|s| s.open.remove(&self.id));
+        if self.over {
+            return;
         }
+        // If that fails, the highest price stays, which is the safe side. If it was cut off, the next request tells the user when
+        // most is used up.
+        let _ = self.budget.0.change(|s| {
+            if let (Some(o), true) = (s.open.remove(&self.id), self.sent) {
+                s.keep(o);
+            }
+        });
     }
 }
 
@@ -396,7 +431,7 @@ mod tests {
     }
 
     fn take(b: &Budget, dollars: u64) -> Result<Reserved, No> {
-        b.reserve("m", &Place::Service("s".into()), Money::dollars(dollars))
+        b.reserve("m", &Place::Service("s".into()), Money::dollars(dollars)).1
     }
 
     fn used(input: u64) -> Usage {
@@ -465,6 +500,45 @@ mod tests {
             told.push(r.settle(&TOKEN, used(1_000_000)).unwrap().is_some());
         }
         assert_eq!(told, [false, false, false, false, false, false, false, true, false]);
+    }
+
+    #[test]
+    fn the_user_hears_that_most_is_used_up_also_by_requests_of_which_nobody_knows_the_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = at(dir.path(), EVE, 0);
+        let mut told = vec![];
+        for _ in 0..9 {
+            let mut r = take(&b, 1).ok().unwrap();
+            r.sent();
+            told.push(r.lost().unwrap());
+        }
+        assert_eq!(told.iter().map(Option::is_some).collect::<Vec<_>>(), [false, false, false, false, false, false, false, true, false]);
+        let text = told[7].as_ref().unwrap();
+        assert!(text.starts_with("$8.00 of the $10.00") && text.contains("$8.00 of that is the highest price"), "{text}");
+        // Of one that was cut off, the next request tells.
+        let dir = tempfile::tempdir().unwrap();
+        let b = at(dir.path(), EVE, 0);
+        take(&b, 9).ok().unwrap().sent();
+        let next = |dollars| b.reserve("m", &Place::Here, Money::dollars(dollars));
+        let (text, taken) = next(5);
+        assert!(text.is_some() && taken.is_err());
+        assert!(next(1).0.is_none());
+    }
+
+    #[test]
+    fn requests_that_are_still_open_give_no_warning_too_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = at(dir.path(), EVE, 0);
+        let mut open = take(&b, 8).ok().unwrap();
+        open.sent();
+        let mut small = take(&b, 1).ok().unwrap();
+        small.sent();
+        assert_eq!(small.settle(&TOKEN, used(1_000)), Ok(None));
+        assert_eq!(open.settle(&TOKEN, used(1_000)), Ok(None));
+        // It comes when it is true.
+        let mut large = take(&b, 9).ok().unwrap();
+        large.sent();
+        assert!(large.settle(&TOKEN, used(8_500_000)).unwrap().is_some());
     }
 
     #[test]

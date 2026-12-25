@@ -1,10 +1,10 @@
 //! The router with made-up models and services, most of the time in real sessions with the real guard.
 
 use futures::future::BoxFuture;
-use misan_harness::agent::{Agent, Event, Listener};
+use misan_harness::agent::{Agent, Compacting, Event, Listener, Summaries};
 use misan_harness::guard::{Answer, Approver, Job, Question};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Native, Reply, Request, Stop, ToolCall, ToolResult, Usage};
-use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Then};
 use misan_harness::retry::Retries;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -356,6 +356,65 @@ async fn h3_if_a_model_fails_the_next_one_goes_on_and_no_finished_call_runs_agai
     assert_eq!((own.asked(), top.asked()), (4, 3));
 }
 
+#[tokio::test]
+async fn h3_a_model_that_answers_too_late_has_failed_and_one_that_is_too_small_has_not() {
+    let home = Home::new();
+    for (kind, text, asked) in [
+        (ErrorKind::Service, "500: context deadline exceeded", (2, 1)),
+        (ErrorKind::Service, "504: upstream took too long to respond", (2, 1)),
+        (ErrorKind::RateLimit, "429: Request too large for this model: tokens per min", (2, 1)),
+        (ErrorKind::Rejected, "408: context deadline exceeded", (1, 1)),
+        // The agent sums up when it hears this.
+        (ErrorKind::Rejected, "400: the request exceeds the available context size", (1, 0)),
+    ] {
+        let own = Fake::new("own", move |_, _| Err(ModelError::new(kind, text)));
+        let top = Fake::saying("top", "ok");
+        let options = Options::default().labels(labels("code easy").1, Duration::from_secs(5)).may_see(|_| true);
+        let router = home.router(vec![local(&own), flagship(&top)], options);
+        for _ in 0..2 {
+            // The agent asks again by itself if that may help.
+            match ask(&router, &[user("Fix it.")], &a_tool()).await {
+                Err(e) if e.may_pass() => {}
+                _ => break,
+            }
+        }
+        assert_eq!((own.asked(), top.asked()), asked, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn h3_requests_that_fail_at_the_same_time_count_as_one_failure() {
+    /// Lets the first two requests wait for each other, and then fails both.
+    struct Together(tokio::sync::Barrier, AtomicU32);
+    impl Model for Together {
+        fn name(&self) -> &str {
+            "together"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async {
+                if self.1.fetch_add(1, Ordering::SeqCst) < 2 {
+                    self.0.wait().await;
+                    return down();
+                }
+                Ok(says("ok"))
+            })
+        }
+    }
+    let home = Home::new();
+    let own = Arc::new(Together(tokio::sync::Barrier::new(2), AtomicU32::new(0)));
+    let tier = Tier::new(About::new("local", Place::Here, 100_000, 1_000, Level::Medium), own.clone());
+    let top = Fake::saying("top", "ok");
+    let options = Options::default().labels(labels("code easy").1, Duration::from_secs(5)).may_see(|_| true);
+    let router = home.router(vec![tier, flagship(&top)], options);
+    let (tools, tasks) = (a_tool(), [[user("Look here.")], [user("Look there.")]]);
+    let (a, b) = tokio::join!(ask(&router, &tasks[0], &tools), ask(&router, &tasks[1], &tools));
+    assert!(a.unwrap_err().may_pass() && b.unwrap_err().may_pass());
+    for task in &tasks {
+        ask(&router, task, &tools).await.unwrap();
+    }
+    assert_eq!((own.1.load(Ordering::SeqCst), top.asked()), (4, 0));
+}
+
 /// Says something and then breaks off.
 struct Breaks;
 
@@ -620,6 +679,42 @@ async fn h7_outcomes_count_from_30_tasks_on_and_give_their_numbers() {
 
 // H8
 
+/// What the calls gave, and the tools of the last request, whether the conversation was summed up or not.
+#[derive(Clone, Default)]
+struct Heeds {
+    results: Arc<Mutex<Vec<(String, bool)>>>,
+    tools: Arc<Mutex<Vec<String>>>,
+}
+
+impl Plugin for Heeds {
+    fn name(&self) -> &str {
+        "heeds"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(self.clone());
+        Ok(())
+    }
+}
+
+impl Hooks for Heeds {
+    fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        self.results.lock().unwrap().push((c.output.into(), c.error));
+        Box::pin(async { Then::GoOn })
+    }
+}
+
+struct Heeded(Arc<dyn Model>, Heeds);
+
+impl Model for Heeded {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        *self.1.tools.lock().unwrap() = r.tools.iter().map(|t| t.name.clone()).collect();
+        self.0.reply(r, heard)
+    }
+}
+
 #[tokio::test]
 async fn h8_no_route_changes_what_the_guard_asks_and_refuses() {
     let script = || {
@@ -634,7 +729,14 @@ async fn h8_no_route_changes_what_the_guard_asks_and_refuses() {
     for route in ["none", "local", "flagship", "moves"] {
         let budget = tempfile::tempdir().unwrap();
         let folder = budget.path().to_path_buf();
+        let heeds = Heeds::default();
+        let sums = Fake::saying("sums", "SUMMARY");
+        let (heeds_too, sums_too) = (heeds.clone(), sums.clone());
         let change = move |mut c: Config| {
+            c.model = Arc::new(Heeded(c.model, heeds_too.clone()));
+            c.plugins.push(Arc::new(heeds_too.clone()));
+            // One of its own, so that the script goes on where it was.
+            c.summaries = Some(Summaries { model: sums_too.clone(), fall_back: false });
             c.settings = c.settings.deny("Bash").unwrap();
             if route == "none" {
                 return c;
@@ -658,7 +760,9 @@ async fn h8_no_route_changes_what_the_guard_asks_and_refuses() {
         kit.file("b.txt", "fine");
         let run = kit.run(script(), [Answer::No]).await;
         let asked: Vec<_> = run.asked.iter().map(|q| (q.tool.clone(), q.input.clone())).collect();
-        let results: Vec<_> = run.results.iter().map(|r| (r.text.clone(), r.error)).collect();
+        let (results, tools) = (heeds.results.lock().unwrap().clone(), heeds.tools.lock().unwrap().clone());
+        // The move went through a summary.
+        assert_eq!(sums.asked(), (route == "moves") as usize);
         assert_eq!(results.iter().map(|r| r.1).collect::<Vec<_>>(), [false, false, false, true, true, true, true, false], "{results:?}");
         assert!(asked.len() == 2 && !kit.project().join("../a.txt").exists(), "{asked:?}");
         let went = choice::all(&Budget::open(budget.path(), Money::dollars(1), 0).unwrap()).unwrap();
@@ -668,7 +772,7 @@ async fn h8_no_route_changes_what_the_guard_asks_and_refuses() {
             "moves" => assert_eq!(went, ["local", "flagship"]),
             one => assert_eq!(went, [one]),
         }
-        runs.push((asked, results, run.tools));
+        runs.push((asked, results, tools));
     }
     assert!(runs.iter().all(|r| *r == runs[0]), "{runs:#?}");
 }
@@ -707,16 +811,12 @@ async fn a_stronger_model_goes_on_after_errors_a_loop_failed_checks_or_a_correct
     let router = make(Options::default().corrects(|t| t.starts_with("No,")));
     let mut agent = home.session(&router).await;
     say(&mut agent, "Fix it.").await.unwrap();
-    assert!(!router.moves_next());
     say(&mut agent, "No, the other one.").await.unwrap();
     assert_eq!((went(&router).last().unwrap().as_str(), why(&router).as_str()), ("flagship", "it goes on from local, since you corrected it"));
     say(&mut agent, "Thanks. Rename it.").await.unwrap();
     assert_eq!(went(&router).last().unwrap(), "local");
     router.sign(Sign::Loop);
-    // The program can have it summed up first.
-    assert!(router.moves_next());
     say(&mut agent, "Go on.").await.unwrap();
-    assert!(!router.moves_next());
     assert_eq!(why(&router), "it goes on from local, since it went in circles");
 
     let own = Fake::new("own", |n, _| Ok(if n < 9 { calls(&[("Count", json!({ "n": n }))]) } else { says("ok") }));
@@ -729,8 +829,97 @@ async fn a_stronger_model_goes_on_after_errors_a_loop_failed_checks_or_a_correct
     config.plugins.push(Counts::plugin(&Arc::default()));
     let mut agent = session::start(config).await.unwrap();
     say(&mut agent, "Test it.").await.unwrap();
-    assert_eq!((own.asked(), top.asked()), (3, 1));
+    // The fourth time, it was asked for the summary, which it did not give.
+    assert_eq!((sums_up(&own), own.asked() - sums_up(&own), top.asked()), (1, 3, 1));
     assert_eq!(why(&router), "it goes on from local, since its checks kept failing");
+}
+
+/// How often a model was asked to sum up the conversation.
+fn sums_up(model: &Fake) -> usize {
+    model.sent().iter().filter(|s| asks_for_summary(s)).count()
+}
+
+fn asks_for_summary(s: &Sent) -> bool {
+    matches!(s.messages.last(), Some(Message::User(t)) if t.starts_with("Sum up this conversation"))
+}
+
+#[tokio::test]
+async fn a_stronger_model_goes_on_from_a_summary_by_the_one_before() {
+    let home = Home::new();
+    for sign in ["steps", "checks", "loop", "correction", "by the user"] {
+        let own = Fake::new("own", move |n, s| {
+            Ok(match sign {
+                _ if asks_for_summary(s) => says("SUMMARY"),
+                "steps" => calls(&[("Read", json!({"file_path": format!("gone{n}.txt")}))]),
+                "checks" => calls(&[("Count", json!({ "n": n }))]),
+                _ => says("WHOLE"),
+            })
+        });
+        let top = Fake::saying("top", "ok");
+        let options = Options::default().labels(labels("code easy").1, Duration::from_secs(5)).may_see(|_| true);
+        let options = options.checks(|c| (c.tool == "Count").then_some(false)).corrects(|t| t.starts_with("No,"));
+        let router = home.router(vec![local(&own), flagship(&top)], options);
+        home.file("a.txt", "a");
+        let mut config = home.config(&router);
+        config.plugins.push(Counts::plugin(&Arc::default()));
+        let mut agent = session::start(config).await.unwrap();
+        say(&mut agent, "Fix it.").await.unwrap();
+        match sign {
+            "correction" => drop(say(&mut agent, "No, the other one.").await.unwrap()),
+            "loop" | "by the user" => {
+                router.sign(Sign::Loop);
+                if sign == "by the user" {
+                    assert_eq!(agent.compact("").await, Compacting::Done);
+                    assert_eq!((sums_up(&own), top.asked()), (1, 0));
+                }
+                say(&mut agent, "Go on.").await.unwrap();
+            }
+            _ => {}
+        }
+        // The one that had the task wrote the summary, and the stronger one only got that.
+        assert_eq!((sums_up(&own), sums_up(&top), top.asked()), (1, 0, 1), "{sign}");
+        let got = &top.sent()[0];
+        let whole = got.messages.iter().any(|m| matches!(m, Message::Assistant(_) | Message::Results(_)));
+        assert!(!whole && got.text().contains("SUMMARY") && got.text().contains("Fix it."), "{sign}: {}", got.text());
+        assert_eq!(went(&router), ["local", "flagship"], "{sign}");
+    }
+}
+
+#[tokio::test]
+async fn without_a_summary_the_stronger_model_gets_everything_and_none_is_made_in_vain() {
+    let home = Home::new();
+    for (gives, may) in [(false, true), (true, false)] {
+        let own = Fake::new("own", move |_, s| {
+            let refused = Reply { stop: Stop::Refused("no".into()), ..Reply::default() };
+            Ok(if asks_for_summary(s) && !gives { refused } else { says("WHOLE") })
+        });
+        let top = Fake::saying("top", "ok");
+        let options = Options::default().labels(labels("code easy").1, Duration::from_secs(5));
+        let router = home.router(vec![local(&own), flagship(&top)], options.may_see(move |a| may || *a.to == Place::Here));
+        let mut agent = home.session(&router).await;
+        say(&mut agent, "Fix it.").await.unwrap();
+        router.sign(Sign::Loop);
+        say(&mut agent, "Go on.").await.unwrap();
+        assert_eq!((sums_up(&own), top.asked()), (may as usize, may as usize));
+        assert!(!agent.is_summed_up());
+        assert!(top.sent().iter().all(|s| s.text().contains("WHOLE")));
+    }
+}
+
+#[tokio::test]
+async fn a_later_summary_goes_to_the_one_that_has_the_task_and_starts_no_task_of_its_own() {
+    let home = Home::new();
+    let (own, top) = (Fake::saying("own", "ok"), Fake::saying("top", "ok"));
+    let (small, sorts) = labels("code easy");
+    let router = home.router(vec![local(&own), flagship(&top)], Options::default().labels(sorts, Duration::from_secs(5)).may_see(|_| true));
+    let mut agent = home.session(&router).await;
+    say(&mut agent, "Fix it.").await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(agent.compact("").await, Compacting::Done);
+        agent.go_on(&mut |_| {}).await.unwrap();
+    }
+    assert_eq!((small.asked(), sums_up(&own), top.asked()), (1, 2, 0));
+    assert_eq!(went(&router), ["local"]);
 }
 
 #[tokio::test]
@@ -750,6 +939,67 @@ async fn a_rule_or_a_choice_of_the_user_keeps_a_task_where_it_is() {
         agent.go_on(&mut |_| {}).await.unwrap();
         assert_eq!(top.asked(), others_too as usize);
     }
+}
+
+#[tokio::test]
+async fn a_rule_also_keeps_what_goes_on_with_its_task() {
+    let home = Home::new();
+    let rule = || Rule { tier: "local".into(), words: vec!["contract".into()], ..Rule::default() };
+    let make = |label: Option<&'static str>| {
+        let (own, top) = (Fake::saying("own", "ok"), Fake::saying("top", "ok"));
+        let mut options = Options::default().rules(vec![rule()]).may_see(|_| true).corrects(|t| t.starts_with("No,"));
+        if let Some(label) = label {
+            options = options.labels(labels(label).1, Duration::from_secs(5));
+        }
+        (home.router(vec![local(&own), flagship(&top)], options), top)
+    };
+    for label in [None, Some("same"), Some("unsure")] {
+        let (router, top) = make(label);
+        let mut agent = home.session(&router).await;
+        for text in ["Check my contract.", "Yes, go ahead.", "No, that is wrong.", "And the end?"] {
+            say(&mut agent, text).await.unwrap();
+            router.sign(Sign::Loop);
+        }
+        agent.go_on(&mut |_| {}).await.unwrap();
+        // A sub-agent works on the same task.
+        ask(&router, &[user("Look at page 3.")], &a_tool()).await.unwrap();
+        assert_eq!(top.asked(), 0, "{label:?}");
+        assert_eq!(why(&router), "your rule for the task that it is part of");
+        assert!(router.choices()[1].why.contains("your rule for the task before"));
+    }
+    // It also holds if the user had chosen a model for everything meanwhile.
+    let (router, top) = make(None);
+    let mut agent = home.session(&router).await;
+    router.pin(Some("local")).unwrap();
+    say(&mut agent, "Check my contract.").await.unwrap();
+    router.pin(None).unwrap();
+    say(&mut agent, "Yes, go ahead.").await.unwrap();
+    assert_eq!(top.asked(), 0);
+    // What is clearly another task is free of it.
+    let (router, top) = make(Some("code hard"));
+    let mut agent = home.session(&router).await;
+    say(&mut agent, "Check my contract.").await.unwrap();
+    say(&mut agent, "Find the bug.").await.unwrap();
+    assert_eq!((top.asked(), why(&router).as_str()), (1, "small calls it code/hard"));
+}
+
+#[tokio::test]
+async fn trouble_with_a_model_that_the_user_chose_moves_no_later_task() {
+    let home = Home::new();
+    let (own, top) = (Fake::saying("own", "ok"), Fake::saying("top", "ok"));
+    let options = Options::default().labels(labels("code easy").1, Duration::from_secs(5)).may_see(|_| true);
+    let options = options.corrects(|t| t.starts_with("No,"));
+    let router = home.router(vec![local(&own), flagship(&top)], options);
+    let mut agent = home.session(&router).await;
+    say(&mut agent, "Fix it.").await.unwrap();
+    // What went wrong right before the choice is settled by it.
+    router.sign(Sign::Loop);
+    router.pin(Some("local")).unwrap();
+    router.sign(Sign::Loop);
+    say(&mut agent, "No, the other one.").await.unwrap();
+    router.pin(None).unwrap();
+    say(&mut agent, "What time is it?").await.unwrap();
+    assert_eq!((top.asked(), why(&router).as_str()), (0, "small calls it code/easy"));
 }
 
 // What a model can take
@@ -800,8 +1050,10 @@ async fn a_conversation_too_long_for_the_model_here_is_summed_up_rather_than_sen
     assert!(end.contains("done") && agent.is_summed_up(), "{end}");
     assert_eq!(top.asked(), 1);
     assert!(own.sent().iter().all(|s| s.text().len() < 36_000));
-    // It is still the same task.
-    assert!(router.choices().iter().all(|c| c.task == For::User));
+    // It is still the same task, beside which a summary was made.
+    let tasks: Vec<_> = router.choices().iter().map(|c| (c.task, c.tier.clone())).collect();
+    let (own, top) = ("local".to_string(), "flagship".to_string());
+    assert_eq!(tasks, [(For::User, top), (For::Side, own.clone()), (For::User, own)]);
 }
 
 // Restart
@@ -822,7 +1074,8 @@ async fn a_session_that_goes_on_after_a_restart_keeps_its_model() {
     say(&mut agent, "Fix it.").await.unwrap();
     router.sign(Sign::Corrected);
     agent.go_on(&mut |_| {}).await.unwrap();
-    assert_eq!((own.asked(), top.asked()), (1, 1));
+    // It also wrote the summary.
+    assert_eq!((own.asked(), sums_up(&own), top.asked()), (2, 1, 1));
     let id = router.choices()[0].session.clone();
     drop(agent);
     drop(router);
@@ -831,7 +1084,7 @@ async fn a_session_that_goes_on_after_a_restart_keeps_its_model() {
     (config.store, config.resume) = (Some(store), id);
     let mut agent = session::start(config).await.unwrap();
     agent.go_on(&mut |_| {}).await.unwrap();
-    assert_eq!((own.asked(), top.asked()), (1, 2));
+    assert_eq!((own.asked(), top.asked()), (2, 2));
 }
 
 #[tokio::test]

@@ -23,8 +23,9 @@
 //!
 //! - **When a task starts**, these decide, in this order: what the user chose, the user's rules, what a model can take, the label of a
 //!   small model, and how such tasks went before. If that leaves doubt, the strongest model gets it.
-//! - **If a model fails or doesn't get on**, the next stronger one gets the conversation as it is, with the results of all calls,
-//!   so nothing runs twice.
+//! - **If a model fails**, the next stronger one gets the conversation as it is, with the results of all calls, so nothing runs twice.
+//! - **If it doesn't get on**, it sums up the conversation first, and the stronger one goes on from there. If it can't, the stronger
+//!   one gets all of it.
 //! - **Each request is checked**, whichever model it is for: whether that place may see it, and whether its highest price is left.
 //! - **It changes the model, never what is allowed.** It adds no tools and no rules, and the guard knows nothing of it.
 //! - A reply that a service stopped for safety is no failure, and no other model is asked instead.
@@ -49,7 +50,7 @@ use misan_harness::agent::Ended;
 use misan_harness::guard::stamp;
 use misan_harness::loops;
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Called, Events, Hooks, Plugin, Registry, State, Then, Told};
+use misan_harness::plugin::{Called, Events, Hooks, Next, Plugin, Registry, State, Then, Told};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, VecDeque};
@@ -193,6 +194,15 @@ impl Sign {
     }
 }
 
+/// The model that had the task before this one.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+struct Before {
+    tier: usize,
+    label: Option<Label>,
+    /// By a rule of the user, which holds for all that goes on with that task.
+    stays: bool,
+}
+
 /// What is known of a task: a message by the user, or what a sub-agent was told.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct Task {
@@ -207,8 +217,7 @@ struct Task {
     stays: bool,
     label: Option<Label>,
     why: String,
-    /// The one that had the task before this one, with its label.
-    before: Option<(usize, Option<Label>)>,
+    before: Option<Before>,
     /// Why a stronger one should go on.
     trouble: Option<String>,
     /// How many steps of the newest ones led to a change already.
@@ -266,6 +275,8 @@ struct Plan {
 #[derive(Clone, Copy, Default)]
 struct Failed {
     times: u32,
+    /// When the last one of these was.
+    at: Option<Instant>,
     rests: Option<Instant>,
 }
 
@@ -322,6 +333,8 @@ pub struct Router(Arc<Inner>);
 /// Which task a request belongs to.
 enum Of {
     Task(u64),
+    /// It is about this task, but does not go on with it, such as a summary of the conversation.
+    Beside(u64),
     /// Something beside the tasks, such as reading a page.
     Side,
 }
@@ -384,7 +397,13 @@ impl Router {
             let mut now = self.0.now();
             now.pin = at;
             now.side = None;
-            now.tasks.iter_mut().for_each(|t| t.news = true);
+            for t in &mut now.tasks {
+                t.news = true;
+                if at.is_some() {
+                    // The user has decided how it goes on, so what was wrong before is settled.
+                    (t.trouble, t.failed_checks) = (None, 0);
+                }
+            }
         }
         self.0.save();
         Ok(())
@@ -395,7 +414,8 @@ impl Router {
         Some(&self.0.tiers[at].about.name)
     }
 
-    /// Says that the model of the user's task doesn't get on. A stronger one goes on with the next request.
+    /// Says that the model of the user's task doesn't get on. A stronger one goes on with the next request, from a summary. As long
+    /// as the user has chosen a model for everything, this changes nothing.
     pub fn sign(&self, sign: Sign) {
         self.0.trouble(&sign);
         self.0.save();
@@ -406,14 +426,6 @@ impl Router {
         if matches!(how, Ended::EndedBy { plugin, .. } if plugin == loops::NAME) {
             self.sign(Sign::Loop);
         }
-    }
-
-    /// Whether a stronger model goes on with the next request. If the conversation is summed up before, with
-    /// [`Agent::compact`](misan_harness::agent::Agent::compact), the stronger one gets the summary instead of all of it.
-    pub fn moves_next(&self) -> bool {
-        let now = self.0.now();
-        let last = self.0.tiers.len() - 1;
-        now.pin.is_none() && now.main().is_some_and(|t| t.trouble.is_some() && !t.stays && t.tier.or(t.before.map(|b| b.0)).is_some_and(|i| i < last))
     }
 
     /// What was chosen in this session, oldest first. [`choice::all`] gives those of all sessions.
@@ -437,6 +449,15 @@ impl Router {
     }
 }
 
+/// The task that some messages are about.
+struct Known {
+    key: u64,
+    /// It is only known from a summary.
+    quoted: bool,
+    /// Something else is asked at the end.
+    beside: bool,
+}
+
 impl Now {
     fn main(&self) -> Option<&Task> {
         self.tasks.iter().find(|t| Some(t.key) == self.main)
@@ -444,6 +465,35 @@ impl Now {
 
     fn task(&mut self, key: u64) -> Option<&mut Task> {
         self.tasks.iter_mut().find(|t| t.key == key)
+    }
+
+    /// The newest task that these messages are about, by the words of the user or by a summary that quotes them.
+    fn about(&self, messages: &[Message]) -> Option<Known> {
+        messages.iter().enumerate().rev().find_map(|(i, m)| {
+            let Message::User(text) = m else { return None };
+            let key = stamp(text.as_bytes());
+            let known = self.tasks.iter().find(|t| t.key == key);
+            let t = known.or_else(|| self.tasks.iter().rev().find(|t| t.is_in(text)))?;
+            // The user's messages were announced by the hook, so another one at the end is a question by the harness.
+            let beside = i + 1 < messages.len() && matches!(messages.last(), Some(Message::User(_)));
+            Some(Known { key: t.key, quoted: known.is_none(), beside })
+        })
+    }
+
+    /// Notes if the newest steps of a task show that its model doesn't get on.
+    fn look(&mut self, key: u64, messages: &[Message]) {
+        let run = Run::of(messages, |c| self.refused.contains(&c));
+        let pinned = self.pin.is_some();
+        let Some(t) = self.task(key) else { return };
+        let longest = run.errors.max(run.same);
+        t.seen = t.seen.min(longest);
+        if longest - t.seen >= STEPS {
+            t.seen = longest;
+            let why = if run.errors >= run.same { "failed" } else { "were all the same" };
+            if !pinned {
+                t.trouble.get_or_insert(format!("the last {STEPS} steps {why}"));
+            }
+        }
     }
 
     /// Keeps this task in mind, in place of an earlier one with the same words.
@@ -484,6 +534,15 @@ impl Inner {
         }
     }
 
+    /// Tells the user what came of counting a request, if there is something to tell.
+    fn tell_count(&self, came: Result<Option<String>, String>) {
+        match came {
+            Ok(None) => {}
+            Ok(Some(text)) => self.tell(&text, json!({"budget": "warning"})),
+            Err(why) => self.tell(&format!("What a request cost was not written down. {why}"), json!({"budget": "error"})),
+        }
+    }
+
     fn save(&self) {
         let Some(around) = self.around() else { return };
         let saved = {
@@ -499,6 +558,10 @@ impl Inner {
 
     fn trouble(&self, sign: &Sign) {
         let mut now = self.now();
+        // It would only come up once the user lets the router choose again, for a task that has nothing to do with it.
+        if now.pin.is_some() {
+            return;
+        }
         if let Some(t) = now.main.and_then(|key| now.task(key)) {
             t.trouble.get_or_insert(sign.text());
         }
@@ -528,22 +591,15 @@ impl Inner {
     /// Finds the task that a request belongs to, or begins one.
     fn find(&self, r: &Request) -> Of {
         let mut now = self.now();
-        // The user's messages were announced by the hook, so that each of them is known here.
-        let known = |now: &Now, m: &Message| match m {
-            Message::User(t) => Some(stamp(t.as_bytes())).filter(|k| now.tasks.iter().any(|t| t.key == *k)),
-            _ => None,
-        };
-        if let Some(key) = r.messages.iter().rev().find_map(|m| known(&now, m)) {
-            return Of::Task(key);
+        match now.about(r.messages) {
+            // A page or a transcript can have the words of the user in it.
+            Some(k) if k.quoted && r.tools.is_empty() => return Of::Side,
+            Some(k) if k.beside => return Of::Beside(k.key),
+            Some(k) => return Of::Task(k.key),
+            None if r.tools.is_empty() => return Of::Side,
+            None => {}
         }
         let Some((_, text)) = last_task(r.messages) else { return Of::Side };
-        // A summary has the words of the user in it.
-        if let Some(t) = now.tasks.iter().rev().find(|t| t.is_in(text)) {
-            return if r.tools.is_empty() { Of::Side } else { Of::Task(t.key) };
-        }
-        if r.tools.is_empty() {
-            return Of::Side;
-        }
         let task = Task::new(text, false);
         let key = task.key;
         now.add(task);
@@ -562,18 +618,65 @@ impl Inner {
         None
     }
 
+    /// Whether a stronger model goes on with the next request, so that the conversation has to be summed up first.
+    fn moves(&self, messages: &[Message]) -> bool {
+        let task = {
+            let mut now = self.now();
+            let Some(key) = now.about(messages).filter(|k| !k.beside).map(|k| k.key) else { return false };
+            now.look(key, messages);
+            let t = now.task(key).cloned();
+            t.filter(|t| now.pin.is_none() && t.trouble.is_some())
+        };
+        let Some(t) = task else { return false };
+        let Some((at, stays)) = t.tier.map(|at| (at, t.stays)).or(t.before.map(|b| (b.tier, b.stays))) else { return false };
+        // In vain if none of them can take it.
+        !stays && self.tiers[at + 1..].iter().any(|Tier { about, .. }| {
+            let messages = for_model(messages, about);
+            let request = Request { system: "", tools: &[], messages: &messages, max_output: None };
+            !self.now().rests(&about.name) && self.may_see(&about.place, &about.name, &request, false)
+        })
+    }
+
+    /// The first rule of the user that holds for a task.
+    fn by_rule(&self, text: &str) -> Option<Plan> {
+        let project = self.around().map(|a| a.project.clone());
+        self.options.rules.iter().enumerate().find_map(|(i, rule)| {
+            let what = rule.holds(text, project.as_deref())?;
+            let start = self.tiers.iter().position(|t| t.about.name == rule.tier)?;
+            Some(Plan { start, stays: !rule.others_too, label: None, why: format!("your rule {}{what}", i + 1) })
+        })
+    }
+
     /// Decides who gets a task that starts.
     async fn plan(&self, task: &Task, r: &Request<'_>) -> Plan {
-        let project = self.around().map(|a| a.project.clone());
-        let text = last_task(r.messages).map_or("", |(_, t)| t);
-        for (i, rule) in self.options.rules.iter().enumerate() {
-            let Some(what) = rule.holds(text, project.as_deref()) else { continue };
-            let Some(start) = self.tiers.iter().position(|t| t.about.name == rule.tier) else { continue };
-            return Plan { start, stays: !rule.others_too, label: None, why: format!("your rule {}{what}", i + 1) };
+        if let Some(plan) = self.by_rule(last_task(r.messages).map_or("", |(_, t)| t)) {
+            return plan;
         }
-        // What the one before did not get right goes to a stronger one, without asking anybody.
-        if let (Some((start, label)), true) = (task.before, task.trouble.is_some()) {
-            return Plan { start, stays: false, label, why: String::new() };
+        if !task.of_user {
+            let main = self.now().main().filter(|m| m.stays).and_then(|m| m.tier);
+            if let Some(start) = main {
+                return Plan { start, stays: true, label: None, why: "your rule for the task that it is part of".into() };
+            }
+        }
+        let mut said = None;
+        if let Some(b) = task.before {
+            let stay = Plan { start: b.tier, stays: b.stays, label: b.label, why: String::new() };
+            // What the one before did not get right goes to a stronger one, without asking anybody.
+            if task.trouble.is_some() && !b.stays {
+                return stay;
+            }
+            if b.stays {
+                // Only what is clearly another task is free of the rule.
+                let why = "your rule for the task before, since this one may go on with it".to_string();
+                if task.trouble.is_some() {
+                    return Plan { why, ..stay };
+                }
+                let answer = self.ask_label(r).await;
+                if !matches!(answer, Ok((Said::Is(_), _))) {
+                    return Plan { why, ..stay };
+                }
+                said = Some(answer);
+            }
         }
         let (size, mut can, mut not) = (Size::of(r), vec![], vec![]);
         for (i, t) in self.tiers.iter().enumerate() {
@@ -601,13 +704,17 @@ impl Inner {
             [only] => return plan(only, None, format!("only this one can take it: {}", not.join(", "))),
             [first, .., last] => (first, last),
         };
-        let (label, start, mut why) = match self.ask_label(r).await {
+        let said = match said {
+            Some(said) => said,
+            None => self.ask_label(r).await,
+        };
+        let (label, start, mut why) = match said {
             Ok((Said::Is(label), by)) => {
                 let enough = can.iter().find(|i| self.tiers[**i].about.up_to >= label.level);
                 (label, *enough.unwrap_or(&strongest), format!("{by} calls it {label}"))
             }
             Ok((Said::Same, by)) if task.before.is_some() => {
-                let (start, label) = task.before.unwrap_or((strongest, None));
+                let (start, label) = task.before.map_or((strongest, None), |b| (b.tier, b.label));
                 return plan(start, label, format!("{by} says that it goes on with the task before"));
             }
             Ok((_, by)) => return plan(strongest, None, format!("the strongest, since {by} was not sure")),
@@ -671,15 +778,18 @@ impl Inner {
             let price = about.price.highest(Size::of(&r).most_tokens(about), most.into());
             let (budget, name, place) = (self.budget.clone(), about.name.clone(), about.place.clone());
             let limit = budget.limit();
-            match blocking(move || budget.reserve(&name, &place, price)).await {
-                Ok(Ok(mut taken)) => {
+            let taken = blocking(move || budget.reserve(&name, &place, price)).await;
+            let (warning, taken) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
+            self.tell_count(Ok(warning));
+            match taken {
+                Ok(mut taken) => {
                     taken.sent();
                     reserved = Some(taken);
                 }
-                Ok(Err(No::Limit { price, left })) => {
+                Err(No::Limit { price, left }) => {
                     return Went::NoMoney(format!("a request can cost {price}, and {left} are left of the {limit} for this month"));
                 }
-                Ok(Err(No::Failed(why))) | Err(why) => return Went::NoMoney(why),
+                Err(No::Failed(why)) => return Went::NoMoney(why),
             }
         }
         let mut said = false;
@@ -692,26 +802,25 @@ impl Inner {
             Err(e) => {
                 // Else nobody knows what the service charges for it, and the highest price stays.
                 let turned_away = matches!(e.kind, ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Rejected) && !said;
-                if let Some(taken) = reserved.filter(|_| turned_away && !about.charges_refused) {
-                    let _ = blocking(move || taken.free()).await;
+                if let Some(taken) = reserved {
+                    let free = turned_away && !about.charges_refused;
+                    let work = move || if free { taken.free(); Ok(None) } else { taken.lost() };
+                    self.tell_count(blocking(work).await.and_then(|r| r));
                 }
                 return Went::Failed(e);
             }
         };
         let u = reply.usage;
         // A service that does not count leaves zeros.
-        if u.input > 0 && (u.output > 0 || (reply.text.is_empty() && reply.calls.is_empty())) {
-            let (budget, about) = (self.budget.clone(), about.clone());
-            let settled = blocking(move || match reserved {
-                Some(taken) => taken.settle(&about.price, u),
-                None => budget.count(&about.name, &about.place, u).map(|()| None),
-            });
-            match settled.await.and_then(|r| r) {
-                Ok(None) => {}
-                Ok(Some(text)) => self.tell(&text, json!({"budget": "warning"})),
-                Err(why) => self.tell(&format!("What a request cost was not written down. {why}"), json!({"budget": "error"})),
-            }
-        }
+        let counted = u.input > 0 && (u.output > 0 || (reply.text.is_empty() && reply.calls.is_empty()));
+        let (budget, of) = (self.budget.clone(), about.clone());
+        let settled = blocking(move || match reserved {
+            Some(taken) if counted => taken.settle(&of.price, u),
+            Some(taken) => taken.lost(),
+            None if counted => budget.count(&of.name, &of.place, u).map(|()| None),
+            None => Ok(None),
+        });
+        self.tell_count(settled.await.and_then(|r| r));
         request::mark(&mut reply, &about.name);
         Went::Answered(Box::new(reply))
     }
@@ -730,17 +839,8 @@ impl Inner {
         }
         let mut now = self.now();
         let pinned = now.pin.is_some();
-        let refused = std::mem::take(&mut now.refused);
-        let run = Run::of(r.messages, |c| refused.contains(&c));
-        now.refused = refused;
+        now.look(key, r.messages);
         let t = now.task(key)?;
-        let longest = run.errors.max(run.same);
-        t.seen = t.seen.min(longest);
-        if longest - t.seen >= STEPS {
-            t.seen = longest;
-            let why = if run.errors >= run.same { "failed" } else { "were all the same" };
-            t.trouble.get_or_insert(format!("the last {STEPS} steps {why}"));
-        }
         if let (Some(at), false) = (t.tier, pinned) {
             if let Some(why) = t.trouble.take().filter(|_| !t.stays) {
                 let next = (at + 1).min(self.tiers.len() - 1);
@@ -762,14 +862,15 @@ impl Inner {
             let mut now = self.now();
             match of {
                 Of::Side if now.side == Some(tier) => return,
-                Of::Side => (For::Side, now.side.replace(tier)),
+                Of::Beside(key) if now.task(*key).is_some_and(|t| t.last == Some(tier)) => return,
+                Of::Side | Of::Beside(_) => (For::Side, now.side.replace(tier)),
                 Of::Task(key) => {
                     let Some(t) = now.task(*key) else { return };
                     if t.last == Some(tier) && !t.news {
                         return;
                     }
                     t.news = false;
-                    let before = t.last.replace(tier).or(t.before.map(|b| b.0)).filter(|b| *b != tier);
+                    let before = t.last.replace(tier).or(t.before.map(|b| b.tier)).filter(|b| *b != tier);
                     (if t.of_user { For::User } else { For::SubAgent }, before)
                 }
             }
@@ -796,16 +897,20 @@ impl Inner {
         let of = self.find(&r);
         let task = match of {
             Of::Task(key) => self.ready(key, &r).await,
-            Of::Side => None,
+            Of::Side | Of::Beside(_) => None,
         };
         let strongest = self.tiers.len() - 1;
         let size = Size::of(&r);
         let (start, stays, why, label, is_main, order) = {
             let now = self.now();
-            let main = now.main();
+            // Whoever has a task also sums it up: it knows the conversation already, and that costs the least.
+            let main = match of {
+                Of::Beside(key) => now.tasks.iter().find(|t| t.key == key),
+                _ => now.main(),
+            };
             let (mut start, mut stays, mut why, label) = match &task {
                 Some(t) => (t.tier.unwrap_or(strongest), t.stays, t.why.clone(), t.label),
-                None => match main.and_then(|t| Some((t.last.or(t.tier)?, t.stays))) {
+                None => match main.and_then(|t| t.last.or(t.tier).map(|at| (at, t.stays)).or(t.before.map(|b| (b.tier, b.stays)))) {
                     Some((at, stays)) => (at, stays, "it goes where the task is".into(), None),
                     None => (strongest, false, "the strongest, since there is no task yet".into(), None),
                 },
@@ -813,7 +918,10 @@ impl Inner {
             if let Some(pin) = now.pin {
                 (start, stays, why) = (pin, true, "you chose it for everything".into());
             }
-            let is_main = task.as_ref().is_some_and(|t| Some(t.key) == now.main);
+            let is_main = match &task {
+                Some(t) => Some(t.key) == now.main,
+                None => matches!(of, Of::Beside(_)) && main.is_some_and(|t| t.of_user),
+            };
             // The stronger ones first. One that can't see the pictures, or that just failed, is better than none.
             let mut order: Vec<_> = if stays { vec![start] } else { (start..=strongest).chain((0..start).rev()).collect() };
             order.sort_by_key(|i| {
@@ -850,6 +958,7 @@ impl Inner {
                 said |= !t.is_empty();
                 heard(t);
             };
+            let started = Instant::now();
             let went = self.send(tier, r, false, &mut hear).await;
             let e = match went {
                 Went::Answered(reply) => {
@@ -862,7 +971,9 @@ impl Inner {
                             (t.tier, t.why) = (Some(i), format!("{}. {}", t.why, passed.join(", ")));
                         }
                     }
-                    hold(tier.about.window);
+                    if task.is_some() {
+                        hold(tier.about.window);
+                    }
                     self.note(&of, i, label, why, &passed).await;
                     self.save();
                     return Ok(*reply);
@@ -879,7 +990,7 @@ impl Inner {
                 Went::Failed(e) => e,
             };
             // The agent has a way out of these itself: it leaves the pictures out, or sums up.
-            if e.kind != ErrorKind::Auth && is_about_the_request(&e.message) {
+            if is_about_the_request(&e, size.pictures > 0) {
                 return Err(e);
             }
             let others = n + 1 < order.len();
@@ -887,7 +998,10 @@ impl Inner {
             {
                 let mut now = self.now();
                 let f = now.failed.entry(name.clone()).or_default();
-                f.times += 1;
+                // Requests that ran at the same time and failed together failed once.
+                if f.at.is_none_or(|at| started > at) {
+                    (f.times, f.at) = (f.times + 1, Some(Instant::now()));
+                }
                 // It may pass, and the agent asks again.
                 if e.may_pass() && f.times < FAILURES && rest <= PATIENCE {
                     return Err(e);
@@ -929,12 +1043,19 @@ impl Inner {
     }
 }
 
-/// Whether a service says that the conversation is too long or that its model can't see pictures.
-fn is_about_the_request(message: &str) -> bool {
-    let m = message.to_lowercase();
+/// Whether a service says that the conversation is too long or that its model can't see pictures. Only one that rejected the request
+/// says something about its length: a server that answers too late also speaks of a context that was exceeded.
+fn is_about_the_request(e: &ModelError, pictures: bool) -> bool {
+    let m = e.message.to_lowercase();
     let is = |words: &[&str]| words.iter().all(|w| m.contains(w));
-    [&["too long"][..], &["too large"], &["context", "length"], &["context", "exceed"], &["context", "size"], &["context", "window"],
-        &["maximum", "tokens"], &["image input"], &["support image"], &["not a multimodal model"]].into_iter().any(is)
+    if e.kind != ErrorKind::Auth && pictures && [&["image input"][..], &["support image"], &["not a multimodal model"]].into_iter().any(is) {
+        return true;
+    }
+    let late = ["deadline", "took too long", "timed out", "timeout"].into_iter().any(|w| m.contains(w));
+    e.kind == ErrorKind::Rejected
+        && !late
+        && [&["too long"][..], &["too large"], &["context", "length"], &["context", "exceed"], &["context", "size"], &["context", "window"],
+            &["maximum", "tokens"]].into_iter().any(is)
 }
 
 /// For the list of choices, which holds nothing that a service wrote.
@@ -997,7 +1118,7 @@ impl Plugin for Router {
                 let mut now = self.0.now();
                 let there = |i: &Option<usize>| i.is_none_or(|i| i < self.0.tiers.len());
                 (now.tasks, now.main) = (saved.tasks, saved.main);
-                now.tasks.retain(|t| there(&t.tier) && there(&t.last) && there(&t.before.map(|b| b.0)));
+                now.tasks.retain(|t| there(&t.tier) && there(&t.last) && there(&t.before.map(|b| b.tier)));
                 now.pin = now.pin.or(saved.pin.filter(|p| *p < self.0.tiers.len()));
                 now.window = now.main().and_then(|t| t.last.or(t.tier)).map(|i| self.0.tiers[i].about.window);
             }
@@ -1008,25 +1129,34 @@ impl Plugin for Router {
     }
 }
 
-/// Hears of the user's messages and of calls. It says nothing itself.
+/// Hears of the user's messages and of calls, and has the conversation summed up before a stronger model goes on. It says nothing itself.
 struct Watch(Arc<Inner>);
 
 impl Hooks for Watch {
     fn user_message<'a>(&'a self, m: &'a Told<'a>) -> BoxFuture<'a, Then> {
         let corrects = self.0.options.corrects.as_ref().is_some_and(|is| is(m.text));
+        let mut task = Task::new(m.text, true);
+        // Here already, so that it is known even if the user has chosen a model for everything meanwhile.
+        if let Some(plan) = self.0.by_rule(m.text) {
+            (task.tier, task.stays, task.why) = (Some(plan.start), plan.stays, plan.why);
+        }
         {
             let mut now = self.0.now();
-            let mut task = Task::new(m.text, true);
             if let Some(old) = now.main() {
-                task.before = old.tier.map(|at| (at, old.label)).or(old.before);
+                task.before = old.tier.map(|tier| Before { tier, label: old.label, stays: old.stays }).or(old.before);
                 // What was wrong before is what this message is about, or the user says how to go on.
-                task.trouble = old.trouble.clone().or(corrects.then(|| Sign::Corrected.text()));
+                let corrected = corrects && now.pin.is_none();
+                task.trouble = old.trouble.clone().or(corrected.then(|| Sign::Corrected.text()));
             }
             now.main = Some(task.key);
             now.add(task);
         }
         self.0.save();
         Box::pin(async { Then::GoOn })
+    }
+
+    fn sums_up(&self, next: &Next) -> bool {
+        self.0.moves(next.messages)
     }
 
     fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
@@ -1038,7 +1168,11 @@ impl Hooks for Watch {
             if now.refused.len() > REFUSED {
                 now.refused.pop_front();
             }
-        } else if let (Some(passed), Some(t)) = (passed, now.main.and_then(|key| now.task(key))) {
+            return Box::pin(async { Then::GoOn });
+        }
+        // Whatever goes wrong with a model that the user chose says nothing about the others.
+        let main = now.main.filter(|_| now.pin.is_none());
+        if let (Some(passed), Some(t)) = (passed, main.and_then(|key| now.task(key))) {
             t.failed_checks = if passed { 0 } else { t.failed_checks + 1 };
             if t.failed_checks >= CHECKS {
                 t.trouble.get_or_insert(Sign::FailedChecks.text());

@@ -15,7 +15,7 @@ pub(crate) mod hooks;
 pub use adds::{Events, MemoryKind, Rank, Section, Shown, Skills};
 pub use calls::{Answered, Caller};
 pub(crate) use calls::Ask;
-pub use hooks::{Called, Ending, Hooks, Then, Told, CARRIED_BYTES};
+pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
 use crate::model::Model;
