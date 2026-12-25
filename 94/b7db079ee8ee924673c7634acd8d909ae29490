@@ -1,0 +1,29 @@
+crates/harness/src/reads.rs
+  s_097e6c62d40087::t_123f3e858dd419 12-22,35-36,42,48-55,78,83-84,125-126,128-132,181,199-217,220-222,225,227,229,233-235,239-242,249,270,273-276,278,280,287-292,299,301,315,353,388-401,418-431
+crates/harness/src/settings.rs
+  s_097e6c62d40087::t_9ea87904bfb8be 5,356-359,361-367
+crates/harness/tests/guard.rs
+  s_097e6c62d40087::t_36bef587d79666 2497,2502
+plugins/undo/src/store.rs
+  s_097e6c62d40087::t_16b4741b19053e 499-500
+plugins/undo/tests/undo.rs
+  s_097e6c62d40087::t_50a58ea4781a1a 332-336
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_811284228e3bb9 52,420-428,461,489-505,529-531,589
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "94b7db079ee8ee924673c7634acd8d909ae29490",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
