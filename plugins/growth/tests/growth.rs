@@ -4,6 +4,7 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::guard::Answer;
+use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::session;
 use misan_harness::tools::web::{Hit, Search};
 use misan_plugin_growth::learned::SELF;
@@ -457,4 +458,58 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
     let said: Vec<_> = t.results.iter().map(|r| (r.error, r.text.contains("You also wrote the skill greetings"))).collect();
     assert_eq!(said, [(false, false), (false, true), (false, false)], "{:?}", t.results);
     assert!(w.text("learned/skills/greetings/SKILL.md").is_none() && w.text("learned/skills/mails/SKILL.md").is_some());
+}
+
+#[tokio::test]
+async fn what_is_private_about_others_is_not_kept_by_any_tool() {
+    let mut w = World::new();
+    w.growth.discreet = true;
+    let save = |text: &str| calls(&[("MemorySave", json!({"name": "bea", "kind": "person", "description": "Bea", "text": text}))]);
+    let note = |text: &str| calls(&[("SelfChange", json!({"what": "note", "name": "van", "text": text, "reason": "It helps."}))]);
+    let replies = vec![
+        save("Bea is away, since she is ill."),
+        says("PRIVATE: she is ill"),
+        save("Bea is away until May."),
+        says("OK"),
+        note("Tom lost his licence."),
+        says("PRIVATE: lost his licence."),
+        note("The van needs diesel."),
+        says("OK"),
+        says("Fine."),
+    ];
+    let mut agent = misan_harness::session::start(w.config(replies)).await.unwrap();
+    agent.say("Bea is ill until May", &mut |_| {}).await.unwrap();
+    let results: Vec<_> = agent.messages().iter().filter_map(|m| if let Message::Results(r) = m { Some(r[0].clone()) } else { None }).collect();
+    assert_eq!(results.iter().map(|r| r.error).collect::<Vec<_>>(), [true, false, true, false], "{results:?}");
+    assert!(results[0].text.contains("she is ill"));
+    let kept = std::fs::read_to_string(w.dir.path().join("memory/user/bea.md")).unwrap();
+    assert!(kept.contains("until May") && !kept.contains("ill"), "{kept}");
+    assert_eq!(w.text("learned/notes/van.md").unwrap().trim(), "The van needs diesel.");
+    // The question holds what the user said, and none of the agent's tools.
+    let model = w.model.lock().unwrap().clone();
+    let sent = model.sent.lock().unwrap();
+    assert!(sent[1].1.is_empty() && format!("{:?}", sent[1].2).contains("Bea is ill until May"));
+}
+
+#[tokio::test]
+async fn a_text_that_cannot_be_checked_is_not_kept() {
+    let mut w = World::new();
+    w.growth.discreet = true;
+    let mut c = w.config(vec![calls(&[("MemorySave", json!({"name": "bea", "kind": "person", "description": "Bea", "text": "Bea helps."}))])]);
+    c.judge = Some(Arc::new(Down));
+    let mut agent = misan_harness::session::start(c).await.unwrap();
+    agent.say("Bea helps", &mut |_| {}).await.unwrap();
+    assert!(format!("{:?}", agent.messages()).contains("could not be checked"));
+    assert!(!w.dir.path().join("memory/user/bea.md").exists());
+}
+
+struct Down;
+
+impl Model for Down {
+    fn name(&self) -> &str {
+        "down"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async { Err(ModelError::new(ErrorKind::Connection, "nobody there")) })
+    }
 }

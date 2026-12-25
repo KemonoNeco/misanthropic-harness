@@ -341,6 +341,12 @@ fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], d
     format!("{text}\n\nThe conversation, from {}:\n{digest}\n[End of the conversation]", learned.today())
 }
 
+/// What the user said after this message.
+pub(crate) fn new_words(talk: &Talk, from: i64) -> String {
+    let of = |p: &misan_harness::talk::Part| if let What::User(t) = &p.what { Some(t.clone()) } else { None };
+    talk.parts().iter().filter(|p| p.id > from).filter_map(of).collect::<Vec<_>>().join("\n")
+}
+
 /// What stands against a call in a review. New lines of the profile must rest on the user's own words.
 pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str) -> Option<String> {
     // The memory takes other ways to write it for the same name.

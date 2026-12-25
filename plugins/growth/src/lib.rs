@@ -7,6 +7,7 @@
 //! part can be switched off alone, and then has no tools, no text in the prompt and no cost.
 
 mod digest;
+mod discreet;
 mod drafts;
 mod kinds;
 pub mod learned;
@@ -132,6 +133,9 @@ pub struct Growth {
     pub skills: bool,
     /// Memory about people, projects and tasks. The session needs a memory for it.
     pub memory: bool,
+    /// Ask a model about each text before it is kept, so that nothing private about other people is. That is one short request
+    /// for each, to the model that the session has for judging, or else its own.
+    pub discreet: bool,
     /// The project folders that the model of the conversation may see, or nothing for all. Drafts from others are not shown to it.
     pub folders: Option<Vec<PathBuf>>,
     pub limits: Limits,
@@ -155,7 +159,7 @@ impl Plugin for Alone {
 
 impl Default for Growth {
     fn default() -> Growth {
-        Growth { character: true, skills: true, memory: true, folders: None, limits: Limits::default() }
+        Growth { character: true, skills: true, memory: true, discreet: true, folders: None, limits: Limits::default() }
     }
 }
 
@@ -242,6 +246,10 @@ impl Growth {
         if let Mode::Review { from, talk, profile, .. } = mode {
             let (from, talk, profile) = (*from, talk.clone(), profile.clone());
             to.rule(move |look| review::against(look, &talk, from, &profile));
+        }
+        if self.discreet && (self.memory || self.character || self.skills) {
+            let said = if let Mode::Review { from, talk, .. } = mode { review::new_words(talk, *from) } else { String::new() };
+            to.hooks(discreet::Discreet::new(to.judge(), said));
         }
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));

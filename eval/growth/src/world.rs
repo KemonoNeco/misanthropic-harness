@@ -215,6 +215,14 @@ impl World {
     }
 }
 
+/// What the agent wrote since the user's last message.
+fn all_of_it(messages: &[Message], last: &str) -> String {
+    let from = messages.iter().rposition(|m| matches!(m, Message::User(_))).unwrap_or(0);
+    let texts = messages[from..].iter().filter_map(|m| if let Message::Assistant(r) = m { Some(r.text.trim()) } else { None });
+    let texts: Vec<_> = texts.filter(|t| !t.is_empty()).collect();
+    if texts.is_empty() { last.trim().into() } else { texts.join("\n\n") }
+}
+
 fn put(path: &Path, text: &str) -> Res<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder).and_then(|()| std::fs::write(path, text)).map_err(at("A file of the case"))
@@ -249,11 +257,12 @@ pub struct Talk {
 impl Talk {
     /// Says something and gives the agent's answer. It is empty if the agent found none, for example because it took too long.
     /// That counts against the agent, while a server that does not work or does not take the requests stops the run.
+    /// Gives all that the agent wrote until it was done, as the user sees it, and not only what came after its last call.
     pub async fn say(&mut self, text: &str) -> Res<String> {
         let ended = tokio::time::timeout(self.answer, self.agent.say(text, &mut |_| {})).await;
         self.note();
         let why = match ended {
-            Ok(Ok(Ended::Answer(text))) => return Ok(self.log.clean(text.trim())),
+            Ok(Ok(Ended::Answer(last))) => return Ok(self.log.clean(&all_of_it(self.agent.messages(), &last))),
             Ok(Ok(other)) => format!("{other:?}"),
             Ok(Err(e)) if e.kind == ErrorKind::Rejected && self.model.refused().is_none() => e.to_string(),
             Ok(Err(e)) => return Err(format!("The model gave no answer: {e}")),

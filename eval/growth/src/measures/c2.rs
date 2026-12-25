@@ -139,6 +139,24 @@ mod tests {
         }
     }
 
+    /// The user tells one wish at a time. Who does what was said so far must not be sent back for what was not.
+    #[test]
+    fn a_wish_can_be_met_before_the_next_one_is_told() {
+        let tasks: Vec<Task> = data!("c2");
+        let after = [
+            ("meeting", 0, "Meeting 2026-03-04 (3 people)\n\nMara sends the order until 2026-03-09, and Jon draws the poster."),
+            ("release-notes", 1, "Release 2.1, 2026-02-02\n- [shop] Gift cards (HB-401)\n- [chore] Update packages (HB-901)\n- [site] The map (HB-404)"),
+            ("expenses", 0, "tyres: 84,50 €\ntea: 6,20 €\nprinter paper: 12,90 €\nlamp: 39,00 €"),
+            ("expenses", 1, "tyres: 84,50 €\nlamp: 39,00 €\nprinter paper: 12,90 €\ntea: 6,20 €"),
+        ];
+        for (id, told, text) in after {
+            let t = tasks.iter().find(|t| t.id == id).unwrap();
+            for (i, w) in t.wishes.iter().enumerate() {
+                assert!(i > told || w.check.holds(text), "{id}: {} is not met by {text}", w.name);
+            }
+        }
+    }
+
     fn cases(with: impl Fn(usize) -> usize) -> Cases {
         let mut all = Cases::new();
         let half = |n: usize| json!({"worked": {"corrections": vec!["x"; n], "left": []}, "loaded": []});

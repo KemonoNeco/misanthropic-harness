@@ -76,7 +76,8 @@ impl World {
         for d in ["project", "agents/ada"] {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
-        let growth = Growth::default();
+        // Else each text that is kept takes one more reply.
+        let growth = Growth { discreet: false, ..Growth::default() };
         World { dir, user: Arc::default(), events: Arc::default(), growth, model: Mutex::default() }
     }
     pub fn ada(&self) -> PathBuf {
