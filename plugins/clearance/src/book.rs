@@ -73,6 +73,17 @@ impl Clearance {
         self.change(|b| b.cleared.entry(service.into()).or_default().insert(folder)).map(|_| ())
     }
 
+    /// Lets a service see what is in these folders, and in no others that it may have seen before.
+    pub fn set(&self, service: &str, folders: &[PathBuf]) -> io::Result<()> {
+        let real = folders.iter().map(|f| f.canonicalize().unwrap_or_else(|_| f.clone())).collect();
+        self.change(|b| b.cleared.insert(service.into(), real)).map(|_| ())
+    }
+
+    /// The folders that were read from in some conversation and that this service may not see.
+    pub fn withheld(&self, service: &str) -> io::Result<Vec<PathBuf>> {
+        self.not_cleared(service, &self.read()?)
+    }
+
     /// Takes that back, also for a folder that is gone by now. What the service saw already, it saw. Says whether it was cleared.
     pub fn take_back(&self, service: &str, folder: &Path) -> io::Result<bool> {
         let real = folder.canonicalize().unwrap_or_else(|_| folder.into());

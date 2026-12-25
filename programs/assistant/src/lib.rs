@@ -8,6 +8,7 @@ pub mod trial;
 
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
+use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
@@ -15,16 +16,20 @@ use misan_harness::record::Recorder;
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
+use misan_plugin_clearance::{Clearance, Session};
+use misan_plugin_fence::Fence;
+use misan_plugin_folders::Folders;
 use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
+use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /// The agent's folder in `agents/`.
@@ -41,8 +46,13 @@ pub struct Choices {
     pub url: Option<String>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
-    /// Folders whose conversations a model on another computer may go over later.
+    /// Folders that a model on another computer may see, with the conversations in them. When this is read, those are added that
+    /// the user cleared for its service in a conversation.
     pub cleared: Vec<PathBuf>,
+    /// Folders that it may always work in, besides the project.
+    pub working: Vec<PathBuf>,
+    /// Files with keys that it may ask to open. All others are refused.
+    pub key_files: Vec<PathBuf>,
     /// The model has shown that it judges well, so what it learns in a review counts at once.
     pub passed: bool,
     pub off: Vec<Part>,
@@ -58,24 +68,64 @@ pub enum Part {
     Skills,
     Reviews,
     Outcomes,
+    /// Asking for more folders to work in.
+    Folders,
+    /// Keeping files as they were. Fenced scripts need it.
+    Undo,
+    Scripts,
+    /// Keeping folders from services that they are not cleared for.
+    Clearance,
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 4] =
-        [("character", Part::Character), ("skills", Part::Skills), ("reviews", Part::Reviews), ("outcomes", Part::Outcomes)];
+    pub const ALL: [(&'static str, Part); 8] = [
+        ("character", Part::Character),
+        ("skills", Part::Skills),
+        ("reviews", Part::Reviews),
+        ("outcomes", Part::Outcomes),
+        ("folders", Part::Folders),
+        ("undo", Part::Undo),
+        ("scripts", Part::Scripts),
+        ("clearance", Part::Clearance),
+    ];
 }
 
 impl Choices {
     pub fn read(home: &Path) -> io::Result<Choices> {
-        match std::fs::read(home.join(CHOICES)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(format!("{CHOICES} can't be read: {e}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Choices::default()),
-            Err(e) => Err(e),
+        let mut c: Choices = match std::fs::read(home.join(CHOICES)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(format!("{CHOICES} can't be read: {e}")))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Choices::default(),
+            Err(e) => return Err(e),
+        };
+        let more = c.cleared_before(home)?;
+        c.cleared.extend(more);
+        c.cleared.sort();
+        c.cleared.dedup();
+        Ok(c)
+    }
+
+    /// The service that the model belongs to, or nothing for one on this computer.
+    pub fn service(&self) -> Option<String> {
+        if self.is_local() {
+            return None;
         }
+        let Some(url) = &self.url else { return Some("Anthropic".into()) };
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+        Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+    }
+
+    /// The folders that were cleared for this service up to now, by whatever way.
+    pub fn cleared_before(&self, home: &Path) -> io::Result<Vec<PathBuf>> {
+        let folder = home.join("clearance");
+        let Some(service) = self.service().filter(|_| folder.is_dir()) else { return Ok(vec![]) };
+        Ok(Clearance::open(&folder, &[])?.cleared()?.remove(&service).into_iter().flatten().collect())
     }
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
         std::fs::create_dir_all(home)?;
+        if let Some(service) = self.service() {
+            Clearance::open(&home.join("clearance"), &[])?.set(&service, &self.cleared)?;
+        }
         std::fs::write(home.join(CHOICES), serde_json::to_string_pretty(self)?)
     }
 
@@ -150,6 +200,18 @@ struct Parts {
     store: Store,
     growth: Growth,
     reviews: Reviews,
+    clearance: Option<Clearance>,
+    folders: Folders,
+    /// Made with the first conversation. Without it, that says why.
+    scripts: OnceLock<Result<Kept, String>>,
+}
+
+/// What keeps the state of files, and the fence for scripts.
+#[derive(Clone)]
+struct Kept {
+    undo: Undo,
+    /// Or why there is none.
+    fence: Result<Fence, String>,
 }
 
 /// Everything that belongs to one home. Copies share it.
@@ -161,12 +223,16 @@ pub struct Assistant {
     project: PathBuf,
     /// The log of the conversation that was made last.
     log: Arc<Mutex<Option<Arc<Outcomes>>>>,
+    session: Arc<Mutex<Option<Session>>>,
+    /// Conversations get nothing that was learned in others, since the service may not see all of that.
+    apart: bool,
 }
 
 /// What goes along with one conversation in the window: nothing starts while the user waits, and it is noted how it goes.
 struct Along {
     upkeep: Option<Upkeep>,
     outcomes: Option<Arc<Outcomes>>,
+    clearance: Option<(Session, Option<String>)>,
 }
 
 impl Beside for Along {
@@ -174,6 +240,10 @@ impl Beside for Along {
         self.outcomes.iter().fold(user, |u, o| o.waits(u))
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        let model = match &self.clearance {
+            Some((session, service)) => session.main_model(model, service.as_deref()),
+            None => model,
+        };
         let model = self.upkeep.iter().fold(model, |m, u| u.watches(m));
         self.outcomes.iter().fold(model, |m, o| o.counts(m))
     }
@@ -203,15 +273,21 @@ impl Assistant {
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
         let store = Store::open(&home.join("sessions"))?;
+        let clearance = if choices.has(Part::Clearance) { Some(Clearance::open(&home.join("clearance"), &[home.into()])?) } else { None };
+        if let (Some(c), Some(service)) = (&clearance, choices.service()) {
+            // One that is gone keeps nobody from talking.
+            choices.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| c.allow(&service, f))?;
+        }
+        let folders = Folders::new(choices.working.clone());
         let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new() });
         let upkeep = match with_reviews {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default() })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false })
     }
 
     /// Does what is due by itself. Nothing if reviews are off.
@@ -223,16 +299,77 @@ impl Assistant {
         &self.parts.store
     }
 
+    fn project(&self, resume: Option<&str>) -> Result<PathBuf, String> {
+        Ok(match resume {
+            Some(id) => self.parts.store.get(id).map_err(|e| e.to_string())?.project.into(),
+            None => self.project.clone(),
+        })
+    }
+
+    /// The folders that the user has to clear for the service of the model before this conversation: that of the conversation itself, and
+    /// those that something was learned from. [`Assistant::apart`] does without the second.
+    pub fn missing(&self, resume: Option<&str>) -> Result<(Option<PathBuf>, Vec<PathBuf>), String> {
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.parts.choices.service()) else { return Ok((None, vec![])) };
+        let project = self.project(resume)?;
+        let own = c.missing(&service, &project, false).map_err(|e| format!("{}: {e}", project.display()))?.pop();
+        let mut learned = if self.apart { vec![] } else { c.withheld(&service).map_err(|e| e.to_string())? };
+        learned.retain(|f| own.as_ref() != Some(f));
+        Ok((own, learned))
+    }
+
+    /// Clears folders for the service of the model.
+    pub fn clear(&self, folders: &[PathBuf]) -> Result<(), String> {
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.parts.choices.service()) else { return Ok(()) };
+        folders.iter().try_for_each(|f| c.allow(&service, f)).map_err(|e| e.to_string())
+    }
+
+    /// The same, but its conversations know nothing of what was learned in others.
+    pub fn apart(mut self) -> Assistant {
+        self.apart = true;
+        self
+    }
+
+    /// The folders that it may work in now besides the project, which can be taken back at once.
+    pub fn folders(&self) -> &Folders {
+        &self.parts.folders
+    }
+
+    /// Why scripts can't run in a fence here, so that commands ask as they always do. Nothing if they can, or are switched off.
+    pub fn no_fence(&self) -> Option<String> {
+        let p = &self.parts;
+        if !(p.choices.has(Part::Undo) && p.choices.has(Part::Scripts)) {
+            return None;
+        }
+        p.kept().map_or_else(Some, |k| k.fence.err())
+    }
+
     /// A conversation: a new one, or the saved one with this id in the folder where it was.
     pub fn conversation(&self, resume: Option<&str>) -> Result<Config, String> {
         let p = &self.parts;
-        let project = match resume {
-            Some(id) => p.store.get(id).map_err(|e| e.to_string())?.project.into(),
-            None => self.project.clone(),
-        };
+        let (own, learned) = self.missing(resume)?;
+        if let Some(first) = own.iter().chain(&learned).next() {
+            let service = p.choices.service().unwrap_or_default();
+            let first = misan_harness::settings::display(first);
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and start it with --clear for that folder."));
+        }
+        let project = self.project(resume)?;
         let mut c = p.config(&project)?;
         c.resume = resume.map(String::from);
-        c.plugins.push(Arc::new(p.growth.clone()));
+        if self.apart {
+            (c.memory, c.off) = (None, vec![Feature::Memory, Feature::History]);
+        } else {
+            c.plugins.push(Arc::new(p.growth.clone()));
+        }
+        if p.choices.has(Part::Folders) {
+            c.plugins.push(Arc::new(p.folders.clone()));
+        }
+        if p.choices.has(Part::Undo) {
+            let kept = p.kept()?;
+            c.plugins.push(Arc::new(kept.undo));
+            if let Ok(fence) = kept.fence {
+                c.plugins.push(Arc::new(fence));
+            }
+        }
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));
         }
@@ -256,15 +393,26 @@ impl Assistant {
             log = Some(outcomes);
         }
         *self.log.lock().unwrap_or_else(PoisonError::into_inner) = log;
-        c.model = self.beside().model(c.model);
+        let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
+        if let Some(session) = &session {
+            let service = p.choices.service();
+            c = session.guards(c, |_| service.clone());
+        }
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+        c.model = self.along(false).model(c.model);
         Ok(c)
     }
 
     /// What goes along with the conversation that was made last. A program that asks the user or changes the model itself puts
     /// this around both, and says when a turn is over.
     pub fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(self.along(true))
+    }
+
+    fn along(&self, with_clearance: bool) -> Along {
         let outcomes = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Arc::new(Along { upkeep: self.upkeep.clone(), outcomes })
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|_| with_clearance);
+        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.parts.choices.service())) }
     }
 
     /// Whether what is said will be gone over later, in a new conversation or in the saved one with this id.
@@ -292,6 +440,7 @@ impl Parts {
         if let (Some(name), Some(key)) = (&self.choices.key_env, &self.key) {
             settings.hide_key(name, key);
         }
+        let settings = settings.refuse_keys(&self.choices.key_files);
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));
@@ -301,10 +450,36 @@ impl Parts {
         Ok(c)
     }
 
+    /// For what goes over conversations later. It gets all that was learned.
+    fn later(&self, project: &Path) -> Result<Config, String> {
+        let mut c = self.config(project)?;
+        if let Some(clearance) = &self.clearance {
+            c.model = clearance.session(true).main_model(c.model, self.choices.service().as_deref());
+        }
+        Ok(c)
+    }
+
+    fn kept(&self) -> Result<Kept, String> {
+        let make = || {
+            let undo = Undo::new(&self.home.join("undo")).map_err(|e| format!("The state of files can't be kept: {e}. --off undo does without."))?;
+            let fence = match self.choices.has(Part::Scripts) {
+                true => Fence::new(&self.home.join("fence"), undo.store()).map_err(|e| e.to_string()),
+                false => Err("it is switched off".into()),
+            };
+            Ok(Kept { undo, fence })
+        };
+        self.scripts.get_or_init(make).clone()
+    }
+
     fn reviews(&self) -> Reviews {
+        // It would get what was learned elsewhere, too.
+        let withheld = match (&self.clearance, self.choices.service()) {
+            (Some(c), Some(service)) => c.withheld(&service).map_or(true, |w| !w.is_empty()),
+            _ => false,
+        };
         Reviews {
             passed: self.choices.passed,
-            folders: self.choices.folders(),
+            folders: if withheld { Some(vec![]) } else { self.choices.folders() },
             record: Some(self.home.join("record")),
             used: Arc::default(),
             ..self.reviews.clone()
