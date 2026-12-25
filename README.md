@@ -1,8 +1,12 @@
 # Misanthropic Harness
 
-A Rust library that lets any language model work with tools: files, commands, the web, MCP servers, sub-agents and
-more. Before a tool runs, the call has to pass a rule check that is proven to follow [a formal spec](spec/tool_rules.rs).
+A barebones base harness in Rust, made to be built on. It has what any agent needs: a core loop that lets a language
+model work with tools, such as files, commands, the web, MCP servers and sub-agents. What your agent is for, you add on top.
 
+Before a tool runs, the call has to pass a rule check that is proven to follow [a formal spec](spec/tool_rules.rs).
+
+- **A base to build on.** Add [tools, instructions, hooks and stricter rules](docs/plugins.md) without changing the base.
+  Nothing that is added can loosen its rules.
 - **Any model.** Claude through its own API, or any service with an OpenAI-style one, such as Ollama, llama.cpp, vLLM
   or LM Studio.
 - **It asks instead of refusing.** The rules are there for accidents and prompt injection. What is risky goes to the
@@ -11,8 +15,6 @@ more. Before a tool runs, the call has to pass a rule check that is proven to fo
 - **Work that lasts.** Sessions are saved as they happen and go on after a crash. Long conversations are summed up without losing
   exact details, and replies that break off are asked for again.
 - **Agents with a role.** Instructions, personality, tools and models for each agent lie in a [folder of its own](#agents).
-- **A base to build on.** New features are [plugins](docs/plugins.md): crates of their own that add tools,
-  instructions and stricter rules, and can't loosen any.
 
 It is a library without a program or window of its own, and still changing.
 
@@ -22,10 +24,10 @@ It is a library without a program or window of its own, and still changing.
 |---|---|
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
-| [crates/testkit](crates/testkit) | Runs a plugin in a real session with a scripted model and user, for tests |
+| [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
-| [docs](docs) | [How it fits together](docs/architecture.md), and [how to write a plugin](docs/plugins.md) |
+| [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
 ## Using it
 
