@@ -1,0 +1,47 @@
+Cargo.lock
+  s_097e6c62d40087::t_8fb4903ca224e9 2070,2150-2163
+README.md
+  s_097e6c62d40087::t_6f980031e8eba4 36,223-225,235
+crates/harness/src/tools/jobs.rs
+  s_097e6c62d40087::t_b85c86d84c9b19 26-31
+docs/plugins.md
+  s_097e6c62d40087::t_5bb9fded6e8332 41
+plugins/handover/Cargo.toml
+  s_097e6c62d40087::t_94b4ceb26244b7 1-29
+plugins/handover/src/claude.rs
+  s_097e6c62d40087::t_c43912f5d35280 1-108
+plugins/handover/src/copy.rs
+  s_097e6c62d40087::t_51e6cf5507522f 1-85
+plugins/handover/src/lib.rs
+  s_097e6c62d40087::t_ae910d1d93fea3 1-233
+plugins/handover/stand-in/main.rs
+  s_097e6c62d40087::t_a2682a88bdadfa 1-38
+plugins/handover/tests/handover.rs
+  s_097e6c62d40087::t_715b7baee5141f 1-245
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_997ade87b75cf2 18
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_9faedde4dce740 19,49-50,239-241
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_63e94481248884 40-43,132-139,364-373
+spec/COVERAGE.md
+  s_097e6c62d40087::t_1513808b4ba51c 471-474
+spec/NEXT_PHASE.md
+  s_097e6c62d40087::t_b318bb9fd58394 71,765-789
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3dc40a13c5efecf7a1e06e6d23e1c0330503f1e9",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
