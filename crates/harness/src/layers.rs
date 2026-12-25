@@ -208,14 +208,17 @@ fn part<'a>(text: &'a str, most: usize, left: usize) -> &'a str {
     cut(&text[..end], left)
 }
 
-/// What the sections of plugins hold now. `taken` is how many bytes of the room files have.
-pub(crate) fn written(sections: &[Section], settings: &Settings, window: Option<u64>, sub: bool, taken: usize) -> Vec<Written> {
-    let mut left = room(window).saturating_sub(taken);
-    let one = |s: &Section| {
+/// What the sections of plugins hold now. The files that stay in the prompt beside them have the room first.
+pub(crate) fn written(sections: &[Section], settings: &Settings, window: Option<u64>, sub: bool, prompt: Option<&Prompt>) -> Vec<Written> {
+    let read = |s: &'_ Section| {
         // One that panics has nothing to say, but the session goes on.
         let text = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (s.read)())).ok().flatten()?;
-        let text = settings.env.hidden.hide(text.trim().to_string());
-        let kept = part(&text, s.most, left);
+        Some(settings.env.hidden.hide(text.trim().to_string())).filter(|t| !t.is_empty())
+    };
+    let all: Vec<_> = sections.iter().filter(|s| s.for_all || !sub).filter_map(|s| Some((s, read(s)?))).collect();
+    let mut left = room(window).saturating_sub(prompt.map_or(0, |p| p.taken(&all)));
+    let one = |(s, text): &(&Section, String)| {
+        let kept = part(text, s.most, left);
         if kept.trim().is_empty() {
             return None;
         }
@@ -227,7 +230,7 @@ pub(crate) fn written(sections: &[Section], settings: &Settings, window: Option<
         );
         Some(Written { text, in_place_of: s.in_place_of.clone() })
     };
-    sections.iter().filter(|s| s.for_all || !sub).filter_map(one).collect()
+    all.iter().filter_map(one).collect()
 }
 
 fn replaced(name: &str, sections: &[Written]) -> bool {
@@ -258,8 +261,8 @@ impl Prompt {
     }
 
     /// How many bytes the files take that stay beside these sections.
-    pub fn taken(&self, sections: &[Section]) -> usize {
-        let stays = |name: &String| !sections.iter().any(|s| s.in_place_of.contains(name));
+    fn taken(&self, sections: &[(&Section, String)]) -> usize {
+        let stays = |name: &String| !sections.iter().any(|(s, _)| s.in_place_of.contains(name));
         let of = |p: &Piece| if let Piece::File { name, text } = p { if stays(name) { text.len() } else { 0 } } else { 0 };
         self.pieces.iter().map(of).sum::<usize>() + self.rules
     }
@@ -368,7 +371,7 @@ pub(crate) fn sub_prompt(role: Option<&Agent>, a: &Around) -> io::Result<Prompt>
 }
 
 fn make(agent: Option<&Agent>, a: &Around, sub: bool, files: &[(&str, &str, usize)]) -> io::Result<Prompt> {
-    let sections = written(a.sections, a.settings, a.window, sub, 0);
+    let sections = written(a.sections, a.settings, a.window, sub, None);
     let mut left = room(a.window).saturating_sub(sections.iter().map(|s| s.text.len()).sum());
     let mut sources = vec![];
     // One that a section stands in for takes no room, and is not in use.

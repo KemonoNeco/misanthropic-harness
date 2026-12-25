@@ -237,6 +237,25 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
     assert!(!all[0].error && all[0].text.contains(PAGE) && all[1].error, "{all:?}");
     assert_eq!(p.asked().len(), 2);
 
+    // The same in the background, where a notice brings it, also after a restart.
+    let p = Place::new();
+    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    p.user.will(Answer::Yes);
+    let in_back = ("Bash", json!({"command": format!("{program} -s {url}"), "run_in_background": true}));
+    let replies = vec![calls(&[in_back]), says("it runs"), calls(&[voice(PAGE)]), says("no")];
+    let mut c = p.config(Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() }), true);
+    c.store = Some(store.clone());
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    agent.notice().await;
+    agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(format!("{:?}", agent.messages()).contains(PAGE));
+    assert_eq!(p.asked().len(), 2, "for the command and for the change");
+    drop(agent);
+    let id = store.list(&Which::default()).unwrap()[0].id.clone();
+    let all = p.run(true, &[voice(PAGE)], |c| (c.store, c.resume) = (Some(store), Some(id))).await;
+    assert!(all.last().unwrap().error && p.asked().len() == 1, "{all:?}");
+
     // A sub-agent, also after a restart.
     let p = Place::new();
     let store = Store::open(&p.dir.path().join("sessions")).unwrap();

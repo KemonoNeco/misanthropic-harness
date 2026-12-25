@@ -9,13 +9,12 @@ use crate::guard::Shared;
 use crate::layers::is_name;
 use crate::model::{Message, ToolCall, ToolResult};
 use crate::history::{self, History};
-use crate::origin::{of_letter, of_result};
+use crate::origin::{of_notice, of_result};
 use crate::record::hide_in;
 use crate::secrets::{self, has_secret};
 use crate::talk::Talk;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
-use misan_gate::XOrigin;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -552,8 +551,8 @@ impl Old {
         let own = || self.summed_up.iter().chain(&self.messages);
         // Theirs first, since the oldest are forgotten if there is too much.
         results(self.by_subs.iter().chain(own())).for_each(|(call, r)| hear(call, r));
-        for text in self.by_subs.iter().chain(own()).filter_map(|m| if let Message::Note(t) = m { of_letter(t) } else { None }) {
-            to.heard(XOrigin::Observed, text);
+        for (by, text) in self.by_subs.iter().chain(own()).filter_map(|m| if let Message::Note(t) = m { of_notice(t) } else { None }) {
+            to.heard(by, text);
         }
         let last = own().rev().find_map(|m| if let Message::Assistant(r) = m { Some(&r.calls[..]) } else { None });
         let calls = last.unwrap_or_default();

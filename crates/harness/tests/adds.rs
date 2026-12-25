@@ -11,6 +11,7 @@ use misan_harness::settings::Settings;
 use misan_harness::store::{Store, Which};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -336,6 +337,18 @@ async fn sub_agents_get_what_a_section_holds_since_the_last_summary_and_no_more_
     assert!(subs.first().unwrap().0.contains("VERSION ONE") && subs.last().unwrap().0.contains("VERSION TWO"));
 }
 
+/// Has nothing to say yet.
+struct StandsIn;
+impl Plugin for StandsIn {
+    fn name(&self) -> &str {
+        "stands-in"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.section(Section::new("Later", "x", 100, || None).in_place_of(&["IDENTITY.md"]));
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn a_section_that_grows_takes_no_more_room_than_the_files_leave() {
     struct Small(Arc<Does>);
@@ -359,6 +372,8 @@ async fn a_section_that_grows_takes_no_more_room_than_the_files_leave() {
         says("done")
     })));
     c.plugins.push(Arc::new(ForAll(text.clone())));
+    // One that is still empty takes the place of no file.
+    c.plugins.push(Arc::new(StandsIn));
     let mut agent = session::start(c).await.unwrap();
     agent.say("one", &mut |_| {}).await.unwrap();
     let before = p.prompts().pop().unwrap().len();

@@ -558,7 +558,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     // Without the layers.
     let pieces = vec![Piece::Text(program.trim().into()), Piece::Sections, Piece::Text(added.trim().into())];
     let bare = |sub| Prompt {
-        text: layers::join(&pieces, &layers::written(&sections, &settings, c.model.window(), sub, 0)),
+        text: layers::join(&pieces, &layers::written(&sections, &settings, c.model.window(), sub, None)),
         pieces: if sections.is_empty() { vec![] } else { pieces.clone() },
         ..Prompt::default()
     };
@@ -718,7 +718,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Arc::new(move || {
             let again = |prompt: &Mutex<Prompt>, window: Option<u64>, sub: bool| {
                 let mut prompt = prompt.lock().unwrap_or_else(PoisonError::into_inner);
-                let now = layers::written(&sections, &settings, window, sub, prompt.taken(&sections));
+                let now = layers::written(&sections, &settings, window, sub, Some(&prompt));
                 prompt.renew(&now);
                 prompt.text.clone()
             };

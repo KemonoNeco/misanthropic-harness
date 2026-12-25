@@ -712,6 +712,9 @@ impl Agent {
     fn note(&mut self, text: String) {
         let text = self.guard.hide(text);
         self.guard.saw(&text);
+        if let Some((by, theirs)) = crate::origin::of_notice(&text) {
+            self.guard.shared().heard(by, theirs);
+        }
         self.log(|| Entry::Notice { text: text.clone() });
         self.push(Message::Note(text));
     }

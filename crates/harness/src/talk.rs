@@ -3,7 +3,7 @@
 
 use crate::agent::shorten;
 use crate::model::Message;
-use crate::origin::{of_letter, of_result};
+use crate::origin::{of_notice, of_result};
 use crate::store::json;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -73,7 +73,7 @@ impl Talk {
         match m {
             Message::User(t) if t.trim().is_empty() => {}
             Message::User(t) => add(What::User(t.clone())),
-            Message::Note(t) => self.others |= of_letter(t).is_some(),
+            Message::Note(t) => self.others |= of_notice(t).is_some(),
             Message::Assistant(r) => {
                 if !r.text.trim().is_empty() {
                     add(What::Agent(r.text.clone()));
