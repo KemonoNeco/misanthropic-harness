@@ -111,7 +111,21 @@ cargo run -p misan-tui -- --model your-model
 cargo run -p misan-tui -- --model your-model -p "What does this project do?"
 ```
 
-`--help` lists the options, such as the address of the service, and `/help` in the window lists the keys. Without a window nobody is
+In the window, `/` shows the commands and Tab completes them:
+
+| Command | What it does |
+|---|---|
+| `/clear` | begins a new session with an empty conversation |
+| `/compact [what to keep]` | sums up the conversation to make room |
+| `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
+| `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
+| `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
+| `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
+
+Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
+`misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
+
+`--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
 
 ### Agents

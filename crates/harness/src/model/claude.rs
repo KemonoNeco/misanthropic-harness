@@ -1,8 +1,9 @@
 //! Claude through its own API, with Anthropic's library. Optional: the `claude` feature.
 
-use super::http::STALL;
+use super::http::{LISTS, STALL};
 use super::*;
 use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam, StopDetails, StopReason};
+use anthropic::types::models::ModelListParams;
 use anthropic::{ApiErrorKind, CallError, StreamError};
 use serde_json::json;
 use std::collections::HashSet;
@@ -14,7 +15,7 @@ const FORMAT: &str = "claude";
 pub struct Claude {
     client: anthropic::Client,
     model: String,
-    effort: Option<&'static str>,
+    effort: Option<String>,
     window: u64,
 }
 
@@ -30,9 +31,15 @@ impl Claude {
         self
     }
 
-    pub fn effort(mut self, level: &'static str) -> Claude {
-        self.effort = Some(level);
+    pub fn effort(mut self, level: impl Into<String>) -> Claude {
+        self.effort = Some(level.into());
         self
+    }
+
+    /// The models that the service has, the newest first.
+    pub async fn models(&self) -> Result<Vec<String>, ModelError> {
+        let list = self.client.models().list(ModelListParams::new()).max_retries(0).timeout(LISTS).await;
+        Ok(list.map_err(call_failed)?.iter().map(|m| m.id.clone()).collect())
     }
 
     /// The request, and a stamp of all that its reply comes after.
@@ -135,7 +142,7 @@ impl Claude {
             body["cache_control"] = mark;
         }
         body["tools"] = tools;
-        if let Some(e) = self.effort {
+        if let Some(e) = &self.effort {
             body["output_config"] = json!({ "effort": e });
         }
         (body, before.finish())

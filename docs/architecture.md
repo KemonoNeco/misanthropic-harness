@@ -69,6 +69,9 @@ which `crates/harness/tests/layers.rs` checks.
 the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
+How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
+A new session starts beside the old one, which ends only once the new one is there. If that fails, the old one goes on.
+
 Two things protect the user's yes. A question takes no keys until none was pressed for half a second, since it can come up in the
 middle of typing. And a call that doesn't fit on the screen can only be allowed once all of it was shown.
 

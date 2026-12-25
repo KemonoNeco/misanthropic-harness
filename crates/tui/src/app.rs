@@ -1,28 +1,35 @@
 //! What the window knows, and what keys and news do to it. How it looks is in `view`.
 
 use crate::ask::{field, type_in, Open};
-use crate::link::{Call, News, Wish};
+use crate::command::{self, Command, Needs, Typed};
+use crate::link::{Call, News, Side, Wish};
+use crate::menu::{Menu, Of, Row, Then};
 use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
-use misan_harness::agent::{Agent, Ended, Event};
+use misan_harness::agent::{Agent, Compacting, Ended, Event};
 use misan_harness::guard::Answer;
-use misan_harness::model::Message;
+use misan_harness::model::{Message, Model};
 use misan_harness::plugin::Who;
+use misan_harness::settings::display;
 use misan_harness::steer::{Steer, When};
+use misan_harness::store::{Session, Which};
 use ratatui::text::Line;
 use ratatui_textarea::{CursorMove, TextArea};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
-const HELP: &str = "\
+const KEYS: &str = "\
 Enter  send, also while the agent works          Alt+Enter, Ctrl+J  new line
 Esc    stop the agent                            Ctrl+P, Ctrl+N     earlier messages
 Up, Down, mouse wheel, PgUp, PgDn  scroll        Ctrl+End           newest line
 Ctrl+O show all output, or only its beginning    Ctrl+C             stop, clear, or twice to quit
-
-/continue  go on after an error or a limit
-/undo      take the last message back, if nothing answered it yet
-/quit      close the window";
+Tab    complete a command";
+/// What `/effort` calls the service's own choice.
+pub const DEFAULT: &str = "default";
+/// The most sessions to choose from.
+const SESSIONS: usize = 200;
 
 /// A key that is held down comes again within this time.
 const HELD: Duration = Duration::from_millis(200);
@@ -52,9 +59,23 @@ pub struct Item {
     pub drawn: Option<Vec<Line<'static>>>,
 }
 
+/// What only the loop around the window can do.
+#[derive(Debug, PartialEq)]
+pub enum Want {
+    /// Another session: a saved one, or a new one.
+    Session(Option<String>),
+    Copy(String),
+}
+
 pub struct App {
     pub model: String,
+    /// How much it thinks, if the user said so.
+    pub effort: Option<String>,
+    /// The model that the user chose here, for the sessions after this one.
+    pub chosen: Option<Arc<dyn Model>>,
     pub project: String,
+    /// The id of the session, if it has a store.
+    pub session: Option<String>,
     pub items: Vec<Item>,
     /// The text that the reply under way adds to.
     writes: Option<usize>,
@@ -65,6 +86,14 @@ pub struct App {
     /// Which of them is in the input, counted from the newest.
     recalled: usize,
     pub open: Option<Open>,
+    pub menu: Option<Menu>,
+    /// The command under the cursor, of those that fit what is typed.
+    pub hint: usize,
+    pub wants: Option<Want>,
+    /// Since when another session starts.
+    pub starting: Option<Instant>,
+    /// The conversation begins with a summary of what was said before.
+    summed: bool,
     pub busy: Option<Instant>,
     /// About how many tokens the conversation takes, and from how many on it is summed up.
     pub tokens: (u64, u64),
@@ -84,13 +113,17 @@ pub struct App {
     pub done: bool,
     steer: Steer,
     wishes: UnboundedSender<Wish>,
+    side: Side,
 }
 
 impl App {
-    pub fn new(agent: &Agent, project: String, wishes: UnboundedSender<Wish>) -> App {
+    pub fn new(agent: &Agent, side: Side, wishes: UnboundedSender<Wish>) -> App {
         let mut app = App {
             model: agent.model().name().into(),
-            project,
+            effort: side.program.as_ref().and_then(|p| p.effort()),
+            chosen: None,
+            project: side.project.file_name().unwrap_or_default().to_string_lossy().into(),
+            session: agent.is_saved().map(|_| agent.address().session().to_string()),
             items: vec![],
             writes: None,
             waiting: vec![],
@@ -98,6 +131,11 @@ impl App {
             sent: vec![],
             recalled: 0,
             open: None,
+            menu: None,
+            hint: 0,
+            wants: None,
+            starting: None,
+            summed: agent.is_summed_up(),
             busy: None,
             tokens: (agent.size(), agent.limit()),
             full: false,
@@ -111,8 +149,13 @@ impl App {
             done: false,
             steer: agent.steer(),
             wishes,
+            side,
         };
-        app.earlier(agent.messages());
+        // The user did not write the summary.
+        if app.summed {
+            app.note("The part before this was summed up.");
+        }
+        app.earlier(&agent.messages()[app.summed as usize..]);
         app
     }
 
@@ -147,17 +190,44 @@ impl App {
         }
     }
 
+    /// Takes over what the user did in the session before this one.
+    pub fn follows(&mut self, old: &mut App) {
+        let mut sent = std::mem::take(&mut old.sent);
+        sent.append(&mut self.sent);
+        (self.sent, self.full) = (sent, old.full);
+        (self.effort, self.chosen) = (old.effort.take(), old.chosen.take());
+        self.input = std::mem::replace(&mut old.input, field(""));
+    }
+
+    /// Says that another session is here now. `before` tells of the last one whether it was saved, if anything was said in it.
+    pub fn begins(&mut self, before: Option<bool>, worktree: Option<&Path>) {
+        let new = if self.spoken() { "" } else { "A new session. " };
+        match before {
+            Some(true) => self.note(format!("{new}The one before is saved, and /resume leads back to it.")),
+            Some(false) => self.note(format!("{new}The one before was not saved.")),
+            None if !new.is_empty() => self.note(new.trim()),
+            None => {}
+        }
+        if let Some(folder) = worktree {
+            self.note(format!("The agent of the one before was still in the worktree {}.", folder.display()));
+        }
+    }
+
+    pub fn fails(&mut self, why: &str) {
+        self.add(What::Error(why.into()));
+    }
+
     pub fn add(&mut self, what: What) {
         self.items.push(Item { what, drawn: None });
     }
 
-    fn note(&mut self, text: impl Into<String>) {
+    pub fn note(&mut self, text: impl Into<String>) {
         self.add(What::Note(text.into()));
     }
 
     /// Whether the window has to be drawn again soon, also if nothing happens.
     pub fn moves(&self) -> bool {
-        self.busy.is_some() || self.open.is_some()
+        self.busy.is_some() || self.open.is_some() || self.starting.is_some()
     }
 
     /// Notices what ended by itself.
@@ -231,6 +301,23 @@ impl App {
                 }
                 self.note("Took the message back.");
             }
+            News::Compacted { how, size, limit } => {
+                (self.busy, self.tokens) = (None, (size, limit));
+                match how {
+                    // The agent told this already.
+                    Compacting::Done => self.summed = true,
+                    Compacting::Nothing => self.note("There is nothing to sum up yet."),
+                    Compacting::Stopped => self.note("Stopped. The conversation is as it was."),
+                    Compacting::Failed => {
+                        self.add(What::Error("The model gave no summary, so the conversation is as it was.".into()))
+                    }
+                }
+            }
+            News::Model { name, said, size, limit } => {
+                (self.model, self.tokens) = (name, (size, limit));
+                self.note(said);
+            }
+            News::Models(found) => self.choose_model(found),
             News::TookBack(None) => self.note("There is no message without an answer."),
         }
     }
@@ -252,7 +339,7 @@ impl App {
                 let when = if wait.is_zero() { String::new() } else { format!(" in {} s", wait.as_secs_f32().ceil()) };
                 self.note(format!("Asking again{when}: {why}"));
             }
-            Event::Compacted { summary: true } => self.note("The conversation was summed up to make room."),
+            Event::Compacted { summary: true } => self.note("The conversation was summed up. The model goes on from the summary."),
             Event::Compacted { summary: false } => {
                 self.note("The conversation was cut to make room. No model could sum it up.")
             }
@@ -279,7 +366,10 @@ impl App {
             Input::Paste(_) => {
                 match &mut self.open {
                     Some(o) => o.press(event, now),
-                    None => type_in(&mut self.input, event),
+                    None => match (&mut self.menu, event) {
+                        (Some(m), Input::Paste(text)) => m.write(&text),
+                        (_, event) => self.type_in(event),
+                    },
                 }
                 return;
             }
@@ -310,15 +400,31 @@ impl App {
             }
             return;
         }
+        if let Some(menu) = &mut self.menu {
+            let then = if pasted && key.code == KeyCode::Enter { Then::Stays } else { menu.press(key) };
+            let of = menu.of;
+            if !matches!(then, Then::Stays) {
+                self.menu = None;
+            }
+            if let Then::Chose(value) = then {
+                self.chose(of, &value);
+            }
+            return;
+        }
+        let hints = self.hints().len();
         let page = self.height.saturating_sub(2).max(1) as isize;
         match key.code {
             KeyCode::Char('d') if ctrl && self.input.is_empty() => self.done = true,
+            KeyCode::Esc if self.starting.is_some() => self.stay(),
             KeyCode::Esc if self.busy.is_some() => self.steer.stop(),
             KeyCode::Esc => {}
             KeyCode::Char('j') if ctrl => self.input.insert_newline(),
             KeyCode::Enter if pasted || !key.modifiers.is_empty() => self.input.insert_newline(),
             KeyCode::Enter => self.send(),
             KeyCode::Tab if pasted => self.input.insert_char('\t'),
+            KeyCode::Tab if hints > 0 => self.complete(),
+            KeyCode::Up if hints > 0 => self.hint = self.hint.checked_sub(1).unwrap_or(hints - 1),
+            KeyCode::Down if hints > 0 => self.hint = (self.hint + 1) % hints,
             KeyCode::PageUp => self.scroll(-page),
             KeyCode::PageDown => self.scroll(page),
             KeyCode::End if ctrl => self.top = None,
@@ -327,8 +433,41 @@ impl App {
             KeyCode::Down if !self.tall => self.scroll(1),
             KeyCode::Char('p') if ctrl => self.recall(self.recalled + 1),
             KeyCode::Char('n') if ctrl => self.recall(self.recalled.saturating_sub(1)),
-            _ => type_in(&mut self.input, Input::Key(key)),
+            _ => self.type_in(Input::Key(key)),
         }
+    }
+
+    fn type_in(&mut self, event: Input) {
+        type_in(&mut self.input, event);
+        self.hint = 0;
+    }
+
+    /// The user would rather go on with the session that there is.
+    fn stay(&mut self) {
+        self.starting = None;
+        self.note("This session goes on.");
+    }
+
+    fn offers(&self, c: &Command) -> bool {
+        let (program, store) = (self.side.program.is_some(), self.side.store.is_some());
+        match c.needs {
+            Needs::Nothing => true,
+            Needs::Program => program,
+            Needs::Store => store,
+            Needs::Both => program && store,
+        }
+    }
+
+    /// The commands that fit what is typed so far.
+    pub fn hints(&self) -> Vec<&'static Command> {
+        let [line] = self.input.lines() else { return vec![] };
+        let Some(start) = line.strip_prefix('/') else { return vec![] };
+        command::ALL.iter().filter(|c| c.name.starts_with(start) && self.offers(c)).collect()
+    }
+
+    fn complete(&mut self) {
+        let Some(c) = self.hints().get(self.hint).copied() else { return };
+        self.write(&format!("/{}{}", c.name, if c.takes.is_empty() { "" } else { " " }));
     }
 
     fn scroll(&mut self, by: isize) {
@@ -341,6 +480,12 @@ impl App {
     fn interrupt(&mut self, now: Instant) {
         if self.interrupted.replace(now).is_some_and(|last| now - last < HELD) {
             return;
+        }
+        if self.open.is_none() && self.menu.take().is_some() {
+            return;
+        }
+        if self.starting.is_some() {
+            return self.stay();
         }
         if self.open.is_some() || self.busy.is_some() {
             if let Some(Open::Asking(mut a)) = self.open.take() {
@@ -358,7 +503,7 @@ impl App {
 
     /// Whether the user said something that the agent has.
     pub fn spoken(&self) -> bool {
-        self.items.iter().any(|i| matches!(i.what, What::User(_)))
+        self.summed || self.items.iter().any(|i| matches!(i.what, What::User(_)))
     }
 
     pub fn quits(&self) -> bool {
@@ -370,7 +515,7 @@ impl App {
         self.input.insert_str(text);
         self.input.move_cursor(CursorMove::Bottom);
         self.input.move_cursor(CursorMove::End);
-        self.recalled = 0;
+        (self.recalled, self.hint) = (0, 0);
     }
 
     fn recall(&mut self, n: usize) {
@@ -388,13 +533,24 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let command = text.trim();
-        let is_command = command.strip_prefix('/').is_some_and(|c| !c.is_empty() && c.chars().all(|c| c.is_ascii_lowercase()));
-        if is_command {
-            if self.command(command) {
-                self.write("");
-            }
+        if self.starting.is_some() {
             return;
+        }
+        match command::read(&text) {
+            Typed::Known(c, rest) => {
+                self.top = None;
+                if self.command(c, rest) {
+                    self.write("");
+                }
+                return;
+            }
+            // Enter takes the one under the cursor, and once more runs it.
+            Typed::Unknown(_) if !self.hints().is_empty() => return self.complete(),
+            Typed::Unknown(name) => {
+                self.top = None;
+                return self.note(format!("There is no command /{name}. /help shows them all."));
+            }
+            Typed::Message => {}
         }
         let id = self.steer.say(When::Now, &text);
         self.sent.push(text.clone());
@@ -403,32 +559,225 @@ impl App {
         self.top = None;
     }
 
-    /// Says whether there is such a command.
-    fn command(&mut self, name: &str) -> bool {
-        self.top = None;
-        let wish = match name {
-            "/help" => {
-                self.note(HELP);
-                return true;
-            }
-            "/quit" | "/exit" => {
-                self.done = true;
-                return true;
-            }
-            "/continue" => Wish::GoOn,
-            "/undo" => Wish::TakeBack,
-            _ => {
-                self.note(format!("There is no command {name}. /help shows them all."));
+    /// Says whether it was taken. Else what the user typed stays, so that they can change it.
+    fn command(&mut self, c: &Command, rest: &str) -> bool {
+        if !self.offers(c) {
+            self.note(match c.needs {
+                Needs::Store | Needs::Both if self.side.store.is_none() => {
+                    format!("/{} needs saved sessions, and this one is not saved.", c.name)
+                }
+                _ => format!("This program does not offer /{}.", c.name),
+            });
+            return true;
+        }
+        if c.takes.is_empty() && !rest.is_empty() {
+            self.note(format!("Nothing can follow /{}.", c.name));
+            return false;
+        }
+        match c.name {
+            "help" => self.help(),
+            "quit" => self.done = true,
+            "status" => self.status(),
+            "copy" => self.copy(),
+            "rename" => return self.rename(rest),
+            // Those change what the agent works with.
+            _ if self.busy.is_some() || !self.waiting.is_empty() => {
+                self.note("The agent is at work. Esc stops it.");
                 return false;
             }
-        };
-        if self.busy.is_some() {
-            self.note("The agent is at work. Esc stops it.");
-        } else if self.spoken() {
-            let _ = self.wishes.send(wish);
-        } else {
-            self.note("Nothing was said yet.");
+            "clear" => self.wants = Some(Want::Session(None)),
+            "model" if rest.is_empty() => self.ask_for_models(),
+            "model" => return self.set_model(rest),
+            "effort" if rest.is_empty() => self.choose_effort(),
+            "effort" => return self.set_effort(rest),
+            "resume" if rest.is_empty() => self.choose_session(),
+            "resume" => return self.resume(rest),
+            _ if !self.spoken() => self.note("Nothing was said yet."),
+            "branch" => self.branch(),
+            "compact" => self.wish(Wish::Compact(rest.into())),
+            "continue" => self.wish(Wish::GoOn),
+            "undo" => self.wish(Wish::TakeBack),
+            other => unreachable!("/{other} does nothing"),
         }
         true
     }
+
+    fn wish(&self, w: Wish) {
+        let _ = self.wishes.send(w);
+    }
+
+    fn help(&mut self) {
+        let offered: Vec<_> = command::ALL.iter().filter(|c| self.offers(c)).collect();
+        let line = |c: &&Command| format!("{:<24}{}\n", format!("/{} {}", c.name, c.takes), c.about);
+        self.note(format!("{}\n{KEYS}", offered.iter().map(line).collect::<String>()));
+    }
+
+    fn status(&mut self) {
+        let (size, limit) = self.tokens;
+        let full = match limit {
+            u64::MAX => format!("about {size} tokens"),
+            _ => format!("about {size} of {limit} tokens, then it is summed up"),
+        };
+        let session = match &self.session {
+            Some(id) => format!("{id}, saved"),
+            None => "not saved".into(),
+        };
+        let effort = self.effort.as_deref().unwrap_or(DEFAULT);
+        let project = display(&self.side.project);
+        self.note(format!(
+            "Model         {}\nEffort        {effort}\nProject       {project}\nSession       {session}\nConversation  {full}",
+            self.model
+        ));
+    }
+
+    fn copy(&mut self) {
+        let last = self.items.iter().rev().find_map(|i| if let What::Text(t) = &i.what { Some(t.trim().to_string()) } else { None });
+        match last {
+            Some(text) => {
+                self.wants = Some(Want::Copy(text));
+                self.note("Sent the last answer to the clipboard. A few terminals don't allow that.");
+            }
+            None => self.note("There is no answer yet."),
+        }
+    }
+
+    fn rename(&mut self, name: &str) -> bool {
+        if name.is_empty() {
+            self.note("Say which name: /rename name");
+            return false;
+        }
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (Some(store), Some(id)) = (&self.side.store, &self.session) else { return true };
+        match store.rename(id, Some(&name)) {
+            Ok(()) => self.note(format!("This session is now called {name}.")),
+            Err(e) => self.add(What::Error(format!("The session could not be renamed: {e}"))),
+        }
+        true
+    }
+
+    /// The service answers in its own time, and the window goes on meanwhile.
+    fn ask_for_models(&mut self) {
+        let Some(program) = self.side.program.clone() else { return };
+        let to = self.side.to.clone();
+        self.note("Asks the service for its models.");
+        tokio::spawn(async move {
+            let _ = to.send(News::Models(program.models().await));
+        });
+    }
+
+    fn choose_model(&mut self, found: Result<Vec<String>, String>) {
+        let names = match found {
+            Err(why) => return self.add(What::Error(format!("The models could not be listed: {why}\n/model name uses one anyway."))),
+            Ok(names) if names.is_empty() => return self.note("The service lists no models. /model name uses one anyway."),
+            // A list that comes up in the middle of typing would take the keys.
+            Ok(_) if self.busy.is_some() || self.starting.is_some() || self.menu.is_some() || !self.input.is_empty() => {
+                return self.note("The models are listed now. /model shows them.");
+            }
+            Ok(names) => names,
+        };
+        let row = |name: String| {
+            let detail = if name == self.model { "in use" } else { "" }.into();
+            Row { label: name.clone(), value: name, detail }
+        };
+        let rows = names.into_iter().map(row).collect();
+        self.menu = Some(Menu::new(Of::Models, "Which model?", rows, Some(&self.model)));
+    }
+
+    fn choose_effort(&mut self) {
+        let Some(program) = &self.side.program else { return };
+        let now = self.effort.as_deref().unwrap_or(DEFAULT);
+        let row = |level: &str| {
+            let mut detail = if level == DEFAULT { vec!["what the service chooses"] } else { vec![] };
+            detail.extend((level == now).then_some("in use"));
+            Row { value: level.into(), label: level.into(), detail: detail.join(", ") }
+        };
+        let rows = [DEFAULT].iter().chain(program.efforts()).map(|l| row(l)).collect();
+        self.menu = Some(Menu::new(Of::Efforts, "How much should the model think?", rows, Some(now)));
+    }
+
+    fn choose_session(&mut self) {
+        let Some(store) = &self.side.store else { return };
+        let which = Which { project: Some(self.side.project.clone()), most: SESSIONS, ..Which::default() };
+        let all = match store.list(&which) {
+            Ok(all) => all,
+            Err(e) => return self.add(What::Error(format!("The sessions could not be listed: {e}"))),
+        };
+        // Those in which nothing was said have nothing to go on with.
+        let others = all.into_iter().filter(|s| Some(&s.id) != self.session.as_ref() && s.messages > 0);
+        let rows: Vec<_> = others.map(row_of).collect();
+        if rows.is_empty() {
+            return self.note("There is no other session of this project.");
+        }
+        self.menu = Some(Menu::new(Of::Sessions, "Which session?", rows, None));
+    }
+
+    fn chose(&mut self, of: Of, value: &str) {
+        // The agent may have begun to work on news from the background meanwhile.
+        if self.busy.is_some() {
+            return self.note("The agent is at work. Esc stops it.");
+        }
+        match of {
+            Of::Models => self.set_model(value),
+            Of::Efforts => self.set_effort(value),
+            Of::Sessions => self.resume(value),
+        };
+    }
+
+    fn set_model(&mut self, name: &str) -> bool {
+        self.change(name, self.effort.clone(), format!("The model is now {name}."))
+    }
+
+    fn set_effort(&mut self, level: &str) -> bool {
+        let Some(program) = &self.side.program else { return true };
+        if level != DEFAULT && !program.efforts().contains(&level) {
+            self.note(format!("There is no level {level}, only: {DEFAULT}, {}.", program.efforts().join(", ")));
+            return false;
+        }
+        let effort = Some(level.to_string()).filter(|l| l != DEFAULT);
+        self.change(&self.model.clone(), effort, format!("The effort is now {level}."))
+    }
+
+    fn change(&mut self, name: &str, effort: Option<String>, said: String) -> bool {
+        let Some(program) = &self.side.program else { return true };
+        match program.model(name, effort.as_deref()) {
+            Ok(model) => {
+                (self.chosen, self.effort) = (Some(model.clone()), effort);
+                self.wish(Wish::Model(model, said));
+                true
+            }
+            Err(why) => {
+                self.add(What::Error(why));
+                false
+            }
+        }
+    }
+
+    fn resume(&mut self, id: &str) -> bool {
+        if self.session.as_deref() == Some(id) {
+            self.note("This is that session.");
+            return false;
+        }
+        self.wants = Some(Want::Session(Some(id.into())));
+        true
+    }
+
+    fn branch(&mut self) {
+        let (Some(store), Some(id)) = (&self.side.store, &self.session) else { return };
+        match store.branch(id) {
+            Ok(new) => self.wants = Some(Want::Session(Some(new))),
+            Err(e) => self.add(What::Error(format!("The session could not be copied: {e}"))),
+        }
+    }
+}
+
+fn row_of(s: Session) -> Row {
+    let label = s.name.or(s.first).unwrap_or_else(|| s.id.clone());
+    let passed = SystemTime::now().duration_since(s.updated).unwrap_or_default().as_secs();
+    let ago = match passed {
+        0..60 => "just now".into(),
+        60..3_600 => format!("{} min ago", passed / 60),
+        3_600..86_400 => format!("{} h ago", passed / 3_600),
+        _ => format!("{} d ago", passed / 86_400),
+    };
+    Row { value: s.id, label, detail: format!("{ago}, {} messages", s.messages) }
 }

@@ -2,7 +2,9 @@
 
 use crate::app::{App, Item, State, What};
 use crate::ask::{Asking, Open, Picking};
+use crate::command::Command;
 use crate::link::Call;
+use crate::menu::Menu;
 use crate::text::{clean, short, wrap};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -15,6 +17,8 @@ use serde_json::Value;
 const SOME: usize = 6;
 /// Even then not more than this, since each row is drawn anew when the window changes its width.
 const MANY: usize = 2_000;
+/// The most commands or choices that are shown at once.
+const CHOICES: usize = 14;
 
 fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
@@ -134,20 +138,29 @@ impl App {
                 let rows = picking(p, area.width as usize - 4).0.len();
                 (rows.min(area.height.into()) as u16).saturating_add(4).min(area.height * 3 / 4)
             }
-            None => input,
+            None => match &self.menu {
+                // The title, what is typed, and the choices.
+                Some(m) => (m.matching().len().clamp(1, CHOICES) as u16 + 3).min(area.height * 2 / 3),
+                None => input,
+            },
         };
         let waiting = self.waiting.len().min(3) as u16;
-        let parts = [Constraint::Min(1), Constraint::Length(waiting), Constraint::Length(below), Constraint::Length(1)];
-        let [talk, queue, below, status] = Layout::vertical(parts).areas(area);
+        let hints = if self.open.is_none() && self.menu.is_none() { self.hints() } else { vec![] };
+        self.hint = self.hint.min(hints.len().saturating_sub(1));
+        let room = (hints.len().min(CHOICES) as u16).min(area.height / 2);
+        let parts = [Constraint::Min(1), Constraint::Length(waiting), Constraint::Length(room), Constraint::Length(below), Constraint::Length(1)];
+        let [talk, queue, list, below, status] = Layout::vertical(parts).areas(area);
 
         self.draw_talk(f, talk);
         let last = self.waiting.iter().rev().take(waiting as usize).rev();
         let last = last.map(|(_, t)| Line::styled(format!("› {}", short(&clean(t), (area.width as usize).saturating_sub(14))) + "  (waits)", dim()));
         f.render_widget(Paragraph::new(last.collect::<Vec<_>>()), queue);
-        match &mut self.open {
-            Some(Open::Asking(a)) => draw_asking(f, below, a),
-            Some(Open::Picking(p)) => draw_picking(f, below, p),
-            None => {
+        draw_hints(f, list, &hints, self.hint);
+        match (&mut self.open, &mut self.menu) {
+            (Some(Open::Asking(a)), _) => draw_asking(f, below, a),
+            (Some(Open::Picking(p)), _) => draw_picking(f, below, p),
+            (None, Some(m)) => draw_menu(f, below, m),
+            (None, None) => {
                 let frame = Block::bordered().border_type(BorderType::Rounded).border_style(dim());
                 f.render_widget(&frame, below);
                 let inner = frame.inner(below);
@@ -190,6 +203,7 @@ impl App {
         let left = match (self.busy, &self.open) {
             _ if self.quits() => "Ctrl+C again closes the window".into(),
             (_, Some(_)) => "Waits for your answer".into(),
+            _ if self.starting.is_some() => "Starts the other session. Esc stays here".into(),
             (Some(since), _) => {
                 let dots = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
                 let passed = since.elapsed();
@@ -204,6 +218,9 @@ impl App {
         };
         let (size, limit) = self.tokens;
         let mut right = format!("{} · {}", clean(&self.project), clean(&self.model));
+        if let Some(e) = &self.effort {
+            right += &format!(" ({e})");
+        }
         if size > 0 && limit < u64::MAX {
             right += &format!(" · {}% full", (size * 100 / limit.max(1)).min(100));
         }
@@ -211,6 +228,42 @@ impl App {
         f.render_widget(Line::styled(left, dim()), area);
         f.render_widget(Line::styled(short(&right, room), dim()).right_aligned(), area);
     }
+}
+
+/// Which part of a list to show, so that the one under the cursor is in it.
+fn part(on: usize, room: usize) -> usize {
+    (on + 1).saturating_sub(room)
+}
+
+fn choice(on: bool, text: &str, more: &str, wide: usize, width: usize) -> Line<'static> {
+    let style = if on { color(Color::Cyan) } else { Style::new() };
+    let more = short(more, (width / 2).max(8));
+    let text = short(text, wide.min(width.saturating_sub(more.chars().count() + 4)));
+    let gap = " ".repeat(wide.saturating_sub(text.chars().count()) + 2);
+    Line::from(vec![Span::styled(if on { "› " } else { "  " }, style), Span::styled(text, style), Span::raw(gap), Span::styled(more, dim())])
+}
+
+fn draw_hints(f: &mut Frame, area: Rect, hints: &[&Command], on: usize) {
+    let (room, width) = (area.height as usize, area.width as usize);
+    let rows = hints.iter().enumerate().skip(part(on, room)).take(room);
+    let row = |(i, c): (usize, &&Command)| choice(i == on, format!("/{} {}", c.name, c.takes).trim_end(), c.about, 24, width);
+    f.render_widget(Paragraph::new(rows.map(row).collect::<Vec<_>>()), area);
+}
+
+fn draw_menu(f: &mut Frame, area: Rect, m: &mut Menu) {
+    let inside = panel(f, area, m.title, "Enter: choose   Esc: back   Type to search");
+    m.page = (inside.height as usize).saturating_sub(1).max(1);
+    let rows = m.matching();
+    let width = inside.width as usize;
+    let wide = rows.iter().map(|r| r.label.chars().count()).max().unwrap_or(0).min(width / 2);
+    let shown = rows.iter().enumerate().skip(part(m.on, m.page)).take(m.page);
+    let row = |(i, r): (usize, &&crate::menu::Row)| choice(i == m.on, &clean(&r.label), &clean(&r.detail), wide, width);
+    let mut lines = vec![Line::styled(format!("Search: {}", short(&clean(&m.filter), width.saturating_sub(8))), dim())];
+    lines.extend(shown.map(row));
+    if rows.is_empty() {
+        lines.push(Line::styled("  Nothing fits.", dim()));
+    }
+    f.render_widget(Paragraph::new(lines), inside);
 }
 
 /// The frame of a question, and the space inside.

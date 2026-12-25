@@ -121,6 +121,18 @@ pub enum Ended {
     EndedBy { plugin: String, why: String },
 }
 
+/// What came of [`Agent::compact`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Compacting {
+    Done,
+    /// There is nothing yet that a summary could make shorter.
+    Nothing,
+    /// No model gave a summary. The conversation stays as it was.
+    Failed,
+    /// It was stopped with [`Steer::stop`]. The conversation stays as it was.
+    Stopped,
+}
+
 /// Something about a reply that the model can't see in the conversation.
 #[derive(Clone, Deserialize, Serialize)]
 struct Halted {
@@ -486,6 +498,11 @@ impl Agent {
     /// The system prompt, as every request has it.
     pub fn system(&self) -> &str {
         &self.options.system
+    }
+
+    /// Whether the first message is a summary of what was said before, which the harness wrote.
+    pub fn is_summed_up(&self) -> bool {
+        self.summed
     }
 
     /// The conversation as the model sees it now.
@@ -926,7 +943,7 @@ impl Agent {
                 if !(self.holds_large_results() || (too_long && old > LARGE)) {
                     return Err(e);
                 }
-                let Some(shorter) = self.summed_up(Some(too_long)).await else { return Err(e) };
+                let Some(shorter) = self.summed_up(Some(too_long), "").await else { return Err(e) };
                 if said {
                     self.void(e.to_string());
                 }
@@ -1084,17 +1101,39 @@ impl Agent {
         self.messages.iter().rposition(|m| matches!(m, Message::Assistant(_) | Message::Results(_))).map(|i| i + 1)
     }
 
+    /// Sums up the conversation now, however short it is. `keep` is what the user wants the summary to hold above all, or
+    /// empty. Unlike when room is needed, nothing is cut if no model can sum it up.
+    pub async fn compact(&mut self, keep: &str) -> Compacting {
+        self.close_open_calls();
+        self.steer.begin();
+        if self.answered().is_none_or(|n| n <= self.summed as usize) {
+            return Compacting::Nothing;
+        }
+        self.tries = Tries::default();
+        // A failure here says nothing about the time when room is needed.
+        let before = (std::mem::take(&mut self.no_summary), self.next_try);
+        let steer = self.steer.clone();
+        let shorter = steer.unless_stopped(self.summed_up(None, keep)).await;
+        if let Some(Some(shorter)) = shorter {
+            self.replace(shorter);
+            return Compacting::Done;
+        }
+        (self.no_summary, self.next_try) = before;
+        self.steer.begin();
+        if shorter.is_none() { Compacting::Stopped } else { Compacting::Failed }
+    }
+
     /// Replaces the conversation by a summary, the user's own words and what else must not get lost. Says whether it did.
     async fn sum_up(&mut self, rejected: Option<bool>) -> bool {
-        let Some(shorter) = self.summed_up(rejected).await else { return false };
+        let Some(shorter) = self.summed_up(rejected, "").await else { return false };
         self.replace(shorter);
         true
     }
 
     /// The conversation as it would be after summing up. `rejected` says that the service did not take it, and whether
     /// that was for its length. If no model can sum up, a note takes the place of the summary: at once for a conversation
-    /// that is too long, else at the second try.
-    async fn summed_up(&mut self, rejected: Option<bool>) -> Option<Shorter> {
+    /// that is too long, else at the second try. `keep` is what the user wants kept above all, if they said so.
+    async fn summed_up(&mut self, rejected: Option<bool>, keep: &str) -> Option<Shorter> {
         let old = self.answered()?;
         let (limit, size) = (self.limit(), self.size());
         // On a copy, since the turn may be dropped before the summary is there.
@@ -1119,7 +1158,7 @@ impl Agent {
         }
         // An earlier summary is no step, and nothing that the user said.
         let first = (self.summed as usize).min(old);
-        let gist = match self.summary(talk).await {
+        let gist = match self.summary(talk, keep).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
                 Gist::Steps(compact::steps(&self.messages[first..old], Room::of(limit).steps))
@@ -1171,13 +1210,18 @@ impl Agent {
     }
 
     /// Asks the model for summaries, or the session's own.
-    async fn summary(&mut self, mut talk: Vec<Message>) -> Option<String> {
+    async fn summary(&mut self, mut talk: Vec<Message>, keep: &str) -> Option<String> {
+        let with_wish = |text: &str| match keep.trim() {
+            "" => text.to_string(),
+            keep => format!("{text}\n\nThe user wants the summary to keep this above all: {keep}"),
+        };
         let useful = |r: Reply| Some(r.text).filter(|t| r.stop == Stop::Done && !t.trim().is_empty());
         if let Some(by) = self.summaries.clone() {
             // Room for the instructions and the answer.
             let tokens = by.model.window().unwrap_or(self.limit()).clamp(8_192, 256_000) as usize;
             let messages = [Message::User(compact::transcript(&talk, (tokens - 4_096) * BYTES_PER_TOKEN))];
-            let request = Request { system: compact::HELPER, tools: &[], messages: &messages, max_output: None };
+            let system = with_wish(compact::HELPER);
+            let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
             let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
                 record.write_for(name.as_ref(), || Entry::reply(by.model.name(), r, took));
@@ -1189,7 +1233,7 @@ impl Agent {
                 return summary;
             }
         }
-        talk.push(Message::User(compact::SUM_UP.into()));
+        talk.push(Message::User(with_wish(compact::SUM_UP)));
         self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
     }
 

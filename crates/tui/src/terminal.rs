@@ -1,5 +1,6 @@
 //! Takes the terminal over, and gives it back.
 
+use crossterm::clipboard::CopyToClipboard;
 use crossterm::event::{poll, read, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::style::Print;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
@@ -33,6 +34,11 @@ pub struct Open {
     hook: Option<Arc<Hook>>,
     /// What parts of the program said as they broke. Written at once, it would be drawn over.
     said: Arc<Mutex<Vec<String>>>,
+}
+
+/// Asks the terminal to put this on the clipboard, which also works from afar. It does not say whether it did.
+pub fn copy(text: &str) -> io::Result<()> {
+    execute!(io::stdout(), CopyToClipboard::to_clipboard_from(text))
 }
 
 pub fn check() -> io::Result<()> {

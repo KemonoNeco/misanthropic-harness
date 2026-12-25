@@ -20,7 +20,9 @@
 
 mod app;
 mod ask;
+mod command;
 mod link;
+mod menu;
 mod terminal;
 mod text;
 mod view;
@@ -28,17 +30,22 @@ mod view;
 #[doc(hidden)]
 pub use text::clean;
 
-use app::App;
-use link::{News, Wish};
+use app::{App, Want};
+use futures::future::BoxFuture;
+use link::{News, Side, Wish};
 use misan_harness::agent::Agent;
+use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
+use misan_harness::steer::Steer;
 use ratatui::backend::Backend;
 use ratatui::Terminal;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal::Pressed;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tokio::task::JoinHandle;
 
 /// Time between two pictures. A fast model sends far more pieces than anyone can see.
 const FRAME: Duration = Duration::from_millis(16);
@@ -50,8 +57,31 @@ const LAST_WORDS: Duration = Duration::from_secs(3);
 pub struct Closed {
     /// The id to go on with, if the session was saved. One in which nothing was said is not.
     pub session: Option<String>,
-    /// The worktree that the agent was still in. Nothing removes it.
-    pub worktree: Option<PathBuf>,
+    /// The worktrees that the agents of the sessions were still in. Nothing removes them.
+    pub worktrees: Vec<PathBuf>,
+}
+
+/// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model` and `/effort`.
+/// Only it knows how its sessions and its models are made.
+pub trait Program: Send + Sync {
+    /// The configuration of another session: the saved one with this id, or a new one.
+    fn config(&self, resume: Option<&str>) -> Result<Config, String>;
+
+    /// The model of this name. `effort` is one of [`Program::efforts`], or nothing for what the service chooses.
+    fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String>;
+
+    /// The names of the models that there are.
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>>;
+
+    /// How much a model can be told to think, the least first.
+    fn efforts(&self) -> &[&str] {
+        &[]
+    }
+
+    /// How much the first model thinks, if the program chose that.
+    fn effort(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Starts the session in a window, and returns once the user closes it.
@@ -59,30 +89,102 @@ pub struct Closed {
 /// The window answers for the user, so it takes the place of [`Config::approver`]. Nothing else of the configuration
 /// changes. Without a terminal this fails before the session starts. It needs a Tokio runtime, best one with several
 /// threads, so that the window stays quick while the agent works.
-pub async fn run(mut config: Config) -> io::Result<Closed> {
-    terminal::check()?;
-    let (to, news) = link::connect(&mut config);
-    let project = config.settings.project().file_name().unwrap_or_default().to_string_lossy().into();
-    let agent = session::start(config).await?;
-    let (mut terminal, _open, keys) = terminal::open()?;
-    drive(&mut terminal, keys, to, news, agent, project).await
+pub async fn run(config: Config) -> io::Result<Closed> {
+    open(config, None).await
 }
 
-async fn drive<B: Backend>(
-    terminal: &mut Terminal<B>,
-    mut keys: UnboundedReceiver<Pressed>,
-    to: UnboundedSender<News>,
-    mut news: UnboundedReceiver<News>,
+/// The same with all commands, some of which need the program.
+pub async fn run_with(config: Config, program: Arc<dyn Program>) -> io::Result<Closed> {
+    open(config, Some(program)).await
+}
+
+async fn open(config: Config, program: Option<Arc<dyn Program>>) -> io::Result<Closed> {
+    terminal::check()?;
+    let ready = begin(config, program).await?;
+    let (mut terminal, _open, keys) = terminal::open()?;
+    drive(&mut terminal, keys, ready).await
+}
+
+/// A session that no window shows yet.
+struct Ready {
     agent: Agent,
-    project: String,
-) -> io::Result<Closed> {
-    let session = agent.is_saved().map(|_| agent.address().session().to_string());
-    let (wishes, wished) = unbounded_channel::<Wish>();
-    let mut app = App::new(&agent, project, wishes);
-    let steer = agent.steer();
-    let mut work = tokio::spawn(link::work(agent, wished, to));
-    let mut lost = None;
+    side: Side,
+    news: UnboundedReceiver<News>,
+}
+
+async fn begin(mut config: Config, program: Option<Arc<dyn Program>>) -> io::Result<Ready> {
+    let (side, news) = link::connect(&mut config, program);
+    Ok(Ready { agent: session::start(config).await?, side, news })
+}
+
+/// A session in the window.
+struct Running {
+    work: JoinHandle<Option<PathBuf>>,
+    steer: Steer,
+    news: UnboundedReceiver<News>,
+}
+
+impl Running {
+    fn new(Ready { agent, side, news }: Ready) -> (App, Running) {
+        let (wishes, wished) = unbounded_channel::<Wish>();
+        let app = App::new(&agent, side.clone(), wishes);
+        let steer = agent.steer();
+        (app, Running { work: tokio::spawn(link::work(agent, wished, side.to)), steer, news })
+    }
+
+    /// Ends the agent. Gives the worktree that it was still in.
+    async fn end(self, app: App) -> Option<PathBuf> {
+        let Running { mut work, steer, news } = self;
+        // Questions that are open count as not answered.
+        drop(app);
+        drop(news);
+        for id in steer.unread() {
+            steer.take_back(id);
+        }
+        steer.stop();
+        match tokio::time::timeout(LAST_WORDS, &mut work).await {
+            Ok(done) => done.ok().flatten(),
+            Err(_) => {
+                work.abort();
+                // It lets go of its programs and its store before this returns.
+                let _ = work.await;
+                None
+            }
+        }
+    }
+}
+
+/// Starts another session beside the one that runs, so that this one goes on if that fails.
+fn another(app: &App, program: Arc<dyn Program>, resume: Option<String>) -> BoxFuture<'static, io::Result<Ready>> {
+    let chosen = app.chosen.clone();
+    Box::pin(async move {
+        let mut config = program.config(resume.as_deref()).map_err(io::Error::other)?;
+        config.model = chosen.unwrap_or(config.model);
+        begin(config, Some(program)).await
+    })
+}
+
+async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiver<Pressed>, ready: Ready) -> io::Result<Closed> {
+    let program = ready.side.program.clone();
+    let (mut app, mut running) = Running::new(ready);
+    let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
+    let mut worktrees = vec![];
+    let mut lost = false;
     let result = loop {
+        match (app.wants.take(), &program) {
+            (Some(Want::Copy(text)), _) => {
+                if let Err(e) = terminal::copy(&text) {
+                    app.note(format!("The terminal did not take it: {e}"));
+                }
+            }
+            (Some(Want::Session(resume)), Some(p)) => {
+                app.starting = Some(Instant::now());
+                starting = Some(another(&app, p.clone(), resume));
+            }
+            _ => {}
+        }
+        // The user can call it off.
+        starting.take_if(|_| app.starting.is_none());
         app.tidy();
         if let Err(e) = terminal.draw(|f| app.draw(f)) {
             break Err(io::Error::other(e.to_string()));
@@ -92,50 +194,53 @@ async fn drive<B: Backend>(
         }
         let drawn = Instant::now();
         let wait = Duration::from_millis(if app.moves() { 100 } else { 1_000 });
+        let mut ready = None;
         tokio::select! {
             key = keys.recv() => match key {
                 Some(k) => app.press(k, Instant::now()),
                 // The terminal is gone.
                 None => break Ok(()),
             },
-            Some(n) = news.recv() => app.hear(n),
+            Some(n) = running.news.recv() => app.hear(n),
             // It only ends by itself when something in it broke.
-            r = &mut work => {
-                lost = Some(r);
+            _ = &mut running.work => {
+                lost = true;
                 break Err(io::Error::other("The agent stopped unexpectedly."));
             }
+            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() => ready = Some(r),
             () = tokio::time::sleep(wait) => {}
+        }
+        if let Some(r) = ready {
+            (starting, app.starting) = (None, None);
+            match r {
+                Ok(r) => {
+                    let (mut new, now_running) = Running::new(r);
+                    new.follows(&mut app);
+                    let before = app.spoken().then_some(app.session.is_some());
+                    let old = std::mem::replace(&mut app, new);
+                    let left = std::mem::replace(&mut running, now_running).end(old).await;
+                    app.begins(before, left.as_deref());
+                    worktrees.extend(left);
+                }
+                Err(e) => app.fails(&format!("The other session could not start, so this one goes on: {e}")),
+            }
         }
         tokio::time::sleep(FRAME.saturating_sub(drawn.elapsed())).await;
         for _ in 0..10_000 {
-            let Ok(n) = news.try_recv() else { break };
+            let Ok(n) = running.news.try_recv() else { break };
             app.hear(n);
         }
         while let Ok(k) = keys.try_recv() {
             app.press(k, Instant::now());
         }
     };
-    if lost.is_some() {
-        return result.map(|()| Closed { session, worktree: None });
+    let session = app.session.clone();
+    if lost {
+        return result.map(|()| Closed { session, worktrees });
     }
     let session = session.filter(|_| app.spoken());
-    // Questions that are open count as not answered.
-    drop(app);
-    drop(news);
-    for id in steer.unread() {
-        steer.take_back(id);
-    }
-    steer.stop();
-    let worktree = match tokio::time::timeout(LAST_WORDS, &mut work).await {
-        Ok(done) => done.ok().flatten(),
-        Err(_) => {
-            work.abort();
-            // It lets go of its programs and its store before this returns.
-            let _ = work.await;
-            None
-        }
-    };
-    result.map(|()| Closed { session, worktree })
+    worktrees.extend(running.end(app).await);
+    result.map(|()| Closed { session, worktrees })
 }
 
 #[cfg(test)]

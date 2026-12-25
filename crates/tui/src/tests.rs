@@ -86,12 +86,17 @@ fn config(does: Vec<Does>) -> (tempfile::TempDir, Arc<Script>, Config) {
 
 impl Desk {
     async fn new(does: Vec<Does>) -> Desk {
+        Desk::with(does, |_| None).await
+    }
+
+    async fn with(does: Vec<Does>, program: impl FnOnce(&mut Config) -> Option<Arc<dyn Program>>) -> Desk {
         let (dir, model, mut config) = config(does);
-        let (to, news) = link::connect(&mut config);
+        let program = program(&mut config);
+        let (side, news) = link::connect(&mut config, program);
         let agent = session::start(config).await.unwrap();
         let (wishes, wished) = unbounded_channel();
-        let app = App::new(&agent, "project".into(), wishes);
-        tokio::spawn(link::work(agent, wished, to));
+        let app = App::new(&agent, side.clone(), wishes);
+        tokio::spawn(link::work(agent, wished, side.to));
         Desk { dir, model, app, news, screen: Terminal::new(TestBackend::new(80, 30)).unwrap() }
     }
 
@@ -354,8 +359,7 @@ async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
     let (dir, _, mut c) = config(vec![Does::Hangs("I think")]);
     let store = misan_harness::store::Store::open(&dir.path().join("sessions")).unwrap();
     c.store = Some(store.clone());
-    let (to, news) = link::connect(&mut c);
-    let agent = session::start(c).await.unwrap();
+    let ready = begin(c, None).await.unwrap();
     let (press, keys) = unbounded_channel();
     let mut screen = Terminal::new(TestBackend::new(80, 30)).unwrap();
     let type_all = async {
@@ -367,7 +371,7 @@ async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
         press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
     };
     let start = Instant::now();
-    let window = drive(&mut screen, keys, to, news, agent, "project".into());
+    let window = drive(&mut screen, keys, ready);
     let (closed, ()) = futures::join!(window, type_all);
     assert!(start.elapsed() < Duration::from_secs(3));
     let id = closed.unwrap().session.unwrap();
@@ -376,8 +380,8 @@ async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
     let (_dir, _, mut c) = config(vec![]);
     c.settings = Settings::new(&dir.path().join("project")).unwrap();
     (c.store, c.resume) = (Some(store), Some(id));
-    let agent = session::start(c).await.unwrap();
-    let mut app = App::new(&agent, "project".into(), unbounded_channel().0);
+    let Ready { agent, side, .. } = begin(c, None).await.unwrap();
+    let mut app = App::new(&agent, side, unbounded_channel().0);
     let mut screen = Terminal::new(TestBackend::new(80, 30)).unwrap();
     screen.draw(|f| app.draw(f)).unwrap();
     let seen = format!("{:?}", screen.backend().buffer());
@@ -495,11 +499,233 @@ async fn a_held_ctrl_c_stops_the_agent_but_leaves_the_window() {
 async fn a_session_in_which_nothing_was_said_has_no_id_to_go_on_with() {
     let (dir, _, mut c) = config(vec![]);
     c.store = Some(misan_harness::store::Store::open(&dir.path().join("sessions")).unwrap());
-    let (to, news) = link::connect(&mut c);
-    let agent = session::start(c).await.unwrap();
+    let ready = begin(c, None).await.unwrap();
     let (press, keys) = unbounded_channel();
     press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
     let mut screen = Terminal::new(TestBackend::new(80, 30)).unwrap();
-    let closed = drive(&mut screen, keys, to, news, agent, "project".into()).await.unwrap();
-    assert_eq!(closed, Closed { session: None, worktree: None });
+    let closed = drive(&mut screen, keys, ready).await.unwrap();
+    assert_eq!(closed, Closed { session: None, worktrees: vec![] });
+}
+
+/// A program with some models, and sessions in a folder.
+struct Maker {
+    dir: std::path::PathBuf,
+    model: Arc<Script>,
+    made: Mutex<Vec<(String, Option<String>)>>,
+}
+
+impl Program for Maker {
+    fn config(&self, resume: Option<&str>) -> Result<Config, String> {
+        let settings = Settings::new(&self.dir.join("project")).unwrap();
+        let mut config = Config::new(self.model.clone(), settings, Arc::new(Never));
+        config.skills.clear();
+        config.options.retries = Retries::none();
+        config.store = Some(misan_harness::store::Store::open(&self.dir.join("sessions")).unwrap());
+        config.resume = resume.map(String::from);
+        Ok(config)
+    }
+    fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        if name == "broken" {
+            return Err("no such model".into());
+        }
+        self.made.lock().unwrap().push((name.into(), effort.map(String::from)));
+        Ok(Arc::new(Named(name.into(), self.model.clone())))
+    }
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async { Ok(vec!["scripted".into(), "small".into(), "large".into()]) })
+    }
+    fn efforts(&self) -> &[&str] {
+        &["low", "high"]
+    }
+}
+
+struct Named(String, Arc<Script>);
+
+impl Model for Named {
+    fn name(&self) -> &str {
+        &self.0
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.reply(r, heard)
+    }
+}
+
+fn maker(does: Vec<Does>) -> (tempfile::TempDir, Arc<Maker>) {
+    let (dir, model, _) = config(does);
+    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default() };
+    (dir, Arc::new(maker))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_program_does_not_offer_is_not_shown_and_says_so() {
+    let mut d = Desk::new(vec![]).await;
+    d.types("/");
+    let seen = d.look();
+    assert!(seen.contains("/compact") && !seen.contains("/model") && !seen.contains("/resume"), "{seen}");
+    d.says("clear");
+    d.until("This program does not offer /clear.").await;
+    d.says("/resume");
+    d.until("/resume needs saved sessions").await;
+    d.says("/help");
+    let seen = d.until("complete a command").await;
+    assert!(seen.contains("/compact [what to keep]"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_are_completed_and_messages_that_begin_with_a_path_are_sent() {
+    let mut d = Desk::new(vec![]).await;
+    d.types("/c");
+    d.key(KeyCode::Down, KeyModifiers::NONE);
+    d.key(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(d.app.input.lines(), ["/copy"]);
+    d.key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    d.app.input = crate::ask::field("");
+    // Enter does not run what is only half typed.
+    d.says("/und");
+    assert_eq!(d.app.input.lines(), ["/undo"]);
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    d.until("Nothing was said yet.").await;
+    d.says("/clera");
+    d.until("There is no command /clera.").await;
+    d.app.input = crate::ask::field("");
+    d.says("/usr/bin is full");
+    d.until("done").await;
+    assert_eq!(d.model.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conversation_is_summed_up_when_the_user_wants_it() {
+    let gist = Does::Gives(says("GIST"));
+    let mut d = Desk::new(vec![Does::Gives(says("Hello.")), Does::Fails(ErrorKind::Auth), gist, Does::Hangs("I think")]).await;
+    d.says("/compact");
+    d.until("Nothing was said yet.").await;
+    d.says("hi there");
+    d.until("Hello.").await;
+    d.until("Ready").await;
+    d.says("/compact");
+    d.until("The model gave no summary").await;
+    d.says("/compact the names");
+    d.until("goes on from the summary").await;
+    d.until("Ready").await;
+    d.says("more");
+    d.until("I think").await;
+    // Not in the middle of a turn, and what was typed stays.
+    d.says("/compact");
+    d.until("The agent is at work.").await;
+    assert_eq!(d.app.input.lines(), ["/compact"]);
+    let sent = d.model.sent.lock().unwrap();
+    let text = |i: usize| format!("{:?}", sent[i]);
+    assert!(text(2).contains("keep this above all: the names"), "{}", text(2));
+    assert!(text(3).contains("GIST") && text(3).contains("hi there") && !text(3).contains("Hello."), "{}", text(3));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_and_its_effort_are_chosen_from_a_list_or_by_name() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![], |_| Some(maker.clone())).await;
+    d.says("/model");
+    let seen = d.until("Which model?").await;
+    assert!(seen.contains("› scripted") && seen.contains("in use"), "{seen}");
+    d.types("lar");
+    let seen = d.look();
+    assert!(seen.contains("› large") && !seen.contains("small"), "{seen}");
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    d.until("The model is now large.").await;
+    d.says("/effort");
+    d.until("How much should the model think?").await;
+    d.key(KeyCode::Down, KeyModifiers::NONE);
+    d.key(KeyCode::Down, KeyModifiers::NONE);
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    d.until("project · large (high)").await;
+    d.says("/model small");
+    d.until("project · small (high)").await;
+    d.says("/effort huge");
+    d.until("There is no level huge, only: default, low, high.").await;
+    d.app.input = crate::ask::field("");
+    d.says("/model broken");
+    d.until("no such model").await;
+    d.app.input = crate::ask::field("");
+    d.says("/effort default");
+    d.until("The effort is now default.").await;
+    let made: Vec<_> = maker.made.lock().unwrap().iter().map(|(n, e)| format!("{n} {}", e.as_deref().unwrap_or("-"))).collect();
+    assert_eq!(made, ["large -", "large high", "small high", "small -"]);
+    // It is the one that answers.
+    d.says("hi");
+    d.until("done").await;
+    assert_eq!(maker.model.sent.lock().unwrap().len(), 1);
+    d.says("/status");
+    let seen = d.until("Conversation  about").await;
+    assert!(seen.contains("Model         small") && seen.contains("not saved"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_does_not_take_the_keys_of_a_message() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![], |_| Some(maker)).await;
+    d.says("/model");
+    d.types("hello");
+    let seen = d.until("/model shows them").await;
+    assert!(!seen.contains("Which model?"), "{seen}");
+}
+
+/// Types all this with a pause after each line, and gives what was left and the last picture.
+async fn session(maker: &Arc<Maker>, resume: Option<&str>, lines: &[&str]) -> (Closed, String) {
+    let ready = begin(maker.config(resume).unwrap(), Some(maker.clone())).await.unwrap();
+    let (press, keys) = unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let type_all = async {
+        for line in lines {
+            for c in line.chars() {
+                press.send(key(KeyCode::Char(c), KeyModifiers::NONE)).unwrap();
+            }
+            press.send(key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
+    };
+    let (closed, ()) = futures::join!(drive(&mut screen, keys, ready), type_all);
+    (closed.unwrap(), format!("{:?}", screen.backend().buffer()))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clear_begins_a_new_session_with_the_chosen_model_and_the_old_one_can_go_on() {
+    let (_dir, maker) = maker(vec![]);
+    let store = maker.config(None).unwrap().store.unwrap();
+    let (closed, seen) = session(&maker, None, &["first words", "/model large", "/rename my work", "/clear", "second words"]).await;
+    assert!(seen.contains("A new session.") && seen.contains("second words") && !seen.contains("first words"), "{seen}");
+    assert!(seen.contains("project · large"), "{seen}");
+    let last = format!("{:?}", maker.model.sent.lock().unwrap().last().unwrap());
+    assert!(last.contains("second words") && !last.contains("first words"), "{last}");
+
+    let all = store.list(&misan_harness::store::Which::default()).unwrap();
+    let old = all.iter().find(|s| s.name.as_deref() == Some("my work")).unwrap();
+    assert!(all.iter().any(|s| Some(&s.id) == closed.session.as_ref() && s.id != old.id));
+
+    // Chosen from the list, which has only the other one.
+    let (back, seen) = session(&maker, closed.session.as_deref(), &["/resume", "", "third words"]).await;
+    assert_eq!(back.session.as_ref(), Some(&old.id));
+    assert!(seen.contains("first words") && seen.contains("third words") && !seen.contains("second words"), "{seen}");
+
+    // A copy goes its own way.
+    let (copy, seen) = session(&maker, Some(&old.id), &["/branch", "fourth words"]).await;
+    assert!(copy.session.as_ref() != Some(&old.id) && seen.contains("first words"), "{seen}");
+    assert_eq!(store.get(&copy.session.unwrap()).unwrap().parent.as_ref(), Some(&old.id));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_can_not_start_leaves_the_one_that_runs() {
+    let (_dir, maker) = maker(vec![]);
+    let (closed, seen) = session(&maker, None, &["first words", "/resume nowhere", "second words"]).await;
+    assert!(seen.contains("this one goes on") && seen.contains("first words"), "{seen}");
+    let last = format!("{:?}", maker.model.sent.lock().unwrap().last().unwrap());
+    assert!(last.contains("first words") && last.contains("second words") && closed.session.is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_summary_is_not_shown_as_a_message_of_the_user_when_a_session_goes_on() {
+    let (_dir, maker) = maker(vec![Does::Gives(says("Hello.")), Does::Gives(says("GIST"))]);
+    let (closed, _) = session(&maker, None, &["first words", "/compact"]).await;
+    let (again, seen) = session(&maker, closed.session.as_deref(), &["/status"]).await;
+    assert!(seen.contains("was summed up") && !seen.contains("GIST"), "{seen}");
+    assert_eq!(again.session, closed.session);
 }

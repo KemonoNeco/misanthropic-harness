@@ -2,11 +2,13 @@
 //! arrives as [`News`], in the order in which it happened.
 
 use futures::future::BoxFuture;
-use misan_harness::agent::{Agent, Ended, Event, Listener};
+use crate::Program;
+use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::guard::{Answer, Approver, Choice, Question};
-use misan_harness::model::ModelError;
+use misan_harness::model::{Model, ModelError};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then, Told, Who};
 use misan_harness::session::Config;
+use misan_harness::store::Store;
 use serde_json::Value;
 use std::io;
 use std::path::PathBuf;
@@ -29,6 +31,11 @@ pub enum News {
     Choose(Vec<Choice>, oneshot::Sender<Option<Vec<String>>>),
     Ended { how: Result<Ended, ModelError>, size: u64, limit: u64 },
     TookBack(Option<String>),
+    Compacted { how: Compacting, size: u64, limit: u64 },
+    /// Another model answers from here on. The text says so to the user.
+    Model { name: String, said: String, size: u64, limit: u64 },
+    /// The models that the service has.
+    Models(Result<Vec<String>, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,10 +49,23 @@ pub struct Call {
 pub enum Wish {
     GoOn,
     TakeBack,
+    /// Sum up the conversation, and keep this above all.
+    Compact(String),
+    /// Use this model, and then say this.
+    Model(Arc<dyn Model>, String),
+}
+
+/// What the window has besides the agent.
+#[derive(Clone)]
+pub struct Side {
+    pub to: UnboundedSender<News>,
+    pub program: Option<Arc<dyn Program>>,
+    pub store: Option<Store>,
+    pub project: PathBuf,
 }
 
 /// Puts the window into the configuration of a session.
-pub fn connect(config: &mut Config) -> (UnboundedSender<News>, UnboundedReceiver<News>) {
+pub fn connect(config: &mut Config, program: Option<Arc<dyn Program>>) -> (Side, UnboundedReceiver<News>) {
     let (to, news) = unbounded_channel();
     config.approver = Arc::new(User(to.clone()));
     let (events, before) = (to.clone(), config.options.events.take());
@@ -55,7 +75,8 @@ pub fn connect(config: &mut Config) -> (UnboundedSender<News>, UnboundedReceiver
     }));
     // First, so that it also sees a message that another plugin keeps back.
     config.plugins.insert(0, Arc::new(Watch(to.clone())));
-    (to, news)
+    let (store, project) = (config.store.clone(), config.settings.project().into());
+    (Side { to, program, store, project }, news)
 }
 
 struct User(UnboundedSender<News>);
@@ -120,6 +141,15 @@ pub async fn work(mut agent: Agent, mut wishes: UnboundedReceiver<Wish>, to: Unb
         };
         let news = match wish {
             None => return agent.worktree(),
+            Some(Wish::Compact(keep)) => {
+                let _ = to.send(News::Began);
+                let how = agent.compact(&keep).await;
+                News::Compacted { how, size: agent.size(), limit: agent.limit() }
+            }
+            Some(Wish::Model(model, said)) => {
+                agent.set_model(model);
+                News::Model { name: agent.model().name().into(), said, size: agent.size(), limit: agent.limit() }
+            }
             Some(Wish::TakeBack) => News::TookBack(agent.take_back()),
             Some(Wish::GoOn) => {
                 let _ = to.send(News::Began);
