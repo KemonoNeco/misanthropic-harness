@@ -66,6 +66,10 @@ impl Listener {
     pub fn new(to: impl Fn(&Event) + Send + Sync + 'static) -> Listener {
         Listener(Arc::new(to))
     }
+
+    pub fn hear(&self, e: &Event) {
+        (self.0)(e);
+    }
 }
 
 impl std::fmt::Debug for Listener {
@@ -474,6 +478,11 @@ impl Agent {
         self.steer.clone()
     }
 
+    /// The model that answers now.
+    pub fn model(&self) -> &Arc<dyn Model> {
+        &self.model
+    }
+
     /// The system prompt, as every request has it.
     pub fn system(&self) -> &str {
         &self.options.system
@@ -576,7 +585,7 @@ impl Agent {
 
     fn tell(&self, e: Event) {
         if let Some(l) = &self.options.events {
-            (l.0)(&e);
+            l.hear(&e);
         }
     }
 
@@ -1052,12 +1061,12 @@ impl Agent {
     }
 
     /// The number of tokens from which the conversation is summed up.
-    fn limit(&self) -> u64 {
+    pub fn limit(&self) -> u64 {
         self.options.compact_at.unwrap_or_else(|| compact::limit(self.model.window()))
     }
 
     /// About how many tokens the next request takes.
-    fn size(&self) -> u64 {
+    pub fn size(&self) -> u64 {
         self.tokens + (self.messages[self.counted..].iter().map(bytes).sum::<usize>() / BYTES_PER_TOKEN) as u64
     }
 
@@ -1233,7 +1242,7 @@ impl Agent {
         let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
             record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
             if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
-                (l.0)(&Event::Restarted { why: e.to_string(), wait });
+                l.hear(&Event::Restarted { why: e.to_string(), wait });
             }
         };
         let mut tries = std::mem::take(&mut self.tries);

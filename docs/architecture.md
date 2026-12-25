@@ -63,6 +63,15 @@ which `crates/harness/tests/layers.rs` checks.
 | `plugin` | The interface for what is built on the base |
 | `record` | A local log for measuring |
 
+## The window
+
+`crates/tui` stands beside your program in the picture above, not inside the base. It uses only what every program can use: it is
+the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
+through `Steer`. The agent runs in a task of its own, so the window never waits for it.
+
+Two things protect the user's yes. A question takes no keys until none was pressed for half a second, since it can come up in the
+middle of typing. And a call that doesn't fit on the screen can only be allowed once all of it was shown.
+
 ## What is saved, and what counts after a restart
 
 Each message, the start and the end of each call, and each summary is written before the next step begins. Beside them lies what the
