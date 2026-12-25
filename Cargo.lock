@@ -2139,6 +2139,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-upkeep"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-testkit"
 version = "0.1.0"
 dependencies = [
