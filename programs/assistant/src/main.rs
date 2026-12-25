@@ -142,7 +142,8 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     remembered.into_iter().for_each(|set| set(&mut chosen));
     for (whole, given) in &unclear {
         let holds = |f: &&PathBuf| Reviews { folders: Some(vec![f.to_path_buf()]), ..Reviews::default() }.may_see(&whole.to_string_lossy());
-        if let Some(f) = chosen.cleared.iter().find(holds) {
+        // The folder itself is only there still if it was cleared again after that.
+        if let Some(f) = chosen.cleared.iter().filter(|f| *f != whole && !is_same(f, given)).find(holds) {
             let (given, f) = (given.display(), f.display());
             return Err(format!("{given} is cleared as part of {f}. Take that back, and clear the folders in it that you want.").into());
         }
@@ -339,6 +340,8 @@ mod tests {
         let (_, _, c) = given(&["--clear", all.to_str().unwrap()], Choices::default()).unwrap();
         let no = given(&["--unclear", part.to_str().unwrap()], c.clone()).unwrap_err().to_string();
         assert!(no.contains("as part of"), "{no}");
+        let again = given(&["--unclear", all.to_str().unwrap(), "--clear", all.to_str().unwrap()], c.clone()).unwrap();
+        assert_eq!(again.2.cleared.len(), 1);
         // Also if it was cleared on its own besides.
         let (_, _, both) = given(&["--clear", part.to_str().unwrap()], c.clone()).unwrap();
         assert!(both.cleared.len() == 2 && given(&["--unclear", part.to_str().unwrap()], both.clone()).is_err());

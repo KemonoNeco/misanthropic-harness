@@ -214,6 +214,7 @@ It remembers these options. `--help` shows the others.
   while it is closed.
 - **A model that is not on this computer** only goes over conversations in folders that you named with `--clear`, until you take that
   back with `--unclear`. But what the assistant already learned is part of every conversation, so it goes to whichever model you choose.
+  And if you go on with an old conversation, the model gets all of that conversation.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text

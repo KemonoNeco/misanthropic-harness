@@ -130,6 +130,15 @@ async fn a_review_has_few_tools_and_its_task_is_not_the_users_word() {
     tools.sort();
     assert_eq!(tools, ["HistoryRead", "HistorySearch", "MemoryRead", "MemorySave", "SelfChange", "Skill", "SkillSave"]);
     assert!(matches!(sent[0], Message::Note(_)));
+    // Earlier conversations can be from a folder that is not cleared, for this model or one that gets its drafts.
+    let cleared = Reviews { folders: Some(vec![w.dir.path().join("project")]), ..w.reviews() };
+    for how in [cleared, Reviews { passed: false, ..w.reviews() }] {
+        w.talk(&[("Hello there my friend", vec![])]).await;
+        let id = w.ids().remove(0);
+        w.review(&id, vec![], &how).await.0.unwrap();
+        let tools: Vec<_> = w.model.lock().unwrap().sent.lock().unwrap()[0].1.iter().map(|(n, _)| n.clone()).collect();
+        assert!(tools.contains(&"SkillSave".into()) && !tools.iter().any(|t| t.starts_with("History")), "{tools:?}");
+    }
 }
 
 #[tokio::test]

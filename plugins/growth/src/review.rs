@@ -256,7 +256,10 @@ pub(crate) async fn alone(mut c: Config, growth: Alone, how: &Reviews, name: &st
     c.mcp.clear();
     c.lsp.clear();
     c.hold_back.clear();
-    c.tools = Some(TOOLS.iter().map(|t| t.to_string()).collect());
+    // Earlier conversations can be from other folders of the same repository, which this model may not see, or one that reads
+    // its drafts later.
+    let is_open = how.folders.is_none() && how.passed;
+    c.tools = Some(TOOLS.iter().filter(|t| is_open || !t.starts_with("History")).map(|t| t.to_string()).collect());
     c.options.max_steps = how.steps;
     if let Some(folder) = &how.record {
         c.record = Recorder::to(&folder.join("review")).map_err(|e| format!("The record can't be written: {e}."))?;
