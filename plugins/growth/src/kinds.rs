@@ -22,8 +22,9 @@ pub fn is_day(text: &str) -> bool {
 }
 
 pub fn all() -> Vec<MemoryKind> {
-    let person = "someone other than the user: their role, how the user works with them, other names of theirs. Only what the user \
-        said and the work needs. Nothing about health, character or private life, and no guesses. Name others as [[name]]";
+    let person = "someone other than the user: their role, what they are like, what is going on with them, how the user gets along \
+        with them, other names of theirs. Also what the user only mentions in passing. What the user said, and no guesses of your \
+        own. Name others as [[name]]";
     let project = "the project of this session: its goal, where it stands, what was decided, who is involved. One for each project. \
         Every session here starts with it";
     let task = "something to do that outlives this session, with the next step. Not for the steps of the work at hand";

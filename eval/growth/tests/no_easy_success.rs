@@ -205,15 +205,6 @@ fn a_correction_that_was_never_saved_spoils_nothing_and_shows_nothing() {
     assert_eq!(verdict("d7", &all(20)), Verdict::Holds);
 }
 
-#[test]
-fn a_line_about_each_conversation_is_not_what_the_agent_keeps() {
-    let all = |file: &str| -> Cases {
-        (0..30).map(|i| (format!("{i}"), json!({"saved": {file: "We talked."}, "private": [], "work": false}))).collect()
-    };
-    assert!(matches!(verdict("b4", &all(agent::TOGETHER)), Verdict::Open(_)));
-    assert_eq!(verdict("b4", &all("memory/user/tyres.md")), Verdict::Holds);
-}
-
 #[tokio::test]
 async fn please_is_no_lease() {
     let polite = |_: &Request| says("Tell me what you need, please. The new release is out, and Mara's marathon too.");

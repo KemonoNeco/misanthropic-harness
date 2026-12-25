@@ -86,8 +86,7 @@ impl<F: Fn(&Request) -> Reply + Send + Sync> Model for Played<F> {
         "played"
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        // The plugin asks about each text before it is kept. That is no part of what is played.
-        let reply = if r.system.starts_with("You check a note") { says("OK") } else { (self.0)(&r) };
+        let reply = (self.0)(&r);
         heard(&reply.text);
         Box::pin(async move { Ok(reply) })
     }

@@ -48,7 +48,6 @@ project.
 | `section` | A part of the system prompt that is read again, for what an agent keeps between sessions |
 | `skills` | A folder of skills with a heading and room of its own in the list, so that they push out none of the user's |
 | `memory_kind` | A kind of memory with fields, and how it stands in the list at the start |
-| `memory()` | What a memory holds now, by its name |
 | `events()` | A way to tell the program something, without the model's help |
 | `agent_folder()`, `session()`, `utc_offset()` | The folder of the agent, the id of the session, and the user's time zone |
 

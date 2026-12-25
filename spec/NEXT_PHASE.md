@@ -654,7 +654,7 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 
 **Must**
 - Three kinds beside the profile: `person`, `project` and `task`, the last with `status` and `due`.
-- About others only what the work needs and the user said.
+- Others: also what they are like and what is going on with them, also if the user mentions it only in passing (the user's decision of 2026-12-25). No guesses by the agent.
 
 | ID | Done when | How |
 |---|---|---|

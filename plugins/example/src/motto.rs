@@ -36,13 +36,6 @@ impl Plugin for Motto {
             Some(_) => Err("done can only be yes".into()),
             None => Ok(Shown::Line { note: "to cook".into(), first: None }),
         }));
-        // The agent can't write over a recipe that was cooked.
-        let memory = to.memory();
-        to.rule(move |call| {
-            let name = call.input["name"].as_str().filter(|_| call.tool == "MemorySave")?;
-            let cooked = memory.get(name).is_some_and(|t| t.contains("kind: recipe\n") && t.contains("done: \"yes\""));
-            cooked.then(|| "this recipe was cooked. Save the next one under another name".into())
-        });
         to.main_tool(KeepMotto { spec: spec(), file, events: to.events() });
         Ok(())
     }

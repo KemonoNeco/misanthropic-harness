@@ -7,7 +7,7 @@ use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
-use crate::memory::{self, Memories, Memory};
+use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
 use crate::record::{Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
@@ -466,10 +466,6 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
     }
     let states = States::of(kept, saver.as_ref());
-    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
-        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
-        None => None,
-    };
     let mut plugins = Registry::new(Base {
         settings: settings.clone(),
         notices: notices.clone(),
@@ -481,12 +477,15 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         agent: me.as_ref().map(|a| a.folder.clone()),
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
-        memory: Memories(memory.clone()),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
         plugins.base_hooks(todo::NAME, tasks.clone());
     }
+    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
+        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
+        None => None,
+    };
     if let Some(m) = &memory {
         plugins.base_hooks(memory::NAME, memory::Carries(m.clone()));
     }

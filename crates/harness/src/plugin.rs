@@ -18,7 +18,6 @@ pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
-pub use crate::memory::Memories;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -167,7 +166,6 @@ pub(crate) struct Base {
     pub agent: Option<PathBuf>,
     pub session: String,
     pub utc_offset: i32,
-    pub memory: Memories,
 }
 
 impl Say {
@@ -246,11 +244,6 @@ impl Registry {
     /// How many minutes the user's clock is ahead of UTC, as the program says. See [`day`](crate::layers::day).
     pub fn utc_offset(&self) -> i32 {
         self.base.utc_offset
-    }
-
-    /// What the memory holds at any time. It gives nothing in a session without one.
-    pub fn memory(&self) -> Memories {
-        self.base.memory.clone()
     }
 
     /// Tells the program something, for its user.
