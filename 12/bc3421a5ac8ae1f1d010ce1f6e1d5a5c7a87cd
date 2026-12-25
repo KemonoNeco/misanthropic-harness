@@ -1,0 +1,29 @@
+plugins/training/src/collect.rs
+  s_097e6c62d40087::t_3da845aac0bc40 6,252,264,282-283,286-287,289-296,298-300,303-306,310-320,322-328,332,352-355,361,363-366,370,377-398
+plugins/training/src/guard.rs
+  s_097e6c62d40087::t_581a937ddaffbc 3,5,11,19-24,27-28,34-36,38-43,47-58,66,69-75,89-92,99,108,113-121,127-129,136,182-187,194-196,198
+plugins/training/src/lib.rs
+  s_097e6c62d40087::t_cb5ae9b6922f95 101-102
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_25e675f0d2f8d5 6,63-69,95-96,271,275-277,318,326-351,364-375,400-401,453-456,460-468,481-486,488-529,549-550,552-563,566-575,581-584,586-591,593-594,597,600,602-607,612-614,619,629,634-636,642-653,659,662,668,677,683,687,692-694,696,700,703-704,710-711
+plugins/training/src/rules.rs
+  s_097e6c62d40087::t_34f33fad1cc16e 3,33-34,52,70-71,78-87,100-116,142-152,167-168,206-208,211-213,215,224-227,229-231,262-273,297-319
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_7071f1166f4bca 361-453,467,472,591-598,808-908
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "12bc3421a5ac8ae1f1d010ce1f6e1d5a5c7a87cd",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
