@@ -139,17 +139,17 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     };
     let mut chosen = if args.help { Choices::default() } else { choices(&home)? };
     let before = chosen.clone();
+    remembered.into_iter().for_each(|set| set(&mut chosen));
     for (whole, given) in &unclear {
+        let holds = |f: &&PathBuf| Reviews { folders: Some(vec![f.to_path_buf()]), ..Reviews::default() }.may_see(&whole.to_string_lossy());
+        if let Some(f) = chosen.cleared.iter().find(holds) {
+            let (given, f) = (given.display(), f.display());
+            return Err(format!("{given} is cleared as part of {f}. Take that back, and clear the folders in it that you want.").into());
+        }
         if !before.cleared.iter().any(|f| f == whole || is_same(f, given)) {
-            let holds = |f: &&PathBuf| Reviews { folders: Some(vec![f.to_path_buf()]), ..Reviews::default() }.may_see(&whole.to_string_lossy());
-            let above = before.cleared.iter().find(holds);
-            return Err(match above {
-                Some(f) => format!("{} is cleared as part of {}. Take that back, and clear the folders in it that you want.", given.display(), f.display()),
-                None => format!("{} is not cleared.", given.display()),
-            }.into());
+            return Err(format!("{} is not cleared.", given.display()).into());
         }
     }
-    remembered.into_iter().for_each(|set| set(&mut chosen));
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !all.iter().any(|a| a == "--trust-reviews") {
         chosen.passed = false;
@@ -339,6 +339,10 @@ mod tests {
         let (_, _, c) = given(&["--clear", all.to_str().unwrap()], Choices::default()).unwrap();
         let no = given(&["--unclear", part.to_str().unwrap()], c.clone()).unwrap_err().to_string();
         assert!(no.contains("as part of"), "{no}");
+        // Also if it was cleared on its own besides.
+        let (_, _, both) = given(&["--clear", part.to_str().unwrap()], c.clone()).unwrap();
+        assert!(both.cleared.len() == 2 && given(&["--unclear", part.to_str().unwrap()], both.clone()).is_err());
+        assert!(given(&["--unclear", part.to_str().unwrap(), "--unclear", all.to_str().unwrap()], both).unwrap().2.cleared.is_empty());
         assert!(given(&["--unclear", dir.path().join("typo").to_str().unwrap()], c).unwrap_err().to_string().contains("is not cleared"));
     }
 

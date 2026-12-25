@@ -52,7 +52,8 @@ A proof shows whether a change to files, such as a skill or a prompt, helps. The
 2. Make the change, only in the files named. Do not look at the tasks set aside while you do. Then `outcomes proof start <proof>`.
 3. Repeat until every run has its points:
    - `misan-assistant try <proof>` lets the assistant's model do the next run in a fresh folder, and prints the run, that folder,
-     the rules for grading and the last answer. Build it with `cargo build -p misan-assistant`. The user's model is set already;
+     the rules for grading and the last answer. Build it with `cargo build -p misan-assistant`, and
+     with `--features claude` if the user's model is Claude. The user's model is set already;
      `--home <folder>` names another assistant. `--command "<command>"` lets the agent run exactly this one, if a task needs it.
      It keeps the rules and the changed files out of the agent's reach. A model that is not on the user's computer gets the tasks,
      so ask first. Do not do the task yourself or with an agent of your own. A program of the user's own can do the same with

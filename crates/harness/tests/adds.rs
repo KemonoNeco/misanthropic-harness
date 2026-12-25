@@ -492,3 +492,36 @@ async fn memories_of_one_name_are_not_mixed_up_and_whole_ones_fit_a_summary() {
     let aim = files.iter().find(|f| f.ends_with("aim.md") && !f.to_string_lossy().contains("old")).unwrap();
     assert!(std::fs::read_to_string(aim).unwrap().contains("ggg"));
 }
+
+struct NewSoul;
+
+impl Plugin for NewSoul {
+    fn name(&self) -> &str {
+        "stands-in"
+    }
+    fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+        to.section(Section::new("Who you are", "You wrote this.", 3_000, || Some("I AM NEW".into())).in_place_of(&["SOUL.md"]));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_section_in_place_of_a_file_stays_also_if_the_files_fill_a_small_prompt() {
+    let p = Place::new();
+    std::fs::write(p.dir.path().join("agents/ada/SOUL.md"), "OLD ".repeat(1_000)).unwrap();
+    std::fs::write(p.dir.path().join("agents/ada/USER.md"), "u".repeat(5_000)).unwrap();
+    let sent = p.sent.clone();
+    let mut c = p.config(&[], Adds::default());
+    c.model = Arc::new(Small(Does::new(move |r, _| {
+        sent.lock().unwrap().push((r.system.to_string(), String::new()));
+        says("done")
+    }), 8_000));
+    c.plugins = vec![Arc::new(NewSoul)];
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("one", &mut |_| {}).await.unwrap();
+    agent.compact("").await;
+    agent.say("two", &mut |_| {}).await.unwrap();
+    for prompt in p.prompts() {
+        assert!(prompt.contains("I AM NEW") && !prompt.contains("OLD OLD") && prompt.contains("uuuu"), "{prompt}");
+    }
+}

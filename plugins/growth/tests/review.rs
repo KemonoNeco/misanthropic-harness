@@ -533,7 +533,7 @@ async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
     let t = w.talk(&[("Hello", vec![call("LearnedUndo", json!({}))]), ("Yes, keep that", vec![agree]), ("Not the other", vec![call("LearnedUndo", json!({"drop_draft": 2}))])]).await;
     let told = w.events();
     assert_eq!(told.iter().filter(|e| e.contains("if you agree. Draft")).count(), 2, "{told:?}");
-    assert!(t.results[0].text.contains("wait for the user's yes:\nDraft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    assert!(t.results[0].text.contains("wait for the user's yes:\n- Draft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
     assert!(w.text(SELF).as_deref() == Some("I am brief.\n") && drafts(&w.learned()).is_empty() && !w.ada().join("learned/skills").exists());
     w.talk(&[("Hello", vec![])]).await;
     assert!(!w.events().iter().any(|e| e.contains("Draft")), "it is told once");
@@ -556,6 +556,38 @@ async fn a_draft_of_a_tidy_up_is_seen_by_those_who_may_see_what_it_rests_on() {
 }
 
 #[tokio::test]
+async fn a_draft_from_a_folder_that_is_not_cleared_is_shown_to_the_user_alone() {
+    let mut w = World::new();
+    w.talk(&[("Begin", vec![]), ("Be brief about the merger", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![change("self", json!({"new": "I am brief.", "quote": "be brief about the merger"}))];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    let look = || [("Hello", vec![call("LearnedUndo", json!({}))])];
+    w.growth.folders = Some(vec![w.dir.path().join("other")]);
+    let t = w.talk(&look()).await;
+    assert!(w.events().iter().any(|e| e.contains("merger")), "the user sees it");
+    let sent = format!("{:?} {:?} {}", t.results, t.notes, t.system);
+    assert!(sent.contains("Draft 1: from a folder that is not cleared") && !sent.contains("merger"), "{sent}");
+    w.growth.folders = Some(vec![w.dir.path().join("project")]);
+    assert!(w.talk(&look()).await.results[0].text.contains("merger"));
+}
+
+#[tokio::test]
+async fn a_note_of_a_tidy_up_counts_as_from_all_that_it_had_read() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    ready(&w, "jokes").await;
+    let folders = |f: &str| Some(vec![w.dir.path().join(f)]);
+    let weak = Reviews { passed: false, folders: folders("project"), ..w.reviews() };
+    // It names no topic, though its text is from one.
+    w.tidy(vec![change("note", json!({"name": "secret", "text": "The user said: joke more"}))], &weak).await;
+    assert_eq!(drafts(&w.learned()).len(), 1);
+    let (_, sent) = w.tidy(vec![], &Reviews { folders: folders("other"), ..w.reviews() }).await;
+    assert!(!sent.contains("The user said: joke more"), "{sent}");
+}
+
+#[tokio::test]
 async fn a_draft_for_a_part_that_is_off_waits_and_a_line_on_what_was_done_is_no_news() {
     let mut w = World::new();
     w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
@@ -563,6 +595,7 @@ async fn a_draft_for_a_part_that_is_off_waits_and_a_line_on_what_was_done_is_no_
     let list = vec![
         skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "answer to begin"})),
         change("together", json!({"text": "We wrote a mail."})),
+        change("self", json!({"new": "I am plain.", "quote": "leave out the greeting"})),
     ];
     w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
     w.growth.skills = false;
@@ -570,8 +603,13 @@ async fn a_draft_for_a_part_that_is_off_waits_and_a_line_on_what_was_done_is_no_
     assert!(!sent.contains("Draft 1,") && !w.ada().join("learned/skills").exists(), "{sent}");
     w.events();
     w.talk(&[("Hello", vec![])]).await;
-    assert_eq!(w.events(), Vec::<String>::new());
-    assert_eq!(drafts(&w.learned()).len(), 1);
+    let told = w.events();
+    assert!(told.len() == 1 && told[0].contains("Draft 2"), "{told:?}");
+    assert_eq!(drafts(&w.learned()).len(), 2);
+    w.growth.skills = true;
+    w.talk(&[("Hello", vec![])]).await;
+    let told = w.events();
+    assert!(told.len() == 1 && told[0].contains("Draft 1"), "{told:?}");
 }
 
 #[tokio::test]

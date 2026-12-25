@@ -176,9 +176,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     let others = job.heard_others() || here.learned.had_others(&joined);
     if here.mode.drafts() {
         files(here, &a)?;
-        // A tidy-up only joins what every model sees anyway.
-        let rests_on = matches!(here.mode, Mode::TidyUp { .. }).then(Vec::new);
-        return drafts::add(here, true, job, &evidence, rests_on, others);
+        return drafts::add(here, true, job, &evidence, others);
     }
     apply(here, &a, evidence, others)
 }

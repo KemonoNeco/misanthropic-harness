@@ -64,8 +64,13 @@ impl Default for Reviews {
 impl Reviews {
     /// Whether the model may see what was said in this project folder.
     pub fn may_see(&self, project: &str) -> bool {
-        self.folders.as_ref().is_none_or(|all| all.iter().any(|f| is_in(project, f)))
+        may_see(&self.folders, project)
     }
+}
+
+/// Whether a project folder is in one of these. Without a list, all are.
+pub(crate) fn may_see(folders: &Option<Vec<PathBuf>>, project: &str) -> bool {
+    folders.as_ref().is_none_or(|all| all.iter().any(|f| is_in(project, f)))
 }
 
 /// Why a run did not get done. What it should do is still due.
@@ -295,7 +300,7 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
 
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
-    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile };
+    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| matches!(p.what, What::User(_))) {
         let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset);

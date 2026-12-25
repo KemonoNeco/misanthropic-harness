@@ -32,7 +32,7 @@ use misan_harness::tools::{Output, Plan, Spec, Tool};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -90,8 +90,10 @@ pub(crate) enum Mode {
         /// What was said there, and the profile as it is, to check what a review adds to it.
         talk: Arc<Talk>,
         profile: String,
+        /// The folder that it was in.
+        project: String,
     },
-    TidyUp { batch: String, drafts: bool },
+    TidyUp { batch: String, drafts: bool, projects: Vec<String> },
 }
 
 impl Mode {
@@ -105,6 +107,15 @@ impl Mode {
 
     pub(crate) fn drafts(&self) -> bool {
         matches!(self, Mode::Review { drafts: true, .. } | Mode::TidyUp { drafts: true, .. })
+    }
+
+    /// Where all that the model of a review or a tidy-up gets to read was said.
+    pub(crate) fn projects(&self) -> Option<Vec<String>> {
+        match self {
+            Mode::Talk => None,
+            Mode::Review { project, .. } => Some(vec![project.clone()]),
+            Mode::TidyUp { projects, .. } => Some(projects.clone()),
+        }
     }
 
     pub(crate) fn batch(&self) -> Option<String> {
@@ -121,6 +132,8 @@ pub struct Growth {
     pub skills: bool,
     /// Memory about people, projects and tasks. The session needs a memory for it.
     pub memory: bool,
+    /// The project folders that the model of the conversation may see, or nothing for all. Drafts from others are not shown to it.
+    pub folders: Option<Vec<PathBuf>>,
     pub limits: Limits,
 }
 
@@ -142,7 +155,7 @@ impl Plugin for Alone {
 
 impl Default for Growth {
     fn default() -> Growth {
-        Growth { character: true, skills: true, memory: true, limits: Limits::default() }
+        Growth { character: true, skills: true, memory: true, folders: None, limits: Limits::default() }
     }
 }
 
@@ -153,6 +166,7 @@ pub(crate) struct Here {
     pub mode: Mode,
     pub character: bool,
     pub skills: bool,
+    pub folders: Option<Vec<PathBuf>>,
     pub session: String,
     pub utc_offset: i32,
     pub events: misan_harness::plugin::Events,
@@ -205,9 +219,9 @@ pub fn says(c: &Change, undone: bool) -> String {
 #[derive(Default, Deserialize, Serialize)]
 struct ToldOf {
     last: u64,
-    /// The last draft.
+    /// The drafts that are still there.
     #[serde(default)]
-    draft: u64,
+    drafts: Vec<u64>,
 }
 
 impl Plugin for Growth {
@@ -245,6 +259,7 @@ impl Growth {
             mode: mode.clone(),
             character: self.character,
             skills: self.skills,
+            folders: self.folders.clone(),
             session: to.session().into(),
             utc_offset: to.utc_offset(),
             events: to.events(),
@@ -294,18 +309,23 @@ fn since_then(here: &Here) -> Result<Option<String>, String> {
 
 /// Drafts that only count once the user agrees.
 fn new_drafts(here: &Here) -> Result<Option<String>, String> {
-    let last = here.learned.kept::<ToldOf>("told").draft;
-    let new: Vec<_> = drafts::waiting(here).into_iter().filter(|d| d.id > last).collect();
-    let Some(newest) = new.last().map(|d| d.id) else { return Ok(None) };
-    here.learned.keep("told", |t: &mut ToldOf| t.draft = newest)?;
+    let told = here.learned.kept::<ToldOf>("told").drafts;
+    let new: Vec<_> = drafts::waiting(here).into_iter().filter(|d| !told.contains(&d.id)).collect();
+    if new.is_empty() {
+        return Ok(None);
+    }
+    let there: Vec<_> = drafts::of(&here.learned).iter().map(|d| d.id).collect();
+    here.learned.keep("told", |t: &mut ToldOf| {
+        t.drafts.retain(|id| there.contains(id));
+        t.drafts.extend(new.iter().map(|d| d.id));
+    })?;
     for d in &new {
         here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says()), json!(d));
     }
-    let all: String = new.iter().take(5).map(|d| format!("\n- {}", d.says())).collect();
-    let more = if new.len() > 5 { format!("\n[and {} more, which LearnedUndo lists]", new.len() - 5) } else { String::new() };
+    let all = drafts::list(here, &new, 5);
     Ok(Some(format!(
         "Going over earlier conversations left drafts, which only count once the user agrees. The user was shown them. If they agree, \
-         SelfChange with what=draft puts one into effect. If they don't want it, LearnedUndo with drop_draft drops it.{all}{more}"
+         SelfChange with what=draft puts one into effect. If they don't want it, LearnedUndo with drop_draft drops it.{all}"
     )))
 }
 

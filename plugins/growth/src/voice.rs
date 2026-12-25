@@ -229,12 +229,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
     let others = job.heard_others() || here.learned.had_others(&topics);
     let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
-        let rests_on = matches!(here.mode, Mode::TidyUp { .. }).then(|| {
-            let ready = topics::ready(here);
-            let named = ready.iter().filter(|t| a.topics.contains(&t.name));
-            named.flat_map(|t| t.sessions()).map(String::from).collect()
-        });
-        files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, rests_on, others))
+        files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
     } else {
         apply(here, &a, evidence, others)
     };
@@ -446,8 +441,8 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
         return Ok(format!("Draft {id} is gone."));
     }
     let Some(id) = a.undo.or(a.back_to) else {
-        let waiting: Vec<_> = drafts::waiting(here).iter().map(|d| d.says()).collect();
-        let more = if waiting.is_empty() { String::new() } else { format!("\n\nDrafts that wait for the user's yes:\n{}", waiting.join("\n")) };
+        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX);
+        let more = if waiting.is_empty() { String::new() } else { format!("\n\nDrafts that wait for the user's yes:{waiting}") };
         return Ok(list(here) + &more);
     };
     let reason = if a.reason.trim().is_empty() { "You wanted it back as it was." } else { a.reason.trim() };

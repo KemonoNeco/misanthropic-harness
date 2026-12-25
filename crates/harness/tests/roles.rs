@@ -233,9 +233,9 @@ async fn a_model_reviews_calls_while_another_does_the_work() {
     let list = calls(&[read, bash("echo fine"), bash("echo bad"), bash("echo odd"), bash("echo gone")]);
     let big = Arc::new(Fake { replies: Mutex::new(vec![list, says("ok")]), ..Fake::default() });
     let local = Does::new(|r, _| match last_of(r) {
-        t if t.contains("The call to decide on") && t.rsplit("The call to decide on").next().unwrap().contains("fine") => verdict("allow"),
-        t if t.rsplit("The call to decide on").next().unwrap().contains("bad") => verdict("block"),
-        t if t.rsplit("The call to decide on").next().unwrap().contains("odd") => says("hm"),
+        t if t.contains("The call to decide on") && t.rsplit("The call to decide on").next().unwrap().contains("echo fine") => verdict("allow"),
+        t if t.rsplit("The call to decide on").next().unwrap().contains("echo bad") => verdict("block"),
+        t if t.rsplit("The call to decide on").next().unwrap().contains("echo odd") => says("hm"),
         _ => Err(ModelError::new(ErrorKind::Connection, "off")),
     });
     let record = p.dir.path().join("log");

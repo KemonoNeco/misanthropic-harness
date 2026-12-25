@@ -1,10 +1,12 @@
 //! Changes by a model that has not shown yet that it judges well. They wait until such a model or the user agrees.
 
 use crate::learned::Learned;
+use crate::review::may_see;
 use crate::Here;
 use misan_harness::guard::Job;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Draft {
@@ -15,9 +17,9 @@ pub struct Draft {
     /// Already checked against the conversation.
     pub evidence: String,
     pub session: String,
-    /// The conversations that a tidy-up took it from. Without this, it is from the session itself.
+    /// The project folders of all conversations that the model had before it. If it is not known where one was, it is empty.
     #[serde(default)]
-    pub rests_on: Option<Vec<String>>,
+    pub projects: Option<Vec<String>>,
     pub others: bool,
 }
 
@@ -38,9 +40,9 @@ impl Draft {
         if self.skill || self.input["what"] == "note" { skills } else { character }
     }
 
-    /// The conversations whose words it holds.
-    pub fn sessions(&self) -> Vec<&str> {
-        self.rests_on.as_ref().map_or(vec![self.session.as_str()], |all| all.iter().map(String::as_str).collect())
+    /// Whether a model that may see only these folders, or all without any, may read it.
+    pub fn may_go_to(&self, folders: &Option<Vec<PathBuf>>) -> bool {
+        folders.is_none() || self.projects.as_ref().is_some_and(|all| all.iter().all(|p| may_see(folders, p)))
     }
 
     /// For the user and the agent.
@@ -66,11 +68,25 @@ pub fn waiting(here: &Here) -> Vec<Draft> {
     of(&here.learned).into_iter().filter(|d| d.is_on(here.character, here.skills)).collect()
 }
 
+/// What the agent reads of these drafts. Those from folders that its model may not see are only counted.
+pub fn list(here: &Here, all: &[Draft], most: usize) -> String {
+    let (shown, hidden): (Vec<_>, Vec<_>) = all.iter().partition(|d| d.may_go_to(&here.folders));
+    let mut text: String = shown.iter().take(most).map(|d| format!("\n- {}", d.says())).collect();
+    if shown.len() > most {
+        text += &format!("\n[and {} more, which LearnedUndo lists]", shown.len() - most);
+    }
+    if !hidden.is_empty() {
+        let ids: Vec<_> = hidden.iter().map(|d| d.id.to_string()).collect();
+        text += &format!("\n- Draft {}: from a folder that is not cleared for your model, so you don't see the text", ids.join(", "));
+    }
+    text
+}
+
 pub fn get(here: &Here, id: u64) -> Result<Draft, String> {
     waiting(here).into_iter().find(|d| d.id == id).ok_or_else(|| format!("There is no draft {id}."))
 }
 
-pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, rests_on: Option<Vec<String>>, others: bool) -> Result<String, String> {
+pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, others: bool) -> Result<String, String> {
     here.learned.keep(FILE, |d: &mut Drafts| {
         if d.all.iter().any(|o| o.input == *job.input()) {
             return Err("This draft is there already.".to_string());
@@ -80,7 +96,7 @@ pub fn add(here: &Here, skill: bool, job: &Job, evidence: &str, rests_on: Option
         }
         d.last += 1;
         let id = d.last;
-        d.all.push(Draft { id, skill, input: job.input().clone(), evidence: evidence.into(), session: here.session.clone(), rests_on, others });
+        d.all.push(Draft { id, skill, input: job.input().clone(), evidence: evidence.into(), session: here.session.clone(), projects: here.mode.projects(), others });
         Ok(format!("Kept as draft {id}. It takes effect once a stronger model or the user agrees."))
     })?
 }
