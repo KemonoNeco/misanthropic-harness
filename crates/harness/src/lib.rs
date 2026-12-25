@@ -21,6 +21,7 @@ pub mod model;
 mod origin;
 pub mod plugin;
 pub mod record;
+mod reads;
 mod schema;
 pub mod retry;
 pub mod review;

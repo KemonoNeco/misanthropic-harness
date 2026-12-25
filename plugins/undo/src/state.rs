@@ -67,14 +67,21 @@ impl State {
 /// Whether what is there has this name, letter for letter. Windows also finds `a.JPG` under `a.jpg`, so without this a file
 /// that got the other name would be taken for both, and removed as the new one.
 fn is_spelled(path: &Path) -> bool {
+    other_spelling(path).is_none()
+}
+
+/// The name of what is there, if it differs in nothing but upper and lower case. What is put in this place would replace that.
+pub fn other_spelling(path: &Path) -> Option<PathBuf> {
     if !cfg!(windows) {
-        return true;
+        return None;
     }
-    let text = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\");
-    let Ok(real) = path.canonicalize() else { return true };
-    let (real, given) = (text(&real), text(path));
+    const WHOLE: &str = r"\\?\";
+    let text = |p: &Path| p.to_string_lossy().trim_start_matches(WHOLE).replace('/', "\\");
+    let real = path.canonicalize().ok()?;
+    let (there, given) = (text(&real), text(path));
     // One that differs in more came by a link, which is looked at elsewhere.
-    real == given || real.to_lowercase() != given.to_lowercase()
+    let differs = there != given && there.to_lowercase() == given.to_lowercase();
+    differs.then(|| if path.to_string_lossy().starts_with(WHOLE) { real } else { there.into() })
 }
 
 /// Keeps a file under another name. Says whether it is a copy, and not only a second name.

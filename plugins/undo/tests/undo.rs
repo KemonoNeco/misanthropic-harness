@@ -277,3 +277,83 @@ async fn one_file_can_be_put_back_and_one_that_changed_since() {
     assert!(run.results[2].text.contains("changed no file") && run.asked.len() == 2);
     assert!(!kit.project().join("a.txt").exists() && kit.project().join("b.txt").exists());
 }
+
+/// On Windows both names lead to the same file, so putting one back would replace the other.
+#[cfg(windows)]
+#[test]
+fn work_under_a_name_that_differs_only_in_case_is_not_replaced() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = dir.path().canonicalize().unwrap();
+    let store = Store::open(kept.path()).unwrap();
+    let is = |name: &str| std::fs::read_to_string(root.join(name)).unwrap();
+    for name in ["Notes.txt", "Report.txt"] {
+        std::fs::write(root.join(name), "old").unwrap();
+    }
+    std::fs::create_dir(root.join("photos")).unwrap();
+    for name in ["photos/a.txt", "photos/b.txt"] {
+        std::fs::write(root.join(name), "old").unwrap();
+    }
+    let watched = store.watch("renaming", std::slice::from_ref(&root), never).unwrap();
+    std::fs::rename(root.join("Notes.txt"), root.join("notes.txt")).unwrap();
+    std::fs::rename(root.join("photos"), root.join("Photos")).unwrap();
+    std::fs::remove_file(root.join("Report.txt")).unwrap();
+    let step = watched.done().unwrap().unwrap();
+    std::fs::write(root.join("notes.txt"), "my work").unwrap();
+    std::fs::write(root.join("report.txt"), "my report").unwrap();
+    std::fs::write(root.join("Photos/a.txt"), "my photo").unwrap();
+    // Not even if what was changed since may go: nobody said which of the two names is meant.
+    for force in [false, true] {
+        let back = store.back(step.id, Some(&root.join("Report.txt")), force).unwrap();
+        assert!(back.done.is_empty() && back.left[0].1.contains("upper and lower case") && is("report.txt") == "my report", "{back:?}");
+    }
+    let back = store.back(step.id, None, false).unwrap();
+    assert_eq!((is("notes.txt"), is("report.txt"), is("Photos/a.txt")), ("my work".into(), "my report".into(), "my photo".into()), "{back:?}");
+    assert!(back.done.contains(&root.join("photos/b.txt")) && is("photos/b.txt") == "old");
+    assert!(!back.done.contains(&root.join("photos")) && !back.done.contains(&root.join("Notes.txt")), "{back:?}");
+}
+
+#[test]
+fn what_someone_else_made_or_moved_is_not_taken_away_and_what_was_taken_is_kept() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("app")).unwrap();
+    std::fs::write(root.join("app/.env"), "KEY=1").unwrap();
+    let store = Store::open(kept.path()).unwrap();
+    let stays = |p: &Path| p.file_name().is_some_and(|n| n == ".env" || n == ".git");
+    let start = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    let watched = store.watch("a script", std::slice::from_ref(&root), stays).unwrap();
+    std::fs::rename(root.join("app"), root.join("app2")).unwrap();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let (taken, left) = watched.take(stays, Some(start));
+    assert!(taken.is_empty() && left.len() == 2, "{taken:?} {left:?}");
+    assert!(root.join("app2/.env").exists() && root.join(".git").exists());
+    let (taken, left) = watched.take(stays, None);
+    assert!(taken.len() == 1 && taken[0].0.ends_with(".git") && left.len() == 1, "{taken:?} {left:?}");
+    // Long after that, only what was taken away is still there.
+    let old = kept.path().join("1000");
+    std::fs::create_dir_all(old.join("taken/0")).unwrap();
+    std::fs::write(old.join("taken/0/.env"), "KEY=MINE").unwrap();
+    std::fs::write(old.join("0"), "x").unwrap();
+    Store::open(kept.path()).unwrap();
+    assert!(old.join("taken/0/.env").exists() && !old.join("0").exists());
+}
+
+#[tokio::test]
+async fn a_session_apart_knows_only_its_own_steps() {
+    let kept = tempfile::tempdir().unwrap();
+    let undo = Undo::new(kept.path()).unwrap();
+    let file = kept.path().parent().unwrap().join(format!("misan-apart-{}", std::process::id()));
+    std::fs::write(&file, "a").unwrap();
+    let store = undo.store();
+    store.next("other", "SECRETLINE Alice earns 9000");
+    let noted = store.before("other", std::slice::from_ref(&file)).unwrap();
+    std::fs::write(&file, "b").unwrap();
+    store.after("other", &noted).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let id = store.steps().unwrap()[0].id;
+    let ask = || [calls(&[("PutBack", json!({})), ("PutBack", json!({"step": id}))])];
+    let all = { let u = undo.clone(); Kit::new(move || Arc::new(u.clone())) }.run(ask(), [Answer::No]).await;
+    assert!(all.results[0].text.contains("SECRETLINE"), "{:?}", all.results[0].text);
+    let own = Kit::new(move || Arc::new(undo.clone().apart())).run(ask(), []).await;
+    assert!(own.results[0].text.contains("Nothing to put back") && own.results[1].text.contains("There is no step"), "{:?}", own.results[1].text);
+}

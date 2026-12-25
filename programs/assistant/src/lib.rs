@@ -149,7 +149,7 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
-        let Some(url) = &self.url else { return claude(name, self.window) };
+        let Some(url) = &self.url else { return claude(name, self.window, key) };
         let mut model = Http::new(Api::ChatCompletions, url, name);
         if let Some(key) = key {
             model = model.key(key);
@@ -162,8 +162,8 @@ impl Choices {
 }
 
 #[cfg(feature = "claude")]
-fn claude(name: &str, window: Option<u64>) -> Result<Arc<dyn Model>, String> {
-    let client = anthropic::Client::from_env().map_err(|e| e.to_string())?;
+fn claude(name: &str, window: Option<u64>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
+    let client = key.map_or_else(anthropic::Client::from_env, anthropic::Client::new).map_err(|e| e.to_string())?;
     let model = misan_harness::model::claude::Claude::new(client, name);
     Ok(Arc::new(match window {
         Some(tokens) => model.window(tokens),
@@ -172,7 +172,7 @@ fn claude(name: &str, window: Option<u64>) -> Result<Arc<dyn Model>, String> {
 }
 
 #[cfg(not(feature = "claude"))]
-fn claude(_: &str, _: Option<u64>) -> Result<Arc<dyn Model>, String> {
+fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
     Err("Say with --url where the model is. For Claude, build the program with the feature `claude`.".into())
 }
 
@@ -208,7 +208,7 @@ struct Parts {
     /// Made with the first conversation. Without it, that says why.
     scripts: OnceLock<Result<Kept, String>>,
     /// Only there if the user set up the training.
-    training: OnceLock<train::Watch>,
+    training: Arc<OnceLock<train::Watch>>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -292,7 +292,9 @@ impl Assistant {
         let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), training: OnceLock::new() });
+        let training = Arc::new(OnceLock::new());
+        let model = Arc::new(train::Held { model, url: choices.url.clone(), training: training.clone() });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), training });
         let upkeep = match with_reviews {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -316,7 +318,7 @@ impl Assistant {
 
     /// Lets several models do the work. The one that it was opened with still goes over conversations later.
     pub fn with_routes(mut self, routes: routes::Routes) -> Assistant {
-        self.routes = Some(Arc::new(routes));
+        self.routes = Some(Arc::new(routes.held(&self.parts.training)));
         self
     }
 
@@ -325,6 +327,13 @@ impl Assistant {
     pub fn pin(&self, name: Option<&str>) -> Option<Result<Arc<dyn Model>, String>> {
         let router = self.router.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
         Some(router.pin(name).map(|()| Arc::new(router) as _))
+    }
+
+    /// Another model of the same service.
+    pub fn model(&self, name: &str) -> Result<Arc<dyn Model>, String> {
+        let p = &self.parts;
+        let model = p.choices.model(Some(name), p.key.as_deref())?;
+        Ok(Arc::new(train::Held { model, url: p.choices.url.clone(), training: p.training.clone() }))
     }
 
     /// The names of the models to choose from, if there are several.
@@ -388,13 +397,15 @@ impl Assistant {
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
             let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and start it with --clear for that folder."));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\""));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
         c.resume = resume.map(String::from);
         if self.apart {
             (c.memory, c.off) = (None, vec![Feature::Memory, Feature::History]);
+            // The agent may have written there what it learned elsewhere, and nothing says where that came from.
+            (c.agents, c.agent, c.shapes_self) = (None, None, false);
         } else {
             c.plugins.push(Arc::new(p.growth.clone()));
         }
@@ -403,13 +414,13 @@ impl Assistant {
         }
         if p.choices.has(Part::Undo) {
             let kept = p.kept()?;
-            c.plugins.push(Arc::new(kept.undo));
+            c.plugins.push(Arc::new(if self.apart { kept.undo.apart() } else { kept.undo }));
             if let Ok(fence) = kept.fence {
                 c.plugins.push(Arc::new(fence));
             }
         }
         if let Some(t) = p.training.get() {
-            c.plugins.push(Arc::new(t.clone()));
+            c.plugins.push(Arc::new(if self.routes.is_some() { t.clone().beside_others() } else { t.clone() }));
         }
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));

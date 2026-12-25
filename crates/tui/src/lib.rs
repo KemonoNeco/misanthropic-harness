@@ -180,11 +180,12 @@ impl Running {
 
 /// Starts another session beside the one that runs, so that this one goes on if that fails.
 fn another(app: &App, program: Arc<dyn Program>, resume: Option<String>) -> BoxFuture<'static, io::Result<Ready>> {
-    let chosen = app.chosen.clone();
+    let (chosen, effort) = (app.chosen.clone(), app.effort.clone());
     Box::pin(async move {
         let mut config = program.config(resume.as_deref()).map_err(io::Error::other)?;
-        if let Some(m) = chosen {
-            config.model = program.beside().model(m);
+        // Made anew, since the program can have tied the first one to that session.
+        if let Some(name) = chosen {
+            config.model = program.beside().model(program.model(&name, effort.as_deref()).map_err(io::Error::other)?);
         }
         begin(config, Some(program)).await
     })

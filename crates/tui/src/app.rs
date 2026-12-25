@@ -8,7 +8,7 @@ use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 use misan_harness::agent::{Agent, Compacting, Ended, Event};
 use misan_harness::guard::Answer;
-use misan_harness::model::{Message, Model};
+use misan_harness::model::Message;
 use misan_harness::plugin::Who;
 use misan_harness::settings::display;
 use misan_harness::steer::{Steer, When};
@@ -16,7 +16,6 @@ use misan_harness::store::{Session, Which};
 use ratatui::text::Line;
 use ratatui_textarea::{CursorMove, TextArea};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -72,7 +71,7 @@ pub struct App {
     /// How much it thinks, if the user said so.
     pub effort: Option<String>,
     /// The model that the user chose here, for the sessions after this one.
-    pub chosen: Option<Arc<dyn Model>>,
+    pub chosen: Option<String>,
     pub project: String,
     /// The id of the session, if it has a store.
     pub session: Option<String>,
@@ -742,7 +741,7 @@ impl App {
         let Some(program) = &self.side.program else { return true };
         match program.model(name, effort.as_deref()) {
             Ok(model) => {
-                (self.chosen, self.effort) = (Some(model.clone()), effort);
+                (self.chosen, self.effort) = (Some(name.into()), effort);
                 self.wish(Wish::Model(model, said));
                 true
             }

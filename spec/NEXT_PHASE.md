@@ -817,7 +817,7 @@ So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Window
 - The rights that it needs on disk are written down before they are given, and taken back after each run, or at the next start after a crash.
 - The state before it is saved first (N13), or it does not run.
 - What the user's rules for reading and writing files close or ask about is closed for it, too. Who refuses all commands is asked about each script.
-- What appears in the folder meanwhile and is protected, such as `.claude`, is moved into the folder of the undo, also after a crash. Someone else can have made it, so it is kept.
+- What appears in the folder meanwhile and is protected, such as `.claude`, is moved into the folder of the undo, also after a crash. Someone else can have made it, so it is kept there for good. After a crash, what was made once the script must have been over stays where it is, and so does what someone moved. The user is told of each.
 - One script runs at a time, in all programs of a home. Rights are given to each file by itself, so no list of rights is worked out anew.
 - A file with a second name elsewhere can only be read, since rights belong to the file and not to the name.
 - Where there is no fence, as on other systems so far, there is no such tool, and the user is told once.

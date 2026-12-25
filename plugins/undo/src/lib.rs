@@ -26,17 +26,26 @@ const SHOWN: usize = 20;
 
 /// The plugin. Copies share the store.
 #[derive(Clone)]
-pub struct Undo(Store);
+pub struct Undo {
+    store: Store,
+    apart: bool,
+}
 
 impl Undo {
     /// `folder` should be outside all projects, and on the drive where large files are changed the most: elsewhere they have to be
     /// copied as a whole.
     pub fn new(folder: &Path) -> io::Result<Undo> {
-        Store::open(folder).map(Undo)
+        Store::open(folder).map(|store| Undo { store, apart: false })
     }
 
     pub fn store(&self) -> &Store {
-        &self.0
+        &self.store
+    }
+
+    /// For a session that must not know of others: PutBack only has its own steps. Else each names what the user wrote before it.
+    pub fn apart(mut self) -> Undo {
+        self.apart = true;
+        self
     }
 }
 
@@ -46,9 +55,9 @@ impl Plugin for Undo {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        to.guard(self.0.folder());
+        to.guard(self.store.folder());
         // Kept files can hold keys, and have names that don't tell.
-        let folder = display(self.0.folder()).to_lowercase();
+        let folder = display(self.store.folder()).to_lowercase();
         to.rule(move |call: &Look| {
             let inside = |text: &str| text.replace('\\', "/").to_lowercase().contains(&folder);
             let named = match call.access {
@@ -58,8 +67,9 @@ impl Plugin for Undo {
             };
             named.then(|| "the old states of files are for the user alone. PutBack lists them and puts them back".into())
         });
-        to.hooks(Saves { store: self.0.clone(), session: to.session().into(), open: Mutex::default() });
-        to.main_tool(PutBack { spec: spec(), store: self.0.clone() });
+        to.hooks(Saves { store: self.store.clone(), session: to.session().into(), open: Mutex::default() });
+        let store = self.store.of(to.session());
+        to.main_tool(PutBack { spec: spec(), store, only: self.apart.then(|| to.session().into()) });
         Ok(())
     }
 }
@@ -97,7 +107,10 @@ impl Hooks for Saves {
         let key = key(&call.agent.name, call.tool, call.input);
         let noted = {
             let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            open.iter().position(|(k, _)| *k == key).map(|i| open.remove(i).1)
+            // The newest. One before it belongs to a call that was dropped, and will never end.
+            let noted = open.iter().rposition(|(k, _)| *k == key).map(|i| open.remove(i).1);
+            open.retain(|(k, _)| *k != key);
+            noted
         };
         let Some(noted) = noted else { return Box::pin(async { Then::GoOn }) };
         let (store, session) = (self.store.clone(), self.session.clone());
@@ -113,6 +126,14 @@ impl Hooks for Saves {
 struct PutBack {
     spec: Spec,
     store: Store,
+    /// Only the steps of this session.
+    only: Option<String>,
+}
+
+fn steps(store: &Store, only: &Option<String>) -> io::Result<Vec<Step>> {
+    let mut all = store.steps()?;
+    all.retain(|s| only.is_none() || s.session == *only);
+    Ok(all)
 }
 
 #[derive(Deserialize)]
@@ -169,7 +190,7 @@ impl Tool for PutBack {
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let a = args::<Args>(NAME, input)?;
         let Some(id) = a.step else { return Ok(Access::Own.into()) };
-        let all = self.store.steps().map_err(|e| format!("The steps can't be read: {e}."))?;
+        let all = steps(&self.store, &self.only).map_err(|e| format!("The steps can't be read: {e}."))?;
         let step = all.iter().find(|s| s.id == id).ok_or(format!("There is no step {id}. Without a number, you get the list."))?;
         let only = a.file.map(|f| one(step, &f)).transpose()?;
         let files = only.as_ref().map_or_else(|| step.changed(), |p| vec![p.as_path()]);
@@ -179,19 +200,19 @@ impl Tool for PutBack {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (store, input) = (self.store.clone(), job.input().clone());
+        let (store, only_of, input) = (self.store.clone(), self.only.clone(), job.input().clone());
         blocking(move || {
             let a = match args::<Args>(NAME, &input) {
                 Ok(a) => a,
                 Err(e) => return Output::error(e),
             };
             let find = |id, file: &str| {
-                let all = store.steps()?;
+                let all = steps(&store, &only_of)?;
                 let step = all.iter().find(|s| s.id == id).ok_or_else(|| io::Error::other("the step is gone"))?;
                 one(step, file).map_err(io::Error::other)
             };
             let done = match a.step {
-                None => store.steps().map(|all| {
+                None => steps(&store, &only_of).map(|all| {
                     let line = |s: &Step| format!("{}: {} files, after: {}", s.id, s.changed().len(), s.what);
                     let lines: Vec<_> = all.iter().take(SHOWN).map(line).collect();
                     if lines.is_empty() { "Nothing to put back.".into() } else { lines.join("\n") }

@@ -1,6 +1,6 @@
 //! Where the old states are: a folder for each step, with a list of what was there before and the files themselves.
 
-use crate::state::{keep, put, remove, take, State, SMALL};
+use crate::state::{keep, other_spelling, put, remove, take, State, SMALL};
 use misan_harness::settings::display;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+/// Where a step has what was taken away.
+const TAKEN: &str = "taken";
 const DAYS: u64 = 7;
 /// The most that all kept files may hold. The oldest steps go first.
 const ROOM: u64 = 500_000_000;
@@ -32,6 +34,9 @@ struct Entry {
 pub struct Step {
     pub id: u64,
     pub what: String,
+    /// The session that it belongs to, if that is known.
+    #[serde(default)]
+    pub session: Option<String>,
     #[serde(with = "crate::state::by_path")]
     files: BTreeMap<PathBuf, Entry>,
     /// While a script runs: its folders, and what was left out in them.
@@ -48,6 +53,10 @@ struct Folders {
 }
 
 impl Step {
+    fn new(what: &str, session: Option<String>) -> Step {
+        Step { id: number(), what: what.into(), session, files: BTreeMap::new(), watched: None }
+    }
+
     /// The files that are not as they were before it.
     pub fn changed(&self) -> Vec<&Path> {
         self.files.iter().filter(|(_, e)| !e.after.as_ref().is_some_and(|a| a.same(&e.before))).map(|(p, _)| p.as_path()).collect()
@@ -85,6 +94,8 @@ pub struct Store {
     folder: PathBuf,
     /// The step that goes on now in each session.
     now: Arc<Mutex<BTreeMap<String, Step>>>,
+    /// For the steps that begin by themselves, such as that of a script.
+    session: Option<String>,
 }
 
 static LAST: AtomicU64 = AtomicU64::new(0);
@@ -100,13 +111,29 @@ impl Store {
     /// Drops what is too old or too much.
     pub fn open(folder: &Path) -> io::Result<Store> {
         std::fs::create_dir_all(folder)?;
-        let store = Store { folder: folder.canonicalize()?, now: Arc::default() };
+        let store = Store { folder: folder.canonicalize()?, now: Arc::default(), session: None };
         store.tidy()?;
         Ok(store)
     }
 
     pub fn folder(&self) -> &Path {
         &self.folder
+    }
+
+    /// The same store, in which the steps that begin by themselves belong to this session.
+    pub fn of(&self, session: &str) -> Store {
+        Store { session: Some(session.into()), ..self.clone() }
+    }
+
+    /// Removes a step, but not what was taken away in it: that is someone's only copy.
+    fn drop_step(&self, place: &Path) -> io::Result<()> {
+        if !place.join(TAKEN).exists() {
+            return std::fs::remove_dir_all(place);
+        }
+        for e in std::fs::read_dir(place)?.flatten().filter(|e| e.file_name() != TAKEN) {
+            remove(&e.path())?;
+        }
+        Ok(())
     }
 
     fn tidy(&self) -> io::Result<()> {
@@ -116,7 +143,7 @@ impl Store {
             let left = room.checked_sub(step.bytes());
             // The newest one stays, however large it is.
             if step.id < oldest || (left.is_none() && i > 0) {
-                std::fs::remove_dir_all(self.place(step.id))?;
+                self.drop_step(&self.place(step.id))?;
             } else {
                 room = left.unwrap_or(0);
             }
@@ -125,7 +152,7 @@ impl Store {
         for e in std::fs::read_dir(&self.folder)? {
             let e = e?;
             if e.file_name().to_string_lossy().parse().is_ok_and(|id: u64| id < oldest) {
-                std::fs::remove_dir_all(e.path())?;
+                self.drop_step(&e.path())?;
             }
         }
         Ok(())
@@ -180,7 +207,7 @@ impl Store {
     /// Runs with the step that goes on in this session. A new one begins if there is none.
     fn with<T>(&self, session: &str, what: &str, f: impl FnOnce(&mut Step) -> io::Result<T>) -> io::Result<T> {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-        let step = now.entry(session.into()).or_insert_with(|| Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None });
+        let step = now.entry(session.into()).or_insert_with(|| Step::new(what, Some(session.into())));
         let done = f(step)?;
         self.save(step)?;
         Ok(done)
@@ -188,7 +215,7 @@ impl Store {
 
     /// The next change in this session belongs to a new step, with this name.
     pub fn next(&self, session: &str, what: &str) {
-        let step = Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None };
+        let step = Step::new(what, Some(session.into()));
         self.now.lock().unwrap_or_else(PoisonError::into_inner).insert(session.into(), step);
     }
 
@@ -256,7 +283,7 @@ impl Store {
     /// Notes the whole state of these folders before a script. `skips` names what is left out: the script must not be able to
     /// change it. Neither may it write into the files of [`Watched::files`] that are not copied, only move, delete or replace them.
     pub fn watch(&self, what: &str, folders: &[PathBuf], skips: impl Fn(&Path) -> bool) -> io::Result<Watched> {
-        let mut step = Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None };
+        let mut step = Step::new(what, self.session.clone());
         let mut skipped = BTreeSet::new();
         let mut look = || -> io::Result<()> {
             let (mut copied, mut left) = (0, folders.to_vec());
@@ -335,12 +362,22 @@ impl Store {
         if files.is_empty() {
             return Ok(back);
         }
-        let mut undone = Step { id: number(), what: format!("Undo: {}", step.what), files: BTreeMap::new(), watched: None };
+        let mut undone = Step::new(&format!("Undo: {}", step.what), step.session.clone());
         // One that can't be kept, such as one that a program has open for itself alone, stays as it is.
         files.retain(|(path, ..)| match self.note(&mut undone, path, false) {
             Ok(()) => true,
             Err(e) => {
                 back.left.push((path.to_path_buf(), e.to_string()));
+                false
+            }
+        });
+        // What is there under another spelling would be replaced. It may be, if it came from this step and goes away now, since that was
+        // noted. Else it is someone's work.
+        let goes: BTreeSet<_> = files.iter().filter(|(_, e, _)| e.before == State::None).map(|(p, ..)| p.to_path_buf()).collect();
+        files.retain(|(path, e, _)| match other_spelling(path).filter(|o| e.before != State::None && !goes.contains(o)) {
+            None => true,
+            Some(other) => {
+                back.left.push((path.to_path_buf(), format!("{} is there now, whose name only differs in upper and lower case.", display(&other))));
                 false
             }
         });
@@ -365,6 +402,10 @@ impl Store {
         }
         for (path, ..) in files.iter().filter(|(_, e, _)| e.before == State::Dir) {
             each(path, std::fs::create_dir_all(path));
+            // The folder still has the other name if something in it stayed.
+            if let Some(other) = other_spelling(path) {
+                each(path, Err(io::Error::other(format!("It is still there as {}.", display(&other)))));
+            }
         }
         for (path, e, _) in &files {
             if let Some((name, copied)) = &e.kept {
@@ -435,7 +476,9 @@ impl Watched {
 
     /// Moves away what is new and what `is_bad` names, with all that is in it. Someone else can have made it, so it is kept in the
     /// folder of the step. Gives where each was and is, and what is still there with the reason.
-    pub fn take(&self, is_bad: impl Fn(&Path) -> bool) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, io::Error)>) {
+    ///
+    /// `until` is when the script was over at the latest, if nobody looked right after it. What was made later is not from it.
+    pub fn take(&self, is_bad: impl Fn(&Path) -> bool, until: Option<SystemTime>) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, io::Error)>) {
         let (mut taken, mut left) = (vec![], vec![]);
         // A folder comes before what is in it.
         for path in self.found().into_iter().collect::<BTreeSet<_>>() {
@@ -443,7 +486,17 @@ impl Watched {
             if is_gone || self.step.files.get(&path).is_some_and(|e| e.before != State::None) || !is_bad(&path) {
                 continue;
             }
-            let place = self.place().join("taken").join(taken.len().to_string());
+            // The script could not move what was left out, so someone else did.
+            if let Some(was) = self.skipped.iter().find(|s| s.file_name() == path.file_name() && !s.exists()) {
+                left.push((path, io::Error::other(format!("it seems to be what was {}, so someone else moved it", display(was)))));
+                continue;
+            }
+            let made = std::fs::symlink_metadata(&path).and_then(|m| m.created()).ok();
+            if until.zip(made).is_some_and(|(until, made)| made > until) {
+                left.push((path, io::Error::other("it was made after the script was over")));
+                continue;
+            }
+            let place = self.place().join(TAKEN).join(taken.len().to_string());
             // It keeps its name, by which others can tell what it is.
             let to = place.join(path.file_name().unwrap_or_default());
             match std::fs::create_dir_all(&place).and_then(|()| take(&path, &to)) {
@@ -489,7 +542,7 @@ impl Watched {
             changed
         });
         if self.step.files.is_empty() {
-            if place.join("taken").exists() {
+            if place.join(TAKEN).exists() {
                 self.store.save(&self.step)?;
             } else {
                 std::fs::remove_dir_all(&place)?;

@@ -198,6 +198,8 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
     assert!(a.conversation(None).is_err() && !a.learns(None));
     let a = a.apart();
+    // The agent may have written there what it learned elsewhere.
+    std::fs::write(home.path().join("agents/assistant/SOUL.md"), "PRIVATE").unwrap();
     model.0.lock().unwrap().clear();
     say(&a, None, "Hi").await;
     {
@@ -213,6 +215,25 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert!(Choices::read(home.path()).unwrap().cleared.contains(&private));
     let other = Choices { url: Some("https://other.example/v1".into()), ..c };
     assert!(other.cleared_before(home.path()).unwrap().is_empty());
+}
+
+/// The program itself, with options that need no model.
+#[test]
+fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {
+    let (home, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (at, dir) = (home.path().join("home"), folder.path().to_str().unwrap());
+    let run = |words: &[&str]| {
+        let done = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant")).args(words).arg("--home").arg(&at).output().unwrap();
+        assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    run(&["report", "--model", "m", "--url", "https://far.example/v1", "--clear", dir]);
+    assert!(run(&["clear"]).contains("far.example may see"));
+    run(&["clear", "other.example", dir]);
+    assert!(!run(&["unclear", "far.example", dir]).contains("far.example"));
+    run(&["report"]);
+    let left = run(&["clear"]);
+    assert!(!left.contains("far.example") && left.contains("other.example"), "{left}");
 }
 
 /// Says what it was told to call.

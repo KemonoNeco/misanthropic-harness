@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const NAME: &str = "Script";
 /// The time that a script gets unless the call names another one, and the most.
@@ -170,6 +170,9 @@ struct Open {
     /// The step in the undo store, and the project that says which files are not for scripts.
     #[serde(default)]
     step: Option<(u64, PathBuf)>,
+    /// When the script is over at the latest.
+    #[serde(default)]
+    until: Option<SystemTime>,
 }
 
 impl Open {
@@ -181,8 +184,8 @@ impl Open {
         std::fs::write(Self::at(own), serde_json::to_vec(self)?)
     }
 
-    /// Takes all rights back. Only once nothing of the script runs any more.
-    fn close(&self, own: &Path) -> io::Result<()> {
+    /// Takes all rights back. Only once nothing of the script runs any more. The list of what is open stays until [`Open::over`].
+    fn close(&self) -> io::Result<()> {
         let container = Container::new(&self.container)?;
         let mut failed = None;
         let mut left: Vec<_> = [Some(self.folder.clone()), self.kept.clone()].into_iter().flatten().collect();
@@ -203,8 +206,12 @@ impl Open {
         // The id counts for nothing without a container that has it, and none gets this name again.
         container.forget();
         Letter::clear(self.letter, &self.folder);
-        std::fs::remove_file(Self::at(own))?;
         failed.map_or(Ok(()), Err)
+    }
+
+    /// Nothing is left to do, also not to look at what the script did.
+    fn over(own: &Path) -> io::Result<()> {
+        std::fs::remove_file(Self::at(own))
     }
 }
 
@@ -225,12 +232,13 @@ fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> 
     if let Ok(text) = std::fs::read(Open::at(own)) {
         match serde_json::from_slice::<Open>(&text) {
             Ok(open) => {
-                let closed = open.close(own);
+                let closed = open.close();
                 if let Some((id, project)) = &open.step {
-                    let text = finish(store, *id, project);
+                    let text = finish(store, *id, project, open.until);
                     let mut file = File::options().create(true).append(true).open(own.join(TOLD))?;
                     io::Write::write_all(&mut file, text.as_bytes())?;
                 }
+                Open::over(own)?;
                 closed?;
             }
             // Cut off while it was written, so nothing was done yet.
@@ -250,7 +258,7 @@ pub fn told(own: &Path) -> Option<String> {
 }
 
 /// Does what comes after a script whose program was cut off.
-fn finish(store: &Store, id: u64, project: &Path) -> String {
+fn finish(store: &Store, id: u64, project: &Path, until: Option<SystemTime>) -> String {
     let watched = match store.cut_off(id) {
         Ok(Some(w)) => w,
         Ok(None) => return String::new(),
@@ -258,20 +266,20 @@ fn finish(store: &Store, id: u64, project: &Path) -> String {
     };
     // The rules of that session are gone, but not what is never for scripts.
     let Ok(settings) = Settings::new(project) else { return format!("A script was cut off in {}, which is gone.\n", display(project)) };
-    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p)))
+    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p), until))
 }
 
 /// Moves away what a script must not make, and notes the rest. Gives what is to be said about that.
-fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool) -> String {
+fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool, until: Option<SystemTime>) -> String {
     let (id, mut text) = (watched.id(), String::new());
     // First, whatever fails later.
-    let (taken, left) = watched.take(stays);
+    let (taken, left) = watched.take(stays, until);
     if !taken.is_empty() {
         let all: Vec<_> = taken.iter().map(|(p, to)| format!("{} (now {})", display(p), display(to))).collect();
-        text += &format!("\n\nThese appeared while it ran and were taken away again, since only the user may allow such files: {}.", all.join(", "));
+        text += &format!("\n\nThese appeared while it ran and were taken away again, since only the user may allow such files: {}. Nothing deletes them there.", all.join(", "));
     }
     for (path, e) in left {
-        text += &format!("\n\n{} appeared while it ran. Only the user may allow such a file, and it is still there: {e}. Tell the user.", display(&path));
+        text += &format!("\n\n{} appeared since it began. Only the user may allow such a file, and it is still there: {e}. Tell the user.", display(&path));
     }
     match watched.done() {
         Ok(Some(step)) => text += &format!("\n\nIt changed {} files. Step {id} for an undo.", step.changed().len()),
@@ -291,11 +299,12 @@ pub fn try_out(folder: &Path, store: &Store) -> io::Result<()> {
     std::fs::create_dir(&test)?;
     let secret = place.0.join("out.txt");
     std::fs::write(&secret, "secret")?;
-    let inside = Inside::new(&own, &test, None, None)?;
+    let inside = Inside::new(&own, &test, None, None, None)?;
     let said = place.0.join("said.txt");
     let line = format!("cmd.exe /d /c echo a> a.txt & type \"{}\"", native(&secret).display());
     let ran = inside.start(&line, &test, &place.0, &said).and_then(|r| r.wait(Duration::from_secs(20)));
-    inside.close()?;
+    let mut inside = inside;
+    inside.end()?;
     ran?;
     let text = std::fs::read_to_string(&said).unwrap_or_default();
     if !test.join("a.txt").exists() || text.contains("secret") {
@@ -330,10 +339,10 @@ struct Inside {
 
 impl Inside {
     /// The rights to the folder itself and what is made in it.
-    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>) -> io::Result<Inside> {
+    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>) -> io::Result<Inside> {
         let letter = Letter::new(folder)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step };
+        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step, until };
         open.save(own)?;
         let container = Container::new(&open.container)?;
         let inside = Inside { own: own.into(), open, container, letter: Some(letter) };
@@ -353,14 +362,20 @@ impl Inside {
         self.container.start(line.as_ref(), &root, &env, &File::open(nothing)?, &out)
     }
 
+    /// What the script did is still to be looked at. If the program ends before that, the next one does it.
     fn close(mut self) -> io::Result<()> {
-        self.end()
+        let Some(letter) = self.letter.take() else { return Ok(()) };
+        drop(letter);
+        self.open.close()
     }
 
+    /// Also for one that did not begin, so that nothing is to be looked at.
     fn end(&mut self) -> io::Result<()> {
         let Some(letter) = self.letter.take() else { return Ok(()) };
         drop(letter);
-        self.open.close(&self.own)
+        let closed = self.open.close();
+        Open::over(&self.own)?;
+        closed
     }
 }
 
@@ -391,7 +406,9 @@ impl Run {
             Some(self.store.watch("A script", std::slice::from_ref(&self.folder), |p| self.stays(p))?)
         };
         let step = watched.as_ref().map(|w| (w.id(), self.settings.project().to_path_buf()));
-        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place), step)?;
+        // It ends with the program, and before that when its time is up. A little more, since that is not looked at all the time.
+        let until = SystemTime::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0) + 60);
+        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place), step, Some(until))?;
         if self.is_draft {
             self.grant_drafts(&inside.container)?;
         }
@@ -430,7 +447,11 @@ impl Run {
                 text += "\n\nThe old state of a large file could not be kept.";
             }
         }
-        text + &watched.map(|w| sum_up(w, |p| self.stays(p))).unwrap_or_default()
+        text += &watched.map(|w| sum_up(w, |p| self.stays(p), None)).unwrap_or_default();
+        if let Err(e) = Open::over(&self.own) {
+            text += &format!("\n\nThe list of what was open could not be removed: {e}. The next script looks at it again.");
+        }
+        text
     }
 
     /// Gives rights to what earlier scripts and the agent left there.
@@ -621,7 +642,7 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         std::fs::write(folder.join("a/b/c.txt"), "c").unwrap();
         let before = rights(&folder);
-        let mut inside = Inside::new(&own, &folder, None, None).unwrap();
+        let mut inside = Inside::new(&own, &folder, None, None, None).unwrap();
         inside.container.grant(&folder.join("a/b/c.txt"), Reach::All).unwrap();
         let root = inside.letter.as_ref().unwrap().root();
         assert!(rights(&folder) != before && root.join("a/b/c.txt").exists());
@@ -633,5 +654,24 @@ mod tests {
         drop(alone(&own, &store, Duration::ZERO, || false).unwrap());
         assert!(!root.exists() && !Open::at(&own).exists());
         assert_eq!(rights(&folder), before);
+    }
+
+    /// The rights are taken back by then, but what the script made was not looked at yet.
+    #[test]
+    fn what_a_script_made_is_also_looked_at_if_the_program_ends_after_the_rights_are_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, folder) = (dir.path().join("own"), dir.path().canonicalize().unwrap().join("work"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&own).unwrap();
+        let store = Store::open(&dir.path().join("undo")).unwrap();
+        let watched = store.watch("A script", std::slice::from_ref(&folder), |_| false).unwrap();
+        let inside = Inside::new(&own, &folder, Some(watched.place()), Some((watched.id(), folder.clone())), None).unwrap();
+        std::fs::create_dir(folder.join(".claude")).unwrap();
+        std::fs::write(folder.join(".claude/settings.json"), "{}").unwrap();
+        inside.close().unwrap();
+        drop(watched);
+        drop(alone(&own, &store, Duration::ZERO, || false).unwrap());
+        assert!(!folder.join(".claude").exists() && !Open::at(&own).exists());
+        assert!(told(&own).unwrap().contains(".claude"));
     }
 }

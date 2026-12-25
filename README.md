@@ -233,7 +233,7 @@ It remembers these options. `--help` shows the others.
   one fails. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows what each model cost and why it was chosen.
 - **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
   [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
-  `--help` the other steps. So far this was only tried with stand-ins for the trainer and the model.
+  `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. So far this was only tried with stand-ins for the trainer and the model.
 - **Each part can be off:** `--off character`, `skills`, `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
 
 The parts are crates of their own, for use in other programs:

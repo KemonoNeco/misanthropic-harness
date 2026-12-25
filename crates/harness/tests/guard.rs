@@ -2492,11 +2492,14 @@ async fn where_the_user_wants_it_files_with_keys_are_refused_and_not_asked_about
     // All of those are there, so what goes through the whole folder comes by them.
     std::fs::create_dir(r.path("clean")).unwrap();
     r.put("clean/deep/a.txt", "a");
-    for command in ["grep -r a .", "grep -rn a", "cp -r . ../x", "cp -a ./ ../x", "find . -type f -exec cat {} +", "tar cf x.tar .", "git grep a", "cd .aws/.. && grep -r a"] {
+    for command in ["grep -r a .", "grep -rn a", "cp -r . ../x", "cp -a ./ ../x", "find . -type f -exec cat {} +", "tar cf x.tar .", "git grep a", "cd .aws/.. && grep -r a",
+        // What is looked for, or where the answer goes, can have the name of a file.
+        "grep -r a 2>notes.txt", "grep -r -e a -e clean", "grep -rniIw a", "grep -r clean"] {
         let e = r.call("Bash", json!({"command": command})).await.unwrap_err();
         assert!(e.message.contains("settings refuse that"), "{command}: {}", e.message);
     }
-    for command in ["grep -r a clean", "cp -r clean ../x", "ls -la", "cd clean && grep -rn a", "grep a notes.txt"] {
+    for command in ["grep -r a clean", "cp -r clean ../x", "ls -la", "cd clean && grep -rn a", "grep a notes.txt",
+        "echo a | grep -A3 a", "ls -a | grep notes", "echo a | xargs echo"] {
         r.call("Bash", json!({"command": command})).await.unwrap_or_else(|e| panic!("{command}: {}", e.message));
     }
     assert_eq!(r.user.count(), 0);

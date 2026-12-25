@@ -31,7 +31,7 @@ use crate::{is_local, Choices, AGENT};
 use futures::future::BoxFuture;
 use misan_harness::layers::clock;
 use misan_harness::model::http::{Api, Http};
-use misan_harness::model::{Message, Model, Reply, Request};
+use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told};
 use misan_harness::store::Store;
 use misan_plugin_growth::learned::Learned;
@@ -48,7 +48,7 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime};
 
 const SETTINGS: &str = "training.json";
@@ -72,6 +72,8 @@ const KEPT: usize = 60;
 const RIGHT: f64 = 0.66;
 const ANSWER_TOKENS: u32 = 4_000;
 const TRIES: u32 = 3;
+/// How long nobody needs to ask the local model again while the training is at work with it.
+const A_WHILE: Duration = Duration::from_secs(360);
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -401,6 +403,8 @@ pub struct Train {
     store: Store,
     log: Log,
     keys: Clean,
+    /// The service of each model that a router can choose.
+    hosted: HashMap<String, String>,
 }
 
 /// Guards the folder and the settings of the training in a conversation, and keeps the user's messages from a model that is in the
@@ -409,8 +413,49 @@ pub struct Train {
 pub struct Watch {
     training: Training,
     settings: PathBuf,
-    /// The assistant itself talks with a model on this computer.
-    is_local: bool,
+    /// Where the model is that the training stops and starts.
+    place: String,
+    /// The assistant itself talks with that one, and with no other.
+    is_main: bool,
+}
+
+/// Where a service is, without the ways to write it.
+fn place_of(url: &str) -> String {
+    let (kind, rest) = url.split_once("://").unwrap_or(("http", url));
+    let place = rest.split(['/', '?', '#']).next().unwrap_or_default().to_lowercase();
+    let place = place.replace("localhost", "127.0.0.1").replace("[::1]", "127.0.0.1");
+    if place.contains(':') { place } else { format!("{place}:{}", if kind.eq_ignore_ascii_case("https") { 443 } else { 80 }) }
+}
+
+/// A model that gets no request while the training is at work with it, whoever asks.
+pub(crate) struct Held {
+    pub model: Arc<dyn Model>,
+    pub url: Option<String>,
+    /// Only there if the user set up the training.
+    pub training: Arc<OnceLock<Watch>>,
+}
+
+impl Model for Held {
+    fn name(&self) -> &str {
+        self.model.name()
+    }
+    fn behind(&self) -> String {
+        self.model.behind()
+    }
+    fn window(&self) -> Option<u64> {
+        self.model.window()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let watch = self.training.get().filter(|w| self.url.as_deref().is_some_and(|u| place_of(u) == w.place));
+        let Some(watch) = watch else { return self.model.reply(r, heard) };
+        Box::pin(async move {
+            if watch.waits().await.0 {
+                // It passes, so that a review is done later. But it takes so long that nobody waits, and a router takes another model at once.
+                return Err(ModelError { retry_after: Some(A_WHILE), ..ModelError::new(ErrorKind::Service, IN_THE_WAY) });
+            }
+            self.model.reply(r, heard).await
+        })
+    }
 }
 
 const IN_THE_WAY: &str = "The local model is in the middle of a round of the training: it is stopped, or runs with something that was not tested \
@@ -418,7 +463,24 @@ const IN_THE_WAY: &str = "The local model is in the middle of a round of the tra
 
 impl Watch {
     pub(crate) fn is_in_the_way(&self) -> bool {
-        self.is_local && self.training.is_at_work().unwrap_or(false)
+        self.is_main && self.training.is_down().unwrap_or(false)
+    }
+
+    /// Whether the model can't be used now. If a program was cut off in the middle of a round, this starts the model again first,
+    /// and says so to the user.
+    async fn waits(&self) -> (bool, Option<String>) {
+        let is_down = || self.training.is_down().unwrap_or(false);
+        if !is_down() {
+            return (false, None);
+        }
+        let news = self.training.after_a_crash().await.unwrap_or_else(Some);
+        (is_down(), news)
+    }
+
+    /// For an assistant that can go on with another model.
+    pub(crate) fn beside_others(mut self) -> Watch {
+        self.is_main = false;
+        self
     }
 }
 
@@ -438,7 +500,13 @@ impl Plugin for Watch {
 impl Hooks for Watch {
     fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async {
-            if self.is_in_the_way() { Then::EndTurn(format!("{IN_THE_WAY} Say it again then.")) } else { Then::GoOn }
+            if !self.is_main {
+                return Then::GoOn;
+            }
+            match self.waits().await {
+                (false, news) => news.map_or(Then::GoOn, Then::Note),
+                (true, news) => Then::EndTurn(format!("{} Say it again then.", news.unwrap_or(IN_THE_WAY.into()))),
+            }
         })
     }
 }
@@ -483,7 +551,7 @@ impl Train {
             keys.add(name, key);
         }
         let store = Store::open(&home.join("sessions")).map_err(|e| e.to_string())?;
-        let t = Train { training, ask, set, home: home.into(), choices: choices.clone(), url, store, log, keys };
+        let t = Train { training, ask, set, home: home.into(), choices: choices.clone(), url, store, log, keys, hosted: crate::routes::hosted(home)? };
         t.forget_deleted()?;
         let news = news.or_else(|| t.watch().is_in_the_way().then(|| IN_THE_WAY.to_string()));
         Ok(Some((t, news)))
@@ -491,7 +559,7 @@ impl Train {
 
     /// What goes along with each conversation.
     pub fn watch(&self) -> Watch {
-        Watch { training: self.training.clone(), settings: self.home.join(SETTINGS), is_local: self.choices.is_local() }
+        Watch { training: self.training.clone(), settings: self.home.join(SETTINGS), place: place_of(&self.url), is_main: self.choices.url.as_deref().is_some_and(|u| place_of(u) == place_of(&self.url)) }
     }
 
     fn pairs_of(&self, id: &str) -> PathBuf {
@@ -526,6 +594,10 @@ impl Train {
         let is_chosen = self.choices.model.as_deref() == Some(model);
         if is_chosen && !self.choices.is_local() {
             return self.choices.service();
+        }
+        // It can have the name of the local one, since the same model may run in both places. Then nothing tells which one it was.
+        if let Some(service) = self.hosted.get(model) {
+            return Some(service.clone());
         }
         if is_chosen || self.set.local.model.as_deref() == Some(model) {
             return None;
@@ -850,11 +922,29 @@ impl User for Terminal {
     }
 }
 
-/// Runs a command for the user at the terminal. An agent has none, so that it can't do this with a command of its own.
+/// Has the user type a word that can't be known before. An agent can start this program with a terminal of its own, but nobody sits at that.
+fn is_user(user: &dyn User) -> bool {
+    use std::hash::{BuildHasher, Hasher};
+    let n = std::hash::RandomState::new().build_hasher().finish();
+    let word: String = (0..5).map(|i| char::from(b'a' + (n >> (8 * i)) as u8 % 26)).collect();
+    user.answer(&format!("Type {word} to go on: ")).is_some_and(|said| said.trim().eq_ignore_ascii_case(&word))
+}
+
+impl Command {
+    /// Whether it changes what the local model learns or runs with. What only takes something away needs no more than the command.
+    fn needs_the_user(&self) -> bool {
+        matches!(self, Command::Round | Command::In(_) | Command::On(_) | Command::Back | Command::Terms { may_train: true, .. })
+    }
+}
+
+/// Runs a command for the user at the terminal.
 pub fn run_in_terminal(home: &Path, choices: &Choices, command: &Command) -> Result<(), String> {
     use std::io::IsTerminal;
     if !io::stdin().is_terminal() {
         return Err("The training is only for the user, at a terminal.".into());
+    }
+    if command.needs_the_user() && !is_user(&Terminal) {
+        return Err("Nothing was done, since that was not the word.".into());
     }
     // The programs that are started must not get the key.
     let key = choices.key_env.as_ref().and_then(|n| std::env::var(n).ok().inspect(|_| std::env::remove_var(n)));
@@ -868,4 +958,37 @@ pub fn run_in_terminal(home: &Path, choices: &Choices, command: &Command) -> Res
         Terminal.tell(&text);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Says(Box<dyn Fn(&str) -> Option<String> + Sync>);
+
+    impl User for Says {
+        fn tell(&self, _: &str) {}
+        fn answer(&self, question: &str) -> Option<String> {
+            (self.0)(question)
+        }
+        fn stops(&self) -> BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    #[test]
+    fn what_changes_the_model_takes_a_word_that_only_a_reader_knows() {
+        assert!(is_user(&Says(Box::new(|q| Some(format!("{}\n", q.split(' ').nth(1).unwrap()))))));
+        assert!(!is_user(&Says(Box::new(|_| Some("yes\n".into())))) && !is_user(&Says(Box::new(|_| None))));
+        let terms = |may_train| Command::Terms { service: "x".into(), may_train, note: "n".into() };
+        assert!([Command::Round, Command::On("1".into()), Command::In("1".into()), Command::Back, terms(true)].iter().all(Command::needs_the_user));
+        assert!(![Command::List, Command::Off, Command::Out("1".into()), Command::Rounds, terms(false)].iter().any(Command::needs_the_user));
+    }
+
+    #[test]
+    fn the_same_place_is_known_by_each_way_to_write_it() {
+        assert_eq!(place_of("http://localhost:8080/v1"), place_of("http://127.0.0.1:8080"));
+        assert_eq!(place_of("http://[::1]/v1"), place_of("HTTP://127.0.0.1:80/"));
+        assert_ne!(place_of("http://127.0.0.1:8080/v1"), place_of("http://127.0.0.1:8081/v1"));
+    }
 }

@@ -582,10 +582,13 @@ async fn a_chosen_model_goes_along_into_another_session_with_what_the_program_pu
     let (_dir, maker) = maker(vec![]);
     let ready = begin(maker.config(None).unwrap(), Some(maker.clone())).await.unwrap();
     let (mut app, _running) = Running::new(ready);
-    app.chosen = Some(Arc::new(Named("large".into(), maker.model.clone())));
+    app.chosen = Some("large".into());
+    app.effort = Some("low".into());
     let next = another(&app, maker.clone(), None).await.unwrap();
     assert_eq!(next.agent.model().name(), "large");
     assert_eq!(*maker.beside.lock().unwrap(), ["user", "large", "user"]);
+    // Made for that session, not taken over from the one before.
+    assert_eq!(*maker.made.lock().unwrap(), [("large".to_string(), Some("low".to_string()))]);
 }
 
 struct Named(String, Arc<Script>);

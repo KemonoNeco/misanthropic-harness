@@ -2,9 +2,10 @@
 
 use crate::effects;
 use crate::env::Env;
+use crate::reads::{is_open, whole_folders};
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -186,7 +187,7 @@ const STARTS: &[&[&str]] = &[
 fn starts_by_itself(path: &Path) -> bool {
     let names: Vec<_> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
     let is = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
-    names.last().is_some_and(|n| n.to_ascii_lowercase().ends_with("profile.ps1")) || STARTS.iter().any(|s| names.windows(s.len()).any(|w| is(w, s)))
+    names.last().map(|n| n.to_ascii_lowercase()).is_some_and(|n| n == "profile.ps1" || n.ends_with("_profile.ps1")) || STARTS.iter().any(|s| names.windows(s.len()).any(|w| is(w, s)))
 }
 
 const SENSITIVE: &[&str] = &[
@@ -348,14 +349,22 @@ impl Settings {
     }
 
     /// Whether a command that reads all that is in a folder would come by a file with keys. Only looked at if those are refused.
-    pub(crate) fn reads_keys_below(&self, command: &str, files: &[String], bases: &[PathBuf]) -> bool {
-        if self.no_keys.is_none() || !reads_folders(command) {
+    pub(crate) fn reads_keys_below(&self, command: &str, bases: &[PathBuf]) -> bool {
+        if self.no_keys.is_none() {
             return false;
         }
-        let named: Vec<_> = bases.iter().flat_map(|b| files.iter().filter_map(|f| self.place(b, f))).map(|(full, _)| clean(&full)).filter(|p| native(p).exists()).collect();
         // Without a name, it starts where it is.
         let own = if bases.len() > 1 { &bases[1..] } else { bases };
-        let mut left: Vec<_> = if named.is_empty() { own.to_vec() } else { named };
+        let mut left = BTreeSet::new();
+        for words in whole_folders(command) {
+            let there = words.iter().flat_map(|w| bases.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0)))).filter(|p| native(p).exists());
+            let there: Vec<_> = there.collect();
+            if there.is_empty() || words.iter().any(|w| is_open(w)) {
+                left.extend(own.iter().cloned());
+            }
+            left.extend(there);
+        }
+        let mut left: Vec<_> = left.into_iter().collect();
         let mut entries = MOST_BELOW;
         while let Some(folder) = left.pop() {
             for e in std::fs::read_dir(native(&folder)).into_iter().flatten().flatten() {
@@ -1042,23 +1051,6 @@ pub(crate) fn recurses(command: &str) -> bool {
 
 /// The most files and folders that are looked through for one command.
 const MOST_BELOW: usize = 50_000;
-
-/// Whether a command is one of those known to read all files of a folder. A program can do so without a sign of it.
-fn reads_folders(command: &str) -> bool {
-    const ALWAYS: &[&str] = &["rg", "ag", "ack", "tar", "zip", "7z", "compress-archive", "robocopy", "rsync", "xargs", "-exec", "-execdir"];
-    const WITH_OPTION: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "cp", "scp", "copy-item", "cpi", "gci", "ls", "dir", "get-childitem", "xcopy", "findstr", "diff"];
-    let words: Vec<_> = command.split(|c: char| c.is_whitespace() || "\"'`;|&(){}".contains(c)).map(str::to_lowercase).collect();
-    let name = |w: &String| w.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe").to_string();
-    let deep = |w: &String| {
-        let short = w.starts_with('-') && !w.starts_with("--") && w.len() < 6 && w.contains(['r', 'a']);
-        short || w.starts_with("--rec") || w.starts_with("-rec") || w == "--archive" || w == "/s" || w == "/e"
-    };
-    let is = |all: &[&str]| words.iter().any(|w| all.contains(&name(w).as_str()));
-    let lists = is(&["gci", "ls", "dir", "get-childitem"]);
-    // To list is not to read. That takes another command behind it.
-    let reads = !lists || is(&["grep", "cp", "cat", "gc", "type", "get-content", "select-string", "sls", "copy-item", "cpi"]);
-    is(ALWAYS) || (is(&["git"]) && is(&["grep"])) || (is(WITH_OPTION) && words.iter().any(deep) && reads)
-}
 
 fn has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])

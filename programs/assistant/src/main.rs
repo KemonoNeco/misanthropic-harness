@@ -139,7 +139,8 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some(which @ ("clear" | "unclear")) => {
             let may = which == "clear";
             from.next();
-            args.what = What::Clear(match (from.next(), from.next()) {
+            let mut word = || from.next_if(|w| !w.starts_with('-'));
+            args.what = What::Clear(match (word(), word()) {
                 (Some(service), Some(folder)) => Some((service, std::path::absolute(folder)?, may)),
                 (None, _) if may => None,
                 _ => return Err(format!("After {} come a service and a folder.", if may { "clear" } else { "unclear" }).into()),
@@ -266,7 +267,7 @@ impl Program for Window {
         if let Some(model) = self.0.pin(Some(name).filter(|n| *n != "auto")) {
             return model;
         }
-        self.1.model(Some(name), self.2.as_deref())
+        self.0.model(name)
     }
     fn beside(&self) -> Arc<dyn Beside> {
         self.0.beside()
@@ -304,7 +305,7 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
     let list = |all: &[PathBuf]| all.iter().map(|p| misan_harness::settings::display(p)).collect::<Vec<_>>().join("\n  ");
     if let Some(own) = own {
         if !agrees(&format!("May {service} see what is in this folder, now and later?\n  {}\n", list(std::slice::from_ref(&own)))) {
-            return Err(format!("Nothing was sent. --clear lets {service} see what is in {}.", list(&[own])).into());
+            return Err(format!("Nothing was sent. This lets {service} see what is in there: misan-assistant clear {service} \"{}\"", list(&[own])).into());
         }
         assistant.clear(&[own])?;
     }
@@ -382,12 +383,20 @@ fn start() -> Result<(), Failure> {
             let clearance = Clearance::open(&home.join("clearance"), std::slice::from_ref(&home))?;
             match which {
                 Some((service, folder, true)) => clearance.allow(service, folder)?,
-                Some((service, folder, false)) if !clearance.take_back(service, folder)? => {
-                    return Err(format!("{} is not cleared for {service} by itself.", folder.display()).into());
+                Some((service, folder, false)) => {
+                    if !clearance.take_back(service, folder)? {
+                        return Err(format!("{} is not cleared for {service} by itself.", folder.display()).into());
+                    }
+                    // Else the next start would clear it again.
+                    if choices.service().as_ref() == Some(service) {
+                        let mut left = choices.clone();
+                        left.cleared = left.cleared_before(&home)?;
+                        left.save(&home)?;
+                    }
                 }
                 _ => {}
             }
-            for (service, folders) in clearance.cleared()? {
+            for (service, folders) in clearance.cleared()?.into_iter().filter(|(_, all)| !all.is_empty()) {
                 println!("{service} may see:");
                 folders.iter().for_each(|f| println!("  {}", misan_harness::settings::display(f)));
             }
@@ -405,8 +414,9 @@ fn start() -> Result<(), Failure> {
         }
         None => None,
     };
-    several.iter().flat_map(|r| r.names()).for_each(|name| std::env::remove_var(name));
+    // Before those of the others are gone, since it can be the same one.
     let model = choices.model(None, key.as_deref())?;
+    several.iter().flat_map(|r| r.names()).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let train = runtime.block_on(Train::open(&home, &choices, key.as_deref()))?;
     if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {

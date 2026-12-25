@@ -1365,7 +1365,7 @@ impl Guard {
                     more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                         || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
                 }
-                || settings.reads_keys_below(&command, &files, &bases);
+                || settings.reads_keys_below(&command, &bases);
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {

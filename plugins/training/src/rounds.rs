@@ -447,7 +447,9 @@ impl Training {
         Ok(a)
     }
 
-    pub(crate) async fn after_a_crash(&self) -> Result<Option<String>, String> {
+    /// Starts the local model as the user left it if a program ended in the middle of a round or a switch. Nothing happens if
+    /// another program is still at it. The text is for the user. [`Training::open`] does it, too.
+    pub async fn after_a_crash(&self) -> Result<Option<String>, String> {
         // If another program is at it, it will finish.
         let Some(_work) = self.0.files.work()? else { return Ok(None) };
         // A round that was never fully written down began nothing.
@@ -537,10 +539,10 @@ impl Training {
         Ok(says)
     }
 
-    /// Whether a round or a switch is at work now, in whatever program, so that the local model is down or runs with something that
-    /// was not tested yet.
-    pub fn is_at_work(&self) -> Result<bool, String> {
-        Ok(self.state()?.model_down && self.0.files.work()?.is_none())
+    /// Whether the local model is stopped or runs with something that was not tested yet, since a round or a switch is at work in
+    /// whatever program, or was cut off.
+    pub fn is_down(&self) -> Result<bool, String> {
+        Ok(self.state()?.model_down)
     }
 
     /// The adapters that the local model runs with. Those of another base model are left out.

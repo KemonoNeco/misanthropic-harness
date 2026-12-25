@@ -58,7 +58,7 @@ impl Plugin for Fence {
             let drafts = self.folder.join("drafts").join(to.session());
             std::fs::create_dir_all(&drafts)?;
             to.settings().folders().add(drafts.clone());
-            to.tool(run::Script::new(self.folder.join("own"), drafts, self.store.clone()));
+            to.tool(run::Script::new(self.folder.join("own"), drafts, self.store.of(to.session())));
         }
         Ok(())
     }

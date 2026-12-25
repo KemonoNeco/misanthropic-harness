@@ -16,6 +16,7 @@
 //! The weakest comes first. `sorts` says how hard a task is; without it, the strongest gets each task that no rule decides.
 //! `dollars` is the price of a million tokens. The model that was chosen with the options still goes over conversations later.
 
+use crate::train::{Held, Watch};
 use crate::Choices;
 use misan_harness::model::Model;
 use misan_plugin_clearance::Session;
@@ -26,7 +27,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 const FILE: &str = "models.json";
@@ -91,6 +92,8 @@ pub struct Routes {
     models: Vec<Tier>,
     sorts: Option<Tier>,
     rules: Vec<Rule>,
+    /// Where each one is, by its name.
+    urls: HashMap<String, Option<String>>,
     pub(crate) keys: Vec<(String, String)>,
 }
 
@@ -133,9 +136,10 @@ impl Routes {
     pub fn read(home: &Path, mut key: impl FnMut(&str) -> Result<String, String>) -> Result<Option<Routes>, String> {
         let Some(file) = file(home)? else { return Ok(None) };
         let mut keys = vec![];
+        let urls = file.models.iter().chain(&file.sorts).map(|e| (e.name.clone(), e.url.clone())).collect();
         let models = file.models.into_iter().map(|e| e.tier(&mut keys, &mut key)).collect::<Result<_, _>>()?;
         let sorts = file.sorts.map(|e| e.tier(&mut keys, &mut key)).transpose()?;
-        Ok(Some(Routes { limit: Money::dollars(file.dollars_a_month), models, sorts, rules: file.rules, keys }))
+        Ok(Some(Routes { limit: Money::dollars(file.dollars_a_month), models, sorts, rules: file.rules, urls, keys }))
     }
 
     /// The variables with keys that it uses.
@@ -147,6 +151,15 @@ impl Routes {
     #[doc(hidden)]
     pub fn with(mut self, of: impl Fn(&str) -> Arc<dyn Model>) -> Routes {
         self.models.iter_mut().chain(&mut self.sorts).for_each(|t| t.model = of(&t.about.name));
+        self
+    }
+
+    /// Keeps requests from the one that the training is at work with.
+    pub(crate) fn held(mut self, training: &Arc<OnceLock<Watch>>) -> Routes {
+        for t in self.models.iter_mut().chain(&mut self.sorts) {
+            let url = self.urls.get(&t.about.name).cloned().flatten();
+            t.model = Arc::new(Held { model: t.model.clone(), url, training: training.clone() });
+        }
         self
     }
 
@@ -190,6 +203,13 @@ impl Routes {
         });
         Router::new(self.models.iter().map(behind).collect(), budget, options)
     }
+}
+
+/// The models that are on no computer of the user's, each with its service.
+pub(crate) fn hosted(home: &Path) -> Result<HashMap<String, String>, String> {
+    let all = file(home)?.into_iter().flat_map(|f| f.models.into_iter().chain(f.sorts));
+    let service = |e: &Entry| Choices { url: e.url.clone(), ..Choices::default() }.service();
+    Ok(all.filter_map(|e| Some((e.model.clone(), service(&e)?))).collect())
 }
 
 fn file(home: &Path) -> Result<Option<File>, String> {
