@@ -1,9 +1,8 @@
-# Writing a plugin
+# Building on the base
 
-A plugin is a crate in `plugins/` that adds a feature to the base harness. The idea follows
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness), where every feature is a plugin that registers
-what it adds. Two things are different here: the core loop and the guard are not plugins, so that nothing can replace
-the proven check, and plugins are compiled in, not loaded while the program runs.
+The base harness works by itself, and its core loop, guard and tools are not plugins. To add a feature without changing the
+base, write a crate that implements the `Plugin` trait. This page calls such a crate a plugin. It is compiled into your
+program, not loaded while that runs, and it can't replace the proven check.
 
 ## Start
 
