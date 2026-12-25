@@ -1,6 +1,6 @@
 //! Skills that the agent wrote from earlier work. The harness checks what they are based on, and counts how they do.
 
-use crate::learned::{is_name, seconds, Learned};
+use crate::learned::{is_name, seconds, Learned, Why};
 use crate::signs::{alike, says_little, words};
 use crate::voice::quoted;
 use crate::{drafts, Here, Mode};
@@ -41,6 +41,13 @@ pub struct Uses {
     /// It did better than its old version in a proof.
     #[serde(default)]
     pub proven: bool,
+}
+
+impl Uses {
+    /// A proof showed that it is better, or it was used since its text last changed and the user never had to correct it.
+    pub fn held_up(&self) -> bool {
+        self.proven || (!self.since.is_empty() && self.since.iter().all(|(_, corrected)| !corrected))
+    }
 }
 
 type All = BTreeMap<String, Uses>;
@@ -178,7 +185,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
         files(here, &a)?;
         return drafts::add(here, true, job, &evidence, others);
     }
-    apply(here, &a, evidence, others)
+    apply(here, &a, evidence, others, None)
 }
 
 /// The texts in the arguments of a call. JSON would write a line break as a letter.
@@ -303,12 +310,13 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
     Ok(files)
 }
 
-/// Makes the change. The evidence was checked before.
-pub fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String, String> {
+/// Makes the change. The evidence was checked before. `draft` is the conversation that it waited since as a draft.
+pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
     let (made, is_new) = {
         let _held = here.learned.hold()?;
         let is_new = !names(&here.learned).contains(&a.name);
-        (here.learned.change_held(files(here, a)?, &here.why(&a.reason, evidence, others), None)?, is_new)
+        let why = Why { draft, ..here.why(&a.reason, evidence, others) };
+        (here.learned.change_held(files(here, a)?, &why, None)?, is_new)
     };
     here.tell(&made, false);
     if a.retire {

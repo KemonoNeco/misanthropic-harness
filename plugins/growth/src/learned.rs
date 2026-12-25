@@ -49,6 +49,9 @@ pub struct Change {
     /// The change that this one took back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
+    /// It waited as a draft, and this is the conversation that the draft came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// Why something is changed.
@@ -60,6 +63,7 @@ pub struct Why {
     pub session: String,
     pub others: bool,
     pub batch: Option<String>,
+    pub draft: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -272,6 +276,7 @@ impl Learned {
                 others: why.others,
                 batch: why.batch.clone(),
                 undoes,
+                draft: why.draft.clone(),
             }
         };
         let (mut unseen, mut made) = (vec![], vec![]);
@@ -282,7 +287,7 @@ impl Learned {
             }
             if let Some(by) = self.unseen(&journal, &file) {
                 let reason = if by == By::User { "Changed outside of the program." } else { "The change before this was cut off." };
-                let why = Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, ..why.clone() };
+                let why = Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, ..why.clone() };
                 unseen.push(entry(&file, now, &why, None));
             }
             made.push(entry(&file, after, why, undoes));
@@ -341,7 +346,7 @@ mod tests {
     use super::*;
 
     fn why(by: By, batch: Option<&str>) -> Why {
-        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into) }
+        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None }
     }
 
     #[test]

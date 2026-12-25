@@ -42,7 +42,7 @@ impl fmt::Display for Why {
             Why::ByOthers(s) => write!(f, "the conversation {s} holds text by others"),
             Why::Key => write!(f, "it holds a key"),
             Why::Permission => write!(f, "it holds a permission or a refusal"),
-            Why::Fact => write!(f, "it holds a fact from the memory"),
+            Why::Fact => write!(f, "it holds a fact that is or was in the memory"),
             Why::NoOrigin => write!(f, "it does not say which conversations it came from"),
             Why::Twice => write!(f, "the same text is there already"),
             Why::Terms(s) => write!(f, "a model of {s} wrote it, and it is not noted that the terms of {s} allow training with it"),

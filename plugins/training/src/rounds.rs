@@ -92,6 +92,14 @@ impl Round {
         self.stop.send_replace(true);
     }
 
+    /// The same for a program that waits for it meanwhile.
+    pub fn stopper(&self) -> impl Fn() + Send + Sync + 'static {
+        let stop = self.stop.clone();
+        move || {
+            stop.send_replace(true);
+        }
+    }
+
     /// Waits until it is over and the local model runs again. An error says what went wrong with either, or which adapter that was
     /// on can't be used any more. What came of the round is in [`Training::about`] also then.
     pub async fn wait(mut self) -> Result<About, String> {
@@ -527,6 +535,12 @@ impl Training {
             }
         }
         Ok(says)
+    }
+
+    /// Whether a round or a switch is at work now, in whatever program, so that the local model is down or runs with something that
+    /// was not tested yet.
+    pub fn is_at_work(&self) -> Result<bool, String> {
+        Ok(self.state()?.model_down && self.0.files.work()?.is_none())
     }
 
     /// The adapters that the local model runs with. Those of another base model are left out.

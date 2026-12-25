@@ -1,6 +1,6 @@
 //! `SelfChange` and `LearnedUndo`: how the agent changes who it is and what it noted, and how that is taken back.
 
-use crate::learned::{is_name, Change, SELF};
+use crate::learned::{is_name, Change, Why, SELF};
 use crate::signs::{alike, changed_words, says_little, units, Figures};
 use crate::{drafts, skills, topics, Here, Mode};
 use misan_harness::guard::Job;
@@ -231,7 +231,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
         files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
     } else {
-        apply(here, &a, evidence, others)
+        apply(here, &a, evidence, others, None)
     };
     // One that failed can be done over.
     if done.is_ok() && a.what == What::Myself {
@@ -241,7 +241,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
 }
 
 /// Makes the change. The evidence was checked before.
-fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String, String> {
+fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
     let _held = here.learned.hold()?;
     let new = match a.what {
         What::Observation => {
@@ -252,7 +252,8 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String
         What::Together => vec![(topics::TOGETHER.into(), Some(topics::with_together(here, &a.text)?))],
         _ => files(here, a)?,
     };
-    let made = here.learned.change_held(new, &here.why(&a.reason, evidence, others), None)?;
+    let why = Why { draft, ..here.why(&a.reason, evidence, others) };
+    let made = here.learned.change_held(new, &why, None)?;
     // Working notes are not news.
     let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations") && c.file != topics::TOGETHER).cloned().collect();
     here.tell(&news, false);
@@ -369,20 +370,26 @@ fn named_topics(here: &Here, names: &[String]) -> Result<String, String> {
     Ok(all.join("\n"))
 }
 
+/// Stands in the evidence between that of a draft and the words with which the user agreed.
+pub const AGREED: &str = " The user agreed: ";
+
 fn accept(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
     let mut agreed = String::new();
     if matches!(here.mode, Mode::Talk) {
-        agreed = format!(" The user agreed: {}", quote(here, job, a)?);
+        agreed = format!("{AGREED}{}", quote(here, job, a)?);
     }
     let d = drafts::get(here, a.draft.unwrap_or(0))?;
     let evidence = d.evidence.clone() + &agreed;
+    // A tidy-up is no conversation. What it goes by are the topics in the evidence, or nothing.
+    let is_from_talk = !d.evidence.is_empty() && topics::sessions_in(&d.evidence).next().is_none();
+    let from = is_from_talk.then(|| d.session.clone());
     let others = d.others || job.heard_others();
     let done = if d.skill {
-        skills::apply(here, &args(skills::NAME, &d.input)?, evidence, others)?
+        skills::apply(here, &args(skills::NAME, &d.input)?, evidence, others, from)?
     } else {
         let mut old: Args = args(NAME, &d.input)?;
         old.topics.clear();
-        apply(here, &old, evidence, others)?
+        apply(here, &old, evidence, others, from)?
     };
     drafts::remove(here, d.id);
     Ok(done)

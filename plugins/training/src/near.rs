@@ -39,6 +39,28 @@ pub(crate) fn words(text: &str) -> Vec<String> {
     all
 }
 
+fn counted(text: &str) -> HashMap<String, usize> {
+    let mut all = HashMap::new();
+    words(text).into_iter().for_each(|w| *all.entry(w).or_default() += 1);
+    all
+}
+
+/// How much two texts have in common by their words, from 0 to 1, whatever the order. For a test that has nothing better to judge by:
+/// it does not see what a text means.
+pub fn alike(a: &str, b: &str) -> f64 {
+    let (a, b) = (counted(a), counted(b));
+    let same: usize = a.iter().map(|(w, n)| *n.min(b.get(w).unwrap_or(&0))).sum();
+    let all = a.values().sum::<usize>() + b.values().sum::<usize>();
+    if all == 0 { 0.0 } else { (same * 2) as f64 / all as f64 }
+}
+
+/// The share of the different words of `known` that are in this text.
+pub fn holds(text: &str, known: &str) -> f64 {
+    let (text, known) = (counted(text), counted(known));
+    let there = known.keys().filter(|w| text.contains_key(*w)).count();
+    if known.is_empty() { 0.0 } else { there as f64 / known.len() as f64 }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Question,
@@ -213,5 +235,12 @@ mod tests {
         let t = Tests::new([&example("请写一首关于大海的诗歌", "x")], &[]);
         assert!(t.is_near(&example("请写一首关于大海的诗歌，谢谢", "x")));
         assert!(!t.is_near(&example("今天天气怎么样呢", "x")));
+    }
+
+    #[test]
+    fn how_alike_two_texts_are_goes_by_their_words() {
+        assert_eq!((alike("The sea, the sky", "the SKY the sea!"), alike("a b", "c"), alike("", "")), (1.0, 0.0, 0.0));
+        assert!(alike("Rain falls on the plain", "Rain falls again on the plain.") > alike("Rain falls on the plain", "It rains."));
+        assert_eq!((holds("It is the river Danube, of course", "the Danube"), holds("the Rhine", "the Danube"), holds("x", "?")), (1.0, 0.5, 0.0));
     }
 }

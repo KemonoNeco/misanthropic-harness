@@ -14,6 +14,7 @@ mod prompts;
 mod review;
 pub mod signs;
 mod skills;
+mod sources;
 mod tidy;
 mod topics;
 mod voice;
@@ -21,6 +22,7 @@ mod voice;
 pub use drafts::{of as drafts, Draft};
 pub use review::{due, review, Done, Failed, Reviews};
 pub use skills::proven;
+pub use sources::{proven_skills, stable_traits, Source};
 pub use tidy::{tidy_due, tidy_up};
 
 use futures::future::BoxFuture;
@@ -177,7 +179,7 @@ pub(crate) struct Here {
 impl Here {
     pub fn why(&self, reason: &str, evidence: String, others: bool) -> Why {
         let (by, session, batch) = (self.mode.by(), self.session.clone(), self.mode.batch());
-        Why { by, reason: reason.trim().into(), evidence, session, others, batch }
+        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None }
     }
 
     /// Tells the user about changes, without the model's help.

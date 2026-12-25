@@ -45,8 +45,12 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub fn is_out(&self, id: &str, content: &str) -> bool {
-        [&self.taken_out, &self.had_fact].iter().any(|m| m.contains_key(id) || m.values().any(|c| c == content))
+    pub fn is_taken_out(&self, id: &str, content: &str) -> bool {
+        self.taken_out.contains_key(id) || self.taken_out.values().any(|c| c == content)
+    }
+
+    pub fn had_fact(&self, id: &str, content: &str) -> bool {
+        self.had_fact.contains_key(id) || self.had_fact.values().any(|c| c == content)
     }
 
     pub fn may_use(&self, service: &str) -> bool {

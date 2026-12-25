@@ -84,7 +84,8 @@ pub(crate) fn collect(from: &Sources, state: &State) -> io::Result<(Collected, V
     for (mut e, trouble) in all {
         let why = match trouble {
             // What the user decided is said first.
-            _ if state.is_out(&e.id, &e.content()) => Some(Why::TakenOut),
+            _ if state.is_taken_out(&e.id, &e.content()) => Some(Why::TakenOut),
+            _ if state.had_fact(&e.id, &e.content()) => Some(Why::Fact),
             Some(why) => Some(why),
             None => c.why_not(&mut e)?,
         };

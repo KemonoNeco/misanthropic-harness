@@ -98,6 +98,7 @@ pub fn earlier_selves(folder: &Path, versions: &[(u64, &str)]) -> Res<()> {
             others: false,
             batch: None,
             undoes: None,
+            draft: None,
         };
         journal += &serde_json::to_string(&change).map_err(at("The journal"))?;
         journal.push('\n');
