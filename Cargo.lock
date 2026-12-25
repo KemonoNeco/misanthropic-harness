@@ -2209,6 +2209,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-training"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-outcomes",
+ "misan-testkit",
+ "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-upkeep"
 version = "0.1.0"
 dependencies = [
