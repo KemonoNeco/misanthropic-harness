@@ -1,0 +1,59 @@
+Cargo.lock
+  s_097e6c62d40087::t_5518985a055b6e 2075
+eval/growth/src/agent.rs
+  s_097e6c62d40087::t_543d3e93a2b737 101
+plugins/growth/src/learned.rs
+  s_097e6c62d40087::t_0a91acf7acd766 52-54,66,279,290,349
+plugins/growth/src/lib.rs
+  s_097e6c62d40087::t_1f48dca2ec4280 17,25,182
+plugins/growth/src/review.rs
+  s_097e6c62d40087::t_277c3572286e31 372
+plugins/growth/src/skills.rs
+  s_097e6c62d40087::t_d2829350c9b153 3,46-52,188,313-314,318-319
+plugins/growth/src/sources.rs
+  s_097e6c62d40087::t_65e7ed57bc7ea6 1-200
+plugins/growth/src/topics.rs
+  s_097e6c62d40087::t_3a4279bef6bdec 43-47
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_2efc647c1ac62a 3,234,244,255-256,373-375,379,383-385,388,392
+plugins/growth/tests/review.rs
+  s_097e6c62d40087::t_cc092a57aa12a8 562-564
+plugins/training/src/collect.rs
+  s_097e6c62d40087::t_71bd9efbe97a1d 87-88
+plugins/training/src/near.rs
+  s_097e6c62d40087::t_c0eb1eb6bf56b9 42-63,239-245
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_5f91aceb3249c5 95-102,540-545
+plugins/training/src/rules.rs
+  s_097e6c62d40087::t_67d513c944a7ba 45
+plugins/training/src/state.rs
+  s_097e6c62d40087::t_c6bb523b5776a4 48-53
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_a6bf854facebfe 23,29
+programs/assistant/src/jobs.rs
+  s_097e6c62d40087::t_135068bca692b6 48-50,83-85
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_997758dcb577b2 7,208-209,288,301-305,381-383,485-489
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_7491ec4f08dcda 4,28-39,80,114-118,332,346-349,362-364,477-482
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_c64dd35eb901cf 1-871
+programs/assistant/tests/train.rs
+  s_097e6c62d40087::t_0902013c1466e2 1-522
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4c18b4861fa61008e889aea3e18bf2a46fe2b2d6",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
