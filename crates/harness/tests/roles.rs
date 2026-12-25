@@ -255,6 +255,50 @@ async fn a_model_reviews_calls_while_another_does_the_work() {
     assert!(seen.contains("do the work") && seen.contains("page.txt") && !seen.contains("INJECTED"), "{seen}");
     let log: String = std::fs::read_dir(&record).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
     assert!(log.lines().any(|l| l.contains("\"reviewer\"") && l.contains("off")), "{log}");
+    let all = decisions(&log);
+    let of = |by: &str| -> Vec<_> { all.iter().filter(|d| d["by"] == by).collect() };
+    let by_reviewer: Vec<_> = of("reviewer").iter().map(|d| (d["input"]["command"].clone(), d["decided"].clone())).collect();
+    let want = [("echo fine", "allowed"), ("echo bad", "blocked"), ("echo odd", "unclear"), ("echo gone", "failed")];
+    assert_eq!(by_reviewer, want.map(|(c, d)| (json!(c), json!(d))), "{log}");
+    assert_eq!(of("reviewer")[1]["said"], "it says so");
+    assert!(of("reviewer")[3]["said"].as_str().unwrap().contains("off"));
+    assert!(of("reviewer").iter().all(|d| d["model"] == local.name() && d["asked"].is_null() && d["took_ms"].is_number()), "{log}");
+    let by_user: Vec<_> = of("user").iter().map(|d| (d["call"].clone(), d["decided"].clone(), d["asked"].clone())).collect();
+    let call = |i: usize| of("reviewer")[i]["call"].clone();
+    let want = [(call(2), json!("allowed"), json!("NoVerdict")), (call(3), json!("blocked"), json!("NoVerdict"))];
+    assert_eq!(by_user, want, "{log}");
+    let sum = misan_harness::record::Summary::read(&record).unwrap();
+    assert_eq!(sum.reviews.values().copied().collect::<Vec<_>>(), [1, 1, 1, 1]);
+}
+
+/// The entries about decisions in a record.
+fn decisions(log: &str) -> Vec<serde_json::Value> {
+    let all = log.lines().map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap());
+    all.filter(|l| l["kind"] == "decision").collect()
+}
+
+/// A call that the reviewer blocked by mistake shows as one that the user allowed later.
+#[tokio::test]
+async fn the_record_shows_when_the_user_allows_what_the_reviewer_blocked() {
+    let p = place(&[]);
+    let bash = |c: &str| calls(&[("Bash", json!({ "command": c }))]);
+    let again = "echo again";
+    let replies = vec![bash(again), bash(again), bash(again), bash(again), bash("echo other"), says("ok")];
+    let does = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    let record = p.dir.path().join("log");
+    let mut c = p.config(does, None);
+    c.review = Some(Review::By(Does::new(|_, _| verdict("block"))));
+    c.record = Recorder::to(&record).unwrap();
+    p.user.will(Answer::Yes);
+    let mut a = session::start(c).await.unwrap();
+    a.say("do the work", &mut |_| {}).await.unwrap();
+    drop(a);
+    let log: String = std::fs::read_dir(&record).unwrap().map(|e| std::fs::read_to_string(e.unwrap().path()).unwrap()).collect();
+    let all = decisions(&log);
+    let short: Vec<_> = all.iter().take(4).map(|d| (d["by"].as_str().unwrap(), d["decided"].as_str().unwrap())).collect();
+    assert_eq!(short, [("reviewer", "blocked"), ("reviewer", "blocked"), ("reviewer", "blocked"), ("user", "allowed")], "{log}");
+    assert!(all[..4].iter().all(|d| d["call"] == all[0]["call"]) && all[4]["call"] != all[0]["call"], "{log}");
+    assert_eq!(all[3]["asked"], "ReviewerStuck");
 }
 
 struct Judges(Arc<Mutex<Option<Arc<dyn Model>>>>);

@@ -102,13 +102,23 @@ fn verdict(answer: &str) -> Option<Verdict> {
 }
 
 impl Reviewer for ModelReviewer {
+    fn model(&self) -> String {
+        self.0.behind()
+    }
+
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let window = self.0.window().map_or(MOST, |w| usize::try_from(w.saturating_sub(OUTPUT as u64)).unwrap_or(MOST));
             let most = MOST.min(window.saturating_mul(crate::compact::BYTES_PER_TOKEN));
-            let messages = [Message::User(text(case, most.saturating_sub(TASK.len()))?)];
+            let Some(text) = text(case, most.saturating_sub(TASK.len())) else {
+                return Some(Verdict::Failed("the call is too long to be judged as a whole".into()));
+            };
+            let messages = [Message::User(text)];
             let request = Request { system: TASK, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
-            let reply = self.0.reply(request, &mut |_: &str| {}).await.ok()?;
+            let reply = match self.0.reply(request, &mut |_: &str| {}).await {
+                Ok(r) => r,
+                Err(e) => return Some(Verdict::Failed(e.to_string())),
+            };
             if reply.stop != Stop::Done { None } else { verdict(&reply.text) }
         })
     }

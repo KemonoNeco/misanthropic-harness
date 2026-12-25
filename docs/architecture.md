@@ -65,7 +65,7 @@ which `crates/harness/tests/layers.rs` checks.
 | `model` | Connections to services, and the message format they translate |
 | `tools` | The tools, one file or folder each |
 | `plugin` | The interface for what is built on the base |
-| `record` | A local log for measuring |
+| `record` | A local log for measuring, with each decision of the reviewer and the user. The same call has the same number, so a call that the reviewer blocked and the user later allowed can be found |
 
 ## What is saved, and what counts after a restart
 

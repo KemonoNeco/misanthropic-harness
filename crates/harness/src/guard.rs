@@ -15,6 +15,7 @@ use crate::secrets::{has_secret, unescaped};
 use crate::model::ToolCall;
 use crate::origin::{self, Foreign};
 use crate::plugin::{self, hooks, Caller, Look as Seen, Say, Who};
+use crate::record::{ms, By, Decided, Entry, Recorder};
 use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
@@ -410,11 +411,18 @@ pub struct Case {
 pub enum Verdict {
     Allow,
     Block(String),
+    /// The reviewer could not judge, with the reason. Counts as no verdict.
+    Failed(String),
 }
 
 pub trait Reviewer: Send + Sync {
     /// `None` when no verdict could be reached. The user is asked then, and if nobody is there, the call does not run.
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>>;
+
+    /// The model that reviews, for the record. Nothing if there is none.
+    fn model(&self) -> String {
+        String::new()
+    }
 }
 
 /// Why a call did not run. `message` is written for the model.
@@ -608,6 +616,8 @@ pub struct Guard {
     reviewer: Option<Arc<dyn Reviewer>>,
     shared: Arc<Shared>,
     plugins: Arc<Say>,
+    /// Where decisions go.
+    pub(crate) record: Arc<Recorder>,
     /// The agent that this guard is for.
     pub(crate) who: Who,
     /// What hooks have to tell the model, until the agent takes it.
@@ -623,6 +633,12 @@ pub struct Guard {
     history: VecDeque<(String, Value)>,
     blocks_in_a_row: u32,
     blocks: u32,
+}
+
+/// Who decided about a call: the reviewer, with the name of its model, or the user, with why they were asked.
+enum Judge {
+    Reviewer(String),
+    User(Why),
 }
 
 const BLOCKS_IN_A_ROW: u32 = 3;
@@ -692,6 +708,7 @@ impl Guard {
             reviewer,
             shared,
             plugins: Arc::default(),
+            record: Arc::new(Recorder::off()),
             who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
             remarks: vec![],
             told: 0,
@@ -1244,7 +1261,16 @@ impl Guard {
             effects: effects.to_vec(),
             says: plan.says.clone(),
         };
-        match reviewer.review(&case).await {
+        let since = Instant::now();
+        let verdict = reviewer.review(&case).await;
+        let decision = match &verdict {
+            Some(Verdict::Allow) => (Decided::Allowed, None),
+            Some(Verdict::Block(why)) => (Decided::Blocked, Some(why.clone())),
+            Some(Verdict::Failed(why)) => (Decided::Failed, Some(why.clone())),
+            None => (Decided::Unclear, None),
+        };
+        self.log(Judge::Reviewer(reviewer.model()), decision, call, number, since);
+        match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
                 self.agreed(number, plan, false);
@@ -1262,7 +1288,7 @@ impl Guard {
                     why.trim().trim_end_matches('.')
                 ))
             }
-            None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
+            Some(Verdict::Failed(_)) | None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
                 asked => asked.map(|()| true),
             },
@@ -1330,7 +1356,15 @@ impl Guard {
         for e in effects {
             self.monitor.record(XFact::Disclosed { action: number, effect: *e });
         }
+        let since = Instant::now();
         let answer = self.approver.ask(&q).await;
+        let decision = match &answer {
+            Answer::Yes => (Decided::Allowed, None),
+            Answer::No => (Decided::Blocked, None),
+            Answer::NoBecause(why) => (Decided::Blocked, Some(why.clone())),
+            Answer::Nobody => (Decided::Nobody, None),
+        };
+        self.log(Judge::User(why), decision, call, number, since);
         match answer {
             Answer::Yes => {
                 self.agreed(number, plan, true);
@@ -1385,6 +1419,19 @@ impl Guard {
                 ))
             }
         }
+    }
+
+    /// Puts a decision into the record, with the reason that was given.
+    fn log(&self, judge: Judge, (decided, said): (Decided, Option<String>), call: &ToolCall, number: u64, since: Instant) {
+        let took_ms = ms(since.elapsed());
+        self.record.write_for(self.who.name.as_ref(), || {
+            let (by, asked, model) = match judge {
+                Judge::Reviewer(model) => (By::Reviewer, None, Some(model).filter(|m| !m.is_empty())),
+                Judge::User(why) => (By::User, Some(format!("{why:?}")), None),
+            };
+            let (name, input, call) = (call.name.clone(), call.input.clone(), format!("{number:016x}"));
+            Entry::Decision { by, decided, name, input, call, asked, said, model, took_ms }
+        });
     }
 
     /// A yes covers one run.
