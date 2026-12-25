@@ -1,0 +1,19 @@
+spec/NEXT_PHASE.md
+  s_097e6c62d40087::t_65dae54dd73733 8,58-69,535-762,791,799
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9ad009f23a8eb3e238ac0dbdec72a76e640f87e5",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": null
+    }
+  }
+}
