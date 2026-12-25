@@ -18,9 +18,12 @@ impl Plugin for Sketches {
         let folder = to.settings().may_grant(&self.0).map_err(io::Error::other)?;
         to.instructions(&format!("Drafts go into {}. Those whose name begins with final are done.", display(&folder)));
         to.settings().folders().add(folder.clone());
+        let drafts = folder.clone();
         let is_final = move |p: &PathBuf| p.starts_with(&folder) && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("final"));
         to.asks(move |look: &Look| match look.access {
             Access::Change(files) if files.real().iter().any(&is_final) => Some("This draft is marked as final.".into()),
+            // It does not say what it changes there.
+            Access::Within(f) if f.real().iter().any(|f| f.starts_with(&drafts) || drafts.starts_with(f)) => Some("Some of these drafts may be final.".into()),
             _ => None,
         });
         Ok(())

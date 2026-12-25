@@ -235,11 +235,18 @@ async fn what_was_learned_there_does_not_reach_a_model_elsewhere_later() {
         (c.store, c.memory) = (Some(store.clone()), Some(w.at("store").join("memory")));
         c
     };
-    let save = calls(&[("MemorySave", json!({"name": "a", "description": SECRET, "content": SECRET, "scope": "all"}))]);
+    let save = calls(&[("MemorySave", json!({"name": "a", "description": SECRET, "text": SECRET, "scope": "user"}))]);
     let local = model("local", vec![w.read(), save]);
     let mut agent = w.start(with(&local), true).await;
     say(&mut agent, "go").await.unwrap();
     let id = store.list(&Default::default()).unwrap()[0].id.clone();
+    drop(agent);
+    // It is really there.
+    let local = model("local", vec![]);
+    let mut agent = w.start(with(&local), true).await;
+    say(&mut agent, "go").await.unwrap();
+    assert!(local.sent().contains(SECRET));
+    let knows = store.list(&Default::default()).unwrap().into_iter().find(|s| s.id != id).unwrap().id;
     drop(agent);
 
     // A new session with memory and history, and the same one again.
@@ -247,11 +254,27 @@ async fn what_was_learned_there_does_not_reach_a_model_elsewhere_later() {
     let e = say(&mut w.start(with(&cloud), true).await, "go").await.unwrap_err();
     assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
     assert_eq!(w.clearance.missing("cloud", &w.at("project"), true).unwrap(), [w.at("private")]);
-    let mut c = with(&cloud);
-    c.resume = Some(id);
-    // Even if it is not said that it gets what was learned.
-    let e = say(&mut w.start(c, false).await, "go").await.unwrap_err();
-    assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+    // Even if it is not said that it gets what was learned. The second did not read there itself.
+    for id in [id, knows] {
+        let mut c = with(&cloud);
+        (c.resume, c.memory) = (Some(id), None);
+        let e = say(&mut w.start(c, false).await, "go").await.unwrap_err();
+        assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+    }
+    // Nor does it look it up there without a question.
+    let look = calls(&[("Grep", json!({"pattern": "PRIVATE", "path": display(&w.at("store")), "output_mode": "content"}))]);
+    let far = model("cloud", vec![look]);
+    say(&mut w.start(w.config(&far), false).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.len() == 1 && asked[0].contains("private") && !far.sent().contains(SECRET), "{asked:?}");
+    // And with what it knows from there, the network asks.
+    let fetch = calls(&[("WebFetch", json!({"url": "https://example.invalid/a", "prompt": "p"}))]);
+    let local = model("local", vec![fetch]);
+    let mut c = with(&local);
+    c.settings = c.settings.allow("WebFetch").unwrap();
+    say(&mut w.start(c, true).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.len() == 1 && asked[0].contains("knows what is in") && asked[0].contains("private"), "{asked:?}");
     // Without all that, the project can be worked on.
     say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
     assert!(!cloud.sent().is_empty() && !cloud.sent().contains(SECRET));
@@ -268,6 +291,38 @@ async fn commands_count_by_the_folders_that_stand_in_them() {
         say(&mut w.start(c, false).await, "go").await.unwrap();
         let asked = w.asked();
         assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn commands_count_in_whatever_way_the_folder_is_written() {
+    let w = World::new();
+    let file = display(&w.at("private/a.txt"));
+    let (drive, rooted) = file.split_at(2);
+    let git = format!("/{}{rooted}", drive[..1].to_lowercase());
+    let private = [
+        ("PowerShell", format!("Get-Content -Path:{file}")),
+        ("PowerShell", format!("Get-Content {rooted}")),
+        ("PowerShell", format!("Get-Content -Path:'{}'", file.replace('/', "\\"))),
+        ("Bash", format!("some-program -d @{file} -x")),
+        ("Bash", format!("some-program -d@{git}")),
+        ("Bash", format!("some-program file:///{file}")),
+        ("Bash", format!("ls {drive}/")),
+        ("Bash", format!("ls {}/", &git[..2])),
+        ("Bash", format!("ls {}", &git[..2])),
+        ("Bash", format!("cat {drive}/*.txt")),
+    ];
+    // These name no folder.
+    let none = [("Bash", "cmd /c ver"), ("Bash", "some-program -n '/start/,/end/p' a.txt"), ("Bash", "some-program --all -x a/b.txt")];
+    let all = private.into_iter().map(|c| (c, 1)).chain(none.map(|(t, c)| ((t, c.to_string()), 0)));
+    for ((tool, command), questions) in all {
+        let cloud = model("cloud", vec![calls(&[(tool, json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow(tool).unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert_eq!(asked.iter().filter(|a| a.contains("May cloud see")).count(), questions, "{command}: {asked:?}");
     }
 }
 

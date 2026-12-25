@@ -21,6 +21,7 @@ use misan_harness::review::Review;
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Settings};
 use misan_harness::tools::Access;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io;
@@ -44,6 +45,16 @@ struct Now {
     /// Questions that were put to the user, each with the folders that it names.
     asked: Vec<(String, Vec<PathBuf>)>,
     state: Option<State>,
+    /// Whether it never got what was learned in others.
+    apart: bool,
+    id: String,
+}
+
+/// What is saved with a session.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    read: BTreeSet<PathBuf>,
+    apart: bool,
 }
 
 impl Clearance {
@@ -57,6 +68,14 @@ impl Clearance {
         let mut all = if learned { self.read()? } else { BTreeSet::new() };
         all.insert(project.canonicalize()?);
         self.not_cleared(service, &all)
+    }
+}
+
+impl Now {
+    fn save(&self) {
+        if let Some(state) = &self.state {
+            state.set(json!(Saved { read: self.read.clone(), apart: self.apart }));
+        }
     }
 }
 
@@ -101,11 +120,22 @@ impl Session {
 
     /// What keeps a request from going to this service.
     fn against(&self, service: &str) -> io::Result<Vec<PathBuf>> {
-        let mut all = self.now().read.clone();
         if self.learned {
-            all.extend(self.clearance.read()?);
+            self.learn()?;
         }
+        let all = self.now().read.clone();
         self.clearance.not_cleared(service, &all)
+    }
+
+    /// Counts all that any session read as read by this one. It stays in the conversation, also if that goes on without memories.
+    fn learn(&self) -> io::Result<()> {
+        let all = self.clearance.read()?;
+        let mut now = self.now();
+        if !all.is_subset(&now.read) {
+            now.read.extend(all);
+            now.save();
+        }
+        Ok(())
     }
 
     /// Notes that the session had to do with these folders. Saved first, so that no cut can lose it.
@@ -113,9 +143,7 @@ impl Session {
         self.clearance.note(folders)?;
         let mut now = self.now();
         now.read.extend(folders.iter().cloned());
-        if let Some(state) = &now.state {
-            state.set(json!(now.read));
-        }
+        now.save();
         Ok(())
     }
 
@@ -126,11 +154,20 @@ impl Session {
             Access::Shell(c) => named(c, look.project),
             _ => vec![],
         };
-        let known = self.now().read.clone();
+        let (known, id) = {
+            let now = self.now();
+            (now.read.clone(), now.id.clone())
+        };
+        // What the harness keeps is from all conversations, apart from the outputs and drafts of this one.
+        let others: Vec<_> = found.iter().filter(|f| !self.learned && self.clearance.is_own(f) && !f.iter().any(|n| n == id.as_str())).cloned().collect();
         // A worktree holds what the project holds.
         found.retain(|f| {
             !f.starts_with(look.project) && !settings.in_project(f) && !known.iter().any(|k| f.starts_with(k)) && !self.clearance.is_own(f)
         });
+        if !others.is_empty() {
+            let all = self.clearance.read().map_or(others, |all| all.into_iter().collect());
+            found.extend(all.into_iter().filter(|f| !known.iter().any(|k| f.starts_with(k))));
+        }
         found.sort();
         found.dedup();
         found
@@ -154,6 +191,9 @@ impl Session {
             }
         }
         if look.leaves {
+            if self.learned && self.learn().is_err() {
+                why.push("This can send something to another computer, and it can't be told what the conversation knows.".into());
+            }
             let mut all = self.now().read.clone();
             all.extend(folders);
             let private = self.clearance.private(&all).unwrap_or(all.into_iter().collect());
@@ -173,31 +213,66 @@ fn folder_of(path: &Path) -> PathBuf {
     if path.is_dir() { path.into() } else { path.parent().unwrap_or(path).into() }
 }
 
+/// Programs whose options look like the drives of Git Bash, such as `/c`.
+const WITH_SLASHES: &[&str] = &[
+    "cmd", "dir", "findstr", "xcopy", "robocopy", "icacls", "attrib", "sort", "where", "reg", "sc", "net", "tasklist", "taskkill", "schtasks",
+    "shutdown", "ipconfig",
+];
+
+/// What in a word of a command could be a path. An option can have one right behind it, such as `-Path:C:/a` or `-d@/a`.
+fn paths_in(word: &str) -> Vec<String> {
+    let plain = word.replace('\\', "/");
+    let plain = plain.strip_prefix("file://").unwrap_or(&plain).trim_start_matches('@');
+    let is_drive = |t: &str| t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && t.get(1..3) == Some(":/");
+    if plain.get(1..).is_some_and(is_drive) && plain.starts_with('/') {
+        return vec![plain[1..].into()];
+    }
+    if !plain.starts_with('-') {
+        return vec![plain.into()];
+    }
+    let drive = (1..plain.len()).find(|i| plain.get(*i..).is_some_and(is_drive));
+    let after = |c| plain.find(c).map(|i| i + 1);
+    let starts: BTreeSet<_> = [after(':'), after('@'), plain.find('/'), plain.find(".."), plain.find('~'), drive].into_iter().flatten().collect();
+    starts.into_iter().map(|i| plain[i..].to_string()).filter(|t| !t.is_empty()).collect()
+}
+
 /// The folders that a command names. Only a guess, since a program can read what does not stand there.
 fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
+    let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
+    let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
+    let has_slashes = words().any(is_slash);
     let mut found = vec![];
-    for word in command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty()) {
-        let plain = word.replace('\\', "/");
+    for plain in words().flat_map(paths_in) {
         let b = plain.as_bytes();
         // Git Bash writes a drive as /c/.
         let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
+        if drive && b.len() == 2 && has_slashes {
+            continue;
+        }
         let path = if cfg!(windows) && drive {
             PathBuf::from(format!("{}:/{}", b[1] as char, plain.get(3..).unwrap_or("")))
+        } else if cfg!(windows) && b.len() > 1 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            // Without a slash, it goes on from where that drive is, which is mostly its root.
+            PathBuf::from(format!("{}:/{}", b[0] as char, plain[2..].trim_start_matches('/')))
         } else if let Some(rest) = plain.strip_prefix('~') {
             home.join(rest.trim_start_matches('/'))
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
             // Most variables with paths lead there.
             home.clone()
-        } else if plain.contains("..") || Path::new(&plain).is_absolute() || plain.starts_with("//") {
+        } else if plain.contains("..") || plain.starts_with('/') {
             project.join(&plain)
         } else {
             continue;
         };
         // What is not there yet can't be read, but the folder that it will be in can.
-        let there = path.ancestors().find_map(|p| p.canonicalize().ok());
-        // Such as an option that looks like a path. The root of a drive says nothing.
-        found.extend(there.map(|p| folder_of(&p)).filter(|p| p.parent().is_some()));
+        let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+        let folder = folder_of(&real);
+        // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
+        let is_meant = there == path || plain.contains(['*', '?', '[']);
+        if folder.parent().is_some() || is_meant {
+            found.push(folder);
+        }
     }
     found
 }
@@ -210,9 +285,19 @@ impl Plugin for Session {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         to.guard(self.clearance.folder());
         let state = to.state();
-        let mut before: Vec<PathBuf> = state.get().and_then(|v: Value| serde_json::from_value(v).ok()).unwrap_or_default();
+        // What can't be read may have known everything.
+        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false }));
+        let apart = saved.as_ref().is_none_or(|s| s.apart);
+        let mut before: Vec<PathBuf> = saved.into_iter().flat_map(|s| s.read).collect();
         before.push(to.settings().project().canonicalize()?);
-        self.now().state = Some(state);
+        {
+            let mut now = self.now();
+            (now.state, now.apart, now.id) = (Some(state), apart && !self.learned, to.session().into());
+        }
+        // What it once knew is still in its messages.
+        if self.learned || !apart {
+            self.learn()?;
+        }
         self.note(&before)?;
         let (session, settings) = (self.clone(), to.settings().clone());
         to.asks(move |look| session.asks(look, &settings));

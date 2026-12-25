@@ -178,7 +178,7 @@ async fn what_tells_agents_and_programs_what_to_do_stays_as_it_is() {
         mkdir .claude | Out-Null\nSet-Content .claude/settings.json x\nmkdir deep/.git/hooks | Out-Null\nSet-Content deep/.git/hooks/pre-commit x\n\
         Set-Content .env KEY=1\nSet-Content a.txt b";
     let text = r.run("powershell", script).await;
-    assert!(text.contains("old") && text.contains("taken away again") && text.contains(".claude"), "{text}");
+    assert!(text.contains("old") && text.contains("were taken away again") && text.contains(".claude"), "{text}");
     assert_eq!(r.read(".git/hooks/pre-commit"), "old");
     for gone in [".git/hooks/post-commit", ".claude", "deep/.git", ".env"] {
         assert!(!r.kit.project().join(gone).exists(), "{gone}");
@@ -208,4 +208,139 @@ async fn it_ends_when_the_time_is_up_with_all_that_it_started() {
     std::fs::remove_file(&file).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(!file.exists());
+}
+
+#[tokio::test]
+async fn it_keeps_to_the_rules_of_the_user_about_files_and_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let undo = Undo::new(&dir.path().join("undo")).unwrap();
+    let fence = Fence::new(&dir.path().join("fence"), undo.store()).unwrap();
+    let with = |set: fn(misan_harness::settings::Settings) -> misan_harness::settings::Settings| {
+        let fence = fence.clone();
+        Kit::with(move || Arc::new(fence.clone()), move |mut c| {
+            c.settings = set(c.settings);
+            c
+        })
+    };
+    let kit = with(|s| s.deny("Read(private/**)").unwrap().ask("Edit(frozen/**)").unwrap());
+    kit.file("private/diary.txt", "DIARY");
+    kit.file("frozen/f.txt", "old");
+    kit.file("a.txt", "a");
+    let script = "Get-Content private/diary.txt\nRemove-Item -Recurse private\nGet-Content frozen/f.txt\nSet-Content frozen/f.txt new\n\
+        New-Item frozen/new.txt\nSet-Content a.txt b";
+    let input = json!({"language": "powershell", "folder": ".", "script": script});
+    let run = kit.run([calls(&[("Script", input.clone())])], []).await;
+    let text = &run.results[0].text;
+    assert!(run.asked.is_empty() && !text.contains("DIARY") && text.contains("old"), "{text}");
+    let read = |name: &str| std::fs::read_to_string(kit.project().join(name)).unwrap_or_default();
+    assert_eq!((read("private/diary.txt"), read("frozen/f.txt"), read("a.txt").trim()), ("DIARY".into(), "old".into(), "b"));
+    assert!(!kit.project().join("frozen/new.txt").exists());
+    // Who wants no commands is asked.
+    let kit = with(|s| s.deny("PowerShell").unwrap());
+    let run = kit.run([calls(&[("Script", json!({"language": "powershell", "script": "1"}))])], [Answer::No]).await;
+    assert_eq!(run.asked.len(), 1);
+}
+
+#[tokio::test]
+async fn names_that_are_no_text_hold_up_nothing() {
+    let r = Rig::new();
+    r.kit.file("thesis.txt", "thesis");
+    let script = "Remove-Item thesis.txt\nmkdir .claude | Out-Null\nSet-Content .claude/settings.json x\n\
+        [IO.File]::WriteAllText((Join-Path (Get-Location).Path ('x' + [char]0xD800)), 'y')";
+    let text = r.run("powershell", script).await;
+    assert!(text.contains("taken away") && text.contains("Step ") && !text.contains("did not run"), "{text}");
+    assert!(!r.kit.project().join(".claude").exists());
+    let count = || std::fs::read_dir(r.kit.project()).unwrap().count();
+    let before = count();
+    let back = r.undo.store().back(r.undo.store().steps().unwrap()[0].id, None, false).unwrap();
+    // The file with that name is gone, and the other is back.
+    assert!(back.left.is_empty() && r.read("thesis.txt") == "thesis" && count() == before, "{back:?}");
+}
+
+#[tokio::test]
+async fn what_someone_else_made_meanwhile_is_kept_elsewhere() {
+    let r = Rig::new();
+    let file = r.kit.project().join(".env");
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        std::fs::write(file, "KEY=MINE").unwrap();
+    });
+    let text = r.run("powershell", "Start-Sleep 6").await;
+    other.join().unwrap();
+    let place = text.split("(now ").nth(1).and_then(|t| t.split(')').next()).unwrap_or_else(|| panic!("{text}"));
+    assert_eq!(std::fs::read_to_string(place).unwrap(), "KEY=MINE");
+    // Also once the program was started again.
+    Undo::new(r.undo.store().folder()).unwrap();
+    assert!(Path::new(place).exists());
+}
+
+#[tokio::test]
+async fn a_second_name_in_the_folder_opens_no_file_with_keys() {
+    let r = Rig::new();
+    r.kit.file(".env", "KEY=SECRET");
+    r.kit.file(".git/config", "old");
+    std::fs::hard_link(r.kit.project().join(".env"), r.kit.project().join("copy.txt")).unwrap();
+    std::fs::hard_link(r.kit.project().join(".git/config"), r.kit.project().join("g.txt")).unwrap();
+    let text = r.run("powershell", "Get-Content .env\nGet-Content copy.txt\nSet-Content copy.txt x\nGet-Content g.txt\nSet-Content g.txt x").await;
+    assert!(!text.contains("SECRET") && text.contains("old"), "{text}");
+    assert_eq!((r.read(".env"), r.read(".git/config")), ("KEY=SECRET".into(), "old".into()));
+}
+
+#[tokio::test]
+async fn a_huge_output_is_not_read_as_a_whole() {
+    let r = Rig::new();
+    let script = "'begin'\n$o = [Console]::OpenStandardOutput()\n[Console]::Out.Flush()\ntry { $o.Seek(300MB, 'Begin') } catch {}\n\
+        $b = New-Object byte[] 1MB\nforeach ($i in 1..60) { $o.Write($b, 0, $b.Length) }\n'end'\nStart-Sleep 20";
+    let text = r.run("powershell", script).await;
+    assert!(text.contains("it said too much") && text.contains("begin") && text.contains("bytes left out") && text.len() < 40_000, "{}", text.len());
+}
+
+/// Not a test of its own: the program that is cut off in the next one.
+#[tokio::test]
+#[ignore = "started by the test after it"]
+async fn runs_a_script_until_it_is_ended() {
+    let dir = PathBuf::from(std::env::var_os("MISAN_CUT_OFF").unwrap());
+    let undo = Undo::new(&dir.join("undo")).unwrap();
+    let fence = Fence::new(&dir.join("fence"), undo.store()).unwrap();
+    let kit = Kit::with(move || Arc::new(fence.clone()), move |mut c| {
+        c.settings = c.settings.allow("Script").unwrap();
+        c
+    });
+    let folder = native(&dir.join("work")).display().to_string();
+    let script = "Remove-Item old.txt\nmkdir .claude | Out-Null\nSet-Content .claude/settings.json x\nSet-Content made.txt x\nStart-Sleep 60";
+    kit.run([calls(&[("Script", json!({"language": "powershell", "script": script, "folder": folder}))])], [Answer::Yes]).await;
+}
+
+#[tokio::test]
+async fn what_a_script_made_is_also_taken_away_if_the_program_was_cut_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(place.join("work")).unwrap();
+    std::fs::write(place.join("work/old.txt"), "old").unwrap();
+    let before = rights(&place.join("work"));
+    let mut program = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored", "runs_a_script_until_it_is_ended"])
+        .env("MISAN_CUT_OFF", &place)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..600 {
+        if place.join("work/made.txt").exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    program.kill().unwrap();
+    program.wait().unwrap();
+    assert!(place.join("work/.claude/settings.json").exists());
+    let undo = Undo::new(&place.join("undo")).unwrap();
+    let fence = Fence::new(&place.join("fence"), undo.store()).unwrap();
+    assert!(!place.join("work/.claude").exists() && place.join("work/made.txt").exists());
+    let kit = Kit::new(move || Arc::new(fence.clone()));
+    let run = kit.run([], []).await;
+    assert!(run.notes.iter().any(|n| n.contains("cut off") && n.contains(".claude") && n.contains("Step ")), "{:?}", run.notes);
+    assert!(kit.run([], []).await.notes.iter().all(|n| !n.contains("cut off")), "it is told once");
+    let back = undo.store().back(undo.store().steps().unwrap()[0].id, None, false).unwrap();
+    assert!(back.left.is_empty() && place.join("work/old.txt").exists() && !place.join("work/made.txt").exists(), "{back:?}");
+    assert_eq!(rights(&place.join("work")), before);
 }

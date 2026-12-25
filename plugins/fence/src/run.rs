@@ -9,8 +9,7 @@ use misan_plugin_undo::{Kept, Store, Watched};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::File;
-use std::io;
-use std::os::windows::fs::FileTypeExt;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -168,6 +167,9 @@ struct Open {
     folder: PathBuf,
     /// Where else files are that got rights.
     kept: Option<PathBuf>,
+    /// The step in the undo store, and the project that says which files are not for scripts.
+    #[serde(default)]
+    step: Option<(u64, PathBuf)>,
 }
 
 impl Open {
@@ -208,7 +210,7 @@ impl Open {
 
 /// Only one script runs at a time, in all programs that use this folder. Else two could change the rights of a file at once, and an
 /// undo of one would hold what the other did.
-fn alone(own: &Path, most: Duration, over: impl Fn() -> bool) -> io::Result<File> {
+fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> io::Result<File> {
     let file = File::options().create(true).truncate(false).write(true).open(own.join("lock"))?;
     let start = Instant::now();
     loop {
@@ -222,7 +224,15 @@ fn alone(own: &Path, most: Duration, over: impl Fn() -> bool) -> io::Result<File
     }
     if let Ok(text) = std::fs::read(Open::at(own)) {
         match serde_json::from_slice::<Open>(&text) {
-            Ok(open) => open.close(own)?,
+            Ok(open) => {
+                let closed = open.close(own);
+                if let Some((id, project)) = &open.step {
+                    let text = finish(store, *id, project);
+                    let mut file = File::options().create(true).append(true).open(own.join(TOLD))?;
+                    io::Write::write_all(&mut file, text.as_bytes())?;
+                }
+                closed?;
+            }
             // Cut off while it was written, so nothing was done yet.
             Err(_) => std::fs::remove_file(Open::at(own))?,
         }
@@ -230,17 +240,58 @@ fn alone(own: &Path, most: Duration, over: impl Fn() -> bool) -> io::Result<File
     Ok(file)
 }
 
+/// What the user has to know about a script that was cut off with its program.
+const TOLD: &str = "told.txt";
+
+/// Tells it once.
+pub fn told(own: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(own.join(TOLD)).ok()?;
+    std::fs::remove_file(own.join(TOLD)).ok().map(|()| text)
+}
+
+/// Does what comes after a script whose program was cut off.
+fn finish(store: &Store, id: u64, project: &Path) -> String {
+    let watched = match store.cut_off(id) {
+        Ok(Some(w)) => w,
+        Ok(None) => return String::new(),
+        Err(e) => return format!("A script was cut off, and what it did is not known: {e}.\n"),
+    };
+    // The rules of that session are gone, but not what is never for scripts.
+    let Ok(settings) = Settings::new(project) else { return format!("A script was cut off in {}, which is gone.\n", display(project)) };
+    format!("A script was cut off when the program ended.{}\n", sum_up(watched, |p| settings.stays_as_it_is(p)))
+}
+
+/// Moves away what a script must not make, and notes the rest. Gives what is to be said about that.
+fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool) -> String {
+    let (id, mut text) = (watched.id(), String::new());
+    // First, whatever fails later.
+    let (taken, left) = watched.take(stays);
+    if !taken.is_empty() {
+        let all: Vec<_> = taken.iter().map(|(p, to)| format!("{} (now {})", display(p), display(to))).collect();
+        text += &format!("\n\nThese appeared while it ran and were taken away again, since only the user may allow such files: {}.", all.join(", "));
+    }
+    for (path, e) in left {
+        text += &format!("\n\n{} appeared while it ran. Only the user may allow such a file, and it is still there: {e}. Tell the user.", display(&path));
+    }
+    match watched.done() {
+        Ok(Some(step)) => text += &format!("\n\nIt changed {} files. Step {id} for an undo.", step.changed().len()),
+        Ok(None) => {}
+        Err(e) => text += &format!("\n\nWhat it changed could not be noted, so there is no undo: {e}."),
+    }
+    text
+}
+
 /// Whether a script can be fenced on this computer.
-pub fn try_out(folder: &Path) -> io::Result<()> {
+pub fn try_out(folder: &Path, store: &Store) -> io::Result<()> {
     let own = folder.join("own");
     std::fs::create_dir_all(&own)?;
-    let Ok(_lock) = alone(&own, Duration::ZERO, || false) else { return Ok(()) };
+    let Ok(_lock) = alone(&own, store, Duration::ZERO, || false) else { return Ok(()) };
     let place = tempfile_in(&own)?;
     let test = place.0.join("in");
     std::fs::create_dir(&test)?;
     let secret = place.0.join("out.txt");
     std::fs::write(&secret, "secret")?;
-    let inside = Inside::new(&own, &test, None)?;
+    let inside = Inside::new(&own, &test, None, None)?;
     let said = place.0.join("said.txt");
     let line = format!("cmd.exe /d /c echo a> a.txt & type \"{}\"", native(&secret).display());
     let ran = inside.start(&line, &test, &place.0, &said).and_then(|r| r.wait(Duration::from_secs(20)));
@@ -279,10 +330,10 @@ struct Inside {
 
 impl Inside {
     /// The rights to the folder itself and what is made in it.
-    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>) -> io::Result<Inside> {
+    fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>) -> io::Result<Inside> {
         let letter = Letter::new(folder)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
-        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept };
+        let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step };
         open.save(own)?;
         let container = Container::new(&open.container)?;
         let inside = Inside { own: own.into(), open, container, letter: Some(letter) };
@@ -331,7 +382,7 @@ impl Run {
     }
 
     fn go(self) -> io::Result<Output> {
-        let _lock = alone(&self.own, WAITS, || self.over())?;
+        let _lock = alone(&self.own, &self.store, WAITS, || self.over())?;
         let python = if self.args.language == Language::Python { Some(python(&self.own)?) } else { None };
         // What is made in the folder for drafts is of no worth to the user.
         let watched = if self.is_draft {
@@ -339,7 +390,8 @@ impl Run {
         } else {
             Some(self.store.watch("A script", std::slice::from_ref(&self.folder), |p| self.stays(p))?)
         };
-        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place))?;
+        let step = watched.as_ref().map(|w| (w.id(), self.settings.project().to_path_buf()));
+        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place), step)?;
         if self.is_draft {
             self.grant_drafts(&inside.container)?;
         }
@@ -348,42 +400,37 @@ impl Run {
         let given = place.0.join("given");
         std::fs::create_dir(&given)?;
         inside.container.grant(&given, Reach::All)?;
-        let (code, said, late) = self.start(&inside, &place.0, &given, python.as_deref())?;
+        let started = self.start(&inside, &place.0, &given, python.as_deref());
         let root = inside.letter.as_ref().map(Letter::root).unwrap_or_default();
-        // First, so that nothing of it changes files after they were looked at.
-        inside.close()?;
-        for (name, mut file) in held {
-            if !name.exists() {
-                io::copy(&mut file, &mut File::create(&name)?)?;
-            }
-        }
-        let changes = watched.map(Watched::done).transpose()?.flatten();
+        // Whatever happened, since its changes are there.
+        let more = self.after(inside, held, watched);
+        let (said, end) = started?;
         let mut text = said.replace(&*root.to_string_lossy(), &format!("{}\\", native(&self.folder).display()));
         text = text.trim_end().into();
         if text.is_empty() {
             text = "It wrote nothing.".into();
         }
-        if let Some(step) = changes {
-            // Files that it could not have been given, had they been there before.
-            let bad: Vec<_> = step.changed().into_iter().filter(|p| self.stays(p)).collect();
-            // None of them was there before, since those were left out.
-            for path in bad.iter().rev() {
-                let kind = std::fs::symlink_metadata(path)?.file_type();
-                let gone = if kind.is_dir() || kind.is_symlink_dir() { std::fs::remove_dir(path) } else { std::fs::remove_file(path) };
-                gone.map_err(|e| io::Error::other(format!("it made {}, which only the user may allow, and that is still there: {e}", display(path))))?;
-            }
-            if !bad.is_empty() {
-                let bad: Vec<_> = bad.iter().map(|p| display(p)).collect();
-                text += &format!("\n\nThese were taken away again, since only the user may allow such files: {}.", bad.join(", "));
-            }
-            text += &format!("\n\nIt changed {} files. Step {} for an undo.", step.changed().len() - bad.len(), step.id);
-        }
-        Ok(match (code, late) {
-            (Some(0), _) => Output::ok(text),
-            (Some(code), _) => Output::error(format!("{text}\n\nIt ended with {code}.")),
-            (None, true) => Output::error(format!("{text}\n\nIt was stopped, since it said too much.")),
-            (None, false) => Output::error(format!("{text}\n\nIt was stopped, since the time was up.")),
+        text += &more;
+        Ok(match end {
+            End::With(0) => Output::ok(text),
+            End::With(code) => Output::error(format!("{text}\n\nIt ended with {code}.")),
+            End::Stopped(why) => Output::error(format!("{text}\n\nIt was stopped, since {why}.")),
         })
+    }
+
+    /// Takes the rights back and looks at what changed. Gives what is to be said about that.
+    fn after(&self, inside: Inside, held: Vec<(PathBuf, File)>, watched: Option<Watched>) -> String {
+        let mut text = String::new();
+        // First, so that nothing of it changes files after they were looked at.
+        if let Err(e) = inside.close() {
+            text += &format!("\n\nAfter it, {e}.");
+        }
+        for (name, mut file) in held {
+            if !name.exists() && File::create(&name).and_then(|mut to| io::copy(&mut file, &mut to)).is_err() {
+                text += "\n\nThe old state of a large file could not be kept.";
+            }
+        }
+        text + &watched.map(|w| sum_up(w, |p| self.stays(p))).unwrap_or_default()
     }
 
     /// Gives rights to what earlier scripts and the agent left there.
@@ -420,8 +467,13 @@ impl Run {
                 Kept::Folder => Reach::All,
                 Kept::Copied | Kept::Linked => {
                     let mut others = names(path)?;
+                    // It would get the same rights under the other name.
+                    if others.iter().any(|n| self.settings.stays_closed(n)) {
+                        continue;
+                    }
+                    let is_ruled = others.iter().any(|n| self.stays(n));
                     others.retain(|n| !n.starts_with(&self.folder));
-                    if others.iter().any(|n| !n.starts_with(self.store.folder())) {
+                    if is_ruled || others.iter().any(|n| !n.starts_with(self.store.folder())) {
                         Reach::Read
                     } else if others.is_empty() {
                         Reach::All
@@ -435,10 +487,10 @@ impl Run {
             };
             container.grant(path, reach).map_err(|e| io::Error::other(format!("{}: {e}", display(path))))?;
         }
-        let mut left: Vec<_> = watched.skipped().iter().filter(|p| !self.settings.holds_credentials(p)).cloned().collect();
+        let mut left: Vec<_> = watched.skipped().iter().filter(|p| !self.settings.stays_closed(p)).cloned().collect();
         while let Some(path) = left.pop() {
             let kind = std::fs::symlink_metadata(&path)?;
-            if kind.is_symlink() || self.settings.holds_credentials(&path) {
+            if kind.is_symlink() || self.settings.stays_closed(&path) || (kind.is_file() && names(&path)?.iter().any(|n| self.settings.stays_closed(n))) {
                 continue;
             }
             container.grant(&path, Reach::Read)?;
@@ -449,8 +501,8 @@ impl Run {
         Ok(held)
     }
 
-    /// Gives the exit code, what it said, and whether that was too much.
-    fn start(&self, inside: &Inside, place: &Path, given: &Path, python: Option<&Path>) -> io::Result<(Option<u32>, String, bool)> {
+    /// Gives what it said, and how it ended. An error means that it did not run.
+    fn start(&self, inside: &Inside, place: &Path, given: &Path, python: Option<&Path>) -> io::Result<(String, End)> {
         let shown = |p: &Path| native(p).display().to_string();
         let (file, text, line) = match self.args.language {
             // Without the mark, PowerShell reads the file in an old code page.
@@ -471,29 +523,47 @@ impl Run {
         let running = inside.start(&line, given, place, &said)?;
         {
             let mut ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
-            if ended.over {
-                return Err(io::Error::other("it was stopped"));
-            }
             ended.stop = Some(running.stop());
+            if ended.over {
+                running.stop().stop();
+            }
         }
         let end = Instant::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0));
-        let (mut code, mut too_much) = (None, false);
-        while code.is_none() && !too_much && Instant::now() < end {
-            code = running.wait(Duration::from_millis(200))?;
-            too_much = std::fs::metadata(&said)?.len() > MOST_SAID;
-        }
+        let how = loop {
+            match running.wait(Duration::from_millis(200)) {
+                Ok(Some(code)) => break End::With(code),
+                Err(e) => break End::Stopped(format!("Windows did not say how it goes on: {e}")),
+                Ok(None) if std::fs::metadata(&said).is_ok_and(|m| m.len() > MOST_SAID) => break End::Stopped("it said too much".into()),
+                Ok(None) if Instant::now() >= end => break End::Stopped("the time was up".into()),
+                Ok(None) => {}
+            }
+        };
         drop(running);
-        Ok((code, shorten(&String::from_utf8_lossy(&std::fs::read(&said)?)), too_much && code.is_none()))
+        Ok((heard(&said).unwrap_or_else(|e| format!("What it said can't be read: {e}.")), how))
     }
 }
 
-/// The beginning and the end of a long text.
-fn shorten(text: &str) -> String {
-    if text.len() <= SHOWN {
-        return text.into();
+enum End {
+    With(u32),
+    Stopped(String),
+}
+
+/// What the script said, or the beginning and the end of it. A script can make the file as large as it likes, so no more is read.
+fn heard(file: &Path) -> io::Result<String> {
+    let mut file = File::open(file)?;
+    let size = file.metadata()?.len();
+    let half = SHOWN as u64 / 2;
+    let mut read = |from: u64, most: u64| -> io::Result<String> {
+        file.seek(io::SeekFrom::Start(from))?;
+        let mut part = vec![];
+        file.by_ref().take(most).read_to_end(&mut part)?;
+        // A character that was cut is left out.
+        Ok(String::from_utf8_lossy(&part).trim_matches('\u{fffd}').into())
+    };
+    if size <= 2 * half {
+        return read(0, 2 * half);
     }
-    let (a, b) = (text.floor_char_boundary(SHOWN / 2), text.ceil_char_boundary(text.len() - SHOWN / 2));
-    format!("{}\n\n[{} bytes left out]\n\n{}", &text[..a], b - a, &text[b..])
+    Ok(format!("{}\n\n[{} bytes left out]\n\n{}", read(0, half)?, size - 2 * half, read(size - half, half)?))
 }
 
 /// The Python of the user, as a copy that every container may read. Theirs lies in a folder that is only for them, and stays as it is.
@@ -551,7 +621,7 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         std::fs::write(folder.join("a/b/c.txt"), "c").unwrap();
         let before = rights(&folder);
-        let mut inside = Inside::new(&own, &folder, None).unwrap();
+        let mut inside = Inside::new(&own, &folder, None, None).unwrap();
         inside.container.grant(&folder.join("a/b/c.txt"), Reach::All).unwrap();
         let root = inside.letter.as_ref().unwrap().root();
         assert!(rights(&folder) != before && root.join("a/b/c.txt").exists());
@@ -559,7 +629,8 @@ mod tests {
         std::mem::forget(inside.letter.take());
         drop(inside);
         assert!(root.exists() && Open::at(&own).exists());
-        drop(alone(&own, Duration::ZERO, || false).unwrap());
+        let store = Store::open(&dir.path().join("undo")).unwrap();
+        drop(alone(&own, &store, Duration::ZERO, || false).unwrap());
         assert!(!root.exists() && !Open::at(&own).exists());
         assert_eq!(rights(&folder), before);
     }

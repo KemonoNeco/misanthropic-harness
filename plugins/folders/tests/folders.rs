@@ -78,6 +78,9 @@ async fn folders_with_keys_of_the_system_and_of_the_harness_are_not_granted() {
     let top = home.ancestors().last().unwrap().to_path_buf();
     let above = home.parent().unwrap().to_path_buf();
     let bad = [keys, dot, guarded.clone(), dir.path().join("rules"), home, above, top, system.clone(), system.join("."), programs, kit.project(), "relative".into()];
+    // Not even looked at: that can send the user's sign-in there, and one of this computer hides where it leads.
+    let shares = [r"\\no-such-host.invalid\share", r"\\localhost\C$\Windows", r"\\?\UNC\localhost\C$\Users", r"\\?\GLOBALROOT\Device\Mup\localhost\C$", r"\\.\C:\"];
+    let bad = bad.into_iter().chain(shares.iter().filter(|_| cfg!(windows)).map(PathBuf::from));
     for folder in bad {
         let run = kit.run([ask(&folder)], [Answer::Yes]).await;
         assert!(run.asked.is_empty() && run.results[0].error, "{}: {:?}", folder.display(), run.results);
@@ -116,4 +119,59 @@ async fn all_grants_can_be_seen_and_taken_back_at_once() {
     shared.add(settings.may_grant(other.path()).unwrap());
     assert!(settings.clone().folders().all().len() == 1, "copies share them");
     assert!(shared.remove(&other.path().canonicalize().unwrap()) && settings.folders().all().is_empty());
+}
+
+/// Guards a folder of its own, and takes back all grants before the second change of a file.
+struct Other(PathBuf, Folders);
+
+impl misan_harness::plugin::Plugin for Other {
+    fn name(&self) -> &str {
+        "other"
+    }
+    fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+        to.guard(&self.0);
+        let folders = self.1.clone();
+        to.rule(move |look| {
+            if look.input["file_path"].as_str().is_some_and(|p| p.ends_with("second.txt")) {
+                let all = folders.all();
+                assert!(all.len() == 1 && folders.take_back(&all[0]) && !folders.take_back(&all[0]));
+            }
+            None
+        });
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn the_program_takes_a_grant_back_while_a_session_runs_and_what_plugins_guard_is_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = |name: &str| {
+        let p = dir.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let (work, guarded, holds) = (place("work"), place("own/of/plugin"), place("own"));
+    // Also if the program gave it, before it was known what is guarded.
+    let folders = Folders::new(vec![guarded.clone(), work.clone()]);
+    let copy = folders.clone();
+    let g = guarded.clone();
+    let kit = Kit::with(move || Arc::new(copy.clone()), move |mut c| {
+        c.plugins.push(Arc::new(Other(g.clone(), folders.clone())));
+        c
+    });
+    let run = kit.run([ask(&guarded), ask(&holds), write(work.join("first.txt")), write(work.join("second.txt"))], [Answer::Yes]).await;
+    assert!(run.results[0].error && run.results[1].error, "{:?}", run.results);
+    assert_eq!(tools(&run), ["Write"]);
+}
+
+#[tokio::test]
+async fn files_that_start_by_themselves_still_ask_in_a_granted_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let documents = dir.path().join("Documents");
+    std::fs::create_dir(&documents).unwrap();
+    let (kit, _) = kit();
+    let files = ["PowerShell/Modules/a/a.psm1", "Elsewhere/Microsoft.PowerShell_profile.ps1", "notes.ps1"].map(|f| write(documents.join(f)));
+    let run = kit.run([ask(&documents)].into_iter().chain(files), [Answer::Yes, Answer::No, Answer::No]).await;
+    assert_eq!(tools(&run), [TOOL, "Write", "Write"]);
+    assert!(documents.join("notes.ps1").exists());
 }

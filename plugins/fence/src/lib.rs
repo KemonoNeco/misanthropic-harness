@@ -23,7 +23,7 @@ pub struct Fence {
 
 impl Fence {
     /// `folder` is for its own files, and should be outside all projects. If a program was cut off while a script ran, the rights that
-    /// the script had are taken back here.
+    /// the script had are taken back here, and so is what it must not make.
     ///
     /// An error means that no script can be fenced here, and says why.
     pub fn new(folder: &Path, store: &Store) -> io::Result<Fence> {
@@ -31,7 +31,7 @@ impl Fence {
         {
             std::fs::create_dir_all(folder)?;
             let fence = Fence { folder: folder.canonicalize()?, store: store.clone() };
-            run::try_out(&fence.folder)?;
+            run::try_out(&fence.folder, store)?;
             Ok(fence)
         }
         #[cfg(not(windows))]
@@ -52,6 +52,9 @@ impl Plugin for Fence {
         to.guard(&self.folder.join("own"));
         #[cfg(windows)]
         {
+            if let Some(text) = run::told(&self.folder.join("own")).filter(|t| !t.is_empty()) {
+                to.notices().send(text);
+            }
             let drafts = self.folder.join("drafts").join(to.session());
             std::fs::create_dir_all(&drafts)?;
             to.settings().folders().add(drafts.clone());

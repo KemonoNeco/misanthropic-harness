@@ -2489,6 +2489,17 @@ async fn where_the_user_wants_it_files_with_keys_are_refused_and_not_asked_about
     r.read("notes.txt").await;
     r.call("Bash", json!({"command": "echo a"})).await.unwrap();
     assert_eq!(r.user.count(), 0);
+    // All of those are there, so what goes through the whole folder comes by them.
+    std::fs::create_dir(r.path("clean")).unwrap();
+    r.put("clean/deep/a.txt", "a");
+    for command in ["grep -r a .", "grep -rn a", "cp -r . ../x", "cp -a ./ ../x", "find . -type f -exec cat {} +", "tar cf x.tar .", "git grep a", "cd .aws/.. && grep -r a"] {
+        let e = r.call("Bash", json!({"command": command})).await.unwrap_err();
+        assert!(e.message.contains("settings refuse that"), "{command}: {}", e.message);
+    }
+    for command in ["grep -r a clean", "cp -r clean ../x", "ls -la", "cd clean && grep -rn a", "grep a notes.txt"] {
+        r.call("Bash", json!({"command": command})).await.unwrap_or_else(|e| panic!("{command}: {}", e.message));
+    }
+    assert_eq!(r.user.count(), 0);
     // One that the user named is asked about again, for tools alone.
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join(".env");

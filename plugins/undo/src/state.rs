@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::Metadata;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// Up to this size, a file is copied. Of a larger one a second name is kept, which costs no room. That only helps if the
@@ -15,7 +15,7 @@ pub const SMALL: u64 = 1_000_000;
 pub enum State {
     None,
     Dir,
-    /// The hash is only there for small files.
+    /// The hash is only there for small files that can be read.
     File { size: u64, modified: u128, hash: Option<u64> },
     /// A link, or something else that can't be kept.
     Other,
@@ -32,16 +32,22 @@ impl State {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::None),
             Err(e) => return Err(e),
         };
+        if !m.is_dir() && !m.is_file() {
+            return Ok(State::Other);
+        }
+        if !is_spelled(path) {
+            return Ok(State::None);
+        }
         if m.is_dir() {
             return Ok(State::Dir);
         }
-        if !m.is_file() {
-            return Ok(State::Other);
-        }
         let hash = if m.len() <= SMALL {
-            let mut h = DefaultHasher::new();
-            std::fs::read(path)?.hash(&mut h);
-            Some(h.finish())
+            // Another program can have it open for itself alone.
+            std::fs::read(path).ok().map(|content| {
+                let mut h = DefaultHasher::new();
+                content.hash(&mut h);
+                h.finish()
+            })
         } else {
             None
         };
@@ -52,9 +58,23 @@ impl State {
     pub fn same(&self, other: &State) -> bool {
         match (self, other) {
             (State::File { size: a, hash: Some(x), .. }, State::File { size: b, hash: Some(y), .. }) => a == b && x == y,
+            (State::File { size: a, modified: x, .. }, State::File { size: b, modified: y, .. }) => a == b && x == y,
             (a, b) => a == b,
         }
     }
+}
+
+/// Whether what is there has this name, letter for letter. Windows also finds `a.JPG` under `a.jpg`, so without this a file
+/// that got the other name would be taken for both, and removed as the new one.
+fn is_spelled(path: &Path) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let text = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").replace('/', "\\");
+    let Ok(real) = path.canonicalize() else { return true };
+    let (real, given) = (text(&real), text(path));
+    // One that differs in more came by a link, which is looked at elsewhere.
+    real == given || real.to_lowercase() != given.to_lowercase()
 }
 
 /// Keeps a file under another name. Says whether it is a copy, and not only a second name.
@@ -68,8 +88,8 @@ pub fn keep(from: &Path, to: &Path, size: u64, only_copies: bool) -> io::Result<
 
 /// Puts what was kept in a place, whatever file is there. It is there as a whole or not at all.
 pub fn put(kept: &Path, copied: bool, state: &State, to: &Path) -> io::Result<()> {
-    let name = to.file_name().unwrap_or_default().to_string_lossy();
-    let new = to.with_file_name(format!(".{name}.undo-{}", std::process::id()));
+    // Short, since the file's own name can be as long as a name may be.
+    let new = to.with_file_name(format!(".undo-{}", std::process::id()));
     let _ = std::fs::remove_file(&new);
     let work = || {
         if copied {
@@ -103,5 +123,74 @@ pub fn remove(path: &Path) -> io::Result<()> {
             std::fs::remove_file(path)
         }
         done => done,
+    }
+}
+
+/// Moves something away, also to another drive. What a link leads to stays.
+pub fn take(from: &Path, to: &Path) -> io::Result<()> {
+    if std::fs::rename(from, to).is_ok() {
+        return Ok(());
+    }
+    let kind = std::fs::symlink_metadata(from)?.file_type();
+    if kind.is_dir() {
+        std::fs::create_dir(to)?;
+        for e in std::fs::read_dir(from)? {
+            let e = e?;
+            take(&e.path(), &to.join(e.file_name()))?;
+        }
+        return std::fs::remove_dir(from);
+    }
+    if kind.is_file() {
+        std::fs::copy(from, to)?;
+    }
+    // A link to a folder is removed like a folder on Windows.
+    remove(from).or_else(|e| if kind.is_symlink() { std::fs::remove_dir(from) } else { Err(e) })
+}
+
+/// A path as text from which it can be made again, whatever is in its name. No path holds the character that marks those that are
+/// no text.
+fn written(path: &Path) -> String {
+    if let Some(text) = path.to_str() {
+        return text.into();
+    }
+    #[cfg(windows)]
+    let units: Vec<u16> = std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).collect();
+    #[cfg(not(windows))]
+    let units: Vec<u16> = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).iter().map(|b| u16::from(*b)).collect();
+    "\0".to_string() + &units.iter().map(|u| format!("{u:04x}")).collect::<String>()
+}
+
+fn read(text: String) -> PathBuf {
+    let Some(units) = text.strip_prefix('\0') else { return text.into() };
+    let units = units.as_bytes().chunks(4).filter_map(|c| u16::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok());
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&units.collect::<Vec<_>>());
+    #[cfg(not(windows))]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStringExt::from_vec(units.map(|u| u as u8).collect());
+    name.into()
+}
+
+pub mod paths {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(all: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(all.iter().map(|p| written(p)))
+    }
+
+    pub fn deserialize<'d, D: serde::Deserializer<'d>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+        Ok(Vec::<String>::deserialize(d)?.into_iter().map(read).collect())
+    }
+}
+
+pub mod by_path {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    pub fn serialize<T: Serialize, S: serde::Serializer>(all: &BTreeMap<PathBuf, T>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(all.iter().map(|(p, v)| (written(p), v)))
+    }
+
+    pub fn deserialize<'d, T: Deserialize<'d>, D: serde::Deserializer<'d>>(d: D) -> Result<BTreeMap<PathBuf, T>, D::Error> {
+        Ok(BTreeMap::<String, T>::deserialize(d)?.into_iter().map(|(p, v)| (read(p), v)).collect())
     }
 }

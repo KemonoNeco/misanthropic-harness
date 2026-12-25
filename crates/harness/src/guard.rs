@@ -1171,6 +1171,11 @@ impl Guard {
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
         let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
+        // Who wants no commands is asked about what is almost one.
+        let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);
+        if matches!(plan.access, Access::Within(_)) && decision == Decision::Unset && no_commands() {
+            decision = Decision::Ask;
+        }
         // The file that a rule for reading closes, if that is what decides.
         let mut closed = None;
         match look.reading {
@@ -1359,7 +1364,8 @@ impl Guard {
                     let more = settings.expand_in(&files, &bases, dots, deep).0;
                     more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                         || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
-                };
+                }
+                || settings.reads_keys_below(&command, &files, &bases);
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {

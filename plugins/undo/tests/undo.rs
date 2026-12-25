@@ -142,3 +142,138 @@ async fn all_that_was_changed_after_one_message_comes_back_when_the_user_says_so
     let run = kit.run([calls(&[("Read", json!({"file_path": display(&file)}))]), calls(&[("Bash", command)])], [Answer::Yes, Answer::Yes]).await;
     assert!(run.asked.is_empty() && run.results.iter().all(|r| r.error && r.text.contains("for the user alone")), "{:?}", run.results);
 }
+
+struct Rig(#[allow(dead_code)] tempfile::TempDir, tempfile::TempDir, PathBuf, Store);
+
+fn rig() -> Rig {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (root, store) = (dir.path().canonicalize().unwrap(), Store::open(kept.path()).unwrap());
+    Rig(dir, kept, root, store)
+}
+
+impl Rig {
+    /// A script that does this. Gives its step.
+    fn script(&self, does: impl FnOnce(&Path)) -> Step {
+        let watched = self.3.watch("A script", std::slice::from_ref(&self.2), never).unwrap();
+        does(&self.2);
+        watched.done().unwrap().unwrap()
+    }
+}
+
+#[test]
+fn a_name_that_only_changed_between_small_and_capital_letters_loses_no_file() {
+    let r = rig();
+    std::fs::create_dir(r.2.join("photos")).unwrap();
+    for name in ["Holiday.JPG", "photos/1.jpg", "photos/2.jpg"] {
+        std::fs::write(r.2.join(name), name).unwrap();
+    }
+    let before = all(&r.2);
+    let step = r.script(|root| {
+        std::fs::rename(root.join("Holiday.JPG"), root.join("holiday.jpg")).unwrap();
+        std::fs::rename(root.join("photos"), root.join("Photos")).unwrap();
+    });
+    let between = all(&r.2);
+    let back = r.3.back(step.id, None, false).unwrap();
+    assert!(back.left.is_empty() && all(&r.2) == before, "{back:?} {:?}", all(&r.2).keys());
+    // And that again.
+    let undone = r.3.steps().unwrap().remove(0);
+    assert!(r.3.back(undone.id, None, false).unwrap().left.is_empty() && all(&r.2) == between, "{:?}", all(&r.2).keys());
+}
+
+#[test]
+fn large_files_that_only_have_a_second_name_do_not_push_out_older_steps() {
+    let r = rig();
+    std::fs::write(r.2.join("small.txt"), "s").unwrap();
+    r.script(|root| std::fs::remove_file(root.join("small.txt")).unwrap());
+    std::fs::File::create(r.2.join("video.mp4")).unwrap().set_len(600_000_000).unwrap();
+    r.script(|root| std::fs::rename(root.join("video.mp4"), root.join("film.mp4")).unwrap());
+    assert_eq!(Store::open(r.1.path()).unwrap().steps().unwrap().len(), 2);
+    // Once it is deleted it takes room. The newest step stays anyway, and the one before, which has the same file.
+    let last = r.script(|root| std::fs::remove_file(root.join("film.mp4")).unwrap());
+    let left = Store::open(r.1.path()).unwrap().steps().unwrap();
+    assert!(left.len() == 2 && left[0].id == last.id && left.iter().all(|s| s.changed()[0].ends_with("film.mp4")), "{left:?}");
+}
+
+#[test]
+fn what_is_written_into_a_large_file_later_does_not_pass_for_its_old_state() {
+    let r = rig();
+    let (a, b) = (r.2.join("data.csv"), r.2.join("sorted.csv"));
+    std::fs::write(&a, vec![b'o'; 1_500_000]).unwrap();
+    let step = r.script(|_| std::fs::rename(&a, &b).unwrap());
+    // By a tool, which has it copied first.
+    let noted = r.3.before("s", std::slice::from_ref(&b)).unwrap();
+    std::fs::write(&b, "EDITED").unwrap();
+    r.3.after("s", &noted).unwrap();
+    assert_eq!(r.3.back(step.id, Some(&a), false).unwrap().done, [a.clone()]);
+    assert_eq!(std::fs::read(&a).unwrap(), vec![b'o'; 1_500_000]);
+    // By a program that nobody knows of.
+    let step = r.script(|_| std::fs::rename(&a, r.2.join("other.csv")).unwrap());
+    std::fs::write(r.2.join("other.csv"), "EDITED").unwrap();
+    let back = r.3.back(step.id, Some(&a), true).unwrap();
+    assert!(back.done.is_empty() && back.left[0].1.contains("old content is gone"), "{back:?}");
+}
+
+#[test]
+fn agents_that_work_at_the_same_time_keep_the_undo_of_each_other() {
+    let r = rig();
+    let (a, b) = (r.2.join("a"), r.2.join("b"));
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let before = all(&r.2);
+    r.3.next("s", "both");
+    let (one, two) = (r.3.before("s", std::slice::from_ref(&a)).unwrap(), r.3.before("s", std::slice::from_ref(&b)).unwrap());
+    std::fs::write(&a, "a2").unwrap();
+    r.3.after("s", &one).unwrap();
+    // The user writes while the second still works.
+    r.3.next("s", "later");
+    std::fs::write(&b, "b2").unwrap();
+    r.3.after("s", &two).unwrap();
+    let step = r.3.steps().unwrap().remove(0);
+    assert_eq!((step.what.as_str(), step.changed().len()), ("both", 2));
+    assert!(r.3.back(step.id, None, false).unwrap().left.is_empty() && all(&r.2) == before);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_file_that_can_not_be_read_or_has_a_long_name_holds_up_nothing() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let r = rig();
+    let long = r.2.join("n".repeat(250));
+    std::fs::write(&long, "long").unwrap();
+    std::fs::write(r.2.join("a"), "a").unwrap();
+    std::fs::write(r.2.join("same"), "same").unwrap();
+    let mut held = vec![];
+    let step = r.script(|root| {
+        std::fs::remove_file(root.join("a")).unwrap();
+        std::fs::remove_file(&long).unwrap();
+        let mut alone = std::fs::OpenOptions::new();
+        alone.read(true).share_mode(0);
+        held.push(alone.open(root.join("same")).unwrap());
+        held.push(alone.write(true).create_new(true).open(root.join("load.part")).unwrap());
+    });
+    assert_eq!(step.changed().len(), 3, "{:?}", step.changed());
+    let back = r.3.back(step.id, None, false).unwrap();
+    // The one that is in use stays until it is not.
+    assert!(back.done.len() == 2 && back.left.len() == 1 && long.exists() && r.2.join("a").exists(), "{back:?}");
+}
+
+#[tokio::test]
+async fn one_file_can_be_put_back_and_one_that_changed_since() {
+    let kept = tempfile::tempdir().unwrap();
+    let undo = Undo::new(kept.path()).unwrap();
+    let copy = undo.clone();
+    let kit = Kit::new(move || Arc::new(copy.clone()));
+    let write = |name: &str| ("Write", json!({"file_path": name, "content": "new"}));
+    kit.run([calls(&[write("a.txt"), write("b.txt")])], []).await;
+    std::fs::write(kit.project().join("a.txt"), "mine").unwrap();
+    let id = undo.store().steps().unwrap()[0].id;
+    let back = |more: serde_json::Value| {
+        let mut input = json!({"step": id});
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        calls(&[("PutBack", input)])
+    };
+    let run = kit.run([back(json!({"file": "a.txt"})), back(json!({"file": "a.txt", "also_changed": true})), back(json!({"file": "c.txt"}))], [Answer::Yes, Answer::Yes]).await;
+    assert!(run.results[0].text.contains("changed since") && run.asked[1].says.as_ref().unwrap().contains("taken away"), "{:?}", run.results);
+    assert!(run.results[2].text.contains("changed no file") && run.asked.len() == 2);
+    assert!(!kit.project().join("a.txt").exists() && kit.project().join("b.txt").exists());
+}

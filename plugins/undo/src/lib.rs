@@ -7,7 +7,7 @@
 mod state;
 mod store;
 
-pub use store::{Back, Kept, Step, Store, Watched};
+pub use store::{Back, Kept, Noted, Step, Store, Watched};
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -17,7 +17,8 @@ use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 const NAME: &str = "PutBack";
 /// The most steps and files that are listed.
@@ -57,7 +58,7 @@ impl Plugin for Undo {
             };
             named.then(|| "the old states of files are for the user alone. PutBack lists them and puts them back".into())
         });
-        to.hooks(Saves { store: self.0.clone(), session: to.session().into() });
+        to.hooks(Saves { store: self.0.clone(), session: to.session().into(), open: Mutex::default() });
         to.main_tool(PutBack { spec: spec(), store: self.0.clone() });
         Ok(())
     }
@@ -66,6 +67,12 @@ impl Plugin for Undo {
 struct Saves {
     store: Store,
     session: String,
+    /// The calls that run, and what was noted before each.
+    open: Mutex<Vec<(String, Noted)>>,
+}
+
+fn key(agent: &Option<std::sync::Arc<str>>, tool: &str, input: &Value) -> String {
+    format!("{agent:?} {tool} {input}")
 }
 
 impl Hooks for Saves {
@@ -79,17 +86,23 @@ impl Hooks for Saves {
         let (store, session, files) = (self.store.clone(), self.session.clone(), paths.real().to_vec());
         Box::pin(async move {
             let done = tokio::task::spawn_blocking(move || store.before(&session, &files)).await;
-            done.map_err(io::Error::other).flatten().map_err(|e| format!("The state before this could not be kept: {e}."))
+            let noted = done.map_err(io::Error::other).flatten().map_err(|e| format!("The state before this could not be kept: {e}."))?;
+            self.open.lock().unwrap_or_else(PoisonError::into_inner).push((key(&call.agent.name, call.tool, call.input), noted));
+            Ok(())
         })
     }
 
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
-        if !call.ran {
-            return Box::pin(async { Then::GoOn });
-        }
+        // Also if it was refused after that.
+        let key = key(&call.agent.name, call.tool, call.input);
+        let noted = {
+            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            open.iter().position(|(k, _)| *k == key).map(|i| open.remove(i).1)
+        };
+        let Some(noted) = noted else { return Box::pin(async { Then::GoOn }) };
         let (store, session) = (self.store.clone(), self.session.clone());
         Box::pin(async move {
-            match tokio::task::spawn_blocking(move || store.after(&session)).await.map_err(io::Error::other).flatten() {
+            match tokio::task::spawn_blocking(move || store.after(&session, &noted)).await.map_err(io::Error::other).flatten() {
                 Ok(()) => Then::GoOn,
                 Err(e) => Then::Note(format!("What was changed could not be noted for an undo: {e}.")),
             }
@@ -106,12 +119,33 @@ struct PutBack {
 #[serde(deny_unknown_fields)]
 struct Args {
     step: Option<u64>,
+    file: Option<String>,
+    #[serde(default)]
+    also_changed: bool,
+}
+
+/// The one file of a step that the user means, by the end of its path.
+fn one(step: &Step, file: &str) -> Result<PathBuf, String> {
+    let plain = |t: &str| t.replace('\\', "/").to_lowercase();
+    let end = plain(file);
+    let is = |p: &&Path| {
+        let p = plain(&display(p));
+        p == end || p.ends_with(&format!("/{}", end.trim_start_matches("./")))
+    };
+    match step.changed().into_iter().filter(is).collect::<Vec<_>>()[..] {
+        [one] => Ok(one.into()),
+        [] => Err(format!("Step {} changed no file {file}.", step.id)),
+        _ => Err(format!("Step {} changed several files {file}. Give the whole path.", step.id)),
+    }
 }
 
 fn spec() -> Spec {
     let schema = json!({
         "type": "object",
-        "properties": {"step": {"type": "integer", "description": "The number of the step to take back. Without it, you get the list"}},
+        "properties": {"step": {"type": "integer", "description": "The number of the step to take back. Without it, you get the list"},
+            "file": {"type": "string", "description": "Only this file of the step. Without it, all of them"},
+            "also_changed": {"type": "boolean", "description": "Also files that were changed since, which lose that change. Only if the user wants it"}
+        },
         "additionalProperties": false
     });
     let text = "Puts files back as they were before you changed them, one step at a time, when the user wants that. A step is all that you \
@@ -133,27 +167,36 @@ impl Tool for PutBack {
     }
 
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        let Some(id) = args::<Args>(NAME, input)?.step else { return Ok(Access::Own.into()) };
+        let a = args::<Args>(NAME, input)?;
+        let Some(id) = a.step else { return Ok(Access::Own.into()) };
         let all = self.store.steps().map_err(|e| format!("The steps can't be read: {e}."))?;
         let step = all.iter().find(|s| s.id == id).ok_or(format!("There is no step {id}. Without a number, you get the list."))?;
-        let says = format!("Put these files back as they were before \"{}\"? Those that changed since stay as they are.\n{}", step.what, list(&step.changed()));
+        let only = a.file.map(|f| one(step, &f)).transpose()?;
+        let files = only.as_ref().map_or_else(|| step.changed(), |p| vec![p.as_path()]);
+        let since = if a.also_changed { "What was changed in them since is taken away, too." } else { "Those that changed since stay as they are." };
+        let says = format!("Put these files back as they were before \"{}\"? {since}\n{}", step.what, list(&files));
         Ok(Plan { always_ask: true, says: Some(says), ..Access::Outside.into() })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (store, input) = (self.store.clone(), job.input().clone());
         blocking(move || {
-            let step = match args::<Args>(NAME, &input) {
-                Ok(a) => a.step,
+            let a = match args::<Args>(NAME, &input) {
+                Ok(a) => a,
                 Err(e) => return Output::error(e),
             };
-            let done = match step {
+            let find = |id, file: &str| {
+                let all = store.steps()?;
+                let step = all.iter().find(|s| s.id == id).ok_or_else(|| io::Error::other("the step is gone"))?;
+                one(step, file).map_err(io::Error::other)
+            };
+            let done = match a.step {
                 None => store.steps().map(|all| {
                     let line = |s: &Step| format!("{}: {} files, after: {}", s.id, s.changed().len(), s.what);
                     let lines: Vec<_> = all.iter().take(SHOWN).map(line).collect();
                     if lines.is_empty() { "Nothing to put back.".into() } else { lines.join("\n") }
                 }),
-                Some(id) => store.back(id, None, false).map(|b| {
+                Some(id) => a.file.map(|f| find(id, &f)).transpose().and_then(|only| store.back(id, only.as_deref(), a.also_changed)).map(|b| {
                     let done: Vec<_> = b.done.iter().map(|p| p.as_path()).collect();
                     let left: String = b.left.iter().take(SHOWN).map(|(p, why)| format!("\nNot {}: {why}", display(p))).collect();
                     format!("Put back: {} files.\n{}{left}", done.len(), list(&done))

@@ -99,7 +99,11 @@ pub enum Access {
     /// Runs a command line.
     Shell(String),
     /// Runs something that is held in these folders by a fence: it can change files there, but reach nothing else, and no
-    /// network. Runs without asking where files may be changed without asking. Only for a tool that makes sure of this.
+    /// network. Runs without asking where files may be changed without asking. Only for a tool that makes sure of this, and that
+    /// asks [`Settings::stays_closed`] and [`Settings::stays_as_it_is`] about each file.
+    ///
+    /// [`Settings::stays_closed`]: crate::settings::Settings::stays_closed
+    /// [`Settings::stays_as_it_is`]: crate::settings::Settings::stays_as_it_is
     Within(Paths),
     /// Fetches from this web address.
     Web(String),

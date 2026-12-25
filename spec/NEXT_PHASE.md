@@ -816,6 +816,8 @@ So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Window
 - As it can't reach anything else, it runs without a question. What it prints counts as text by others.
 - The rights that it needs on disk are written down before they are given, and taken back after each run, or at the next start after a crash.
 - The state before it is saved first (N13), or it does not run.
+- What the user's rules for reading and writing files close or ask about is closed for it, too. Who refuses all commands is asked about each script.
+- What appears in the folder meanwhile and is protected, such as `.claude`, is moved into the folder of the undo, also after a crash. Someone else can have made it, so it is kept.
 - One script runs at a time, in all programs of a home. Rights are given to each file by itself, so no list of rights is worked out anew.
 - A file with a second name elsewhere can only be read, since rights belong to the file and not to the name.
 - Where there is no fence, as on other systems so far, there is no such tool, and the user is told once.
@@ -833,10 +835,10 @@ So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Window
 **Must** (a general hook in the base for more folders than the project, and `plugins/folders`)
 - `RequestFolder` asks the user for a folder, with the reason. It always asks, whatever a rule says. The grant is for this session, or kept if the user
   says so to the program.
-- Never one that holds keys, a system folder, the harness's own, the home folder itself or one above it.
+- Never one that holds keys at its top, one on another computer, a system folder, the harness's own, the home folder itself or one above it.
 - In a granted folder, files can be changed as in the project. Protected ones ask as there.
 - The user can list all grants and take each back at once, also while a task runs.
-- With `Settings::refuse_keys`, files with keys are refused instead of asked about, by each tool and command.
+- With `Settings::refuse_keys`, files with keys are refused instead of asked about, by each tool, and by each command that names one or is known to read whole folders.
 
 | ID | Done when | How |
 |---|---|---|
@@ -853,6 +855,8 @@ What N13 says, with these changes, since a working folder is not a project with 
 - It covers each working folder and fenced scripts, which can move and delete.
 - Small files are copied before a script runs. Of larger ones a second name is kept (a hard link), and the script may move or delete them, but not write
   into them. So all of it can be brought back, without copying gigabytes.
+- Before a tool writes into a file that is only kept by a second name, that becomes a copy.
+- One file or all of a step can be put back. Those that changed since stay, unless the user wants them back too.
 
 | ID | Done when | How |
 |---|---|---|
@@ -869,7 +873,8 @@ What N13 says, with these changes, since a working folder is not a project with 
 - A request to a service that may not see all of it does not go out. The user is asked once, or the work stays with the model on this computer.
 - Private content, which is what no service was cleared for, and the network together always ask.
 - Saved knowledge is not marked piece by piece. If something was learned from a folder that is not cleared, the user clears that too, or
-  the conversation goes without memory, history, character and learned skills.
+  the conversation goes without memory, history, character and learned skills. It then can't look into what the harness keeps, either, and one that
+  once had them counts as having read all.
 
 | ID | Done when | How |
 |---|---|---|

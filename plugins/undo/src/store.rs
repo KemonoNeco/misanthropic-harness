@@ -1,6 +1,6 @@
 //! Where the old states are: a folder for each step, with a list of what was there before and the files themselves.
 
-use crate::state::{keep, put, remove, State};
+use crate::state::{keep, put, remove, take, State, SMALL};
 use misan_harness::settings::display;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +32,19 @@ struct Entry {
 pub struct Step {
     pub id: u64,
     pub what: String,
+    #[serde(with = "crate::state::by_path")]
     files: BTreeMap<PathBuf, Entry>,
+    /// While a script runs: its folders, and what was left out in them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    watched: Option<Folders>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Folders {
+    #[serde(with = "crate::state::paths")]
+    all: Vec<PathBuf>,
+    #[serde(with = "crate::state::paths")]
+    skipped: Vec<PathBuf>,
 }
 
 impl Step {
@@ -41,8 +53,13 @@ impl Step {
         self.files.iter().filter(|(_, e)| !e.after.as_ref().is_some_and(|a| a.same(&e.before))).map(|(p, _)| p.as_path()).collect()
     }
 
+    /// The room that the kept files take. A second name takes none as long as the file is somewhere.
     fn bytes(&self) -> u64 {
-        let size = |e: &Entry| if let (State::File { size, .. }, Some(_)) = (&e.before, &e.kept) { *size } else { 0 };
+        let is_there = |old: &State| self.files.values().any(|e| matches!(e.after, Some(State::File { .. })) && e.after.as_ref().is_some_and(|a| a.same(old)));
+        let size = |e: &Entry| match (&e.before, &e.kept) {
+            (State::File { size, .. }, Some((_, copied))) if *copied || !is_there(&e.before) => *size,
+            _ => 0,
+        };
         self.files.values().map(size).sum()
     }
 }
@@ -53,6 +70,13 @@ pub struct Back {
     pub done: Vec<PathBuf>,
     /// These were changed since, or can't be put back, and are as they were.
     pub left: Vec<(PathBuf, String)>,
+}
+
+/// What was noted before a call, for [`Store::after`].
+#[derive(Debug, Default)]
+pub struct Noted {
+    step: u64,
+    files: Vec<PathBuf>,
 }
 
 /// The folder with all steps.
@@ -88,12 +112,21 @@ impl Store {
     fn tidy(&self) -> io::Result<()> {
         let oldest = number().saturating_sub(Duration::from_secs(DAYS * 24 * 60 * 60).as_millis() as u64);
         let mut room = ROOM;
-        for step in self.steps()? {
+        for (i, step) in self.steps()?.iter().enumerate() {
             let left = room.checked_sub(step.bytes());
-            if step.id < oldest || left.is_none() {
+            // The newest one stays, however large it is.
+            if step.id < oldest || (left.is_none() && i > 0) {
                 std::fs::remove_dir_all(self.place(step.id))?;
+            } else {
+                room = left.unwrap_or(0);
             }
-            room = left.unwrap_or(0);
+        }
+        // Also those that are not listed, such as one that only holds what was taken away.
+        for e in std::fs::read_dir(&self.folder)? {
+            let e = e?;
+            if e.file_name().to_string_lossy().parse().is_ok_and(|id: u64| id < oldest) {
+                std::fs::remove_dir_all(e.path())?;
+            }
         }
         Ok(())
     }
@@ -103,8 +136,8 @@ impl Store {
         let mut all = vec![];
         for e in std::fs::read_dir(&self.folder)? {
             // One without a list was cut off before anything was changed.
-            let Ok(text) = std::fs::read(e?.path().join("step.json")) else { continue };
-            all.extend(serde_json::from_slice::<Step>(&text).ok().filter(|s| !s.changed().is_empty()));
+            let Ok(id) = e?.file_name().to_string_lossy().parse() else { continue };
+            all.extend(self.load(id).ok().filter(|s| !s.changed().is_empty()));
         }
         all.sort_by_key(|s| std::cmp::Reverse(s.id));
         Ok(all)
@@ -112,6 +145,10 @@ impl Store {
 
     fn place(&self, id: u64) -> PathBuf {
         self.folder.join(id.to_string())
+    }
+
+    fn load(&self, id: u64) -> io::Result<Step> {
+        Ok(serde_json::from_slice(&std::fs::read(self.place(id).join("step.json"))?)?)
     }
 
     fn save(&self, step: &Step) -> io::Result<()> {
@@ -143,7 +180,7 @@ impl Store {
     /// Runs with the step that goes on in this session. A new one begins if there is none.
     fn with<T>(&self, session: &str, what: &str, f: impl FnOnce(&mut Step) -> io::Result<T>) -> io::Result<T> {
         let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
-        let step = now.entry(session.into()).or_insert_with(|| Step { id: number(), what: what.into(), files: BTreeMap::new() });
+        let step = now.entry(session.into()).or_insert_with(|| Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None });
         let done = f(step)?;
         self.save(step)?;
         Ok(done)
@@ -151,40 +188,75 @@ impl Store {
 
     /// The next change in this session belongs to a new step, with this name.
     pub fn next(&self, session: &str, what: &str) {
-        let step = Step { id: number(), what: what.into(), files: BTreeMap::new() };
+        let step = Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None };
         self.now.lock().unwrap_or_else(PoisonError::into_inner).insert(session.into(), step);
     }
 
     /// Notes these files before a tool changes them. Tools write into files, so all are copied.
-    pub fn before(&self, session: &str, files: &[PathBuf]) -> io::Result<()> {
+    pub fn before(&self, session: &str, files: &[PathBuf]) -> io::Result<Noted> {
+        files.iter().try_for_each(|f| self.let_go(f))?;
         self.with(session, "", |step| {
+            let mut noted = Noted { step: step.id, files: vec![] };
             for path in files {
                 // Folders that the tool makes along the way.
                 let missing: Vec<_> = path.ancestors().skip(1).take_while(|p| !p.exists()).collect();
-                missing.into_iter().rev().chain([path.as_path()]).try_for_each(|p| self.note(step, p, true))?;
+                missing.into_iter().rev().chain([path.as_path()]).try_for_each(|p| {
+                    noted.files.push(p.into());
+                    self.note(step, p, true)
+                })?;
             }
-            Ok(())
+            Ok(noted)
         })
     }
 
-    /// Notes how the files are after the tool.
-    pub fn after(&self, session: &str) -> io::Result<()> {
-        let is_open = self.now.lock().unwrap_or_else(PoisonError::into_inner).get(session).is_some_and(|s| !s.files.is_empty());
-        if !is_open {
+    /// Notes how these files are after the tool. Others can still be about to change by a call of another agent.
+    pub fn after(&self, session: &str, noted: &Noted) -> io::Result<()> {
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut old;
+        let step = match now.get_mut(session).filter(|s| s.id == noted.step) {
+            Some(s) => s,
+            // The user wrote in the meantime.
+            None => {
+                old = self.load(noted.step)?;
+                &mut old
+            }
+        };
+        for path in &noted.files {
+            if let Some(e) = step.files.get_mut(path) {
+                e.after = State::of(path).ok();
+            }
+        }
+        self.save(step)
+    }
+
+    /// Makes a copy of what was only kept as a second name of this file, since something is about to be written into it.
+    fn let_go(&self, path: &Path) -> io::Result<()> {
+        let now = State::of(path)?;
+        if !matches!(now, State::File { size, .. } if size > SMALL) {
             return Ok(());
         }
-        self.with(session, "", |step| {
-            for (path, e) in step.files.iter_mut().filter(|(_, e)| e.after.is_none()) {
-                e.after = Some(State::of(path)?);
+        let _now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        for mut step in self.steps()? {
+            let place = self.place(step.id);
+            let mut changed = false;
+            for e in step.files.values_mut().filter(|e| e.before == now) {
+                let Some((name, copied @ false)) = &mut e.kept else { continue };
+                let new = place.join(format!("{name}.new"));
+                std::fs::copy(place.join(&*name), &new)?;
+                std::fs::rename(&new, place.join(&*name))?;
+                (*copied, changed) = (true, true);
             }
-            Ok(())
-        })
+            if changed {
+                self.save(&step)?;
+            }
+        }
+        Ok(())
     }
 
     /// Notes the whole state of these folders before a script. `skips` names what is left out: the script must not be able to
     /// change it. Neither may it write into the files of [`Watched::files`] that are not copied, only move, delete or replace them.
     pub fn watch(&self, what: &str, folders: &[PathBuf], skips: impl Fn(&Path) -> bool) -> io::Result<Watched> {
-        let mut step = Step { id: number(), what: what.into(), files: BTreeMap::new() };
+        let mut step = Step { id: number(), what: what.into(), files: BTreeMap::new(), watched: None };
         let mut skipped = BTreeSet::new();
         let mut look = || -> io::Result<()> {
             let (mut copied, mut left) = (0, folders.to_vec());
@@ -213,6 +285,7 @@ impl Store {
             Ok(())
         };
         let done = look();
+        step.watched = Some(Folders { all: folders.to_vec(), skipped: skipped.iter().cloned().collect() });
         if let Err(e) = done.and_then(|()| self.save(&step)) {
             let _ = std::fs::remove_dir_all(self.place(step.id));
             return Err(e);
@@ -220,11 +293,18 @@ impl Store {
         Ok(Watched { store: self.clone(), step, folders: folders.to_vec(), skipped })
     }
 
+    /// What was noted before a script whose program was cut off, if that never came to an end.
+    pub fn cut_off(&self, id: u64) -> io::Result<Option<Watched>> {
+        let step = self.load(id)?;
+        let Some(Folders { all, skipped }) = step.watched.clone() else { return Ok(None) };
+        Ok(Some(Watched { store: self.clone(), step, folders: all, skipped: skipped.into_iter().collect() }))
+    }
+
     /// Puts all files of a step back, or only this one. Files that were changed since stay, unless `force` is set. What is there
     /// now is noted as a step of its own first, so that this can be undone too.
     pub fn back(&self, id: u64, only: Option<&Path>, force: bool) -> io::Result<Back> {
-        let text = std::fs::read(self.place(id).join("step.json")).map_err(|_| io::Error::other(format!("There is no step {id}.")))?;
-        let step: Step = serde_json::from_slice(&text)?;
+        let step = self.load(id).map_err(|_| io::Error::other(format!("There is no step {id}.")))?;
+        let place = self.place(id);
         let mut back = Back::default();
         let mut files = vec![];
         for (path, e) in step.files.iter().filter(|(p, _)| only.is_none_or(|o| o == p.as_path())) {
@@ -232,9 +312,14 @@ impl Store {
             if now.same(&e.before) {
                 continue;
             }
-            let moved = |p: &Path| p.canonicalize().is_ok_and(|real| display(&real) != display(p));
+            // Only another spelling is no other place.
+            let plain = |p: &Path| if cfg!(windows) { display(p).to_lowercase() } else { display(p) };
+            let moved = |p: &Path| p.canonicalize().is_ok_and(|real| plain(&real) != plain(p));
+            let is_spoilt = |(name, copied): &(String, bool)| !copied && !State::of(&place.join(name)).is_ok_and(|k| k.same(&e.before));
             let why = if e.after.is_none() && !force {
-                "The program ended before it was noted how the step left it."
+                "It is not known how the step left it."
+            } else if e.kept.as_ref().is_some_and(is_spoilt) {
+                "It was too large to copy, and something was written into it since, so its old content is gone."
             } else if matches!(e.before, State::Other) || matches!(now, State::Other) {
                 "It is a link, or was one."
             } else if path.ancestors().skip(1).find(|p| p.exists()).is_some_and(moved) {
@@ -250,12 +335,20 @@ impl Store {
         if files.is_empty() {
             return Ok(back);
         }
-        let mut undone = Step { id: number(), what: format!("Undo: {}", step.what), files: BTreeMap::new() };
-        for (path, ..) in &files {
-            self.note(&mut undone, path, false)?;
+        let mut undone = Step { id: number(), what: format!("Undo: {}", step.what), files: BTreeMap::new(), watched: None };
+        // One that can't be kept, such as one that a program has open for itself alone, stays as it is.
+        files.retain(|(path, ..)| match self.note(&mut undone, path, false) {
+            Ok(()) => true,
+            Err(e) => {
+                back.left.push((path.to_path_buf(), e.to_string()));
+                false
+            }
+        });
+        if files.is_empty() {
+            let _ = std::fs::remove_dir_all(self.place(undone.id));
+            return Ok(back);
         }
         self.save(&undone)?;
-        let place = self.place(id);
         let mut failed = BTreeMap::new();
         let mut each = |path: &Path, done: io::Result<()>| {
             if let Err(e) = done {
@@ -335,27 +428,57 @@ impl Watched {
         self.store.place(self.step.id)
     }
 
+    /// The step that this becomes.
+    pub fn id(&self) -> u64 {
+        self.step.id
+    }
+
+    /// Moves away what is new and what `is_bad` names, with all that is in it. Someone else can have made it, so it is kept in the
+    /// folder of the step. Gives where each was and is, and what is still there with the reason.
+    pub fn take(&self, is_bad: impl Fn(&Path) -> bool) -> (Vec<(PathBuf, PathBuf)>, Vec<(PathBuf, io::Error)>) {
+        let (mut taken, mut left) = (vec![], vec![]);
+        // A folder comes before what is in it.
+        for path in self.found().into_iter().collect::<BTreeSet<_>>() {
+            let is_gone = taken.iter().any(|(p, _): &(PathBuf, _)| path.starts_with(p));
+            if is_gone || self.step.files.get(&path).is_some_and(|e| e.before != State::None) || !is_bad(&path) {
+                continue;
+            }
+            let place = self.place().join("taken").join(taken.len().to_string());
+            // It keeps its name, by which others can tell what it is.
+            let to = place.join(path.file_name().unwrap_or_default());
+            match std::fs::create_dir_all(&place).and_then(|()| take(&path, &to)) {
+                Ok(()) => taken.push((path, to)),
+                Err(e) => left.push((path, e)),
+            }
+        }
+        (taken, left)
+    }
+
+    /// All that is in the folders now, apart from what was left out before. What can't be looked at is not known, which holds up
+    /// nothing else.
+    fn found(&self) -> Vec<PathBuf> {
+        let (mut found, mut left) = (vec![], self.folders.clone());
+        while let Some(dir) = left.pop() {
+            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten().filter(|e| !self.skipped.contains(&e.path())) {
+                if e.file_type().is_ok_and(|k| k.is_dir()) {
+                    left.push(e.path());
+                }
+                found.push(e.path());
+            }
+        }
+        found
+    }
+
     /// Notes what the script did, and lets go of all files that are as they were. Gives the step if there was a change. What
     /// was left out before still is, and nothing else.
     pub fn done(mut self) -> io::Result<Option<Step>> {
         let place = self.store.place(self.step.id);
-        let mut left = self.folders.clone();
-        while let Some(dir) = left.pop() {
-            let Ok(all) = std::fs::read_dir(&dir) else { continue };
-            for e in all {
-                let e = e?;
-                let path = e.path();
-                if self.skipped.contains(&path) {
-                    continue;
-                }
-                if e.file_type()?.is_dir() {
-                    left.push(path.clone());
-                }
-                self.step.files.entry(path).or_insert(Entry { before: State::None, kept: None, after: None });
-            }
+        for path in self.found() {
+            self.step.files.entry(path).or_insert(Entry { before: State::None, kept: None, after: None });
         }
+        self.step.watched = None;
         for (path, e) in &mut self.step.files {
-            e.after = Some(State::of(path)?);
+            e.after = State::of(path).ok();
         }
         let mut dropped = vec![];
         self.step.files.retain(|_, e| {
@@ -366,7 +489,11 @@ impl Watched {
             changed
         });
         if self.step.files.is_empty() {
-            std::fs::remove_dir_all(&place)?;
+            if place.join("taken").exists() {
+                self.store.save(&self.step)?;
+            } else {
+                std::fs::remove_dir_all(&place)?;
+            }
             return Ok(None);
         }
         // The list first: a kept file that nothing names is no harm.

@@ -92,7 +92,8 @@ struct Args {
 fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>) -> Result<(Args, PathBuf, Choices), Failure> {
     let mut args = Args::default();
     let mut remembered: Vec<Box<dyn FnOnce(&mut Choices)>> = vec![];
-    let mut unclear = vec![];
+    // In their order. They are about the service that is chosen in the end.
+    let mut clearing: Vec<(PathBuf, Option<PathBuf>)> = vec![];
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -145,14 +146,13 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 // The whole path, since the next start can be in another folder.
                 let v = value()?;
                 let v = std::fs::canonicalize(&v).map_err(|e| format!("{v}: {e}"))?;
-                remembered.push(Box::new(|c| if !c.cleared.contains(&v) { c.cleared.push(v) }));
+                clearing.push((v, None));
             }
             "--unclear" => {
                 // Also if the folder is gone.
                 let v = std::path::absolute(value()?)?;
                 let whole = std::fs::canonicalize(&v).unwrap_or_else(|_| v.clone());
-                unclear.push((whole.clone(), v.clone()));
-                remembered.push(Box::new(move |c| c.cleared.retain(|f| *f != whole && !is_same(f, &v))));
+                clearing.push((whole, Some(v)));
             }
             "--folder" => {
                 let v = value()?;
@@ -193,14 +193,29 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     let mut chosen = if args.help { Choices::default() } else { choices(&home)? };
     let before = chosen.clone();
     remembered.into_iter().for_each(|set| set(&mut chosen));
-    for (whole, given) in &unclear {
+    // What one service may see is not for another.
+    if chosen.service() != before.service() {
+        chosen.cleared = chosen.cleared_before(&home)?;
+    }
+    let had = chosen.cleared.clone();
+    for (whole, given) in &clearing {
+        match given {
+            Some(given) => chosen.cleared.retain(|f| f != whole && !is_same(f, given)),
+            None if chosen.cleared.contains(whole) => {}
+            None => chosen.cleared.push(whole.clone()),
+        }
+    }
+    for (whole, given) in clearing.iter().filter_map(|(w, g)| Some((w, g.as_ref()?))) {
+        if chosen.is_local() {
+            return Err("The model is on this computer, so no service is in use. To take a folder back, use: unclear SERVICE DIR".into());
+        }
         let holds = |f: &&PathBuf| Reviews { folders: Some(vec![f.to_path_buf()]), ..Reviews::default() }.may_see(&whole.to_string_lossy());
         // The folder itself is only there still if it was cleared again after that.
         if let Some(f) = chosen.cleared.iter().filter(|f| *f != whole && !is_same(f, given)).find(holds) {
             let (given, f) = (given.display(), f.display());
             return Err(format!("{given} is cleared as part of {f}. Take that back, and clear the folders in it that you want.").into());
         }
-        if !before.cleared.iter().any(|f| f == whole || is_same(f, given)) {
+        if !had.iter().any(|f| f == whole || is_same(f, given)) {
             return Err(format!("{} is not cleared.", given.display()).into());
         }
     }
@@ -211,11 +226,6 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     // The key of one service is not for another.
     if chosen.url != before.url && !all.iter().any(|a| a == "--key-env") {
         chosen.key_env = None;
-    }
-    // Neither is what one service may see for another.
-    if chosen.service() != before.service() {
-        chosen.cleared.retain(|f| !before.cleared.contains(f) || all.iter().any(|a| std::fs::canonicalize(a).is_ok_and(|a| a == *f)));
-        chosen.cleared.extend(chosen.cleared_before(&home)?);
     }
     Ok((args, home, chosen))
 }
@@ -286,7 +296,7 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
         assistant.clear(&learned)?;
         return Ok(assistant);
     }
-    println!("Then this conversation goes without what it learned in others.");
+    println!("Then this conversation goes without what it learned in others. If it has some of that already, nothing is sent.");
     Ok(assistant.apart())
 }
 
@@ -467,6 +477,31 @@ mod tests {
         assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
         std::fs::remove_dir(&folder).unwrap();
         assert!(given(&["--unclear", name], c).unwrap().2.cleared.is_empty(), "also once it is gone");
+    }
+
+    #[test]
+    fn what_one_service_may_see_stays_with_it_whatever_else_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let (home, name) = (dir.path().join("home"), folder.to_str().unwrap());
+        let start = |more: &[&str]| {
+            let all: Vec<_> = more.iter().chain(&["--home", home.to_str().unwrap()]).map(|a| a.to_string()).collect();
+            let c = read(&all, Choices::read).map(|(_, _, c)| c).map_err(|e| e.to_string())?;
+            c.save(&home).unwrap();
+            Ok::<_, String>(c.cleared.len())
+        };
+        let other = "https://other.example/v1";
+        assert_eq!(start(&["--clear", name]), Ok(1));
+        // Naming the folder for something else is no yes.
+        assert_eq!(start(&["--url", other, "--folder", name]), Ok(0));
+        assert_eq!(start(&["--clear", name]), Ok(1));
+        // It is taken back from the service that is chosen, wherever that stands.
+        assert_eq!(start(&["--unclear", name, "--claude"]), Ok(0));
+        assert_eq!(start(&["--url", other]), Ok(1));
+        assert_eq!(start(&["--claude"]), Ok(0));
+        // A model here belongs to no service, so it says how to do it.
+        assert!(start(&["--url", "http://localhost:1/v1", "--unclear", name]).unwrap_err().contains("unclear SERVICE DIR"));
     }
 
     #[test]

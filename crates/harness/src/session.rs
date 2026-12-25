@@ -501,6 +501,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
         settings = Arc::new(guarded);
+        settings.folders().never(&plugins.guarded);
     }
 
     // What every agent of the session can use.

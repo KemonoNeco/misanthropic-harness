@@ -119,12 +119,16 @@ pub struct Settings {
 /// Folders besides the project in which files may be changed as in the project. The user grants them, never an agent. Copies
 /// share them, so what is added or taken back counts for all agents of a session at once.
 #[derive(Clone, Default, Debug)]
-pub struct Granted(Arc<RwLock<Vec<PathBuf>>>);
+pub struct Granted {
+    folders: Arc<RwLock<Vec<PathBuf>>>,
+    /// What plugins guard. Known only once all are there, while some look at the settings before.
+    never: Arc<RwLock<Vec<PathBuf>>>,
+}
 
 impl Granted {
     /// Take the folder from [`Settings::may_grant`].
     pub fn add(&self, folder: PathBuf) {
-        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.folders.write().unwrap_or_else(PoisonError::into_inner);
         if !all.contains(&folder) {
             all.push(folder);
         }
@@ -132,18 +136,30 @@ impl Granted {
 
     /// Whether it was one of them.
     pub fn remove(&self, folder: &Path) -> bool {
-        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.folders.write().unwrap_or_else(PoisonError::into_inner);
         let before = all.len();
         all.retain(|f| fold(&display(f)) != fold(&display(folder)));
         all.len() < before
     }
 
     pub fn all(&self) -> Vec<PathBuf> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
+        self.folders.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// These can't be granted any more, nor a folder that holds one. Those that were are taken back.
+    pub(crate) fn never(&self, paths: &[PathBuf]) {
+        self.never.write().unwrap_or_else(PoisonError::into_inner).extend(paths.iter().map(|p| end_of(p)));
+        self.folders.write().unwrap_or_else(PoisonError::into_inner).retain(|f| !self.is_never(f));
+    }
+
+    fn is_never(&self, folder: &Path) -> bool {
+        let plain = |p: &Path| PathBuf::from(fold(&display(p)));
+        let folder = plain(folder);
+        self.never.read().unwrap_or_else(PoisonError::into_inner).iter().map(|p| plain(p)).any(|p| p.starts_with(&folder) || folder.starts_with(&p))
     }
 
     fn holds(&self, path: &Path) -> bool {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).iter().any(|f| path.starts_with(f))
+        self.folders.read().unwrap_or_else(PoisonError::into_inner).iter().any(|f| path.starts_with(f))
     }
 }
 
@@ -158,6 +174,20 @@ const PROTECTED: &[&str] = &[
     ".git", ".claude", ".vscode", ".idea", ".husky", ".gitconfig", ".gitmodules", ".bashrc", ".bash_profile",
     ".zshrc", ".zprofile", ".profile", ".ripgreprc", ".mcp.json", ".claude.json",
 ];
+
+/// Folders whose files run when the user starts Windows or PowerShell.
+const STARTS: &[&[&str]] = &[
+    &["Documents", "PowerShell"],
+    &["Documents", "WindowsPowerShell"],
+    &["Start Menu", "Programs", "Startup"],
+];
+
+/// Whether a program runs this file without being told to. Documents can be granted as a folder, and has some of them in it.
+fn starts_by_itself(path: &Path) -> bool {
+    let names: Vec<_> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    let is = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    names.last().is_some_and(|n| n.to_ascii_lowercase().ends_with("profile.ps1")) || STARTS.iter().any(|s| names.windows(s.len()).any(|w| is(w, s)))
+}
 
 const SENSITIVE: &[&str] = &[
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".password-store", ".netrc", "_netrc", ".git-credentials",
@@ -304,7 +334,8 @@ impl Settings {
     }
 
     /// Refuses to open files with keys and passwords instead of asking, for each tool and command. For `except`, the user is
-    /// still asked, but only by tools for files: a command does not say reliably which files it opens.
+    /// still asked, but only by tools for files: a command does not say reliably which files it opens. One that is known to go
+    /// through whole folders, such as `grep -r`, is refused if there is such a file, or too much to look through.
     pub fn refuse_keys(mut self, except: &[PathBuf]) -> Settings {
         self.no_keys = Some(except.iter().map(|p| end_of(p)).collect());
         self
@@ -316,6 +347,30 @@ impl Settings {
         opens || paths.is_some_and(|p| p.both().any(|p| self.holds_credentials(p) && !except.contains(&end_of(p))))
     }
 
+    /// Whether a command that reads all that is in a folder would come by a file with keys. Only looked at if those are refused.
+    pub(crate) fn reads_keys_below(&self, command: &str, files: &[String], bases: &[PathBuf]) -> bool {
+        if self.no_keys.is_none() || !reads_folders(command) {
+            return false;
+        }
+        let named: Vec<_> = bases.iter().flat_map(|b| files.iter().filter_map(|f| self.place(b, f))).map(|(full, _)| clean(&full)).filter(|p| native(p).exists()).collect();
+        // Without a name, it starts where it is.
+        let own = if bases.len() > 1 { &bases[1..] } else { bases };
+        let mut left: Vec<_> = if named.is_empty() { own.to_vec() } else { named };
+        let mut entries = MOST_BELOW;
+        while let Some(folder) = left.pop() {
+            for e in std::fs::read_dir(native(&folder)).into_iter().flatten().flatten() {
+                if entries == 0 || self.holds_credentials(&e.path()) {
+                    return true;
+                }
+                entries -= 1;
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    left.push(e.path());
+                }
+            }
+        }
+        false
+    }
+
     /// The folders besides the project that the user granted.
     pub fn folders(&self) -> &Granted {
         &self.folders
@@ -323,7 +378,20 @@ impl Settings {
 
     /// The whole path of a folder that the user could grant with [`Granted::add`], or why it can't be one.
     pub fn may_grant(&self, folder: &Path) -> Result<PathBuf, String> {
+        // Before anything touches it, since only looking can send the user's sign-in to another computer.
+        let far = |p: &Path| {
+            let text = p.to_string_lossy();
+            let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
+            cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
+        };
+        if far(folder) || leads_away(folder, 40) {
+            return Err(format!("{} is on another computer.", display(folder)));
+        }
         let real = folder.canonicalize().map_err(|e| format!("{} can't be opened: {e}.", display(folder)))?;
+        // Such as a drive letter for a share. It could also be a share of this computer, which hides where it leads.
+        if far(&real) {
+            return Err(format!("{} is on another computer.", display(folder)));
+        }
         let shown = display(&real);
         if !real.is_dir() {
             return Err(format!("{shown} is not a folder."));
@@ -343,7 +411,7 @@ impl Settings {
         if set.filter_map(|p| p.canonicalize().ok()).any(|p| (own.starts_with(same(&p)) && !passing) || above(&p)) {
             return Err(format!("{shown} belongs to the system or to programs."));
         }
-        if self.on_agent(&real, true).is_some() {
+        if self.on_agent(&real, true).is_some() || self.folders.is_never(&real) {
             return Err(format!("{shown} holds what says what agents may do and know."));
         }
         let inside = std::fs::read_dir(&real).map_err(|e| format!("{shown} can't be read: {e}."))?;
@@ -392,9 +460,25 @@ impl Settings {
         }
     }
 
-    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do.
+    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do, or a rule of the
+    /// user says so. For what works on many files in one call, see [`Access::Within`](crate::tools::Access::Within).
     pub fn stays_as_it_is(&self, path: &Path) -> bool {
-        self.is_protected(path) || self.on_agent(path, false).is_some()
+        self.is_protected(path) || self.on_agent(path, false).is_some() || self.is_ruled(path, &["Read", "Edit", "Write"])
+    }
+
+    /// The same for reading it.
+    pub fn stays_closed(&self, path: &Path) -> bool {
+        self.holds_credentials(path) || self.is_ruled(path, &["Read"])
+    }
+
+    /// Whether the user wants to be asked, or no such call at all.
+    fn is_ruled(&self, path: &Path, tools: &[&str]) -> bool {
+        if self.ask.is_empty() && self.deny.is_empty() {
+            return false;
+        }
+        let paths = Paths { real: vec![path.into()], named: vec![], texts: vec![] };
+        let on = Subject::Paths(&paths);
+        tools.iter().any(|t| matches!(self.decide(t, &on, &[]), Decision::Deny | Decision::Ask))
     }
 
     pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
@@ -632,7 +716,7 @@ impl Settings {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        has_part(&self.inside(path), PROTECTED) || self.is_sensitive(path)
+        has_part(&self.inside(path), PROTECTED) || starts_by_itself(&self.inside(path)) || self.is_sensitive(path)
     }
 
     /// Files in the project or a granted folder that are not protected, wherever links lead.
@@ -954,6 +1038,26 @@ impl Start<'_> {
 /// Whether `**` may stand for folders at any depth in this command, as it does in zsh, and in Bash with `globstar`.
 pub(crate) fn recurses(command: &str) -> bool {
     command.contains("globstar") || command.contains("zsh")
+}
+
+/// The most files and folders that are looked through for one command.
+const MOST_BELOW: usize = 50_000;
+
+/// Whether a command is one of those known to read all files of a folder. A program can do so without a sign of it.
+fn reads_folders(command: &str) -> bool {
+    const ALWAYS: &[&str] = &["rg", "ag", "ack", "tar", "zip", "7z", "compress-archive", "robocopy", "rsync", "xargs", "-exec", "-execdir"];
+    const WITH_OPTION: &[&str] = &["grep", "egrep", "fgrep", "zgrep", "cp", "scp", "copy-item", "cpi", "gci", "ls", "dir", "get-childitem", "xcopy", "findstr", "diff"];
+    let words: Vec<_> = command.split(|c: char| c.is_whitespace() || "\"'`;|&(){}".contains(c)).map(str::to_lowercase).collect();
+    let name = |w: &String| w.rsplit(['/', '\\']).next().unwrap_or("").trim_end_matches(".exe").to_string();
+    let deep = |w: &String| {
+        let short = w.starts_with('-') && !w.starts_with("--") && w.len() < 6 && w.contains(['r', 'a']);
+        short || w.starts_with("--rec") || w.starts_with("-rec") || w == "--archive" || w == "/s" || w == "/e"
+    };
+    let is = |all: &[&str]| words.iter().any(|w| all.contains(&name(w).as_str()));
+    let lists = is(&["gci", "ls", "dir", "get-childitem"]);
+    // To list is not to read. That takes another command behind it.
+    let reads = !lists || is(&["grep", "cp", "cat", "gc", "type", "get-content", "select-string", "sls", "copy-item", "cpi"]);
+    is(ALWAYS) || (is(&["git"]) && is(&["grep"])) || (is(WITH_OPTION) && words.iter().any(deep) && reads)
 }
 
 fn has_wildcard(text: &str) -> bool {
