@@ -440,3 +440,19 @@ async fn steps_that_come_as_a_list_are_saved_as_text() {
         assert!(w.text("learned/skills/mails/SKILL.md").unwrap().contains("## Steps\n1. Look\n2. Write \"x\"\n"));
     }
 }
+
+#[tokio::test]
+async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
+    let w = World::new();
+    let skill = |name: &str, steps: &str, more: serde_json::Value| {
+        let mut input = json!({"name": name, "reason": "r", "description": name, "steps": steps, "quote": "leave out the greeting", "corrects": "Answer to Begin"});
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        call("SkillSave", input)
+    };
+    let (one, two) = (skill("greetings", "Write no greeting", json!({})), skill("owner-lines", "Name the owner first", json!({})));
+    let both = skill("mails", "Owner first, then no greeting at all", json!({"joins": ["greetings", "owner-lines"]}));
+    let t = w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![one, two, both])]).await;
+    let said: Vec<_> = t.results.iter().map(|r| (r.error, r.text.contains("You also wrote the skill greetings"))).collect();
+    assert_eq!(said, [(false, false), (false, true), (false, false)], "{:?}", t.results);
+    assert!(w.text("learned/skills/greetings/SKILL.md").is_none() && w.text("learned/skills/mails/SKILL.md").is_some());
+}

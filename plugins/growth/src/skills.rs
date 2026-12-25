@@ -305,15 +305,22 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
 
 /// Makes the change. The evidence was checked before.
 pub fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String, String> {
-    let made = {
+    let (made, is_new) = {
         let _held = here.learned.hold()?;
-        here.learned.change_held(files(here, a)?, &here.why(&a.reason, evidence, others), None)?
+        let is_new = !names(&here.learned).contains(&a.name);
+        (here.learned.change_held(files(here, a)?, &here.why(&a.reason, evidence, others), None)?, is_new)
     };
     here.tell(&made, false);
     if a.retire {
         return Ok("Put away. LearnedUndo brings it back.".into());
     }
+    // One task often brings several corrections, and only one skill is loaded for it.
+    let journal = here.learned.journal();
+    let same_talk = |n: &&String| **n != a.name && journal.iter().any(|c| c.session == here.session && c.file == file(n));
+    let beside = names(&here.learned).iter().find(same_talk).filter(|_| is_new).map_or(String::new(), |n| {
+        format!(" You also wrote the skill {n} in this conversation. If both are for the same kind of task, make one of them with `joins`.")
+    });
     // It has to prove itself anew.
     change(here, &a.name, |u| (u.since, u.proven, u.last) = (vec![], false, u.last.max(seconds(SystemTime::now()))));
-    Ok("Saved. It is in the list of skills from the next session on.".into())
+    Ok(format!("Saved. It is in the list of skills from the next session on.{beside}"))
 }

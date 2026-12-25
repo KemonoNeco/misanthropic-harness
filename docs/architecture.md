@@ -76,6 +76,8 @@ the `Approver`, it hears `Options::events`, a small plugin tells it about messag
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
 How sessions and models are made is the program's matter, so the commands that need another one ask it through the `Program` trait.
+With its `Beside`, a program can go along with one session: it can stand between the agent and the user, and hears how each turn
+ended.
 A new session starts beside the old one, which ends only once the new one is there. If that fails, the old one goes on.
 
 Two things protect the user's yes. A question takes no keys until none was pressed for half a second, since it can come up in the
