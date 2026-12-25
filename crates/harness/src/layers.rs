@@ -371,8 +371,9 @@ pub(crate) fn sub_prompt(role: Option<&Agent>, a: &Around) -> io::Result<Prompt>
 }
 
 fn make(agent: Option<&Agent>, a: &Around, sub: bool, files: &[(&str, &str, usize)]) -> io::Result<Prompt> {
+    // Only to know which files they stand in for.
     let sections = written(a.sections, a.settings, a.window, sub, None);
-    let mut left = room(a.window).saturating_sub(sections.iter().map(|s| s.text.len()).sum());
+    let mut left = room(a.window);
     let mut sources = vec![];
     // One that a section stands in for takes no room, and is not in use.
     let mut layer = |path: &Path, most: usize, is_used: bool| -> io::Result<Option<String>> {
@@ -411,9 +412,14 @@ fn make(agent: Option<&Agent>, a: &Around, sub: bool, files: &[(&str, &str, usiz
     }
     watch(&mut sources, a.settings.project(), Source::of);
     parts.push(Piece::Text(a.plugins.trim().to_string()));
-    let text = join(&parts, &sections);
-    let (pieces, rules) = if a.sections.is_empty() { (vec![], 0) } else { (parts, rules) };
-    Ok(Prompt { text, sources, pieces, rules })
+    let mut prompt = Prompt { text: String::new(), sources, pieces: parts, rules };
+    // What the user and the project wrote has the room first.
+    let sections = written(a.sections, a.settings, a.window, sub, Some(&prompt));
+    prompt.text = join(&prompt.pieces, &sections);
+    if a.sections.is_empty() {
+        (prompt.pieces, prompt.rules) = (vec![], 0);
+    }
+    Ok(prompt)
 }
 
 #[cfg(test)]

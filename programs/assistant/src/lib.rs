@@ -4,6 +4,7 @@
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
 mod jobs;
+pub mod trial;
 
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;

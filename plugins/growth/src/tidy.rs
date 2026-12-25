@@ -141,7 +141,7 @@ fn task(learned: &Learned, growth: &Growth, how: &Reviews, store: Option<&Store>
         text += &format!("\n\nYour learned skills:\n{}", lines.join("\n"));
     }
     if how.passed {
-        let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| may_see(how, store, &d.session)).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();
+        let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| d.is_on(growth.character, growth.skills) && d.sessions().iter().all(|s| may_see(how, store, s))).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();
         if !waiting.is_empty() {
             any = true;
             text += "\n\nDrafts by a weaker model, whose quotes were checked. Put those into effect that are right and useful, with what=draft:\n";

@@ -205,6 +205,9 @@ pub fn says(c: &Change, undone: bool) -> String {
 #[derive(Default, Deserialize, Serialize)]
 struct ToldOf {
     last: u64,
+    /// The last draft.
+    #[serde(default)]
+    draft: u64,
 }
 
 impl Plugin for Growth {
@@ -285,6 +288,28 @@ impl Growth {
 
 /// What changed while the user was not there. The program hears of it too.
 fn since_then(here: &Here) -> Result<Option<String>, String> {
+    let all: Vec<_> = [new_changes(here)?, new_drafts(here)?].into_iter().flatten().collect();
+    Ok(Some(all.join("\n\n")).filter(|t| !t.is_empty()))
+}
+
+/// Drafts that only count once the user agrees.
+fn new_drafts(here: &Here) -> Result<Option<String>, String> {
+    let last = here.learned.kept::<ToldOf>("told").draft;
+    let new: Vec<_> = drafts::waiting(here).into_iter().filter(|d| d.id > last).collect();
+    let Some(newest) = new.last().map(|d| d.id) else { return Ok(None) };
+    here.learned.keep("told", |t: &mut ToldOf| t.draft = newest)?;
+    for d in &new {
+        here.events.tell(&format!("I would like to keep this, if you agree. {}", d.says()), json!(d));
+    }
+    let all: String = new.iter().take(5).map(|d| format!("\n- {}", d.says())).collect();
+    let more = if new.len() > 5 { format!("\n[and {} more, which LearnedUndo lists]", new.len() - 5) } else { String::new() };
+    Ok(Some(format!(
+        "Going over earlier conversations left drafts, which only count once the user agrees. The user was shown them. If they agree, \
+         SelfChange with what=draft puts one into effect. If they don't want it, LearnedUndo with drop_draft drops it.{all}{more}"
+    )))
+}
+
+fn new_changes(here: &Here) -> Result<Option<String>, String> {
     if !here.learned.path("learned/journal.jsonl").exists() {
         return Ok(None);
     }
@@ -292,7 +317,7 @@ fn since_then(here: &Here) -> Result<Option<String>, String> {
     let mut new: Vec<_> = here.learned.journal().into_iter().filter(|c| c.id > last).collect();
     let Some(newest) = new.last().map(|c| c.id) else { return Ok(None) };
     here.learned.keep("told", |t: &mut ToldOf| t.last = newest)?;
-    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !c.file.starts_with("learned/observations/"));
+    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !c.file.starts_with("learned/observations/") && c.file != topics::TOGETHER);
     // What a page could have put there comes first.
     new.sort_by_key(|c| (!c.others, c.id));
     if new.is_empty() {

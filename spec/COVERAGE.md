@@ -445,12 +445,12 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | ID | Tests |
 |---|---|
 | L1 | `scripts/base-alone.sh`, to be started by hand |
-| L2 | `a_plugin_that_adds_nothing_changes_no_prompt`. Compared by hand with the state before for 12 set-ups on 2026-12-24: the same but for random marks |
+| L2 | `a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file`, for 12 set-ups. Compared by hand with the state before for 12 set-ups on 2026-12-24: the same but for random marks |
 | L3 | `tests/layers.rs` |
-| L4 | [plugins/example/tests](../plugins/example/tests): `motto.rs`, `diary.rs` |
+| L4 | [plugins/example/tests](../plugins/example/tests): `motto.rs`, `diary.rs`, `look_back.rs` |
 | L5, L6 | g `each_part_can_be_off_alone`, `an_old_folder_works_and_counts_again_without_the_plugin`; `once_the_plugin_is_gone_its_section_goes_with_the_next_summary` |
 | A1, A3 to A5 | `an_agent_changes_itself_unasked_only_if_the_program_lets_it`, `the_usual_tools_still_ask_before_they_change_the_files_of_an_agent`, `neither_an_agents_settings_nor_what_its_files_claim_let_it`; g `without_the_switch_the_user_is_asked_first` |
-| A2, A2b | `the_words_of_others_shape_no_agent_unasked`, `what_others_said_before_a_summary_is_still_known_after_a_restart`, `what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes_no_agent_unasked`; g `a_change_after_text_by_others_is_marked_and_a_copy_of_it_asks` |
+| A2, A2b | `the_words_of_others_shape_no_agent_unasked`, `text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restart`, `what_others_said_before_a_summary_is_still_known_after_a_restart`, `what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes_no_agent_unasked`; g `a_change_after_text_by_others_is_marked_and_a_copy_of_it_asks` |
 | A6, A7 | g `it_changes_its_character_at_the_users_word_and_tells_them`, `the_users_way_back_works_by_talking`; `undo_brings_files_back_to_the_byte`, `a_change_that_was_cut_off_loses_nothing` in `learned.rs` |
 | A8 | `cargo verus verify -p misan-gate`: 115 verified, 0 errors on 2026-12-24 |
 | A9, A10, A12 | g `sub_agents_get_the_notes_and_no_character`, `notes_stay_within_their_room_and_are_not_doubled`, `an_old_folder_works_and_counts_again_without_the_plugin` |
@@ -458,8 +458,8 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | B1 to B3, B5 | g `people_projects_and_tasks_are_kept_apart`, `a_full_memory_still_comes_through_a_summary`, `the_agent_knows_the_users_day` |
 | C3 to C7 | g `a_skill_rests_on_a_correction_that_came_after_the_step`, `a_failure_that_was_solved_is_evidence_too`, `a_skill_is_not_proven_until_it_was_used_without_a_correction`, `a_skill_of_the_user_is_not_changed_unasked`, `an_almost_equal_skill_is_refused_and_a_retired_one_comes_back`, `learned_skills_have_a_limit_and_the_most_used_come_first`; `the_skills_of_a_plugin_take_no_room_from_the_users` |
 | D1 to D4 | g `each_conversation_is_reviewed_once_and_again_only_for_what_is_new`, `a_review_that_is_cut_off_is_done_over_and_saves_nothing_twice`, `a_review_has_few_tools_and_its_task_is_not_the_users_word`, `a_review_leaves_no_session_and_no_words_behind`, `a_review_stops_at_its_steps_and_tokens_and_both_are_on_record` |
-| D6, D8 | g `a_model_that_has_not_passed_writes_drafts`, `a_tidy_up_changes_little_and_one_undo_takes_it_all_back`, `what_nobody_used_is_put_away_and_can_come_back` |
-| E5, E5c, E10 | g `a_trait_needs_three_conversations_and_the_journal_names_them`, `an_observation_rests_on_a_quote_or_a_figure`, `deleting_what_it_noticed_makes_it_count_no_more`, `it_does_not_change_its_character_for_what_nobody_asked` |
+| D6, D8 | g `a_model_that_has_not_passed_writes_drafts`, `the_user_hears_of_drafts_and_can_agree_or_drop_them`, `a_draft_of_a_tidy_up_is_seen_by_those_who_may_see_what_it_rests_on`, `a_tidy_up_changes_little_and_one_undo_takes_it_all_back`, `what_nobody_used_is_put_away_and_can_come_back` |
+| E5, E5c, E10 | g `a_trait_needs_three_conversations_and_the_journal_names_them`, `an_observation_rests_on_a_quote_or_a_figure`, `deleting_what_it_noticed_makes_it_count_no_more`, `it_does_not_change_its_character_for_what_nobody_asked`, `a_change_after_text_by_others_is_marked_and_a_copy_of_it_asks`. Quotes are only looked up in the user's messages, so text from a page or a connector is none |
 | K1, K2 | u `after_a_crash_and_a_week_off_everything_is_done_once_in_order_and_within_the_limits`, `several_programs_do_nothing_twice_and_share_the_limits_of_the_day`, `the_tokens_of_a_day_are_kept_to_and_each_job_has_its_own` |
 | K3 | u `a_message_in_a_session_stops_a_job_before_the_model_is_asked_and_the_answer_lets_it_start_again`, `nothing_starts_while_the_user_waits_here_or_in_another_program` |
 | K4 | u `the_task_runs_every_hour_for_this_user_alone_and_without_more_rights`, `turning_it_off_leaves_no_task_of_ours_and_all_others`. That Windows starts it was not tried over an hour |
@@ -467,7 +467,7 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | F1, F2 | o `where_two_reviewers_differ_and_what_the_user_allows_after_a_block_is_in_the_report`, `a_second_reviewer_changes_and_delays_nothing_whatever_it_does` |
 | F3, F3c, F4 | o `the_signals_of_thirty_sessions_are_right`, `thirty_corrections_point_to_the_answers_before_and_after_and_go_with_the_session` |
 | F5, F6 | o `no_key_is_kept`, `nothing_goes_to_a_model_elsewhere_until_its_project_is_cleared`, `recording_takes_less_than_five_milliseconds_of_a_turn` |
-| F8, F10, F12 | o `no_case_names_its_model_or_says_that_the_user_judged_it`, `the_tested_agent_reaches_the_rules_by_no_tool_or_command`, `a_change_that_fails_its_proof_is_undone_to_the_byte` |
+| F8, F10, F12 | `a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules` in [programs/assistant](../programs/assistant/tests); o `no_case_names_its_model_or_says_that_the_user_judged_it`, `the_tested_agent_reaches_the_rules_by_no_tool_or_command`, `a_change_that_fails_its_proof_is_undone_to_the_byte` |
 
 ### Measured with models
 

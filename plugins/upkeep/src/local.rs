@@ -105,6 +105,8 @@ fn lists(path: &str, answer: &Value, model: Option<&str>) -> Option<bool> {
         let named = |name: &str| ["id", "name", "model"].iter().any(|k| e[*k].as_str() == Some(name));
         model.is_none_or(|m| named(m) || named(&format!("{m}:latest")))
     };
+    // A llama.cpp server for one model answers to every name.
+    let only = entries.len() == 1 && entries[0]["owned_by"] == "llamacpp" && entries[0].get("status").is_none();
     let loaded = |e: &Value| match path {
         "/api/v0/models" => e["state"] == "loaded",
         "/api/ps" => true,
@@ -112,7 +114,7 @@ fn lists(path: &str, answer: &Value, model: Option<&str>) -> Option<bool> {
         _ if e.get("status").is_some() => e["status"]["value"] == "loaded",
         _ => e["owned_by"] == "llamacpp" || e["owned_by"] == "vllm",
     };
-    Some(entries.iter().any(|e| is_it(e) && loaded(e)))
+    Some(entries.iter().any(|e| (only || is_it(e)) && loaded(e)))
 }
 
 /// One line for each card. If one can't be read, nothing is known about all of them.
@@ -143,6 +145,7 @@ mod tests {
         let all = json!({"data": [{"id": "large", "owned_by": "organization_owner"}]});
         assert_eq!(of(LISTS[2], &all, None), Some(false));
         assert_eq!(of(LISTS[2], &json!({"data": [{"id": "m", "owned_by": "llamacpp"}]}), None), Some(true));
+        assert_eq!(of(LISTS[2], &json!({"data": [{"id": "C:/m/q.gguf", "owned_by": "llamacpp"}]}), Some("qwen")), Some(true));
         let several = json!({"data": [{"id": "m", "owned_by": "llamacpp", "status": {"value": "unloaded"}}]});
         assert_eq!(of(LISTS[2], &several, None), Some(false));
         // LM Studio answers with this and status 200 to addresses that it does not know.

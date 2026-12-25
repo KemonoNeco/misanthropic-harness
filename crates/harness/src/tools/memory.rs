@@ -157,7 +157,8 @@ impl MemoryTool {
                 let (mut input, mut fields) = (input.clone(), BTreeMap::new());
                 if let Some(all) = input.as_object_mut() {
                     for (name, _) in known {
-                        if let Some(v) = all.shift_remove(&name) {
+                        // Null is a field that is not used, as for every tool. An empty one takes it away.
+                        if let Some(v) = all.shift_remove(&name).filter(|v| !v.is_null()) {
                             fields.insert(name, v.as_str().unwrap_or_default().trim().to_string());
                         }
                     }

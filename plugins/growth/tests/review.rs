@@ -517,3 +517,70 @@ async fn a_review_is_only_told_of_what_it_can_do() {
         }
     }
 }
+
+#[tokio::test]
+async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
+    let w = World::new();
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting, and be brief", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![
+        change("self", json!({"new": "I am brief.", "quote": "be brief"})),
+        skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "answer to begin"})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    let agree = change("draft", json!({"draft": 1, "quote": "yes keep that"}));
+    let t = w.talk(&[("Hello", vec![call("LearnedUndo", json!({}))]), ("Yes, keep that", vec![agree]), ("Not the other", vec![call("LearnedUndo", json!({"drop_draft": 2}))])]).await;
+    let told = w.events();
+    assert_eq!(told.iter().filter(|e| e.contains("if you agree. Draft")).count(), 2, "{told:?}");
+    assert!(t.results[0].text.contains("wait for the user's yes:\nDraft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    assert!(w.text(SELF).as_deref() == Some("I am brief.\n") && drafts(&w.learned()).is_empty() && !w.ada().join("learned/skills").exists());
+    w.talk(&[("Hello", vec![])]).await;
+    assert!(!w.events().iter().any(|e| e.contains("Draft")), "it is told once");
+}
+
+#[tokio::test]
+async fn a_draft_of_a_tidy_up_is_seen_by_those_who_may_see_what_it_rests_on() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    ready(&w, "jokes").await;
+    let folders = |f: &str| Some(vec![w.dir.path().join(f)]);
+    let weak = Reviews { passed: false, folders: folders("project"), ..w.reviews() };
+    w.tidy(vec![change("self", json!({"new": "I joke.", "topics": ["jokes"]}))], &weak).await;
+    assert_eq!(drafts(&w.learned()).len(), 1);
+    let (_, sent) = w.tidy(vec![], &Reviews { folders: folders("other"), ..w.reviews() }).await;
+    assert!(!sent.contains("I joke."), "{sent}");
+    let accept = change("draft", json!({"draft": 1}));
+    w.tidy(vec![accept], &Reviews { folders: folders("project"), ..w.reviews() }).await;
+    assert!(w.text(SELF).unwrap().contains("I joke."));
+}
+
+#[tokio::test]
+async fn a_draft_for_a_part_that_is_off_waits_and_a_line_on_what_was_done_is_no_news() {
+    let mut w = World::new();
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![
+        skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "answer to begin"})),
+        change("together", json!({"text": "We wrote a mail."})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.growth.skills = false;
+    let (_, sent) = w.tidy(vec![change("draft", json!({"draft": 1}))], &w.reviews()).await;
+    assert!(!sent.contains("Draft 1,") && !w.ada().join("learned/skills").exists(), "{sent}");
+    w.events();
+    w.talk(&[("Hello", vec![])]).await;
+    assert_eq!(w.events(), Vec::<String>::new());
+    assert_eq!(drafts(&w.learned()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_tidy_up_can_not_write_a_skill_anew_by_joining_it_with_itself() {
+    let w = World::new();
+    let s = skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "Answer to Begin"}));
+    let more = skill("owner", "owner lines of files", json!({"quote": "leave out the greeting", "corrects": "Answer to Begin"}));
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![s, more])]).await;
+    let text = w.text("learned/skills/mails/SKILL.md");
+    w.tidy(vec![skill("mails", "something made up", json!({"joins": ["mails"]}))], &w.reviews()).await;
+    assert_eq!(w.text("learned/skills/mails/SKILL.md"), text);
+}

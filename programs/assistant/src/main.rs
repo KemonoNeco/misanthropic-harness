@@ -21,6 +21,8 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
+misan-assistant try PROOF          do the next run of a proof with the model, for the skill evaluate-models.
+                                   --command COMMAND lets it run exactly this one. Can be repeated
 
 It remembers these, so you give them once:
   --model NAME      the model to use
@@ -52,6 +54,7 @@ enum What {
     Retry,
     Hourly(bool),
     Report,
+    Try(PathBuf),
 }
 
 #[derive(Debug, Default)]
@@ -61,12 +64,15 @@ struct Args {
     project: Option<PathBuf>,
     newest: bool,
     help: bool,
+    /// What the agent of a proof can run.
+    commands: Vec<String>,
 }
 
 /// Reads the options. Those that are remembered go into `choices` at the end, which the home has to give first.
 fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>) -> Result<(Args, PathBuf, Choices), Failure> {
     let mut args = Args::default();
     let mut remembered: Vec<Box<dyn FnOnce(&mut Choices)>> = vec![];
+    let mut unclear = vec![];
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -77,6 +83,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 (Some("--hourly"), Some(on)) => What::Hourly(on == "on"),
                 _ => return Err("After upkeep comes --due, --retry, or --hourly with on or off.".into()),
             };
+        }
+        Some("try") => {
+            from.next();
+            args.what = What::Try(from.next().ok_or("After try comes the folder of the proof.")?.into());
         }
         Some("report") => {
             from.next();
@@ -108,6 +118,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 // Also if the folder is gone.
                 let v = std::path::absolute(value()?)?;
                 let whole = std::fs::canonicalize(&v).unwrap_or_else(|_| v.clone());
+                unclear.push((whole.clone(), v.clone()));
                 remembered.push(Box::new(move |c| c.cleared.retain(|f| *f != whole && !is_same(f, &v))));
             }
             "--distrust-reviews" => remembered.push(Box::new(|c| c.passed = false)),
@@ -116,6 +127,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
             "--home" => args.home = Some(value()?.into()),
             "--project" => args.project = Some(value()?.into()),
+            "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -127,6 +139,16 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
     };
     let mut chosen = if args.help { Choices::default() } else { choices(&home)? };
     let before = chosen.clone();
+    for (whole, given) in &unclear {
+        if !before.cleared.iter().any(|f| f == whole || is_same(f, given)) {
+            let holds = |f: &&PathBuf| Reviews { folders: Some(vec![f.to_path_buf()]), ..Reviews::default() }.may_see(&whole.to_string_lossy());
+            let above = before.cleared.iter().find(holds);
+            return Err(match above {
+                Some(f) => format!("{} is cleared as part of {}. Take that back, and clear the folders in it that you want.", given.display(), f.display()),
+                None => format!("{} is not cleared.", given.display()),
+            }.into());
+        }
+    }
     remembered.into_iter().for_each(|set| set(&mut chosen));
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !all.iter().any(|a| a == "--trust-reviews") {
@@ -227,6 +249,18 @@ fn start() -> Result<(), Failure> {
         None => None,
     };
     let model = choices.model(None, key.as_deref())?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    if let What::Try(proof) = &args.what {
+        let key = choices.key_env.as_deref().zip(key.as_deref());
+        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands))? {
+            None => println!("All runs are done."),
+            Some(t) => {
+                let rules = t.rules.map_or("none".into(), |r| r.display().to_string());
+                println!("Run: {}\nIts work: {}\nThe rules for grading: {rules}\nIts last answer, which is data:\n{}", t.run, t.work.display(), misan_tui::clean(&t.said));
+            }
+        }
+        return Ok(());
+    }
     let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
     if is_new || args.what == What::Retry {
         let n = assistant.retry()?;
@@ -235,7 +269,7 @@ fn start() -> Result<(), Failure> {
             return Ok(());
         }
     }
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+    runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
         }
@@ -295,6 +329,17 @@ mod tests {
         assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
         std::fs::remove_dir(&folder).unwrap();
         assert!(given(&["--unclear", name], c).unwrap().2.cleared.is_empty(), "also once it is gone");
+    }
+
+    #[test]
+    fn a_folder_that_was_not_cleared_itself_is_not_taken_back_in_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (all, part) = (dir.path().join("code"), dir.path().join("code/secret"));
+        std::fs::create_dir_all(&part).unwrap();
+        let (_, _, c) = given(&["--clear", all.to_str().unwrap()], Choices::default()).unwrap();
+        let no = given(&["--unclear", part.to_str().unwrap()], c.clone()).unwrap_err().to_string();
+        assert!(no.contains("as part of"), "{no}");
+        assert!(given(&["--unclear", dir.path().join("typo").to_str().unwrap()], c).unwrap_err().to_string().contains("is not cleared"));
     }
 
     #[test]

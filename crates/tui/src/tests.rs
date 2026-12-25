@@ -577,6 +577,17 @@ async fn what_goes_along_with_a_session_hears_of_its_turns_and_its_models() {
     assert!(noted[0] == "user" && noted[1].contains("Answer") && noted[2] == "large" && noted.len() == 3, "{noted:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chosen_model_goes_along_into_another_session_with_what_the_program_puts_around_it() {
+    let (_dir, maker) = maker(vec![]);
+    let ready = begin(maker.config(None).unwrap(), Some(maker.clone())).await.unwrap();
+    let (mut app, _running) = Running::new(ready);
+    app.chosen = Some(Arc::new(Named("large".into(), maker.model.clone())));
+    let next = another(&app, maker.clone(), None).await.unwrap();
+    assert_eq!(next.agent.model().name(), "large");
+    assert_eq!(*maker.beside.lock().unwrap(), ["user", "large", "user"]);
+}
+
 struct Named(String, Arc<Script>);
 
 impl Model for Named {

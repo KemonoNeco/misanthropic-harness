@@ -176,7 +176,9 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
     let others = job.heard_others() || here.learned.had_others(&joined);
     if here.mode.drafts() {
         files(here, &a)?;
-        return drafts::add(here, true, job, &evidence, others);
+        // A tidy-up only joins what every model sees anyway.
+        let rests_on = matches!(here.mode, Mode::TidyUp { .. }).then(Vec::new);
+        return drafts::add(here, true, job, &evidence, rests_on, others);
     }
     apply(here, &a, evidence, others)
 }
@@ -220,7 +222,7 @@ fn came_before(parts: &[Part], about: &str) -> bool {
 }
 
 fn evidence(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
-    if a.retire || (matches!(here.mode, Mode::TidyUp { .. }) && !a.joins.is_empty()) {
+    if a.retire || (matches!(here.mode, Mode::TidyUp { .. }) && a.joins.iter().any(|n| *n != a.name)) {
         return Ok(String::new());
     }
     if matches!(here.mode, Mode::TidyUp { .. }) {

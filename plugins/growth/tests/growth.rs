@@ -293,6 +293,8 @@ async fn a_skill_of_the_user_is_not_changed_unasked() {
     assert_eq!(w.text(file).unwrap(), by_hand);
     w.user.answers.lock().unwrap().push_back(Answer::Yes);
     assert!(!learn(&w, "mails", "mails to all people").await.results[0].error);
+    // It stays the user's, also once their text is back.
+    assert!(learn(&w, "mails", "mails to everybody").await.results[0].error);
     // What the user wrote is not lost.
     assert!(w.journal().iter().any(|c| c.after.as_deref() == Some(&by_hand)));
 }

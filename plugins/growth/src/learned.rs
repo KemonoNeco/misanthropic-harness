@@ -220,16 +220,14 @@ impl Learned {
         write().map_err(|e| said("write", &path, e))
     }
 
-    /// Whether the user wrote this file, or changed it since the agent did.
+    /// Whether the user ever wrote or changed this file. It stays theirs, also after a change that they agreed to.
     pub fn is_the_users(&self, file: &str) -> bool {
         if self.is_odd(file) {
             return true;
         }
         let journal = self.journal();
-        self.read(file).is_some() && self.unseen(&journal, file).map_or_else(
-            || journal.iter().rev().find(|c| c.file == file).is_some_and(|c| c.by == By::User),
-            |by| by == By::User,
-        )
+        let was_theirs = || journal.iter().any(|c| c.file == file && c.by == By::User && c.after.is_some());
+        self.read(file).is_some() && (self.unseen(&journal, file) == Some(By::User) || was_theirs())
     }
 
     /// Who changed a file since the last change in the journal, if anyone did.
@@ -395,7 +393,7 @@ mod tests {
         std::fs::write(l.path(SELF), "by hand").unwrap();
         assert!(l.is_the_users(SELF));
         assert_eq!(set("two")[0].id, 3);
-        assert!(!l.is_the_users(SELF));
+        assert!(l.is_the_users(SELF), "also after a change that they agreed to");
         l.undo(3, false, &why(By::Talk, None)).unwrap();
         assert_eq!(l.read(SELF).as_deref(), Some("by hand"));
         std::fs::write(l.path("new.md"), "x").unwrap();
