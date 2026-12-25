@@ -2,9 +2,10 @@
 //! never sees it. Entries are written by a thread of their own, so that the loop does not wait for the disk.
 //!
 //! The files hold prompts and file contents in full, so they need the same care as the project itself. Known keys are
-//! hidden in them.
+//! hidden in them, and so is what has the form of a key though nobody knows it.
 
 use crate::env::Hidden;
+use crate::secrets::{is_key, without_keys};
 use crate::model::{ModelError, Reply, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -102,9 +103,9 @@ impl Entry {
         }
     }
 
-    /// Puts the names of known keys in place of their values. All fields are named here, so that a new one is not missed.
-    fn hide(&mut self, keys: &Hidden) {
-        let text = |t: &mut String| *t = keys.hide(std::mem::take(t));
+    /// Takes the keys out with `hide`. All fields are named here, so that a new one is not missed.
+    fn hide(&mut self, hide: &dyn Fn(String) -> String) {
+        let text = |t: &mut String| *t = hide(std::mem::take(t));
         match self {
             Entry::Prompt { text: t } | Entry::Notice { text: t } | Entry::Compacted { summary: t } => text(t),
             Entry::Reply {
@@ -113,36 +114,43 @@ impl Entry {
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
                 [name, output].into_iter().for_each(text);
-                hide_in(input, keys);
+                hide_in(input, hide);
             }
             Entry::Refusal { name, input, why, message } => {
                 [name, why, message].into_iter().for_each(text);
-                hide_in(input, keys);
+                hide_in(input, hide);
             }
             Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, took_ms: _ } => {
                 [Some(name), asked.as_mut(), said.as_mut(), model.as_mut()].into_iter().flatten().for_each(text);
-                hide_in(input, keys);
+                hide_in(input, hide);
             }
         }
     }
 }
 
 /// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
-pub(crate) fn hide_in(v: &mut Value, keys: &Hidden) {
+pub(crate) fn hide_in(v: &mut Value, hide: &dyn Fn(String) -> String) {
     match v {
-        Value::String(s) => *s = keys.hide(std::mem::take(s)),
+        Value::String(s) => *s = hide(std::mem::take(s)),
         Value::Number(n) => {
             let n = n.to_string();
-            let clean = keys.hide(n.clone());
+            let clean = hide(n.clone());
             if clean != n {
                 *v = clean.into();
             }
         }
-        Value::Array(all) => all.iter_mut().for_each(|v| hide_in(v, keys)),
+        Value::Array(all) => all.iter_mut().for_each(|v| hide_in(v, hide)),
         Value::Object(all) => {
+            // A picture can hold the letters of a key by chance, and one that was changed is refused by every service.
+            let in_base64 = |d: &str| d.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)) && !is_key(d);
+            let picture = all.len() == 2
+                && all.get("media").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/"))
+                && all.get("data").and_then(Value::as_str).is_some_and(in_base64);
             let one = |(name, mut v): (String, Value)| {
-                hide_in(&mut v, keys);
-                (keys.hide(name), v)
+                if !(picture && name == "data") {
+                    hide_in(&mut v, hide);
+                }
+                (hide(name), v)
             };
             *all = std::mem::take(all).into_iter().map(one).collect();
         }
@@ -246,7 +254,8 @@ impl Recorder {
     pub fn write_for(&self, agent: Option<&Arc<str>>, entry: impl FnOnce() -> Entry) {
         let Some(to) = &self.to else { return };
         let mut entry = entry();
-        self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(k));
+        self.keys.lock().unwrap_or_else(PoisonError::into_inner).iter().for_each(|k| entry.hide(&|t| k.hide(t)));
+        entry.hide(&without_keys);
         if to.try_send(Line { at: now(), agent: agent.cloned(), entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }

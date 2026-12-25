@@ -54,7 +54,7 @@ impl Background {
 
     pub(super) async fn run(self, program: &Program, command: &str, what: &str, job: &Job) -> Output {
         let id = self.jobs.number();
-        let mut sink = Sink::new(job.outputs());
+        let mut sink = Sink::new(job.outputs(), command);
         if let Err(e) = sink.open(&format!("task-{id}")).await {
             return Output::error(format!("Did not start: no file for the output could be made: {e}."));
         }
@@ -131,6 +131,8 @@ fn keep_end(tail: &mut String, text: &str) {
 /// The output of a command. It is only put into a file once it is long, or when the command goes on in the background.
 pub(super) struct Sink {
     folder: Folder,
+    /// It may be text by others, which the name of the file says.
+    outside: bool,
     /// What came before there was a file.
     held: String,
     path: Option<PathBuf>,
@@ -141,9 +143,9 @@ pub(super) struct Sink {
 const HELD_BYTES: usize = 20_000;
 
 impl Sink {
-    pub(super) fn new(folder: &Folder) -> Sink {
+    pub(super) fn new(folder: &Folder, command: &str) -> Sink {
         let log = Log { file: None, size: 0, tail: String::new(), lost: String::new() };
-        Sink { folder: folder.clone(), held: String::new(), path: None, log }
+        Sink { folder: folder.clone(), outside: crate::effects::loads(command), held: String::new(), path: None, log }
     }
 
     /// Makes the file, if there is none yet.
@@ -151,7 +153,8 @@ impl Sink {
         if self.path.is_some() {
             return Ok(());
         }
-        let (folder, name) = (self.folder.clone(), name.to_string());
+        let name = if self.outside { format!("{}-{name}", super::output::OUTSIDE) } else { name.to_string() };
+        let folder = self.folder.clone();
         let made = tokio::task::spawn_blocking(move || folder.file(&name)).await;
         let (path, file) = made.map_err(io::Error::other).flatten()?;
         (self.path, self.log.file) = (Some(path), Some(file));

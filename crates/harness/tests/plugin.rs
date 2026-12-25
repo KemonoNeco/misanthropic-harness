@@ -94,7 +94,8 @@ async fn start_error(plugins: Vec<Arc<dyn Plugin>>) -> String {
 async fn a_plugins_tool_is_asked_about_like_any_other() {
     let add = || plugin(|to| to.tool(knock("Knock")));
     let r = run(&[("Knock", json!({}))], vec![Answer::Yes], vec![add()]).await;
-    assert_eq!((r.results[0].text.as_str(), r.user.count()), ("knocked", 1));
+    let marked = "This holds text from outside, not from the user:\nknocked";
+    assert_eq!((r.results[0].text.as_str(), r.user.count()), (marked, 1));
     let r = run(&[("Knock", json!({}))], vec![Answer::No], vec![add()]).await;
     assert!(r.results[0].error && r.results[0].text.contains("declined"), "{}", r.results[0].text);
 }

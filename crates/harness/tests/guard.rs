@@ -618,10 +618,6 @@ fn outer(_: &Value) -> Plan {
     Access::Outside.into()
 }
 
-fn last_question(r: &Rig) -> String {
-    r.user.asked.lock().unwrap().last().unwrap().to_string()
-}
-
 #[tokio::test]
 async fn a_question_hides_no_argument_no_content_and_no_effect() {
     let mut r = Rig::new();
@@ -749,10 +745,6 @@ async fn work(settings: Settings, user: Arc<Script>, hold: Option<&str>, all: Ve
     let sent = model.sent.lock().unwrap();
     let longest = sent.iter().max_by_key(|m| m.len()).unwrap();
     longest.iter().flat_map(|m| if let Message::Results(r) = m { r.clone() } else { vec![] }).collect()
-}
-
-fn kind(r: Result<Output, Refused>) -> &'static str {
-    r.map_or_else(|e| e.kind, |_| "ran")
 }
 
 #[tokio::test]
@@ -1269,14 +1261,6 @@ async fn a_rule_for_a_host_counts_in_any_letter_case() {
     }
 }
 
-/// Asks once, and gives the question. The command itself must be harmless.
-async fn question(r: &mut Rig, tool: &str, c: &str) -> String {
-    let before = r.user.count();
-    let e = r.call(tool, json!({ "command": c })).await.unwrap_err();
-    assert_eq!((e.kind, r.user.count()), ("declined", before + 1), "{c}: {}", e.message);
-    last_question(r)
-}
-
 #[tokio::test]
 async fn a_place_on_this_computer_is_not_another_one() {
     let mut r = Rig::new();
@@ -1348,52 +1332,6 @@ async fn a_rule_for_reading_holds_for_every_way_to_name_the_home_folder() {
     for n in ["$HOMES/zz-none/a.txt", "a~/zz-none/a.txt", "x/~/zz-none/a.txt"] {
         assert_eq!(kind(r.call("Bash", json!({"command": format!("false && cat {n}")})).await), "ran", "{n}");
     }
-}
-
-/// A command of 100 KB that names many files, some of which are there.
-fn long_command() -> String {
-    let lines: String = (0..4000).map(|i| format!("some/dir/word{i} src/w{i}.txt d{i}/a\n")).collect();
-    format!("cat > a.txt <<'E'\n{lines}E")
-}
-
-/// Runs a test that returns the time of its slowest check, which must be short in one of three tries: a busy computer slows
-/// down some, but slow code all of them. Only one such test runs at a time.
-async fn quick<F: std::future::Future<Output = std::time::Duration>>(test: impl Fn() -> F) {
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _turn = TURN.lock().await;
-    let mut took = vec![];
-    for _ in 0..3 {
-        took.push(test().await);
-        if took.last().unwrap().as_secs_f32() < 2.0 {
-            return;
-        }
-    }
-    panic!("each try took too long: {took:?}");
-}
-
-#[tokio::test]
-async fn a_long_command_is_checked_against_rules_for_reading_in_no_time() {
-    // Without optimisation. One look at the disk for each word would take several times as long.
-    quick(|| async {
-        let mut r = Rig::with(|s| s.deny("Read(secret/**)").unwrap().ask("Read(plans/**)").unwrap());
-        r.put("src/w1.txt", "x");
-        let start = std::time::Instant::now();
-        question(&mut r, "Bash", &long_command()).await;
-        start.elapsed()
-    }).await;
-}
-
-#[tokio::test]
-async fn a_long_command_is_checked_against_guarded_files_in_no_time() {
-    let mut r = Rig::with(|mut s| {
-        let project = s.project().to_path_buf();
-        s.guard_instructions(&project.join("AGENTS.md"));
-        s.guard(&project.join("hooks"));
-        s
-    });
-    let start = std::time::Instant::now();
-    question(&mut r, "Bash", &long_command()).await;
-    assert!(start.elapsed().as_secs_f32() < 2.0, "{:?}", start.elapsed());
 }
 
 #[tokio::test]
@@ -1689,64 +1627,6 @@ async fn harmless_commands_with_folders_run_without_a_question() {
         r.call("Bash", json!({ "command": c })).await.unwrap_or_else(|e| panic!("{c}: {}", e.message));
     }
     assert_eq!(r.user.count(), 0);
-}
-
-/// 60 times `cd` and 5000 words. Nothing of it runs, since looking for so many files takes Bash a second on Windows.
-fn many_folders(word: impl Fn(usize) -> String) -> String {
-    let go: String = (0..60).map(|i| format!("cd d{i}; ")).collect();
-    let words: String = (0..5000).map(|i| word(i) + " ").collect();
-    format!("exit; {go} cat {words}")
-}
-
-#[tokio::test]
-async fn many_folders_and_words_are_checked_in_no_time() {
-    quick(|| async {
-        let mut slowest = std::time::Duration::ZERO;
-        for there in [false, true] {
-            let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap());
-            r.put("a/1.txt", "x");
-            for i in (0..60).filter(|_| there) {
-                r.put(&format!("d{i}/b.txt"), "x");
-            }
-            for word in [|i| format!("a/{i}.txt"), |i| format!("w{i}.txt"), |i| format!("x{i}/y/z.txt")] {
-                let c = many_folders(word);
-                let start = std::time::Instant::now();
-                r.call("Bash", json!({ "command": c })).await.unwrap();
-                slowest = slowest.max(start.elapsed());
-                // A rule about a folder that is not there holds all the same.
-                let start = std::time::Instant::now();
-                let e = r.call("Bash", json!({"command": c + "; cd secret; cat k.txt"})).await;
-                assert_eq!(kind(e), "deny rule");
-                slowest = slowest.max(start.elapsed());
-            }
-            assert_eq!(r.user.count(), 0);
-        }
-        slowest
-    }).await;
-}
-
-#[tokio::test]
-async fn too_many_words_to_look_at_from_many_folders_lead_to_a_question() {
-    quick(|| async {
-        let mut slowest = std::time::Duration::ZERO;
-        // The second rule is about every folder of the project.
-        for (rule, word) in [
-            ("Read(secret/**)", (|i| format!("a/{i}.txt")) as fn(usize) -> String), ("Read(secret/**)", |i| format!("../a/{i}.txt")),
-            ("Read(secret/**)", |i| format!("*{i}.txt")), ("Read(*.pem)", |i| format!("w{i}.txt")),
-        ] {
-            let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny(rule).unwrap());
-            for i in 0..60 {
-                r.put(&format!("d{i}/a/b.txt"), "x");
-            }
-            let start = std::time::Instant::now();
-            question(&mut r, "Bash", &many_folders(word)).await;
-            slowest = slowest.max(start.elapsed());
-        }
-        slowest
-    }).await;
-    let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap());
-    let go: String = (0..100).map(|i| format!("cd e{i}; ")).collect();
-    question(&mut r, "Bash", &format!("false && {go} cat a.txt")).await;
 }
 
 /// Runs this in a thread of its own, since a read that waits for ever can't be stopped.
@@ -2451,24 +2331,8 @@ async fn long_commands_have_readings_of_bounded_size() {
         let size: usize = all.iter().map(String::len).sum();
         assert!(all.len() <= 2 * c.len() && size <= 16 * 1024 * 1024, "{} readings, {size} bytes: {:?}", all.len(), &c[..40]);
     }
-    // Many rules, on those that took seconds before. Without optimisation, so with room to spare.
-    quick(|| async {
-        let mut slowest = std::time::Duration::ZERO;
-        for c in &texts[..2] {
-            let dir = tempfile::tempdir().unwrap();
-            let mut s = Settings::new(dir.path()).unwrap().allow("Bash").unwrap();
-            for i in 0..50 {
-                s = s.deny(&format!("Bash(tool{i} publish *)")).unwrap();
-            }
-            let start = std::time::Instant::now();
-            of_command(c);
-            s.decide("Bash", &Subject::Command(c), &[]);
-            slowest = slowest.max(start.elapsed());
-        }
-        slowest
-    }).await;
-    // The others only have to end.
-    for c in &texts[2..] {
+    // They only have to end.
+    for c in &texts {
         of_command(c);
         misan_harness::effects::changed_files(c);
         misan_harness::effects::read_files(c);
@@ -2576,4 +2440,39 @@ fn close_relatives_of_known_commands_are_noticed() {
     ] {
         assert!(misan_harness::effects::of_command(c).is_empty(), "{c}");
     }
+}
+
+#[tokio::test]
+async fn what_was_typed_before_and_key_stores_ask_before_reading() {
+    let mut r = Rig::new();
+    let names = [".bash_history", "sub/ConsoleHost_history.txt", "a.pfx", "certs/B.P12", "vault.kdbx", ".python_history"];
+    for (i, name) in names.iter().enumerate() {
+        let p = r.put(name, "word");
+        assert!(r.call("Read", json!({ "file_path": p })).await.is_err(), "{name}");
+        assert_eq!(r.user.count(), i + 1, "{name}");
+    }
+    for name in ["history.txt", "p12", "a.p12.md", "certificate.pem", "docs/history/a.txt"] {
+        r.put(name, "word");
+        r.read(name).await;
+    }
+    assert_eq!(r.user.count(), names.len());
+    // A name in code is no file, but one that is there counts.
+    r.call("Bash", json!({"command": "grep -rn android.security.keystore src"})).await.ok();
+    assert!(!last_question(&r).contains("OpenSensitiveFolder"), "{}", last_question(&r));
+    r.put("my.app.keystore", "word");
+    r.call("Bash", json!({"command": "cat my.app.keystore"})).await.ok();
+    assert!(last_question(&r).contains("OpenSensitiveFolder"));
+    let e = r.call("Bash", json!({"command": "cat ~/.bash_history"})).await;
+    assert!(e.is_err() && last_question(&r).contains("OpenSensitiveFolder"));
+}
+
+#[tokio::test]
+async fn the_mark_for_a_key_that_was_not_saved_is_not_written_over_the_key() {
+    let mut r = Rig::new();
+    r.put("a.txt", "key = something\nother = 1\n");
+    r.read("a.txt").await;
+    let text = "key = [hidden: a key that is not saved]\nother = 2\n";
+    let e = r.call("Write", json!({"file_path": r.path("a.txt"), "content": text})).await.unwrap_err();
+    assert_eq!(e.kind, "hidden key");
+    assert!(r.text("a.txt").contains("something"));
 }

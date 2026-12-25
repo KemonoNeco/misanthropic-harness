@@ -1,0 +1,80 @@
+//! The commands that the user can type after a `/`.
+
+pub struct Command {
+    pub name: &'static str,
+    /// What can follow it, for the help. Empty if nothing can.
+    pub takes: &'static str,
+    pub about: &'static str,
+    /// What has to be there for it.
+    pub needs: Needs,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Needs {
+    Nothing,
+    /// A program that can start sessions and make models.
+    Program,
+    /// A place where sessions are saved.
+    Store,
+    Both,
+}
+
+const fn command(name: &'static str, takes: &'static str, about: &'static str, needs: Needs) -> Command {
+    Command { name, takes, about, needs }
+}
+
+pub const ALL: &[Command] = &[
+    command("clear", "", "begin a new session with an empty conversation", Needs::Program),
+    command("compact", "[what to keep]", "sum up the conversation to make room", Needs::Nothing),
+    command("model", "[name]", "use another model from here on", Needs::Program),
+    command("effort", "[level]", "how much the model thinks", Needs::Program),
+    command("resume", "[id]", "go on with a saved session", Needs::Both),
+    command("branch", "", "go on in a copy, and keep this session as it is", Needs::Both),
+    command("rename", "name", "give this session a name", Needs::Store),
+    command("status", "", "the model, the session and how full it is", Needs::Nothing),
+    command("copy", "", "put the last answer on the clipboard", Needs::Nothing),
+    command("continue", "", "go on after an error or a limit", Needs::Nothing),
+    command("undo", "", "take the last message back, if nothing answered it yet", Needs::Nothing),
+    command("help", "", "the commands and keys", Needs::Nothing),
+    command("quit", "", "close the window", Needs::Nothing),
+];
+
+/// Other names that people try.
+const ALSO: &[(&str, &str)] = &[("new", "clear"), ("exit", "quit"), ("sessions", "resume"), ("fork", "branch")];
+
+/// Something that begins like a command.
+pub enum Typed<'a> {
+    Known(&'static Command, &'a str),
+    /// Nothing but one word after the `/`, and there is no such command.
+    Unknown(&'a str),
+    /// A message, such as one that begins with a path.
+    Message,
+}
+
+pub fn read(text: &str) -> Typed<'_> {
+    let Some(text) = text.trim().strip_prefix('/') else { return Typed::Message };
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    let name = ALSO.iter().find(|(also, _)| *also == word).map_or(word, |(_, name)| name);
+    match ALL.iter().find(|c| c.name == name) {
+        Some(c) => Typed::Known(c, rest.trim()),
+        None if rest.is_empty() && !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()) => Typed::Unknown(word),
+        None => Typed::Message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_commands_are_taken_for_commands() {
+        let known = |t| if let Typed::Known(c, rest) = read(t) { Some((c.name, rest.to_string())) } else { None };
+        assert_eq!(known("/model  qwen3:8b "), Some(("model", "qwen3:8b".into())));
+        assert_eq!(known("/compact the plan\nand names"), Some(("compact", "the plan\nand names".into())));
+        assert_eq!(known("/new"), Some(("clear", "".into())));
+        assert!(matches!(read("/clera"), Typed::Unknown("clera")));
+        for message in ["/", "/usr/bin is full", "/tmp has files", "/etc/hosts", "what does /clear do?"] {
+            assert!(matches!(read(message), Typed::Message), "{message}");
+        }
+    }
+}

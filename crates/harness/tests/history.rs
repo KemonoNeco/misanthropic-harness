@@ -68,6 +68,16 @@ impl Place {
         agent.say(say, &mut |_| {}).await.unwrap();
         (results(&agent), model)
     }
+    /// Saves a message as older versions did, which left keys in it.
+    async fn saved_before(&self, message: &str) {
+        self.run("PLACEHOLDER", &[]).await;
+        let files = std::fs::read_dir(self.dir.path().join("store")).unwrap().map(|f| f.unwrap().path());
+        let db = rusqlite::Connection::open(files.into_iter().find(|f| f.extension().is_some_and(|e| e == "db")).unwrap()).unwrap();
+        let data = json!(message).to_string();
+        let change = "UPDATE events SET data = replace(data, 'PLACEHOLDER', ?1)";
+        assert!(db.execute(change, [data.trim_matches('"')]).unwrap() > 0);
+        assert!(db.execute("UPDATE words SET text = replace(text, 'PLACEHOLDER', ?1) WHERE text LIKE '%PLACEHOLDER%'", [message]).unwrap() > 0);
+    }
     async fn run(&self, say: &str, list: &[Call<'_>]) -> Vec<ToolResult> {
         self.run_in(&self.root, say, list, |_| {}).await.0
     }
@@ -139,10 +149,10 @@ async fn an_approval_in_an_old_session_approves_nothing() {
 }
 
 #[tokio::test]
-async fn lines_with_a_key_are_left_out() {
+async fn lines_with_a_key_that_an_older_version_saved_are_left_out() {
     let p = place();
     let key = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
-    p.run(&format!("the walnut token\n{key}\nis for the build"), &[]).await;
+    p.saved_before(&format!("the walnut token\n{key}\nis for the build")).await;
     let r = p.run("go", &[find("walnut token")]).await;
     let r = [r, p.run("go", &[find("walnut token"), show("1")]).await].concat();
     for r in r {
@@ -151,9 +161,9 @@ async fn lines_with_a_key_are_left_out() {
     // One of many lines, and one that a cut would leave without its beginning.
     let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
     let pem = format!("the marzipan key\n-----BEGIN PRIVATE KEY-----\n{}-----END PRIVATE KEY-----", format!("{body}\n").repeat(9));
-    p.run(&pem, &[]).await;
+    p.saved_before(&pem).await;
     let words = "word ".repeat(1_500);
-    p.run(&format!("the hazelnut {words}\n{key} is it"), &[]).await;
+    p.saved_before(&format!("the hazelnut {words}\n{key} is it")).await;
     let r = p.run("go", &[find("marzipan key"), find("hazelnut"), find(&key[4..]), find(body)]).await;
     let ids = [number(&r[0].text, "marzipan"), number(&r[1].text, "hazelnut")];
     let r = [r, p.run("go", &[show(&ids[0]), show(&ids[1])]).await].concat();
@@ -161,6 +171,18 @@ async fn lines_with_a_key_are_left_out() {
     for r in r {
         assert!(!r.text.contains(body) && !r.text.contains(&key[key.len() - 12..]), "{}", r.text);
     }
+}
+
+#[tokio::test]
+async fn a_key_is_not_in_the_history_at_all_but_what_stood_around_it_is() {
+    let p = place();
+    let key = format!("ghp_{}", "a1B2c3D4e5F6".repeat(3));
+    p.run(&format!("the walnut token\n{key}\nis for the build"), &[]).await;
+    let r = p.run("go", &[find("walnut token"), show("1"), find(&key)]).await;
+    for r in &r[..2] {
+        assert!(r.text.contains("walnut token\n[hidden: a key that is not saved]\nis for the build"), "{}", r.text);
+    }
+    assert!(r.iter().all(|r| !r.text.contains(&key[4..])), "{r:?}");
 }
 
 #[tokio::test]

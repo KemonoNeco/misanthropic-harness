@@ -2,6 +2,8 @@
 //! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `odd` (its list of
 //! tools makes no sense), `small` (it has one tool), `folders` (it can list folders of resources), `silent`, `broken`, `talkative` or `wait`.
 //!
+//! ABOUT is what the tool `echo` says about itself, if it is set. With TWICE set, the list has a second tool `echo`.
+//!
 //! With PORT set, it keeps a connection to that port open, so that a test can see when the process is gone.
 
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -34,7 +36,11 @@ fn tools(cursor: Option<&str>) -> Value {
             "code",
         ];
         let mut list: Vec<Value> = simple.iter().map(|n| tool(n, "A test tool.")).collect();
-        list.insert(0, tool("echo", "Says the text again."));
+        let about = var("ABOUT");
+        list.insert(0, tool("echo", if about.is_empty() { "Says the text again." } else { &about }));
+        if !var("TWICE").is_empty() {
+            list.push(tool("echo", "Another one of this name."));
+        }
         return json!({"tools": list, "nextCursor": "more"});
     }
     let long = "l".repeat(100);

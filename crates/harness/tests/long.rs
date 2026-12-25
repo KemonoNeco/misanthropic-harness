@@ -3,10 +3,11 @@
 mod common;
 use common::*;
 use futures::future::BoxFuture;
-use misan_harness::agent::{Agent, Ended, Event, Listener, Options, Summaries};
+use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener, Options, Summaries};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Who};
+use misan_harness::retry::Retries;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::store::{Store, Which};
@@ -638,4 +639,58 @@ async fn a_reply_is_not_stalled_while_the_model_reasons_out_of_sight() {
     let url = pings(vec![begun + &thinks + &thought], Duration::ZERO).await;
     let e = reply_by(Api::Responses, url, Duration::from_millis(200)).await.unwrap_err();
     assert!(e.message.contains("stopped coming"), "{e}");
+}
+
+#[tokio::test]
+async fn a_summary_that_the_user_asks_for_keeps_what_they_name_and_changes_nothing_if_it_fails() {
+    let works = Arc::new(AtomicU32::new(0));
+    let on = works.clone();
+    let model = Does::new(move |r, _| match last_of(r).starts_with("Sum up") {
+        true if on.load(Ordering::Relaxed) == 0 => Err(ModelError::new(ErrorKind::Auth, "no")),
+        true => says("GIST"),
+        false => says("Hello."),
+    });
+    let mut s = set(model.clone(), |c| c.options.retries = Retries::none()).await;
+    assert_eq!(s.agent.compact("").await, Compacting::Nothing);
+    s.say("hi there").await.unwrap();
+    // However often it fails, nothing is cut.
+    for _ in 0..3 {
+        assert_eq!(s.agent.compact("").await, Compacting::Failed);
+    }
+    assert!(s.agent.messages().len() == 2 && s.events.lock().unwrap().is_empty() && !s.agent.is_summed_up());
+    works.store(1, Ordering::Relaxed);
+    assert_eq!(s.agent.compact("the names").await, Compacting::Done);
+    assert!(model.last().contains("keep this above all: the names"));
+    assert!(s.agent.is_summed_up() && *s.events.lock().unwrap() == [Event::Compacted { summary: true }]);
+    // Nothing came after the summary.
+    assert_eq!(s.agent.compact("").await, Compacting::Nothing);
+    s.say("go on").await.unwrap();
+    assert!(model.last().contains("GIST") && model.last().contains("hi there"));
+}
+
+/// Answers, but never sums up.
+struct NeverSums;
+
+impl Model for NeverSums {
+    fn name(&self) -> &str {
+        "never"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let sums = last_of(&r).starts_with("Sum up");
+        Box::pin(async move { if sums { std::future::pending().await } else { says("Hello.") } })
+    }
+}
+
+#[tokio::test]
+async fn a_summary_that_the_user_asked_for_can_be_stopped() {
+    let mut s = set(Arc::new(NeverSums), |_| {}).await;
+    s.say("hi there").await.unwrap();
+    let steer = s.agent.steer();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        steer.stop();
+    };
+    let (how, ()) = futures::join!(s.agent.compact(""), stop);
+    assert!(how == Compacting::Stopped && s.agent.messages().len() == 2);
+    assert_eq!(s.say("more").await.unwrap(), Ended::Answer("Hello.".into()));
 }

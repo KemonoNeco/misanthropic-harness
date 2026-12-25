@@ -677,3 +677,85 @@ async fn the_loss_of_an_agent_is_told_even_if_an_earlier_one_had_its_name() {
     say(&mut a, "fourth").await;
     assert_eq!(sent(&model).matches(lost).count(), 2, "and only once");
 }
+
+#[tokio::test]
+async fn a_key_that_nobody_knows_is_in_no_saved_file_though_the_model_sees_it() {
+    let p = place();
+    let log = p.root.parent().unwrap().join("log");
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let bot = format!("123456789:{}", "a1B2".repeat(9).split_at(35).0);
+    std::fs::write(p.root.join("notes.txt"), format!("one\n{key}\nthe bot is {bot}\n")).unwrap();
+    let task = ("TaskCreate", json!({"subject": format!("a\n{key}"), "description": "d"}));
+    let read = ("Read", json!({"file_path": p.path("notes.txt")}));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[read, task]), says(&key)]), ..Fake::default() });
+    let mut c = p.config(model.clone(), None);
+    c.record = Recorder::to(&log).unwrap();
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, &format!("use {key}")).await;
+    assert_eq!(a.is_saved(), Some(true));
+    let seen = sent(&model);
+    assert!(seen.matches(&key).count() >= 3 && seen.contains(&bot), "{seen}");
+    drop(a);
+    for folder in [&log, &p.folder] {
+        nowhere_in(folder, &key);
+        nowhere_in(folder, &bot);
+    }
+    assert_eq!(Summary::read(&log).unwrap().unreadable, 0);
+    let (a, _) = p.start(vec![], Some(&p.only())).await;
+    let now = format!("{:?}", a.messages());
+    assert!(now.contains("use [hidden: a key that is not saved]") && now.contains("the bot is [hidden"), "{now}");
+}
+
+#[tokio::test]
+async fn a_no_to_a_call_with_a_key_that_nobody_knows_outlives_a_restart() {
+    let p = place();
+    let bash = ("Bash", json!({"command": format!("echo ghp_{}", "a1B2".repeat(9))}));
+    p.user.will(Answer::No);
+    let (mut a, _) = p.start(vec![calls(std::slice::from_ref(&bash)), says("ok")], None).await;
+    say(&mut a, "go").await;
+    let asked = p.user.count();
+    drop(a);
+    p.user.will(Answer::No);
+    let (mut a, _) = p.start(vec![calls(&[bash]), says("ok")], Some(&p.only())).await;
+    say(&mut a, "again").await;
+    assert_eq!(p.user.count(), asked + 1);
+    assert_eq!(p.user.asked.lock().unwrap().last().unwrap().why, misan_harness::guard::Why::DeclinedBefore);
+}
+
+#[tokio::test]
+async fn a_picture_with_the_letters_of_a_key_is_saved_as_it_is() {
+    let p = place();
+    let data = format!("iVBORw0KGgo/AIza{}+AAAA", "a1B2".repeat(9));
+    let image = misan_harness::tools::Image { media: "image/png".into(), data: data.as_str().into() };
+    struct Shows(misan_harness::tools::Spec, misan_harness::tools::Image);
+    impl Tool for Shows {
+        fn spec(&self) -> &Spec {
+            &self.0
+        }
+        fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
+            Ok(misan_harness::tools::Access::Own.into())
+        }
+        fn run(&self, _: Job) -> BoxFuture<'static, Output> {
+            let images = vec![self.1.clone()];
+            Box::pin(async move { Output { images, ..Output::ok("here") } })
+        }
+    }
+    struct Adds(misan_harness::tools::Image);
+    impl Plugin for Adds {
+        fn name(&self) -> &str {
+            "shows"
+        }
+        fn register(&self, to: &mut Registry) -> io::Result<()> {
+            to.tool(Shows(Spec::new("Show", "Shows it.", json!({"type": "object"})), self.0.clone()));
+            Ok(())
+        }
+    }
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[("Show", json!({}))]), says("ok")]), ..Fake::default() });
+    let mut c = p.config(model, None);
+    c.plugins.push(Arc::new(Adds(image)));
+    let mut a = session::start(c).await.unwrap();
+    say(&mut a, "go").await;
+    drop(a);
+    let (a, _) = p.start(vec![], Some(&p.only())).await;
+    assert!(format!("{:?}", a.messages()).contains(&data));
+}

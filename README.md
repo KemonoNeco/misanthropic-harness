@@ -19,7 +19,8 @@ Before a tool runs, the call has to pass a rule check that is proven to follow [
 - **History.** An agent can search its earlier sessions of a project, and what a summary left out.
 - **Agents with a role.** Instructions, personality, tools and models for each agent lie in a [folder of its own](#agents).
 
-It is a library without a program or window of its own, and still changing.
+The base is a library without a window. A [window in the terminal](#in-the-terminal) is there for those who want one. All of it is
+still changing.
 
 ## Where things are
 
@@ -28,7 +29,8 @@ It is a library without a program or window of its own, and still changing.
 | [crates/gate](crates/gate) | The rule check, proven with [Verus](https://github.com/verus-lang/verus) |
 | [crates/harness](crates/harness) | The base harness: core loop, guard, tools, model connections, record |
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
-| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy |
+| [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
+| [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -95,6 +97,53 @@ The tools of small MCP servers are there from the start. Those of large ones are
 cost the service's cache of the conversation once. `Server::deferred` decides otherwise.
 
 Commands don't get variables that look like they hold a key. If one needs it, say so: `settings.pass_env_to("gh", "GH_TOKEN")`.
+Then the whole command has the key. To let an agent use a service without that, add the plugin `keyed-requests`:
+
+```rust,ignore
+// Optional: no question for requests that only read.
+let settings = settings.allow("ApiRequest(github:GET)")?;
+// ...
+let github = Service::bearer("github", "https://api.github.com", "GH_TOKEN")?;
+config.plugins.push(Arc::new(KeyedRequests::new([github])));
+```
+
+### In the terminal
+
+The crate `misan-tui` puts a window around a session: the conversation, what the tools do, the questions of the guard, and a place to
+type. The harness doesn't know of it, so an app that leaves the crate out stays headless and doesn't compile any of it. With
+the crate, one line decides, for the same `Config`:
+
+```rust,ignore
+if window {
+    misan_tui::run(config).await?; // takes the place of `config.approver`
+} else {
+    let agent = session::start(config).await?;
+}
+```
+
+The program `misan` does this too. It opens the window, or does a single task without one if it gets `-p`:
+
+```bash
+cargo run -p misan-tui -- --model your-model
+cargo run -p misan-tui -- --model your-model -p "What does this project do?"
+```
+
+In the window, `/` shows the commands and Tab completes them:
+
+| Command | What it does |
+|---|---|
+| `/clear` | begins a new session with an empty conversation |
+| `/compact [what to keep]` | sums up the conversation to make room |
+| `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
+| `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
+| `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
+| `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
+
+Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
+`misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
+
+`--help` lists the options, such as the address of the service. Without a window nobody is
+asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
 
 ### Agents
 
