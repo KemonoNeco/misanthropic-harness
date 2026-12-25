@@ -1,10 +1,13 @@
 //! Puts a session together: the tools, the guard and what they share.
 
 use crate::agent::{Agent, Keep, Options, Slot, Summaries};
+use crate::features::Feature;
 use crate::guard::{Approver, Guard, Job, OneAtATime, Reviewer, Shared};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::history::History;
 use crate::layers::{self, Around, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
+use crate::memory::{self, Memory};
 use crate::plugin::{Base, Plugin, Registry, States, RESERVED, STATE};
 use crate::record::{Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
@@ -12,7 +15,7 @@ use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
 use crate::store::{json, new_id, project_name, Old, Saved, Store};
-use crate::tools::{agents, background, computer, findings, jobs, lsp, mcp, skill, talk, todo, web, workflow, worktree};
+use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
 use misan_gate::XTool;
@@ -66,6 +69,11 @@ pub struct Config {
     pub loops: Option<Limits>,
     /// Where the session is saved. It must not lie in the project. Without one, nothing is saved.
     pub store: Option<Store>,
+    /// The folder in which agents keep what later sessions should know: one part for this project, one for all. It must not
+    /// lie in the project. Without one, or with [`Feature::Memory`] in `off`, there is no memory.
+    pub memory: Option<PathBuf>,
+    /// Parts of the harness that this session does without.
+    pub off: Vec<Feature>,
     /// The id of a saved session to go on with. Then the system prompt is the one that it had.
     pub resume: Option<String>,
     /// Searches the web. Without one, there is no WebSearch.
@@ -117,6 +125,8 @@ impl Config {
             layered: true,
             loops: Some(Limits::default()),
             store: None,
+            memory: None,
+            off: vec![],
             resume: None,
             search: None,
             screen: None,
@@ -231,6 +241,12 @@ fn only(tools: Vec<Arc<dyn Tool>>, role: &Role) -> Vec<Arc<dyn Tool>> {
     tools.into_iter().filter(|t| names.iter().any(|n| n.eq_ignore_ascii_case(&t.spec().name))).collect()
 }
 
+/// The tools without those of what is switched off.
+fn without(mut tools: Vec<Arc<dyn Tool>>, off: &[Feature]) -> Vec<Arc<dyn Tool>> {
+    tools.retain(|t| !off.iter().any(|f| f.tools().contains(&t.spec().name.as_str())));
+    tools
+}
+
 /// What makes sub-agents of one role different.
 struct SubAgent {
     folder: Option<layers::Agent>,
@@ -294,6 +310,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
         c.settings.guard(s.folder());
     }
+    if let Some(folder) = &c.memory {
+        memory::check(folder, c.settings.project())?;
+        c.settings.guard_instructions(folder);
+    }
     let hidden = c.settings.env.hidden.clone();
     let (saver, old) = match (&c.store, &c.resume) {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
@@ -314,6 +334,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (Some(s), None) => (Some(Arc::new(s.begin(c.settings.project(), c.agent.as_deref(), hidden)?)), None),
     };
 
+    let past = saver.as_ref().map(|s| History::of(s, c.agent.clone(), c.settings.project())).map(Arc::new);
+
     // Who the agent is, and which agents it can start.
     let me = match (&c.agents, &c.agent) {
         (_, None) => None,
@@ -330,6 +352,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         layers::PROJECT.iter().for_each(|n| c.settings.guard_instructions(&project.join(n)));
     }
     let role = me.as_ref().map(|a| a.role.clone()).unwrap_or_default();
+    let off = [&c.off[..], &role.off].concat();
     let summaries_of = |role: &Role, models: &HashMap<_, _>| -> io::Result<Option<Summaries>> {
         let model = named(models, role.summaries.as_ref())?;
         Ok(model.map(|model| Summaries { model, fall_back: role.summaries_may_fall_back }))
@@ -394,8 +417,17 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         states: states.clone(),
     });
     let tasks = todo::Tasks::default();
-    plugins.base_hooks(todo::NAME, tasks.clone());
-    if let Some(limits) = c.loops {
+    if !off.contains(&Feature::Tasks) {
+        plugins.base_hooks(todo::NAME, tasks.clone());
+    }
+    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
+        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
+        None => None,
+    };
+    if let Some(m) = &memory {
+        plugins.base_hooks(memory::NAME, memory::Carries(m.clone()));
+    }
+    if let Some(limits) = c.loops.filter(|_| !off.contains(&Feature::LoopGuard)) {
         plugins.base_hooks(loops::NAME, LoopGuard::new(limits));
     }
     c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
@@ -469,7 +501,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let own: Arc<dyn Tool> = Arc::new(own);
             tools.iter_mut().filter(|t| Arc::ptr_eq(t, &skills)).for_each(|t| *t = own.clone());
         }
-        let tools = only(tools, &role);
+        let tools = without(only(tools, &role), &[&off[..], &role.off].concat());
         let model = named(&c.models, role.model.as_ref())?;
         options.system = match layered {
             true => around(&settings, model.as_ref().unwrap_or(&c.model), &program, &added, folder.as_ref(), true)?.text,
@@ -576,6 +608,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     ]);
     tools.extend(c.screen.map(|s| Arc::new(computer::Computer::new(s, questions)) as Arc<dyn Tool>));
     tools.extend(c.findings.map(|to| Arc::new(findings::ReportFindings::new(to)) as Arc<dyn Tool>));
+    tools.extend(memory.iter().flat_map(memory_tools::tools));
+    tools.extend(past.iter().flat_map(|h| history::tools(h, &shared)));
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
@@ -588,12 +622,20 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             return Err(wrong(format!("{who} may use the tool {name:?}, but there is none of that name.")));
         }
     }
-    let tools = hold_back(only(tools, &role), &c.hold_back);
+    let tools = hold_back(without(only(tools, &role), &off), &c.hold_back);
     // From here on the agent stops the tasks when it goes away.
     unstarted.0 = None;
     let agent = Agent::new(c.model, tools, guard, record, c.options);
     let agent = agent.background(from, running.clone()).in_session(model, place.clone());
     let mut agent = agent.summaries(c.summaries).steered_by(steer).made_from(prompt.sources.clone());
+
+    // As a note and not in the system prompt: it is neither the user's word nor the harness's.
+    let mut remembered = memory.map(|m| m.index()).filter(|t| !t.is_empty());
+    if let Some(old) = &old {
+        old.heard_others(&shared, past.as_deref());
+        // The conversation may have it already.
+        remembered = remembered.filter(|t| !old.has_heard(t));
+    }
 
     // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.
     let (mut worktree_before, mut agents_before) = (None, vec![]);
@@ -612,6 +654,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let text = since_then(&old, jobs_before, &untold, worktree.as_ref());
         team.were_there(gone);
         agent = agent.resume(old)?.hears_first(text);
+    }
+    if let Some(text) = remembered {
+        agent = agent.hears_first(text);
     }
     let Some(saver) = saver else { return Ok(agent) };
     let prompt = json(&prompt);

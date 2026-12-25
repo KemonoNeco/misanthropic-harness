@@ -54,7 +54,7 @@ fn value(v: &str) -> &str {
 }
 
 /// The front matter's simple `key: value` lines, and the text after it. Longer values go on in lines set further in.
-fn front(text: &str) -> (HashMap<&str, String>, &str) {
+pub(crate) fn front(text: &str) -> (HashMap<&str, String>, &str) {
     let text = text.trim_start_matches('\u{feff}');
     let mut found = HashMap::new();
     let mut lines = text.split_inclusive('\n');
