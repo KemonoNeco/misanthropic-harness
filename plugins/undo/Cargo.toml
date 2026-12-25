@@ -1,0 +1,21 @@
+[package]
+name = "misan-plugin-undo"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Keeps the state of files before an agent changes them, so that the user can have it back."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.55.0", features = ["rt"] }
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"
