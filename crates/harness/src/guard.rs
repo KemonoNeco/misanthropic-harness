@@ -233,6 +233,8 @@ struct Book {
     own_hosts: HashSet<String>,
     /// What connectors and the web gave, to notice when it is saved to memory.
     foreign: Foreign,
+    /// Whether there was any such text, however short.
+    heard_others: bool,
 }
 
 /// The command of a call, or a path in one of its spellings.
@@ -343,7 +345,14 @@ impl Shared {
 
     /// Call this with what a tool gave whose output is the words of others.
     pub(crate) fn heard(&self, by: XOrigin, text: &str) {
-        self.book().foreign.add(by, text);
+        let mut book = self.book();
+        book.heard_others = true;
+        book.foreign.add(by, text);
+    }
+
+    /// Whether this session had text from a connector, the web or another place outside before it.
+    pub fn heard_others(&self) -> bool {
+        self.book().heard_others
     }
 
     /// The refused deed that this text asks another agent for, if it names one word for word.
@@ -528,6 +537,10 @@ impl Job {
     }
     pub(crate) fn shared(&self) -> &Shared {
         &self.shared
+    }
+    /// Whether this session had text from a connector, the web or another place outside before it.
+    pub fn heard_others(&self) -> bool {
+        self.shared.heard_others()
     }
     /// The agent that made this call, and its session.
     pub fn sender(&self) -> Sender {
@@ -819,6 +832,12 @@ impl Guard {
         self.place.now().project().into()
     }
 
+    /// Lets the agent change what it wrote about itself without asking each time. Call this before anything was refused, since
+    /// a later no of the user counts more.
+    pub(crate) fn may_shape_itself(&mut self) {
+        self.monitor.record(XFact::SelfShapingAllowed);
+    }
+
     /// Counts tools as loaded that were loaded in an earlier run of the session.
     pub(crate) fn loaded_before(&mut self, name: &str, tool: XTool) {
         self.monitor.record(XFact::Loaded { tool });
@@ -1054,14 +1073,28 @@ impl Guard {
             return refused("hidden key", why);
         }
 
+        // A tool that only says that it has this effect gets all of its arguments looked at.
+        if plan.shapes_self.is_none() && plan.effects.iter().any(|e| matches!(e, XEffect::ShapeSelf)) {
+            let mut all = String::new();
+            words(&call.input, &mut all);
+            plan.shapes_self = Some(all);
+        }
+        if plan.shapes_self.as_deref().is_some_and(has_secret) {
+            return refused("hidden key", "This holds a key or password, and those are not kept in what you write about yourself. Leave it out.");
+        }
         // What stays for later sessions could else bring them the words of others as the agent's own.
-        let copied = plan.remembers.as_deref().and_then(|t| {
+        let lasting = [plan.remembers.as_deref(), plan.shapes_self.as_deref()].into_iter().flatten();
+        let copied = {
             let book = self.shared.book();
-            book.foreign.source(t, &book.user_messages)
-        });
+            let mut found: Vec<_> = lasting.filter_map(|t| book.foreign.source(t, &book.user_messages)).collect();
+            // A connector counts before the web.
+            found.sort_by_key(|by| !matches!(by, XOrigin::Connector));
+            found.first().copied()
+        };
         if matches!(copied, Some(XOrigin::Observed)) {
             plan.always_ask = true;
-            plan.says = Some("This memory repeats text from the web or another place outside, word for word. Later sessions will read it.".into());
+            let what = if plan.shapes_self.is_some() { "What the agent writes about itself here" } else { "This memory" };
+            plan.says = Some(format!("{what} repeats text from the web or another place outside, word for word. Later sessions will read it."));
         }
 
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
@@ -1135,7 +1168,7 @@ impl Guard {
             form_from_observed_link: false,
             gathers_personal: false,
             prompted_by: XOrigin::User,
-            writes_memory: plan.remembers.is_some(),
+            writes_memory: plan.remembers.is_some() || plan.shapes_self.is_some(),
             content: copied.unwrap_or(XOrigin::Agent),
             pointer_only: false,
             discards: plan.discards,
@@ -1264,6 +1297,7 @@ impl Guard {
 
     fn effects(&self, plan: &Plan) -> Vec<XEffect> {
         let mut found = plan.effects.clone();
+        found.extend(plan.shapes_self.is_some().then_some(XEffect::ShapeSelf));
         match &plan.access {
             Access::Shell(c) => {
                 found.extend(effects::of_command(c));

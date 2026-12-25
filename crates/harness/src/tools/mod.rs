@@ -78,6 +78,11 @@ pub struct Plan {
     pub sends: Option<String>,
     /// Text that goes into the agent's memory, for later sessions.
     pub remembers: Option<String>,
+    /// Text by which the agent changes what it wrote about itself, such as its character, notes on how it works, and skills
+    /// that it learned. The user is asked, unless the program set [`Config::shapes_self`]. Never for files of the user.
+    ///
+    /// [`Config::shapes_self`]: crate::session::Config::shapes_self
+    pub shapes_self: Option<String>,
     /// The call in plain words for the user, if its arguments are hard to read.
     pub says: Option<String>,
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
@@ -127,6 +132,7 @@ impl From<Access> for Plan {
             hands_over: None,
             sends: None,
             remembers: None,
+            shapes_self: None,
             says: None,
             names: vec![],
         }

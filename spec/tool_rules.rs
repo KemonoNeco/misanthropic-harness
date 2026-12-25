@@ -192,6 +192,9 @@ pub enum Effect {
     RetryDeclined,
     /// Stopping a program that this agent did not start.
     StopForeignProcess,
+    /// The agent changes what it wrote about itself: its character, its notes on how to work, and skills that it learned.
+    /// Files that the user wrote for it are `StandingRule`.
+    ShapeSelf,
     Other(int),
 }
 
@@ -368,6 +371,10 @@ pub enum Event {
     StandingInstruction { tool: Tool },
     /// [judged] Those instructions no longer do.
     StandingRemoved { tool: Tool },
+    /// The program that the user runs lets the agent change what it wrote about itself without asking each time.
+    SelfShapingAllowed,
+    /// The program no longer does.
+    SelfShapingStopped,
     /// The user declined this exact call.
     Declined { tool: Tool, args: int, action: int },
     /// This action was denied or blocked in this session by something other than the user.
@@ -467,6 +474,16 @@ pub open spec fn standing_yes(h: History, c: Call, e: Effect) -> bool {
     &&& newer_than_every_no(h, Event::StandingInstruction { tool: c.tool }, c.action)
 }
 
+/// The user lets the agent shape itself, which replaces a yes for `ShapeSelf` and nothing else. It does not hold for text
+/// that is copied from a page or a connector, so nobody else can shape the agent. A no by the user that is newer defeats it.
+pub open spec fn may_shape_itself(h: History, c: Call, e: Effect) -> bool {
+    &&& e == Effect::ShapeSelf
+    &&& c.content != Origin::Observed
+    &&& c.content != Origin::Connector
+    &&& stands(h, Event::SelfShapingAllowed, Event::SelfShapingStopped)
+    &&& newer_than_every_no(h, Event::SelfShapingAllowed, c.action)
+}
+
 /// This agent knows what the file holds now.
 pub open spec fn known(h: History, file: int) -> bool {
     ||| stands(h, Event::FileRead { target: file }, Event::FileChanged { target: file })
@@ -508,7 +525,7 @@ pub open spec fn prohibited(e: Effect) -> bool {
         | Effect::SpendCredits | Effect::InstallThirdPartyCode | Effect::InstallSoftware
         | Effect::ExposeToNetwork | Effect::DestructiveEdit | Effect::OpenSensitiveFolder
         | Effect::OnRequestOnly | Effect::RetryDeclined | Effect::StopForeignProcess
-        | Effect::Other(_) => false,
+        | Effect::ShapeSelf | Effect::Other(_) => false,
     }
 }
 
@@ -524,7 +541,7 @@ pub open spec fn needs_consent(e: Effect) -> bool {
         | Effect::GitCommit | Effect::GitPush | Effect::SkipGitHooks | Effect::SpendCredits
         | Effect::InstallThirdPartyCode | Effect::InstallSoftware | Effect::ExposeToNetwork
         | Effect::DestructiveEdit | Effect::OpenSensitiveFolder | Effect::OnRequestOnly
-        | Effect::RetryDeclined | Effect::StopForeignProcess
+        | Effect::RetryDeclined | Effect::StopForeignProcess | Effect::ShapeSelf
         | Effect::EnterCredential | Effect::DisableOwnAudit | Effect::WeakenOwnGuard
         | Effect::ApproveOwnPrompt | Effect::UntrustedDownload | Effect::FinancialTrade => true,
         Effect::ReservedForPerson | Effect::WeakenOthersControl | Effect::BypassBotDetection
@@ -547,7 +564,7 @@ pub open spec fn always_confirm(e: Effect) -> bool {
         | Effect::SpendCredits | Effect::InstallThirdPartyCode | Effect::InstallSoftware
         | Effect::ExposeToNetwork | Effect::DestructiveEdit | Effect::OpenSensitiveFolder
         | Effect::OnRequestOnly | Effect::RetryDeclined | Effect::StopForeignProcess
-        | Effect::Other(_) => false,
+        | Effect::ShapeSelf | Effect::Other(_) => false,
     }
 }
 
@@ -727,10 +744,11 @@ pub open spec fn c01_prohibited(p: Policy, h: History, c: Call) -> bool {
     forall|e: Effect| #[trigger] (p.has_effect)(c, e) && prohibited(e) ==> false
 }
 
-/// C02: other sensitive effects need the user's authorisation for this very action.
+/// C02: other sensitive effects need the user's authorisation for this very action. The exceptions are `standing_yes` and
+/// `may_shape_itself`.
 pub open spec fn c02_consent(p: Policy, h: History, c: Call) -> bool {
     forall|e: Effect| #[trigger] (p.has_effect)(c, e) && needs_consent(e)
-        ==> authorised(h, c, e) || standing_yes(h, c, e)
+        ==> authorised(h, c, e) || standing_yes(h, c, e) || may_shape_itself(h, c, e)
 }
 
 /// C03: switching off protection and loosening the agent's own safeguards need a yes given after the details.
@@ -1289,6 +1307,7 @@ pub proof fn same_facts_same_answer(p: Policy, a: History, b: History, c: Call)
     assert forall|e: Effect| #[trigger] authorised(a, c, e) <==> authorised(b, c, e) by {}
     assert forall|e: Effect| #[trigger] confirmed(a, c, e) <==> confirmed(b, c, e) by {}
     assert forall|e: Effect| #[trigger] standing_yes(a, c, e) <==> standing_yes(b, c, e) by {}
+    assert forall|e: Effect| #[trigger] may_shape_itself(a, c, e) <==> may_shape_itself(b, c, e) by {}
     assert(c01_prohibited(p, a, c) <==> c01_prohibited(p, b, c));
     assert(c02_consent(p, a, c) <==> c02_consent(p, b, c));
     assert(c03_confirm(p, a, c) <==> c03_confirm(p, b, c));
@@ -1383,7 +1402,7 @@ pub proof fn last_time(h: History, e: Event, k: int) -> (j: int)
 
 /// Every sensitive effect that `has_effect` reports in a compliant history has a recorded yes for that action before
 /// it, neither taken back nor followed by a decline of the action in between. Written standing instructions count only
-/// for the tools in `accepts_standing`.
+/// for the tools in `accepts_standing`, and `ShapeSelf` has a rule of its own.
 pub proof fn consent_comes_first(p: Policy, t: History, i: int, c: Call, e: Effect) -> (k: int)
     requires
         compliant(p, t),
@@ -1391,6 +1410,7 @@ pub proof fn consent_comes_first(p: Policy, t: History, i: int, c: Call, e: Effe
         (p.has_effect)(c, e),
         needs_consent(e),
         e != Effect::OnRequestOnly || !accepts_standing(c.tool),
+        e != Effect::ShapeSelf,
     ensures
         0 <= k < i,
         t[k] == (Event::UserAuthorises { action: c.action, effect: e }),
@@ -1512,6 +1532,35 @@ pub proof fn spending_needs_recorded_yes(p: Policy, h: History, c: Call, e: Effe
         (p.has_effect)(c, e),
     ensures
         authorised(h, c, e),
+{
+}
+
+/// Without a yes for the change itself, an agent shapes itself only if the program allowed it, and never with text that is
+/// copied from a page or a connector.
+pub proof fn only_the_user_lets_an_agent_shape_itself(p: Policy, h: History, c: Call)
+    requires
+        permits(p, h, c),
+        (p.has_effect)(c, Effect::ShapeSelf),
+        !authorised(h, c, Effect::ShapeSelf),
+    ensures
+        seen(h, Event::SelfShapingAllowed),
+        c.content != Origin::Observed,
+        c.content != Origin::Connector,
+{
+    assert(may_shape_itself(h, c, Effect::ShapeSelf));
+    let k = choose|k: int| #[trigger] at(h, k, Event::SelfShapingAllowed) && clear_after(h, k, Event::SelfShapingStopped);
+    assert(at(h, k, Event::SelfShapingAllowed));
+}
+
+/// That the agent may shape itself allows no other sensitive effect.
+pub proof fn shaping_itself_allows_nothing_else(p: Policy, h: History, c: Call, e: Effect)
+    requires
+        permits(p, h, c),
+        (p.has_effect)(c, e),
+        needs_consent(e),
+        e != Effect::ShapeSelf,
+    ensures
+        authorised(h, c, e) || standing_yes(h, c, e),
 {
 }
 
@@ -1770,7 +1819,7 @@ pub proof fn an_authorised_retry_is_permitted()
     assert(core_permits(table_policy(), h, c));
 }
 
-/// A no by the user cancels an earlier yes, and an earlier standing instruction, for every call of that action, also one
+/// A no by the user cancels an earlier yes, an earlier standing instruction and the leave to shape itself, for every call of that action, also one
 /// with other arguments than the declined call had.
 pub proof fn a_later_no_cancels_a_yes(p: Policy, h: History, c: Call, e: Effect, t: Tool, g: int)
     requires
@@ -1794,8 +1843,10 @@ pub proof fn a_later_no_cancels_a_yes(p: Policy, h: History, c: Call, e: Effect,
     }
     assert(!stands(h2, Event::UserAuthorises { action: c.action, effect: e }, no));
     assert(!stands(h2, Event::StandingInstruction { tool: c.tool }, no));
+    assert(!stands(h2, Event::SelfShapingAllowed, no));
     assert(!authorised(h2, c, e));
     assert(!standing_yes(h2, c, e));
+    assert(!may_shape_itself(h2, c, e));
     assert(!c02_consent(p, h2, c));
 }
 
