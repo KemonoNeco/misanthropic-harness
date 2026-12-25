@@ -7,7 +7,7 @@
 mod state;
 mod store;
 
-pub use store::{Back, Step, Store, Watched};
+pub use store::{Back, Kept, Step, Store, Watched};
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -51,7 +51,7 @@ impl Plugin for Undo {
         to.rule(move |call: &Look| {
             let inside = |text: &str| text.replace('\\', "/").to_lowercase().contains(&folder);
             let named = match call.access {
-                Access::Read(p) | Access::Change(p) => p.real().iter().any(|p| inside(&display(p))),
+                Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().any(|p| inside(&display(p))),
                 Access::Shell(c) => inside(c),
                 _ => false,
             };

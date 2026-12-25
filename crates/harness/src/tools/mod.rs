@@ -98,6 +98,9 @@ pub enum Access {
     Change(Paths),
     /// Runs a command line.
     Shell(String),
+    /// Runs something that is held in these folders by a fence: it can change files there, but reach nothing else, and no
+    /// network. Runs without asking where files may be changed without asking. Only for a tool that makes sure of this.
+    Within(Paths),
     /// Fetches from this web address.
     Web(String),
     /// Touches only the harness's own state, such as the task list. Runs without asking.
@@ -109,7 +112,7 @@ pub enum Access {
 impl Access {
     pub fn paths(&self) -> &[PathBuf] {
         match self {
-            Access::Read(p) | Access::Change(p) => p.real(),
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real(),
             _ => &[],
         }
     }

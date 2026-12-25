@@ -556,7 +556,7 @@ impl Job {
     pub fn named_paths(&self) -> &Paths {
         static NONE: std::sync::LazyLock<Paths> = std::sync::LazyLock::new(Paths::default);
         match &self.plan.access {
-            Access::Read(p) | Access::Change(p) => p,
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p,
             _ => &NONE,
         }
     }
@@ -652,6 +652,8 @@ impl Cleared {
             Access::Read(p) => p.real().iter().any(|p| is_outside(p)),
             // Such as the page that curl gets.
             Access::Shell(c) => names_outside(c) || effects::loads(c),
+            // It is not known what it read.
+            Access::Within(_) => true,
             _ => false,
         };
         let reaches_out = match &self.job.plan.access {
@@ -1147,7 +1149,7 @@ impl Guard {
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
         let subject = match &plan.access {
             Access::Shell(c) => Subject::Command(c),
-            Access::Read(p) | Access::Change(p) => Subject::Paths(p),
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => Subject::Paths(p),
             Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),
             Access::Own | Access::Outside => Subject::Nothing,
         };
@@ -1160,7 +1162,7 @@ impl Guard {
             (Decision::Ask, _) if decision != Decision::Deny => decision = Decision::Ask,
             _ => {}
         }
-        let files = if let Access::Read(p) | Access::Change(p) = &plan.access { Some(p) } else { None };
+        let files = if let Access::Read(p) | Access::Change(p) | Access::Within(p) = &plan.access { Some(p) } else { None };
         if self.settings.refuses_keys(files, look.opens) {
             self.refuse(&[&call.name], false, call, &plan);
             return refused("keys", format!(
@@ -1278,7 +1280,7 @@ impl Guard {
                 return Err(e);
             }
         };
-        if let (true, Access::Read(p) | Access::Change(p)) = (waited, &plan.access) {
+        if let (true, Access::Read(p) | Access::Change(p) | Access::Within(p)) = (waited, &plan.access) {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
                 self.spend(number, &effects);
@@ -1358,11 +1360,11 @@ impl Guard {
                 found.extend(effects::of_command(c));
                 found.extend(self.settings.command_changes_agent(c));
             }
-            Access::Read(p) | Access::Change(p) => {
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => {
                 if self.settings.any_sensitive(p) {
                     found.push(XEffect::OpenSensitiveFolder);
                 }
-                if let Access::Change(p) = &plan.access {
+                if let Access::Change(p) | Access::Within(p) = &plan.access {
                     found.extend(self.settings.changes_agent(p));
                 }
             }
@@ -1399,7 +1401,7 @@ impl Guard {
         }
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
-            Access::Change(p) => self.settings.may_change(p),
+            Access::Change(p) | Access::Within(p) => self.settings.may_change(p),
             Access::Shell(_) | Access::Web(_) | Access::Outside => false,
         };
         if safe {

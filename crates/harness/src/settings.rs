@@ -392,6 +392,11 @@ impl Settings {
         }
     }
 
+    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do.
+    pub fn stays_as_it_is(&self, path: &Path) -> bool {
+        self.is_protected(path) || self.on_agent(path, false).is_some()
+    }
+
     pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
         paths.both().filter_map(|p| self.on_agent(p, false)).collect()
     }

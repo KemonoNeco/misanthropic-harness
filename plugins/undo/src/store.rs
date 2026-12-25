@@ -3,7 +3,7 @@
 use crate::state::{keep, put, remove, State};
 use misan_harness::settings::display;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -181,16 +181,18 @@ impl Store {
         })
     }
 
-    /// Notes the whole state of these folders before a script. `skips` names what it can't change. The script must not be able to
-    /// write into the files that [`Watched::linked`] gives, only move, delete or replace them.
+    /// Notes the whole state of these folders before a script. `skips` names what is left out: the script must not be able to
+    /// change it. Neither may it write into the files of [`Watched::files`] that are not copied, only move, delete or replace them.
     pub fn watch(&self, what: &str, folders: &[PathBuf], skips: impl Fn(&Path) -> bool) -> io::Result<Watched> {
         let mut step = Step { id: number(), what: what.into(), files: BTreeMap::new() };
+        let mut skipped = BTreeSet::new();
         let mut look = || -> io::Result<()> {
             let (mut copied, mut left) = (0, folders.to_vec());
             while let Some(dir) = left.pop() {
                 for e in std::fs::read_dir(&dir)? {
                     let path = e?.path();
                     if skips(&path) {
+                        skipped.insert(path);
                         continue;
                     }
                     if step.files.len() >= MOST_FILES {
@@ -215,7 +217,7 @@ impl Store {
             let _ = std::fs::remove_dir_all(self.place(step.id));
             return Err(e);
         }
-        Ok(Watched { store: self.clone(), step, folders: folders.to_vec() })
+        Ok(Watched { store: self.clone(), step, folders: folders.to_vec(), skipped })
     }
 
     /// Puts all files of a step back, or only this one. Files that were changed since stay, unless `force` is set. What is there
@@ -296,16 +298,46 @@ pub struct Watched {
     store: Store,
     step: Step,
     folders: Vec<PathBuf>,
+    skipped: BTreeSet<PathBuf>,
+}
+
+/// What was noted about a file or folder before a script.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kept {
+    Folder,
+    Copied,
+    /// Only a second name was kept, so what is written into the file is in there too.
+    Linked,
+    /// A link, which stays as it is.
+    Not,
 }
 
 impl Watched {
-    /// The files of which only a second name was kept.
-    pub fn linked(&self) -> Vec<PathBuf> {
-        self.step.files.iter().filter(|(_, e)| matches!(e.kept, Some((_, false)))).map(|(p, _)| p.clone()).collect()
+    /// All that is in the folders, apart from what was left out. A folder comes before what is in it.
+    pub fn files(&self) -> impl Iterator<Item = (&Path, Kept)> {
+        self.step.files.iter().map(|(p, e)| {
+            let kept = match (&e.before, &e.kept) {
+                (State::Dir, _) => Kept::Folder,
+                (_, Some((_, true))) => Kept::Copied,
+                (_, Some((_, false))) => Kept::Linked,
+                _ => Kept::Not,
+            };
+            (p.as_path(), kept)
+        })
     }
 
-    /// Notes what the script did, and lets go of all files that are as they were. Gives the step if there was a change.
-    pub fn done(mut self, skips: impl Fn(&Path) -> bool) -> io::Result<Option<Step>> {
+    pub fn skipped(&self) -> &BTreeSet<PathBuf> {
+        &self.skipped
+    }
+
+    /// Where the kept files are.
+    pub fn place(&self) -> PathBuf {
+        self.store.place(self.step.id)
+    }
+
+    /// Notes what the script did, and lets go of all files that are as they were. Gives the step if there was a change. What
+    /// was left out before still is, and nothing else.
+    pub fn done(mut self) -> io::Result<Option<Step>> {
         let place = self.store.place(self.step.id);
         let mut left = self.folders.clone();
         while let Some(dir) = left.pop() {
@@ -313,7 +345,7 @@ impl Watched {
             for e in all {
                 let e = e?;
                 let path = e.path();
-                if skips(&path) {
+                if self.skipped.contains(&path) {
                     continue;
                 }
                 if e.file_type()?.is_dir() {

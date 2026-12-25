@@ -1,6 +1,6 @@
 use misan_harness::guard::Answer;
 use misan_harness::settings::display;
-use misan_plugin_undo::{Step, Store, Undo};
+use misan_plugin_undo::{Kept, Step, Store, Undo};
 use misan_testkit::{calls, Kit};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -42,7 +42,7 @@ fn a_hundred_moves_changes_and_deletions_are_undone_to_the_byte_and_again() {
     let before = all(&root);
     let store = Store::open(kept.path()).unwrap();
     let watched = store.watch("sorting", std::slice::from_ref(&root), never).unwrap();
-    assert_eq!(watched.linked().len(), 12);
+    assert_eq!(watched.files().filter(|f| f.1 == Kept::Linked).count(), 12);
     for i in 0..100 {
         let file = root.join(format!("f{}/{i}.bin", i % 7));
         match i % 4 {
@@ -64,7 +64,7 @@ fn a_hundred_moves_changes_and_deletions_are_undone_to_the_byte_and_again() {
     std::fs::remove_dir(root.join("f2/empty")).unwrap();
     std::fs::write(root.join("f2/empty"), "x").unwrap();
     let after = all(&root);
-    let step = watched.done(never).unwrap().unwrap();
+    let step = watched.done().unwrap().unwrap();
     let back = store.back(step.id, None, false).unwrap();
     assert!(back.left.is_empty(), "{:?}", back.left);
     assert!(all(&root) == before, "not as before");
@@ -86,7 +86,7 @@ fn what_was_changed_since_stays_unless_the_user_wants_it() {
     let watched = store.watch("x", std::slice::from_ref(&root), never).unwrap();
     std::fs::write(&a, "a2").unwrap();
     std::fs::write(&b, "b2").unwrap();
-    let step: Step = watched.done(never).unwrap().unwrap();
+    let step: Step = watched.done().unwrap().unwrap();
     std::fs::write(&b, "by the user").unwrap();
     let back = store.back(step.id, None, false).unwrap();
     assert!(back.done == [a.clone()] && back.left[0].0 == b && back.left[0].1.contains("changed since"));
@@ -102,7 +102,7 @@ fn nothing_is_kept_of_a_script_that_changed_nothing_or_of_a_folder_that_is_too_l
     let root = dir.path().canonicalize().unwrap();
     std::fs::write(root.join("a"), "a").unwrap();
     let store = Store::open(kept.path()).unwrap();
-    assert!(store.watch("x", std::slice::from_ref(&root), never).unwrap().done(never).unwrap().is_none());
+    assert!(store.watch("x", std::slice::from_ref(&root), never).unwrap().done().unwrap().is_none());
     for i in 0..210 {
         // Up to this size each is copied, and together it is too much.
         std::fs::File::create(root.join(i.to_string())).unwrap().set_len(1_000_000).unwrap();

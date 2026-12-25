@@ -2138,6 +2138,14 @@ dependencies = [
 name = "misan-plugin-fence"
 version = "0.1.0"
 dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-undo",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
