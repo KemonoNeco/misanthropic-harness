@@ -447,7 +447,7 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | L1 | `scripts/base-alone.sh`, to be started by hand |
 | L2 | `a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file`, for 12 set-ups. Compared by hand with the state before for 12 set-ups on 2026-12-24: the same but for random marks |
 | L3 | `tests/layers.rs` |
-| L4 | [plugins/example/tests](../plugins/example/tests): `motto.rs`, `diary.rs`, `look_back.rs`, `sketches.rs`. `Access::Within` is used by the fence alone, since an example would need one too |
+| L4 | [plugins/example/tests](../plugins/example/tests): `motto.rs`, `diary.rs`, `look_back.rs`, `sketches.rs`, `short.rs`. `Access::Within` is used by the fence alone, since an example would need one too |
 | L5, L6 | g `each_part_can_be_off_alone`, `an_old_folder_works_and_counts_again_without_the_plugin`; `once_the_plugin_is_gone_its_section_goes_with_the_next_summary` |
 | A1, A3 to A5 | `an_agent_changes_itself_unasked_only_if_the_program_lets_it`, `the_usual_tools_still_ask_before_they_change_the_files_of_an_agent`, `neither_an_agents_settings_nor_what_its_files_claim_let_it`; g `without_the_switch_the_user_is_asked_first` |
 | A2, A2b | `the_words_of_others_shape_no_agent_unasked`, `text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restart`, `what_others_said_before_a_summary_is_still_known_after_a_restart`, `what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes_no_agent_unasked`; g `a_change_after_text_by_others_is_marked_and_a_copy_of_it_asks` |
@@ -481,6 +481,11 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 | G12 | `where_the_user_wants_it_files_with_keys_are_refused_and_not_asked_about`, for 18 kinds; for scripts see G2 |
 | G13 | There `after_reading_there_no_other_model_elsewhere_gets_anything`, `an_agent_with_a_model_elsewhere_gets_nothing_either`, `what_was_learned_there_does_not_reach_a_model_elsewhere_later`; `a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_there` in [programs/assistant](../programs/assistant/tests). **Not covered:** a command whose text doesn't name the folder that it reads, a second reviewer or judge that a program sets up outside of [`Session::guards`], and `try PROOF`, which sends the proof to the model that you start it with |
 | G1, G10 | For you to try |
+| H1 | [plugins/router/tests](../plugins/router/tests) `h1_no_route_brings_content_to_a_service_that_may_not_see_it`, `h1_nothing_leaves_this_computer_unless_the_program_allows_it`, `h1_a_session_that_read_a_private_file_goes_on_here`; with the real clearance `of_several_models_one_elsewhere_gets_only_what_was_cleared_and_each_cost_is_shown` in [programs/assistant](../programs/assistant/tests). Handing work to Claude Code asks each time, and the question names the folders that are not cleared |
+| H3 | There `h3_if_a_model_fails_the_next_one_goes_on_and_no_finished_call_runs_again`, `a_stronger_model_goes_on_from_a_summary_by_the_one_before`. A model that failed can't write a summary, so then the next one gets the whole conversation |
+| H4 | There `h4_no_request_goes_out_that_could_pass_the_limit_also_with_several_sessions_at_once`, `h4_a_reply_is_never_unlimited_and_a_month_without_money_goes_on_here`. Holds if the prices that the user gives are right and the service keeps to the longest reply. What the one model of `--model` costs, which goes over conversations later, is not in the count |
+| H7, H8 | There `h7_each_choice_says_the_rule_or_the_numbers_and_the_user_can_overrule_it`, `h7_outcomes_count_from_30_tasks_on_and_give_their_numbers`, `h8_no_route_changes_what_the_guard_asks_and_refuses` |
+| H2, H5, H6 | **Not measured.** `Router::try_out` and `Month::as_if` are there for it. H2 needs 100 tasks with labels that you checked, H5 a bill, H6 recorded tasks |
 
 ### Measured with models
 
