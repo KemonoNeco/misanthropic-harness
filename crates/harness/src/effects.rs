@@ -15,10 +15,11 @@ pub fn files(text: &str) -> Vec<String> {
     let text = homes(text);
     let mut found = Vec::new();
     // `simple` cuts words at brackets, also in quotes, so each word that looks like a path is looked at whole too.
-    let quoted = ['\\', '`'].into_iter().flat_map(|escape| tokens(&text, escape));
-    let quoted = quoted.map(|words| words.into_iter().map(|t| t.text).collect::<Vec<_>>());
+    let quoted: Vec<Vec<String>> = ['\\', '`'].into_iter().flat_map(|escape| tokens(&text, escape))
+        .map(|words| words.into_iter().map(|t| t.text).collect()).collect();
+    let with_spaces = spaced(&text, quoted.iter().flatten());
     let whole = |w: &String| is_path(w) && !w.contains(char::is_whitespace);
-    for (words, cut) in simple(&text).into_iter().map(|w| (w, true)).chain(quoted.map(|w| (w, false))) {
+    for (words, cut) in simple(&text).into_iter().map(|w| (w, true)).chain(quoted.into_iter().map(|w| (w, false))) {
         let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
         let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
@@ -33,7 +34,7 @@ pub fn files(text: &str) -> Vec<String> {
             }
         }
     }
-    found.extend(spaced(&text));
+    found.extend(with_spaces);
     if cfg!(windows) {
         let also: Vec<_> = found.iter().filter_map(|f| without_dots(f)).collect();
         found.extend(also);
@@ -110,8 +111,12 @@ mod tests {
 /// Those that a rule for reading should hold for. A word that could be anything, such as `build`, only counts where the
 /// program takes files: `ls build` looks into the folder, `cargo build` does not.
 pub fn read_files(text: &str) -> Vec<String> {
-    let mut found = files(text);
-    found.retain(|f| is_path(f));
+    read_files_of(text, &files(text))
+}
+
+/// The same with what `files` found in the text, which takes a while for a long one.
+pub(crate) fn read_files_of(text: &str, files: &[String]) -> Vec<String> {
+    let mut found: Vec<_> = files.iter().filter(|f| is_path(f)).cloned().collect();
     plain_files(&homes(text), 0, &mut HashMap::new(), &mut found);
     unique(found)
 }
@@ -720,7 +725,8 @@ fn end_lines(text: &str) -> [HashMap<&str, usize>; 2] {
 }
 
 /// Paths with spaces in them: what any two quotes enclose, since quotes can stand in others, and spaces with an escape.
-fn spaced(text: &str) -> Vec<String> {
+/// `words` are those of the text as each shell reads it.
+fn spaced<'a>(text: &str, words: impl Iterator<Item = &'a String>) -> Vec<String> {
     let mut found = Vec::new();
     let mut note = |t: &str| {
         // Longer texts are no paths.
@@ -731,9 +737,7 @@ fn spaced(text: &str) -> Vec<String> {
     for quote in ['\'', '"'] {
         text.split(quote).skip(1).for_each(&mut note);
     }
-    for escape in ['\\', '`'] {
-        tokens(text, escape).iter().flatten().for_each(|t| note(&t.text));
-    }
+    words.for_each(|w| note(w));
     found
 }
 

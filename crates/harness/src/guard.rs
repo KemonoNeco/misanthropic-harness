@@ -1133,19 +1133,19 @@ impl Guard {
         let look = move || {
             let (dots, deep) = (dots || command.contains("dotglob"), recurses(&command));
             let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), dots, deep);
+            let files = effects::files(&command);
             let mut reading = (Decision::Unset, None);
             if settings.hides_files("Read") {
-                let mut files = effects::read_files(&command);
-                let (more, too_much) = settings.expand_in(&files, &bases, dots, deep);
-                files.extend(more);
-                reading = settings.decide_reading_from(&files, &bases);
+                let mut read = effects::read_files_of(&command, &files);
+                let (more, too_much) = settings.expand_in(&read, &bases, dots, deep);
+                read.extend(more);
+                reading = settings.decide_reading_from(&read, &bases);
                 too_many = too_many.or(too_much);
                 // It can't be told whether a rule is about one of them.
                 if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
                     reading = (Decision::Ask, Some(word.clone()));
                 }
             }
-            let files = effects::files(&command);
             let opens = too_many.is_some()
                 || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
                 || settings.holds_credentials_in(&bases[1..], &files)
