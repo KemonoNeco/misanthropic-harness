@@ -1,0 +1,58 @@
+crates/tui/src/terminal.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-171
+crates/harness/src/model/http.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 23-24,39-40,75,77,106-147,227-231
+crates/tui/src/command.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-80
+crates/tui/src/tests.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-731
+README.md
+  s_afa4b1a5c2de0c::t_686839d0f31796 22-23,32,110-146
+  s_afa4b1a5c2de0c::t_56047bffa6a00b 147
+crates/tui/src/menu.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-81
+crates/harness/tests/long.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 6,10,643-696
+crates/harness/src/agent.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 69-72,128-139,500-504,510-514,612,955,1090,1095,1113-1134,1137,1144-1145,1154,1239-1244,1250-1251,1265,1275,1329
+crates/harness/src/model/claude.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 3,6,36,54-55,59-64,201
+crates/tui/src/ask.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-253
+crates/tui/src/view.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-370
+crates/tui/src/main.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-324
+crates/tui/src/text.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-116
+crates/tui/src/lib.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-247
+docs/architecture.md
+  s_afa4b1a5c2de0c::t_686839d0f31796 71-82
+crates/tui/src/link.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-162
+crates/harness/tests/connections.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 841-882,1321-1332
+crates/tui/src/app.rs
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-783
+crates/tui/Cargo.toml
+  s_afa4b1a5c2de0c::t_686839d0f31796 1-31
+Cargo.lock
+  s_afa4b1a5c2de0c::t_785c69febec144 78,118-126,200-205,222,290-295,328-336,448-461,491-499,604-631,660-721,776-784,1414,1518-1523,1601-1609,1620-1632,1648-1656,1767-1777,1810-1815,1876-1884,1909-1923,1957-1965,2039,2056,2138-2153,2201-2206,2216-2224,2386-2441,2557-2562,2710-2797,2842,2896,3093-3098,3274-3294,3377-3382,3394-3420,3553-3573,3841-3857,3938,4222-4237,4247-4252
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c317bbcd6dabe9a8e3c5b318e5d5a0ce4ec9dfd8",
+  "prompts": {},
+  "sessions": {
+    "s_afa4b1a5c2de0c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "5c373842-4c96-4f86-a6fb-9aba8c01335d",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
