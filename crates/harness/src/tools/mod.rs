@@ -9,6 +9,8 @@ pub mod files;
 pub mod findings;
 pub mod jobs;
 pub mod lsp;
+pub(crate) mod history;
+pub(crate) mod memory;
 pub mod mcp;
 pub mod notebook;
 pub mod output;
@@ -74,6 +76,8 @@ pub struct Plan {
     pub hands_over: Option<String>,
     /// Text that goes to another computer or program, if that is more than the web address.
     pub sends: Option<String>,
+    /// Text that goes into the agent's memory, for later sessions.
+    pub remembers: Option<String>,
     /// The call in plain words for the user, if its arguments are hard to read.
     pub says: Option<String>,
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
@@ -122,6 +126,7 @@ impl From<Access> for Plan {
             writes_script: false,
             hands_over: None,
             sends: None,
+            remembers: None,
             says: None,
             names: vec![],
         }

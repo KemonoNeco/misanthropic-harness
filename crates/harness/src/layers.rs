@@ -4,6 +4,7 @@
 //! The files of an agent lie in a folder of its name: `IDENTITY.md`, `SOUL.md`, `AGENTS.md`, `USER.md`, `skills/`, and
 //! `agent.toml` with its settings. Every one of them may be missing. Their names and purposes come from OpenClaw.
 
+use crate::features::Feature;
 use crate::guard::stamp;
 use crate::model::end_mark;
 use crate::settings::{display, Decision, Paths, Settings, Subject};
@@ -54,6 +55,9 @@ pub struct Role {
     pub max_steps: Option<u32>,
     pub max_output: Option<u32>,
     pub compact_at: Option<u64>,
+    /// What this agent does without, besides what the session does. It counts for sessions with this agent. When another one
+    /// starts it, only the tools that belong to these are missing.
+    pub off: Vec<Feature>,
 }
 
 /// An agent with a folder of its own.
@@ -188,7 +192,14 @@ pub(crate) struct Around<'a> {
 
 /// The day, as 2026-12-23. The harness does not know the user's time zone.
 pub(crate) fn today() -> String {
-    let days = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() / 86_400) as i64;
+    cut(&utc(SystemTime::now()), 10).into()
+}
+
+/// A time in UTC, as 2026-12-23T08:05:00.120Z. As texts, these sort by time.
+pub(crate) fn utc(t: SystemTime) -> String {
+    let since = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (days, rest) = ((since.as_secs() / 86_400) as i64, since.as_secs() % 86_400);
+    let clock = format!("{:02}:{:02}:{:02}.{:03}Z", rest / 3_600, rest / 60 % 60, rest % 60, since.subsec_millis());
     // Counted from 1 March of the year 0, so that a leap day comes last.
     let z = days + 719_468;
     let (era, day) = (z / 146_097, z % 146_097);
@@ -196,7 +207,7 @@ pub(crate) fn today() -> String {
     let day = day - (365 * year + year / 4 - year / 100);
     let m = (5 * day + 2) / 153;
     let (d, m) = (day - (153 * m + 2) / 5 + 1, if m < 10 { m + 3 } else { m - 9 });
-    format!("{:04}-{m:02}-{d:02}", era * 400 + year + (m <= 2) as i64)
+    format!("{:04}-{m:02}-{d:02}T{clock}", era * 400 + year + (m <= 2) as i64)
 }
 
 fn surroundings(a: &Around) -> String {
@@ -287,5 +298,7 @@ mod tests {
     fn the_day_has_the_usual_form() {
         let d = super::today();
         assert!(d.len() == 10 && d.as_str() > "2025-01-01" && d.as_str() < "2200", "{d}");
+        let leap = std::time::UNIX_EPOCH + std::time::Duration::from_millis(1_709_210_096_007);
+        assert_eq!(super::utc(leap), "2024-02-29T12:34:56.007Z");
     }
 }

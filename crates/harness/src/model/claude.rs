@@ -11,18 +11,38 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 const FORMAT: &str = "claude";
+/// Lets a request add tools in the middle of the conversation.
+const TOOL_CHANGES: &str = "mid-conversation-tool-changes-2026-07-01";
+/// The models that take it.
+const TAKE_TOOL_CHANGES: &[&str] = &[
+    "claude-fable-5",
+    "claude-fable-5-1",
+    "claude-fable-5-2",
+    "claude-haiku-5-5",
+    "claude-mythos-5",
+    "claude-mythos-5-1",
+    "claude-mythos-5-2",
+    "claude-opus-4-8",
+    "claude-opus-5",
+    "claude-opus-5-5",
+    "claude-opus-5-6",
+    "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
+];
 
 pub struct Claude {
     client: anthropic::Client,
     model: String,
     effort: Option<String>,
     window: u64,
+    adds_tools: bool,
 }
 
 impl Claude {
     /// The caller makes the client, and so decides which sign-in it uses.
     pub fn new(client: anthropic::Client, model: &str) -> Claude {
-        Claude { client, model: model.into(), effort: None, window: 200_000 }
+        let adds_tools = TAKE_TOOL_CHANGES.contains(&model);
+        Claude { client, model: model.into(), effort: None, window: 200_000, adds_tools }
     }
 
     /// How many tokens the model can hold, with its reply. Default: 200,000.
@@ -42,24 +62,53 @@ impl Claude {
         Ok(list.map_err(call_failed)?.iter().map(|m| m.id.clone()).collect())
     }
 
+    /// Whether a tool that ToolSearch loads is added where the conversation is, with a beta of the service. Without it, the
+    /// tool joins the list at the start. Then the service can't use its cache for the next request, and Claude loses its
+    /// reasoning so far. Default: only for the models that are known to take it. Turn it off where a service that stands in
+    /// between does not pass it on.
+    pub fn adds_tools(mut self, on: bool) -> Claude {
+        self.adds_tools = on;
+        self
+    }
+
+    /// The tools that a result in the conversation loaded, which are added there and not at the start.
+    fn added<'a>(&self, r: &Request<'a>) -> HashSet<&'a str> {
+        let results = r.messages.iter().filter_map(|m| if let Message::Results(all) = m { Some(all) } else { None });
+        let loaded: HashSet<_> = results.flatten().flat_map(|r| &r.loaded).map(String::as_str).collect();
+        let added: HashSet<_> = r.tools.iter().map(|t| t.name.as_str()).filter(|n| self.adds_tools && loaded.contains(n)).collect();
+        // The service wants at least one at the start.
+        if added.len() < r.tools.len() { added } else { HashSet::new() }
+    }
+
     /// The request, and a stamp of all that its reply comes after.
     fn body(&self, r: &Request) -> (Value, u64) {
         let tool = |t: &Spec| {
             json!({"name": t.name, "description": t.description, "input_schema": t.schema,
                 "eager_input_streaming": true})
         };
-        let mut tools: Value = r.tools.iter().map(tool).collect();
+        let mut added = self.added(r);
+        let (late, start): (Vec<_>, Vec<_>) = r.tools.iter().partition(|t| added.contains(t.name.as_str()));
+        let mut tools: Vec<_> = start.into_iter().map(tool).collect();
         // The service rejects a request with a thinking block, unless the system prompt, the tools and all messages
         // before it, their thinking aside, are the same as when it was made. So one that no longer fits stays out. Its
         // option to do that by itself needs a beta and a way of thinking that not every model takes.
         let mut before = DefaultHasher::new();
-        (r.system, tools.to_string()).hash(&mut before);
+        (r.system, json!(tools).to_string()).hash(&mut before);
         // The service takes no id twice. `used` holds those sent so far, and `open` those of the last calls, each as
         // (own id, id sent), so that the results name what was sent.
         let mut used = HashSet::new();
         let mut open: Vec<(&str, String)> = Vec::new();
         let mut messages = Vec::new();
+        // Tools that are added before the next reply. The service takes them only there or at the very end.
+        let mut due: Vec<&Spec> = Vec::new();
         for (at, m) in r.messages.iter().enumerate() {
+            if matches!(m, Message::Assistant(_)) {
+                messages.extend(add(&mut due, &mut before));
+            }
+            if let Message::Results(list) = m {
+                let names = list.iter().flat_map(|r| &r.loaded).filter(|n| added.remove(n.as_str()));
+                due.extend(names.filter_map(|n| late.iter().find(|t| t.name == *n)));
+            }
             let mut whole = None;
             let message = match m {
                 Message::User(t) if t.trim().is_empty() => json!({"role": "user", "content": "[Empty message]"}),
@@ -125,6 +174,7 @@ impl Claude {
             message.to_string().hash(&mut before);
             messages.push(whole.unwrap_or(message));
         }
+        messages.extend(add(&mut due, &mut before));
         let mut body = json!({
             "model": self.model,
             "max_tokens": r.max_output.unwrap_or(32_000),
@@ -135,18 +185,38 @@ impl Claude {
         let mark = json!({"type": "ephemeral"});
         if !r.system.trim().is_empty() {
             body["system"] = json!([{"type": "text", "text": r.system, "cache_control": mark}]);
-        } else if let Some(last) = tools.as_array_mut().and_then(|t| t.last_mut()) {
+        } else if let Some(last) = tools.last_mut() {
             last["cache_control"] = mark.clone();
         }
         if !r.tools.is_empty() || r.messages.len() > 1 {
             body["cache_control"] = mark;
         }
-        body["tools"] = tools;
+        // The model does not see these before the message that adds them, so they change nothing that is cached.
+        tools.extend(late.into_iter().map(|t| {
+            let mut t = tool(t);
+            t["defer_loading"] = true.into();
+            t
+        }));
+        body["tools"] = tools.into();
         if let Some(e) = &self.effort {
             body["output_config"] = json!({ "effort": e });
         }
         (body, before.finish())
     }
+}
+
+/// The message that adds these tools, if there are any.
+fn add(due: &mut Vec<&Spec>, before: &mut DefaultHasher) -> Option<Value> {
+    if due.is_empty() {
+        return None;
+    }
+    let one = |t: &Spec| {
+        (&t.description, t.schema.to_string()).hash(before);
+        json!({"type": "tool_addition", "tool": {"type": "tool_reference", "name": t.name}})
+    };
+    let message = json!({"role": "system", "content": due.drain(..).map(one).collect::<Vec<_>>()});
+    message.to_string().hash(before);
+    Some(message)
 }
 
 /// A message by the model. The service takes none without content.
@@ -215,10 +285,14 @@ impl Model for Claude {
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
             let (body, after) = self.body(&r);
+            let adds = !self.added(&r).is_empty();
             let params: MessageCreateParams = serde_json::from_value(body).map_err(rejected)?;
             // The library would try again by itself, on top of whoever asked.
-            let call = self.client.messages().create_stream(params).max_retries(0).read_timeout(STALL).accumulate();
-            let mut stream = call.await.map_err(call_failed)?;
+            let mut call = self.client.messages().create_stream(params).max_retries(0).read_timeout(STALL);
+            if adds {
+                call = call.header("anthropic-beta", TOOL_CHANGES);
+            }
+            let mut stream = call.accumulate().await.map_err(call_failed)?;
             let mut first = None;
             while let Some(event) = stream.try_next().await.map_err(stream_failed)? {
                 if matches!(event.kind(), "content_block_start" | "content_block_delta") {

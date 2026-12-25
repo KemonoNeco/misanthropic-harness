@@ -48,7 +48,8 @@ project.
 A tool can also call other tools while it runs, with `Job::caller`.
 
 A tool that most conversations never need should return true from `Tool::deferred`. The model then gets its schema only
-through ToolSearch, which keeps requests small.
+through ToolSearch, which keeps requests small. But with most models, loading it costs the service's cache of the conversation
+once, so leave a small tool in.
 
 ## Hooks
 

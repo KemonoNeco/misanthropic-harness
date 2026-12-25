@@ -98,6 +98,10 @@ const NEWS: usize = 100_000;
 const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
 /// What a hook's remark says that it is about.
 const MESSAGE: &str = "about the last message";
+/// How long a service is taken to keep a conversation in its cache. Claude's does for this long, and few for less.
+const CACHED: Duration = Duration::from_secs(5 * 60);
+/// Room for the instructions of a summary and the summary itself, in tokens.
+const SUMMARY_TOKENS: u64 = 6_000;
 const INTERRUPTED: &str = "The call was interrupted. It may have done part of its work.";
 
 /// The model of a session. Sub-agents and other helpers look here when they start.
@@ -310,6 +314,8 @@ pub struct Agent {
     /// The size of the last request with its reply, as the service counted it, and how many messages that request had.
     tokens: u64,
     counted: usize,
+    /// When the last request with the conversation as it is was sent. The service has it in its cache for a while.
+    asked: Option<Instant>,
     /// The same as of the last reply that is part of the conversation.
     kept: (u64, usize),
     /// Below this many tokens, summing up is not tried again.
@@ -410,6 +416,7 @@ impl Agent {
             replies: 0,
             tokens: 0,
             counted: 0,
+            asked: None,
             kept: (0, 0),
             next_try: 0,
             summed: false,
@@ -697,6 +704,8 @@ impl Agent {
         self.untell(self.unanswered(), |h| h.stopped);
         // It can hold more or less than the old one, and has not failed to sum up.
         (self.next_try, self.no_summary) = (0, false);
+        // Its service has not seen the conversation.
+        self.asked = None;
         self.model = model;
     }
 
@@ -1025,7 +1034,7 @@ impl Agent {
         if r.calls.is_empty() {
             return;
         }
-        let failed = |c: &ToolCall, why: &str| ToolResult { id: c.id.clone(), text: why.into(), error: true, images: vec![] };
+        let failed = |c: &ToolCall, why: &str| ToolResult { id: c.id.clone(), text: why.into(), error: true, images: vec![], loaded: vec![] };
         let skipped = std::mem::take(&mut self.skipped);
         let mut open = std::mem::take(&mut self.open).into_iter();
         let one = |c| match open.next() {
@@ -1136,29 +1145,13 @@ impl Agent {
     async fn summed_up(&mut self, rejected: Option<bool>, keep: &str) -> Option<Shorter> {
         let old = self.answered()?;
         let (limit, size) = (self.limit(), self.size());
-        // On a copy, since the turn may be dropped before the summary is there.
-        let mut talk = self.messages[..old].to_vec();
-        let over = size > limit.saturating_add(limit / 10);
-        let cuts = rejected.is_some() || over;
-        match talk.split_last_mut() {
-            // No reply followed these results, so they have not been read. What is cut from them now is never seen.
-            Some((unread @ Message::Results(_), older)) if cuts => {
-                compact::lighten(older, true);
-                let most = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN);
-                let before = older.iter().map(whole_bytes).sum();
-                // At most two thirds of the limit, and a sixth stays for the instructions and the summary. A service
-                // that rejected the request holds less than was thought.
-                let room = match rejected {
-                    Some(_) => 0,
-                    None => (most / 6 * 5).saturating_sub(before).min(most / 3 * 2),
-                };
-                compact::fit(std::slice::from_mut(unread), room);
-            }
-            _ => compact::lighten(&mut talk, cuts),
-        }
         // An earlier summary is no step, and nothing that the user said.
         let first = (self.summed as usize).min(old);
-        let gist = match self.summary(talk, keep).await {
+        let over = size > limit.saturating_add(limit / 10);
+        let cuts = rejected.is_some() || over;
+        let fits = self.model.window().is_none_or(|w| size.saturating_add(SUMMARY_TOKENS) <= w);
+        let whole = !cuts && fits && self.is_cached();
+        let gist = match self.summary(old, rejected, cuts, whole, keep).await {
             Some(summary) => Gist::Summary(summary),
             None if rejected == Some(true) || (rejected.is_none() && self.no_summary) => {
                 Gist::Steps(compact::steps(&self.messages[first..old], Room::of(limit).steps))
@@ -1194,7 +1187,11 @@ impl Agent {
             }));
         }
         let history = match &self.keep {
-            Some(k) => format!("The whole conversation is saved with the session {}.", k.saver.session()),
+            Some(k) => {
+                let can_search = self.tools.iter().any(|t| t.spec().name == crate::tools::history::SEARCH);
+                let how = if can_search { " HistorySearch finds what is not in here." } else { "" };
+                format!("The whole conversation is saved with the session {}.{how}", k.saver.session())
+            }
             None => "The rest of it is not saved.".into(),
         };
         let earlier = match gist {
@@ -1209,8 +1206,38 @@ impl Agent {
         Some(Shorter { messages, facts, gist, summary })
     }
 
-    /// Asks the model for summaries, or the session's own.
-    async fn summary(&mut self, mut talk: Vec<Message>, keep: &str) -> Option<String> {
+    /// Whether the service probably still has the conversation in its cache.
+    fn is_cached(&self) -> bool {
+        self.asked.is_some_and(|t| t.elapsed() < CACHED)
+    }
+
+    /// A copy of the first messages without what a summary can do without. `cuts` says that they have to get much shorter.
+    fn lighter(&self, old: usize, rejected: Option<bool>, cuts: bool) -> Vec<Message> {
+        let limit = self.limit();
+        let mut talk = self.messages[..old].to_vec();
+        match talk.split_last_mut() {
+            // No reply followed these results, so they have not been read. What is cut from them now is never seen.
+            Some((unread @ Message::Results(_), older)) if cuts => {
+                compact::lighten(older, true);
+                let most = usize::try_from(limit).unwrap_or(usize::MAX).saturating_mul(BYTES_PER_TOKEN);
+                let before = older.iter().map(whole_bytes).sum();
+                // At most two thirds of the limit, and a sixth stays for the instructions and the summary. A service
+                // that rejected the request holds less than was thought.
+                let room = match rejected {
+                    Some(_) => 0,
+                    None => (most / 6 * 5).saturating_sub(before).min(most / 3 * 2),
+                };
+                compact::fit(std::slice::from_mut(unread), room);
+            }
+            _ => compact::lighten(&mut talk, cuts),
+        }
+        talk
+    }
+
+    /// Asks the model for summaries, or the session's own, to sum up the first messages. `whole` says that the conversation
+    /// can go to the session's model as it is. The service then reads nearly all of it from its cache, which costs far less
+    /// than a shorter one that is new to it. `keep` is what the user wants kept above all.
+    async fn summary(&mut self, old: usize, rejected: Option<bool>, cuts: bool, whole: bool, keep: &str) -> Option<String> {
         let with_wish = |text: &str| match keep.trim() {
             "" => text.to_string(),
             keep => format!("{text}\n\nThe user wants the summary to keep this above all: {keep}"),
@@ -1219,7 +1246,7 @@ impl Agent {
         if let Some(by) = self.summaries.clone() {
             // Room for the instructions and the answer.
             let tokens = by.model.window().unwrap_or(self.limit()).clamp(8_192, 256_000) as usize;
-            let messages = [Message::User(compact::transcript(&talk, (tokens - 4_096) * BYTES_PER_TOKEN))];
+            let messages = [Message::User(compact::transcript(&self.lighter(old, rejected, cuts), (tokens - 4_096) * BYTES_PER_TOKEN))];
             let system = with_wish(compact::HELPER);
             let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
@@ -1233,6 +1260,18 @@ impl Agent {
                 return summary;
             }
         }
+        if whole {
+            let mut talk = self.messages[..old].to_vec();
+            talk.push(Message::User(with_wish(compact::SUM_UP)));
+            match self.ask(About::Summary(&talk), &mut |_| {}).await {
+                // There was too little room after all, so a shorter one may do.
+                Err(e) if e.kind == ErrorKind::Rejected => {}
+                Ok(r) if r.stop == Stop::MaxTokens => {}
+                r => return r.ok().and_then(useful),
+            }
+        }
+        // On a copy, since the turn may be dropped before the summary is there.
+        let mut talk = self.lighter(old, rejected, cuts);
         talk.push(Message::User(with_wish(compact::SUM_UP)));
         self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
     }
@@ -1251,6 +1290,7 @@ impl Agent {
         self.log(|| Entry::Compacted { summary: gist });
         (self.messages, self.facts) = (messages, facts);
         (self.tokens, self.counted) = (0, 0);
+        self.asked = None;
         self.kept = (0, 0);
         self.summed = true;
         self.no_summary = false;
@@ -1289,11 +1329,13 @@ impl Agent {
                 l.hear(&Event::Restarted { why: e.to_string(), wait });
             }
         };
+        let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
         let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
         if let (About::Talk, Ok(r)) = (about, &result) {
+            self.asked = Some(since);
             self.count(r);
         }
         result
@@ -1370,7 +1412,7 @@ impl Agent {
                 Err(e) => {
                     let id = call.id.clone();
                     let text = self.refused(call, e, false);
-                    self.give(i, ToolResult { id, text, error: true, images: vec![] });
+                    self.give(i, ToolResult { id, text, error: true, images: vec![], loaded: vec![] });
                     self.save();
                 }
             }
@@ -1503,12 +1545,16 @@ impl Agent {
             inner: at.is_none(),
         });
         self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
+        let mut loaded = vec![];
         for (name, _) in &out.loaded {
             let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
-            self.specs.extend(new.filter(|s| self.specs.iter().all(|old| old.name != s.name)));
+            if let Some(new) = new.filter(|s| self.specs.iter().all(|old| old.name != s.name)) {
+                loaded.push(new.name.clone());
+                self.specs.push(new);
+            }
         }
         if let Some(i) = at {
-            self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images });
+            self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images, loaded });
         } else if let Some(to) = to {
             let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
         }

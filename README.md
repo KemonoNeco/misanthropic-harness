@@ -14,6 +14,9 @@ Before a tool runs, the call has to pass a rule check that is proven to follow [
 - **Tools that models know.** Names and arguments follow Claude Code's.
 - **Work that lasts.** Sessions are saved as they happen and go on after a crash. Long conversations are summed up without losing
   exact details, and replies that break off are asked for again.
+- **Memory.** What an agent learns about you and the project is there in the next session, in [files that you can read and
+  change](#memory).
+- **History.** An agent can search its earlier sessions of a project, and what a summary left out.
 - **Agents with a role.** Instructions, personality, tools and models for each agent lie in a [folder of its own](#agents).
 
 The base is a library without a window. A [window in the terminal](#in-the-terminal) is there for those who want one. All of it is
@@ -78,7 +81,9 @@ A few things that a program can set in its `Config`:
 
 | Field | What for |
 |---|---|
-| `store`, `resume` | `Store::open(folder)` saves sessions there, and lists, searches, branches and deletes them. `resume` goes on with one |
+| `store`, `resume` | `Store::open(folder)` saves sessions there, and lists, searches, branches and deletes them. `resume` goes on with one. With a store, the agent can also [search](#history) them |
+| `memory` | The folder for what agents [remember](#memory) across sessions |
+| `off` | [Parts](crates/harness/src/features.rs) that the session does without, such as `vec![Feature::Memory, Feature::Web]` |
 | `agents`, `agent` | The folder with the user's agents, and which one this session is with |
 | `models` | Models that the settings of an agent can name |
 | `summaries`, `review`, `page_reader`, `judge` | Other models for side tasks, such as a local one |
@@ -87,6 +92,9 @@ A few things that a program can set in its `Config`:
 
 For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
 hands the agent a message before its next step, keeps one for later, or stops it.
+
+The tools of small MCP servers are there from the start. Those of large ones are loaded when the agent searches for them, which can
+cost the service's cache of the conversation once. `Server::deferred` decides otherwise.
 
 Commands don't get variables that look like they hold a key. If one needs it, say so: `settings.pass_env_to("gh", "GH_TOKEN")`.
 
@@ -137,12 +145,36 @@ Each agent has a folder in the one that `Config::agents` names. Every file may b
 | `IDENTITY.md` | Name and a line about it |
 | `SOUL.md` | Personality: tone, opinions, style |
 | `AGENTS.md` | Its role: tasks, way of working, when to ask |
-| `USER.md` | What you prefer |
+| `USER.md` | What you prefer. It counts before what the agent [learned](#memory) |
 | `skills/` | Skills of its own |
-| `agent.toml` | `model`, `reviewer`, `summaries`, `page_reader`, `judge`, `tools`, `max_steps`, `max_output`, `compact_at` |
+| `agent.toml` | `model`, `reviewer`, `summaries`, `page_reader`, `judge`, `tools`, `max_steps`, `max_output`, `compact_at`, `off` |
 
 The rules of the project come from its `AGENTS.md`, or else `CLAUDE.md`. No agent changes any of these files without asking you. Other
 agents can start one by its name, and then it gets its role but not its personality.
+
+### Memory
+
+With a folder in `Config::memory`, the agent keeps what later sessions should know: what you prefer, how you corrected it,
+decisions, and where things are. Each memory is a small Markdown file about one thing, for this project or for all. All
+worktrees of a repository share theirs. Agents share them too, unless a program gives them folders of their own.
+
+- A session starts with a list, one line for each memory. The agent reads the rest when it needs it.
+- It saves on its own, without asking. You are asked when it copies text from the web, and before anything is deleted for good.
+  Text copied from an MCP server and keys are not kept.
+- Memories are the agent's notes, not your word, so they approve nothing.
+- The memory `profile` is about you, for all projects. Every session starts with its text, up to 1,500 bytes. The agent is told to put
+  in only what you said or confirmed. What you write in `USER.md` counts before it.
+- You can change or delete the files yourself, and add fields of your own at their head. All earlier versions are in the folder `old`.
+- If you move or rename a project, or make a repository around it, its next sessions offer to take over the old memories, and ask you first.
+
+To do without it, leave the folder out, or switch it off with `off`, also for a single agent: `off = ["memory"]` in its `agent.toml`.
+
+### History
+
+In a session with a `store`, the agent can search what was said and what tools gave: in earlier sessions with the same agent in the
+same project, and in this one before it was summed up. Archived sessions are left out, and so are lines that hold a key. What it
+finds approves nothing. Output of tools is only found in sessions that were saved since this was added. To do without it:
+`off = ["history"]`.
 
 ## Features of the crate
 

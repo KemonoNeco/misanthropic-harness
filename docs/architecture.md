@@ -53,6 +53,10 @@ which `crates/harness/tests/layers.rs` checks.
 | `retry` | Asking again when a reply breaks off |
 | `store` | Saved sessions, in one SQLite database |
 | `layers` | The system prompt, from the files of an agent and of the project |
+| `memory` | What agents know from one session to the next |
+| `history` | Searches the saved sessions for the agent |
+| `origin` | Notices text that was copied from connectors and the web, before it gets into the memory |
+| `features` | Switches for parts of the harness |
 | `review` | A ready reviewer that is a model |
 | `loops` | Notices an agent that goes in circles |
 | `env` | Keeps keys away from commands, and out of what is shown and saved |
@@ -83,10 +87,34 @@ saves what it adds to this as it happens, like the main agent. When a session go
 permits is not**: approvals are gone, and files have to be read again. A call that had begun gets a result that says it was
 interrupted, and is not run again.
 
+## Memory
+
+The files are all there is: no index beside them that could get out of step, no database and no other model. The list that
+the model gets is made from them. It arrives as a note, never in the system prompt, so a planted memory has no more
+authority than any other content. Like the texts of plugins, it comes through each summary.
+
+A memory that changed since the model saw it is not replaced. The model gets it as it is now and has to join both. Searching goes
+by words (BM25), since a few hundred short notes need no embeddings.
+
+A file says at its head what `kind` it is, whether it is `from` the user or the agent, when it was `created` and `saved`, and in
+which `sessions`. Fields that the harness doesn't know stay as they are, so later versions and users can add some. A project's folder
+holds a `project.txt` with the path. Nothing in the project itself says which memory is its own, since a project that someone sent
+could then claim that of another. So the user decides whether a project has moved. A repository
+that holds the user's whole home folder makes no project of what lies in it.
+
+## History
+
+Saved sessions are too much to go through each time, so the words of their messages are in a full-text index of SQLite, in the same
+database. A search first looks for messages with all of the words, then for some of them. What it returns is marked as a record. If a
+connector or the web gave it back then, `origin` hears that again, so it can't get into the memory by this way.
+
 ## Base or plugin?
 
 A feature is a **plugin** if a session makes sense without it. It belongs in the **base** if it changes how the loop,
 the guard or the record work for everyone.
+
+A part of the base that a session can do without gets a switch in `features`, so that a program or an `agent.toml` can turn it
+off. The guard and the saving of sessions have none.
 
 If a plugin needs something the seam doesn't offer, extend `plugin.rs` by the smallest general piece. Don't name the
 plugin in the base.

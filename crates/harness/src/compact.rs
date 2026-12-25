@@ -273,7 +273,7 @@ mod tests {
     use crate::model::ToolResult;
 
     fn fitted(sizes: &[usize], room: usize) -> Vec<String> {
-        let one = |n: &usize| ToolResult { id: "id".into(), text: "x".repeat(*n), error: false, images: vec![] };
+        let one = |n: &usize| ToolResult { id: "id".into(), text: "x".repeat(*n), error: false, images: vec![], loaded: vec![] };
         let mut all = [Message::Results(sizes.iter().map(one).collect())];
         fit(&mut all, room);
         let Message::Results(results) = &all[0] else { unreachable!() };

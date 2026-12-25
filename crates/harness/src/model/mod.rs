@@ -28,6 +28,10 @@ pub struct ToolResult {
     pub error: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<Image>,
+    /// Tools that this call added to the request. It names each only where it first came. A service that can add tools in
+    /// the middle of a conversation gets them there, so that what came before stays in its cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loaded: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

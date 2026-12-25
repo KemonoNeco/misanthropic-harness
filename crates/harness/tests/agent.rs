@@ -698,6 +698,65 @@ async fn pictures_are_left_out_when_a_conversation_is_summed_up() {
     assert!(!sent[2].contains("PICTURE") && sent[2].contains("a shot") && sent[2].contains("pictures were left out"), "{}", sent[2]);
 }
 
+/// A conversation with a long result that was read, just over the limit of 5,000 tokens.
+async fn just_too_long(then: Vec<Result<Reply, ModelError>>) -> Set {
+    let mut s = set(vec![]);
+    put(s.dir.path(), "long.txt", &"some words here\n".repeat(600));
+    let read = calls(&[("Read", json!({"file_path": s.dir.path().join("p/long.txt")}))]);
+    // Enough newer results that a shorter conversation would lose most of the long one.
+    let mut replies = vec![used(read, 100)];
+    replies.extend((0..3).map(|_| used(calls(&[("Glob", json!({"pattern": "*"}))]), 100)));
+    replies.push(used(says("read"), 5_100));
+    replies.extend(then);
+    s.model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
+    s.agent.set_model(s.model.clone());
+    s.agent.options.compact_at = Some(5_000);
+    s.agent.say("first", &mut |_| {}).await.unwrap();
+    s
+}
+
+fn long_result(m: &[Message]) -> usize {
+    let Message::Results(all) = &m[2] else { panic!("{m:?}") };
+    all[0].text.len()
+}
+
+/// Services read a request from their cache as far as it is the same as the one before.
+#[tokio::test]
+async fn a_summary_is_asked_for_with_the_conversation_as_the_service_has_it() {
+    let mut s = just_too_long(vec![says("SUMMARY"), says("done")]).await;
+    s.agent.say("second", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    let (before, asked) = (&sent[4], &sent[5]);
+    assert!(asks_for_summary(asked) && long_result(asked) > 9_000, "{asked:?}");
+    assert_eq!(format!("{before:?}"), format!("{:?}", &asked[..before.len()]));
+    let offered = s.model.offered.lock().unwrap();
+    assert_eq!(offered[4], offered[5]);
+    assert!(format!("{:?}", sent[6]).contains("SUMMARY"));
+}
+
+#[tokio::test]
+async fn a_service_that_has_no_cache_of_the_conversation_gets_a_shorter_one_to_sum_up() {
+    let mut s = just_too_long(vec![says("SUMMARY"), says("done")]).await;
+    // Another model has never seen it.
+    s.agent.set_model(s.model.clone());
+    s.agent.say("second", &mut |_| {}).await.unwrap();
+    let sent = s.model.sent.lock().unwrap();
+    assert!(asks_for_summary(&sent[5]) && long_result(&sent[5]) < 3_000, "{:?}", sent[5]);
+}
+
+#[tokio::test]
+async fn a_whole_conversation_that_is_too_long_to_sum_up_is_shortened_for_it() {
+    let full = Ok(Reply { stop: Stop::MaxTokens, full: true, ..Reply::default() });
+    for no in [Err(ModelError::new(ErrorKind::Rejected, "maximum context length exceeded")), full] {
+        let mut s = just_too_long(vec![no, says("SUMMARY"), says("done")]).await;
+        assert_eq!(s.agent.say("second", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+        let sent = s.model.sent.lock().unwrap();
+        assert!(asks_for_summary(&sent[5]) && asks_for_summary(&sent[6]));
+        assert!(long_result(&sent[5]) > 9_000 && long_result(&sent[6]) < 3_000);
+        assert!(format!("{:?}", sent[7]).contains("SUMMARY"));
+    }
+}
+
 // Turns that were dropped, and notices
 
 /// Works until a file is there, and then drops the turn.
