@@ -651,3 +651,122 @@ async fn a_tidy_up_can_not_write_a_skill_anew_by_joining_it_with_itself() {
     w.tidy(vec![skill("mails", "something made up", json!({"joins": ["mails"]}))], &w.reviews()).await;
     assert_eq!(w.text("learned/skills/mails/SKILL.md"), text);
 }
+
+/// Makes all that is in the journal so many days older.
+fn age(w: &World, days: u64) {
+    let path = w.ada().join("learned/journal.jsonl");
+    let older = |l: &str| {
+        let mut c: Value = serde_json::from_str(l).unwrap();
+        c["at"] = json!(c["at"].as_u64().unwrap() - days * 24 * 60 * 60);
+        format!("{c}\n")
+    };
+    let text: String = std::fs::read_to_string(&path).unwrap().lines().map(older).collect();
+    std::fs::write(&path, text).unwrap();
+}
+
+#[tokio::test]
+async fn a_tidy_up_is_due_after_20_reviews_or_after_7_days_with_one() {
+    let w = World::new();
+    let day = 24 * 60;
+    let is_due = |now| tidy_due(&w.store(), &w.agents(), "ada", &w.growth, &w.reviews(), now).is_some();
+    w.talk(&[("Hi", vec![])]).await;
+    assert!(w.due(&w.reviews(), SystemTime::now()).len() == 1 && !is_due(later(30 * day)), "nothing was gone over");
+    for i in 1..=20 {
+        w.talk(&[(&format!("Hello number {i}"), vec![])]).await;
+        let id = w.ids().remove(0);
+        w.review(&id, vec![], &w.reviews()).await.0.unwrap();
+        assert_eq!(is_due(SystemTime::now()), i == 20, "{i}");
+        if i == 1 {
+            assert!(!is_due(later(7 * day - 5)) && is_due(later(7 * day + 5)));
+        }
+    }
+    w.tidy(vec![], &w.reviews()).await;
+    assert!(!is_due(SystemTime::now()) && !is_due(later(30 * day)), "nothing is new");
+}
+
+#[tokio::test]
+async fn a_topic_that_nothing_came_to_is_put_away_after_90_days() {
+    let w = World::new();
+    w.talk(&[("Shorter please", vec![])]).await;
+    let id = w.ids().remove(0);
+    let _ = w.review(&id, vec![seen("short", "shorter please", "for")], &w.reviews()).await;
+    let file = "learned/observations/short.md";
+    let text = w.text(file).unwrap();
+    age(&w, 89);
+    w.tidy(vec![], &w.reviews()).await;
+    assert_eq!(w.text(file).unwrap(), text);
+    age(&w, 1);
+    let (done, _) = w.tidy(vec![], &w.reviews()).await;
+    assert_eq!((w.text(file), done.changes.len()), (None, 1));
+    let back = call("LearnedUndo", json!({"undo": done.changes[0]}));
+    assert!(!w.talk(&[("Bring it back", vec![back])]).await.results[0].error);
+    assert_eq!(w.text(file).unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_short_character_changes_by_one_sentence_at_a_time() {
+    let w = World::new();
+    // Twenty words, of which a fifth is four.
+    let old = "I am Ada. I like boats and the sea. I ask before I guess. I say when I am wrong.\n";
+    w.put(SELF, old);
+    ready(&w, "jokes").await;
+    let set = |new: &str| change("self", json!({"new": new, "topics": ["jokes"]}));
+    let list = vec![
+        set("I joke now and then. I sing too."),
+        set(&format!("I joke {}.", "a lot ".repeat(12).trim())),
+        change("self", json!({"old": "I like boats and the sea. I ask before I guess.", "new": "I like dry jokes. I guess first.", "topics": ["jokes"]})),
+        set("I joke now and then, but never about what makes the user sad."),
+    ];
+    let (_, sent) = w.tidy(list, &w.reviews()).await;
+    assert_eq!(sent.matches("a tidy-up can change 4, or else one sentence by at most 25").count(), 3, "{sent}");
+    assert_eq!(w.text(SELF).unwrap(), format!("{old}\nI joke now and then, but never about what makes the user sad.\n"));
+}
+
+#[tokio::test]
+async fn what_changed_after_text_by_others_comes_first_at_the_next_start() {
+    let w = World::new();
+    let note = |name: &str, text: &str| vec![change("note", json!({"name": name, "text": text}))];
+    w.talk(&[("Hi there", vec![])]).await;
+    let own = w.ids().remove(0);
+    // A conversation in which a page was read.
+    let search = call("WebSearch", json!({"query": "ports"}));
+    let web = |c: &mut misan_harness::session::Config| {
+        c.search = Some(std::sync::Arc::new(Page));
+        c.settings = c.settings.clone().allow("WebSearch").unwrap();
+    };
+    w.talk_with(&[("Look for ports", vec![search])], web).await;
+    let read = w.ids().into_iter().find(|id| *id != own).unwrap();
+    let _ = w.review(&own, note("own", "The build needs clang"), &w.reviews()).await;
+    let _ = w.review(&read, note("read", "Port 9000 is the usual one"), &w.reviews()).await;
+    let marks: Vec<_> = w.journal().iter().filter(|c| c.file.contains("notes")).map(|c| c.others).collect();
+    assert_eq!(marks, [false, true]);
+    w.events();
+    let t = w.talk(&[("Hi", vec![])]).await;
+    let told = t.notes.iter().find(|n| n.contains("Since the last talk")).unwrap();
+    assert!(told.find("a note, read").unwrap() < told.find("a note, own").unwrap(), "{told}");
+    let events = w.events();
+    let at = |s: &str| events.iter().position(|e| e.contains(s)).unwrap_or_else(|| panic!("{events:?}"));
+    assert!(at("a note, read") < at("a note, own"));
+}
+
+struct Page;
+
+impl misan_harness::tools::web::Search for Page {
+    fn search<'a>(&'a self, _: &'a str, _: &'a [String], _: &'a [String]) -> futures::future::BoxFuture<'a, Result<Vec<misan_harness::tools::web::Hit>, String>> {
+        let hit = misan_harness::tools::web::Hit { url: "https://ports.example".into(), title: "x".into(), snippet: "All about ports".into() };
+        Box::pin(async move { Ok(vec![hit]) })
+    }
+}
+
+#[tokio::test]
+async fn a_review_names_only_kinds_of_memory_that_there_are() {
+    let mut w = World::new();
+    let mut named = vec![];
+    for on in [true, false] {
+        w.growth.memory = on;
+        w.talk(&[(&format!("Hi {on}"), vec![])]).await;
+        let (_, sent) = w.review(&w.ids().remove(0), vec![], &w.reviews()).await;
+        named.push(format!("{sent:?}").contains("memories of these kinds"));
+    }
+    assert_eq!(named, [true, false]);
+}

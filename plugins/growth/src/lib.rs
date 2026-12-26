@@ -10,6 +10,8 @@ mod digest;
 mod drafts;
 mod kinds;
 pub mod learned;
+mod overdue;
+mod program;
 mod prompts;
 mod review;
 pub mod signs;
@@ -20,6 +22,7 @@ mod topics;
 mod voice;
 
 pub use drafts::{of as drafts, Draft};
+pub use program::{proof_failed, proof_passed, recent, take_back, Recent, Tried};
 pub use review::{due, review, Done, Failed, Reviews};
 pub use skills::proven;
 pub use sources::{proven_skills, stable_traits, Source};
@@ -240,6 +243,10 @@ impl Growth {
     fn join(&self, mode: &Mode, to: &mut Registry) -> io::Result<()> {
         if self.memory {
             kinds::all().into_iter().for_each(|k| to.memory_kind(k));
+            // Without a folder, there is no place to note what the user was asked.
+            if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
+                to.hooks(overdue::Overdue::new(Learned::new(folder, to.utc_offset()), to.memories()));
+            }
         }
         if let Mode::Review { from, talk, profile, .. } = mode {
             let (from, talk, profile) = (*from, talk.clone(), profile.clone());

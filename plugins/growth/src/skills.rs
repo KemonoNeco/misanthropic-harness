@@ -38,15 +38,25 @@ pub struct Uses {
     pub since: Vec<(String, bool)>,
     /// Seconds since 1970.
     pub last: u64,
-    /// It did better than its old version in a proof.
+    /// Stands for the text that did better than the one before it in a proof. Another text has not, however it came there.
     #[serde(default)]
-    pub proven: bool,
+    pub proven_text: Option<u64>,
+}
+
+/// FNV-1a. The one of the standard library may change with the compiler, and this is kept in a file.
+fn stands_for(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 
 impl Uses {
-    /// A proof showed that it is better, or it was used since its text last changed and the user never had to correct it.
-    pub fn held_up(&self) -> bool {
-        self.proven || (!self.since.is_empty() && self.since.iter().all(|(_, corrected)| !corrected))
+    /// Whether a proof showed that this text of it is better.
+    fn is_proven(&self, text: &str) -> bool {
+        self.proven_text == Some(stands_for(text))
+    }
+
+    /// That, or it was used since its text last changed and the user never had to correct it.
+    pub fn held_up(&self, text: &str) -> bool {
+        self.is_proven(text) || (!self.since.is_empty() && self.since.iter().all(|(_, corrected)| !corrected))
     }
 }
 
@@ -78,13 +88,15 @@ pub fn uses_of(learned: &Learned) -> All {
 
 /// Notes that a proof showed this version of a skill to be better than what was there before.
 pub fn proven(learned: &Learned, name: &str) -> Result<(), String> {
-    learned.keep(USES, |all: &mut All| all.entry(name.into()).or_default().proven = true)
+    let text = learned.read(&file(name)).ok_or_else(|| format!("There is no learned skill {name}."))?;
+    learned.keep(USES, |all: &mut All| all.entry(name.into()).or_default().proven_text = Some(stands_for(&text)))
 }
 
 pub fn rank(here: &Here, name: &str) -> Rank {
     let u = uses_of(&here.learned).remove(name).unwrap_or_default();
     let clean = u.since.iter().any(|(_, corrected)| !corrected);
-    let note = match (u.proven, clean) {
+    let is_proven = here.learned.read(&file(name)).is_some_and(|t| u.is_proven(&t));
+    let note = match (is_proven, clean) {
         (true, _) => Some("proven".into()),
         (_, false) => Some("not proven yet".into()),
         _ => None,
@@ -329,6 +341,6 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Optio
         format!(" You also wrote the skill {n} in this conversation. If both are for the same kind of task, make one of them with `joins`.")
     });
     // It has to prove itself anew.
-    change(here, &a.name, |u| (u.since, u.proven, u.last) = (vec![], false, u.last.max(seconds(SystemTime::now()))));
+    change(here, &a.name, |u| (u.since, u.proven_text, u.last) = (vec![], None, u.last.max(seconds(SystemTime::now()))));
     Ok(format!("Saved. It is in the list of skills from the next session on.{beside}"))
 }

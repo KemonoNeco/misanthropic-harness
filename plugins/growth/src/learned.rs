@@ -320,6 +320,28 @@ impl Learned {
         Ok((self.change_held(back.into_iter().collect(), &why, Some(id))?, later))
     }
 
+    /// Puts texts back that were tried in place of others: each file with the old text and the tried one. The tried one gets a line in the
+    /// journal if it has none, since whoever wrote it there did so for the trial.
+    pub fn put_back(&self, files: Vec<(String, Option<String>, Option<String>)>, why: &Why) -> Result<(), String> {
+        let _held = self.hold()?;
+        let files: Vec<_> = files.into_iter().filter(|(f, old, _)| self.read(f) != *old).collect();
+        let batch = Some(format!("tried-{}", self.journal().last().map_or(0, |c| c.id)));
+        for (file, old, tried) in files {
+            let journal = self.journal();
+            if self.read(&file) == tried && self.unseen(&journal, &file) == Some(By::User) {
+                let id = journal.last().map_or(0, |c| c.id) + 1;
+                let (at, reason) = (SystemTime::now(), "Tried in a proof.".to_string());
+                let Why { by, evidence, session, others, .. } = why.clone();
+                let (at, when) = (seconds(at), clock(at, self.utc_offset));
+                self.note(&[Change { id, at, when, by, file: file.clone(), after: tried, reason, evidence, session, others, batch: None, undoes: None, draft: None }])?;
+            }
+            // What comes back came from the changes before.
+            let last = self.journal().iter().rev().find(|c| c.file == file).map(|c| c.id);
+            self.change_held(vec![(file, old)], &Why { batch: batch.clone(), ..why.clone() }, last)?;
+        }
+        Ok(())
+    }
+
     /// Reads a value that the harness keeps beside the texts, such as how often a skill was used.
     pub fn kept<T: DeserializeOwned + Default>(&self, name: &str) -> T {
         self.read(&format!("learned/{name}.json")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()

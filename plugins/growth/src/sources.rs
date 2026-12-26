@@ -30,6 +30,8 @@ struct Came {
     sessions: BTreeSet<String>,
     unknown: bool,
     afterwards: bool,
+    /// The observations that it rests on: the topic, the conversation, and whether that speaks for it.
+    seen: BTreeSet<(String, String, bool)>,
 }
 
 impl Came {
@@ -47,13 +49,16 @@ impl Came {
         if c.by != By::TidyUp {
             sessions.insert(c.session.clone());
         }
-        Came { sessions, unknown, afterwards: was_draft || c.by != By::Talk }
+        let of = |(topic, line)| topics::side(line).map(|(s, f)| (String::from(topic), s.to_string(), f));
+        let seen = topics::lines_in(&c.evidence).into_iter().filter_map(of).collect();
+        Came { sessions, unknown, afterwards: was_draft || c.by != By::Talk, seen }
     }
 
     fn add(&mut self, other: Came) {
         self.sessions.extend(other.sessions);
         self.unknown |= other.unknown;
         self.afterwards |= other.afterwards;
+        self.seen.extend(other.seen);
     }
 
     fn known(self) -> Vec<String> {
@@ -82,7 +87,7 @@ pub fn proven_skills(learned: &Learned) -> Vec<Source> {
     let (journal, uses) = (learned.journal(), skills::uses_of(learned));
     let one = |name: String| {
         let file = skills::file(&name);
-        let all = learned.read(&file).filter(|_| uses.get(&name).is_some_and(|u| u.held_up()))?.replace("\r\n", "\n");
+        let all = learned.read(&file).filter(|t| uses.get(&name).is_some_and(|u| u.held_up(t)))?.replace("\r\n", "\n");
         let (head, text) = all.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).unwrap_or(("", &all));
         let about = head.lines().find_map(|l| l.strip_prefix("description:")).unwrap_or_default().trim().to_string();
         let came = of_file(&journal, &file, &mut HashSet::new());
@@ -96,8 +101,23 @@ fn lines(text: &str) -> Vec<&str> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
 }
 
+/// What a topic says of each conversation: for or against. Also what stood there when a tidy-up put it away for its age, since nobody deleted
+/// that.
+fn left_of(learned: &Learned, journal: &[Change], topic: &str) -> HashSet<(String, bool)> {
+    let file = topics::file(topic);
+    let of_it: Vec<_> = journal.iter().filter(|c| c.file == file).collect();
+    let was_put_away = |i: usize| {
+        let back = of_it[i + 1..].iter().any(|c| c.undoes == Some(of_it[i].id));
+        of_it[i].by == By::TidyUp && of_it[i].after.is_none() && !back
+    };
+    let before = (1..of_it.len()).filter(|i| was_put_away(*i)).filter_map(|i| of_it[i - 1].after.clone());
+    let texts: Vec<_> = before.chain(learned.read(&file)).collect();
+    texts.iter().flat_map(|t| t.lines()).filter_map(topics::side).map(|(s, f)| (s.to_string(), f)).collect()
+}
+
 /// Each line of the character that has been the same for so many days. One that took the place of another also came from where that
-/// one did. What the user wrote by hand since the last change in the journal is not among them.
+/// one did. What the user wrote by hand since the last change in the journal is not among them, and neither is what rests on an observation that
+/// was deleted.
 pub fn stable_traits(learned: &Learned, days: u64, now: SystemTime) -> Vec<Source> {
     let journal = learned.journal();
     let mut known: HashMap<&str, (Came, u64)> = HashMap::new();
@@ -117,10 +137,14 @@ pub fn stable_traits(learned: &Learned, days: u64, now: SystemTime) -> Vec<Sourc
         before = after;
     }
     let text = learned.read(SELF).unwrap_or_default();
+    let mut left: HashMap<String, HashSet<(String, bool)>> = HashMap::new();
+    let mut is_there = |(topic, session, side): &(String, String, bool)| {
+        left.entry(topic.clone()).or_insert_with(|| left_of(learned, &journal, topic)).contains(&(session.clone(), *side))
+    };
     let mut all = vec![];
     for l in lines(&text).into_iter().filter(|l| before.contains(l)) {
         let (came, since) = known[l].clone();
-        if seconds(now).saturating_sub(since) >= days * DAY {
+        if seconds(now).saturating_sub(since) >= days * DAY && came.seen.iter().all(&mut is_there) {
             let name = l.split_whitespace().take(5).collect::<Vec<_>>().join(" ");
             all.push(Source { name, about: String::new(), text: l.into(), afterwards: came.afterwards, sessions: came.known(), since });
         }
@@ -149,6 +173,12 @@ mod tests {
         let (_dir, l) = learned();
         let set = |text: &str, why: &Why| l.change(vec![(SELF.into(), Some(text.into()))], why).unwrap();
         set("I am Ada.\n\nI joke.\n", &why(By::Talk, "a", ""));
+        let keep = |lines: Option<&str>, by| {
+            let text = lines.map(|l| format!("About: shorter\n{l}\n"));
+            l.change(vec![(topics::file("short"), text)], &why(by, "", "")).unwrap()
+        };
+        let (one, two) = ("- 2026-12-01 | b | work | for | \"shorter\"", "- 2026-12-02 | c | talk | against | \"more\"");
+        keep(Some(&format!("{one}\n{two}")), By::Review);
         let topic = "short:\n- 2026-12-01 | b | work | for | \"shorter\"\n- 2026-12-02 | c | talk | against | \"more\"";
         set("I am Ada.\n\nI joke.\n\nI am brief.\n", &why(By::TidyUp, "hidden", topic));
         // It takes the place of another line.
@@ -169,6 +199,24 @@ mod tests {
         set("I am Ada.\n", &why(By::Talk, "h", "\"less\""));
         l.undo(old[0].id, true, &why(By::Talk, "i", "")).unwrap();
         assert_eq!(of(&stable_traits(&l, 30, later)), want);
+
+        // What a tidy-up put away for its age still counts, also once the topic is there anew.
+        let texts = || stable_traits(&l, 30, later).into_iter().map(|s| s.text).collect::<Vec<_>>();
+        let away = keep(None, By::TidyUp);
+        assert!(texts().contains(&"I am brief.".to_string()));
+        keep(Some("- 2027-04-01 | z | talk | for | \"brief\""), By::Review);
+        assert!(texts().contains(&"I am brief.".to_string()));
+        l.undo(away[0].id, false, &why(By::Talk, "k", "")).unwrap();
+        assert!(texts().contains(&"I am brief.".to_string()));
+        // If the user deletes one of the observations, the trait is no example any more, and neither is a line that took its place.
+        let file = l.path(&topics::file("short"));
+        std::fs::write(&file, format!("About: shorter\n{one}\n")).unwrap();
+        assert!(!texts().contains(&"I am brief.".to_string()) && texts().len() == want.len() - 1);
+        let new = l.read(SELF).unwrap().replace("I am brief.", "I am very brief.");
+        set(&new, &why(By::Review, "m", "\"briefer\""));
+        assert!(!texts().iter().any(|t| t.contains("brief")), "{:?}", texts());
+        std::fs::remove_file(&file).unwrap();
+        assert!(!texts().iter().any(|t| t.contains("brief")));
     }
 
     #[test]
