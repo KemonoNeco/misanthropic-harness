@@ -1,0 +1,32 @@
+programs/discord/README.md
+  s_03038c9031c79b::t_5dc6c468e93332 83
+crates/harness/src/review.rs
+  s_03038c9031c79b::t_5dc6c468e93332 36,40-46,119,123
+programs/discord/src/rooms/tests.rs
+  s_03038c9031c79b::t_743af18e801877 1050
+  s_03038c9031c79b::t_5dc6c468e93332 1046-1049,1051-1062,1088,1090
+  s_03038c9031c79b::t_d72d8ebe740948 835-840,992-1045,1065-1066,1068-1069
+  s_03038c9031c79b::t_89bcce078d1e08 1063-1064,1067,1070-1087,1089
+programs/discord/src/rooms.rs
+  s_03038c9031c79b::t_d72d8ebe740948 13,16,27-28,37-38,182-214,216,220-229,238-244,247-257,259-280,282-285,288-290,302,317,410,623-631,693,708,721-724,735,737,791,802,809,833,843,870,906,1006-1009
+  s_03038c9031c79b::t_5dc6c468e93332 146-160,162-181,215,245-246,258,281,580,600,720
+  s_03038c9031c79b::t_743af18e801877 161
+programs/discord/src/commands.rs
+  s_03038c9031c79b::t_5dc6c468e93332 29
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0116438129ccaef4a5f90dbba5532a609c052c54",
+  "prompts": {},
+  "sessions": {
+    "s_03038c9031c79b": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "87c400dc-d116-4a3c-a11d-4b4e67c9ac81",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
