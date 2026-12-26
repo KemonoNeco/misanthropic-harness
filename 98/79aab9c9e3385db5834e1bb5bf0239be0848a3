@@ -1,0 +1,43 @@
+eval/growth/src/python.rs
+  s_097e6c62d40087::t_23a7ed240982a2 25-31,43-46,51-61
+plugins/fence/src/run.rs
+  s_097e6c62d40087::t_3631c80377c521 408-416,435-451
+plugins/fence/tests/fence.rs
+  s_097e6c62d40087::t_847f6678f797a5 347-359
+plugins/growth/src/skills.rs
+  s_097e6c62d40087::t_bb2e609082e37b 28-32,80-84,341
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_69db31cfb0c6e5 459
+plugins/growth/tests/growth.rs
+  s_097e6c62d40087::t_0f570cc99d8826 281-289
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_cef1f98cc40ad4 521-525
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_a258ab5472efca 424-429
+plugins/upkeep/src/local.rs
+  s_097e6c62d40087::t_9d549f0f82cfb7 9,15-23,81-85,190-192,198-199
+plugins/upkeep/tests/upkeep.rs
+  s_097e6c62d40087::t_1d5f7ea622b8bd 706
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_3bdc18e2a1e6fe 560
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_60cbbcc6ab8ed6 289-291,605-616
+programs/assistant/tests/train.rs
+  s_097e6c62d40087::t_c56049dd6d72d7 368-372
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "9879aab9c9e3385db5834e1bb5bf0239be0848a3",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
