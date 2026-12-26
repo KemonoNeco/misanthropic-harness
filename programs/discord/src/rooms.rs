@@ -34,6 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
+/// How long a model may take to load.
+const LOADING: Duration = Duration::from_secs(10 * 60);
 /// Messages of the owner, and calls, that a judge gets to see.
 const KNOWN: usize = 40;
 /// Steps for one message. Talk needs few.
@@ -84,7 +86,7 @@ const WORK: &str = "You are a member of a Discord server, and your owner's agent
     you a task at that time.";
 
 /// The answer of an agent that has nothing to add.
-const QUIET: &str = "[quiet]";
+pub const QUIET: &str = "[quiet]";
 
 pub type Thinks = Box<dyn Fn(&str) -> Arc<dyn Model> + Send + Sync>;
 
@@ -138,7 +140,14 @@ impl Model for Shared {
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let _one = self.free.acquire().await;
-            self.model.reply(r, heard).await
+            let began = Instant::now();
+            loop {
+                match self.model.reply(Request { ..r }, heard).await {
+                    // A server that just started says so. That takes longer than the harness goes on trying.
+                    Err(e) if e.message.contains("Loading model") && began.elapsed() < LOADING => tokio::time::sleep(Duration::from_secs(2)).await,
+                    done => return done,
+                }
+            }
         })
     }
 }
@@ -177,6 +186,16 @@ fn plainly_dangerous(q: &Question) -> bool {
         || words.windows(2).any(|w| name(w[0]) == "format" && drive(w[1]))
         || words.iter().any(|w| w.starts_with("of=/dev/"))
         || deletes && words.iter().any(|w| all(w) && *w != "*")
+}
+
+/// Whether a judge may answer this question. Of the tools that always ask, only for one of an MCP server, which does so once after it changed:
+/// `says` tells how. Others are themselves a question to the owner.
+fn is_for_judge(q: &Question) -> bool {
+    match q.why {
+        Why::NeedsYes => !plainly_dangerous(q),
+        Why::AlwaysAsks => q.tool.starts_with("mcp__"),
+        _ => false,
+    }
 }
 
 /// What a judge gets to know of a conversation. Never what others wrote or what tools returned.
@@ -255,7 +274,7 @@ impl Approver for Judged {
         Box::pin(async move {
             let case = {
                 let known = lock(&self.auto.known);
-                (q.why == Why::NeedsYes && !plainly_dangerous(q) && known.speaker == self.auto.owner && !known.said.is_empty()).then(|| Case {
+                (is_for_judge(q) && known.speaker == self.auto.owner && !known.said.is_empty()).then(|| Case {
                     user_messages: known.said.iter().cloned().collect(),
                     earlier_calls: known.calls.iter().cloned().collect(),
                     tool: q.tool.clone(),
@@ -265,7 +284,10 @@ impl Approver for Judged {
                     paths: q.paths.clone(),
                     // The user did not agree to them yet.
                     effects: vec![],
-                    says: Some(format!("{}\nThe harness takes it for one with these effects, which it guesses from the text: {:?}", q.says.as_deref().unwrap_or_default(), q.effects)),
+                    says: Some(match (&q.says, q.effects.is_empty()) {
+                        (Some(says), true) => says.clone(),
+                        (says, _) => format!("{}\nThe harness takes it for one with these effects, which it guesses from the text: {:?}", says.as_deref().unwrap_or_default(), q.effects),
+                    }),
                 })
             };
             let verdict = match &case {
@@ -1090,7 +1112,7 @@ fn answer(
     if let (Some(b), Ok(how)) = (beside, &ended) {
         b.ended(how);
     }
-    let said = said_after(thread, agent, before, scene, ended);
+    let said = said_after(thread, agent, before, scene, progress.posted(), ended);
     let mut text = said.replace(QUIET, "").trim().to_string();
     for told in progress.told() {
         text += &format!("\n-# {}", line(&told, 400));
@@ -1098,8 +1120,10 @@ fn answer(
     text.trim().into()
 }
 
-fn said_after(thread: u64, agent: &Agent, before: usize, scene: &media::Shared, ended: Result<Ended, ModelError>) -> String {
+fn said_after(thread: u64, agent: &Agent, before: usize, scene: &media::Shared, posted: bool, ended: Result<Ended, ModelError>) -> String {
     match ended {
+        // What it said next to its calls is there already.
+        Ok(Ended::Answer(text)) if posted && text.trim().is_empty() => String::new(),
         Ok(Ended::Answer(text)) if text.trim().is_empty() => {
             // It may have said it before, next to a call.
             let new = agent.messages().get(before..).unwrap_or_default();

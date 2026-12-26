@@ -89,8 +89,10 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 
 ## While it works
 
-- In a channel, it shows its steps only when it works for you with tools. If others wrote meanwhile, its answer says which message it is for. In threads and direct
+- In a channel, it shows its steps only when it works for you with tools. If it takes longer than ten seconds without a word, it says so there too. If others wrote meanwhile, its answer says which message it is for. In threads and direct
   messages, it puts 👀 on a message until that is answered, and shows the text so far.
+- What it says between its steps is posted right away.
+- While the model still loads, it waits for up to ten minutes instead of giving up.
 - A message that you write while it works for you reaches it at its next step (📨).
 - It gets up to 20 messages from the channel that it did not hear yet, as text by others.
 - When a background task ends, it goes on by itself.

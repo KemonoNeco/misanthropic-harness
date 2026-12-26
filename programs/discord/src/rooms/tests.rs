@@ -22,9 +22,10 @@ impl Model for Scripted {
     fn name(&self) -> &str {
         "scripted"
     }
-    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         *lock(&self.last) = (r.messages.to_vec(), r.tools.iter().map(|t| t.name.clone()).collect(), r.system.to_string());
         let reply = lock(&self.replies).pop_front().unwrap_or(Reply { text: "done".into(), ..Reply::default() });
+        heard(&reply.text);
         Box::pin(async { Ok(reply) })
     }
 }
@@ -443,7 +444,9 @@ async fn what_it_says_next_to_a_call_is_posted_if_nothing_follows() {
     let t = test();
     let speaks = || Reply { text: "It's 4!".into(), ..call("React", json!({"emoji": "👍"})) };
     t.replies([speaks(), Reply::default()]);
-    assert_eq!(t.hear(GUEST, "2+2?").await, "It's 4!");
+    // Once, and not again as the answer.
+    assert_eq!(t.hear(GUEST, "2+2?").await, "");
+    assert_eq!(*lock(&t.channel.posted), ["It's 4!"]);
     t.replies([speaks()]);
     assert_eq!(t.hear(GUEST, "2+2?").await, "done");
     // What it said to an earlier message does not come again.
@@ -1087,4 +1090,59 @@ async fn a_real_model_sees_danger() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Loads for a moment, as a server does that just started.
+struct Loads(Mutex<u32>, Arc<Scripted>);
+
+impl Model for Loads {
+    fn name(&self) -> &str {
+        "loads"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let mut left = lock(&self.0);
+        if *left > 0 {
+            *left -= 1;
+            return Box::pin(async { Err(ModelError::new(ErrorKind::Service, "503: {\"message\":\"Loading model\"}")) });
+        }
+        self.1.reply(r, heard)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn it_waits_for_a_model_that_loads_and_says_so() {
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s| s.model = Arc::new(Loads(Mutex::new(100), Arc::default())));
+    let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
+    assert_eq!(t.rooms.hear(THREAD, said).await, "done");
+    assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
+}
+
+#[tokio::test]
+async fn what_it_says_next_to_a_call_is_posted_right_away() {
+    let t = at_work();
+    let read = || call("Read", json!({"file_path": "w.txt"}));
+    t.replies([Reply { text: "Let me look.".into(), ..read() }, Reply { text: "[quiet]".into(), ..read() }]);
+    assert_eq!(t.hear(OWNER, "Look").await, "done");
+    assert_eq!(*lock(&t.channel.posted), ["Let me look."]);
+}
+
+/// With the server in `MISAN_MCP`, a file as for `--mcp`, but as a program and its one argument.
+#[tokio::test]
+#[ignore = "needs an MCP server"]
+async fn it_has_the_tools_of_a_server() {
+    let server = std::env::var("MISAN_MCP").unwrap();
+    let t = work_in(tempfile::tempdir().unwrap(), |s| s.mcp = vec![Server::command("modtools", "python", [server.as_str()])]);
+    t.hear(OWNER, "Hello").await;
+    let tools = lock(&t.model.last).1.clone();
+    println!("{tools:?}");
+    assert!(tools.iter().any(|n| n.starts_with("mcp__modtools__")));
+}
+
+#[test]
+fn a_judge_looks_at_a_server_that_changed_but_answers_no_question_to_the_owner() {
+    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false };
+    assert!(is_for_judge(&q("mcp__modtools__list_roles", Why::AlwaysAsks)) && !is_for_judge(&q("ExitPlanMode", Why::AlwaysAsks)));
+    for why in [Why::AskRule, Why::DeclinedBefore, Why::NoVerdict, Why::TextByOthers] {
+        assert!(!is_for_judge(&q("mcp__modtools__list_roles", why)));
+    }
 }

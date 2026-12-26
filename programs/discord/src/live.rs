@@ -2,6 +2,7 @@
 
 use crate::ask::Channel;
 use crate::media::POSTING;
+use crate::rooms::QUIET;
 use crate::text::{exact, length, line};
 use misan_harness::plugin::{Hooks, Look};
 use futures::future::BoxFuture;
@@ -14,6 +15,8 @@ use std::time::Duration;
 const FIRST: Duration = Duration::from_millis(2_500);
 /// Discord slows down a bot that changes a message more often.
 const EACH: Duration = Duration::from_millis(1_500);
+/// After this time, people get to see that something goes on, whatever is shown else.
+const LONG: Duration = Duration::from_secs(10);
 const STEPS: usize = 5;
 const SHOWN: usize = 1_500;
 
@@ -34,6 +37,12 @@ struct Now {
     told: Vec<String>,
     steps: Vec<String>,
     text: String,
+    /// Said next to a call, and not posted yet.
+    said: Vec<String>,
+    /// Whether any of that was posted.
+    posted: bool,
+    /// Whether it takes long without a word.
+    long: bool,
 }
 
 #[derive(Clone, Default)]
@@ -58,7 +67,23 @@ impl Progress {
 
     fn is_shown(&self) -> bool {
         let now = self.now();
-        now.show == Show::All || now.show == Show::Steps && !now.steps.is_empty()
+        now.show == Show::All || now.show == Show::Steps && (now.long || !now.steps.is_empty())
+    }
+
+    /// Whether something was posted already, so that nothing more has to follow.
+    pub fn posted(&self) -> bool {
+        self.now().posted
+    }
+
+    /// Posts what was said next to calls.
+    async fn post(&self, thread: u64, channel: &Arc<dyn Channel>) {
+        let said = std::mem::take(&mut self.now().said);
+        for text in said {
+            match channel.post(thread, &text).await {
+                Ok(()) => self.now().posted = true,
+                Err(e) => eprintln!("Could not post in {thread}: {e}"),
+            }
+        }
     }
 
     pub fn heard(&self, text: &str) {
@@ -71,6 +96,13 @@ impl Progress {
     }
 
     fn step(&self, tool: &str, input: &Value) {
+        {
+            let mut now = self.now();
+            let said = std::mem::take(&mut now.text).replace(QUIET, "");
+            if !said.trim().is_empty() && now.show != Show::Nothing {
+                now.said.push(said.trim().into());
+            }
+        }
         if POSTING.contains(&tool) {
             return;
         }
@@ -78,7 +110,6 @@ impl Progress {
         // Through JSON, so that it can't change how the message looks.
         let what = if what.is_empty() { String::new() } else { format!(" `{}`", exact(&line(what, 60))) };
         let mut now = self.now();
-        now.text.clear();
         now.steps.push(format!("-# {tool}{what}"));
     }
 
@@ -94,7 +125,11 @@ impl Progress {
             text += &format!("\n{}{end} …", if skip > 0 { "… " } else { "" });
         }
         let text = text.trim();
-        if text.is_empty() { "-# Thinking …".into() } else { text.into() }
+        if text.is_empty() && now.long {
+            "-# One moment: the model is loading, or reads what was said before …".into()
+        } else if text.is_empty() {
+            "-# Thinking …".into()
+        } else { text.into() }
     }
 
     /// Does the work, and shows meanwhile how it goes.
@@ -116,10 +151,23 @@ impl Progress {
                 }
             }
         };
-        tokio::select! {
+        let long = async {
+            tokio::time::sleep(LONG).await;
+            let mut now = self.now();
+            now.long = now.text.is_empty();
+        };
+        let post = async {
+            loop {
+                tokio::time::sleep(EACH).await;
+                self.post(thread, channel).await;
+            }
+        };
+        let done = tokio::select! {
             done = work => done,
-            () = async { show.await; std::future::pending().await } => unreachable!("it waits for ever"),
-        }
+            ((), (), ()) = async { tokio::join!(async { show.await; std::future::pending().await }, long, post) } => unreachable!("it waits for ever"),
+        };
+        self.post(thread, channel).await;
+        done
     }
 }
 

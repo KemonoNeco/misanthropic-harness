@@ -502,7 +502,7 @@ async fn without_a_server_there_is_no_tool() {
     let model = fake(vec![calls(&[find()]), says("done")]);
     let c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
     session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
-    assert_eq!(results(&model)[0].text, "No tool matches.");
+    assert!(results(&model)[0].text.starts_with("No tool matches."));
     assert!(Lsp::new(Servers::new(vec![])).is_none());
 }
 

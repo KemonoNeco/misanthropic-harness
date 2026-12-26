@@ -519,7 +519,7 @@ impl Bot {
             let _ = m.react(&ctx.http, seen.clone()).await;
         }
         // Nobody types and then says nothing, each time that someone else speaks.
-        let typing = is_for_me.then(|| ChannelId::new(thread).start_typing(&ctx.http));
+        let typing = (is_for_me || by == self.owner).then(|| ChannelId::new(thread).start_typing(&ctx.http));
         let guild = m.guild_id.unwrap_or_default();
         let extras = self.extras.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).cloned().unwrap_or_default();
         // Loaded once it is this message's turn, so that the next one can't overtake it.
