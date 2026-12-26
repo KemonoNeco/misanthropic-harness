@@ -1,25 +1,31 @@
 //! The connection to Discord.
 
 use crate::ask::{Channel, Clicked, Desk};
+use crate::commands::{self, Command};
+use crate::live::Show;
 use crate::limits::{Limits, May};
 use crate::media::{Emoji, Extras, Loader, Media, EACH};
+use crate::poll::Poll;
 use crate::rooms::{Rooms, Said};
+use crate::switch::Switch;
 use crate::text::{line, messages};
 use futures::future::BoxFuture;
 use serenity::all::{
-    Attachment, AutoArchiveDuration, ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
-    CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateThread, EmojiId, EventHandler, GatewayIntents, Guild, GuildId, Http,
+    Attachment, ActionRowComponent, AutoArchiveDuration, ButtonStyle, CreateInputText, CreateModal, CreatePoll, CreatePollAnswer, InputTextStyle, ModalInteraction, ComponentInteractionDataKind, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GetMessages, MessageFlags, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
+    CommandDataOptionValue, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption, CreateInteractionResponse,
+    CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, CreateThread, EmojiId, EventHandler, GatewayIntents, Guild, GuildId, Http,
     Interaction, Message, MessageType, ReactionType, Ready, Sticker, StickerFormatType, StickerId, StickerItem, UserId,
 };
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::time::Instant;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
-/// What the owner writes to stop the work in a thread.
-const STOP: &str = "!stop";
+/// Messages from right before a mention that the agent gets to see.
+const EARLIER: u8 = 20;
 
 pub fn intents() -> GatewayIntents {
-    GatewayIntents::GUILDS | GatewayIntents::GUILD_EMOJIS_AND_STICKERS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::MESSAGE_CONTENT
+    GatewayIntents::GUILDS | GatewayIntents::GUILD_EMOJIS_AND_STICKERS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::DIRECT_MESSAGES | GatewayIntents::MESSAGE_CONTENT
 }
 
 /// Posts through the API of Discord. Nothing that the bot posts pings anyone, but for a question to the owner.
@@ -39,13 +45,57 @@ impl Channel for Posts {
     fn ask<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let button = |kind: &str, label: &str, style| CreateButton::new(format!("{kind}:{id}")).label(label).style(style);
-            let buttons = vec![button("yes", "Allow once", ButtonStyle::Success), button("no", "Don't allow", ButtonStyle::Danger)];
+            let buttons = vec![button("yes", "Allow once", ButtonStyle::Success), button("no", "Don't allow", ButtonStyle::Danger), button("say", "No, because…", ButtonStyle::Secondary)];
             let message = CreateMessage::new()
                 .content(format!("<@{owner}> {text}"))
                 .allowed_mentions(CreateAllowedMentions::new().users([UserId::new(owner)]))
                 .components(vec![CreateActionRow::Buttons(buttons)]);
             ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string())
         })
+    }
+
+    fn choose<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str, labels: &'a [String], many: bool) -> BoxFuture<'a, Result<(), String>> {
+        let each = labels.iter().enumerate();
+        let row = if many {
+            let options = each.map(|(n, l)| CreateSelectMenuOption::new(l, n.to_string())).collect();
+            let menu = CreateSelectMenu::new(format!("menu:{id}"), CreateSelectMenuKind::String { options });
+            CreateActionRow::SelectMenu(menu.min_values(1).max_values(labels.len().min(25) as u8))
+        } else {
+            CreateActionRow::Buttons(each.map(|(n, l)| CreateButton::new(format!("{n}:{id}")).label(l).style(ButtonStyle::Primary)).collect())
+        };
+        let own = CreateActionRow::Buttons(vec![CreateButton::new(format!("say:{id}")).label("Something else…").style(ButtonStyle::Secondary)]);
+        let to = CreateAllowedMentions::new().users([UserId::new(owner)]);
+        let message = CreateMessage::new().content(format!("<@{owner}> {text}")).allowed_mentions(to).components(vec![row, own]);
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+    }
+
+    fn poll<'a>(&'a self, thread: u64, p: &'a Poll) -> BoxFuture<'a, Result<(), String>> {
+        let answers = p.answers.iter().map(|a| CreatePollAnswer::new().text(a)).collect();
+        let poll = CreatePoll::new().question(&p.question).answers(answers).duration(Duration::from_secs(p.hours * 60 * 60));
+        let poll = if p.several { poll.allow_multiselect() } else { poll };
+        let message = CreateMessage::new().poll(poll);
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+    }
+
+    fn draft<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<u64, String>> {
+        // It goes away again, so nobody should be called for it.
+        let message = CreateMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new()).flags(MessageFlags::SUPPRESS_NOTIFICATIONS);
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(|m| m.id.get()).map_err(|e| e.to_string()) })
+    }
+
+    fn edit<'a>(&'a self, thread: u64, message: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let new = EditMessage::new().content(text).allowed_mentions(CreateAllowedMentions::new());
+        Box::pin(async move { ChannelId::new(thread).edit_message(&self.0, message, new).await.map(drop).map_err(|e| e.to_string()) })
+    }
+
+    fn delete(&self, thread: u64, message: u64) -> BoxFuture<'_, Result<(), String>> {
+        Box::pin(async move { ChannelId::new(thread).delete_message(&self.0, message).await.map_err(|e| e.to_string()) })
+    }
+
+    fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let to = CreateAllowedMentions::new().users([UserId::new(who)]);
+        let message = CreateMessage::new().content(format!("⏰ <@{who}> {text}")).allowed_mentions(to);
+        Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
     }
 
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>> {
@@ -67,16 +117,29 @@ impl Channel for Posts {
     }
 }
 
+/// What came with a message, and where to load it.
+struct Found {
+    what: String,
+    picture: Option<String>,
+    text: Option<String>,
+}
+
+impl Found {
+    fn new((what, picture): (String, Option<String>)) -> Found {
+        Found { what, picture, text: None }
+    }
+}
+
 /// What came with a message, and where a picture of it is, if there is one.
-fn media_of(m: &Message) -> Vec<(String, Option<String>)> {
+fn media_of(m: &Message) -> Vec<Found> {
     // A message that was passed on has its media in the original.
     let passed_on = m.message_snapshots.iter();
     let files = m.attachments.iter().chain(passed_on.clone().flat_map(|s| &s.attachments)).map(of_file);
-    let stickers = m.sticker_items.iter().map(|s| (format!("sticker \"{}\"", line(&s.name, 40)), picture_of(s)));
+    let stickers = m.sticker_items.iter().map(|s| Found::new((format!("sticker \"{}\"", line(&s.name, 40)), picture_of(s))));
     // Such as a GIF that was picked from Discord's list, which is a link.
     let links = m.embeds.iter().chain(passed_on.flat_map(|s| &s.embeds)).filter_map(|e| {
         let still = e.thumbnail.as_ref().and_then(|t| t.proxy_url.clone()).or(e.image.as_ref().and_then(|i| i.proxy_url.clone()))?;
-        Some((format!("preview of the link {}", line(e.url.as_deref().unwrap_or("in the message"), 200)), Some(still)))
+        Some(Found::new((format!("preview of the link {}", line(e.url.as_deref().unwrap_or("in the message"), 200)), Some(still))))
     });
     files.chain(stickers).chain(links).take(EACH).collect()
 }
@@ -89,7 +152,7 @@ fn picture_of(s: &StickerItem) -> Option<String> {
     }
 }
 
-fn of_file(a: &Attachment) -> (String, Option<String>) {
+fn of_file(a: &Attachment) -> Found {
     let kind = a.content_type.as_deref().unwrap_or("file").split(['/', ';']).next().unwrap_or("file");
     let mut what = format!("{} \"{}\", {} KB", line(kind, 20), line(&a.filename, 80), a.size.div_ceil(1000));
     if let Some(s) = a.duration_secs {
@@ -104,7 +167,10 @@ fn of_file(a: &Attachment) -> (String, Option<String>) {
         "video" => Some(format!("{}{}format=jpeg", a.proxy_url, if a.proxy_url.contains('?') { "&" } else { "?" })),
         _ => None,
     };
-    (what, picture)
+    // Discord calls some kinds of text by other names, or by none.
+    let ends = |all: &[&str]| all.iter().any(|e| a.filename.to_ascii_lowercase().ends_with(e));
+    let is_text = kind == "text" || ends(&[".md", ".json", ".jsonl", ".log", ".csv", ".toml", ".yaml", ".yml", ".xml", ".rs", ".py", ".js", ".ts", ".sh", ".ps1", ".sql", ".ini"]);
+    Found { what, picture, text: is_text.then(|| a.url.clone()) }
 }
 
 fn emojis<'a>(all: impl Iterator<Item = &'a serenity::all::Emoji>) -> Vec<Emoji> {
@@ -122,16 +188,34 @@ fn stickers<'a>(all: impl Iterator<Item = &'a Sticker>) -> Vec<(String, u64)> {
 
 pub struct Bot {
     pub owner: u64,
-    /// Where a mention begins a thread.
-    pub channels: HashSet<u64>,
-    pub rooms: Rooms,
+    /// Where it talks. If this is empty, that is in all channels of the servers that the owner is in, too.
+    pub channels: Mutex<HashSet<u64>>,
+    /// Keeps them once the owner changed them with a command.
+    pub channels_file: PathBuf,
+    /// Whether the owner is in a server. Anyone could else add the bot to theirs, and have it talk there.
+    pub homes: Mutex<HashMap<GuildId, bool>>,
+    /// The newest message by someone in each channel.
+    pub newest: Mutex<HashMap<u64, u64>>,
+    pub rooms: Arc<Rooms>,
     pub desk: Arc<Desk>,
     pub posts: Arc<dyn Channel>,
     pub limits: Mutex<Limits>,
+    pub switch: Switch,
+    /// Talks in threads that a message in a channel begins, and not in the channel itself.
+    pub threads: bool,
+    /// Leaves messages in a channel alone that do not mention the bot.
+    pub only_mentions: bool,
+    /// The last message in a channel that each conversation there has heard.
+    pub heard: Mutex<HashMap<u64, u64>>,
     pub me: OnceLock<UserId>,
     pub loader: Loader,
     /// What each server has.
     pub extras: Mutex<HashMap<GuildId, Arc<Extras>>>,
+}
+
+/// A question with room for the answer below it.
+fn line_ends(question: &str) -> String {
+    if question.chars().count() > 1_700 { "The question".into() } else { question.into() }
 }
 
 /// Whether a person wrote this. Other bots could keep this one talking for ever, and a webhook can take any name. Discord also
@@ -146,17 +230,82 @@ fn without_mention(text: &str, me: UserId) -> String {
 }
 
 impl Bot {
+    fn channels(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the bot is there for this channel.
+    async fn talks_in(&self, ctx: &Context, at: u64, guild: Option<GuildId>) -> bool {
+        let Some(guild) = guild else { return false };
+        let of = |all: &HashSet<u64>| all.is_empty().then_some(()).ok_or(all.contains(&at));
+        if let Err(is) = of(&self.channels()) {
+            return is;
+        }
+        let known = self.homes.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).copied();
+        if let Some(is) = known {
+            return is;
+        }
+        let is = match ctx.http.get_member(guild, UserId::new(self.owner)).await {
+            Ok(_) => true,
+            Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|c| c.as_u16() == 404) => false,
+            Err(_) => return false,
+        };
+        self.homes.lock().unwrap_or_else(PoisonError::into_inner).insert(guild, is);
+        is
+    }
+
+    /// Shows or changes where the bot talks.
+    fn change_channels(&self, at: u64, rest: &str) -> String {
+        let new = match rest.to_ascii_lowercase().as_str() {
+            "" => {
+                let all: Vec<_> = self.channels().iter().map(|c| format!("<#{c}>")).collect();
+                let now = if all.is_empty() { "in all channels of the server that I can see".into() } else { all.join(", ") };
+                return format!("I talk here: {now}. `!channels all` or `!channels this` changes it.");
+            }
+            "all" => HashSet::new(),
+            "this" => HashSet::from([at]),
+            _ => return "Say `!channels all` or `!channels this`.".into(),
+        };
+        if let Err(e) = serde_json::to_vec(&new).map_err(std::io::Error::from).and_then(|b| std::fs::write(&self.channels_file, b)) {
+            eprintln!("The channels could not be saved: {e}");
+            return "That did not work. The log of the bot says why.".into();
+        }
+        let all = new.is_empty();
+        *self.channels() = new;
+        if all { "I now talk in all channels of the server that I can see.".into() } else { "I now only talk in this channel.".into() }
+    }
+
+    /// Posts an answer in a channel. If others wrote meanwhile, it says which message it is for.
+    async fn answer(&self, ctx: &Context, m: &Message, text: &str) {
+        let at = m.channel_id;
+        let is_newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner).get(&at.get()) == Some(&m.id.get());
+        for (n, part) in messages(text).into_iter().enumerate() {
+            let new = CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new());
+            let new = if n == 0 && !is_newest { new.reference_message((at, m.id)) } else { new };
+            if let Err(e) = at.send_message(&ctx.http, new).await {
+                eprintln!("Could not post in {at}: {e}");
+            }
+        }
+    }
+
     fn change_extras(&self, guild: GuildId, change: impl FnOnce(&mut Extras)) {
         change(Arc::make_mut(self.extras.lock().unwrap_or_else(PoisonError::into_inner).entry(guild).or_default()));
     }
 
-    async fn load(&self, found: Vec<(String, Option<String>)>) -> Vec<Media> {
-        futures::future::join_all(found.into_iter().map(|(what, url)| async move {
-            let picture = match url {
+    async fn load(&self, found: Vec<Found>) -> Vec<Media> {
+        futures::future::join_all(found.into_iter().map(|f| async move {
+            let mut picture = match f.picture {
                 Some(url) => self.loader.picture(&url).await,
                 None => Err("it is no picture".into()),
             };
-            Media { what, picture }
+            let mut text = None;
+            if let Some(url) = f.text {
+                match self.loader.text(&url).await {
+                    Ok(t) => text = Some(t),
+                    Err(why) => picture = Err(why),
+                }
+            }
+            Media { what: f.what, picture, text }
         }))
         .await
     }
@@ -167,36 +316,185 @@ impl Bot {
         }
     }
 
+    /// Whether this program can do that command.
+    fn offers(&self, c: &Command) -> bool {
+        match c.name {
+            "on" | "off" => self.switch.off.is_some(),
+            "model" => self.switch.picked.is_some(),
+            "effort" => self.rooms.efforts(),
+            "auto" => self.rooms.works(),
+            "learned" | "undo-learned" => self.rooms.learns(),
+            _ => true,
+        }
+    }
+
+    /// Does a command of the owner. Gives what to post, if anything.
+    async fn command(&self, at: u64, in_thread: bool, c: &Command, rest: &str) -> String {
+        if !self.offers(c) {
+            return format!("I was started without what `!{}` needs.", c.name);
+        }
+        if c.in_thread && !in_thread {
+            return "Write that in one of my threads, since it is about the conversation there.".into();
+        }
+        let was = self.switch.is_on();
+        let failed = |e: std::io::Error| {
+            eprintln!("Could not switch the model: {e}");
+            "That did not work. The log of the bot says why.".to_string()
+        };
+        match c.name {
+            "help" => {
+                let each = commands::ALL.iter().filter(|c| self.offers(c)).map(|c| {
+                    let takes = if c.takes.is_empty() { String::new() } else { format!(" {}", c.takes) };
+                    format!("- `!{}{takes}` {}", c.name, c.about)
+                });
+                format!("Only you can use these, with `!` or `/`:\n{}", each.collect::<Vec<_>>().join("\n"))
+            }
+            "status" => {
+                let model = self.switch.model().unwrap_or(self.rooms.model_name());
+                let head = format!("Model: {model}{}", if was { "" } else { ", turned off" });
+                if in_thread { format!("{head}\n{}", self.rooms.status(at)) } else { head }
+            }
+            "auto" => self.rooms.auto(rest),
+            "learned" => self.rooms.learned(None),
+            "undo-learned" => self.rooms.learned(Some(rest)),
+            "channels" => self.change_channels(at, rest),
+            "on" if was => "I'm on already.".into(),
+            "on" => self.switch.turn(true).map_or_else(failed, |()| "I'm turning on. That can take a minute or two.".into()),
+            "off" if !was => "I'm off already. `!on` turns me on again.".into(),
+            "off" => {
+                let done = self.switch.turn(false).map_or_else(failed, |()| "I'm turning off. `!on` turns me on again.".into());
+                self.rooms.stop_all();
+                done
+            }
+            "model" if rest.is_empty() => {
+                let now = self.switch.model();
+                let all = self.switch.models.iter().map(|m| if Some(m.as_str()) == now { format!("- **{m}** (in use)") } else { format!("- {m}") });
+                format!("{}\n`!model NAME` changes to another one.", all.collect::<Vec<_>>().join("\n"))
+            }
+            "model" => match self.switch.known(rest) {
+                None => format!("I don't have that model. There are: {}", self.switch.models.join(", ")),
+                Some(new) if self.switch.model() == Some(new) => format!("I'm using {new} already."),
+                Some(new) => {
+                    let then = if was { "That can take a minute or two." } else { "I'm off, so it loads after `!on`." };
+                    let done = self.switch.pick(new).map_or_else(failed, |()| format!("I'm changing to {new}. {then}"));
+                    self.rooms.stop_all();
+                    done
+                }
+            },
+            // The model does the work of these.
+            "compact" | "continue" if !was => "I'm turned off right now. `!on` turns me on.".into(),
+            name => self.rooms.command(at, name, rest).await,
+        }
+    }
+
+    /// Whether this is where the bot talks without being mentioned: one of its threads, the direct messages of its owner, or a
+    /// channel in which it talks like everyone else.
+    fn is_room(&self, at: u64, by: u64, guild: Option<GuildId>, open: bool) -> bool {
+        open || self.rooms.knows(at, &self.channels()) || (guild.is_none() && by == self.owner)
+    }
+
+    /// The owner works in direct messages and in channels, too.
+    fn settle(&self, at: u64, by: u64, guild: Option<GuildId>, open: bool) {
+        if open || (guild.is_none() && by == self.owner) {
+            if let Err(e) = self.rooms.keep_direct(at) {
+                eprintln!("The conversation in {at} could not be saved: {e}");
+            }
+        }
+    }
+
+    /// A slash command of Discord.
+    async fn slash(&self, ctx: &Context, i: &CommandInteraction) {
+        let (at, by) = (i.channel_id.get(), i.user.id.get());
+        let here = self.talks_in(ctx, at, i.guild_id).await;
+        let open = here && !self.threads;
+        let in_thread = self.is_room(at, by, i.guild_id, open);
+        if by == self.owner {
+            self.settle(at, by, i.guild_id, open);
+        }
+        let refused = match commands::ALL.iter().find(|c| c.name == i.data.name) {
+            _ if by != self.owner => Err("Only my owner can use my commands. Mention me to talk with me."),
+            Some(c) if in_thread || here || c.name == "channels" => Ok(c),
+            Some(_) => Err("I only work in my channels and their threads."),
+            None => Err("I don't know this command."),
+        };
+        let c = match refused {
+            Ok(c) => c,
+            Err(why) => {
+                let only_them = CreateInteractionResponseMessage::new().content(why).ephemeral(true);
+                let _ = i.create_response(&ctx.http, CreateInteractionResponse::Message(only_them)).await;
+                return;
+            }
+        };
+        if let Err(e) = i.defer(&ctx.http).await {
+            eprintln!("Could not take a command: {e}");
+            return;
+        }
+        let rest = i.data.options.first().and_then(|o| if let CommandDataOptionValue::String(s) = &o.value { Some(s.trim()) } else { None });
+        let said = self.command(at, in_thread, c, rest.unwrap_or_default()).await;
+        let said = if said.trim().is_empty() { "Done.".into() } else { said };
+        for (n, part) in messages(&said).into_iter().enumerate() {
+            let none = CreateAllowedMentions::new();
+            let sent = match n {
+                0 => i.edit_response(&ctx.http, EditInteractionResponse::new().content(part.clone()).allowed_mentions(none)).await.map(drop),
+                _ => i.create_followup(&ctx.http, CreateInteractionResponseFollowup::new().content(part.clone()).allowed_mentions(none)).await.map(drop),
+            };
+            // Discord only waits 15 minutes for these, and a turn can take longer.
+            if sent.is_err() {
+                self.post(at, &part).await;
+            }
+        }
+    }
+
     async fn hear(&self, ctx: &Context, m: &Message) {
         let Some(me) = self.me.get().filter(|_| is_by_a_person(m)) else { return };
         let (at, by) = (m.channel_id.get(), m.author.id.get());
-        let in_thread = self.rooms.knows(at, &self.channels);
-        if !in_thread && !(self.channels.contains(&at) && m.mentions.iter().any(|u| u.id == *me)) {
-            return;
-        }
         let text = without_mention(&m.content, *me);
-        let found = media_of(m);
-        if by == self.owner && text == STOP {
-            if !self.rooms.stop(by, at) {
-                self.post(at, "There is nothing to stop here.").await;
-            }
+        let command = commands::read(&text).filter(|_| by == self.owner);
+        let here = self.talks_in(ctx, at, m.guild_id).await;
+        // There, the bot talks like everyone else.
+        let open = here && !self.threads;
+        let in_thread = self.is_room(at, by, m.guild_id, open);
+        if let Some((c, rest)) = command.filter(|(c, _)| in_thread || here || c.name == "channels") {
+            self.settle(at, by, m.guild_id, open);
+            let answer = self.command(at, in_thread, c, rest).await;
+            return self.post(at, &answer).await;
+        }
+        let mentioned = m.mentions.iter().any(|u| u.id == *me);
+        let called = here && (mentioned || !self.only_mentions);
+        if !called && (open || !in_thread) {
             return;
         }
-        let is_empty = text.is_empty() && found.is_empty();
-        if is_empty && in_thread {
+        self.settle(at, by, m.guild_id, open);
+        self.newest.lock().unwrap_or_else(PoisonError::into_inner).insert(at, m.id.get());
+        // Nobody who just talks in the channel wants to hear about the bot.
+        let is_for_me = mentioned || !open;
+        let found = media_of(m);
+        if text.is_empty() && found.is_empty() {
+            if mentioned && here {
+                self.post(at, "Mention me together with your question.").await;
+            }
             return;
         }
         if by != self.owner {
             let may = self.limits.lock().unwrap_or_else(PoisonError::into_inner).take(by, Instant::now());
             if let May::No(why) = may {
-                if let Some(why) = why {
+                if let Some(why) = why.filter(|_| is_for_me) {
                     self.post(at, why).await;
                 }
                 return;
             }
         }
-        if is_empty {
-            return self.post(at, "Mention me together with your question, and I answer in a thread.").await;
+        if !self.switch.is_on() {
+            if is_for_me || by == self.owner {
+                self.post(at, "I'm turned off right now. My owner can turn me on with `!on`.").await;
+            }
+            return;
+        }
+        let earlier = if in_thread && !open { String::new() } else { self.earlier(ctx, m, at).await };
+        // Heard at the next step, without waiting for the end.
+        if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text) {
+            let _ = m.react(&ctx.http, ReactionType::Unicode("📨".into())).await;
+            return;
         }
         let thread = if in_thread {
             at
@@ -215,32 +513,102 @@ impl Bot {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
         }
-        let typing = ChannelId::new(thread).start_typing(&ctx.http);
+        // Shows that the message was seen, also while others are before it. In a channel, typing says enough.
+        let seen = ReactionType::Unicode("👀".into());
+        if !open {
+            let _ = m.react(&ctx.http, seen.clone()).await;
+        }
+        // Nobody types and then says nothing, each time that someone else speaks.
+        let typing = (is_for_me || by == self.owner).then(|| ChannelId::new(thread).start_typing(&ctx.http));
         let guild = m.guild_id.unwrap_or_default();
         let extras = self.extras.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).cloned().unwrap_or_default();
         // Loaded once it is this message's turn, so that the next one can't overtake it.
         let media = Box::pin(self.load(found));
-        let said = Said { by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
+        let show = if open { Show::Steps } else { Show::All };
+        let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
         let answer = self.rooms.hear(thread, said).await;
-        typing.stop();
+        if let Some(t) = typing {
+            t.stop();
+        }
+        if open {
+            return self.answer(ctx, m, &answer).await;
+        }
+        let _ = m.delete_reaction(&ctx.http, None, seen).await;
         self.post(thread, &answer).await;
     }
 
+    /// What people wrote in the channel right before a message, as far as this conversation did not hear it.
+    async fn earlier(&self, ctx: &Context, m: &Message, key: u64) -> String {
+        let last = self.heard.lock().unwrap_or_else(PoisonError::into_inner).insert(key, m.id.get()).filter(|_| !self.threads);
+        let before = m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER)).await.unwrap_or_default();
+        let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty());
+        // Nobody else can look like the owner by their name.
+        let name = |m: &Message| if m.author.id.get() == self.owner { "[the owner]".into() } else { line(m.author.display_name(), 40).replace('[', "(") };
+        by_people.map(|m| format!("{}: {}", name(m), line(&m.content, 400))).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The owner answered a question in their own words.
+    async fn said(&self, ctx: &Context, m: &ModalInteraction) {
+        let Some(("say", id)) = m.data.custom_id.split_once(':') else { return };
+        let fields = m.data.components.iter().flat_map(|r| &r.components);
+        let text = fields.filter_map(|f| if let ActionRowComponent::InputText(t) = f { t.value.clone() } else { None }).collect::<String>();
+        let new = CreateInteractionResponseMessage::new;
+        let response = match self.desk.say(m.user.id.get(), id, text.trim()) {
+            Clicked::NotOwner => CreateInteractionResponse::Message(new().content("Only my owner can answer this.").ephemeral(true)),
+            how => {
+                let end = if how == Clicked::Over { "Nobody waits for this answer any more.".into() } else { format!("Answered: {}", line(&text, 200)) };
+                let was = m.message.as_ref().map(|m| line_ends(&m.content)).unwrap_or_default();
+                CreateInteractionResponse::UpdateMessage(new().content(format!("{was}\n**{end}**")).components(vec![]).allowed_mentions(CreateAllowedMentions::new()))
+            }
+        };
+        if let Err(e) = m.create_response(&ctx.http, response).await {
+            eprintln!("Could not show an answer: {e}");
+        }
+    }
+
     async fn click(&self, ctx: &Context, c: &ComponentInteraction) {
-        let (yes, id) = match c.data.custom_id.split_once(':') {
-            Some(("yes", id)) => (true, id),
-            Some(("no", id)) => (false, id),
+        let values = if let ComponentInteractionDataKind::StringSelect { values } = &c.data.kind { values.as_slice() } else { &[] };
+        if let Some(("say", id)) = c.data.custom_id.split_once(':') {
+            let (response, label) = match c.user.id.get() == self.owner {
+                false => (Some("Only my owner can answer this."), ""),
+                true => (None, if c.message.content.contains("May I run") { "No, because" } else { "Your answer" }),
+            };
+            let response = match response {
+                Some(why) => CreateInteractionResponse::Message(CreateInteractionResponseMessage::new().content(why).ephemeral(true)),
+                None => {
+                    let field = CreateInputText::new(InputTextStyle::Paragraph, label, "text").max_length(1_000);
+                    CreateInteractionResponse::Modal(CreateModal::new(format!("say:{id}"), "In your own words").components(vec![CreateActionRow::InputText(field)]))
+                }
+            };
+            if let Err(e) = c.create_response(&ctx.http, response).await {
+                eprintln!("Could not ask for an answer: {e}");
+            }
+            return;
+        }
+        let (picked, id) = match c.data.custom_id.split_once(':') {
+            Some(("yes", id)) => (vec![1], id),
+            Some(("no", id)) => (vec![0], id),
+            Some(("menu", id)) => (values.iter().filter_map(|v| v.parse().ok()).collect(), id),
+            Some((n, id)) => match n.parse() {
+                Ok(n) => (vec![n], id),
+                Err(_) => return,
+            },
             _ => return,
+        };
+        let end = match c.data.custom_id.split_once(':') {
+            Some(("yes", _)) => "Allowed once.",
+            Some(("no", _)) => "Not allowed.",
+            _ => "Answered.",
         };
         let new = CreateInteractionResponseMessage::new;
         let done = |end: &str| {
             let text = format!("{}\n**{end}**", c.message.content);
             CreateInteractionResponse::UpdateMessage(new().content(text).components(vec![]).allowed_mentions(CreateAllowedMentions::new()))
         };
-        let response = match self.desk.click(c.user.id.get(), id, yes) {
+        let response = match self.desk.pick(c.user.id.get(), id, picked) {
             Clicked::NotOwner => CreateInteractionResponse::Message(new().content("Only my owner can answer this.").ephemeral(true)),
             Clicked::Over => done("Nobody waits for this answer any more."),
-            Clicked::Answered => done(if yes { "Allowed once." } else { "Not allowed." }),
+            Clicked::Answered => done(end),
         };
         if let Err(e) = c.create_response(&ctx.http, response).await {
             eprintln!("Could not show an answer: {e}");
@@ -250,8 +618,19 @@ impl Bot {
 
 #[serenity::async_trait]
 impl EventHandler for Bot {
-    async fn ready(&self, _: Context, ready: Ready) {
+    async fn ready(&self, ctx: Context, ready: Ready) {
         let _ = self.me.set(ready.user.id);
+        let all = commands::ALL.iter().filter(|c| self.offers(c)).map(|c| {
+            let new = CreateCommand::new(c.name).description(c.about);
+            if c.takes.is_empty() {
+                return new;
+            }
+            let needed = !c.takes.starts_with('[');
+            new.add_option(CreateCommandOption::new(CommandOptionType::String, "text", c.takes.trim_matches(['[', ']'])).required(needed))
+        });
+        if let Err(e) = serenity::all::Command::set_global_commands(&ctx.http, all.collect()).await {
+            eprintln!("The slash commands could not be set up, so only those with ! work: {e}");
+        }
         println!("{} is there.", line(&ready.user.name, 40));
     }
 
@@ -272,8 +651,11 @@ impl EventHandler for Bot {
     }
 
     async fn interaction_create(&self, ctx: Context, i: Interaction) {
-        if let Interaction::Component(c) = i {
-            self.click(&ctx, &c).await;
+        match i {
+            Interaction::Component(c) => self.click(&ctx, &c).await,
+            Interaction::Modal(m) => self.said(&ctx, &m).await,
+            Interaction::Command(c) => self.slash(&ctx, &c).await,
+            _ => {}
         }
     }
 }
@@ -312,13 +694,13 @@ mod tests {
             "attachments": [file("a.png", "image/png"), file("b.mp4", "video/mp4"), file("c.txt", "text/plain; charset=utf-8")],
             "sticker_items": [{"id": "9", "name": "wave", "format_type": 1}]
         }));
-        let all = media_of(&m);
-        assert_eq!(all[0], ("image \"a.png\", 3 KB".into(), Some("https://cdn.discordapp.com/a.png?ex=1".into())));
+        let all: Vec<_> = media_of(&m).into_iter().map(|f| (f.what, f.picture, f.text)).collect();
+        assert_eq!(all[0], ("image \"a.png\", 3 KB".into(), Some("https://cdn.discordapp.com/a.png?ex=1".into()), None));
         assert_eq!(all[1].1.as_deref(), Some("https://media.discordapp.net/b.mp4?ex=1&format=jpeg"));
-        assert_eq!(all[2], ("text \"c.txt\", 3 KB".into(), None));
+        assert_eq!(all[2], ("text \"c.txt\", 3 KB".into(), None, Some("https://cdn.discordapp.com/c.txt?ex=1".into())));
         assert!(all[3].0 == "sticker \"wave\"" && all[3].1.as_ref().unwrap().contains("/9.png"), "{all:?}");
         let all = media_of(&message(json!({"sticker_items": [{"id": "9", "name": "wave", "format_type": 4}]})));
-        assert_eq!(all[0].1.as_deref(), Some("https://media.discordapp.net/stickers/9.gif"));
+        assert_eq!(all[0].picture.as_deref(), Some("https://media.discordapp.net/stickers/9.gif"));
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! `misan-discord`: the bot as a program.
 
+use misan_assistant::{Choices, Part};
 use misan_discord::ask::{Channel, Desk};
 use misan_discord::bot::{intents, Bot, Posts};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
-use misan_discord::rooms::{Rooms, Setup};
+use misan_discord::rooms::{Rooms, Setup, Thinks};
+use misan_discord::switch::Switch;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
+use misan_harness::tools::mcp::Server;
 use serenity::all::{Client, GatewayError, HttpBuilder};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,10 +17,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const HELP: &str = "\
-misan-discord --owner ID --channel ID --model NAME [options]
+misan-discord --owner ID --model NAME [options]
 
   --owner ID        your Discord user id. Only what this account writes and clicks is trusted
-  --channel ID      a channel in which a mention of the bot begins a thread. Can be repeated
+  --channel ID      a channel that the bot talks in. Can be repeated. Without one, it talks in all channels of the servers that you are in, too
   --token-env NAME  the environment variable with the token of the bot (default: DISCORD_TOKEN)
 
   --model NAME      the model to use
@@ -28,11 +31,27 @@ misan-discord --owner ID --channel ID --model NAME [options]
   --claude          Claude through its own API, if built with the feature `claude`
 
   --project DIR     a folder that the agent can read. Everyone in the channel can have it read out
+  --only-mentions   answers in a channel only if the bot is mentioned
+  --threads         begins a thread for each message that it answers in a channel, and talks there
+  --mcp FILE        MCP servers for that work, as {\"mcpServers\": {\"name\": {\"command\": ..., \"args\": [...], \"env\": {...}}}} or with \"url\" and \"headers\"
+  --work DIR        works in this folder, with all tools of the harness:
+                    commands, files, web pages, sub-agents, memory. You are asked with buttons before anything that needs your yes,
+                    unless !auto is on. The agent is told to do so for you alone, but others in a channel talk to the same agent
+  --off PART        a part of the assistant for that folder that you don't want, such as character, skills or reviews. Can be repeated
+  --trust-reviews   what it learns from going over a conversation counts at once, also from what others wrote there. Without this,
+                    it waits until you agree
+  --allow RULE      what may run there without asking, such as \"Bash(git status)\". Can be repeated
   --media DIR       a folder with pictures, GIFs, videos and other files that the agent can post
   --web             lets the agent load web pages. You are asked each time
   --about FILE      your own instructions for the agent, such as what the channel is for
   --per-hour N      messages of one person in an hour, but for you (default: 20)
   --per-day N       messages of all others together in a day (default: 500)
+  --switch FILE     lets you turn the model off and on with !off and !on. The file is there while it is off, and whatever runs
+                    the model has to stop and start it by that
+  --picked FILE     lets you change the model with !model. The file holds the name of the one in use, and whatever runs the
+                    models has to follow it. All of them have to answer to the name in --model
+  --choice NAME     a model for !model. Can be repeated
+  --effort LEVEL    how much the model can be told to think with !effort, the least first. Can be repeated
   --data DIR        where conversations are saved (default: .misan-discord in your home folder)
   -h, --help        this text";
 
@@ -50,11 +69,22 @@ struct Args {
     window: Option<u64>,
     claude: bool,
     project: Option<PathBuf>,
+    only_mentions: bool,
+    threads: bool,
+    work: Option<PathBuf>,
+    mcp: Option<PathBuf>,
+    allow: Vec<String>,
+    off: Vec<Part>,
+    trust_reviews: bool,
     media: Option<PathBuf>,
     web: bool,
     about: Option<PathBuf>,
     per_hour: Option<usize>,
     per_day: Option<usize>,
+    switch: Option<PathBuf>,
+    picked: Option<PathBuf>,
+    choices: Vec<String>,
+    efforts: Vec<String>,
     data: Option<PathBuf>,
     help: bool,
 }
@@ -84,11 +114,26 @@ impl Args {
                 "--window" => a.window = Some(number(&name, value()?)?),
                 "--claude" => a.claude = true,
                 "--project" => a.project = Some(value()?.into()),
+                "--only-mentions" => a.only_mentions = true,
+                "--threads" => a.threads = true,
+                "--work" => a.work = Some(value()?.into()),
+                "--mcp" => a.mcp = Some(value()?.into()),
+                "--off" => {
+                    let part = value()?;
+                    let names = || Part::ALL.map(|(n, _)| n).join(", ");
+                    a.off.push(Part::ALL.iter().find(|(n, _)| *n == part).ok_or_else(|| format!("There is no part {part}, only: {}.", names()))?.1);
+                }
+                "--trust-reviews" => a.trust_reviews = true,
+                "--allow" => a.allow.push(value()?),
                 "--media" => a.media = Some(value()?.into()),
                 "--web" => a.web = true,
                 "--about" => a.about = Some(value()?.into()),
                 "--per-hour" => a.per_hour = Some(number(&name, value()?)?),
                 "--per-day" => a.per_day = Some(number(&name, value()?)?),
+                "--switch" => a.switch = Some(value()?.into()),
+                "--picked" => a.picked = Some(value()?.into()),
+                "--effort" => a.efforts.push(value()?),
+                "--choice" => a.choices.push(value()?),
                 "--data" => a.data = Some(value()?.into()),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -97,8 +142,8 @@ impl Args {
         if a.help {
             return Ok(a);
         }
-        if a.owner.is_none() || a.channels.is_empty() || a.model.is_none() {
-            return Err("--owner, --channel and --model are needed. --help shows all options.".into());
+        if a.owner.is_none() || a.model.is_none() {
+            return Err("--owner and --model are needed. --help shows all options.".into());
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
@@ -106,10 +151,10 @@ impl Args {
         Ok(a)
     }
 
-    fn model(&self, key: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
+    fn model(&self, key: Option<&str>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
         let name = self.model.as_deref().unwrap_or_default();
         if self.claude {
-            return claude(name, self.window);
+            return claude(name, self.window, effort);
         }
         let api = match self.api.as_deref() {
             None | Some("responses") => Api::Responses,
@@ -123,22 +168,56 @@ impl Args {
         if let Some(tokens) = self.window {
             model = model.window(tokens);
         }
+        if let Some(level) = effort {
+            model = model.effort(level);
+        }
         Ok(Arc::new(model))
     }
 }
 
 #[cfg(feature = "claude")]
-fn claude(name: &str, window: Option<u64>) -> Result<Arc<dyn Model>, Failed> {
+fn claude(name: &str, window: Option<u64>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
     let mut model = misan_harness::model::claude::Claude::new(anthropic::Client::from_env()?, name);
     if let Some(tokens) = window {
         model = model.window(tokens);
+    }
+    if let Some(level) = effort {
+        model = model.effort(level);
     }
     Ok(Arc::new(model))
 }
 
 #[cfg(not(feature = "claude"))]
-fn claude(_: &str, _: Option<u64>) -> Result<Arc<dyn Model>, Failed> {
+fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
     Err("This program was built without the feature `claude`.".into())
+}
+
+/// MCP servers, in the form that most programs have them in.
+fn servers(file: &std::path::Path) -> Result<Vec<Server>, Failed> {
+    #[derive(serde::Deserialize)]
+    struct All {
+        #[serde(rename = "mcpServers")]
+        all: std::collections::BTreeMap<String, One>,
+    }
+    #[derive(serde::Deserialize)]
+    struct One {
+        command: Option<String>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: std::collections::BTreeMap<String, String>,
+        url: Option<String>,
+        #[serde(default)]
+        headers: std::collections::BTreeMap<String, String>,
+    }
+    let text = std::fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let all: All = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{}: {e}", file.display()))?;
+    let one = |(name, s): (String, One)| match (s.command, s.url) {
+        (Some(program), None) => Ok(s.env.iter().fold(Server::command(&name, &program, s.args), |to, (k, v)| to.with(k, v))),
+        (None, Some(url)) => Ok(s.headers.iter().fold(Server::url(&name, &url), |to, (k, v)| to.with(k, v))),
+        _ => Err(format!("The MCP server {name} needs either a command or a url.").into()),
+    };
+    all.all.into_iter().map(one).collect()
 }
 
 /// Takes a key out of the variables of this program.
@@ -150,7 +229,12 @@ fn take(var: &str) -> Result<(String, String), String> {
 
 async fn run(args: Args, token: (String, String), key: Option<(String, String)>) -> Result<(), Failed> {
     let owner = args.owner.unwrap_or_default();
-    let model = args.model(key.as_ref().map(|(_, k)| k.as_str()))?;
+    let secret_key = key.as_ref().map(|(_, k)| k.clone());
+    let model = args.model(secret_key.as_deref(), None)?;
+    // All levels are made once here, so that none can fail later.
+    let levels: Vec<_> = args.efforts.iter().map(|l| Ok((l.clone(), args.model(secret_key.as_deref(), Some(l))?))).collect::<Result<_, Failed>>()?;
+    let (efforts, usual) = (args.efforts.clone(), model.clone());
+    let thinks: Thinks = Box::new(move |l| levels.iter().find(|(name, _)| name == l).map_or(&usual, |(_, m)| m).clone());
     let data = args.data.clone().or_else(|| std::env::home_dir().map(|h| h.join(".misan-discord"))).ok_or("Say with --data where to save.")?;
     let about = args.about.as_ref().map(std::fs::read_to_string).transpose()?.unwrap_or_default();
     let http = HttpBuilder::new(&token.1).build();
@@ -167,9 +251,20 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let desk = Arc::new(Desk::new(owner, posts.clone()));
     let secret = token.1.clone();
     let keys = [Some(token), key].into_iter().flatten().collect();
-    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, media: args.media, web: args.web, about, keys }, desk.clone())?;
+    let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
+    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, ..Choices::default() };
+    let channels_file = data.join("channels.json");
+    let channels = match std::fs::read(&channels_file) {
+        Ok(b) => serde_json::from_slice(&b)?,
+        Err(_) => args.channels.into_iter().collect(),
+    };
+    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
+    let rooms = Arc::new(rooms);
+    let (clock, clock_off) = (rooms.clone(), args.switch.clone());
+    let (news, off) = (rooms.clone(), args.switch.clone());
+    let (upkeep, is_off) = (rooms.clone(), args.switch.clone());
     let limits = Mutex::new(Limits::new(args.per_hour.unwrap_or(20), args.per_day.unwrap_or(500)));
-    let bot = Bot { owner, channels: args.channels.into_iter().collect(), rooms, desk, posts, limits, me: OnceLock::new(), loader: Loader::new()?, extras: Mutex::default() };
+    let bot = Bot { owner, channels: Mutex::new(channels), channels_file, homes: Mutex::default(), newest: Mutex::default(), rooms, desk, posts, limits, switch: Switch { off: args.switch, picked: args.picked, models: args.choices }, threads: args.threads, only_mentions: args.only_mentions, heard: Mutex::default(), me: OnceLock::new(), loader: Loader::new()?, extras: Mutex::default() };
     let mut client = Client::builder(&secret, intents()).event_handler(bot).await?;
     tokio::select! {
         ended = client.start() => match ended {
@@ -178,6 +273,33 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
             }
             ended => Ok(ended?),
         },
+        () = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                let is_off = clock_off.as_ref().is_some_and(|f| f.exists());
+                for task in clock.remind(jiff::Timestamp::now(), is_off).await {
+                    let rooms = clock.clone();
+                    tokio::spawn(async move { rooms.work_on(task).await });
+                }
+            }
+        } => Ok(()),
+        () = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if !off.as_ref().is_some_and(|f| f.exists()) {
+                    news.news().await;
+                }
+            }
+        } => Ok(()),
+        () = async {
+            loop {
+                // Someone who writes stops a review or holds it up. With longer waits, a lively server would hardly ever get to one.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if !is_off.as_ref().is_some_and(|f| f.exists()) {
+                    upkeep.upkeep().await;
+                }
+            }
+        } => Ok(()),
         // Each step is saved as it happens, so nothing has to be done here.
         _ = tokio::signal::ctrl_c() => Ok(()),
     }

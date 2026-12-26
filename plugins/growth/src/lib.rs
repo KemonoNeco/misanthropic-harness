@@ -97,6 +97,8 @@ pub(crate) enum Mode {
         profile: String,
         /// The folder that it was in.
         project: String,
+        /// The review reads what other people wrote.
+        others: bool,
     },
     TidyUp { batch: String, drafts: bool, projects: Vec<String> },
 }
@@ -255,9 +257,9 @@ impl Growth {
                 to.hooks(overdue::Overdue::new(Learned::new(folder, offset), to.memories(), self.clock, offset));
             }
         }
-        if let Mode::Review { from, talk, profile, .. } = mode {
-            let (from, talk, profile) = (*from, talk.clone(), profile.clone());
-            to.rule(move |look| review::against(look, &talk, from, &profile));
+        if let Mode::Review { from, talk, profile, others, .. } = mode {
+            let (from, talk, profile, others) = (*from, talk.clone(), profile.clone(), *others);
+            to.rule(move |look| review::against(look, &talk, from, &profile, others));
         }
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));

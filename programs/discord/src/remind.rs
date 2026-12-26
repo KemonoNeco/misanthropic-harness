@@ -1,0 +1,305 @@
+//! Reminders that the agent keeps for the people in a thread. The bot posts them on time, or once it runs again.
+
+use crate::text::line;
+use futures::future::BoxFuture;
+use jiff::{civil::DateTime, tz::TimeZone, Span, Timestamp, ZonedDateTime};
+use misan_harness::guard::Job;
+use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// Open reminders for each thread. Someone could else fill it with them.
+const MOST: usize = 20;
+const LONGEST: usize = 500;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Every {
+    Day,
+    Week,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct Reminder {
+    pub id: u64,
+    pub thread: u64,
+    /// Who asked for it, and is pinged.
+    pub who: u64,
+    pub at: Timestamp,
+    pub text: String,
+    pub every: Option<Every>,
+    /// The agent gets the text as a task, and it is not posted.
+    #[serde(default)]
+    pub task: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct All {
+    last: u64,
+    open: Vec<Reminder>,
+}
+
+pub struct Reminders {
+    file: PathBuf,
+    all: Mutex<All>,
+    zone: TimeZone,
+}
+
+impl Reminders {
+    pub fn open(file: PathBuf) -> io::Result<Reminders> {
+        let all = match std::fs::read(&file) {
+            Ok(b) => serde_json::from_slice(&b)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => All::default(),
+            Err(e) => return Err(e),
+        };
+        Ok(Reminders { file, all: Mutex::new(all), zone: TimeZone::system() })
+    }
+
+    fn all(&self) -> MutexGuard<'_, All> {
+        self.all.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn save(&self, all: &All) -> io::Result<()> {
+        let new = self.file.with_extension("new");
+        std::fs::write(&new, serde_json::to_vec(all)?)?;
+        std::fs::rename(new, &self.file)
+    }
+
+    fn local(&self, at: Timestamp) -> String {
+        at.to_zoned_datetime(self.zone.clone()).strftime("%A %Y-%m-%d %H:%M").to_string()
+    }
+
+    fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool) -> Result<String, String> {
+        let mut all = self.all();
+        if all.open.iter().filter(|r| r.thread == thread).count() >= MOST {
+            return Err(format!("There are {MOST} open reminders here already. Cancel one first: call Reminders with its number in `cancel`."));
+        }
+        all.last += 1;
+        let id = all.last;
+        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task });
+        if let Err(e) = self.save(&all) {
+            all.open.pop();
+            return Err(format!("It could not be saved: {e}"));
+        }
+        Ok(format!("Reminder {id} is set for {}. It is {} now. Reminders with cancel={id} takes it back.", self.local(at), self.local(Timestamp::now())))
+    }
+
+    fn cancel(&self, thread: u64, id: u64) -> Result<String, String> {
+        let mut all = self.all();
+        let at = all.open.iter().position(|r| r.id == id && r.thread == thread).ok_or("There is no such reminder in this thread.")?;
+        let old = all.open.remove(at);
+        if let Err(e) = self.save(&all) {
+            all.open.insert(at, old);
+            return Err(format!("It could not be saved: {e}"));
+        }
+        Ok(format!("Reminder {id} is cancelled."))
+    }
+
+    fn list(&self, thread: u64) -> String {
+        let all = self.all();
+        let mut text = format!("It is {} now.", self.local(Timestamp::now()));
+        for r in all.open.iter().filter(|r| r.thread == thread) {
+            let every = match r.every {
+                Some(Every::Day) => ", every day",
+                Some(Every::Week) => ", every week",
+                None => "",
+            };
+            text += &format!("\n{}{}: {}{every}: {}", r.id, if r.task { " (task)" } else { "" }, self.local(r.at), line(&r.text, 100));
+        }
+        text
+    }
+
+    /// Those that are due.
+    pub fn due(&self, now: Timestamp) -> Vec<Reminder> {
+        self.all().open.iter().filter(|r| r.at <= now).cloned().collect()
+    }
+
+    /// One was posted. What repeats is set for the next time that is still to come.
+    pub fn done(&self, id: u64, now: Timestamp) -> io::Result<()> {
+        let mut all = self.all();
+        let Some(at) = all.open.iter().position(|r| r.id == id) else { return Ok(()) };
+        let step = match all.open[at].every {
+            Some(Every::Day) => Some(Span::new().days(1)),
+            Some(Every::Week) => Some(Span::new().weeks(1)),
+            None => None,
+        };
+        // In local time, so that 9:00 stays 9:00 when the clocks change.
+        let mut next = step.map(|s| (s, all.open[at].at.to_zoned_datetime(self.zone.clone())));
+        while let Some((step, zoned)) = &mut next {
+            match zoned.checked_add(*step) {
+                Ok(later) => *zoned = later,
+                Err(_) => next = None,
+            }
+            if next.as_ref().is_some_and(|(_, z)| z.timestamp() > now) {
+                break;
+            }
+        }
+        match next {
+            Some((_, zoned)) => all.open[at].at = zoned.timestamp(),
+            None => drop(all.open.remove(at)),
+        }
+        self.save(&all)
+    }
+
+    /// When it is to be, from what the model gave.
+    fn time(&self, input: &Value, now: &ZonedDateTime) -> Result<Timestamp, String> {
+        let at = match (input["in_minutes"].as_u64(), input["at"].as_str()) {
+            (Some(m), None) => now.checked_add(Span::new().try_minutes(m as i64).map_err(|_| "That is too far away.")?),
+            (None, Some(t)) => {
+                let t: DateTime = t.trim().replace(' ', "T").parse().map_err(|_| "Write `at` like 2026-01-31T09:00, in local time.")?;
+                t.to_zoned_datetime(self.zone.clone())
+            }
+            _ => return Err("Give either in_minutes or at.".into()),
+        };
+        let at = at.map_err(|_| "That is no time that can be used.")?;
+        if at <= *now {
+            return Err(format!("That is over already: it is {} now.", self.local(now.timestamp())));
+        }
+        Ok(at.timestamp())
+    }
+}
+
+/// Sets a reminder, or shows and cancels those of a thread.
+pub struct RemindTool {
+    spec: Spec,
+    sets: bool,
+    /// Whether the agent has tools to do a task.
+    works: bool,
+    thread: u64,
+    /// Whose message is being answered.
+    who: Arc<dyn Fn() -> u64 + Send + Sync>,
+    all: Arc<Reminders>,
+}
+
+pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, all: &Arc<Reminders>) -> [RemindTool; 2] {
+    let set = json!({
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "description": "What to post then, as a message to the person"},
+            "in_minutes": {"type": "integer", "minimum": 1},
+            "at": {"type": "string", "description": "Local time instead of in_minutes, such as 2026-01-31T09:00"},
+            "every": {"type": "string", "enum": ["day", "week"], "description": "Repeats it"},
+            "task": {"type": "boolean", "description": "Nothing is posted. You get the text at that time, and work on it"}
+        },
+        "required": ["text"],
+        "additionalProperties": false
+    });
+    let show = json!({
+        "type": "object",
+        "properties": {"cancel": {"type": "integer", "description": "The number of one to cancel"}},
+        "additionalProperties": false
+    });
+    let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now. This only sets new ones. To cancel one, call Reminders with its number in `cancel`.";
+    let one = |sets, spec| RemindTool { spec, sets, works, thread, who: who.clone(), all: all.clone() };
+    [
+        one(true, Spec::new("Remind", about, set)),
+        one(false, Spec::new("Reminders", "Tells the time now, and shows the reminders of this thread. With `cancel`, takes one back, also a task or a daily one.", show)),
+    ]
+}
+
+impl Tool for RemindTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        if self.sets {
+            let text = input["text"].as_str().unwrap_or_default().trim();
+            if text.is_empty() || text.chars().count() > LONGEST {
+                return Err(format!("Remind needs a text of at most {LONGEST} characters."));
+            }
+        }
+        if input["task"] == true && !self.works {
+            return Err("You have no tools here to do a task. Leave out `task`.".into());
+        }
+        Ok(Access::Own.into())
+    }
+
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let input = job.input();
+        let result = if self.sets {
+            let every = match input["every"].as_str() {
+                Some("day") => Some(Every::Day),
+                Some("week") => Some(Every::Week),
+                _ => None,
+            };
+            let at = self.all.time(input, &ZonedDateTime::now().with_time_zone(self.all.zone.clone()));
+            at.and_then(|at| self.all.add(self.thread, (self.who)(), at, input["text"].as_str().unwrap_or_default().trim(), every, input["task"] == true))
+        } else {
+            match input["cancel"].as_u64() {
+                Some(id) => self.all.cancel(self.thread, id),
+                None => Ok(self.all.list(self.thread)),
+            }
+        };
+        Box::pin(async move { result.into() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> Timestamp {
+        text.parse().unwrap()
+    }
+
+    fn open(dir: &tempfile::TempDir) -> Reminders {
+        Reminders { zone: TimeZone::get("Europe/Berlin").unwrap(), ..Reminders::open(dir.path().join("reminders.json")).unwrap() }
+    }
+
+    #[test]
+    fn one_is_kept_over_a_restart_and_goes_once_it_was_posted() {
+        let dir = tempfile::tempdir().unwrap();
+        open(&dir).add(1, 7, at("2026-01-10T08:00:00Z"), "tea", None, false).unwrap();
+        let r = open(&dir);
+        assert!(r.due(at("2026-01-10T07:59:00Z")).is_empty());
+        let now = at("2026-01-10T08:00:00Z");
+        let due = r.due(now);
+        assert!(due.len() == 1 && due[0].who == 7 && due[0].text == "tea");
+        r.done(due[0].id, now).unwrap();
+        assert!(open(&dir).due(at("2030-01-01T00:00:00Z")).is_empty());
+    }
+
+    #[test]
+    fn a_daily_one_keeps_its_hour_and_does_not_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = open(&dir);
+        // 9:00 in Berlin, before the clocks change on 29 March 2026.
+        r.add(1, 7, at("2026-03-27T08:00:00Z"), "tea", Some(Every::Day), false).unwrap();
+        // The computer was off for three days.
+        let now = at("2026-03-30T10:00:00Z");
+        r.done(1, now).unwrap();
+        assert!(r.due(at("2026-03-31T06:59:00Z")).is_empty());
+        assert_eq!(r.due(at("2026-03-31T07:00:00Z")).len(), 1);
+    }
+
+    #[test]
+    fn a_thread_only_reaches_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = open(&dir);
+        r.add(1, 7, at("2030-01-01T00:00:00Z"), "secret", None, false).unwrap();
+        assert!(r.cancel(2, 1).is_err() && !r.list(2).contains("secret") && r.list(1).contains("secret"));
+        r.cancel(1, 1).unwrap();
+        for _ in 0..MOST {
+            r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false).unwrap();
+        }
+        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false).is_err() && r.add(2, 7, at("2030-01-01T00:00:00Z"), "x", None, false).is_ok());
+    }
+
+    #[test]
+    fn times_are_local_and_still_to_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = open(&dir);
+        let now = at("2026-01-10T08:00:00Z").to_zoned_datetime(r.zone.clone());
+        assert_eq!(r.time(&json!({"at": "2026-01-10T10:30"}), &now), Ok(at("2026-01-10T09:30:00Z")));
+        assert_eq!(r.time(&json!({"at": "2026-01-10 10:30"}), &now), Ok(at("2026-01-10T09:30:00Z")));
+        assert_eq!(r.time(&json!({"in_minutes": 5}), &now), Ok(at("2026-01-10T08:05:00Z")));
+        for wrong in [json!({}), json!({"at": "2026-01-10T09:00"}), json!({"at": "soon"}), json!({"in_minutes": 0}), json!({"in_minutes": 5, "at": "2026-01-11T09:00"})] {
+            assert!(r.time(&wrong, &now).is_err(), "{wrong}");
+        }
+        assert!(r.time(&json!({"in_minutes": u64::MAX}), &now).is_err());
+    }
+}

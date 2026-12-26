@@ -33,8 +33,10 @@ pub fn tidy_due(store: &Store, agents: &Path, agent: &str, growth: &Growth, how:
         return None;
     }
     let ready = !ready(&learned, growth, how, Some(store)).is_empty();
+    // Those that were left by a model that had not passed, or from before it was trusted.
+    let waits = how.passed && drafts::of(&learned).iter().any(|d| d.id > state.drafts && d.is_on(growth.character, growth.skills) && d.may_go_to(&how.folders));
     let days = seconds(now).saturating_sub(state.last_tidy.max(state.began)) / DAY;
-    (ready || state.since_tidy >= how.tidy_after || (state.since_tidy > 0 && days >= how.tidy_days)).then(|| {
+    (ready || waits || state.since_tidy >= how.tidy_after || (state.since_tidy > 0 && days >= how.tidy_days)).then(|| {
         // Only something new makes it another one, so that one that keeps failing can be told from the next.
         let newest = state.seen.values().map(|(_, at)| *at).max().unwrap_or(0);
         SystemTime::UNIX_EPOCH + Duration::from_secs(newest.max(state.last_tidy).max(state.began))
@@ -60,6 +62,7 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
     let mode = Mode::TidyUp { batch: format!("tidy-{}-{first}", seconds(now)), drafts: !how.passed, projects };
     put_away(&learned, growth, &mode, seconds(now))?;
 
+    let newest = drafts::of(&learned).iter().map(|d| d.id).max().unwrap_or(0);
     let mut done = Done::default();
     let task = task(&learned, growth, how, &topics);
     if let Some(task) = task {
@@ -85,7 +88,12 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
         t.done(&learned.today(), "tidy-up", mark);
         learned.change(vec![(topics::file(&t.name), Some(t.text()))], &by_itself(&mode, reason))?;
     }
-    learned.keep(STATE, |r: &mut Reviewed| (r.since_tidy, r.last_tidy) = (0, seconds(now)))?;
+    learned.keep(STATE, |r: &mut Reviewed| {
+        (r.since_tidy, r.last_tidy) = (0, seconds(now));
+        if how.passed {
+            r.drafts = r.drafts.max(newest);
+        }
+    })?;
     done.changes = learned.journal().iter().filter(|c| c.id > first).map(|c| c.id).collect();
     Ok(done)
 }
@@ -149,7 +157,8 @@ fn task(learned: &Learned, growth: &Growth, how: &Reviews, ready: &[topics::Topi
         let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| d.is_on(growth.character, growth.skills) && d.may_go_to(&how.folders)).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();
         if !waiting.is_empty() {
             any = true;
-            text += "\n\nDrafts by a weaker model, whose quotes were checked. Put those into effect that are right and useful, with what=draft:\n";
+            text += "\n\nDrafts by a weaker model, whose quotes were checked. Put those into effect that are right and useful, with what=draft. \
+                If several are for the same note, only the last would stay, so write one note from them instead:\n";
             text += &waiting.join("\n");
         }
     }

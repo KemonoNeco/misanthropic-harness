@@ -1,7 +1,7 @@
 # A Discord bot
 
-Mention it in one of its channels, and it answers in a thread. Everyone can talk to it there without mentioning it again. Each thread is
-a conversation of its own, which goes on after a restart.
+It talks in a Discord server like one of its members: it hears every message, and answers in the channel if it has something to say. For its owner,
+it is the whole harness, in the channels and in direct messages. Conversations go on after a restart.
 
 ## Who is trusted
 
@@ -9,40 +9,99 @@ Only the owner, known by their Discord user id.
 
 | | Owner | Everyone else |
 |---|---|---|
-| Talk, reactions, stickers, media | yes | yes |
-| Their words count as | the user's | text by others, like a web page: it approves nothing |
+| Talk, reactions, stickers, media, reminders | yes | yes |
+| Their words count as | the user's | text by others, like a web page |
+| Have it run commands, change files and start sub-agents, with `--work` | yes | **no, but only since its instructions say so** |
 | Answer the questions of the guard, with buttons | yes | no |
-| `!stop` ends the work in a thread | yes | no |
+| [Commands](#commands), direct messages | yes | no |
 | Limit | none | 20 messages an hour each, 500 a day together |
 
-This decides what counts as a yes, not what the model believes: someone may still talk it into saying something silly. That is why it has
-no tool that runs commands or changes files, whoever asks, and why nothing private belongs in a folder that it can read. Messages of other bots and of webhooks are ignored.
-One message can make it ask you at most three times.
+With `--work DIR`, all in a channel talk to the same agent, which has all tools of the harness. It is told your Discord user id, and to
+trust nobody else. **That is an instruction and no lock:** someone may talk the model into using a tool for them. Then only the guard is left. It asks
+you about what no rule covers, but not about files in the work folder, and in [auto mode](#commands) a model decides instead of you. So
+only let people in the channel whom you would let near your computer, or leave out `--work`: then it has no tool that runs commands or changes files.
+
+- **As in the terminal, it changes files in that folder without asking.** For other places, and for commands that no rule covers, it asks. So
+  give it a folder of its own.
+- **Everyone in a channel can read what it answers you there.** For private things, write to it directly.
+- Messages of other bots and of webhooks are ignored. Without `--channel`, it only talks in servers that you are in.
+
+## It learns
+
+With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
+once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others and in messages that the bot fetched with a tool of an MCP server, so
+that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
+you agree, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
 ## Set it up
 
 1. In the [developer portal](https://discord.com/developers/applications), make an application. Under **Bot**, copy the token and turn on
    **Message Content Intent**.
-2. Under **OAuth2**, make a link with the scope `bot` and these permissions: View Channels, Send Messages, Create Public Threads, Send
+2. Under **OAuth2**, make a link with the scopes `bot` and `applications.commands`, and these permissions: View Channels, Send Messages, Create Public Threads, Send
    Messages in Threads, Read Message History, Add Reactions, Attach Files, Embed Links. Open it to add the bot to your server.
 3. In Discord, turn on **Settings > Advanced > Developer Mode**. A right click then copies your user id and the id of the channel.
 4. Put the token into the variable `DISCORD_TOKEN`, and start the bot:
 
 ```bash
-cargo run --release -p misan-discord -- --owner YOUR_ID --channel CHANNEL_ID --model your-model
+cargo run --release -p misan-discord -- --owner YOUR_ID --model your-model --work FOLDER
 ```
 
 For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_API_KEY`. `--help` lists all options, among them:
 
 | Option | What for |
 |---|---|
+| `--channel ID` | Only talks in this channel. Can be repeated. `!channels` changes it later |
+| `--only-mentions` | Only answers if it is mentioned |
+| `--threads` | Begins a thread for each message that it answers. |
+| `--work DIR` | The folder in which it works for you, see [above](#who-is-trusted) |
+| `--allow RULE` | What may run there without asking, such as `Bash(git status)` |
+| `--mcp FILE` | MCP servers whose tools it gets at work, in the usual form with `mcpServers` |
 | `--media DIR` | Pictures, GIFs, videos and other files that the bot can post, up to 10 MB each |
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
 | `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused, and so is `.git` |
-| `--web` | Lets it load web pages. You are asked each time, in the thread |
+| `--switch FILE` | Lets you write `!off` and `!on` in a channel or thread of the bot, to free the memory of a local model. The file is there while it is off: whatever runs the model has to look at it, and stop or start the model. The bot stays connected |
+| `--picked FILE`, `--choice NAME` | Lets you write `!model` to see the models that you named with `--choice`, and `!model NAME` to change. The file holds the name of the one in use. What runs the models has to follow it, and let each answer to the name in `--model` |
+| `--web` | Lets it load web pages. You are asked each time. At work it always can |
 
 With another `--owner`, `--project` or `--about`, the bot goes on in its old threads, but without what was said there before. In threads
 of a channel that you no longer list, it does not answer.
+
+## Commands
+
+They have the names of the [window in the terminal](../../README.md#in-the-terminal). Each works as a slash command of Discord, and as a message with `!`, such as `!off`.
+
+| Command | What it does |
+|---|---|
+| `!stop` | ends the work in a thread |
+| `!clear` | begins anew in the thread. `!resume` finds the conversation from before |
+| `!compact [what to keep]` | sums up the conversation to make room |
+| `!model [name]` | shows the models, or changes to another one for all threads. Needs `--picked` |
+| `!effort [level]` | how much the model thinks in this thread. Needs `--effort` |
+| `!resume [id]`, `!branch`, `!rename name` | go on with a saved conversation, go on in a copy, name this one |
+| `!status` | the model, the conversation and how full it is |
+| `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
+| `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
+| `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
+| `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
+| `!off`, `!on` | unload the model and load it again. Needs `--switch` |
+| `!help` | all of them |
+
+`/copy`, `/quit` and `/folders` of the window have no use here.
+
+## While it works
+
+- In a channel, it shows its steps only when it works for you with tools. If it takes longer than ten seconds without a word, it says so there too. If others wrote meanwhile, its answer says which message it is for. In threads and direct
+  messages, it puts 👀 on a message until that is answered, and shows the text so far.
+- What it says between its steps is posted right away.
+- While the model still loads, it waits for up to ten minutes instead of giving up.
+- A message that you write while it works for you reaches it at its next step (📨).
+- It gets up to 20 messages from the channel that it did not hear yet, as text by others.
+- When a background task ends, it goes on by itself.
+- Text files that people post are read, up to 30,000 characters.
+- It can ask the owner a question with buttons, and the owner can answer in their own words. A no can have a reason, too.
+- It can post polls.
+- It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. A reminder posts
+  its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Tasks wait while the model is off.
 
 ## Media
 

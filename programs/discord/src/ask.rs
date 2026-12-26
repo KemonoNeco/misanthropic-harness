@@ -1,9 +1,10 @@
 //! Questions of the guard, as buttons in the thread. Only a click by the owner counts, by their user id.
 
 use crate::media::Emoji;
-use crate::text::{exact, length, MOST};
+use crate::poll::Poll;
+use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,6 +14,9 @@ use tokio::sync::oneshot;
 /// How long the owner has to answer. The thread waits meanwhile.
 const WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// The same for work of the owner, who can be away for a while.
+const WORK_WAIT: Duration = Duration::from_secs(60 * 60);
+
 /// Questions for one message. Each pings the owner, and someone could else have them called again and again.
 const QUESTIONS: usize = 3;
 
@@ -21,6 +25,15 @@ pub trait Channel: Send + Sync {
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
     /// Posts a question that mentions the owner, with a button for yes and one for no that carry this id.
     fn ask<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    /// Posts a question that mentions the owner, with these labels to pick one of, or several.
+    fn choose<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str, labels: &'a [String], many: bool) -> BoxFuture<'a, Result<(), String>>;
+    fn poll<'a>(&'a self, thread: u64, poll: &'a Poll) -> BoxFuture<'a, Result<(), String>>;
+    /// Posts a message that is to change. Gives its id.
+    fn draft<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<u64, String>>;
+    fn edit<'a>(&'a self, thread: u64, message: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    fn delete(&self, thread: u64, message: u64) -> BoxFuture<'_, Result<(), String>>;
+    /// Posts a message that pings this one person.
+    fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
     /// Puts a reaction on a message.
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>>;
     fn sticker(&self, thread: u64, id: u64) -> BoxFuture<'_, Result<(), String>>;
@@ -35,11 +48,19 @@ pub enum Clicked {
     Answered,
 }
 
+/// What the owner answered.
+#[derive(Debug, PartialEq)]
+enum Reply {
+    /// By the places of the answers.
+    Picked(Vec<usize>),
+    Said(String),
+}
+
 /// The open questions of all threads.
 pub struct Desk {
     owner: u64,
     channel: Arc<dyn Channel>,
-    open: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    open: Mutex<HashMap<String, oneshot::Sender<Reply>>>,
     /// How many questions there were in each thread for the message that it is at.
     asked: Mutex<HashMap<u64, usize>>,
     /// Buttons of an earlier run stay in the channel. Their ids must not fit a new question.
@@ -62,16 +83,30 @@ impl Desk {
         Desk { owner, channel, open: Mutex::default(), asked: Mutex::default(), run, next: AtomicU64::new(0) }
     }
 
-    fn open(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<bool>>> {
+    fn open(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<Reply>>> {
         self.open.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Someone clicked on a button of this question. `who` has to come from Discord itself.
     pub fn click(&self, who: u64, id: &str, yes: bool) -> Clicked {
+        self.pick(who, id, vec![usize::from(yes)])
+    }
+
+    /// The same for a question with several answers, by their places.
+    pub fn pick(&self, who: u64, id: &str, picked: Vec<usize>) -> Clicked {
+        self.reply(who, id, Reply::Picked(picked))
+    }
+
+    /// An answer in their own words. For a call, that is a no with the reason.
+    pub fn say(&self, who: u64, id: &str, text: &str) -> Clicked {
+        self.reply(who, id, Reply::Said(text.into()))
+    }
+
+    fn reply(&self, who: u64, id: &str, reply: Reply) -> Clicked {
         if who != self.owner {
             return Clicked::NotOwner;
         }
-        match self.open().remove(id).map(|to| to.send(yes)) {
+        match self.open().remove(id).map(|to| to.send(reply)) {
             Some(Ok(())) => Clicked::Answered,
             _ => Clicked::Over,
         }
@@ -94,11 +129,16 @@ impl Desk {
         &self.channel
     }
 
-    async fn ask(&self, thread: u64, q: &Question) -> Answer {
-        if !self.may_ask(thread) {
+    /// `work` says that only the owner is heard in this thread, so nobody else can have them called again and again.
+    async fn ask(&self, thread: u64, q: &Question, work: bool) -> Answer {
+        if !work && !self.may_ask(thread) {
             return Answer::Nobody;
         }
-        let Some(text) = shown(q) else {
+        let text = match work.then(|| plain(q)).flatten().or_else(|| shown(q)) {
+            None if work => self.with_file(thread, q).await,
+            text => text,
+        };
+        let Some(text) = text else {
             let why = format!("A {} call needs the owner's yes, but it is too long to show here, so it did not run.", q.tool);
             let _ = self.channel.post(thread, &why).await;
             return Answer::Nobody;
@@ -111,12 +151,93 @@ impl Desk {
             eprintln!("A question could not be posted: {e}");
             return Answer::Nobody;
         }
-        match tokio::time::timeout(WAIT, answer).await {
-            Ok(Ok(true)) => Answer::Yes,
-            Ok(Ok(false)) => Answer::No,
+        match tokio::time::timeout(if work { WORK_WAIT } else { WAIT }, answer).await {
+            Ok(Ok(Reply::Picked(p))) if p == [1] => Answer::Yes,
+            Ok(Ok(Reply::Said(why))) if !why.is_empty() => Answer::NoBecause(why),
+            Ok(Ok(_)) => Answer::No,
             _ => Answer::Nobody,
         }
     }
+}
+
+impl Desk {
+    /// Posts a call that is too long for a message as a file, right above the question about it.
+    async fn with_file(&self, thread: u64, q: &Question) -> Option<String> {
+        let mut all = format!("{}\n", q.tool);
+        for (name, value) in q.input.as_object()? {
+            let value = value.as_str().map_or_else(|| value.to_string(), String::from);
+            all += &format!("\n===== {name} =====\n{}\n", visible(&value));
+        }
+        if let Some(says) = &q.says {
+            all += &format!("\n===== what it does =====\n{}\n", visible(says));
+        }
+        self.channel.file(thread, "call.txt", all.into_bytes()).await.map_err(|e| eprintln!("A call could not be posted: {e}")).ok()?;
+        let mut text = format!("May I run **{}**? It is too long to show here: **call.txt** above has all of it.", q.tool);
+        for name in ["file_path", "description"] {
+            if let Some(v) = q.input[name].as_str() {
+                text += &format!("\n{name}: `{}`", exact(&line(v, 300)));
+            }
+        }
+        Some(text + others(q))
+    }
+
+    /// Has the owner choose. Gives the labels that they picked.
+    async fn choose(&self, thread: u64, c: &Choice, work: bool) -> Option<String> {
+        if !work && !self.may_ask(thread) {
+            return None;
+        }
+        let mut text = c.question.trim().to_string();
+        for o in c.options.iter().filter(|o| !o.description.trim().is_empty()) {
+            text += &format!("\n- **{}**: {}", line(&o.label, 75), line(&o.description, 200));
+        }
+        // Discord takes no longer labels. Two that look the same can't be told apart.
+        let labels: Vec<String> = c.options.iter().map(|o| line(&o.label, 75)).collect();
+        if length(&text) > MOST || labels.iter().enumerate().any(|(n, l)| l.is_empty() || labels[..n].contains(l)) {
+            return None;
+        }
+        let id = format!("{:x}-{}", self.run, self.next.fetch_add(1, Ordering::Relaxed));
+        let (to, answer) = oneshot::channel();
+        self.open().insert(id.clone(), to);
+        let _open = Open(self, id.clone());
+        if let Err(e) = self.channel.choose(thread, self.owner, &text, &id, &labels, c.multi_select).await {
+            eprintln!("A question could not be posted: {e}");
+            return None;
+        }
+        let picked = tokio::time::timeout(if work { WORK_WAIT } else { WAIT }, answer).await.ok()?.ok()?;
+        let picked = match picked {
+            Reply::Picked(p) => p,
+            Reply::Said(text) => return (!text.is_empty()).then_some(text),
+        };
+        let all: Vec<&str> = picked.iter().filter_map(|n| labels.get(*n)).map(String::as_str).collect();
+        (!all.is_empty()).then(|| all.join(", "))
+    }
+}
+
+/// Text in which nothing hides: signs that can't be seen, or that turn the text around, are written out.
+fn visible(text: &str) -> String {
+    let plain = |c: char| matches!(c, '\n' | '\t' | ' ') || c.is_ascii_graphic() || c.is_alphanumeric();
+    text.replace("\r\n", "\n").chars().map(|c| if plain(c) { c.to_string() } else { format!("\\u{{{:x}}}", c as u32) }).collect()
+}
+
+/// The whole call as it reads best, or nothing if it does not fit or could look like something else.
+pub(crate) fn plain(q: &Question) -> Option<String> {
+    let mut text = format!("May I run **{}**?", q.tool);
+    for (name, value) in q.input.as_object()? {
+        let value = value.as_str().map_or_else(|| value.to_string(), String::from);
+        if value.contains("```") || visible(&value) != value || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+        text += &format!("\n{name}:\n```\n{value}\n```");
+    }
+    if let Some(says) = &q.says {
+        text += &format!("\n```\n{}\n```", exact(says));
+    }
+    text += others(q);
+    (length(&text) <= MOST).then_some(text)
+}
+
+fn others(q: &Question) -> &'static str {
+    if q.heard_others { "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted." } else { "" }
 }
 
 /// The whole call, or nothing if it does not fit: nobody should agree to what they can't see.
@@ -125,9 +246,7 @@ fn shown(q: &Question) -> Option<String> {
     if let Some(says) = &q.says {
         text += &format!("\n```\n{}\n```", exact(says));
     }
-    if q.heard_others {
-        text += "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted.";
-    }
+    text += others(q);
     (length(&text) <= MOST).then_some(text)
 }
 
@@ -135,10 +254,21 @@ fn shown(q: &Question) -> Option<String> {
 pub struct Owner {
     pub desk: Arc<Desk>,
     pub thread: u64,
+    /// Whether this is work of the owner, see [`Setup::work`](crate::rooms::Setup::work).
+    pub work: bool,
 }
 
 impl Approver for Owner {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.desk.ask(self.thread, q))
+        Box::pin(self.desk.ask(self.thread, q, self.work))
+    }
+    fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move {
+            let mut all = vec![];
+            for q in questions {
+                all.push(self.desk.choose(self.thread, q, self.work).await?);
+            }
+            Some(all)
+        })
     }
 }

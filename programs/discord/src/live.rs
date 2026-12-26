@@ -1,0 +1,191 @@
+//! Shows what the agent does while it works: a message that changes, and goes away once the answer is there.
+
+use crate::ask::Channel;
+use crate::media::POSTING;
+use crate::rooms::QUIET;
+use crate::text::{exact, length, line};
+use misan_harness::plugin::{Hooks, Look};
+use futures::future::BoxFuture;
+use serde_json::Value;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+/// An answer that is there sooner needs no such message.
+const FIRST: Duration = Duration::from_millis(2_500);
+/// Discord slows down a bot that changes a message more often.
+const EACH: Duration = Duration::from_millis(1_500);
+/// After this time, people get to see that something goes on, whatever is shown else.
+const LONG: Duration = Duration::from_secs(10);
+const STEPS: usize = 5;
+const SHOWN: usize = 1_500;
+
+/// What people get to see of the work.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Show {
+    #[default]
+    All,
+    /// Only work with tools. An answer in a channel just comes, like that of a person.
+    Steps,
+    Nothing,
+}
+
+#[derive(Default)]
+struct Now {
+    show: Show,
+    /// What plugins tell the user, such as what the agent learned.
+    told: Vec<String>,
+    steps: Vec<String>,
+    text: String,
+    /// Said next to a call, and not posted yet.
+    said: Vec<String>,
+    /// Whether any of that was posted.
+    posted: bool,
+    /// Whether it takes long without a word.
+    long: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct Progress(Arc<Mutex<Now>>);
+
+impl Progress {
+    fn now(&self) -> MutexGuard<'_, Now> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn begin(&self, show: Show) {
+        *self.now() = Now { show, ..Now::default() };
+    }
+
+    pub fn tell(&self, text: &str) {
+        self.now().told.push(text.into());
+    }
+
+    pub fn told(&self) -> Vec<String> {
+        std::mem::take(&mut self.now().told)
+    }
+
+    fn is_shown(&self) -> bool {
+        let now = self.now();
+        now.show == Show::All || now.show == Show::Steps && (now.long || !now.steps.is_empty())
+    }
+
+    /// Whether something was posted already, so that nothing more has to follow.
+    pub fn posted(&self) -> bool {
+        self.now().posted
+    }
+
+    /// Posts what was said next to calls.
+    async fn post(&self, thread: u64, channel: &Arc<dyn Channel>) {
+        let said = std::mem::take(&mut self.now().said);
+        for text in said {
+            match channel.post(thread, &text).await {
+                Ok(()) => self.now().posted = true,
+                Err(e) => eprintln!("Could not post in {thread}: {e}"),
+            }
+        }
+    }
+
+    pub fn heard(&self, text: &str) {
+        self.now().text += text;
+    }
+
+    /// The reply so far does not count, since it is asked for again.
+    pub fn void(&self) {
+        self.now().text.clear();
+    }
+
+    fn step(&self, tool: &str, input: &Value) {
+        {
+            let mut now = self.now();
+            let said = std::mem::take(&mut now.text).replace(QUIET, "");
+            if !said.trim().is_empty() && now.show != Show::Nothing {
+                now.said.push(said.trim().into());
+            }
+        }
+        if POSTING.contains(&tool) {
+            return;
+        }
+        let what = ["file_path", "pattern", "url", "query", "path", "text"].iter().find_map(|k| input[*k].as_str()).unwrap_or_default();
+        // Through JSON, so that it can't change how the message looks.
+        let what = if what.is_empty() { String::new() } else { format!(" `{}`", exact(&line(what, 60))) };
+        let mut now = self.now();
+        now.steps.push(format!("-# {tool}{what}"));
+    }
+
+    fn shown(&self) -> String {
+        let now = self.now();
+        let from = now.steps.len().saturating_sub(STEPS);
+        let mut text = now.steps[from..].join("\n");
+        let reply = now.text.trim();
+        if !reply.is_empty() {
+            // The end is what is new.
+            let skip = reply.chars().count().saturating_sub(SHOWN / 2);
+            let end: String = reply.chars().skip(skip).collect();
+            text += &format!("\n{}{end} …", if skip > 0 { "… " } else { "" });
+        }
+        let text = text.trim();
+        if text.is_empty() && now.long {
+            "-# One moment: the model is loading, or reads what was said before …".into()
+        } else if text.is_empty() {
+            "-# Thinking …".into()
+        } else { text.into() }
+    }
+
+    /// Does the work, and shows meanwhile how it goes.
+    pub async fn during<T>(&self, thread: u64, channel: &Arc<dyn Channel>, work: impl Future<Output = T>) -> T {
+        let show = async {
+            tokio::time::sleep(FIRST).await;
+            while !self.is_shown() {
+                tokio::time::sleep(EACH).await;
+            }
+            let mut last = self.shown();
+            let Ok(id) = channel.draft(thread, &last).await else { return };
+            let gone = Gone(channel.clone(), thread, id);
+            loop {
+                tokio::time::sleep(EACH).await;
+                let new = self.shown();
+                if new != last && length(&new) <= 2_000 {
+                    let _ = channel.edit(thread, gone.2, &new).await;
+                    last = new;
+                }
+            }
+        };
+        let long = async {
+            tokio::time::sleep(LONG).await;
+            let mut now = self.now();
+            now.long = now.text.is_empty();
+        };
+        let post = async {
+            loop {
+                tokio::time::sleep(EACH).await;
+                self.post(thread, channel).await;
+            }
+        };
+        let done = tokio::select! {
+            done = work => done,
+            ((), (), ()) = async { tokio::join!(async { show.await; std::future::pending().await }, long, post) } => unreachable!("it waits for ever"),
+        };
+        self.post(thread, channel).await;
+        done
+    }
+}
+
+/// Takes the message away again, also when the work was dropped.
+struct Gone(Arc<dyn Channel>, u64, u64);
+
+impl Drop for Gone {
+    fn drop(&mut self) {
+        let (channel, thread, id) = (self.0.clone(), self.1, self.2);
+        if let Ok(run) = tokio::runtime::Handle::try_current() {
+            run.spawn(async move { channel.delete(thread, id).await });
+        }
+    }
+}
+
+impl Hooks for Progress {
+    fn before_run<'a>(&'a self, c: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        self.step(c.tool, c.input);
+        Box::pin(async { Ok(()) })
+    }
+}

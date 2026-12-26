@@ -149,6 +149,10 @@ pub struct ToolSearch {
     held: Vec<(Spec, XTool)>,
 }
 
+/// Else a model takes a tool that it has for one that is missing.
+const NONE: &str = "No tool matches. This only finds tools that are not in your list yet. All others are in it already, and you can call them right \
+    away. Those of an MCP server are called mcp__server__tool.";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchArgs {
@@ -212,7 +216,7 @@ impl Tool for ToolSearch {
         let out = match args::<SearchArgs>("ToolSearch", job.input()) {
             Err(e) => Output::error(e),
             Ok(a) => match self.find(&a) {
-                (f, _) if f.is_empty() => Output::ok("No tool matches."),
+                (f, _) if f.is_empty() => Output::ok(NONE),
                 (f, missing) => {
                     let mut text: String = f.iter().map(|(s, _)| format!("{}: {}\n", s.name, s.description)).collect();
                     if !missing.is_empty() {

@@ -11,7 +11,7 @@ use misan_harness::plugin::Look;
 use misan_harness::record::{Entry, Recorder};
 use misan_harness::session::{self, Config};
 use misan_harness::store::{Session, Store, Which};
-use misan_harness::talk::{Talk, What};
+use misan_harness::talk::{ByOthers, Talk, What};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +24,9 @@ use std::time::{Duration, SystemTime};
 pub struct Reviews {
     /// The model has shown that it judges well. Without this, what it changes about the agent and its skills waits as a draft.
     pub passed: bool,
+    /// With `passed`, that also holds for conversations with other people in them, whose words can then change the agent without a yes of the user.
+    /// They still can't change the memory, and its character only changes for the user's own words.
+    pub with_others: bool,
     /// Replies of the model.
     pub steps: u32,
     /// Tokens that one run may take, in and out. No further request goes out once they are used up.
@@ -34,6 +37,15 @@ pub struct Reviews {
     pub rest: Duration,
     /// The project folders whose conversations the model may see. All, if this is not set.
     pub folders: Option<Vec<PathBuf>>,
+    /// Also goes over conversations in which only others spoke, and the user did not, such as in a chat with several people. What
+    /// it changes about the agent and its skills is a draft, also with `passed`, unless `with_others` is set. It has no memory.
+    pub others: bool,
+    /// How the notices begin that hold messages by other people. The review reads those too, and no other text by others, such as pages and the
+    /// output of commands. Then what it changes about the agent and its skills is a draft, also with `passed`, unless `with_others` is set. Of the
+    /// memories it can only change the profile, which rests on the user's own words.
+    pub people: Vec<String>,
+    /// Whether what this tool returns are messages by other people too, such as one that reads a channel. Then the same holds for them.
+    pub reads_people: fn(&str) -> bool,
     /// The folder for the record, in which these runs get a folder of their own called `review`.
     pub record: Option<PathBuf>,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
@@ -47,12 +59,16 @@ impl Default for Reviews {
     fn default() -> Reviews {
         Reviews {
             passed: false,
+            with_others: false,
             steps: 12,
             tokens: 150_000,
             // About 30,000 tokens.
             digest: 100_000,
             rest: Duration::from_secs(30 * 60),
             folders: None,
+            others: false,
+            people: vec![],
+            reads_people: |_| false,
             record: None,
             tidy_after: 20,
             tidy_days: 7,
@@ -62,6 +78,11 @@ impl Default for Reviews {
 }
 
 impl Reviews {
+    /// Whether this makes a conversation worth going over.
+    fn counts(&self, what: &What) -> bool {
+        matches!(what, What::User(_)) || self.others && matches!(what, What::Agent(_))
+    }
+
     /// Whether the model may see what was said in this project folder.
     pub fn may_see(&self, project: &str) -> bool {
         may_see(&self.folders, project)
@@ -113,6 +134,9 @@ pub(crate) struct Reviewed {
     pub seen: BTreeMap<String, (i64, u64)>,
     pub since_tidy: u32,
     pub last_tidy: u64,
+    /// The last draft that a model that has passed looked at.
+    #[serde(default)]
+    pub drafts: u64,
 }
 
 pub(crate) const STATE: &str = "reviewed";
@@ -148,7 +172,7 @@ pub fn due(store: &Store, agents: &Path, agent: &str, how: &Reviews, now: System
         let talk = store.talk(&s.id).map_err(said)?;
         let from = begins(&state, store, &s, talk.parts());
         // Saved again without a new word of the user, such as with a new name.
-        if talk.parts().iter().any(|p| p.id > from && matches!(p.what, What::User(_))) {
+        if talk.parts().iter().any(|p| p.id > from && how.counts(&p.what)) {
             let at = s.updated;
             found.push((s, at));
         }
@@ -303,12 +327,25 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
 
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
-    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile, project: about.project.clone() };
+    // Without the head of the file, which the memory writes.
+    let profile = profile.replace("\r\n", "\n");
+    let profile = profile.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).map_or(profile.clone(), |(_, t)| t.to_string());
+    let has_user = new.iter().any(|p| matches!(p.what, What::User(_)));
+    let by_people = |o: &&ByOthers| seconds(o.at) >= state.began && o.id <= newest && match &o.tool {
+        Some(t) => (how.reads_people)(t),
+        None => how.people.iter().any(|p| o.head.starts_with(p.as_str())),
+    };
+    let others: Vec<_> = talk.by_others().iter().filter(by_people).cloned().collect();
+    let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !how.with_others && (!has_user || !others.is_empty()), talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
-    if new.iter().any(|p| matches!(p.what, What::User(_))) {
+    if new.iter().any(|p| how.counts(&p.what)) {
         let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
-        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset, may_see);
+        let task = task(growth, &learned, &new, (&digest::digest(parts, &others, from, how.digest), !others.is_empty()), offset, may_see);
         c.over = Some(session.into());
+        if !has_user {
+            // It counts at once, and nobody whose word counts was there.
+            c.memory = None;
+        }
         let before = learned.journal().last().map_or(0, |c| c.id);
         done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", task).await?;
         done.changes = learned.journal().iter().filter(|c| c.id > before).map(|c| c.id).collect();
@@ -326,8 +363,8 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     Ok(done)
 }
 
-fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32, may_see: impl Fn(&str) -> bool) -> String {
-    let mut text = prompts::review(growth);
+fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], (digest, others): (&str, bool), offset: i32, may_see: impl Fn(&str) -> bool) -> String {
+    let mut text = prompts::review(growth, others);
     if growth.character {
         let f = signs::Figures::of(new, offset);
         let figures: Vec<_> = signs::Figures::NAMES.iter().filter_map(|n| Some(format!("- {n}: {}", f.named(n)?))).collect();
@@ -343,10 +380,14 @@ fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], d
 }
 
 /// What stands against a call in a review. New lines of the profile must rest on the user's own words.
-pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str) -> Option<String> {
+/// With messages by `others` in it, all other memories stay as they are, since they count at once.
+pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others: bool) -> Option<String> {
     // The memory takes other ways to write it for the same name.
     let name = look.input["name"].as_str().unwrap_or_default().trim().to_lowercase();
     let name = name.strip_suffix(".md").unwrap_or(&name).replace(|c: char| !c.is_alphanumeric(), "");
+    if look.tool == "MemorySave" && name != "profile" && others {
+        return Some("Other people wrote in this conversation, so of the memories only profile can be changed here.".into());
+    }
     if look.tool != "MemorySave" || name != "profile" {
         return None;
     }
@@ -354,16 +395,27 @@ pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str) -> Opt
     let old: Vec<_> = profile.lines().map(flat).collect();
     let text = look.input["text"].as_str().unwrap_or_default();
     let is_new = |l: &&str| !flat(l).is_empty() && !old.contains(&flat(l));
-    let rests = |l: &str| {
+    let quotes = |l: &str| -> Vec<String> {
         let l = l.replace(['“', '”', '„'], "\"");
-        let quotes: Vec<_> = l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect();
-        quotes.iter().any(|q| talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from))
+        l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect()
     };
-    let bad = text.lines().filter(is_new).find(|l| !rests(l))?;
-    Some(format!(
-        "Each new line of the profile ends with the user's own words from this conversation in double quotes. This one has none that the \
-         user wrote: {bad:?}. Save what you only concluded as a plain note."
-    ))
+    // A line that was there can be put in other words, as long as it keeps what the user said.
+    let held = |t: &str, q: &str| format!(" {} ", flat(t)).contains(&format!(" {} ", flat(q)));
+    let rests = |l: &str| quotes(l).iter().any(|q| held(profile, q) || talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from));
+    let bad: Vec<_> = text.lines().filter(is_new).filter(|l| !rests(l)).collect();
+    if !bad.is_empty() {
+        return Some(format!(
+            "Each new line of the profile ends with the user's own words from this conversation in double quotes. These have none that the \
+             user wrote:\n{}\nCopy the words exactly, or leave the line out. Keep the lines that were there. Save what you only concluded as a plain note.",
+            bad.join("\n")
+        ));
+    }
+    // One can be out of date. More at once is a profile that was written anew from this conversation alone.
+    // A shorter quote is as good, since the profile has little room.
+    let now: Vec<_> = text.lines().flat_map(quotes).collect();
+    let is_lost = |l: &&str| !quotes(l).is_empty() && !quotes(l).iter().any(|q| held(text, q)) && !now.iter().any(|q| held(l, q));
+    let lost: Vec<_> = profile.lines().filter(is_lost).collect();
+    (lost.len() > 1).then(|| format!("This would lose what the profile says already. Save it again with these lines too, which can be shorter and can have a shorter part of the same quote:\n{}", lost.join("\n")))
 }
 
 /// Notes a change that no model asked for.

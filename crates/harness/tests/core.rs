@@ -825,7 +825,7 @@ async fn a_word_with_a_plus_must_be_in_the_name_of_a_tool() {
     let first = r[0].text.lines().nth(1).unwrap();
     assert!(first.starts_with("ExitWorktree") && !r[0].text.contains("Workflow:"), "{}", r[0].text);
     assert!(r[1].text.contains("EnterWorktree"), "{}", r[1].text);
-    assert_eq!(r[2].text, "No tool matches.");
+    assert!(r[2].text.starts_with("No tool matches."));
 }
 
 #[tokio::test]

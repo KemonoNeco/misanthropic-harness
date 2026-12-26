@@ -2132,7 +2132,11 @@ version = "0.1.0"
 dependencies = [
  "anthropic",
  "futures",
+ "jiff",
+ "misan-assistant",
  "misan-harness",
+ "misan-plugin-growth",
+ "misan-tui",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
