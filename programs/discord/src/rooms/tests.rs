@@ -437,3 +437,44 @@ async fn one_message_can_not_have_the_owner_asked_again_and_again() {
         assert!(lock(&t.channel.asked).is_empty());
     }
 }
+
+#[tokio::test]
+async fn the_files_of_git_are_not_read_out() {
+    let t = test();
+    let project = t.dir.path().join("project");
+    std::fs::create_dir(project.join(".git")).unwrap();
+    std::fs::write(project.join(".git/config"), "url = https://me:a-made-up-word@example.com").unwrap();
+    std::fs::write(project.join(".gitignore"), "target").unwrap();
+    let mut calls = vec![
+        ("Read", json!({"file_path": ".git/config"})),
+        ("Grep", json!({"pattern": "url", "path": ".git", "output_mode": "content"})),
+        ("Glob", json!({"pattern": "*", "path": ".git"})),
+    ];
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(project.join(".git/config"), project.join("link.txt")).unwrap();
+        calls.push(("Read", json!({"file_path": "link.txt"})));
+    }
+    for (name, input) in calls {
+        t.replies([call(name, input)]);
+        t.hear(GUEST, "Read it").await;
+        let (text, error) = t.result();
+        assert!(error && text.contains("files of Git"), "{name}: {text}");
+    }
+    t.replies([call("Read", json!({"file_path": ".gitignore"}))]);
+    t.hear(GUEST, "Read it").await;
+    assert!(t.result().0.contains("target"));
+}
+
+#[tokio::test]
+async fn a_session_that_was_never_saved_begins_anew() {
+    let t = test();
+    t.rooms.change(THREAD, |t| t.session = Some("20260101-000000-abcdef".into())).unwrap();
+    assert_eq!(t.hear(GUEST, "Hi").await, "done");
+    // The new one is kept.
+    let Test { dir, rooms, .. } = t;
+    drop(rooms);
+    let t = open(dir, OWNER);
+    t.hear(GUEST, "More").await;
+    assert!(notes(&t.sent()).iter().any(|n| n.contains("Hi")));
+}

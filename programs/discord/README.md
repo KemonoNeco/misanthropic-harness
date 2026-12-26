@@ -38,7 +38,7 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 |---|---|
 | `--media DIR` | Pictures, GIFs, videos and other files that the bot can post, up to 10 MB each |
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
-| `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused |
+| `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused, and so is `.git` |
 | `--web` | Lets it load web pages. You are asked each time, in the thread |
 
 With another `--owner`, `--project` or `--about`, the bot goes on in its old threads, but without what was said there before. In threads

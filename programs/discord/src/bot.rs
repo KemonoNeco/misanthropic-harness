@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serenity::all::{
     Attachment, AutoArchiveDuration, ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateThread, EmojiId, EventHandler, GatewayIntents, Guild, GuildId, Http,
-    Interaction, Message, MessageType, ReactionType, Ready, Sticker, StickerId, UserId,
+    Interaction, Message, MessageType, ReactionType, Ready, Sticker, StickerFormatType, StickerId, StickerItem, UserId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -72,13 +72,21 @@ fn media_of(m: &Message) -> Vec<(String, Option<String>)> {
     // A message that was passed on has its media in the original.
     let passed_on = m.message_snapshots.iter();
     let files = m.attachments.iter().chain(passed_on.clone().flat_map(|s| &s.attachments)).map(of_file);
-    let stickers = m.sticker_items.iter().map(|s| (format!("sticker \"{}\"", line(&s.name, 40)), s.image_url()));
+    let stickers = m.sticker_items.iter().map(|s| (format!("sticker \"{}\"", line(&s.name, 40)), picture_of(s)));
     // Such as a GIF that was picked from Discord's list, which is a link.
     let links = m.embeds.iter().chain(passed_on.flat_map(|s| &s.embeds)).filter_map(|e| {
         let still = e.thumbnail.as_ref().and_then(|t| t.proxy_url.clone()).or(e.image.as_ref().and_then(|i| i.proxy_url.clone()))?;
         Some((format!("preview of the link {}", line(e.url.as_deref().unwrap_or("in the message"), 200)), Some(still)))
     });
     files.chain(stickers).chain(links).take(EACH).collect()
+}
+
+/// Discord has GIF stickers on its other server alone, which the library does not know.
+fn picture_of(s: &StickerItem) -> Option<String> {
+    match s.format_type {
+        StickerFormatType::Gif => Some(format!("https://media.discordapp.net/stickers/{}.gif", s.id)),
+        _ => s.image_url(),
+    }
 }
 
 fn of_file(a: &Attachment) -> (String, Option<String>) {
@@ -309,6 +317,8 @@ mod tests {
         assert_eq!(all[1].1.as_deref(), Some("https://media.discordapp.net/b.mp4?ex=1&format=jpeg"));
         assert_eq!(all[2], ("text \"c.txt\", 3 KB".into(), None));
         assert!(all[3].0 == "sticker \"wave\"" && all[3].1.as_ref().unwrap().contains("/9.png"), "{all:?}");
+        let all = media_of(&message(json!({"sticker_items": [{"id": "9", "name": "wave", "format_type": 4}]})));
+        assert_eq!(all[0].1.as_deref(), Some("https://media.discordapp.net/stickers/9.gif"));
     }
 
     #[test]

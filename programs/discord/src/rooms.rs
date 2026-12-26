@@ -104,6 +104,8 @@ impl Plugin for Door {
         lock(&self.tools).drain(..).for_each(|t| to.main_tool(t));
         let settings = to.settings().clone();
         to.rule(move |look: &Look| match look.access {
+            // The address of a remote can hold a token.
+            Access::Read(p) if p.real().iter().any(|p| is_of_git(p, settings.project())) => Some("The files of Git can't be read here.".into()),
             // Whoever is in the channel could else have any file of this computer read out.
             Access::Read(p) if p.real().iter().all(|p| settings.in_project(p)) => None,
             Access::Read(_) => Some("Only files in the project folder can be read here.".into()),
@@ -114,6 +116,10 @@ impl Plugin for Door {
         });
         Ok(())
     }
+}
+
+fn is_of_git(path: &Path, project: &Path) -> bool {
+    path.strip_prefix(project).is_ok_and(|p| p.iter().any(|part| part.eq_ignore_ascii_case(".git")))
 }
 
 /// Whether the host of an address is not plainly one of the local network. A name can still lead there, which the owner
@@ -322,6 +328,10 @@ impl Rooms {
         let door = Arc::new(Door { others: OnceLock::new(), tools: Mutex::new(tools), scene: scene.clone() });
         let mut config = self.config(thread)?;
         config.resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
+        // One is only in the store once its first message is saved, which can fail after its id was kept here.
+        if config.resume.as_ref().is_some_and(|id| self.store.get(id).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
+            config.resume = None;
+        }
         config.plugins.push(door.clone());
         let is_new = config.resume.is_none();
         let agent = session::start(config).await.map_err(|e| e.to_string())?;
