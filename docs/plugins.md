@@ -74,7 +74,8 @@ A plugin can let an agent keep something and give it back later. [motto](../plug
   changed, and whether there was text by others before it (`Job::heard_others`).
 - **What the user said.** `Job::talk` gives the conversation: the user's words, the agent's answers and its calls, without what
   tools returned. `Talk::user_said` finds a quote and after what it came, so a model can't make one up. Why the user declined a call and
-  what they answered to a question count too. `Store::talk` gives the same for a saved session.
+  what they answered to a question count too. `Store::talk` gives the same for a saved session. Those two are only saved
+  as the user's words if the session had a plugin, since without one nothing asks for them.
 - **Going over a saved session.** `Config::over` starts a session that is not saved and takes over from another one what the
   user said, what was refused, and which text came from others. Give it its task with `Agent::hears_first`, since `say`
   would count as the user's word, and few tools with `Config::tools`.

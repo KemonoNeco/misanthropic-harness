@@ -5,6 +5,7 @@
 mod common;
 use common::*;
 use misan_harness::features::Feature;
+use misan_harness::guard::Answer;
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -12,6 +13,9 @@ use misan_harness::store::Store;
 use serde_json::json;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+
+/// How many set-ups there are.
+const ALL: usize = 14;
 
 struct Nothing;
 
@@ -29,16 +33,33 @@ fn files(dir: &Path, root: &Path, all: &mut Vec<String>) {
         if path.is_dir() {
             files(&path, root, all);
         } else {
-            // The number of a session is another one each time.
+            // The number of a session is another one each time, and so is that of a project's memory.
             let name = path.strip_prefix(root).unwrap().display().to_string();
-            all.push(name.split(['/', '\\', '.']).map(|p| if p.contains('-') && p.len() > 20 { "ID" } else { p }).collect::<Vec<_>>().join("/"));
+            all.push(name.split(['/', '\\', '.']).map(|p| if p.contains('-') && p.len() > 17 { "ID" } else { p }).collect::<Vec<_>>().join("/"));
         }
     }
     all.sort();
 }
 
+/// Puts names in place of days, marks and numbers of sessions, which are others each time.
+fn masked(mut text: String) -> String {
+    for (before, len, name) in [("Date at the start: ", 10, "DAY"), ("end-", 8, "MARK"), ("saved with the session ", 28, "ID")] {
+        let mut parts = text.split(before);
+        let mut out = parts.next().unwrap().to_string();
+        for p in parts {
+            let is_one = p.get(..len).is_some_and(|w| w.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
+            out += &if is_one { format!("{before}{name}{}", &p[len..]) } else { format!("{before}{p}") };
+        }
+        text = out;
+    }
+    text
+}
+
 /// The prompt, the tools and the messages of one set-up, and the files that there are after it.
 async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, Vec<String>) {
+    // So that the prompt names some on every computer. Set once, before any prompt is made.
+    static KEY: std::sync::Once = std::sync::Once::new();
+    KEY.call_once(|| std::env::set_var("MISAN_UNCHANGED_API_KEY", "not-a-real-key-8f3a1c"));
     let _ = std::fs::remove_dir_all(root);
     let (p, ada) = (root.join("p"), root.join("agents/ada"));
     std::fs::create_dir_all(&p).unwrap();
@@ -53,27 +74,43 @@ async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, 
         let tools: Vec<_> = r.tools.iter().map(|t| format!("{} | {} | {}", t.name, t.description, t.schema)).collect();
         let m: Vec<_> = r.messages.iter().map(|m| format!("{m:?}")).collect();
         *s.lock().unwrap() += &format!("{}\n--\n{}\n--\n{}\n", r.system, tools.join("\n"), m.join("\n"));
-        // The last one also starts a sub-agent.
-        if i == 11 && n == 0 { calls(&[("Agent", json!({"description": "d", "prompt": "look it up"}))]) } else { says("done") }
+        let options = json!([{"label": "a"}, {"label": "b"}]);
+        let bash = || calls(&[("Bash", json!({"command": "echo hi > a.txt"}))]);
+        match (i, n) {
+            (11, 0) => calls(&[("Agent", json!({"description": "d", "prompt": "look it up"}))]),
+            // The user declines and says why, answers a question, and is not asked about the same call again.
+            (12, 0 | 2) => bash(),
+            (12, 1) => calls(&[("AskUserQuestion", json!({"questions": [{"question": "Which one?", "options": options}]}))]),
+            // Saves a memory, and is summed up after this turn.
+            (13, 0) => calls(&[("MemorySave", json!({"name": "tabs", "description": "How to indent", "text": "With tabs.", "scope": "project"}))]),
+            _ => says("done"),
+        }
     });
     if i == 9 { Arc::get_mut(&mut model).unwrap().window = Some(20_000); }
-    let mut c = Config::new(model, Settings::new(&p).unwrap(), Arc::new(Script::default()));
+    let user = Arc::new(Script::default());
+    user.will(if i == 12 { Answer::NoBecause("Never write a.txt.".into()) } else { Answer::Yes });
+    user.chosen.lock().unwrap().push_back(vec!["Spaces and not tabs".into()]);
+    let mut c = Config::new(model, Settings::new(&p).unwrap(), user);
     c.skills.clear();
     c.options = no_retries();
     if i != 0 { c.options.system = "You help.".into(); }
     if [2, 5, 6, 7, 9, 10].contains(&i) { (c.agents, c.agent) = (Some(root.join("agents")), Some("ada".into())); }
     if [3, 5, 7, 11].contains(&i) { c.skills = vec![root.join("skills")]; }
-    if [4, 5, 7].contains(&i) { c.memory = Some(root.join("memory")); }
-    if [6, 7].contains(&i) { c.store = Some(Store::open(&root.join("store")).unwrap()); }
+    if [4, 5, 7, 13].contains(&i) { c.memory = Some(root.join("memory")); }
+    if [6, 7, 12, 13].contains(&i) { c.store = Some(Store::open(&root.join("store")).unwrap()); }
     if i == 8 { c.layered = false; }
     if i == 10 { c.off = vec![Feature::Tasks, Feature::Memory]; }
     c.plugins = plugins;
     let mut a = session::start(c).await.unwrap();
     a.say("go", &mut |_| {}).await.unwrap();
+    if i == 13 {
+        a.compact("").await;
+        a.say("go on", &mut |_| {}).await.unwrap();
+    }
     drop(a);
     let mut all = vec![];
     files(root, root, &mut all);
-    let text = sent.lock().unwrap().clone();
+    let text = masked(sent.lock().unwrap().clone());
     (text, all)
 }
 
@@ -82,7 +119,7 @@ async fn a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("root");
     let mut seen = vec![];
-    for i in 0..12 {
+    for i in 0..ALL {
         let (without, with) = (sent(&root, i, vec![]).await, sent(&root, i, vec![Arc::new(Nothing)]).await);
         assert_eq!(without, with, "set-up {i}");
         seen.push(without.0);
@@ -90,7 +127,7 @@ async fn a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file() {
     // The set-ups differ, so this compares something.
     seen.sort();
     seen.dedup();
-    assert!(seen.len() >= 10, "{}", seen.len());
+    assert!(seen.len() >= 12, "{}", seen.len());
 }
 
 /// Compares with the files in `before`. Their texts are those of Windows with Git Bash.
@@ -110,15 +147,7 @@ mod before {
         for way in [root.replace('\\', "\\\\"), root.replace('\\', "/"), root.into()] {
             text = text.replace(&way, "ROOT");
         }
-        for (before, len, name) in [("Date at the start: ", 10, "DAY"), ("end-", 8, "MARK")] {
-            let mut parts = text.split(before);
-            let mut out = parts.next().unwrap().to_string();
-            for p in parts {
-                let is_one = p.get(..len).is_some_and(|w| w.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
-                out += &if is_one { format!("{before}{name}{}", &p[len..]) } else { format!("{before}{p}") };
-            }
-            text = out;
-        }
+        text = masked(text);
         // The files of the agent repeat one sentence.
         for f in ["IDENTITY.md", "SOUL.md", "AGENTS.md", "USER.md"] {
             let one = format!("Text of {f}. ");
@@ -126,8 +155,10 @@ mod before {
                 text = text.replace(&one.repeat(n), &format!("[{n} times: {one}]"));
             }
         }
-        let is_ours = |l: &&str| !l.starts_with("Commands don't get these variables");
-        text.split('\n').filter(is_ours).collect::<Vec<_>>().join("\n")
+        // Which variables these are is up to the computer.
+        let hold = "since they hold keys: ";
+        let lines = text.split('\n').map(|l| l.find(hold).map_or(l.into(), |at| format!("{}NAMES", &l[..at + hold.len()])));
+        lines.collect::<Vec<_>>().join("\n")
     }
 
     /// What is in the store, if there is one.
@@ -136,10 +167,35 @@ mod before {
         if !file.exists() { return String::new(); }
         let db = rusqlite::Connection::open(file).unwrap();
         let mut out = String::new();
-        for sql in ["SELECT kind, data FROM events ORDER BY id", "SELECT key, data FROM state ORDER BY key"] {
+        // All but the times and the project, which is a folder.
+        let all = [
+            "SELECT concat_ws(' | ', id, ifnull(parent, '-'), ifnull(agent, '-'), ifnull(name, '-'), archived, messages, first) FROM sessions",
+            "SELECT concat_ws(' | ', session, agent, kind, data) FROM events ORDER BY id",
+            "SELECT concat_ws(' | ', session, key, data) FROM state ORDER BY key",
+            "SELECT name FROM sqlite_master ORDER BY name",
+        ];
+        for sql in all {
             let mut q = db.prepare(sql).unwrap();
-            let lines = q.query_map([], |r| Ok(format!("{} | {}\n", r.get::<_, String>(0)?, r.get::<_, String>(1)?))).unwrap();
-            lines.for_each(|l| out += &l.unwrap());
+            q.query_map([], |r| r.get::<_, String>(0)).unwrap().for_each(|l| out += &(l.unwrap() + "\n"));
+        }
+        let id: String = db.query_row("SELECT id FROM sessions", [], |r| r.get(0)).unwrap();
+        out.replace(&id, "ID")
+    }
+
+    /// The memories as they are on the disk, without the days and the number of the session.
+    fn memories(dir: &Path) -> String {
+        let mut out = String::new();
+        for path in std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                out += &memories(&path);
+            } else {
+                let text = std::fs::read_to_string(&path).unwrap();
+                let masked = |l: &str| match l.split_once(": ") {
+                    Some((k @ ("created" | "saved" | "sessions"), _)) => format!("{k}: X\n"),
+                    _ => format!("{l}\n"),
+                };
+                out += &text.lines().map(masked).collect::<String>();
+            }
         }
         out
     }
@@ -149,9 +205,9 @@ mod before {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("root");
         let mut all = vec![];
-        for i in 0..12 {
+        for i in 0..ALL {
             let (text, files) = sent(&root, i, vec![]).await;
-            all.push((format!("{i}.txt"), plain(&format!("{text}--\n{}\n{}", files.join("\n"), saved(&root)), &root)));
+            all.push((format!("{i}.txt"), plain(&format!("{text}--\n{}\n{}", files.join("\n"), saved(&root) + &memories(&root.join("memory"))), &root)));
         }
         all.push(("record.txt".into(), record(&root).await));
         all
@@ -177,7 +233,7 @@ mod before {
     #[tokio::test]
     async fn without_plugins_all_is_sent_and_kept_as_before_there_was_any_learning() {
         let all = all().await;
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), ALL + 1);
         for (name, now) in all.iter().filter(|(name, _)| name != "record.txt") {
             let old = from_before(name);
             let differs = now.lines().zip(old.lines()).find(|(a, b)| a != b);

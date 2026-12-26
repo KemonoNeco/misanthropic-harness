@@ -12,6 +12,7 @@ Shell: PowerShell; Bash if there is a tool for it
 Folder: ROOT/p
 Date at the start: DAY (UTC)
 Model at the start: does
+Commands don't get these variables, since they hold keys: NAMES
 
 You help.
 
