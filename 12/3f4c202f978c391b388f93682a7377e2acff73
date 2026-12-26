@@ -1,0 +1,27 @@
+docs/plugins.md
+  s_097e6c62d40087::t_271d4af19d617d 114-120
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_9b15024c1ddb4e 3-4,9
+plugins/example/src/second.rs
+  s_097e6c62d40087::t_75373d02e86bf7 1-56
+plugins/example/tests/second.rs
+  s_097e6c62d40087::t_7ce74d14f09a7f 1-97
+spec/COVERAGE.md
+  s_097e6c62d40087::t_5e5810acf7e222 448,450,452-453,456,469,479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "123f4c202f978c391b388f93682a7377e2acff73",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
