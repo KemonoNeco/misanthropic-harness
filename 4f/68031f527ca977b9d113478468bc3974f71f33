@@ -1,0 +1,23 @@
+README.md
+  s_097e6c62d40087::t_3afdf79a8b8f7a 248-249
+docs/architecture.md
+  s_097e6c62d40087::t_5d91e2f701aee6 143-144
+spec/COVERAGE.md
+  s_097e6c62d40087::t_ca050536f602fd 497-499,501,503
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4f68031f527ca977b9d113478468bc3974f71f33",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
