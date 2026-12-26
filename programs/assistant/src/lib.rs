@@ -38,7 +38,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /// The agent's folder in `agents/`.
-const AGENT: &str = "assistant";
+pub const AGENT: &str = "assistant";
 const CHOICES: &str = "choices.json";
 
 /// What the user chose with the options. The program keeps it, so that the next start needs none, nor the one that Windows

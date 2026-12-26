@@ -34,6 +34,10 @@ pub struct Reviews {
     pub rest: Duration,
     /// The project folders whose conversations the model may see. All, if this is not set.
     pub folders: Option<Vec<PathBuf>>,
+    /// Also goes over conversations in which only others spoke, and the user did not, such as in a chat with several people. The
+    /// review sees what the agent said and did there, but not what the others wrote. What it changes about the agent and its skills
+    /// is a draft, also with `passed`, and it has no memory.
+    pub others: bool,
     /// The folder for the record, in which these runs get a folder of their own called `review`.
     pub record: Option<PathBuf>,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
@@ -53,6 +57,7 @@ impl Default for Reviews {
             digest: 100_000,
             rest: Duration::from_secs(30 * 60),
             folders: None,
+            others: false,
             record: None,
             tidy_after: 20,
             tidy_days: 7,
@@ -62,6 +67,11 @@ impl Default for Reviews {
 }
 
 impl Reviews {
+    /// Whether this makes a conversation worth going over.
+    fn counts(&self, what: &What) -> bool {
+        matches!(what, What::User(_)) || self.others && matches!(what, What::Agent(_))
+    }
+
     /// Whether the model may see what was said in this project folder.
     pub fn may_see(&self, project: &str) -> bool {
         may_see(&self.folders, project)
@@ -148,7 +158,7 @@ pub fn due(store: &Store, agents: &Path, agent: &str, how: &Reviews, now: System
         let talk = store.talk(&s.id).map_err(said)?;
         let from = begins(&state, store, &s, talk.parts());
         // Saved again without a new word of the user, such as with a new name.
-        if talk.parts().iter().any(|p| p.id > from && matches!(p.what, What::User(_))) {
+        if talk.parts().iter().any(|p| p.id > from && how.counts(&p.what)) {
             let at = s.updated;
             found.push((s, at));
         }
@@ -303,12 +313,17 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
 
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
-    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile, project: about.project.clone() };
+    let has_user = new.iter().any(|p| matches!(p.what, What::User(_)));
+    let mode = Mode::Review { from, drafts: !how.passed || !has_user, talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
-    if new.iter().any(|p| matches!(p.what, What::User(_))) {
+    if new.iter().any(|p| how.counts(&p.what)) {
         let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
         let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset, may_see);
         c.over = Some(session.into());
+        if !has_user {
+            // It counts at once, and nobody whose word counts was there.
+            c.memory = None;
+        }
         let before = learned.journal().last().map_or(0, |c| c.id);
         done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", task).await?;
         done.changes = learned.journal().iter().filter(|c| c.id > before).map(|c| c.id).collect();

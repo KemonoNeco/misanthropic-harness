@@ -9,7 +9,12 @@
 
 pub mod ask;
 pub mod bot;
+pub mod commands;
 pub mod limits;
+pub mod live;
 pub mod media;
+pub mod poll;
+pub mod remind;
 pub mod rooms;
+pub mod switch;
 pub mod text;

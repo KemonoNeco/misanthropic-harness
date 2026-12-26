@@ -12,7 +12,11 @@ claude = ["dep:anthropic", "misan-harness/claude"]
 [dependencies]
 anthropic = { version = "0.4", optional = true }
 futures = "0.3.34"
+jiff = { version = "1.1", features = ["serde"] }
+misan-assistant = { path = "../assistant" }
 misan-harness = { path = "../../crates/harness" }
+misan-plugin-growth = { path = "../../plugins/growth" }
+misan-tui = { path = "../../crates/tui" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -20,6 +24,7 @@ serenity = { version = "0.12.5", default-features = false, features = ["client",
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 
 [dev-dependencies]
+tokio = { version = "1.55.0", features = ["test-util"] }
 tempfile = "3.27.0"
 
 [lints.rust]

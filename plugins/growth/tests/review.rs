@@ -849,3 +849,21 @@ async fn a_review_names_only_kinds_of_memory_that_there_are() {
     }
     assert_eq!(named, [true, false]);
 }
+
+#[tokio::test]
+async fn a_conversation_with_others_alone_leaves_only_drafts() {
+    let w = World::new();
+    let agent = misan_harness::session::start(w.config(vec![says("You are welcome")])).await.unwrap();
+    let mut agent = agent.hears_first("Someone else writes: thank you".into());
+    agent.go_on(&mut |_| {}).await.unwrap();
+    drop(agent);
+    assert!(w.due(&w.reviews(), later(1)).is_empty());
+    let how = Reviews { others: true, ..w.reviews() };
+    let id = w.ids().remove(0);
+    assert_eq!(w.due(&how, later(1)), [id.clone()]);
+    let list = vec![skill("thanks", "answering thanks", json!({})), call("MemorySave", json!({"name": "x", "description": "x", "text": "x"}))];
+    let (_, sent) = w.review(&id, list, &how).await;
+    assert!(errors(&sent)[1], "{sent:?}");
+    assert!(!w.ada().join("learned/skills").exists());
+    assert!(w.due(&how, later(1)).is_empty());
+}
