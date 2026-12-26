@@ -1,0 +1,41 @@
+crates/harness/src/memory.rs
+  s_097e6c62d40087::t_2addda113bcefa 12,557-562
+crates/harness/src/plugin.rs
+  s_097e6c62d40087::t_e0ca62b6df207c 15,21,177,278-282
+crates/harness/src/plugin/adds.rs
+  s_097e6c62d40087::t_3e6ba43a76e872 4,117-138
+crates/harness/src/session.rs
+  s_097e6c62d40087::t_407f9d293fa685 469-472,484
+crates/tui/src/app.rs
+  s_097e6c62d40087::t_f6ec5fe8abc639 320-321,467-477,551,595,623,681-689
+crates/tui/src/command.rs
+  s_097e6c62d40087::t_092b0a5c1e4648 3-4,11-18,63-64,68,70,81,85,87
+crates/tui/src/lib.rs
+  s_097e6c62d40087::t_bed8a97541de24 30,88-99
+crates/tui/src/link.rs
+  s_097e6c62d40087::t_7fc31818df0a3a 39-40
+crates/tui/src/tests.rs
+  s_097e6c62d40087::t_55e470e5f7c9ff 541-547,587-606
+docs/plugins.md
+  s_097e6c62d40087::t_0974b8cd08a047 53
+plugins/example/src/motto.rs
+  s_097e6c62d40087::t_8a96cd9d029efc 6,40,94-126
+plugins/example/tests/motto.rs
+  s_097e6c62d40087::t_ac9d519dcd53bf 80-83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f37f6b899490e7fa139504680bd84c181319606b",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
