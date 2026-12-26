@@ -1,0 +1,67 @@
+plugins/training/src/collect.rs
+  s_097e6c62d40087::t_6a44ad82168b1f 4,6,24-25,48-49,64,79-80,108-114,118-131,146,235,279,288-289,360
+plugins/training/src/example.rs
+  s_097e6c62d40087::t_90351675502808 77-78,90-114,120-122,143-144,149-150,156-157,167,211-224
+plugins/training/src/guard.rs
+  s_097e6c62d40087::t_c92a472474f462 20,28,113-117
+plugins/training/src/lib.rs
+  s_097e6c62d40087::t_de45bf40b8fc38 12,42
+plugins/training/src/measure.rs
+  s_097e6c62d40087::t_6d515a9afdba33 102-110,213-214
+plugins/training/src/near.rs
+  s_097e6c62d40087::t_edc7afe8634597 64-84,213,266-267
+plugins/training/src/programs.rs
+  s_097e6c62d40087::t_b424dc3ac251ca 20-21,71-76
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_037c31b30754a3 4-6,10,17,110-135,180-182,186,243-274,382-385,395,424,427,431-432,450,455-458,460-463,491-512,729
+plugins/training/src/rules.rs
+  s_097e6c62d40087::t_a9472b023028b5 3,131-151
+plugins/training/src/state.rs
+  s_097e6c62d40087::t_bb2b24e3cdd00e 43-44
+plugins/training/stand-in/main.rs
+  s_097e6c62d40087::t_fa0c61834dded4 100,113
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_cbeff69a3890f4 46-57,68-69,84,132,158,248-327
+programs/assistant/data/character.txt
+  s_097e6c62d40087::t_cfd65cb68076f1 1-20
+programs/assistant/data/chat.jsonl
+  s_097e6c62d40087::t_e7e942981c50d4 1-25
+programs/assistant/data/everyday.txt
+  s_097e6c62d40087::t_5a4d4c87e4b8df 1-60
+programs/assistant/data/general.txt
+  s_097e6c62d40087::t_33346bd16fc4fa 1-40
+programs/assistant/data/tests.jsonl
+  s_097e6c62d40087::t_83f7076e10678d 1-66
+programs/assistant/src/bounds.rs
+  s_097e6c62d40087::t_db4eeee7c38a2e 22-23,175-182
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_d599439beeac54 478
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_289bb8dd47141f 51-54,508-512,717
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_0915dd9fc0ba6d 16-20,24,29-43,46-50,52-53,56,59,62,66-67,70,72,94-99,155-171,194-195,240-243,246-258,266,272,277,279,283-342,353-365,370-375,384,400,413-421,423-427,430,432,434,436-444,523-529,550-555,596-597,652-663,745-747,777,882,894,905-921,923-934,936-945,949-967,970,982,996-999,1002-1005,1017-1037,1041-1053,1063,1065-1068,1074-1076,1080-1081,1086,1103-1109,1111,1114-1116,1144,1152-1153,1170-1172,1264-1268,1320-1321
+programs/assistant/src/train/fixed.rs
+  s_097e6c62d40087::t_2d0e83b5e8cfa0 1-254
+programs/assistant/src/train/guard.rs
+  s_097e6c62d40087::t_0a1060b3e9c8f0 1-122
+programs/assistant/src/train/room.rs
+  s_097e6c62d40087::t_649fe4d8b6cab3 1-101
+programs/assistant/tests/train.rs
+  s_097e6c62d40087::t_18c99ab924f324 6,73-85,90-111,334,408-580,707
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "42918e3386fcae074ad1e3adade5b44e98a689fd",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
