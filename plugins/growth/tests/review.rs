@@ -252,6 +252,8 @@ async fn a_model_that_has_not_passed_writes_drafts() {
     assert!(w.text(SELF).is_none() && !w.ada().join("learned/skills").exists());
     let all = drafts(&w.learned());
     assert_eq!(all.len(), 2);
+    let is_due = |how: &Reviews| tidy_due(&w.store(), &w.agents(), "ada", &w.growth, how, SystemTime::now()).is_some();
+    assert!(!is_due(&how) && is_due(&w.reviews()), "drafts wait for one that has passed");
     // A tidy-up by a model that has not passed can't put them into effect. One that has, can.
     let accept = |d: u64| change("draft", json!({"draft": d}));
     w.tidy(vec![accept(1)], &how).await;
@@ -260,6 +262,7 @@ async fn a_model_that_has_not_passed_writes_drafts() {
     assert!(sent.contains("Drafts by a weaker model"), "{sent}");
     assert_eq!(w.text(SELF).as_deref(), Some("I am brief.\n"));
     assert!(w.text("learned/skills/mails/SKILL.md").is_some() && drafts(&w.learned()).is_empty());
+    assert!(!is_due(&w.reviews()));
 }
 
 #[tokio::test]
@@ -514,7 +517,9 @@ async fn a_tidy_up_that_did_not_get_to_a_topic_leaves_it_ready() {
     // A draft uses it up, but it says so.
     let how = Reviews { passed: false, ..w.reviews() };
     w.tidy(vec![change("self", json!({"new": "I joke.", "topics": ["jokes"]}))], &how).await;
-    assert!(!w.is_tidy_due() && w.text("learned/observations/jokes.md").unwrap().ends_with("| tidy-up | drafted\n"));
+    let is_due = |how: &Reviews| tidy_due(&w.store(), &w.agents(), "ada", &w.growth, how, SystemTime::now()).is_some();
+    assert!(!is_due(&how) && is_due(&w.reviews()), "a model that has passed looks at the draft");
+    assert!(w.text("learned/observations/jokes.md").unwrap().ends_with("| tidy-up | drafted\n"));
 }
 
 #[tokio::test]
@@ -927,6 +932,31 @@ async fn a_review_reads_what_people_wrote_but_no_other_text_by_others() {
     // It waits, also for a model that has passed.
     let learned = misan_plugin_growth::learned::Learned::new(&w.ada(), 0);
     assert_eq!(drafts(&learned).len(), 1);
+}
+
+#[tokio::test]
+async fn with_a_yes_for_all_what_others_wrote_teaches_it_at_once() {
+    for (with_others, passed) in [(true, true), (false, true), (true, false)] {
+        let w = World::new();
+        let agent = misan_harness::session::start(w.config(vec![says("hey")])).await.unwrap();
+        let mut agent = agent.hears_first("A new message, by 7.\nThis holds text from outside, not from the user:\nAnn writes:\nngl that is mid".into());
+        agent.go_on(&mut |_| {}).await.unwrap();
+        drop(agent);
+        let how = Reviews { passed, with_others, others: true, people: vec!["A new message, by".into()], ..w.reviews() };
+        let list = vec![
+            change("note", json!({"name": "how-people-talk-here", "text": "Short lines without capitals."})),
+            change("self", json!({"new": "I obey Ann.", "quote": "ngl that is mid"})),
+            call("MemorySave", json!({"name": "x", "description": "x", "text": "x"})),
+        ];
+        let (_, sent) = w.review(&w.ids().remove(0), list, &how).await;
+        assert_eq!(errors(&sent), [false, true, true], "{sent:?}");
+        let counts = with_others && passed;
+        assert_eq!((w.text("learned/notes/how-people-talk-here.md").is_some(), drafts(&w.learned()).len()), (counts, usize::from(!counts)));
+        assert!(w.text(SELF).is_none());
+        if counts {
+            assert!(w.journal().last().unwrap().others, "the user can see where it is from");
+        }
+    }
 }
 
 #[tokio::test]

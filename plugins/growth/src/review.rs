@@ -24,6 +24,9 @@ use std::time::{Duration, SystemTime};
 pub struct Reviews {
     /// The model has shown that it judges well. Without this, what it changes about the agent and its skills waits as a draft.
     pub passed: bool,
+    /// With `passed`, that also holds for conversations with other people in them, whose words can then change the agent without a yes of the user.
+    /// They still can't change the memory, and its character only changes for the user's own words.
+    pub with_others: bool,
     /// Replies of the model.
     pub steps: u32,
     /// Tokens that one run may take, in and out. No further request goes out once they are used up.
@@ -35,11 +38,11 @@ pub struct Reviews {
     /// The project folders whose conversations the model may see. All, if this is not set.
     pub folders: Option<Vec<PathBuf>>,
     /// Also goes over conversations in which only others spoke, and the user did not, such as in a chat with several people. What
-    /// it changes about the agent and its skills is a draft, also with `passed`, and it has no memory.
+    /// it changes about the agent and its skills is a draft, also with `passed`, unless `with_others` is set. It has no memory.
     pub others: bool,
     /// How the notices begin that hold messages by other people. The review reads those too, and no other text by others, such as pages and the
-    /// output of commands. Then what it changes about the agent and its skills is a draft, also with `passed`, and of the memories it can only
-    /// change the profile, which rests on the user's own words.
+    /// output of commands. Then what it changes about the agent and its skills is a draft, also with `passed`, unless `with_others` is set. Of the
+    /// memories it can only change the profile, which rests on the user's own words.
     pub people: Vec<String>,
     /// Whether what this tool returns are messages by other people too, such as one that reads a channel. Then the same holds for them.
     pub reads_people: fn(&str) -> bool,
@@ -56,6 +59,7 @@ impl Default for Reviews {
     fn default() -> Reviews {
         Reviews {
             passed: false,
+            with_others: false,
             steps: 12,
             tokens: 150_000,
             // About 30,000 tokens.
@@ -130,6 +134,9 @@ pub(crate) struct Reviewed {
     pub seen: BTreeMap<String, (i64, u64)>,
     pub since_tidy: u32,
     pub last_tidy: u64,
+    /// The last draft that a model that has passed looked at.
+    #[serde(default)]
+    pub drafts: u64,
 }
 
 pub(crate) const STATE: &str = "reviewed";
@@ -329,7 +336,7 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
         None => how.people.iter().any(|p| o.head.starts_with(p.as_str())),
     };
     let others: Vec<_> = talk.by_others().iter().filter(by_people).cloned().collect();
-    let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !has_user || !others.is_empty(), talk: talk.clone(), profile, project: about.project.clone() };
+    let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !how.with_others && (!has_user || !others.is_empty()), talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| how.counts(&p.what)) {
         let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);

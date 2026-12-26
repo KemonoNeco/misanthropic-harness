@@ -38,6 +38,8 @@ misan-discord --owner ID --model NAME [options]
                     commands, files, web pages, sub-agents, memory. You are asked with buttons before anything that needs your yes,
                     unless !auto is on. The agent is told to do so for you alone, but others in a channel talk to the same agent
   --off PART        a part of the assistant for that folder that you don't want, such as character, skills or reviews. Can be repeated
+  --trust-reviews   what it learns from going over a conversation counts at once, also from what others wrote there. Without this,
+                    it waits until you agree
   --allow RULE      what may run there without asking, such as \"Bash(git status)\". Can be repeated
   --media DIR       a folder with pictures, GIFs, videos and other files that the agent can post
   --web             lets the agent load web pages. You are asked each time
@@ -73,6 +75,7 @@ struct Args {
     mcp: Option<PathBuf>,
     allow: Vec<String>,
     off: Vec<Part>,
+    trust_reviews: bool,
     media: Option<PathBuf>,
     web: bool,
     about: Option<PathBuf>,
@@ -120,6 +123,7 @@ impl Args {
                     let names = || Part::ALL.map(|(n, _)| n).join(", ");
                     a.off.push(Part::ALL.iter().find(|(n, _)| *n == part).ok_or_else(|| format!("There is no part {part}, only: {}.", names()))?.1);
                 }
+                "--trust-reviews" => a.trust_reviews = true,
                 "--allow" => a.allow.push(value()?),
                 "--media" => a.media = Some(value()?.into()),
                 "--web" => a.web = true,
@@ -248,7 +252,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let secret = token.1.clone();
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, ..Choices::default() };
+    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,

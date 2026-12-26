@@ -31,7 +31,7 @@ only let people in the channel whom you would let near your computer, or leave o
 With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
 once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others and in messages that the bot fetched with a tool of an MCP server, so
 that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
-you agree, and of the memories only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
+you agree, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
 ## Set it up
 

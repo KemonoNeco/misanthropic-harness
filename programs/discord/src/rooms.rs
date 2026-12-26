@@ -557,7 +557,7 @@ impl Rooms {
                 let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone() });
                 // Each owner has their own, so that nobody gets to know what another one said.
                 let home = setup.data.join(format!("assistant-{}", setup.owner));
-                let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, people: vec![NEW.into(), EARLIER.into()], reads_people: reads_messages, ..Reviews::default() })?;
+                let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![NEW.into(), EARLIER.into()], reads_people: reads_messages, ..Reviews::default() })?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
             }
@@ -793,9 +793,10 @@ impl Rooms {
         c.options.system = system(WORK, self.setup.owner, &self.setup.about);
         c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia.", misan_harness::settings::display(&self.outbox()));
         if all.upkeep().is_some() {
-            c.options.system += "\n\nThe harness has you go over each conversation by yourself, once nobody wrote there for 30 minutes and you are not \
+            let counts = if self.setup.choices.passed { "count at once, and !undo-learned takes one back" } else { "wait as drafts until your owner agrees" };
+            c.options.system += &format!("\n\nThe harness has you go over each conversation by yourself, once nobody wrote there for 30 minutes and you are not \
                 needed elsewhere. You then look at all of it, also at what others wrote, and keep what helps you later. Changes of your character and skills \
-                from that wait as drafts until your owner agrees. You don't remember doing it, so if you are asked about it, say that it happens this way.";
+                from that {counts}. You don't remember doing it, so if you are asked about it, say that it happens this way.");
         }
         Ok((c, beside))
     }
