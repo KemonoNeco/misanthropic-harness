@@ -1,0 +1,88 @@
+README.md
+  s_40491804d8e47a::t_51fbf32db9fdd4 232-233
+  s_40491804d8e47a::t_40aad78465ae98 254
+  s_40491804d8e47a::t_1e3f001c04be20 228
+eval/tiers/src/lib.rs
+  s_40491804d8e47a::t_40aad78465ae98 1
+  s_40491804d8e47a::t_8ae5be012b658c 7
+plugins/router/tests/router.rs
+  s_40491804d8e47a::t_4907b9fbd976c5 984
+  s_40491804d8e47a::t_f832f0fdf58fb4 13,93-95,100,331,377,410,412,441,461,599,607,633-634,666,668,672-674,677,746-747,788,826,860,898,914,991,1003,1012,1037,1068,1108,1110-1113,1117,1124,1126-1129,1131-1136,1140,1142-1146,1148,1151-1159,1163,1165-1168,1171,1173,1175-1182,1184-1190,1192-1193,1200-1272,1276,1278-1284,1286-1288,1290-1292
+eval/tiers/data/real/model.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+eval/tiers/src/work.rs
+  s_40491804d8e47a::t_8ae5be012b658c 48,146
+  s_40491804d8e47a::t_40aad78465ae98 14,65,67,80,84,90,94
+  s_40491804d8e47a::t_bdf76edfc3a118 39
+programs/assistant/src/routes.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 8-9,15,17-20,31,78-79,134,173-174,192
+  s_40491804d8e47a::t_51fbf32db9fdd4 7,22-23
+plugins/router/src/hand.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 1-125
+eval/tiers/data/real/better-growth.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+plugins/router/src/request.rs
+  s_40491804d8e47a::t_2fd6f5a5450de3 161,191
+docs/architecture.md
+  s_40491804d8e47a::t_383047b1e3c424 155-156
+spec/NEXT_PHASE.md
+  s_40491804d8e47a::t_51fbf32db9fdd4 958-959,961-962,966-967,976,978-980
+  s_40491804d8e47a::t_383047b1e3c424 732-733,748,751,937,954,956-957,964-965,968-975,977,981-984,990,1000-1001,1004
+  s_40491804d8e47a::t_40aad78465ae98 76,729,842,1003
+eval/tiers/data/messages.txt
+  s_40491804d8e47a::t_40aad78465ae98 1-2,6-7
+eval/tiers/data/real/better-upkeep.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+eval/tiers/data/real/pairs.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+plugins/router/src/lib.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 4,6,9-11,25-28,30,41,49,60,120-121,166,197-198,350,405-406,408,410,417,579-582,605,728,789-792,795-796,800-801,813,818,836-840,843,945,956-958,1234-1237
+  s_40491804d8e47a::t_0eb1533e652e91 1238
+spec/COVERAGE.md
+  s_40491804d8e47a::t_383047b1e3c424 488-489
+eval/tiers/src/data.rs
+  s_40491804d8e47a::t_40aad78465ae98 26-27,69
+eval/tiers/data/tasks/3-loop.toml
+  s_40491804d8e47a::t_ed194523caac91 100-102
+eval/tiers/data/real/adapter.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+plugins/router/src/tiers.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 101-102,104-108,110-111,114,116-120,138,140,165,168,180
+eval/tiers/src/report.rs
+  s_40491804d8e47a::t_40aad78465ae98 6,8,10,49-51,55-57,59,64,108,110,127-128,133
+eval/tiers/src/main.rs
+  s_40491804d8e47a::t_40aad78465ae98 17,37
+  s_40491804d8e47a::t_bdf76edfc3a118 5,24-25,40-42,46,183-219,266,276,278
+eval/tiers/data/real/undo.toml
+  s_40491804d8e47a::t_8ae5be012b658c 1-6
+eval/tiers/src/real.rs
+  s_40491804d8e47a::t_8ae5be012b658c 1-20,22-23,25-198,200-228,232-299
+  s_40491804d8e47a::t_57dff9ed348053 21,24,199,229-231
+eval/tiers/README.md
+  s_40491804d8e47a::t_991a35be7d9c32 1,5-6,29,33-34,50,52,54,56-58,61,66,70-72,74,78,81
+  s_40491804d8e47a::t_ed194523caac91 84-100
+eval/tiers/tests/measure.rs
+  s_40491804d8e47a::t_991a35be7d9c32 78,89,108,254,268,272,274,277
+plugins/router/src/label.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 1-2,5,51-52
+programs/assistant/tests/assistant.rs
+  s_40491804d8e47a::t_f832f0fdf58fb4 275-276,288,316,328,331-333,341-342
+plugins/handover/src/lib.rs
+  s_40491804d8e47a::t_dcc04dd97c440a 123,128-130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "593f1778e5aca899752d37195afd125be0c15410",
+  "prompts": {},
+  "sessions": {
+    "s_40491804d8e47a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cc891c67-d76c-4907-953e-0b708313fad8",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
