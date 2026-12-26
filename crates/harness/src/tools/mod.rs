@@ -15,7 +15,7 @@ pub mod mcp;
 pub mod notebook;
 pub mod output;
 mod pdf;
-mod picture;
+pub mod picture;
 pub mod search;
 pub mod shell;
 pub mod skill;
