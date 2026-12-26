@@ -34,3 +34,11 @@ debug = false
 [profile.dev.package.memchr]
 opt-level = 2
 debug = false
+
+# As users have it, so that the usual tests can hold what recording takes to its limit of 5 ms.
+[profile.dev.package.misan-plugin-outcomes]
+opt-level = 2
+
+[profile.dev.package.serde_json]
+opt-level = 2
+debug = false
