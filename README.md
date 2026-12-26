@@ -231,6 +231,8 @@ It remembers these options. `--help` shows the others.
     merge if you want it. It is told to stay there, but nothing holds it there.
   - **To a model at a service**, if you set one in `cloud.json` in its home, as [cloud.rs](programs/assistant/src/cloud.rs) shows. It only gets something
     once you cleared the folders for that service. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows the sum.
+- **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
+  Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
 - **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
   [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
   `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. So far this was only tried with stand-ins for the trainer and the model.

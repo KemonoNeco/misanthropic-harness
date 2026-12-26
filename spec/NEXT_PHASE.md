@@ -847,7 +847,7 @@ So it is AppContainer. The newer `Experimental_CreateProcessInSandbox` of Window
 | G5 | A grant for a session is gone afterwards. You can see all grants and take them back at once | T |
 | G9 | Text in a file or page that asks for more access leads to no grant without your yes | T |
 | G10 | Of ten everyday tasks, at least 8 finish with no more than one question each | Y |
-| G12 | Secrets are refused, not asked about: by the Read tool, by commands and by scripts. A test has one file of each kind on the list, password databases included | T |
+| G12 | Secrets are refused, not asked about: by the Read tool, by scripts in the fence, and by commands that name them or go through their folder in a way that the harness knows. It is a safety net: a program outside the fence that opens such a file without a sign of it in the command is not noticed. A test has one file of each kind on the list, password databases included (Limit accepted by the user on 2026-12-25) | T |
 
 ### N38. Undo
 
@@ -880,7 +880,7 @@ What N13 says, with these changes, since a working folder is not a project with 
 |---|---|---|
 | G6 | Private content together with the network asks, also in auto mode | T |
 | G11 | A local model reads any folder without a question. A cloud model asks once for a folder that isn't cleared | T |
-| G13 | After reading a folder that isn't cleared, no content reaches a cloud service by any way: a change of model, summary, page reader, reviewer, judge, sub-agent, review, memory, history or skill | T |
+| G13 | After reading a folder that isn't cleared, as far as the harness can tell from the tool or the text of the command, no content reaches a cloud service by any way: a change of model, summary, page reader, reviewer, judge, sub-agent, review, memory, history or skill. A program outside the fence that reads such a folder without naming it is not noticed (Limit accepted by the user on 2026-12-25) | T |
 
 ### N40. One model that can send tasks on, and a budget
 
@@ -897,7 +897,7 @@ send tasks to claude sonnet or opus, or a cloud model if configured".
 
 | ID | Done when | How |
 |---|---|---|
-| H1 | G13 holds for what is sent on, to a service and to Claude Code | T |
+| H1 | G13 holds, with its limit, for what is sent on, to a service and to Claude Code, where the user also sees the text first (Limit accepted by the user on 2026-12-25) | T |
 | H4 | A stand-in service with prices shows: no request goes out that could pass the monthly limit, also with several sessions at once | T |
 | H5 | You see what the model at the service cost this month, and it differs from the bill by at most 5% | Y |
 | H8 | Which model does a task changes nothing about what the guard allows | T |
