@@ -177,6 +177,51 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
 }
 
+/// F10. The program itself. Its model can't be reached, so nothing runs.
+#[test]
+fn who_names_a_command_for_a_proof_is_warned_before_the_run() {
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    std::fs::create_dir_all(at("rules")).unwrap();
+    std::fs::write(at("SKILL.md"), "OLD").unwrap();
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), "x").unwrap();
+    }
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 1 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    std::fs::write(at("SKILL.md"), "NEW").unwrap();
+    proof.start().unwrap();
+    // A model that says no at once, so that it isn't asked again.
+    let url = refuses();
+    let run = |more: &[&str]| {
+        let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant"));
+        program.arg("try").arg(at("p")).args(["--model", "m", "--url", &url, "--home"]).arg(at("home")).args(more);
+        let done = program.stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(!done.status.success());
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    let said = run(&["--command", "sh test.sh"]);
+    assert!(said.contains("may run this:\n  sh test.sh") && said.contains("the rules for grading too"), "{said}");
+    assert!(!run(&[]).contains("Careful"));
+}
+
+/// The address of a service on this computer that refuses every request.
+fn refuses() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let _ = c.read(&mut [0; 65_536]);
+            let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    url
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_there() {
     let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
