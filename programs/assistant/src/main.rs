@@ -482,7 +482,9 @@ fn start() -> Result<(), Failure> {
         if let Some(text) = misan_assistant::trial::warns(&args.commands) {
             println!("{}\n", misan_tui::clean(&text));
         }
-        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands))? {
+        let (clearance, service) = (choices.clearance(&home)?, choices.service());
+        let cleared = clearance.as_ref().zip(service.as_deref());
+        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands, cleared))? {
             None => println!("All runs are done."),
             Some(t) => {
                 let rules = t.rules.map_or("none".into(), |r| r.display().to_string());

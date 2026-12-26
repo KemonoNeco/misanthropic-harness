@@ -166,7 +166,7 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     proof.start().unwrap();
     let model = Arc::new(Tested(at("rules/one.md"), Mutex::default()));
     let mut runs = 0;
-    while let Some(t) = misan_assistant::trial::next(&at("proofs/p"), model.clone(), None, vec![]).await.unwrap() {
+    while let Some(t) = misan_assistant::trial::next(&at("proofs/p"), model.clone(), None, vec![], None).await.unwrap() {
         assert!(t.said == "I did it" && t.work.join("out.txt").is_file() && t.rules.is_some(), "{t:?}");
         proof.grade(&t.run, 5).unwrap();
         runs += 1;
@@ -175,6 +175,77 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     let with = |word: &str| sent.iter().filter(|s| s.contains(word)).count();
     // Two requests for each run, and half of the runs with each version.
     assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
+}
+
+/// Reads a file, then runs a command that reads it, and says what it got.
+struct Curious(std::path::PathBuf, Mutex<Vec<String>>);
+
+impl Model for Curious {
+    fn name(&self) -> &str {
+        "curious"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{} {:?}", r.system, r.messages));
+        let command = format!("cat '{}'", self.0.display().to_string().replace('\\', "/"));
+        let reply = match r.messages.len() {
+            1 => calls(&[("Read", json!({"file_path": self.0})), ("Bash", json!({"command": command, "description": "d"}))]),
+            _ => says("I did it"),
+        };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// G13. What a proof is about, and what the tested agent reads, goes to a service only from folders that are cleared for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
+    use misan_plugin_clearance::Clearance;
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    let file = |n: &str, text: &str| {
+        std::fs::create_dir_all(at(n).parent().unwrap()).unwrap();
+        std::fs::write(at(n), text).unwrap();
+    };
+    for t in ["one", "two", "three"] {
+        file(&format!("tasks/{t}/task.md"), "Do it.");
+        file(&format!("rules/{t}.md"), "x");
+    }
+    file("SKILL.md", "OLD WAY");
+    file("private/a.txt", "QUARTZ");
+    std::fs::create_dir_all(at("elsewhere")).unwrap();
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 2 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    file("SKILL.md", "NEW WAY");
+    proof.start().unwrap();
+    let book = Clearance::open(&at("home/clearance"), &[at("home")]).unwrap();
+    let model = Arc::new(Curious(at("private/a.txt").canonicalize().unwrap(), Mutex::default()));
+    // The user named the command, which is no yes to the folder.
+    let command = format!("cat '{}'", model.0.display().to_string().replace('\\', "/"));
+    let next = async |cleared| misan_assistant::trial::next(&at("p"), model.clone(), None, vec![command.clone()], cleared).await;
+    let sent = || std::mem::take(&mut *model.1.lock().unwrap()).concat();
+
+    let why = next(Some((&book, "S"))).await.unwrap_err();
+    assert!(why.contains("misan-assistant clear S") && sent().is_empty(), "{why}");
+    book.allow("S", &at("p")).unwrap();
+    let before = (book.cleared().unwrap(), book.read().unwrap());
+    let run = next(Some((&book, "S"))).await.unwrap().unwrap();
+    let all = sent();
+    assert!(run.said == "I did it" && all.contains(" WAY") && !all.contains("QUARTZ"), "{all}");
+    // The run leaves nothing in the list of the conversations.
+    assert_eq!((book.cleared().unwrap(), book.read().unwrap()), before);
+    assert!(std::fs::read_dir(book.folder()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("proof")));
+    // Once the folder is cleared, it gets that. A model here gets it at once.
+    book.allow("S", &at("private")).unwrap();
+    next(Some((&book, "S"))).await.unwrap().unwrap();
+    assert!(sent().contains("QUARTZ"));
+    next(None).await.unwrap().unwrap();
+    assert!(sent().contains("QUARTZ"));
+    // What was learned can come from a folder that some conversation read, so that has to be cleared too.
+    let c = book.session(true).guards(misan_harness::session::Config::new(model.clone(), misan_harness::settings::Settings::new(&at("elsewhere")).unwrap(), Arc::new(misan_plugin_outcomes::proof::Commands(vec![]))), |_| None);
+    drop(session::start(c).await.unwrap());
+    let why = next(Some((&book, "S"))).await.unwrap_err();
+    assert!(why.contains("elsewhere") && sent().is_empty(), "{why}");
 }
 
 /// F10. The program itself. Its model can't be reached, so nothing runs.
@@ -974,7 +1045,7 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
         write(way);
         proof.start().unwrap();
         let tested = Arc::new(Friend::default());
-        while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![]).await.unwrap() {
+        while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![], None).await.unwrap() {
             let is_new = format!("{:?}", tested.0.lock().unwrap().last().unwrap()).contains(way);
             proof.grade(&t.run, points[usize::from(is_new)].into()).unwrap();
         }

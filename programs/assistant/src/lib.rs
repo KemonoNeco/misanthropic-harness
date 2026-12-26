@@ -129,6 +129,19 @@ impl Choices {
         Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
     }
 
+    /// Which service may see which folder, with those that the user chose. Nothing if that is switched off.
+    pub fn clearance(&self, home: &Path) -> io::Result<Option<Clearance>> {
+        if !self.has(Part::Clearance) {
+            return Ok(None);
+        }
+        let all = Clearance::open(&home.join("clearance"), &[home.into()])?;
+        if let Some(service) = self.service() {
+            // One that is gone keeps nobody from talking.
+            self.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| all.allow(&service, f))?;
+        }
+        Ok(Some(all))
+    }
+
     /// The folders that were cleared for this service up to now, by whatever way.
     pub fn cleared_before(&self, home: &Path) -> io::Result<Vec<PathBuf>> {
         let folder = home.join("clearance");
@@ -300,11 +313,7 @@ impl Assistant {
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
         let store = Store::open(&home.join("sessions"))?;
-        let clearance = if choices.has(Part::Clearance) { Some(Clearance::open(&home.join("clearance"), &[home.into()])?) } else { None };
-        if let (Some(c), Some(service)) = (&clearance, choices.service()) {
-            // One that is gone keeps nobody from talking.
-            choices.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| c.allow(&service, f))?;
-        }
+        let clearance = choices.clearance(home)?;
         let folders = Folders::new(choices.working.clone());
         let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
         let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };

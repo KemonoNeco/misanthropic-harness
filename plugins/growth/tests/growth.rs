@@ -714,11 +714,17 @@ async fn a_full_memory_still_comes_through_a_summary() {
     put(&memory.join("user"), "profile", "profile", &format!("{}END-OF-PROFILE", "u".repeat(1_480)), "");
     let mut agent = session::start(w.config(vec![says("a"), says("a summary"), says("b")])).await.unwrap();
     agent.say("Hi", &mut |_| {}).await.unwrap();
+    let last = || w.model.lock().unwrap().sent.lock().unwrap().last().unwrap().clone();
+    let before = format!("{:?}", last().2);
     agent.compact("").await;
     agent.say("And now?", &mut |_| {}).await.unwrap();
-    let sent = w.model.lock().unwrap().sent.lock().unwrap().last().unwrap().clone();
-    let all = format!("{:?}", sent.2);
-    assert!(all.contains("END-OF-PROJECT") && all.contains("END-OF-PROFILE") && all.contains("- own-") && all.contains("- all-"), "{all}");
+    let all = format!("{:?}", last().2);
+    assert!(all.contains("a summary") && !before.contains("a summary"), "there was one: {all}");
+    assert!(all.contains("END-OF-PROJECT") && all.contains("END-OF-PROFILE"), "{all}");
+    // Each line that the list had is still there.
+    let listed = |text: &str| text.split("\\n").filter(|l| l.starts_with("- own-") || l.starts_with("- all-")).map(String::from).collect::<Vec<_>>();
+    assert!(listed(&before).iter().any(|l| l.contains("own-")) && listed(&before).iter().any(|l| l.contains("all-")), "{before}");
+    assert_eq!(listed(&all), listed(&before));
 }
 
 #[tokio::test]
