@@ -7,6 +7,8 @@ pub enum Of {
     Models,
     Efforts,
     Sessions,
+    /// Those that were granted, to take one back.
+    Folders,
 }
 
 pub struct Row {

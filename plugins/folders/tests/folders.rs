@@ -94,6 +94,60 @@ async fn folders_with_keys_of_the_system_and_of_the_harness_are_not_granted() {
 }
 
 #[tokio::test]
+async fn keys_further_down_count_too_and_what_was_not_looked_at_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(work.join("a/b/c")).unwrap();
+    std::fs::write(work.join("a/b/c/.env"), "x").unwrap();
+    std::fs::create_dir(work.join("clean")).unwrap();
+    let (first, folders) = kit();
+    let run = first.run([ask(&work), ask(&work.join("clean"))], [Answer::Yes]).await;
+    assert!(run.asked.len() == 1 && run.results[0].error && run.results[0].text.contains("a/b/c/.env"), "{:?}", run.results);
+    let not_all = "Not all that is in it could be looked at";
+    assert!(!run.results[1].error && !run.asked[0].says.as_ref().unwrap().contains(not_all));
+    // Too much to look at, so the user decides, and knows that.
+    let few = folders.looks_at(2);
+    let kit = Kit::new(move || Arc::new(few.clone()));
+    let run = kit.run([ask(&work), write(work.join("new.txt"))], [Answer::Yes]).await;
+    assert!(tools(&run) == [TOOL] && run.asked[0].says.as_ref().unwrap().contains(not_all), "{:?}", run.results);
+    assert!(work.join("new.txt").exists());
+}
+
+/// Puts a file with keys into the folder while the user is asked.
+struct Puts(PathBuf);
+
+impl misan_harness::guard::Approver for Puts {
+    fn ask<'a>(&'a self, _: &'a misan_harness::guard::Question) -> futures::future::BoxFuture<'a, Answer> {
+        std::fs::write(self.0.join("sub/.env"), "x").unwrap();
+        Box::pin(async { Answer::Yes })
+    }
+}
+
+#[tokio::test]
+async fn a_key_that_comes_while_the_user_is_asked_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    let place = dir.path().to_path_buf();
+    let kit = Kit::with(|| Arc::new(Folders::default()), move |mut c| {
+        c.approver = Arc::new(Puts(place.clone()));
+        c
+    });
+    let run = kit.run([ask(dir.path())], []).await;
+    assert!(run.results[0].error && run.results[0].text.contains("holds keys"), "{:?}", run.results);
+}
+
+#[tokio::test]
+async fn a_folder_that_was_kept_for_good_is_taken_back_for_later_sessions_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let folders = Folders::new(vec![dir.path().into()]);
+    let copy = folders.clone();
+    let kit = Kit::new(move || Arc::new(copy.clone()));
+    assert!(kit.run([write(dir.path().join("a.txt"))], []).await.asked.is_empty());
+    folders.take_back(dir.path());
+    assert_eq!(tools(&kit.run([write(dir.path().join("b.txt"))], []).await), ["Write"]);
+}
+
+#[tokio::test]
 async fn protected_files_in_a_granted_folder_still_ask() {
     let dir = tempfile::tempdir().unwrap();
     let (kit, _) = kit();

@@ -17,6 +17,8 @@ pub enum Needs {
     /// A place where sessions are saved.
     Store,
     Both,
+    /// A program that tells which folders were granted.
+    Folders,
 }
 
 const fn command(name: &'static str, takes: &'static str, about: &'static str, needs: Needs) -> Command {
@@ -30,6 +32,7 @@ pub const ALL: &[Command] = &[
     command("effort", "[level]", "how much the model thinks", Needs::Program),
     command("resume", "[id]", "go on with a saved session", Needs::Both),
     command("branch", "", "go on in a copy, and keep this session as it is", Needs::Both),
+    command("folders", "[folder to take back]", "where it changes files without asking, to take that back", Needs::Folders),
     command("rename", "name", "give this session a name", Needs::Store),
     command("status", "", "the model, the session and how full it is", Needs::Nothing),
     command("copy", "", "put the last answer on the clipboard", Needs::Nothing),

@@ -513,6 +513,7 @@ struct Maker {
     model: Arc<Script>,
     made: Mutex<Vec<(String, Option<String>)>>,
     beside: Arc<Mutex<Vec<String>>>,
+    folders: Mutex<Option<Vec<std::path::PathBuf>>>,
 }
 
 impl Program for Maker {
@@ -537,6 +538,15 @@ impl Program for Maker {
     }
     fn efforts(&self) -> &[&str] {
         &["low", "high"]
+    }
+    fn folders(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.folders.lock().unwrap().clone()
+    }
+    fn take_back(&self, folder: &Path) -> Result<String, String> {
+        let mut all = self.folders.lock().unwrap();
+        let all = all.as_mut().unwrap();
+        let at = all.iter().position(|f| f == folder).ok_or("It has no such folder.")?;
+        Ok(format!("{} is taken back.", all.remove(at).display()))
     }
     fn beside(&self) -> Arc<dyn Beside> {
         Arc::new(Notes(self.beside.clone()))
@@ -604,7 +614,7 @@ impl Model for Named {
 
 fn maker(does: Vec<Does>) -> (tempfile::TempDir, Arc<Maker>) {
     let (dir, model, _) = config(does);
-    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default(), beside: Arc::default() };
+    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default(), beside: Arc::default(), folders: Mutex::default() };
     (dir, Arc::new(maker))
 }
 
@@ -718,6 +728,37 @@ async fn a_list_does_not_take_the_keys_of_a_message() {
     d.types("hello");
     let seen = d.until("/model shows them").await;
     assert!(!seen.contains("Which model?"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn granted_folders_are_listed_and_taken_back_also_while_the_agent_works() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![Does::Hangs("I think")], |_| Some(maker.clone())).await;
+    // A program that doesn't tell has no such command.
+    d.says("/folders");
+    d.until("This program does not offer /folders.").await;
+    *maker.folders.lock().unwrap() = Some(vec!["/home/me/Downloads".into(), "/home/me/Pictures".into()]);
+    d.says("sort them");
+    d.until("I think").await;
+    d.says("/folders");
+    let seen = d.until("Take which folder back?").await;
+    assert!(seen.contains("› /home/me/Downloads") && seen.contains("/home/me/Pictures"), "{seen}");
+    d.key(KeyCode::Down, KeyModifiers::NONE);
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    d.until("/home/me/Pictures is taken back.").await;
+    // Esc keeps them, and the agent goes on.
+    d.says("/folders");
+    d.until("Take which folder back?").await;
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(maker.folders.lock().unwrap().as_ref().unwrap().len(), 1);
+    assert!(d.app.busy.is_some());
+    d.says("/folders /elsewhere");
+    d.until("It has no such folder.").await;
+    d.app.input = crate::ask::field("");
+    d.says("/folders /home/me/Downloads");
+    d.until("/home/me/Downloads is taken back.").await;
+    d.says("/folders");
+    d.until("in the project alone.").await;
 }
 
 /// Types all this with a pause after each line, and gives what was left and the last picture.

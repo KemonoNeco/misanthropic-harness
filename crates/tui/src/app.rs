@@ -15,7 +15,7 @@ use misan_harness::steer::{Steer, When};
 use misan_harness::store::{Session, Which};
 use ratatui::text::Line;
 use ratatui_textarea::{CursorMove, TextArea};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -455,6 +455,7 @@ impl App {
             Needs::Program => program,
             Needs::Store => store,
             Needs::Both => program && store,
+            Needs::Folders => self.side.program.as_ref().is_some_and(|p| p.folders().is_some()),
         }
     }
 
@@ -580,6 +581,9 @@ impl App {
             "status" => self.status(),
             "copy" => self.copy(),
             "rename" => return self.rename(rest),
+            // Also while the agent works, since that is when it matters most.
+            "folders" if rest.is_empty() => self.choose_folder(),
+            "folders" => return self.take_folder(rest),
             // Those change what the agent works with.
             _ if self.busy.is_some() || !self.waiting.is_empty() => {
                 self.note("The agent is at work. Esc stops it.");
@@ -711,7 +715,34 @@ impl App {
         self.menu = Some(Menu::new(Of::Sessions, "Which session?", rows, None));
     }
 
+    fn choose_folder(&mut self) {
+        let all = self.side.program.as_ref().and_then(|p| p.folders()).unwrap_or_default();
+        if all.is_empty() {
+            return self.note("It changes files without asking in the project alone.");
+        }
+        let row = |f: PathBuf| Row { value: display(&f), label: display(&f), detail: String::new() };
+        self.menu = Some(Menu::new(Of::Folders, "Take which folder back? Esc keeps them all", all.into_iter().map(row).collect(), None));
+    }
+
+    fn take_folder(&mut self, folder: &str) -> bool {
+        let Some(program) = &self.side.program else { return true };
+        match program.take_back(Path::new(folder)) {
+            Ok(said) => {
+                self.note(said);
+                true
+            }
+            Err(why) => {
+                self.add(What::Error(why));
+                false
+            }
+        }
+    }
+
     fn chose(&mut self, of: Of, value: &str) {
+        if of == Of::Folders {
+            self.take_folder(value);
+            return;
+        }
         // The agent may have begun to work on news from the background meanwhile.
         if self.busy.is_some() {
             return self.note("The agent is at work. Esc stops it.");
@@ -720,6 +751,7 @@ impl App {
             Of::Models => self.set_model(value),
             Of::Efforts => self.set_effort(value),
             Of::Sessions => self.resume(value),
+            Of::Folders => self.take_folder(value),
         };
     }
 
