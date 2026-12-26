@@ -114,7 +114,7 @@ struct Heard {
     settles: Option<bool>,
 }
 
-struct Worker {
+pub(crate) struct Worker {
     a: About,
     store: Option<Store>,
     tasks: BTreeMap<u32, Task>,
@@ -144,8 +144,7 @@ struct Worker {
 }
 
 /// Works until every sender is gone.
-pub(crate) fn work(about: About, from: Receiver<Event>) {
-    let mut w = Worker::new(about);
+pub(crate) fn work(mut w: Worker, from: Receiver<Event>) {
     while let Ok(event) = from.recv() {
         w.take(event);
         // If the disk is full there is nobody to tell, and the work must go on without this.
@@ -183,8 +182,9 @@ fn is_test(p: &Path) -> bool {
 }
 
 impl Worker {
-    /// Also learns where an earlier run of the session left off.
-    fn new(a: About) -> Worker {
+    /// Also learns where an earlier run of the session left off. So it has to be made before the first message of this run is saved,
+    /// or the last answer looks as if the user had already said something after it.
+    pub(crate) fn new(a: About) -> Worker {
         let store = a.store.as_ref().and_then(|s| Store::open(s).ok());
         let before = a.log.session(&a.session).unwrap_or_default();
         let mut w = Worker {

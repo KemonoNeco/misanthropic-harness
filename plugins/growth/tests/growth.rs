@@ -579,6 +579,31 @@ async fn a_skill_is_not_proven_until_it_was_used_without_a_correction() {
 }
 
 #[tokio::test]
+async fn what_a_text_showed_that_failed_its_proof_does_not_count_for_the_one_that_comes_back() {
+    use misan_plugin_growth::{proof_failed, proof_had_failed, Tried};
+    for is_back_already in [false, true] {
+        let w = World::new();
+        let file = w.ada().join("learned/skills/mails/SKILL.md");
+        learn(&w, "mails", "mails to clients").await;
+        let old = std::fs::read(&file).unwrap();
+        assert!(!learn(&w, "mails", "mails to everybody").await.results[0].error);
+        let new = std::fs::read(&file).unwrap();
+        w.talk(&[("Write a mail", vec![call("Skill", json!({"skill": "mails"}))]), ("Thanks!", vec![])]).await;
+        let listed = async || w.talk(&[("Hi", vec![])]).await.tools.into_iter().find(|(n, _)| n == "Skill").unwrap().1;
+        assert!(listed().await.contains("\nmails: mails to everybody"));
+        let tried = [Tried { file: file.clone(), old: Some(old.clone()), new: Some(new) }];
+        if is_back_already {
+            std::fs::write(&file, &old).unwrap();
+            proof_had_failed(&w.learned(), &tried).unwrap();
+        } else {
+            proof_failed(&w.learned(), &tried).unwrap();
+        }
+        let now = listed().await;
+        assert!(now.contains("mails (not proven yet): mails to clients"), "{is_back_already}: {now}");
+    }
+}
+
+#[tokio::test]
 async fn a_skill_of_the_user_is_not_changed_unasked() {
     let w = World::new();
     learn(&w, "mails", "mails to clients").await;

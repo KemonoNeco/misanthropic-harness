@@ -293,10 +293,11 @@ impl Plugin for Outcomes {
         };
         let (events, from) = sync_channel(WAITING);
         let (alive, ended) = sync_channel(1);
+        let worker = worker::Worker::new(about);
         std::thread::Builder::new().name("outcomes".into()).spawn(move || {
             // Goes with the thread, however that ends.
             let _alive: SyncSender<()> = alive;
-            worker::work(about, from);
+            worker::work(worker, from);
         })?;
         *sender = Some((events, ended));
         to.hooks(Watch(inner.clone()));
