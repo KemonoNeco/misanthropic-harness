@@ -1,0 +1,25 @@
+plugins/clearance/tests/clearance.rs
+  s_097e6c62d40087::t_f681d2f21fbcd2 192-211
+programs/assistant/src/bounds.rs
+  s_097e6c62d40087::t_cfa18cfb0537aa 103
+programs/assistant/tests/bounds.rs
+  s_097e6c62d40087::t_2d1e9dfa4cb757 138-156
+plugins/clearance/src/lib.rs
+  s_097e6c62d40087::t_979e3c2955e18f 43-44,87,98-103,111,116-121,191-195,360-366,370,388,392-397,401
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b60fc2c3b78bf3279f9c1ab7a5e41b01e5fb163b",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
