@@ -1,0 +1,21 @@
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_2dcb4201cdbcd3 129,159-165,170-171,176-179,181
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_900a06a9cc7f5c 313,319-322
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "64b0d5935e00a80836feec9f406d84a03d6dabb4",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
