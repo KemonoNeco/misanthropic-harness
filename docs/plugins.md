@@ -52,7 +52,7 @@ project.
 | `skills` | A folder of skills with a heading and room of its own in the list, so that they push out none of the user's |
 | `memory_kind` | A kind of memory with fields, and how it stands in the list at the start |
 | `memories()` | The memories of a kind as they are now, to read |
-| `events()` | A way to tell the program something, without the model's help |
+| `events()` | A way to tell the program something, without the model's help. `tell` is for news, and `note` for what need not disturb the user |
 | `agent_folder()`, `session()`, `utc_offset()` | The folder of the agent, the id of the session, and the user's time zone |
 
 A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and

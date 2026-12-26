@@ -185,10 +185,11 @@ impl Here {
         Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None }
     }
 
-    /// Tells the user about changes, without the model's help.
+    /// Tells the program about changes, without the model's help. Working notes are no news for the user, and it can tell them apart.
     pub fn tell(&self, changes: &[Change], undone: bool) {
         for c in changes {
-            self.events.tell(&says(c, undone), json!(c));
+            let (text, data) = (says(c, undone), json!(c));
+            if topics::is_working_note(&c.file) { self.events.note(&text, data) } else { self.events.tell(&text, data) }
         }
     }
 }
@@ -346,13 +347,14 @@ fn new_changes(here: &Here) -> Result<Option<String>, String> {
     let mut new: Vec<_> = here.learned.journal().into_iter().filter(|c| c.id > last).collect();
     let Some(newest) = new.last().map(|c| c.id) else { return Ok(None) };
     here.learned.keep("told", |t: &mut ToldOf| t.last = newest)?;
-    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !topics::is_working_note(&c.file));
+    new.retain(|c| matches!(c.by, By::Review | By::TidyUp));
     // What a page could have put there comes first.
     new.sort_by_key(|c| (!c.others, c.id));
+    here.tell(&new, false);
+    new.retain(|c| !topics::is_working_note(&c.file));
     if new.is_empty() {
         return Ok(None);
     }
-    here.tell(&new, false);
     let all: String = new.iter().take(20).map(|c| format!("\n- {}", says(c, false))).collect();
     let more = if new.len() > 20 { format!("\n[and {} more]", new.len() - 20) } else { String::new() };
     Ok(Some(format!(

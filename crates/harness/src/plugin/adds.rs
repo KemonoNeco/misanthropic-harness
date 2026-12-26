@@ -150,4 +150,11 @@ impl Events {
             l.hear(&Event::Plugin { plugin: self.plugin.clone(), text: text.into(), data });
         }
     }
+
+    /// The same for what is no news, such as a working note. The program can show it somewhere, and need not disturb the user.
+    pub fn note(&self, text: &str, data: Value) {
+        if let Some(l) = &self.to {
+            l.hear(&Event::Noted { plugin: self.plugin.clone(), text: text.into(), data });
+        }
+    }
 }
