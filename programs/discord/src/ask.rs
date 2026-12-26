@@ -13,6 +13,9 @@ use tokio::sync::oneshot;
 /// How long the owner has to answer. The thread waits meanwhile.
 const WAIT: Duration = Duration::from_secs(10 * 60);
 
+/// Questions for one message. Each pings the owner, and someone could else have them called again and again.
+const QUESTIONS: usize = 3;
+
 /// What the bot needs of Discord, so that tests can do without.
 pub trait Channel: Send + Sync {
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
@@ -37,6 +40,8 @@ pub struct Desk {
     owner: u64,
     channel: Arc<dyn Channel>,
     open: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// How many questions there were in each thread for the message that it is at.
+    asked: Mutex<HashMap<u64, usize>>,
     /// Buttons of an earlier run stay in the channel. Their ids must not fit a new question.
     run: u128,
     next: AtomicU64,
@@ -54,7 +59,7 @@ impl Drop for Open<'_> {
 impl Desk {
     pub fn new(owner: u64, channel: Arc<dyn Channel>) -> Desk {
         let run = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        Desk { owner, channel, open: Mutex::default(), run, next: AtomicU64::new(0) }
+        Desk { owner, channel, open: Mutex::default(), asked: Mutex::default(), run, next: AtomicU64::new(0) }
     }
 
     fn open(&self) -> MutexGuard<'_, HashMap<String, oneshot::Sender<bool>>> {
@@ -72,11 +77,27 @@ impl Desk {
         }
     }
 
+    /// A thread turns to a new message.
+    pub fn turn(&self, thread: u64) {
+        self.asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&thread);
+    }
+
+    /// Counts a question, if there is room for one more.
+    fn may_ask(&self, thread: u64) -> bool {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = asked.entry(thread).or_default();
+        *n += 1;
+        *n <= QUESTIONS
+    }
+
     pub fn channel(&self) -> &Arc<dyn Channel> {
         &self.channel
     }
 
     async fn ask(&self, thread: u64, q: &Question) -> Answer {
+        if !self.may_ask(thread) {
+            return Answer::Nobody;
+        }
         let Some(text) = shown(q) else {
             let why = format!("A {} call needs the owner's yes, but it is too long to show here, so it did not run.", q.tool);
             let _ = self.channel.post(thread, &why).await;

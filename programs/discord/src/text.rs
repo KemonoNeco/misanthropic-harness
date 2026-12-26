@@ -37,7 +37,9 @@ pub fn messages(text: &str) -> Vec<String> {
         let head = open.take().map(|f| f + "\n").unwrap_or_default();
         let (part, rest) = left.split_at(fits(left, MOST - length(&head)));
         let mut one = head + part.trim_end();
-        for line in one.lines().filter(|l| l.trim_start().starts_with("```")) {
+        // A line can also end the block that it begins.
+        let turns = |l: &&str| l.trim_start().starts_with("```") && l.matches("```").count() % 2 == 1;
+        for line in one.lines().filter(turns) {
             open = match open {
                 Some(_) => None,
                 None => Some(line.trim().chars().take(20).collect()),
@@ -97,6 +99,14 @@ mod tests {
         for m in &all {
             assert!(m.starts_with("```rust\n") && m.matches("```").count() == 2 && length(m) <= 2_000, "{m}");
         }
+    }
+
+    #[test]
+    fn a_code_block_on_one_line_ends_there() {
+        assert_eq!(messages("```ls -la```"), ["```ls -la```"]);
+        assert_eq!(messages("```ls``` lists\nthem"), ["```ls``` lists\nthem"]);
+        let all = messages(&format!("```ls -la```\n{}", "word ".repeat(600)));
+        assert!(all.len() == 2 && !all[1].contains('`'), "{all:?}");
     }
 
     #[test]

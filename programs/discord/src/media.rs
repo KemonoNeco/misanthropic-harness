@@ -8,6 +8,7 @@ use crate::text::line;
 use futures::future::BoxFuture;
 use futures::StreamExt;
 use misan_harness::guard::Job;
+use misan_harness::plugin::State;
 use misan_harness::tools::{picture, Access, Image, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -61,6 +62,8 @@ pub struct Scene {
     pub extras: Arc<Extras>,
     media: VecDeque<(u64, Media)>,
     last: u64,
+    /// Keeps the last number with the session, whose conversation goes on naming the old ones.
+    pub state: Option<State>,
     acts: usize,
 }
 
@@ -74,6 +77,8 @@ impl Scene {
     /// Turns to a new message, and describes what came with it.
     pub fn turn(&mut self, message: (u64, u64), extras: Arc<Extras>, media: Vec<Media>) -> String {
         (self.message, self.extras, self.acts) = (message, extras, 0);
+        let kept = self.state.as_ref().and_then(State::get).and_then(|v| v.as_u64());
+        self.last = self.last.max(kept.unwrap_or_default());
         let mut lines = vec![];
         for m in media {
             self.last += 1;
@@ -83,6 +88,9 @@ impl Scene {
             };
             lines.push(format!("[Media {}: {}; {look}]", self.last, m.what));
             self.media.push_back((self.last, m));
+        }
+        if let Some(state) = self.state.as_ref().filter(|_| !lines.is_empty()) {
+            state.set(self.last.into());
         }
         while self.media.len() > KEPT {
             self.media.pop_front();

@@ -17,6 +17,7 @@ Only the owner, known by their Discord user id.
 
 This decides what counts as a yes, not what the model believes: someone may still talk it into saying something silly. That is why it has
 no tool that runs commands or changes files, whoever asks, and why nothing private belongs in a folder that it can read. Messages of other bots and of webhooks are ignored.
+One message can make it ask you at most three times.
 
 ## Set it up
 
@@ -39,6 +40,9 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
 | `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused |
 | `--web` | Lets it load web pages. You are asked each time, in the thread |
+
+With another `--owner`, `--project` or `--about`, the bot goes on in its old threads, but without what was said there before. In threads
+of a channel that you no longer list, it does not answer.
 
 ## Media
 

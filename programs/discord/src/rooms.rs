@@ -6,7 +6,7 @@ use crate::text::line;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener};
 use misan_harness::features::Feature;
-use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Look, Plugin, Registry};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -15,7 +15,7 @@ use misan_harness::store::Store;
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,7 @@ impl Model for Shared {
 struct Door {
     others: OnceLock<Notices>,
     tools: Mutex<Vec<media::MediaTool>>,
+    scene: media::Shared,
 }
 
 impl Plugin for Door {
@@ -99,6 +100,7 @@ impl Plugin for Door {
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         let _ = self.others.set(to.notices());
+        self.scene.lock().unwrap_or_else(PoisonError::into_inner).state = Some(to.state());
         lock(&self.tools).drain(..).for_each(|t| to.main_tool(t));
         let settings = to.settings().clone();
         to.rule(move |look: &Look| match look.access {
@@ -139,12 +141,22 @@ fn is_public(url: &str) -> bool {
     }
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct Thread {
+    /// The channel that it was begun in.
+    channel: u64,
+    session: Option<String>,
+}
+
 /// Which session belongs to which thread.
 #[derive(Default, Deserialize, Serialize)]
 struct Book {
     /// Whose word counts as the user's in these sessions.
     owner: u64,
-    threads: BTreeMap<u64, Option<String>>,
+    /// A session can't go on in another folder, and keeps the instructions that it began with.
+    project: String,
+    system: String,
+    threads: BTreeMap<u64, Thread>,
 }
 
 struct Live {
@@ -168,7 +180,8 @@ pub struct Said<'a> {
     pub text: &'a str,
     /// Its channel and id.
     pub message: (u64, u64),
-    pub media: Vec<Media>,
+    /// Awaited once it is this message's turn.
+    pub media: BoxFuture<'a, Vec<Media>>,
     /// What the server has.
     pub extras: Arc<Extras>,
 }
@@ -185,6 +198,10 @@ pub struct Rooms {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn system(about: &str) -> String {
+    format!("{SYSTEM}\n\n{}", about.trim())
 }
 
 fn book_in(data: &Path) -> PathBuf {
@@ -217,24 +234,29 @@ impl Rooms {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Book::default(),
             Err(e) => return Err(e),
         };
-        if book.owner != setup.owner {
-            // Those sessions hold the words of someone else as the owner's.
-            book.threads.values_mut().for_each(|s| *s = None);
-            book.owner = setup.owner;
+        let (folder, system) = (project.to_string_lossy().into_owned(), system(&setup.about));
+        // With another owner, those sessions hold the words of someone else as the owner's.
+        if book.owner != setup.owner || book.project != folder || book.system != system {
+            book.threads.values_mut().for_each(|t| t.session = None);
+            (book.owner, book.project, book.system) = (setup.owner, folder, system);
         }
         let model = Arc::new(Shared { model: setup.model.clone(), free: Semaphore::new(AT_ONCE) });
         Ok(Rooms { model, desk, store, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
-    /// Whether the bot made this thread, and so answers in it.
-    pub fn knows(&self, thread: u64) -> bool {
-        lock(&self.book).threads.contains_key(&thread)
+    /// Whether the bot made this thread in one of these channels, and so answers in it.
+    pub fn knows(&self, thread: u64, channels: &HashSet<u64>) -> bool {
+        lock(&self.book).threads.get(&thread).is_some_and(|t| channels.contains(&t.channel))
     }
 
-    /// Keeps a thread, and its session once there is one.
-    pub fn keep(&self, thread: u64, session: Option<String>) -> io::Result<()> {
+    /// Keeps a new thread of this channel.
+    pub fn keep(&self, thread: u64, channel: u64) -> io::Result<()> {
+        self.change(thread, |t| t.channel = channel)
+    }
+
+    fn change(&self, thread: u64, change: impl FnOnce(&mut Thread)) -> io::Result<()> {
         let mut book = lock(&self.book);
-        book.threads.insert(thread, session);
+        change(book.threads.entry(thread).or_default());
         let (path, new) = (book_in(&self.setup.data), self.setup.data.join("threads.new"));
         std::fs::write(&new, serde_json::to_vec(&*book)?)?;
         std::fs::rename(new, path)
@@ -280,7 +302,10 @@ impl Rooms {
         c.skills.clear();
         // What was said in one thread stays there.
         c.off = vec![Feature::Memory, Feature::History, Feature::Tasks, Feature::Agents, Feature::Workflows, Feature::Worktrees];
-        c.options.system = format!("{SYSTEM}\n\n{}", self.setup.about.trim());
+        // It only starts anew when the owner writes, so the same reaction to a few guests would end a turn. The limits for
+        // steps and posts hold for each message.
+        c.off.push(Feature::LoopGuard);
+        c.options.system = system(&self.setup.about);
         c.options.max_steps = STEPS;
         c.options.events = Some(Listener::new(move |e| {
             if let Event::NotSaved { why } = e {
@@ -294,14 +319,14 @@ impl Rooms {
     async fn start(&self, thread: u64) -> Result<Live, String> {
         let scene: media::Shared = Arc::new(Mutex::new(Scene::default()));
         let tools = media::tools(thread, &scene, self.desk.channel(), self.setup.media.as_deref());
-        let door = Arc::new(Door { others: OnceLock::new(), tools: Mutex::new(tools) });
+        let door = Arc::new(Door { others: OnceLock::new(), tools: Mutex::new(tools), scene: scene.clone() });
         let mut config = self.config(thread)?;
-        config.resume = lock(&self.book).threads.get(&thread).cloned().flatten();
+        config.resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
         config.plugins.push(door.clone());
         let is_new = config.resume.is_none();
         let agent = session::start(config).await.map_err(|e| e.to_string())?;
         if is_new {
-            self.keep(thread, Some(agent.address().session().into())).map_err(|e| e.to_string())?;
+            self.change(thread, |t| t.session = Some(agent.address().session().into())).map_err(|e| e.to_string())?;
         }
         let others = door.others.get().cloned().ok_or("The session has no way in for others.")?;
         Ok(Live { agent, others, scene })
@@ -325,7 +350,10 @@ impl Rooms {
             }
         }
         let Some(Live { agent, others, scene }) = live.as_mut() else { return String::new() };
-        let came = lock(scene).turn(said.message, said.extras, said.media);
+        let media = said.media.await;
+        let came = lock(scene).turn(said.message, said.extras, media);
+        self.desk.turn(thread);
+        let before = agent.messages().len();
         let ended = if said.by == self.setup.owner {
             // The names of files are not what the owner said.
             if !came.is_empty() {
@@ -343,8 +371,15 @@ impl Rooms {
         };
         *lock(&room.used) = Instant::now();
         match ended {
-            Ok(Ended::Answer(text)) if text.trim().is_empty() && lock(scene).acted() => String::new(),
-            Ok(Ended::Answer(text)) if text.trim().is_empty() => "I have nothing to say to that.".into(),
+            Ok(Ended::Answer(text)) if text.trim().is_empty() => {
+                // It may have said it before, next to a call.
+                let new = agent.messages().get(before..).unwrap_or_default();
+                let texts = new.iter().filter_map(|m| if let Message::Assistant(r) = m { Some(r.text.trim()) } else { None });
+                match texts.filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n") {
+                    none if none.is_empty() && !lock(scene).acted() => "I have nothing to say to that.".into(),
+                    said => said,
+                }
+            }
             Ok(Ended::Answer(text)) => text,
             Ok(Ended::Refused(_)) => "The model declined to answer that.".into(),
             Ok(Ended::CutOff) => "My answer got too long. Ask for less at a time.".into(),

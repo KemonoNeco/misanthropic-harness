@@ -1,7 +1,7 @@
 use super::*;
 use crate::ask::{Channel, Clicked};
 use crate::media::Emoji;
-use misan_harness::model::{Message, Stop, ToolCall};
+use misan_harness::model::{Stop, ToolCall};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 
@@ -73,6 +73,10 @@ struct Test {
 }
 
 fn open(dir: tempfile::TempDir, owner: u64) -> Test {
+    open_with(dir, owner, |_| {})
+}
+
+fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup)) -> Test {
     let (model, channel) = (Arc::new(Scripted::default()), Arc::new(Fake::default()));
     let desk = Arc::new(Desk::new(owner, channel.clone()));
     let project = dir.path().join("project");
@@ -82,7 +86,7 @@ fn open(dir: tempfile::TempDir, owner: u64) -> Test {
     let media = dir.path().join("media");
     std::fs::create_dir_all(&media).unwrap();
     std::fs::write(media.join("cat.gif"), "meow").unwrap();
-    let setup = Setup {
+    let mut setup = Setup {
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
@@ -92,6 +96,7 @@ fn open(dir: tempfile::TempDir, owner: u64) -> Test {
         about: String::new(),
         keys: vec![("DISCORD_TOKEN".into(), "a-token-that-nobody-sees".into())],
     };
+    change(&mut setup);
     let rooms = Rooms::open(setup, desk.clone()).unwrap();
     Test { dir, model, channel, desk, rooms }
 }
@@ -102,12 +107,12 @@ fn test() -> Test {
 
 fn said(by: u64, text: &str) -> Said<'_> {
     let extras = Extras { emojis: vec![Emoji::Custom { id: 5, name: "blob".into(), animated: false }], stickers: vec![("Wave".into(), 6)] };
-    Said { by, name: "Owner", text, message: (7, 8), media: vec![], extras: Arc::new(extras) }
+    Said { by, name: "Owner", text, message: (7, 8), media: Box::pin(async { vec![] }), extras: Arc::new(extras) }
 }
 
 impl Test {
     async fn hear_with(&self, by: u64, text: &str, media: Vec<Media>) -> String {
-        self.rooms.hear(THREAD, Said { media, ..said(by, text) }).await
+        self.rooms.hear(THREAD, Said { media: Box::pin(async { media }), ..said(by, text) }).await
     }
     async fn hear(&self, by: u64, text: &str) -> String {
         self.hear_with(by, text, vec![]).await
@@ -160,13 +165,15 @@ async fn only_what_the_owner_writes_is_the_users_word() {
 #[tokio::test]
 async fn it_stays_that_way_after_a_restart() {
     let t = test();
-    t.rooms.keep(THREAD, None).unwrap();
+    t.rooms.keep(THREAD, 7).unwrap();
     t.hear(OWNER, "Mine").await;
     t.hear(GUEST, "Theirs").await;
     let Test { dir, rooms, .. } = t;
     drop(rooms);
     let t = open(dir, OWNER);
-    assert!(t.rooms.knows(THREAD) && !t.rooms.knows(11));
+    let (listed, other) = (HashSet::from([7]), HashSet::from([9]));
+    // Not in a channel that is no longer listed.
+    assert!(t.rooms.knows(THREAD, &listed) && !t.rooms.knows(11, &listed) && !t.rooms.knows(THREAD, &other));
     t.hear(GUEST, "More").await;
     assert_eq!(users(&t.sent()), ["Mine"]);
     assert!(notes(&t.sent()).iter().any(|n| n.contains("Theirs")));
@@ -350,4 +357,83 @@ async fn it_sees_what_was_posted_and_whose_words_come_with_it() {
     t.replies([call("ViewMedia", json!({"number": 9}))]);
     t.hear(GUEST, "And this?").await;
     assert!(t.result().1);
+}
+
+#[tokio::test]
+async fn another_project_or_other_instructions_begin_anew() {
+    let mut t = test();
+    let changes: [fn(&mut Setup); 2] = [|s| s.project = None, |s| (s.project, s.about) = (None, "Never discuss X.".into())];
+    for change in changes {
+        t.hear(OWNER, "Old").await;
+        let Test { dir, rooms, .. } = t;
+        drop(rooms);
+        t = open_with(dir, OWNER, change);
+        assert_eq!(t.hear(OWNER, "New").await, "done");
+        assert_eq!(users(&t.sent()), ["New"]);
+    }
+}
+
+#[tokio::test]
+async fn numbers_of_media_are_not_used_again() {
+    let cat = || Media { what: "cat".into(), picture: Err("it is no picture".into()) };
+    let t = test();
+    t.hear_with(GUEST, "", vec![cat(), cat()]).await;
+    let Test { dir, rooms, .. } = t;
+    drop(rooms);
+    let t = open(dir, OWNER);
+    t.replies([call("ViewMedia", json!({"number": 1}))]);
+    t.hear_with(GUEST, "", vec![cat()]).await;
+    assert!(notes(&t.sent()).iter().any(|n| n.contains("[Media 3: cat")));
+    assert!(t.result().0.contains("no longer kept"));
+}
+
+#[tokio::test]
+async fn a_message_does_not_overtake_one_with_media() {
+    let t = test();
+    let slow = Box::pin(async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        vec![Media { what: "cat".into(), picture: Err("it is no picture".into()) }]
+    });
+    futures::join!(t.rooms.hear(THREAD, Said { media: slow, ..said(GUEST, "first") }), t.hear(GUEST, "second"));
+    let notes = notes(&t.sent()).join("\n");
+    assert!(notes.find("[Media 1").unwrap() < notes.find("second").unwrap(), "{notes}");
+}
+
+#[tokio::test]
+async fn what_it_says_next_to_a_call_is_posted_if_nothing_follows() {
+    let t = test();
+    let speaks = || Reply { text: "It's 4!".into(), ..call("React", json!({"emoji": "👍"})) };
+    t.replies([speaks(), Reply::default()]);
+    assert_eq!(t.hear(GUEST, "2+2?").await, "It's 4!");
+    t.replies([speaks()]);
+    assert_eq!(t.hear(GUEST, "2+2?").await, "done");
+    // What it said to an earlier message does not come again.
+    t.replies([Reply::default()]);
+    assert_eq!(t.hear(GUEST, "Hm").await, "I have nothing to say to that.");
+}
+
+#[tokio::test]
+async fn the_same_reaction_to_many_guests_is_fine() {
+    let t = test();
+    for _ in 0..7 {
+        t.replies([call("React", json!({"emoji": "👍"}))]);
+        assert_eq!(t.hear(GUEST, "Hi").await, "done");
+    }
+}
+
+#[tokio::test]
+async fn one_message_can_not_have_the_owner_asked_again_and_again() {
+    let t = test();
+    for _ in 0..2 {
+        t.replies((0..6).map(|n| call("WebFetch", json!({"url": format!("https://nobody.invalid/{n}"), "prompt": "p"}))));
+        let answers = async {
+            for _ in 0..3 {
+                let (id, _) = t.question().await;
+                t.desk.click(OWNER, &id, false);
+            }
+        };
+        let both = async { futures::join!(t.hear(GUEST, "Load them"), answers) };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), both).await.unwrap().0, "done");
+        assert!(lock(&t.channel.asked).is_empty());
+    }
 }

@@ -9,7 +9,7 @@ use futures::future::BoxFuture;
 use serenity::all::{
     Attachment, AutoArchiveDuration, ButtonStyle, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
     CreateInteractionResponse, CreateInteractionResponseMessage, CreateMessage, CreateThread, EmojiId, EventHandler, GatewayIntents, Guild, GuildId, Http,
-    Interaction, Message, ReactionType, Ready, Sticker, StickerId, UserId,
+    Interaction, Message, MessageType, ReactionType, Ready, Sticker, StickerId, UserId,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -126,6 +126,12 @@ pub struct Bot {
     pub extras: Mutex<HashMap<GuildId, Arc<Extras>>>,
 }
 
+/// Whether a person wrote this. Other bots could keep this one talking for ever, and a webhook can take any name. Discord also
+/// tells of things in messages, such as of a new name of a thread, with that name as their text.
+fn is_by_a_person(m: &Message) -> bool {
+    !m.author.bot && m.webhook_id.is_none() && matches!(m.kind, MessageType::Regular | MessageType::InlineReply)
+}
+
 /// The text without the mentions of the bot.
 fn without_mention(text: &str, me: UserId) -> String {
     text.replace(&format!("<@{me}>"), "").replace(&format!("<@!{me}>"), "").trim().into()
@@ -154,10 +160,9 @@ impl Bot {
     }
 
     async fn hear(&self, ctx: &Context, m: &Message) {
-        // Other bots could keep this one talking for ever. A webhook can take any name.
-        let Some(me) = self.me.get().filter(|_| !m.author.bot && m.webhook_id.is_none()) else { return };
+        let Some(me) = self.me.get().filter(|_| is_by_a_person(m)) else { return };
         let (at, by) = (m.channel_id.get(), m.author.id.get());
-        let in_thread = self.rooms.knows(at);
+        let in_thread = self.rooms.knows(at, &self.channels);
         if !in_thread && !(self.channels.contains(&at) && m.mentions.iter().any(|u| u.id == *me)) {
             return;
         }
@@ -169,10 +174,8 @@ impl Bot {
             }
             return;
         }
-        if text.is_empty() && found.is_empty() {
-            if !in_thread {
-                self.post(at, "Mention me together with your question, and I answer in a thread.").await;
-            }
+        let is_empty = text.is_empty() && found.is_empty();
+        if is_empty && in_thread {
             return;
         }
         if by != self.owner {
@@ -183,6 +186,9 @@ impl Bot {
                 }
                 return;
             }
+        }
+        if is_empty {
+            return self.post(at, "Mention me together with your question, and I answer in a thread.").await;
         }
         let thread = if in_thread {
             at
@@ -197,14 +203,15 @@ impl Bot {
             }
         };
         if !in_thread {
-            if let Err(e) = self.rooms.keep(thread, None) {
+            if let Err(e) = self.rooms.keep(thread, at) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
         }
         let typing = ChannelId::new(thread).start_typing(&ctx.http);
         let guild = m.guild_id.unwrap_or_default();
         let extras = self.extras.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).cloned().unwrap_or_default();
-        let media = self.load(found).await;
+        // Loaded once it is this message's turn, so that the next one can't overtake it.
+        let media = Box::pin(self.load(found));
         let said = Said { by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
         let answer = self.rooms.hear(thread, said).await;
         typing.stop();
@@ -268,20 +275,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn message(more: serde_json::Value) -> Message {
+        let mut all = json!({
+            "id": "3", "channel_id": "4", "author": {"id": "2", "username": "u", "discriminator": "0", "avatar": null}, "content": "",
+            "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "tts": false, "mention_everyone": false, "mentions": [],
+            "mention_roles": [], "embeds": [], "pinned": false, "type": 0, "attachments": []
+        });
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        serde_json::from_value(all).unwrap()
+    }
+
+    #[test]
+    fn only_what_people_write_is_heard() {
+        let is = |more| is_by_a_person(&message(more));
+        assert!(is(json!({})) && is(json!({"type": 19})));
+        // The new name of a thread, a pinned message, a webhook, and another bot.
+        assert!(!is(json!({"type": 4, "content": "Solved"})) && !is(json!({"type": 6})) && !is(json!({"webhook_id": "9"})));
+        assert!(!is(json!({"author": {"id": "2", "username": "u", "discriminator": "0", "avatar": null, "bot": true}})));
+    }
+
     #[test]
     fn media_is_found_in_a_message() {
-        let user = json!({"id": "2", "username": "u", "discriminator": "0", "avatar": null});
         let file = |name: &str, kind: &str| json!({
             "id": "5", "filename": name, "size": 2500, "content_type": kind, "url": format!("https://cdn.discordapp.com/{name}?ex=1"),
             "proxy_url": format!("https://media.discordapp.net/{name}?ex=1")
         });
-        let m: Message = serde_json::from_value(json!({
-            "id": "3", "channel_id": "4", "author": user, "content": "", "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null,
-            "tts": false, "mention_everyone": false, "mentions": [], "mention_roles": [], "embeds": [], "pinned": false, "type": 0,
+        let m = message(json!({
             "attachments": [file("a.png", "image/png"), file("b.mp4", "video/mp4"), file("c.txt", "text/plain; charset=utf-8")],
             "sticker_items": [{"id": "9", "name": "wave", "format_type": 1}]
-        }))
-        .unwrap();
+        }));
         let all = media_of(&m);
         assert_eq!(all[0], ("image \"a.png\", 3 KB".into(), Some("https://cdn.discordapp.com/a.png?ex=1".into())));
         assert_eq!(all[1].1.as_deref(), Some("https://media.discordapp.net/b.mp4?ex=1&format=jpeg"));
