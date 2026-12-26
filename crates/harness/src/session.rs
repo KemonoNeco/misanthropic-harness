@@ -492,6 +492,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     if let Some(limits) = c.loops.filter(|_| !off.contains(&Feature::LoopGuard)) {
         plugins.base_hooks(loops::NAME, LoopGuard::new(limits));
     }
+    let has_plugins = !c.plugins.is_empty();
     c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
     if let Some(m) = &memory {
         m.knows(std::mem::take(&mut plugins.kinds));
@@ -669,7 +670,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone() }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone(), said: false }),
                 None => agent,
             }
         }
@@ -807,5 +808,5 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         all.extend(place.map(|p| ("worktree".into(), json(&p))));
         all
     };
-    Ok(agent.kept_by(Keep { saver, more: Arc::new(more) }))
+    Ok(agent.kept_by(Keep { saver, more: Arc::new(more), said: has_plugins }))
 }

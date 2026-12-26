@@ -2,6 +2,7 @@
 
 use futures::future::BoxFuture;
 use misan_assistant::{Assistant, Choices, Part};
+use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
 use misan_harness::session;
 use misan_plugin_growth::Reviews;
@@ -272,6 +273,57 @@ async fn scripts_run_in_a_fence_and_what_they_did_can_be_taken_back() {
     let step = undo.store().steps().unwrap().remove(0);
     assert_eq!(undo.store().back(step.id, None, false).unwrap().done.len(), 2);
     assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap(), "a");
+}
+
+/// Agrees to the second question alone.
+#[derive(Default)]
+struct Second(Mutex<Vec<String>>);
+
+impl Approver for Second {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        let mut asked = self.0.lock().unwrap();
+        asked.push(q.to_string());
+        let answer = if asked.len() == 2 { Answer::Yes } else { Answer::No };
+        Box::pin(async { answer })
+    }
+}
+
+/// G8. The fence can't start, since its folder can't be made. What it says then is the same for every reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_a_fence_commands_ask_as_before_and_the_user_is_told_why() {
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(home.path().join("fence"), "in the way").unwrap();
+    let run = |name: &str| calls(&[("Bash", json!({"command": format!("echo x > {name}")}))]);
+    // The last call comes first.
+    let script = calls(&[("Script", json!({"language": "powershell", "folder": ".", "script": "Set-Content script.txt x"}))]);
+    let model = Arc::new(Calls(Mutex::new(vec![script, run("yes.txt"), run("no.txt")]), Mutex::default()));
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(home.path(), c, None, model.clone(), Some(project.path()), Reviews::default()).unwrap();
+    let why = a.no_fence().unwrap();
+    assert!(!why.is_empty() && !why.contains("switched off"), "{why}");
+    let user = Arc::new(Second::default());
+    let mut c = a.conversation(None).unwrap();
+    c.approver = user.clone();
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    let asked = user.0.lock().unwrap().clone();
+    assert!(asked.len() == 2 && asked[0].contains("no.txt") && asked[1].contains("yes.txt"), "{asked:?}");
+    assert!(!project.path().join("no.txt").exists() && project.path().join("yes.txt").exists());
+    // The tool that promises a fence is not there.
+    let last = model.1.lock().unwrap().last().unwrap().clone();
+    assert!(last.contains("There is no tool") && !project.path().join("script.txt").exists(), "{last}");
+    drop(agent);
+
+    // The program says so before the window opens, which it can't do here without a terminal.
+    let program = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant"))
+        .args(["--model", "m", "--url", "http://127.0.0.1:1/v1", "--off", "reviews", "--home"])
+        .arg(home.path())
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&program.stdout);
+    assert!(!program.status.success() && said.contains("Scripts can't run in a fence here, so commands ask as they always do: "), "{said}");
+    assert!(said.contains(&why), "{said}");
 }
 
 /// The model here sends each message on to the one elsewhere. That one keeps what it was sent.

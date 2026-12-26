@@ -380,6 +380,8 @@ pub(crate) type Renew = dyn Fn() -> String + Send + Sync;
 pub(crate) struct Keep {
     pub saver: Arc<Saver>,
     pub more: Arc<More>,
+    /// Whether to save what the user said without a message. Only plugins ask for that, so without any it is left out.
+    pub said: bool,
 }
 
 /// What an agent needs to go on after its program ended, besides its messages, the user's words and the facts.
@@ -638,7 +640,7 @@ impl Agent {
         if self.name.is_none() {
             // What the user said in between, such as why they declined a call, is in no message.
             let said = self.guard.shared().take_said();
-            if self.keep.is_some() {
+            if self.keep.as_ref().is_some_and(|k| k.said) {
                 self.unsaved.extend(said.iter().map(|t| Line::said(t)));
             }
             self.guard.shared().tell(&m);

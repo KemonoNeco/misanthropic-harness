@@ -1,11 +1,12 @@
 //! A small plugin to copy when starting a new one. It adds one of each: a tool, a rule and an instruction. The module
 //! [`motto`] shows what a plugin can keep for later sessions, [`diary`] what it can keep for one agent, [`look_back`] how a
-//! program goes over a saved session, [`sketches`] how to give agents a folder besides the project, and [`short`] how a plugin has
-//! the conversation summed up early.
+//! program goes over a saved session, [`sketches`] how to give agents a folder besides the project, [`short`] how a plugin has
+//! the conversation summed up early, and [`second`] how two reviewers decide together and what the record says about them.
 
 pub mod diary;
 pub mod look_back;
 pub mod motto;
+pub mod second;
 pub mod sketches;
 pub mod short;
 
