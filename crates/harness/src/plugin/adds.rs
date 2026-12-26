@@ -1,6 +1,7 @@
 //! What a plugin can put into the prompt, the list of skills and the memory, and how it speaks to the program.
 
 use crate::agent::{Event, Listener};
+use crate::memory::Memory;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -110,6 +111,28 @@ impl MemoryKind {
     pub fn shown(mut self, by: impl Fn(&BTreeMap<String, String>) -> Result<Shown, String> + Send + Sync + 'static) -> MemoryKind {
         self.shown = Arc::new(by);
         self
+    }
+}
+
+/// One memory, as its file is now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Remembered {
+    pub name: String,
+    pub about: String,
+    pub fields: BTreeMap<String, String>,
+    /// No two memories have the same.
+    pub file: PathBuf,
+}
+
+/// Reads memories for a plugin.
+#[derive(Clone)]
+pub struct Memories(pub(crate) Option<Arc<Memory>>);
+
+impl Memories {
+    /// Those of this kind for the project and for all projects, the newest first. The fields of a kind that a plugin adds are known once all
+    /// plugins are registered, so ask from a hook or a tool.
+    pub fn of_kind(&self, kind: &str) -> Vec<Remembered> {
+        self.0.iter().flat_map(|m| m.of_kind(kind)).collect()
     }
 }
 

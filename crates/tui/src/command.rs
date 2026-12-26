@@ -1,12 +1,21 @@
 //! The commands that the user can type after a `/`.
 
+/// A command. A program can add some of its own, see [`Program::commands`](crate::Program::commands).
+#[derive(Clone, Copy)]
 pub struct Command {
     pub name: &'static str,
     /// What can follow it, for the help. Empty if nothing can.
     pub takes: &'static str,
     pub about: &'static str,
     /// What has to be there for it.
-    pub needs: Needs,
+    pub(crate) needs: Needs,
+}
+
+impl Command {
+    /// One of a program, with a name of small letters and hyphens. The window's own count before one of the same name.
+    pub const fn new(name: &'static str, takes: &'static str, about: &'static str) -> Command {
+        command(name, takes, about, Needs::Program)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -51,13 +60,14 @@ pub enum Typed<'a> {
     Message,
 }
 
-pub fn read(text: &str) -> Typed<'_> {
+/// `more` are those of the program.
+pub fn read<'a>(text: &'a str, more: &'static [Command]) -> Typed<'a> {
     let Some(text) = text.trim().strip_prefix('/') else { return Typed::Message };
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
     let name = ALSO.iter().find(|(also, _)| *also == word).map_or(word, |(_, name)| name);
-    match ALL.iter().find(|c| c.name == name) {
+    match ALL.iter().chain(more).find(|c| c.name == name) {
         Some(c) => Typed::Known(c, rest.trim()),
-        None if rest.is_empty() && !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase()) => Typed::Unknown(word),
+        None if rest.is_empty() && !word.is_empty() && word.chars().all(|c| c.is_ascii_lowercase() || c == '-') => Typed::Unknown(word),
         None => Typed::Message,
     }
 }
@@ -68,13 +78,13 @@ mod tests {
 
     #[test]
     fn only_commands_are_taken_for_commands() {
-        let known = |t| if let Typed::Known(c, rest) = read(t) { Some((c.name, rest.to_string())) } else { None };
+        let known = |t| if let Typed::Known(c, rest) = read(t, &[]) { Some((c.name, rest.to_string())) } else { None };
         assert_eq!(known("/model  qwen3:8b "), Some(("model", "qwen3:8b".into())));
         assert_eq!(known("/compact the plan\nand names"), Some(("compact", "the plan\nand names".into())));
         assert_eq!(known("/new"), Some(("clear", "".into())));
-        assert!(matches!(read("/clera"), Typed::Unknown("clera")));
+        assert!(matches!(read("/clera", &[]), Typed::Unknown("clera")));
         for message in ["/", "/usr/bin is full", "/tmp has files", "/etc/hosts", "what does /clear do?"] {
-            assert!(matches!(read(message), Typed::Message), "{message}");
+            assert!(matches!(read(message, &[]), Typed::Message), "{message}");
         }
     }
 }

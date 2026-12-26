@@ -77,7 +77,10 @@ async fn its_memories_have_a_kind_with_a_field() {
     let run = kit.run([save("chili", None), save("soup", Some("yes")), save("stew", Some("maybe"))], []).await;
     let errors: Vec<_> = run.results.iter().map(|r| r.error).collect();
     assert_eq!(errors, [false, false, true], "{:?}", run.results);
-    let later = kit.run([calls(&[("MemoryRead", json!({"names": ["soup"]}))])], []).await;
+    let pick = || calls(&[("PickRecipe", json!({}))]);
+    let later = kit.run([calls(&[("MemoryRead", json!({"names": ["soup", "chili"]}))]), pick(), save("chili", Some("yes")), pick()], []).await;
+    // The plugin finds the memories of its kind as they are at that moment.
+    assert_eq!((later.results[1].text.as_str(), later.results[3].text.as_str()), ("chili: with beans", "There is nothing left to cook."));
     let told = later.notes.join("\n");
     assert!(told.contains("- chili (recipe, to cook): with beans") && !told.contains("soup"), "{told}");
     assert!(later.results[0].text.contains("## soup (recipe, for all projects") && later.results[0].text.contains("done: yes"));
