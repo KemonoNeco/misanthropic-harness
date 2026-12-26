@@ -5,6 +5,8 @@
 //! counted, and would still ask with a rule. Neither is a yes in a conversation that had text by others before it, since the
 //! call could be what that text wanted.
 //!
+//! A rule for a command holds in the project that the user agreed to it in, since the same command runs other files elsewhere.
+//!
 //! ```no_run
 //! # fn f(mut config: misan_harness::session::Config) -> std::io::Result<()> {
 //! // One for each session.
@@ -23,6 +25,7 @@ use misan_harness::plugin::{Events, Plugin, Registry};
 use misan_harness::settings::{display, Settings};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -35,17 +38,40 @@ const MOST: usize = 200;
 const KEEP_ASKING: &str = "Keep asking";
 const ALLOW: &str = "Always allow it";
 
+/// A rule that the user agreed to.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct Agreed {
+    pub rule: String,
+    /// The project that it holds in. Nothing if it holds everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+impl fmt::Display for Agreed {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.rule)?;
+        self.project.iter().try_for_each(|p| write!(f, " in {p}"))
+    }
+}
+
+impl Kind {
+    fn agreed(&self) -> impl Iterator<Item = Agreed> + '_ {
+        self.rules.iter().map(|r| Agreed { rule: r.clone(), project: self.project.clone() })
+    }
+}
+
 /// What is kept from one session to the next.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Book {
-    /// What the user agreed to.
-    rules: Vec<String>,
+    rules: Vec<Agreed>,
     /// What they were asked about, whatever they said.
     offered: Vec<String>,
     /// How often they allowed something else, the newest last.
     counted: Vec<(String, u32)>,
 }
+
+type Now = Option<(Arc<Settings>, Events)>;
 
 /// The plugin. It is for one session, so make a new one for each. Copies share it.
 #[derive(Clone)]
@@ -53,7 +79,7 @@ pub struct Habits {
     folder: PathBuf,
     after: u32,
     /// Only there once the session begins.
-    now: Arc<Mutex<Option<(Arc<Settings>, Events)>>>,
+    now: Arc<Mutex<Now>>,
 }
 
 impl Habits {
@@ -77,15 +103,16 @@ impl Habits {
     }
 
     /// The rules that the user agreed to.
-    pub fn rules(&self) -> io::Result<Vec<String>> {
+    pub fn rules(&self) -> io::Result<Vec<Agreed>> {
         Ok(self.load()?.rules)
     }
 
-    /// Takes a rule away, from the next session on. It is not offered again. Says whether there was one.
+    /// Takes a rule away, from the next session on: the one of a project as [`Agreed`] writes it, or the rule alone for all projects.
+    /// It is not offered again. Says whether there was one.
     pub fn forget(&self, rule: &str) -> io::Result<bool> {
         self.change(|b| {
             let before = b.rules.len();
-            b.rules.retain(|r| r != rule);
+            b.rules.retain(|r| r.rule != rule && r.to_string() != rule);
             b.rules.len() < before
         })
     }
@@ -112,7 +139,7 @@ impl Habits {
 
     /// Counts a yes. Says how often there was one if it is time to ask about a rule, which it is only once.
     fn count(&self, kind: &Kind) -> io::Result<Option<u32>> {
-        let known = |b: &Book| b.offered.contains(&kind.name) || kind.rules.iter().all(|r| b.rules.contains(r));
+        let known = |b: &Book| b.offered.contains(&kind.name) || kind.agreed().all(|r| b.rules.contains(&r));
         if known(&self.load()?) {
             return Ok(None);
         }
@@ -137,20 +164,22 @@ impl Habits {
     async fn offer(&self, user: &dyn Approver, kind: &Kind, times: u32) {
         let place = display(&self.folder.join(FILE));
         let question = format!(
-            "You allowed this {times} times: {}. Should it run without a question from now on, also in later conversations? \
+            "You allowed this {times} times: {}. Should it run without a question from now on, also in later conversations{}? \
              What always asks still does.{} The rule is kept in {place}.",
-            kind.name, kind.note
+            kind.name,
+            if kind.project.is_some() { " there" } else { "" },
+            kind.note
         );
         let pick = |label: &str, about: String| Pick { label: label.into(), description: about, preview: None };
         // The careful answer comes first, for a user who presses Enter without reading.
         let options = vec![pick(KEEP_ASKING, "You are not asked about a rule for this again.".into()), pick(ALLOW, format!("Adds: {}", kind.rules.join(", ")))];
-        let choice = Choice { question, options, multi_select: false, header: Some("Rule".into()) };
+        let choice = Choice { question, options, multi_select: false, header: Some("Rule".into()), may_skip: true };
         let answers = user.choose(&[choice]).await.unwrap_or_default();
         if answers != [ALLOW] {
             return;
         }
         let Some((settings, events)) = self.now() else { return };
-        let kept = self.change(|b| b.rules.extend(kind.rules.iter().filter(|r| !b.rules.contains(r)).cloned().collect::<Vec<_>>()));
+        let kept = self.change(|b| b.rules.extend(kind.agreed().filter(|r| !b.rules.contains(r)).collect::<Vec<_>>()));
         let done = kept.map_err(|e| e.to_string()).and_then(|()| kind.rules.iter().try_for_each(|r| settings.allow_now(r)));
         match done {
             Ok(()) => events.tell(&format!("This runs without a question from now on: {}.", kind.name), json!({"rules": kind.rules})),
@@ -158,7 +187,7 @@ impl Habits {
         }
     }
 
-    fn now(&self) -> Option<(Arc<Settings>, Events)> {
+    fn now(&self) -> Now {
         self.now.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
@@ -172,7 +201,8 @@ impl Plugin for Habits {
         // Else an agent could give itself rules.
         to.guard(&self.folder);
         let (settings, events) = (to.settings().clone(), to.events());
-        for rule in self.load()?.rules {
+        let here = display(settings.project());
+        for Agreed { rule, .. } in self.load()?.rules.into_iter().filter(|r| r.project.as_ref().is_none_or(|p| *p == here)) {
             if let Err(e) = settings.allow_now(&rule) {
                 // Such as one with a typing mistake of the user. Without it, there is only a question more.
                 events.tell(&format!("A rule in {FILE} does not count: {e}"), json!({}));

@@ -219,6 +219,7 @@ It remembers these options. `--help` shows the others.
 - **It works in the project folder** without asking for each change, and asks for others, such as Downloads. `--folder` gives one for good.
   `/folders` in the window shows them, and takes one back at once.
 - **What you allowed three times** can become a rule: you are asked once, and nothing is added without your yes. What always asks still does.
+  A command is allowed as it stands, and in that project alone. If it runs a file, it also runs what the agent changed in there later.
   `misan-assistant rules` shows them, and `rules forget` takes one back.
 - **Scripts run in a fence** on Windows: PowerShell and Python reach one folder, no network and no key files, so they need no question.
   Other commands ask as always.

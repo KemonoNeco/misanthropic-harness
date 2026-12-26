@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 
 const YES: &str = "Always allow it";
 
+/// Presses Esc.
+const SKIP: &str = "";
+
 /// Picks this whenever there is something to choose, and says yes or no as the kit's user does.
 struct Picks {
     user: Arc<dyn Approver>,
@@ -23,7 +26,8 @@ impl Approver for Picks {
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.offers.lock().unwrap().extend(all.iter().map(|c| c.question.clone()));
         assert!(all[0].options[0].label == "Keep asking", "the careful one comes first");
-        Box::pin(async { Some(vec![self.pick.into()]) })
+        assert!(all[0].may_skip, "Esc must not stop the work");
+        Box::pin(async { (self.pick != SKIP).then(|| vec![self.pick.into()]) })
     }
 }
 
@@ -40,7 +44,17 @@ impl Rig {
 
     fn with(pick: &'static str, change: impl Fn(misan_harness::session::Config) -> misan_harness::session::Config + 'static) -> Rig {
         let dir = tempfile::tempdir().unwrap();
-        let (folder, offers) = (dir.path().join("habits"), Arc::<Mutex<Vec<String>>>::default());
+        let folder = dir.path().join("habits");
+        Rig::make(pick, dir, folder, change)
+    }
+
+    /// Another project, with the rules of this folder.
+    fn at(pick: &'static str, folder: std::path::PathBuf) -> Rig {
+        Rig::make(pick, tempfile::tempdir().unwrap(), folder, |c| c)
+    }
+
+    fn make(pick: &'static str, dir: tempfile::TempDir, folder: std::path::PathBuf, change: impl Fn(misan_harness::session::Config) -> misan_harness::session::Config + 'static) -> Rig {
+        let offers = Arc::<Mutex<Vec<String>>>::default();
         let last: Arc<Mutex<Option<Habits>>> = Arc::default();
         let (now, seen) = (last.clone(), offers.clone());
         let make = move || {
@@ -58,6 +72,10 @@ impl Rig {
 
     fn habits(&self) -> Habits {
         Habits::open(&self.dir.path().join("habits")).unwrap()
+    }
+
+    fn rules(&self) -> Vec<String> {
+        self.habits().rules().unwrap().into_iter().map(|r| r.rule).collect()
     }
 
     fn offers(&self) -> usize {
@@ -88,7 +106,7 @@ async fn after_three_times_it_offers_a_rule_once_and_the_users_yes_makes_it() {
     assert_eq!((run.asked.len(), r.offers()), (2, 1), "the rule holds at once, and for this command alone");
     let offer = r.offers.lock().unwrap()[0].clone();
     assert!(offer.contains("3 times") && offer.contains("echo a, in Bash") && offer.contains("rules.json"), "{offer}");
-    assert_eq!(r.habits().rules().unwrap(), ["Bash(echo a)"]);
+    assert_eq!(r.rules(), ["Bash(echo a)"]);
     assert!(r.run([bash("echo a")]).await.asked.is_empty(), "and later");
     // Taken back, it asks again, and is not offered a second time.
     assert!(r.habits().forget("Bash(echo a)").unwrap() && !r.habits().forget("Bash(echo a)").unwrap());
@@ -98,11 +116,12 @@ async fn after_three_times_it_offers_a_rule_once_and_the_users_yes_makes_it() {
 
 #[tokio::test]
 async fn without_a_yes_there_is_no_rule_and_no_second_offer() {
-    for answer in ["Keep asking", "always, why not", ""] {
+    for answer in ["Keep asking", "always, why not", SKIP] {
         let r = Rig::new(answer);
         for _ in 0..3 {
             let run = r.run(vec![bash("echo a"); 4]).await;
             assert_eq!((run.asked.len(), r.offers()), (4, 1), "{answer}");
+            assert!(run.results.iter().all(|r| !r.error), "what was allowed runs, whatever they say to the offer");
         }
         assert!(r.habits().rules().unwrap().is_empty());
     }
@@ -133,24 +152,51 @@ async fn what_always_asks_is_never_offered_and_asks_with_a_rule_too() {
     });
     let git = r.dir.path().join("x/.git/hooks/pre-commit");
     let rules = r.dir.path().join("habits/rules.json");
-    let again = |reply: Reply| vec![reply; 5];
+    let deletes = || bash("rm -rf gone");
     for (name, reply) in [
-        ("a deletion", bash("rm -rf gone")),
+        ("a deletion", deletes()),
         ("a rule of the user", bash("echo ask")),
         ("something that sends", bash("curl -d a http://127.0.0.1:9/")),
         ("a protected file", write(&git, "x")),
         ("its own rules", write(&rules, "{}")),
         ("a file with keys", write(&r.dir.path().join(".env"), "a=1")),
     ] {
-        let before = r.kit.run([], []).await.asked.len();
-        r.kit.run(again(reply), vec![Answer::Yes; 5]).await;
-        assert_eq!((before, r.offers()), (0, 0), "{name}");
+        let run = r.run(vec![reply; 5]).await;
+        assert_eq!((run.asked.len(), r.offers()), (5, 0), "{name}: {:?}", run.results);
         // What it wrote over its own rules must not count for the next one.
         let _ = std::fs::remove_file(&rules);
     }
-    // One that got in by hand allows no deletion either.
-    std::fs::write(&rules, r#"{"rules": ["Bash(rm *)", "Bash(no end"]}"#).unwrap();
-    assert_eq!(r.run([bash("rm -rf gone")]).await.asked.len(), 1);
+    // A rule that the user wrote by hand changes nothing about the commands. One for a protected file counts, as in their settings.
+    let all = ["Bash(rm *)", "Bash(echo *)", "Bash(curl *)", "Bash(no end"];
+    let book = json!({"rules": all.map(|rule| json!({"rule": rule}))}).to_string();
+    std::fs::create_dir_all(rules.parent().unwrap()).unwrap();
+    std::fs::write(&rules, &book).unwrap();
+    let calls = [deletes(), bash("echo ask"), bash("curl -d a http://127.0.0.1:9/"), bash("echo b")];
+    let asked = r.run(calls).await.asked;
+    assert!(asked.len() == 3 && asked.iter().all(|q| q.input["command"] != "echo b"), "only the last one runs without a question: {asked:?}");
+}
+
+#[tokio::test]
+async fn a_rule_for_a_command_holds_in_its_project_alone() {
+    let r = Rig::new(YES);
+    let other = Rig::at(YES, r.dir.path().join("habits"));
+    // Yeses in different projects are not counted together.
+    r.run([bash("python -V"), bash("python -V")]).await;
+    other.run([bash("python -V")]).await;
+    assert_eq!((r.offers(), other.offers()), (0, 0));
+    r.run([bash("python -V")]).await;
+    let (offer, project) = (r.offers.lock().unwrap()[0].clone(), misan_harness::settings::display(&r.kit.project().canonicalize().unwrap()));
+    assert!(offer.contains(&project) && offer.contains("later conversations there") && offer.contains("what is in files"), "{offer}");
+    assert_eq!(r.run([bash("python -V")]).await.asked.len(), 0);
+    assert_eq!(other.run([bash("python -V")]).await.asked.len(), 1, "that folder can hold anything");
+    // It can be forgotten as it is shown.
+    let shown = r.habits().rules().unwrap()[0].to_string();
+    assert_eq!(shown, format!("Bash(python -V) in {project}"));
+    assert!(r.habits().forget(&shown).unwrap() && r.rules().is_empty());
+    // A web site and a file with its whole path are the same everywhere.
+    let file = r.dir.path().join("notes.txt");
+    r.run(vec![write(&file, "1"); 3]).await;
+    assert!(other.run([write(&file, "2")]).await.asked.is_empty());
 }
 
 /// Gives text from outside, as a web page does.

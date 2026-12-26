@@ -427,7 +427,7 @@ fn start() -> Result<(), Failure> {
                 }
             }
             let all = habits.rules()?;
-            println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.join("\n")) });
+            println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")) });
             return Ok(());
         }
         What::Clear(which) => {
