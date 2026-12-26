@@ -338,6 +338,12 @@ impl Proof {
         self.fixed.files.iter().map(|f| bytes(f)).collect()
     }
 
+    /// The folders outside of the proof that the tested agent gets something from: that of the tasks, and those of the files.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        let files = self.fixed.files.iter().filter_map(|f| f.parent()).map(PathBuf::from);
+        files.chain([self.fixed.tasks.clone()]).collect()
+    }
+
     /// Its files, for a program that keeps a journal of them or notes what passed. Fails before [`Proof::start`].
     pub fn versions(&self) -> io::Result<Vec<Versions>> {
         let both = self.kept("old")?.into_iter().zip(self.kept("new")?);

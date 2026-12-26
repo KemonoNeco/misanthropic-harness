@@ -10,6 +10,7 @@ use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{proof_failed, proof_had_failed, proof_passed, Tried};
 use misan_plugin_outcomes::proof::{Commands, Proof};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -41,7 +42,8 @@ pub fn warns(commands: &[String]) -> Option<String> {
 /// If the model can't be reached, the same run comes again.
 ///
 /// With `cleared`, the model is at this service. It then only gets what is in folders that the user cleared for it. The folder of the proof has to
-/// be one of them, and so has all that was read up to now, since a text that was learned can hold something of that.
+/// be one of them, and so have those of its tasks and files. For a text that the assistant learned, all that was read up to now has to, since it can
+/// hold something of that. What the user takes back during a run counts from the next one.
 pub async fn next(
     proof: &Path,
     model: Arc<dyn Model>,
@@ -86,7 +88,15 @@ struct Limits {
 impl Limits {
     fn new(all: &Clearance, service: &str, proof: &Path) -> Result<Limits, String> {
         let said = |e: std::io::Error| e.to_string();
-        if let Some(first) = all.missing(service, proof, true).map_err(said)?.first() {
+        let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
+        let mut needed: BTreeSet<_> = Proof::open(proof).map_err(said)?.sources().iter().map(|f| real(f)).collect();
+        needed.insert(real(proof));
+        let before = needed.len();
+        needed.retain(|f| !all.is_own(f));
+        if needed.len() < before {
+            needed.extend(all.read().map_err(said)?);
+        }
+        if let Some(first) = all.not_cleared(service, &needed).map_err(said)?.first() {
             let first = display(first);
             return Err(format!("{service} may not see what is in {first}, which this proof needs. Allow it with: misan-assistant clear {service} \"{first}\""));
         }

@@ -177,6 +177,11 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
 }
 
+/// A command that shows a file in a way that the Read tool does not.
+fn lowers(file: &Path) -> String {
+    format!("cat '{}' | tr Q q", file.display().to_string().replace('\\', "/"))
+}
+
 /// Reads a file, then runs a command that reads it, and says what it got.
 struct Curious(std::path::PathBuf, Mutex<Vec<String>>);
 
@@ -186,7 +191,7 @@ impl Model for Curious {
     }
     fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         self.1.lock().unwrap().push(format!("{} {:?}", r.system, r.messages));
-        let command = format!("cat '{}'", self.0.display().to_string().replace('\\', "/"));
+        let command = lowers(&self.0);
         let reply = match r.messages.len() {
             1 => calls(&[("Read", json!({"file_path": self.0})), ("Bash", json!({"command": command, "description": "d"}))]),
             _ => says("I did it"),
@@ -210,42 +215,61 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
         file(&format!("tasks/{t}/task.md"), "Do it.");
         file(&format!("rules/{t}.md"), "x");
     }
-    file("SKILL.md", "OLD WAY");
+    file("skill/SKILL.md", "OLD WAY");
     file("private/a.txt", "QUARTZ");
     std::fs::create_dir_all(at("elsewhere")).unwrap();
-    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("SKILL.md")], ["three".to_string()]);
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("skill/SKILL.md")], ["three".to_string()]);
     let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 2 };
     let proof = Proof::fix(&at("p"), &t).unwrap();
-    file("SKILL.md", "NEW WAY");
+    file("skill/SKILL.md", "NEW WAY");
     proof.start().unwrap();
     let book = Clearance::open(&at("home/clearance"), &[at("home")]).unwrap();
-    let model = Arc::new(Curious(at("private/a.txt").canonicalize().unwrap(), Mutex::default()));
+    let model = Arc::new(Curious(at("private/a.txt"), Mutex::default()));
     // The user named the command, which is no yes to the folder.
-    let command = format!("cat '{}'", model.0.display().to_string().replace('\\', "/"));
-    let next = async |cleared| misan_assistant::trial::next(&at("p"), model.clone(), None, vec![command.clone()], cleared).await;
+    let next = async |cleared| misan_assistant::trial::next(&at("p"), model.clone(), None, vec![lowers(&model.0)], cleared).await;
     let sent = || std::mem::take(&mut *model.1.lock().unwrap()).concat();
 
-    let why = next(Some((&book, "S"))).await.unwrap_err();
-    assert!(why.contains("misan-assistant clear S") && sent().is_empty(), "{why}");
-    book.allow("S", &at("p")).unwrap();
+    // The proof, its tasks and the file that is tried lie in three folders.
+    for folder in ["p", "skill", "tasks"] {
+        let why = next(Some((&book, "S"))).await.unwrap_err();
+        assert!(why.contains("misan-assistant clear S") && why.contains(&format!("{folder}\"")) && sent().is_empty(), "{folder}: {why}");
+        book.allow("S", &at(folder)).unwrap();
+    }
     let before = (book.cleared().unwrap(), book.read().unwrap());
     let run = next(Some((&book, "S"))).await.unwrap().unwrap();
     let all = sent();
-    assert!(run.said == "I did it" && all.contains(" WAY") && !all.contains("QUARTZ"), "{all}");
+    assert!(run.said == "I did it" && all.contains(" WAY") && !all.contains("UARTZ"), "{all}");
     // The run leaves nothing in the list of the conversations.
     assert_eq!((book.cleared().unwrap(), book.read().unwrap()), before);
     assert!(std::fs::read_dir(book.folder()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("proof")));
     // Once the folder is cleared, it gets that. A model here gets it at once.
     book.allow("S", &at("private")).unwrap();
+    for cleared in [Some((&book, "S")), None] {
+        next(cleared).await.unwrap().unwrap();
+        let all = sent();
+        assert!(all.contains("QUARTZ") && all.contains("qUARTZ"), "by the tool and by the command: {all}");
+    }
+    // A text that the assistant learned can come from any folder that a conversation read, so all of those have to be cleared for it.
+    file("home/agents/a/SKILL.md", "OLD WAY");
+    let own = [at("home/agents/a/SKILL.md")];
+    let proof = Proof::fix(&at("p/2"), &Try { files: &own, ..t }).unwrap();
+    file("home/agents/a/SKILL.md", "NEW WAY");
+    proof.start().unwrap();
+    let settings = misan_harness::settings::Settings::new(&at("elsewhere")).unwrap();
+    let c = misan_harness::session::Config::new(model.clone(), settings, Arc::new(misan_plugin_outcomes::proof::Commands(vec![])));
+    drop(session::start(book.session(true).guards(c, |_| None)).await.unwrap());
     next(Some((&book, "S"))).await.unwrap().unwrap();
-    assert!(sent().contains("QUARTZ"));
-    next(None).await.unwrap().unwrap();
-    assert!(sent().contains("QUARTZ"));
-    // What was learned can come from a folder that some conversation read, so that has to be cleared too.
-    let c = book.session(true).guards(misan_harness::session::Config::new(model.clone(), misan_harness::settings::Settings::new(&at("elsewhere")).unwrap(), Arc::new(misan_plugin_outcomes::proof::Commands(vec![]))), |_| None);
-    drop(session::start(c).await.unwrap());
-    let why = next(Some((&book, "S"))).await.unwrap_err();
+    assert!(!sent().is_empty(), "the other proof has nothing that was learned");
+    std::fs::remove_dir(at("elsewhere")).unwrap();
+    let learned = async || misan_assistant::trial::next(&at("p/2"), model.clone(), None, vec![], Some((&book, "S"))).await;
+    let why = learned().await.unwrap_err();
     assert!(why.contains("elsewhere") && sent().is_empty(), "{why}");
+    // What the message says to do also works for a folder that is gone by now, but not for one that never was.
+    let named = why.rsplit('"').nth(1).unwrap();
+    book.allow("S", Path::new(named)).unwrap();
+    assert!(book.allow("S", &at("never")).is_err());
+    learned().await.unwrap().unwrap();
+    assert!(sent().contains(" WAY"));
 }
 
 /// F10. The program itself. Its model can't be reached, so nothing runs.
