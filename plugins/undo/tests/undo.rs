@@ -363,3 +363,95 @@ async fn a_session_apart_knows_only_its_own_steps() {
     let own = Kit::new(move || Arc::new(undo.clone().apart())).run(ask(), []).await;
     assert!(own.results[0].text.contains("Nothing to put back") && own.results[1].text.contains("There is no step"), "{:?}", own.results[1].text);
 }
+
+/// Git in a folder. What it says, or nothing if it failed.
+fn git(folder: &Path, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new("git").args(args).current_dir(folder).env("GIT_CEILING_DIRECTORIES", folder.parent()?).output().unwrap();
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().into())
+}
+
+fn write(file: PathBuf, text: &str) -> misan_harness::model::Reply {
+    calls(&[("Write", json!({"file_path": file, "content": text}))])
+}
+
+fn bash(command: String) -> misan_harness::model::Reply {
+    calls(&[("Bash", json!({"command": command}))])
+}
+
+/// A kit with Git for new folders, where `own` is a place of the agent.
+fn with_git(kept: &Path, own: Vec<PathBuf>, granted: Vec<PathBuf>) -> Kit {
+    let undo = Undo::new(kept).unwrap().with_git(own);
+    Kit::with(move || Arc::new(undo.clone()), move |c| {
+        granted.iter().for_each(|g| c.settings.folders().add(g.canonicalize().unwrap()));
+        c
+    })
+}
+
+#[tokio::test]
+async fn a_folder_that_the_agent_makes_gets_git_and_changes_there_can_be_undone() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let kit = with_git(kept.path(), vec![], vec![]);
+    let new = dir.path().join("new");
+    let run = kit.run([write(new.join("src/a.txt"), "one\r\n"), write(new.join("b.txt"), "two")], vec![Answer::Yes; 2]).await;
+    let told = run.notes.iter().filter(|n| n.contains("got Git with a first commit")).count();
+    assert_eq!(told, 1, "{:?}", run.notes);
+    assert_eq!(git(&new, &["log", "--format=%an"]).as_deref(), Some("misanthropic"));
+    assert_eq!(git(&new, &["ls-files"]).as_deref(), Some("src/a.txt"));
+    // Whatever changes it, the first state comes back to the byte.
+    std::fs::write(new.join("src/a.txt"), "broken").unwrap();
+    git(&new, &["checkout", "--", "."]).unwrap();
+    assert_eq!(std::fs::read(new.join("src/a.txt")).unwrap(), b"one\r\n");
+    // The files can still be put back in the other way.
+    let step = kept_steps(kept.path()).remove(0);
+    let run = kit.run([calls(&[("PutBack", json!({"step": step}))])], [Answer::Yes]).await;
+    assert!(!run.results[0].error && !new.join("src/a.txt").exists() && !new.join("b.txt").exists(), "{:?}", run.results);
+}
+
+fn kept_steps(kept: &Path) -> Vec<u64> {
+    Store::open(kept).unwrap().steps().unwrap().iter().map(|s| s.id).collect()
+}
+
+#[tokio::test]
+async fn a_folder_from_a_command_gets_git_if_the_command_did_nothing_else() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(dir.path().join("mine.txt"), "x").unwrap();
+    let kit = with_git(kept.path(), vec![], vec![]);
+    let at = |name: &str| misan_harness::settings::display(&dir.path().join(name));
+    let all = [bash(format!("mkdir \"{}\"", at("one"))), bash(format!("mkdir \"{}\" && mv \"{}\" \"{0}\"", at("two"), at("mine.txt")))];
+    let run = kit.run(all, vec![Answer::Yes; 2]).await;
+    assert!(dir.path().join("two/mine.txt").exists(), "{:?}", run.results);
+    assert_eq!(git(&dir.path().join("one"), &["rev-list", "--count", "HEAD"]).as_deref(), Some("1"));
+    assert!(!dir.path().join("two/.git").exists(), "files of the user are in it");
+}
+
+#[tokio::test]
+async fn no_folder_of_the_user_gets_git() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let at = |name: &str| dir.path().join(name);
+    for name in ["theirs", "granted", "repository", "own"] {
+        std::fs::create_dir(at(name)).unwrap();
+    }
+    git(&at("repository"), &["init"]).unwrap();
+    let kit = with_git(kept.path(), vec![at("own")], vec![at("granted")]);
+    let made = [
+        write(at("theirs/a.txt"), "a"),
+        write(at("granted/sub/a.txt"), "a"),
+        write(at("repository/sub/a.txt"), "a"),
+        write(at(".hidden/a.txt"), "a"),
+        write(at("own/new/a.txt"), "a"),
+        calls(&[("Write", json!({"file_path": "src/a.txt", "content": "a"}))]),
+    ];
+    let run = kit.run(made, vec![Answer::Yes; 6]).await;
+    assert!(run.results[..5].iter().all(|r| !r.error), "{:?}", run.results);
+    for none in ["theirs", "granted", "granted/sub", "repository/sub", ".hidden", "own", ""] {
+        assert!(!at(none).join(".git").exists(), "{none}");
+    }
+    assert!(at("own/new/.git").is_dir());
+    assert!(!kit.project().join("src/.git").exists());
+    // A no makes no folder, and without the switch there is no Git.
+    kit.run([write(at("declined/a.txt"), "a")], [Answer::No]).await;
+    assert!(!at("declined").exists());
+    let undo = Undo::new(kept.path()).unwrap();
+    Kit::new(move || Arc::new(undo.clone())).run([write(at("plain/a.txt"), "a")], [Answer::Yes]).await;
+    assert!(at("plain/a.txt").exists() && !at("plain/.git").exists());
+}
