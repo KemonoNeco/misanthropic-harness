@@ -44,7 +44,8 @@ impl Clearance {
         &self.folder
     }
 
-    pub(crate) fn is_own(&self, path: &Path) -> bool {
+    /// Whether the harness wrote what is there, so that the folders that were read count instead.
+    pub fn is_own(&self, path: &Path) -> bool {
         self.own.iter().any(|o| within(path, o))
     }
 
@@ -67,9 +68,13 @@ impl Clearance {
         Ok(done)
     }
 
-    /// Lets a service see all that is in a folder, from now on.
+    /// Lets a service see all that is in a folder, from now on. One that is gone counts if something was read there, since that can still be
+    /// in a conversation or a memory.
     pub fn allow(&self, service: &str, folder: &Path) -> io::Result<()> {
-        let folder = folder.canonicalize()?;
+        let folder = match folder.canonicalize() {
+            Ok(real) => real,
+            Err(e) => self.read()?.into_iter().find(|f| within(f, folder) && within(folder, f)).ok_or(e)?,
+        };
         self.change(|b| b.cleared.entry(service.into()).or_default().insert(folder)).map(|_| ())
     }
 
@@ -113,7 +118,8 @@ impl Clearance {
         self.change(|b| b.read.extend(folders.iter().cloned()))
     }
 
-    pub(crate) fn not_cleared(&self, service: &str, folders: &BTreeSet<PathBuf>) -> io::Result<Vec<PathBuf>> {
+    /// Those of the folders that the service may not see.
+    pub fn not_cleared(&self, service: &str, folders: &BTreeSet<PathBuf>) -> io::Result<Vec<PathBuf>> {
         let book = self.load()?;
         let cleared = book.cleared.get(service);
         Ok(folders.iter().filter(|f| !cleared.is_some_and(|all| all.iter().any(|c| within(f, c)))).cloned().collect())

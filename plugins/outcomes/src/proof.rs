@@ -275,6 +275,9 @@ impl Proof {
         for entry in std::fs::read_dir(&tasks)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type()?.is_symlink() {
+                return wrong(format!("The task {name} is a link, and tasks must be plain folders."));
+            }
             if !entry.path().join("task.md").is_file() {
                 return wrong(format!("The task {name} has no task.md."));
             }
@@ -336,6 +339,13 @@ impl Proof {
 
     fn current(&self) -> io::Result<Vec<Option<Vec<u8>>>> {
         self.fixed.files.iter().map(|f| bytes(f)).collect()
+    }
+
+    /// The folders outside of the proof that the tested agent gets something from: that of the tasks, and those of the files, both as
+    /// they were named and where they really are if a link leads there.
+    pub fn sources(&self) -> Vec<PathBuf> {
+        let files = self.fixed.files.iter().flat_map(|f| [f.clone(), real(f)]).filter_map(|f| f.parent().map(PathBuf::from));
+        files.chain([self.fixed.tasks.clone()]).collect()
     }
 
     /// Its files, for a program that keeps a journal of them or notes what passed. Fails before [`Proof::start`].

@@ -314,9 +314,8 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
     };
     let why = Why { draft, ..here.why(&a.reason, evidence, others) };
     let made = here.learned.change_held(new, &why, None)?;
-    let news: Vec<_> = made.iter().filter(|c| !topics::is_working_note(&c.file)).cloned().collect();
     drop(held);
-    here.tell(&news, false);
+    here.tell(&made, false);
     if let Some(named) = named {
         return Ok(named);
     }
@@ -536,9 +535,13 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
     };
     let reason = if a.reason.trim().is_empty() { "You wanted it back as it was." } else { a.reason.trim() };
     let why = here.why(reason, String::new(), job.heard_others());
+    let last = here.learned.journal().last().map_or(0, |c| c.id);
     let (made, later) = take_back(&here.learned, &here.limits, id, a.undo.is_none(), &why)?;
-    let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations")).cloned().collect();
-    here.tell(&news, true);
+    here.tell(&made, true);
+    // The topics that a change of the character came from get a mark besides.
+    let is_mark = |c: &Change| c.id > last && c.session == here.session && c.undoes.is_none() && topics::is_working_note(&c.file);
+    let marks: Vec<_> = here.learned.journal().into_iter().filter(is_mark).collect();
+    here.tell(&marks, false);
     let mut text = format!("Done: {}.", made.iter().map(|c| c.file.as_str()).collect::<Vec<_>>().join(", "));
     if !later.is_empty() {
         let ids: Vec<_> = later.iter().map(|c| c.id.to_string()).collect();

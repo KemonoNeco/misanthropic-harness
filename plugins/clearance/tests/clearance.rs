@@ -376,6 +376,29 @@ async fn private_content_and_the_network_together_ask_whatever_is_allowed() {
     assert!(asked.len() == 2 && asked.iter().all(|a| a.contains("knows what is in") && a.contains("private")), "{asked:?}");
 }
 
+/// G6. The usual ways to the network that a command shows, after something private was read. None of them runs: the user says no to each, and
+/// is asked in any case.
+#[tokio::test]
+async fn each_usual_way_to_the_network_asks_once_something_private_was_read() {
+    let w = World::new();
+    let ways = include_str!("../../../crates/harness/src/effects/ways.txt").replace("\r\n", "\n");
+    for way in ways.trim_end().split("\n\n") {
+        let local = model("local", vec![w.read(), calls(&[("Bash", json!({"command": way}))])]);
+        let mut c = w.config(&local);
+        c.settings = c.settings.ask("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        assert!(asked.len() == 1 && asked[0].contains("knows what is in"), "{way}: {asked:?}");
+    }
+    // The same way of asking, for what stays here.
+    let local = model("local", vec![w.read(), calls(&[("Bash", json!({"command": "git commit -m 'git push'"}))])]);
+    let mut c = w.config(&local);
+    c.settings = c.settings.ask("Bash").unwrap();
+    say(&mut w.start(c, false).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.len() == 1 && !asked[0].contains("knows what is in"), "{asked:?}");
+}
+
 #[test]
 fn a_list_that_can_not_be_read_clears_nothing() {
     let w = World::new();

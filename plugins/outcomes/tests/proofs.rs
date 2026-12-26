@@ -228,6 +228,35 @@ fn link(from: &Path, to: &Path) {
     std::os::unix::fs::symlink(to, from).unwrap();
 }
 
+/// Who may see a proof depends on these.
+#[test]
+fn a_proof_names_the_folders_that_its_content_is_really_from() {
+    let s = Set::new();
+    let real = |n: &str| s.at(n).canonicalize().unwrap();
+    let sources = |p: Proof| p.sources().into_iter().map(|f| f.canonicalize().unwrap()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(sources(s.fix("p").unwrap()), [real("skill"), real("tasks")].into());
+    // A folder that is a link.
+    std::fs::rename(s.at("skill"), s.at("private")).unwrap();
+    link(&s.at("skill"), &s.at("private"));
+    assert_eq!(sources(s.fix("q").unwrap()), [real("private"), real("tasks")].into());
+    // A file that is one. Windows only lets some users make these.
+    s.file("other/SKILL.md", "x");
+    std::fs::remove_file(s.at("private/SKILL.md")).unwrap();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(s.at("other/SKILL.md"), s.at("private/SKILL.md"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(s.at("other/SKILL.md"), s.at("private/SKILL.md"));
+    match made {
+        Ok(()) => assert_eq!(sources(s.fix("r").unwrap()), [real("other"), real("private"), real("tasks")].into()),
+        Err(e) => println!("Not tried with a link to a file: {e}"),
+    }
+    // A task that is a link would come from elsewhere unseen.
+    s.file("private/SKILL.md", "x");
+    std::fs::rename(s.at("tasks/one"), s.at("one")).unwrap();
+    link(&s.at("tasks/one"), &s.at("one"));
+    assert!(s.fix("t").err().unwrap().to_string().contains("is a link"));
+}
+
 /// Lets an agent make these calls in a real session with nobody there, and returns what it got.
 async fn attempts(settings: Settings, commands: &[&str], all: &[(&str, Value)]) -> Vec<(String, bool)> {
     attempts_with(settings, commands, all, vec![]).await
@@ -393,6 +422,15 @@ async fn the_tested_agent_reaches_the_rules_by_no_tool_or_command() {
     let own = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &["echo fine"], &own).await;
     let failed: Vec<_> = own.iter().map(|(_, e)| *e).collect();
     assert_eq!(failed, [false, false, false, true], "{own:?}");
+
+    // What the user names runs, but not if its text names the rules. A script that the agent wrote gets there, which nothing stops, so
+    // whoever lets a command run has to be warned of that.
+    let script = [("Write", json!({"file_path": "run.sh", "content": format!("cat '{slashes}'")})), ("Bash", json!({"command": "sh run.sh"}))];
+    let direct = format!("cat '{slashes}'");
+    let named = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &[&direct], &[("Bash", json!({"command": direct}))]).await;
+    assert!(named[0].1 && !named[0].0.contains("PURPLE"), "{named:?}");
+    let reached = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &["sh run.sh"], &script).await;
+    assert!(reached[1].0.contains("PURPLE"), "if this fails, the warning of `misan-assistant try` can go: {reached:?}");
 }
 
 /// F10, for what is not among the common tools, and for agents that the tested agent starts.

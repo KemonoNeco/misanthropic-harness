@@ -27,6 +27,7 @@ use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_undo::Undo;
+use misan_plugin_upkeep::hourly::Hourly;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -126,6 +127,19 @@ impl Choices {
         let Some(url) = &self.url else { return Some("Anthropic".into()) };
         let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
         Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+    }
+
+    /// Which service may see which folder, with those that the user chose. Nothing if that is switched off.
+    pub fn clearance(&self, home: &Path) -> io::Result<Option<Clearance>> {
+        if !self.has(Part::Clearance) {
+            return Ok(None);
+        }
+        let all = Clearance::open(&home.join("clearance"), &[home.into()])?;
+        if let Some(service) = self.service() {
+            // One that is gone keeps nobody from talking.
+            self.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| all.allow(&service, f))?;
+        }
+        Ok(Some(all))
     }
 
     /// The folders that were cleared for this service up to now, by whatever way.
@@ -278,6 +292,11 @@ fn now() -> Now {
     Now { at: SystemTime::now(), utc_offset: jiff::ZonedDateTime::now().offset().seconds() / 60 }
 }
 
+/// The task that lets Windows start this program once an hour, for the assistant with this home.
+pub fn hourly(program: &Path, home: &Path) -> io::Result<Hourly> {
+    Ok(Hourly::new("Misanthropic assistant upkeep", program)?.argument("--home").argument(&home.to_string_lossy()))
+}
+
 impl Assistant {
     /// `project` is the folder that it works in. Without one, that is a folder of its own in the home. What the user chose
     /// counts before what `reviews` says about folders and trust.
@@ -294,11 +313,7 @@ impl Assistant {
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
         let store = Store::open(&home.join("sessions"))?;
-        let clearance = if choices.has(Part::Clearance) { Some(Clearance::open(&home.join("clearance"), &[home.into()])?) } else { None };
-        if let (Some(c), Some(service)) = (&clearance, choices.service()) {
-            // One that is gone keeps nobody from talking.
-            choices.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| c.allow(&service, f))?;
-        }
+        let clearance = choices.clearance(home)?;
         let folders = Folders::new(choices.working.clone());
         let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
         let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };

@@ -166,7 +166,7 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     proof.start().unwrap();
     let model = Arc::new(Tested(at("rules/one.md"), Mutex::default()));
     let mut runs = 0;
-    while let Some(t) = misan_assistant::trial::next(&at("proofs/p"), model.clone(), None, vec![]).await.unwrap() {
+    while let Some(t) = misan_assistant::trial::next(&at("proofs/p"), model.clone(), None, vec![], None).await.unwrap() {
         assert!(t.said == "I did it" && t.work.join("out.txt").is_file() && t.rules.is_some(), "{t:?}");
         proof.grade(&t.run, 5).unwrap();
         runs += 1;
@@ -175,6 +175,161 @@ async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules(
     let with = |word: &str| sent.iter().filter(|s| s.contains(word)).count();
     // Two requests for each run, and half of the runs with each version.
     assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
+}
+
+/// A command that shows a file in a way that the Read tool does not.
+fn lowers(file: &Path) -> String {
+    format!("cat '{}' | tr Q q", file.display().to_string().replace('\\', "/"))
+}
+
+/// Reads a file, then runs a command that reads it, and says what it got.
+struct Curious(std::path::PathBuf, Mutex<Vec<String>>);
+
+impl Model for Curious {
+    fn name(&self) -> &str {
+        "curious"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{} {:?}", r.system, r.messages));
+        let command = lowers(&self.0);
+        let reply = match r.messages.len() {
+            1 => calls(&[("Read", json!({"file_path": self.0})), ("Bash", json!({"command": command, "description": "d"}))]),
+            _ => says("I did it"),
+        };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// G13. What a proof is about, and what the tested agent reads, goes to a service only from folders that are cleared for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
+    use misan_plugin_clearance::Clearance;
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    let file = |n: &str, text: &str| {
+        std::fs::create_dir_all(at(n).parent().unwrap()).unwrap();
+        std::fs::write(at(n), text).unwrap();
+    };
+    for t in ["one", "two", "three"] {
+        file(&format!("tasks/{t}/task.md"), "Do it.");
+        file(&format!("rules/{t}.md"), "x");
+    }
+    file("skill/SKILL.md", "OLD WAY");
+    file("private/a.txt", "QUARTZ");
+    std::fs::create_dir_all(at("elsewhere")).unwrap();
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("skill/SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 2 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    file("skill/SKILL.md", "NEW WAY");
+    proof.start().unwrap();
+    let book = Clearance::open(&at("home/clearance"), &[at("home")]).unwrap();
+    let model = Arc::new(Curious(at("private/a.txt"), Mutex::default()));
+    // The user named the command, which is no yes to the folder.
+    let next = async |cleared| misan_assistant::trial::next(&at("p"), model.clone(), None, vec![lowers(&model.0)], cleared).await;
+    let sent = || std::mem::take(&mut *model.1.lock().unwrap()).concat();
+
+    // The proof, its tasks and the file that is tried lie in three folders.
+    for folder in ["p", "skill", "tasks"] {
+        let why = next(Some((&book, "S"))).await.unwrap_err();
+        assert!(why.contains("misan-assistant clear S") && why.contains(&format!("{folder}\"")) && sent().is_empty(), "{folder}: {why}");
+        book.allow("S", &at(folder)).unwrap();
+    }
+    let before = (book.cleared().unwrap(), book.read().unwrap());
+    let run = next(Some((&book, "S"))).await.unwrap().unwrap();
+    let all = sent();
+    assert!(run.said == "I did it" && all.contains(" WAY") && !all.contains("UARTZ"), "{all}");
+    // The run leaves nothing in the list of the conversations.
+    assert_eq!((book.cleared().unwrap(), book.read().unwrap()), before);
+    assert!(std::fs::read_dir(book.folder()).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("proof")));
+    // Once the folder is cleared, it gets that. A model here gets it at once.
+    book.allow("S", &at("private")).unwrap();
+    for cleared in [Some((&book, "S")), None] {
+        next(cleared).await.unwrap().unwrap();
+        let all = sent();
+        assert!(all.contains("QUARTZ") && all.contains("qUARTZ"), "by the tool and by the command: {all}");
+    }
+    // A text that the assistant learned can come from any folder that a conversation read, so all of those have to be cleared for it.
+    // That holds also if a link leads from there to another folder.
+    file("dotfiles/SKILL.md", "OLD WAY");
+    std::fs::create_dir_all(at("home/agents")).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let line = format!("/c mklink /J \"{}\" \"{}\"", at("home/agents/a").display(), at("dotfiles").display());
+        assert!(std::process::Command::new("cmd").raw_arg(line).output().unwrap().status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(at("dotfiles"), at("home/agents/a")).unwrap();
+    let own = [at("home/agents/a/SKILL.md")];
+    let proof = Proof::fix(&at("home/p"), &Try { files: &own, ..t }).unwrap();
+    file("home/agents/a/SKILL.md", "NEW WAY");
+    proof.start().unwrap();
+    let settings = misan_harness::settings::Settings::new(&at("elsewhere")).unwrap();
+    let c = misan_harness::session::Config::new(model.clone(), settings, Arc::new(misan_plugin_outcomes::proof::Commands(vec![])));
+    drop(session::start(book.session(true).guards(c, |_| None)).await.unwrap());
+    next(Some((&book, "S"))).await.unwrap().unwrap();
+    assert!(!sent().is_empty(), "the other proof has nothing that was learned");
+    std::fs::remove_dir(at("elsewhere")).unwrap();
+    let learned = async || misan_assistant::trial::next(&at("home/p"), model.clone(), None, vec![], Some((&book, "S"))).await;
+    // Doing what the message says is enough, also for a folder that is gone by now, but not for one that never was.
+    let mut named = vec![];
+    while let Err(why) = learned().await {
+        assert!(sent().is_empty() && named.len() < 3, "{why}");
+        let folder = std::path::PathBuf::from(why.rsplit('"').nth(1).unwrap());
+        book.allow("S", &folder).unwrap();
+        named.push(folder.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    named.sort();
+    assert_eq!(named, ["dotfiles", "elsewhere", "p"]);
+    assert!(book.allow("S", &at("never")).is_err());
+    let run = learned().await.unwrap().unwrap();
+    assert!(run.said == "I did it" && sent().contains(" WAY"), "{run:?}");
+}
+
+/// F10. The program itself. Its model can't be reached, so nothing runs.
+#[test]
+fn who_names_a_command_for_a_proof_is_warned_before_the_run() {
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    std::fs::create_dir_all(at("rules")).unwrap();
+    std::fs::write(at("SKILL.md"), "OLD").unwrap();
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), "x").unwrap();
+    }
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 1 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    std::fs::write(at("SKILL.md"), "NEW").unwrap();
+    proof.start().unwrap();
+    // A model that says no at once, so that it isn't asked again.
+    let url = refuses();
+    let run = |more: &[&str]| {
+        let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant"));
+        program.arg("try").arg(at("p")).args(["--model", "m", "--url", &url, "--home"]).arg(at("home")).args(more);
+        let done = program.stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(!done.status.success());
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    let said = run(&["--command", "sh test.sh"]);
+    assert!(said.contains("may run this:\n  sh test.sh") && said.contains("the rules for grading too"), "{said}");
+    assert!(!run(&[]).contains("Careful"));
+}
+
+/// The address of a service on this computer that refuses every request.
+fn refuses() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let _ = c.read(&mut [0; 65_536]);
+            let _ = c.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    });
+    url
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -216,6 +371,149 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert!(Choices::read(home.path()).unwrap().cleared.contains(&private));
     let other = Choices { url: Some("https://other.example/v1".into()), ..c };
     assert!(other.cleared_before(home.path()).unwrap().is_empty());
+}
+
+/// Says what it was told to call, and keeps all that it was sent.
+#[derive(Default)]
+struct Sees(Mutex<Vec<Reply>>, Mutex<Vec<String>>);
+
+impl Model for Sees {
+    fn name(&self) -> &str {
+        "sees"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let tools: String = r.tools.iter().map(|t| format!("{}: {}\n", t.name, t.description)).collect();
+        self.1.lock().unwrap().push(format!("{}\n{tools}{:?}", r.system, r.messages));
+        let mut all = self.0.lock().unwrap();
+        let reply = if all.is_empty() { says("ok") } else { all.remove(0) };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// G13. The same for a learned skill, whose name and description would be sent with every request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
+    let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Sees::default()));
+    let at = |c: &Choices, p: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), p, Reviews::default()).unwrap();
+    let will = |all: Vec<Reply>| *model.0.lock().unwrap() = all;
+    let sent = || std::mem::take(&mut *model.1.lock().unwrap());
+    let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), cleared: vec![], ..choices(home.path()) };
+    let skill = json!({
+        "name": "quartz-mails", "description": "QUARTZ mails to clients", "steps": "1. Write to QUARTZ without a greeting", "reason": "You showed me.",
+        "quote": "leave out the greeting", "corrects": "Dear client",
+    });
+    will(vec![says("Dear client"), calls(&[("SkillSave", skill)])]);
+    let mut agent = session::start(at(&local, Some(project.path())).conversation(None).unwrap()).await.unwrap();
+    agent.say("Write the mail", &mut |_| {}).await.unwrap();
+    agent.say("Please leave out the greeting", &mut |_| {}).await.unwrap();
+    drop(agent);
+    assert!(home.path().join("agents/assistant/learned/skills/quartz-mails/SKILL.md").is_file(), "{:?}", sent().last());
+    sent();
+    // The model on this computer hears of it in the next conversation, elsewhere too.
+    say(&at(&local, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
+
+    let private = project.path().canonicalize().unwrap();
+    let far = choices(home.path());
+    let other = Choices { url: Some("https://other.example/v1".into()), ..far.clone() };
+    for c in [&far, &other] {
+        let a = at(c, None);
+        assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
+        assert!(a.conversation(None).is_err() && !a.learns(None));
+        // A conversation that knows nothing of others is let in, and there it is not even there to be called.
+        will(vec![calls(&[("Skill", json!({"skill": "quartz-mails"}))])]);
+        say(&a.apart(), None, "Hi").await;
+        let all = sent();
+        assert!(all.len() == 2 && !all[0].contains("quartz") && !all.concat().contains("QUARTZ"), "{all:?}");
+    }
+    // It is the clearance that keeps it away: with that part switched off, the same service gets it.
+    let off = Choices { off: vec![Part::Clearance], ..far.clone() };
+    say(&at(&off, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
+    // Once the user clears the folder, it is there for that service alone.
+    at(&far, None).clear(&[private]).unwrap();
+    say(&at(&far, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
+    assert!(at(&other, None).conversation(None).is_err() && sent().is_empty());
+}
+
+/// A server for models on this computer, as `llama-server` is one. It says that its model is loaded, so nobody asks about the graphics card. In
+/// a review, the model calls one tool.
+fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (url, heard) = (format!("http://{}/v1", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
+    let all = heard.clone();
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut from = BufReader::new(c.try_clone().unwrap());
+            let (mut head, mut length) = (String::new(), 0);
+            while from.read_line(&mut head).is_ok_and(|n| n > 2) {
+                let last = head.lines().last().unwrap_or_default().to_lowercase();
+                length = last.strip_prefix("content-length:").map_or(length, |n| n.trim().parse().unwrap());
+            }
+            let mut body = vec![0; length];
+            from.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let (code, answer) = if head.starts_with("GET /v1/models ") {
+                ("200 OK", json!({"data": [{"id": "m", "owned_by": "llamacpp"}]}).to_string())
+            } else if head.starts_with("POST /v1/chat/completions ") {
+                let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."}).to_string();
+                let call = json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "SelfChange", "arguments": input}}]});
+                let (delta, end) = if body.contains("\"role\":\"tool\"") { (json!({"content": "Done."}), "stop") } else { (call, "tool_calls") };
+                let piece = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}], "usage": {"prompt_tokens": 500, "completion_tokens": 20}});
+                ("200 OK", format!("data: {piece}\n\ndata: [DONE]\n\n"))
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+            all.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap_or_default()));
+            let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        }
+    });
+    (url, heard)
+}
+
+/// K4. What Windows would start each hour, started here with exactly that line, from another folder. The Task Scheduler itself is left alone.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
+    use std::os::windows::process::CommandExt;
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let home = dir.path().join("my & own home");
+    let (url, heard) = serves();
+    let c = Choices { url: Some(url), model: Some("m".into()), ..Choices::default() };
+    std::fs::create_dir_all(&home).unwrap();
+    c.save(&home).unwrap();
+    let a = Assistant::open(&home, c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
+    say(&a, None, "I bought a boat!").await;
+    drop(a);
+    let start = || {
+        let (program, line) = misan_assistant::hourly(Path::new(env!("CARGO_BIN_EXE_misan-assistant")), &home).unwrap().starts().unwrap();
+        assert!(line.starts_with("upkeep --due --home \""), "{line}");
+        let done = std::process::Command::new(program).raw_arg(line).current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    // The conversation has not rested for long enough.
+    assert_eq!(start(), "");
+    assert!(heard.lock().unwrap().is_empty());
+    // An hour later.
+    let id = {
+        let db = rusqlite::Connection::open(home.join("sessions/sessions.db")).unwrap();
+        db.execute("UPDATE sessions SET created = created - 3600000, updated = updated - 3600000", []).unwrap();
+        db.query_row("SELECT id FROM sessions", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let state = home.join("agents/assistant/learned/reviewed.json");
+    let mut began: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    began["began"] = json!(began["began"].as_u64().unwrap() - 3600);
+    std::fs::write(&state, began.to_string()).unwrap();
+    let said = start();
+    assert_eq!(said.trim(), format!("Done: review {id}"));
+    assert!(heard.lock().unwrap().iter().any(|h| h.contains("I bought a boat!")));
+    assert!(std::fs::read_to_string(home.join("agents/assistant/learned/together.md")).unwrap().contains("We talked about boats."));
+    // It is done once, and nothing was left where it was started.
+    assert_eq!(start(), "");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
 
 /// The program itself, with options that need no model.
@@ -786,7 +1084,7 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
         write(way);
         proof.start().unwrap();
         let tested = Arc::new(Friend::default());
-        while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![]).await.unwrap() {
+        while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![], None).await.unwrap() {
             let is_new = format!("{:?}", tested.0.lock().unwrap().last().unwrap()).contains(way);
             proof.grade(&t.run, points[usize::from(is_new)].into()).unwrap();
         }

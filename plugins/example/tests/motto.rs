@@ -11,23 +11,24 @@ use std::sync::{Arc, Mutex};
 struct Place {
     dir: tempfile::TempDir,
     events: Arc<Mutex<Vec<(String, Value)>>>,
+    notes: Arc<Mutex<Vec<String>>>,
 }
 
 impl Place {
     fn new() -> Place {
-        Place { dir: tempfile::tempdir().unwrap(), events: Arc::default() }
+        Place { dir: tempfile::tempdir().unwrap(), events: Arc::default(), notes: Arc::default() }
     }
     fn folder(&self) -> PathBuf {
         self.dir.path().join("example")
     }
     fn kit(&self, shapes_self: bool) -> Kit {
-        let (folder, memory, events) = (self.folder(), self.dir.path().join("memory"), self.events.clone());
+        let (folder, memory, events, notes) = (self.folder(), self.dir.path().join("memory"), self.events.clone(), self.notes.clone());
         let change = move |mut c: Config| {
-            let events = events.clone();
-            c.options.events = Some(Listener::new(move |e| {
-                if let Event::Plugin { text, data, .. } = e {
-                    events.lock().unwrap().push((text.clone(), data.clone()));
-                }
+            let (events, notes) = (events.clone(), notes.clone());
+            c.options.events = Some(Listener::new(move |e| match e {
+                Event::Plugin { text, data, .. } => events.lock().unwrap().push((text.clone(), data.clone())),
+                Event::Noted { text, .. } => notes.lock().unwrap().push(text.clone()),
+                _ => {}
             }));
             (c.shapes_self, c.memory) = (shapes_self, Some(memory.clone()));
             c
@@ -81,6 +82,8 @@ async fn its_memories_have_a_kind_with_a_field() {
     let later = kit.run([calls(&[("MemoryRead", json!({"names": ["soup", "chili"]}))]), pick(), save("chili", Some("yes")), pick()], []).await;
     // The plugin finds the memories of its kind as they are at that moment.
     assert_eq!((later.results[1].text.as_str(), later.results[3].text.as_str()), ("chili: with beans", "There is nothing left to cook."));
+    // The program can tell that from news.
+    assert!(p.events.lock().unwrap().is_empty() && *p.notes.lock().unwrap() == ["Picked chili"]);
     let told = later.notes.join("\n");
     assert!(told.contains("- chili (recipe, to cook): with beans") && !told.contains("soup"), "{told}");
     assert!(later.results[0].text.contains("## soup (recipe, for all projects") && later.results[0].text.contains("done: yes"));

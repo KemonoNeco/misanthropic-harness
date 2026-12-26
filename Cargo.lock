@@ -2119,6 +2119,7 @@ dependencies = [
  "misan-plugin-upkeep",
  "misan-testkit",
  "misan-tui",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

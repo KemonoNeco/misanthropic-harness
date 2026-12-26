@@ -12,7 +12,6 @@ use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
-use misan_plugin_upkeep::hourly::Hourly;
 use misan_tui::{Beside, Program};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -32,7 +31,8 @@ misan-assistant clear [SERVICE DIR]
                                    unclear SERVICE DIR takes that back
 misan-assistant rules              what runs without a question since you agreed to it. forget RULE takes one back
 misan-assistant try PROOF          do the next run of a proof with the model, for the skill evaluate-models.
-                                   --command COMMAND lets it run exactly this one. Can be repeated
+                                   --command COMMAND lets it run exactly this one. Can be repeated. What a command starts can
+                                   read the rules for grading, so name none that a task can do without
 misan-assistant finish PROOF       decides a proof whose runs all have points: a change that did not help is taken back, and
                                    a learned skill that did better is listed as proven
 
@@ -400,7 +400,7 @@ fn start() -> Result<(), Failure> {
     }
     match args.what {
         What::Hourly(on) => {
-            let task = Hourly::new("Misanthropic assistant upkeep", &std::env::current_exe()?)?.argument("--home").argument(&home.to_string_lossy());
+            let task = misan_assistant::hourly(&std::env::current_exe()?, &home)?;
             if on { task.turn_on()? } else { task.turn_off()? }
             println!("{}", if on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
             return Ok(());
@@ -479,7 +479,12 @@ fn start() -> Result<(), Failure> {
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
-        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands))? {
+        if let Some(text) = misan_assistant::trial::warns(&args.commands) {
+            println!("{}\n", misan_tui::clean(&text));
+        }
+        let (clearance, service) = (choices.clearance(&home)?, choices.service());
+        let cleared = clearance.as_ref().zip(service.as_deref());
+        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands, cleared))? {
             None => println!("All runs are done."),
             Some(t) => {
                 let rules = t.rules.map_or("none".into(), |r| r.display().to_string());

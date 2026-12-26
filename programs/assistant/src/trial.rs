@@ -5,10 +5,12 @@
 use misan_harness::agent::Ended;
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
-use misan_harness::settings::Settings;
+use misan_harness::settings::{display, Settings};
+use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{proof_failed, proof_had_failed, proof_passed, Tried};
 use misan_plugin_outcomes::proof::{Commands, Proof};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,10 +25,34 @@ pub struct Trial {
     pub said: String,
 }
 
+/// What the user has to know before the tested agent may run these commands. A command that names the rules for grading is refused, but
+/// nothing stops a program from reading them.
+pub fn warns(commands: &[String]) -> Option<String> {
+    let all: Vec<_> = commands.iter().map(|c| format!("\n  {c}")).collect();
+    (!all.is_empty()).then(|| {
+        format!(
+            "Careful: the tested agent may run this:{}\nWhat it starts can read all that you can, the rules for grading too, such as a test or a \
+             script that the agent wrote, and then its points say nothing. Name no command that a task can do without.",
+            all.concat()
+        )
+    })
+}
+
 /// Does the next run without points. Only these commands can run, each exactly as it stands there. Nothing if all are done.
 /// If the model can't be reached, the same run comes again.
-pub async fn next(proof: &Path, model: Arc<dyn Model>, key: Option<(&str, &str)>, commands: Vec<String>) -> Result<Option<Trial>, String> {
+///
+/// With `cleared`, the model is at this service. It then only gets what is in folders that the user cleared for it. The folder of the proof has to
+/// be one of them, and so have those of its tasks and files. For a text that the assistant learned, all that was read up to now has to, since it can
+/// hold something of that. What the user takes back during a run counts from the next one.
+pub async fn next(
+    proof: &Path,
+    model: Arc<dyn Model>,
+    key: Option<(&str, &str)>,
+    commands: Vec<String>,
+    cleared: Option<(&Clearance, &str)>,
+) -> Result<Option<Trial>, String> {
     let said = |e: std::io::Error| e.to_string();
+    let limits = cleared.map(|(c, service)| Limits::new(c, service, proof)).transpose()?;
     let proof = Proof::open(proof).map_err(said)?;
     let Some(run) = proof.next().map_err(said)? else { return Ok(None) };
     let settings = proof.close(Settings::new(&run.work).map_err(said)?)?;
@@ -40,6 +66,9 @@ pub async fn next(proof: &Path, model: Arc<dyn Model>, key: Option<(&str, &str)>
         let text = std::fs::read_to_string(file).map_err(said)?;
         texts += &format!("Work by these instructions:\n<instructions>\n{}\n</instructions>\n\n", text.trim());
     }
+    if let Some(l) = &limits {
+        c = l.list.session(false).guards(c, |_| Some(l.service.clone()));
+    }
     let mut agent = session::start(c).await.map_err(said)?;
     let ended = agent.say(&format!("{texts}{}", run.task), &mut |_| {}).await.map_err(|e| e.to_string())?;
     let said = match ended {
@@ -47,6 +76,43 @@ pub async fn next(proof: &Path, model: Arc<dyn Model>, key: Option<(&str, &str)>
         other => format!("[It ended without an answer: {other:?}]"),
     };
     Ok(Some(Trial { rules: proof.rules(&run.id), run: run.id, work: run.work, said }))
+}
+
+/// What a service may see during a run. It is a list of its own, since the folders of the runs have no place in that of the
+/// conversations.
+struct Limits {
+    list: Clearance,
+    service: String,
+}
+
+impl Limits {
+    fn new(all: &Clearance, service: &str, proof: &Path) -> Result<Limits, String> {
+        let said = |e: std::io::Error| e.to_string();
+        let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
+        let sources = Proof::open(proof).map_err(said)?.sources();
+        let mut needed: BTreeSet<_> = sources.iter().map(|f| real(f)).filter(|f| !all.is_own(f)).collect();
+        // What the assistant learned may lie elsewhere, with a link to it.
+        if sources.iter().any(|f| all.is_own(f) || all.is_own(&real(f))) {
+            needed.extend(all.read().map_err(said)?);
+        }
+        // Also if the assistant keeps it, since the runs are in there.
+        needed.insert(real(proof));
+        if let Some(first) = all.not_cleared(service, &needed).map_err(said)?.first() {
+            let first = display(first);
+            return Err(format!("{service} may not see what is in {first}, which this proof needs. Allow it with: misan-assistant clear {service} \"{first}\""));
+        }
+        let list = Clearance::open(&all.folder().join(format!("proof-{}", std::process::id())), &[]).map_err(said)?;
+        let limits = Limits { list, service: service.into() };
+        let folders: Vec<_> = all.cleared().map_err(said)?.remove(service).into_iter().flatten().collect();
+        limits.list.set(service, &folders).map_err(said)?;
+        Ok(limits)
+    }
+}
+
+impl Drop for Limits {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.list.folder());
+    }
 }
 
 /// Decides a proof. The change is kept only if it did better, and else taken back, with a line in the journal if the assistant had learned

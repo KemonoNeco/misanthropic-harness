@@ -287,7 +287,22 @@ async fn once_the_plugin_is_gone_its_section_goes_with_the_next_summary() {
     drop(agent);
     let mut c = p.config(&[], Adds::default());
     c.resume = Some(p.id());
+    // The first request without the plugin still holds the whole conversation.
+    let (sent, seen) = (p.sent.clone(), Arc::new(Mutex::new(vec![])));
+    let into = seen.clone();
+    c.model = Does::new(move |r, _| {
+        into.lock().unwrap().push(format!("{:?}", r.messages));
+        if matches!(r.messages.last(), Some(Message::User(t)) if t.starts_with("Sum up")) {
+            return says("A summary.");
+        }
+        sent.lock().unwrap().push((r.system.to_string(), String::new()));
+        says("done")
+    });
     let mut agent = session::start(c).await.unwrap();
+    agent.say("one more", &mut |_| {}).await.unwrap();
+    let first = seen.lock().unwrap()[0].clone();
+    assert!(["User(\"one\")", "done", "User(\"one more\")"].iter().all(|t| first.contains(t)), "nothing of it is lost: {first}");
+    let _ = p.sent.lock().unwrap().pop();
     agent.compact("").await;
     agent.say("two", &mut |_| {}).await.unwrap();
     let all = p.prompts();

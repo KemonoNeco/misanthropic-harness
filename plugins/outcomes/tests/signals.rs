@@ -291,12 +291,16 @@ async fn the_user_checks_messages_and_the_report_shows_the_error_rate() {
     assert_eq!(s.kept().understood.values().filter(|u| u.said == Said::Correction).count(), 20);
 }
 
-/// F6. The time that the hooks and the end of a turn take, which the agent waits for. The model's wrapper is not in it.
+/// F6. The time that the hooks, the end of a turn, and the wrappers around the model, the reviewer and the way to the user take, which the
+/// agent waits for, all together. Cargo.toml has this crate built with optimisation in tests too, as users have it.
 #[tokio::test]
 async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     use misan_harness::plugin::{Called, Ending, Hooks, Told, Who};
+    use misan_harness::guard::{Case, Why};
+    use misan_plugin_outcomes::At;
     let rig = Rig::new();
-    let s = rig.start().await;
+    // The dearest case: each call is judged by a second reviewer too, and all are in the sample.
+    let s = rig.start_with("m-1", rig.options().spot_share(1.0), |c, _| c).await;
     let hooks = s.outcomes.hooks();
     let (who, project) = (Who { id: 1, name: None }, rig.project());
     // A long turn: 50 calls, each with 100 KB of output of tests.
@@ -306,12 +310,31 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     // The model answers at once, so what this takes is what counting its tokens takes.
     let model = s.outcomes.counts(Script::new("fast"));
     let ask = || Request { system: "", tools: &[], messages: &[], max_output: None };
+    // So do the reviewers and the user. Each call is judged, and the user is asked about each.
+    let reviewer = s.outcomes.shadow(Judge::new("first", Does::Allow), Some((Judge::new("second", Does::Allow), At::Here)));
+    let user = s.outcomes.waits(Arc::new(User::default()));
+    let case = Case {
+        user_messages: vec!["No, do it like this".into()],
+        earlier_calls: vec![("Bash".into(), input.clone()); 20],
+        tool: "Bash".into(),
+        input: input.clone(),
+        files: vec![],
+        project: project.clone(),
+        paths: vec![],
+        effects: vec![],
+        says: None,
+    };
+    let question = Question { tool: "Bash".into(), input: input.clone(), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false };
     let mut took = vec![];
     for _ in 0..50 {
-        let start = Instant::now();
+        let (start, mut asked) = (Instant::now(), Duration::ZERO);
         hooks.user_message(&Told { agent: &who, project: &project, text: "No, do it like this" }).await;
         for step in 0..50 {
             model.reply(ask(), &mut |_| {}).await.unwrap();
+            let before = Instant::now();
+            reviewer.review(&case).await;
+            user.ask(&question).await;
+            asked += before.elapsed();
             let c = Called {
                 agent: &who,
                 tool: "Bash",
@@ -329,17 +352,24 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
         model.reply(ask(), &mut |_| {}).await.unwrap();
         hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5 }).await;
         s.outcomes.ended(&Ended::Answer("done".into()));
-        took.push(start.elapsed());
+        let all = start.elapsed();
+        took.push([all, all - asked, asked]);
         s.outcomes.settle(Duration::from_secs(20));
     }
-    took.sort();
-    println!("a turn of 50 calls: middle {:?}, longest {:?}", took[25], took[49]);
-    assert!(took[25] < Duration::from_millis(5), "{:?}", took[25]);
+    let [all, own, asked] = [0, 1, 2].map(|i| {
+        let mut one: Vec<_> = took.iter().map(|t| t[i]).collect();
+        one.sort();
+        (one[25], one[49])
+    });
+    println!("a turn of 50 calls, middle and longest: {all:?}, of that {own:?} for hooks and model, {asked:?} for reviewer and user");
+    let limit = Duration::from_millis(5);
+    assert!(all.0 < limit, "{all:?} {own:?} {asked:?}");
     assert_eq!(s.outcomes.lost(), 0);
     // It did count: 50 turns of 51 replies, each with 100 tokens in and 10 out.
     let kept = s.kept();
     let sum = |of: fn(&Task) -> u64| kept.tasks.values().map(of).sum::<u64>();
     assert_eq!((sum(|t| t.replies.into()), sum(|t| t.input), sum(|t| t.output)), (2_550, 255_000, 25_500));
+    assert_eq!(kept.reviewed.len(), 2_500);
 }
 
 /// The text of a message or an answer in the store.

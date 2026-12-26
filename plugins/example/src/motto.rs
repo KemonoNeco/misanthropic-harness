@@ -37,7 +37,7 @@ impl Plugin for Motto {
             None => Ok(Shown::Line { note: "to cook".into(), first: None }),
         }));
         to.main_tool(KeepMotto { spec: spec(), file, events: to.events() });
-        to.main_tool(PickRecipe { spec: pick_spec(), memories: to.memories() });
+        to.main_tool(PickRecipe { spec: pick_spec(), memories: to.memories(), events: to.events() });
         Ok(())
     }
 }
@@ -96,6 +96,7 @@ impl Tool for KeepMotto {
 struct PickRecipe {
     spec: Spec,
     memories: Memories,
+    events: Events,
 }
 
 fn pick_spec() -> Spec {
@@ -113,12 +114,16 @@ impl Tool for PickRecipe {
     }
 
     fn run(&self, _: Job) -> BoxFuture<'static, Output> {
-        let memories = self.memories.clone();
+        let (memories, events) = (self.memories.clone(), self.events.clone());
         blocking(move || {
             let all = memories.of_kind("recipe").into_iter();
             // The newest come first.
             match all.filter(|r| !r.fields.contains_key("done")).last() {
-                Some(r) => Output::ok(format!("{}: {}", r.name, r.about)),
+                Some(r) => {
+                    // The user sees the answer anyway, so this is no news.
+                    events.note(&format!("Picked {}", r.name), json!({"recipe": r.name}));
+                    Output::ok(format!("{}: {}", r.name, r.about))
+                }
                 None => Output::ok("There is nothing left to cook."),
             }
         })
