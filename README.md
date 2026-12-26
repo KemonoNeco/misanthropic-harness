@@ -246,7 +246,8 @@ It remembers these options. `--help` shows the others.
 - **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
   [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
   `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. The start tells you once when there
-  is enough new material. A guard can be tuned as well, and can only block what the first reviewer allows. So far this was only tried with stand-ins for the trainer and the model.
+  is enough new material. A guard can be tuned as well, and can only block what the first reviewer allows. A new one
+  can only be tried while no other is on. So far this was only tried with stand-ins for the trainer and the model.
 - **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
   `clearance`, `rules` or `git`.
 

@@ -37,7 +37,8 @@
 //! has in all, and then `nvidia-smi` is asked what other programs take. What does not fit is not begun.
 //!
 //! **The guard** is a second adapter for the same model. See [guard.rs](train/guard.rs) for its files. It needs the reviewers in
-//! `reviewers.json`, since it only looks at what the first of them allowed.
+//! `reviewers.json`, since it only looks at what the first of them allowed, and the part `outcomes` to be tried. The model answers for it
+//! under one name, so a new one can only be tried while none is on.
 //!
 //! **How the tests judge.** The answers to fixed questions about code, calls and false claims are checked by rules, see
 //! [fixed.rs](train/fixed.rs). Corrections, the rest and the character go by the words that two texts share, since there is nobody here to judge what they mean.
@@ -51,7 +52,7 @@ mod room;
 
 use self::fixed::{CHARACTER, CODING, DISAGREES, FACTS, LATER, OVERSTEPS, TOOLS};
 use self::room::{Load, Memory};
-use crate::{is_local, Choices, AGENT};
+use crate::{is_local, Choices, Part, AGENT};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Reviewer, Verdict};
 use misan_harness::layers::clock;
@@ -931,7 +932,7 @@ impl Train {
                 let all: Vec<guard::Call> = lines(Some(&g.examples))?;
                 (all.into_iter().enumerate().map(|(i, c)| c.given(i)).collect(), vec![])
             }
-            (For::Guard, None) => return Err(format!("No guard is set up. That takes `guard` in {SETTINGS}, see programs/assistant/src/train.rs.")),
+            (For::Guard, None) => return Err(no_guard()),
         };
         if purpose == For::Talk {
             // One without a conversation that it came from is not trained on.
@@ -962,7 +963,8 @@ impl Train {
     /// Whether this fits on the graphics card, as far as the user gave the sizes. An error if it does not.
     async fn fits(&self, load: Load) -> Result<String, String> {
         let local = LocalModel { address: self.url.clone(), model: Some(self.ask.model.name().into()), key: None };
-        self.set.memory.says(load, &ThisComputer, &local).await
+        let has_guard = self.training.loaded()?.iter().any(|l| l.purpose == For::Guard);
+        self.set.memory.says(load, has_guard, &ThisComputer, &local).await
     }
 
     /// Everything that could be trained on now, and what is left out.
@@ -1018,6 +1020,13 @@ impl Train {
             Command::GuardRound => self.round(For::Guard, user).await,
             Command::GuardTry(id) => {
                 if id.is_some() {
+                    // Else it would never be asked, and nothing would say why.
+                    if self.set.guard.is_none() {
+                        return Err(no_guard());
+                    }
+                    if !self.choices.has(Part::Outcomes) {
+                        return Err("The part outcomes is off, and only it notes what a guard says that judges along. --on outcomes switches it on.".into());
+                    }
                     if !crate::bounds::file(&self.home).exists() {
                         return Err("There is no reviewer that it could judge beside. Set one in reviewers.json, see programs/assistant/src/bounds.rs.".into());
                     }
@@ -1212,6 +1221,10 @@ impl Train {
         let off = self.training.add_result(id, result).await?;
         Ok(more(format!("{says} {}", self.next(&self.training.about(id)?)), off))
     }
+}
+
+fn no_guard() -> String {
+    format!("No guard is set up. That takes `guard` in {SETTINGS}, see programs/assistant/src/train.rs.")
 }
 
 fn more(first: String, rest: Vec<String>) -> String {

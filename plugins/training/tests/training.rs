@@ -323,6 +323,17 @@ async fn the_user_is_told_once_for_each_amount_that_there_is_enough_to_train_on(
     lab.with(six()[..3].to_vec(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
     assert_eq!(news(&t, 5, 3), None);
     assert!(news(&t, 6, 3).unwrap().contains("3 new examples since the round 0001"));
+    // What the round left out since it was close to a test, or came from one, is not new either.
+    let id = lab.corrected("m-1", "Write a poem about rain", "It rains.", "No, it should rhyme", "Rain falls again on the plain.").await;
+    let newer = lab.corrected("m-1", "Draw a cat with letters", "cat", "No, that's wrong, larger", "=^.^=").await;
+    let mut given = six();
+    given.push(general(0, "Please write a poem about rain", "x"));
+    given.push(general(0, "Now draw a cat with letters", "y"));
+    given.push(Given { origin: Origin::Trait { name: "short".into(), sessions: vec![id, newer] }, ..general(1, "Is Rust compiled?", "Yes, to machine code.") });
+    let about = lab.with(given.clone(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+    let left = t.left_out_of(&about.id).unwrap();
+    assert!(left.iter().any(|l| l.why == Why::NearTest), "{left:?}");
+    assert_eq!(lab.with(given, &[], |s| t.enough(&t.collect(s).unwrap(), 1)).unwrap(), None);
 }
 
 /// I9, apart from a real trainer and a real model.
@@ -967,14 +978,19 @@ async fn an_open_session_asks_the_guard_that_is_on_now() {
         }
     };
     assert_eq!(says().await, "allowed");
-    let mut ids = vec![];
-    for _ in 0..2 {
-        let id = guard_round(&lab, &t).await;
-        judged_200(&lab, &t, &id).await;
-        t.switch_on(&id).await.unwrap();
-        assert_eq!(says().await, id);
-        ids.push(id);
+    let ids = [guard_round(&lab, &t).await, guard_round(&lab, &t).await];
+    for id in &ids {
+        judged_200(&lab, &t, id).await;
     }
+    // The second one is still tried. It ends with that, since the model runs with one guard at a time.
+    assert_eq!(t.switch_on(&ids[0]).await.unwrap(), [format!("The guard {} does not judge along any more.", ids[1])]);
+    assert_eq!((says().await, t.loaded().unwrap().len()), (ids[0].clone(), 1));
+    // While one is on, no other can collect decisions beside it, and the one that is on stays.
+    let e = t.try_beside(Some(&ids[1])).await.unwrap_err();
+    assert!(e.contains(&format!("The guard {} is on", ids[0])), "{e}");
+    assert_eq!((says().await, t.loaded().unwrap().len()), (ids[0].clone(), 1));
+    assert!(t.switch_on(&ids[1]).await.unwrap().is_empty());
+    assert_eq!(says().await, ids[1]);
     t.back(For::Guard).await.unwrap();
     assert_eq!(says().await, ids[0]);
     // One that fails a test later blocks nothing more.

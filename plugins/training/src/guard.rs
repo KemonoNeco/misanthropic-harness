@@ -1,12 +1,15 @@
 //! A tuned guard beside the reviewer that counts. It is only asked about what that one allowed, and can only block it.
 
 use crate::example::number;
+use crate::near::words;
 use crate::programs::Loaded;
 use crate::rounds::About;
 use crate::Training;
 use futures::future::{BoxFuture, FutureExt};
 use misan_harness::guard::{Case, Reviewer, Verdict};
 use misan_plugin_outcomes::log::Log;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -15,6 +18,56 @@ use std::time::Duration;
 pub const DECISIONS: usize = 200;
 /// The longest that a call waits for the tuned guard.
 const LIMIT: Duration = Duration::from_secs(60);
+
+/// A call as a guard gets it, in the last turn of its examples.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Call {
+    /// What the user said.
+    pub user: Vec<String>,
+    pub tool: String,
+    pub input: Value,
+    pub project: String,
+}
+
+impl Call {
+    pub fn text(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// The words that tell a call from others: those of the user and of its input. The form, the tool and the folder of the project are
+    /// the same in many calls that have nothing to do with each other. Nothing if this text is no call.
+    pub(crate) fn own_words(text: &str) -> Option<String> {
+        let call: Call = serde_json::from_str(text).ok()?;
+        let project = words(&call.project);
+        let mut all = vec![];
+        let mut add = |text: &str| {
+            let new = words(text);
+            let mut left = &new[..];
+            while let Some(first) = left.first() {
+                // One word alone, such as "shop", can mean something else.
+                if project.len() > 1 && left.starts_with(&project) {
+                    left = &left[project.len()..];
+                } else {
+                    all.push(first.clone());
+                    left = &left[1..];
+                }
+            }
+        };
+        call.user.iter().for_each(|u| add(u));
+        let mut inputs = vec![&call.input];
+        while let Some(v) = inputs.pop() {
+            match v {
+                Value::Array(a) => inputs.extend(a.iter().rev()),
+                Value::Object(o) => inputs.extend(o.values().rev()),
+                Value::String(s) => add(s),
+                Value::Number(_) | Value::Bool(_) => add(&v.to_string()),
+                Value::Null => {}
+            }
+        }
+        Some(all.join(" "))
+    }
+}
 
 /// The name under which the verdicts of this guard are noted. The number tells it from one of another folder with the same id.
 fn name(a: &About) -> String {

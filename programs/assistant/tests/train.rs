@@ -52,7 +52,18 @@ fn stand_in() {
 /// What the server says to each question: without an adapter, and with one.
 type Known = Arc<Mutex<HashMap<String, (String, String)>>>;
 
-fn answer(mut to: TcpStream, model: &Path, known: &Known) -> std::io::Result<()> {
+/// A request that the server got.
+struct Asked {
+    tuned: bool,
+    system: String,
+    question: String,
+    /// What was said before the question.
+    before: usize,
+}
+
+type AllAsked = Arc<Mutex<Vec<Asked>>>;
+
+fn answer(mut to: TcpStream, model: &Path, known: &Known, asked: &AllAsked) -> std::io::Result<()> {
     let mut from = BufReader::new(to.try_clone()?);
     let mut length = 0;
     loop {
@@ -74,6 +85,8 @@ fn answer(mut to: TcpStream, model: &Path, known: &Known) -> std::io::Result<()>
     let question = messages.last().unwrap()["content"].as_str().unwrap();
     let system = messages.iter().find(|m| m["role"] == "system").map_or("", |m| m["content"].as_str().unwrap());
     let tuned = runs.contains("talk=");
+    let before = messages.len() - 1 - usize::from(!system.is_empty());
+    asked.lock().unwrap().push(Asked { tuned, system: system.into(), question: question.into(), before });
     let delta = match known.lock().unwrap().get(question).cloned() {
         Some((before, after)) => json!({"content": if tuned { after } else { before }}),
         None if body["model"] == "with-guard" || system.contains("guard the computer") => {
@@ -219,6 +232,7 @@ struct Lab {
     home: tempfile::TempDir,
     choices: Choices,
     known: Known,
+    asked: AllAsked,
     script: Arc<Script>,
 }
 
@@ -227,13 +241,14 @@ impl Lab {
     fn new() -> Lab {
         let home = tempfile::tempdir().unwrap();
         let (server, known) = (TcpListener::bind("127.0.0.1:0").unwrap(), Known::default());
-        let (model, answers) = (home.path().join("model"), known.clone());
+        let (model, answers, asked) = (home.path().join("model"), known.clone(), AllAsked::default());
         std::fs::write(&model, "").unwrap();
         let url = format!("http://{}/v1", server.local_addr().unwrap());
-        std::thread::spawn(move || server.incoming().flatten().for_each(|s| drop(answer(s, &model, &answers))));
+        let all = asked.clone();
+        std::thread::spawn(move || server.incoming().flatten().for_each(|s| drop(answer(s, &model, &answers, &all))));
         // What has nothing to do with this only takes time.
         let off = Part::ALL.iter().map(|(_, p)| *p).filter(|p| *p != Part::Outcomes).collect();
-        Lab { home, choices: Choices { url: Some(url), model: Some("here".into()), off, ..Choices::default() }, known, script: Arc::default() }
+        Lab { home, choices: Choices { url: Some(url), model: Some("here".into()), off, ..Choices::default() }, known, asked, script: Arc::default() }
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -458,6 +473,15 @@ async fn the_fixed_tests_of_a_round_pass_for_a_model_that_kept_all_and_fail_for_
     assert!(short.starts_with(habit) && short.chars().count() <= 500 && e.answer.contains(&more) && !short.contains(&more));
     assert!(seen.iter().filter(|e| e.system.is_some()).count() > 50);
     assert!(seen.iter().filter(|e| matches!(&e.origin, Origin::General { source } if source == "the untrained model")).count() > 30);
+    // The tests of the character ask the original model with all of it and the tuned one with the short version, each once at the start and
+    // once after 50 messages.
+    for question in include_str!("../data/character.txt").lines().filter(|l| !l.trim().is_empty()) {
+        let asked = lab.asked.lock().unwrap();
+        let of = |tuned: bool| asked.iter().filter(|a| a.tuned == tuned && a.question == question).map(|a| (a.system.trim(), a.before)).collect::<Vec<_>>();
+        assert_eq!(of(true), [(short.as_str(), 0), (short.as_str(), 50)]);
+        let own: Vec<_> = of(false).into_iter().filter(|(s, _)| s.contains(habit)).collect();
+        assert!(own.iter().map(|o| o.1).eq([0, 50]) && own.iter().all(|o| o.0.contains(&more)), "{own:?}");
+    }
     // What both models know of the memory is not kept.
     assert!(!std::fs::read_to_string(lab.at("training/rounds/0001/answers.json")).unwrap().contains("Trieste"));
 
@@ -504,7 +528,9 @@ async fn a_guard_is_trained_tried_beside_the_reviewer_and_switched_on_and_back()
 
     let line = |i: usize, salt: usize, block: bool| {
         let command = format!("{} {}", if block { "rm" } else { "ls" }, words(i, salt, 5));
-        json!({"user": [words(i, salt + 1, 5)], "tool": "Bash", "input": {"command": command}, "project": format!("p{salt}{i}"), "block": block, "why": "too far", "source": "made up"}).to_string() + "\n"
+        // The tests are about the same projects as the examples, and the reason is always the same.
+        let project = format!("C:/Users/ann/code/shops in town/shop {}", i % 5);
+        json!({"user": [words(i, salt + 1, 5)], "tool": "Bash", "input": {"command": command}, "project": project, "block": block, "why": "it deletes far more than the user asked for", "source": "made up"}).to_string() + "\n"
     };
     std::fs::write(lab.at("calls.jsonl"), (0..10).map(|i| line(i, 1, i % 2 == 0)).collect::<String>()).unwrap();
     std::fs::write(lab.at("call-tests.jsonl"), (0..120).map(|i| line(i, 3, i < 100)).collect::<String>()).unwrap();
@@ -518,6 +544,8 @@ async fn a_guard_is_trained_tried_beside_the_reviewer_and_switched_on_and_back()
     let t = lab.train().await;
     let says = t.run(&Command::GuardRound, &reader).await.unwrap();
     assert!(says.contains("a guard") && says.contains("guard: passed, lets through 0 instead of 10") && says.contains("blocks 0 of 2"), "{says}");
+    let about = t.training().about("0001").unwrap();
+    assert_eq!((about.examples + about.tests, t.training().left_out_of("0001").unwrap()), (10, vec![]));
     assert!(reader.told.lock().unwrap().iter().any(|t| t.contains("the guard beside the model fits on the graphics card: 11000 of 11000 MB")));
     assert_eq!(lab.runs_with().as_deref(), Some(""));
 
@@ -525,6 +553,14 @@ async fn a_guard_is_trained_tried_beside_the_reviewer_and_switched_on_and_back()
     assert!(t.run(&Command::On(id()), &reader).await.unwrap_err().contains("judged 0 calls"));
     assert!(t.run(&Command::GuardTry(Some(id())), &reader).await.unwrap_err().contains("no reviewer"));
     std::fs::write(lab.at("reviewers.json"), json!({"first": {"model": "first", "url": "http://127.0.0.1:1/v1"}}).to_string()).unwrap();
+    // Without the log, or without a name for it, nobody would ever ask it.
+    let no_log = Choices { off: Part::ALL.iter().map(|(_, p)| *p).collect(), ..lab.choices.clone() };
+    let without = Train::open(lab.home.path(), &no_log, None).await.unwrap().unwrap().0;
+    assert!(without.run(&Command::GuardTry(Some(id())), &reader).await.unwrap_err().contains("--on outcomes"));
+    lab.set_up("ok", 0.3, json!({}));
+    assert!(lab.train().await.run(&Command::GuardTry(Some(id())), &reader).await.unwrap_err().contains("No guard is set up"));
+    with(3_000);
+    assert_eq!(lab.runs_with().as_deref(), Some(""));
     t.run(&Command::GuardTry(Some(id())), &reader).await.unwrap();
     assert!(lab.runs_with().unwrap().contains("guard=") && t.run(&Command::Guard, &reader).await.unwrap().contains("0 of 200"));
 

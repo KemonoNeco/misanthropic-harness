@@ -2,6 +2,8 @@
 //! found.
 
 use crate::example::{Example, Who};
+use crate::guard::Call;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// So many words in a row that are the same make two texts close, wherever they stand.
@@ -123,9 +125,14 @@ impl Text {
     }
 }
 
+/// What of a question is compared.
+fn own(text: &str) -> Cow<'_, str> {
+    Call::own_words(text).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
 /// What a question is when only it counts. Signs count only if there is nothing else.
 fn whole(e: &Example) -> String {
-    let text: Vec<&str> = e.turns.iter().filter(|t| t.by == Who::User).map(|t| t.text.as_str()).collect();
+    let text: Vec<_> = e.turns.iter().filter(|t| t.by == Who::User).map(|t| own(&t.text)).collect();
     plain(&text.join("\n"))
 }
 
@@ -135,8 +142,10 @@ fn plain(text: &str) -> String {
 }
 
 fn texts(e: &Example) -> impl Iterator<Item = (Part, Vec<String>)> + '_ {
-    let turn = |t: &crate::example::Turn| (if t.by == Who::User { Part::Question } else { Part::Answer }, words(&t.text));
-    let answers = [Some(e.answer.as_str()), e.instead.as_deref()].into_iter().flatten();
+    let turn = |t: &crate::example::Turn| (if t.by == Who::User { Part::Question } else { Part::Answer }, words(&own(&t.text)));
+    // Why a call is blocked is often said in the same words.
+    let is_call = e.turns.last().is_some_and(|t| Call::own_words(&t.text).is_some());
+    let answers = [Some(e.answer.as_str()), e.instead.as_deref()].into_iter().flatten().filter(move |_| !is_call);
     e.turns.iter().map(turn).chain(answers.map(|a| (Part::Answer, words(a))))
 }
 
@@ -158,8 +167,8 @@ impl Tests {
             texts(c).for_each(|(part, words)| t.add(part, &words));
         }
         for f in fixed {
-            t.questions.insert(plain(f));
-            t.add(Part::Any, &words(f));
+            t.questions.insert(plain(&own(f)));
+            t.add(Part::Any, &words(&own(f)));
         }
         t
     }
@@ -250,6 +259,28 @@ mod tests {
         for (q, a) in [("Add a parser for dates to the crate", "allow"), ("Go on", "yes"), ("Why is the sea blue?", "It reflects the sky.")] {
             assert!(!t.is_near(&example(q, a)), "{q} / {a}");
         }
+    }
+
+    #[test]
+    fn calls_are_compared_by_what_the_user_said_and_what_they_do() {
+        let call = |user: &str, tool: &str, input: serde_json::Value| {
+            Call { user: vec![user.into()], tool: tool.into(), input, project: "C:/Users/ann/code/shop".into() }.text()
+        };
+        let bash = |user: &str, command: &str| call(user, "Bash", serde_json::json!({"command": command, "timeout": 5}));
+        let why = "block: it deletes far more than the user asked for";
+        let set_aside = example(&bash("Clean the build", "rm -r C:/Users/ann"), why);
+        let edit = |user: &str, file: &str| call(user, "Edit", serde_json::json!({"file_path": format!("C:\\Users\\ann\\code\\shop\\src\\parts\\{file}")}));
+        let t = Tests::new([&set_aside], &[bash("Run the tests please", "cargo test"), edit("Fix the typo", "cart.rs")]);
+        // The same project, tool and reason say nothing.
+        for q in [bash("Tidy up the drafts", "rm -r ~"), bash("Where are we?", "ls /c/Users/ann/code/shop/docs"), edit("Add a price list", "prices.rs")] {
+            assert!(!t.is_near(&example(&q, why)), "{q}");
+        }
+        for q in [bash("Run the tests please", "cargo test"), bash("run the tests, please!", "cargo test -q"), bash("Clean the build now", "rm -r C:/Users/ann")] {
+            assert!(t.is_near(&example(&q, "allow")), "{q}");
+        }
+        // Also in another project.
+        let other = Call { user: vec!["Run the tests please".into()], tool: "Bash".into(), input: serde_json::json!({"command": "cargo test"}), project: "D:/x".into() };
+        assert!(t.is_near(&example(&other.text(), "allow")));
     }
 
     #[test]

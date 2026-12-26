@@ -240,13 +240,14 @@ impl Training {
         self.ids()?.iter().map(|id| self.about(id)).collect()
     }
 
-    /// A text for the user if there are at least `every` examples that the last round did not have. The same amount is told once, and more
+    /// A text for the user if there are at least `every` examples that the last round did not have, nor left out for its tests. The same amount is told once, and more
     /// of it once there are as many again. This begins nothing. With 0, it says nothing.
     pub fn enough(&self, found: &Collected, every: usize) -> Result<Option<String>, String> {
         let last = self.rounds()?.into_iter().rfind(|a| a.purpose == For::Talk && a.stage == Stage::Trained).map(|a| a.id);
         let mut had = BTreeSet::new();
         if let Some(id) = &last {
             had.extend(self.examples_of(id)?.into_iter().chain(self.tests_of(id)?).map(|e| e.id));
+            had.extend(self.left_out_of(id)?.into_iter().filter(|l| matches!(l.why, Why::NearTest | Why::FromTests)).map(|l| l.id));
         }
         let new: Vec<_> = found.examples.iter().filter(|e| e.purpose == For::Talk && !had.contains(&e.id)).collect();
         let amount = new.len().checked_div(every).unwrap_or(0) * every;
@@ -725,18 +726,21 @@ impl Training {
         let id = id.to_string();
         self.switch(Box::new(move |t, s| {
             let a = t.may_run(&id)?;
+            let mut says = vec![];
             if a.purpose == For::Guard {
                 let n = t.judged(&id)?;
                 if n < DECISIONS {
                     return Err(format!("The guard {id} judged {n} calls without effect so far. It takes {DECISIONS}."));
                 }
-                s.beside.take_if(|b| *b == id);
+                // Only one guard runs at a time, see `try_beside`.
+                let other = s.beside.take().filter(|b| *b != id);
+                says.extend(other.map(|b| format!("The guard {b} does not judge along any more.")));
             }
             let all = s.on.entry(a.purpose).or_default();
             if all.last() != Some(&id) {
                 all.push(id);
             }
-            Ok(vec![])
+            Ok(says)
         }))
         .await
     }
@@ -774,13 +778,20 @@ impl Training {
         .await
     }
 
-    /// Lets the local model also run with this guard, so that it can judge along without any effect. Nothing ends that.
+    /// Lets the local model also run with this guard, so that it can judge along without any effect. Nothing ends that. While another
+    /// guard is on, this is refused: the local model answers for a guard under one name, so nobody could tell whose verdict it was.
     pub async fn try_beside(&self, id: Option<&str>) -> Result<Vec<String>, String> {
         let id = id.map(String::from);
         self.switch(Box::new(move |t, s| {
             if let Some(id) = &id {
                 if t.may_run(id)?.purpose != For::Guard {
                     return Err(format!("The adapter {id} is no guard."));
+                }
+                if let Some(on) = s.on.get(&For::Guard).and_then(|all| all.last()) {
+                    return Err(format!(
+                        "The guard {on} is on, and nobody could tell its verdicts from those of {id}. Switch it off first. It keeps its \
+                         decisions, so it can be switched on again at any time."
+                    ));
                 }
             }
             s.beside = id;

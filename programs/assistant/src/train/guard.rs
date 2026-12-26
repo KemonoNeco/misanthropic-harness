@@ -13,9 +13,9 @@ use super::Turn;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Case, Reviewer, Verdict};
 use misan_harness::model::{Message, Model, Request, Stop};
-use misan_plugin_training::{Example, For, Given, Origin};
+use misan_plugin_training::{guard, Example, For, Given, Origin};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -50,13 +50,9 @@ pub(super) struct Call {
     service: Option<String>,
 }
 
-fn question(user: &[String], tool: &str, input: &Value, project: &str) -> String {
-    json!({"user": user, "tool": tool, "input": input, "project": project}).to_string()
-}
-
 impl Call {
     pub fn text(&self) -> String {
-        question(&self.user, &self.tool, &self.input, &self.project)
+        guard::Call { user: self.user.clone(), tool: self.tool.clone(), input: self.input.clone(), project: self.project.clone() }.text()
     }
 
     /// Those of one project are never split, and later lines count as newer.
@@ -116,7 +112,8 @@ impl Reviewer for Tuned {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let project = misan_harness::settings::display(Path::new(&case.project));
-            judge(&*self.0, &[Turn::user(question(&case.user_messages, &case.tool, &case.input, &project))]).await
+            let call = guard::Call { user: case.user_messages.clone(), tool: case.tool.clone(), input: case.input.clone(), project };
+            judge(&*self.0, &[Turn::user(call.text())]).await
         })
     }
 }

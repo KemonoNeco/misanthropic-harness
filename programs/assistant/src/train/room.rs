@@ -25,20 +25,24 @@ pub(super) enum Load {
 }
 
 impl Memory {
-    async fn room(&self, computer: &dyn Computer, local: &LocalModel) -> Option<u64> {
+    async fn room(&self, has_guard: bool, computer: &dyn Computer, local: &LocalModel) -> Option<u64> {
         if self.free.is_some() {
             return self.free;
         }
         let card = self.card?;
         // With several cards, nobody knows which one the model is on.
         let [now] = computer.cards().await[..] else { return None };
-        // The model itself makes room, or is counted already.
-        let own = if computer.loaded(local).await { self.model? } else { 0 };
+        // The model itself and its guard make room, or are counted already.
+        let own = match (computer.loaded(local).await, has_guard) {
+            (true, true) => self.model? + self.guard?,
+            (true, false) => self.model?,
+            (false, _) => 0,
+        };
         Some(card.saturating_sub(now.memory_mb.saturating_sub(own)))
     }
 
-    /// Says that it fits, or that nobody can say so. An error says that it does not.
-    pub async fn says(&self, load: Load, computer: &dyn Computer, local: &LocalModel) -> Result<String, String> {
+    /// Says that it fits, or that nobody can say so. An error says that it does not. `has_guard`: the model runs with a guard when it runs.
+    pub async fn says(&self, load: Load, has_guard: bool, computer: &dyn Computer, local: &LocalModel) -> Result<String, String> {
         let (what, parts) = match load {
             Load::Training => ("the training", vec![("the training", self.training)]),
             Load::ModelWithGuard => ("the guard beside the model", vec![("the model", self.model), ("its guard", self.guard)]),
@@ -47,7 +51,7 @@ impl Memory {
         let Some(parts) = parts else {
             return Ok(format!("Whether {what} fits on the graphics card is not known, since its size is not given under `memory` in {}.", super::SETTINGS));
         };
-        let Some(room) = self.room(computer, local).await else {
+        let Some(room) = self.room(has_guard, computer, local).await else {
             return Ok(format!("Whether {what} fits on the graphics card is not known, since nothing says how much room there is."));
         };
         fits(room, &parts)?;
@@ -79,23 +83,29 @@ mod tests {
         let local = LocalModel { address: "http://127.0.0.1:1".into(), model: None, key: None };
         let of = |text: &str| serde_json::from_str::<Memory>(text).unwrap();
         let all = of(r#"{"card": 12000, "model": 8000, "guard": 3000, "training": 10000}"#);
-        let guard = |pc: Pc| { let (all, local) = (all.clone(), local.clone()); async move { all.says(Load::ModelWithGuard, &pc, &local).await } };
+        let guard = |pc: Pc| { let (all, local) = (all.clone(), local.clone()); async move { all.says(Load::ModelWithGuard, false, &pc, &local).await } };
         assert!(guard(Pc(vec![9_000], true)).await.unwrap().contains("fits on the graphics card: 11000 of 11000 MB"));
         let no = guard(Pc(vec![9_500], true)).await.unwrap_err();
         assert!(no.contains("it has 10500 MB, and 11000 MB are needed") && no.contains("its guard 3000 MB"), "{no}");
         // What is there without the model is by others.
         assert!(guard(Pc(vec![1_500], false)).await.is_err());
         // The model makes room for the training.
-        assert!(all.says(Load::Training, &Pc(vec![9_500], true), &local).await.is_ok());
-        assert!(all.says(Load::Training, &Pc(vec![10_500], true), &local).await.is_err());
+        assert!(all.says(Load::Training, false, &Pc(vec![9_500], true), &local).await.is_ok());
+        assert!(all.says(Load::Training, false, &Pc(vec![10_500], true), &local).await.is_err());
+        // And so does a guard that is loaded with it.
+        let with_guard = |mb: u64, load| { let (all, local) = (all.clone(), local.clone()); async move { all.says(load, true, &Pc(vec![mb], true), &local).await } };
+        assert!(with_guard(12_000, Load::ModelWithGuard).await.unwrap().contains("11000 of 11000 MB"));
+        assert!(with_guard(13_000, Load::Training).await.unwrap().contains("10000 of 10000 MB") && with_guard(13_500, Load::Training).await.is_err());
+        let unknown = of(r#"{"card": 12000, "model": 8000, "training": 10000}"#);
+        assert!(unknown.says(Load::Training, true, &Pc(vec![11_500], true), &local).await.unwrap().contains("not known"));
         // The user knows best, and the card is not asked.
         let free = of(r#"{"free": 11000, "card": 1, "model": 8000, "guard": 3000}"#);
-        assert!(free.says(Load::ModelWithGuard, &Pc(vec![], false), &local).await.unwrap().contains("11000 of 11000"));
+        assert!(free.says(Load::ModelWithGuard, false, &Pc(vec![], false), &local).await.unwrap().contains("11000 of 11000"));
         // Without a number or with cards that can't be told apart, it says that it does not know.
-        assert!(free.says(Load::Training, &Pc(vec![], false), &local).await.unwrap().contains("not known"));
+        assert!(free.says(Load::Training, false, &Pc(vec![], false), &local).await.unwrap().contains("not known"));
         for cards in [vec![], vec![1, 2]] {
             assert!(guard(Pc(cards, true)).await.unwrap().contains("not known"));
         }
-        assert!(Memory::default().says(Load::ModelWithGuard, &Pc(vec![1], true), &local).await.unwrap().contains("not known"));
+        assert!(Memory::default().says(Load::ModelWithGuard, false, &Pc(vec![1], true), &local).await.unwrap().contains("not known"));
     }
 }
