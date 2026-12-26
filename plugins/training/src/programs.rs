@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 pub struct Work {
     /// The original model, never one that was tuned before.
     pub base: String,
-    /// A file with one JSON object in each line: `id`, `messages` with `role` and `content`, of which the last is the answer
-    /// to learn, and `rejected`, the answer that the user corrected, if there is one.
+    /// A file with one JSON object in each line: `id`, `messages` with `role` and `content`, of which the first can be from `system`
+    /// and the last is the answer to learn, and `rejected`, the answer that the user corrected, if there is one.
     pub examples: PathBuf,
     /// An empty folder, for the adapter and nothing else.
     pub output: PathBuf,
@@ -67,6 +67,12 @@ pub trait Tests: Send + Sync {
 
     /// Answers the cases that were set aside, and those of fixed tests.
     fn ask<'a>(&'a self, model: Running<'a>, cases: &'a [Example]) -> BoxFuture<'a, Result<Vec<Answer>, String>>;
+
+    /// Asks the model that runs now, which is the original one, with this text before the question if there is any. The answers are
+    /// trained on. Only needed with [`Sources::asked`](crate::Sources::asked).
+    fn answer<'a>(&'a self, _system: Option<&'a str>, _question: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async { Err("nobody can ask the local model for examples".into()) })
+    }
 
     /// Says from both which tests were passed. See [`crate::measure`].
     fn judge(&self, purpose: For, original: &[Answer], tuned: &[Answer]) -> Vec<Tested>;

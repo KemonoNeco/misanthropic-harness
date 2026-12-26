@@ -61,6 +61,27 @@ pub fn holds(text: &str, known: &str) -> f64 {
     if known.is_empty() { 0.0 } else { there as f64 / known.len() as f64 }
 }
 
+/// Which of these texts a new one was most likely written like, by how often they use each of its words. Nothing if two fit equally well.
+pub fn most_like(text: &str, of: &[String]) -> Option<usize> {
+    let (new, all) = (counted(text), of.iter().map(|t| counted(t)).collect::<Vec<_>>());
+    let kinds = all.iter().flat_map(|t| t.keys()).collect::<HashSet<_>>().len();
+    // Each word counts once more than it occurs, so that an unknown one rules nothing out.
+    let fits = |t: &HashMap<String, usize>| {
+        let room = (t.values().sum::<usize>() + kinds + 1) as f64;
+        // In a fixed order, since sums of the same numbers can differ by it.
+        let mut parts: Vec<f64> = new.iter().map(|(w, n)| *n as f64 * ((t.get(w).unwrap_or(&0) + 1) as f64 / room).ln()).collect();
+        parts.sort_by(f64::total_cmp);
+        parts.iter().sum::<f64>()
+    };
+    let mut found: Vec<_> = all.iter().map(fits).enumerate().collect();
+    found.sort_by(|a, b| b.1.total_cmp(&a.1));
+    match found[..] {
+        [(i, _)] => Some(i),
+        [(i, a), (_, b), ..] if a > b => Some(i),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
     Question,
@@ -189,6 +210,7 @@ mod tests {
         Example {
             id: String::new(),
             purpose: For::Talk,
+            system: None,
             turns: vec![Turn::user(question)],
             answer: answer.into(),
             instead: None,
@@ -241,6 +263,8 @@ mod tests {
     fn how_alike_two_texts_are_goes_by_their_words() {
         assert_eq!((alike("The sea, the sky", "the SKY the sea!"), alike("a b", "c"), alike("", "")), (1.0, 0.0, 0.0));
         assert!(alike("Rain falls on the plain", "Rain falls again on the plain.") > alike("Rain falls on the plain", "It rains."));
+        let of = ["the calm sea, the sea".to_string(), "a loud town".to_string()];
+        assert_eq!((most_like("A calm sea", &of), most_like("a town", &of), most_like("", &of), most_like("x", &[])), (Some(0), Some(1), None, None));
         assert_eq!((holds("It is the river Danube, of course", "the Danube"), holds("the Rhine", "the Danube"), holds("x", "?")), (1.0, 0.5, 0.0));
     }
 }

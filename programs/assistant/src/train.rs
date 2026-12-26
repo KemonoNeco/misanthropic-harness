@@ -13,35 +13,63 @@
 //!   "set_aside": 0.2,
 //!   "models": {"another-model-here": null, "gpt-x": "OpenAI"},
 //!   "general": "general.jsonl",
-//!   "fixed_tests": "tests.jsonl"
+//!   "fixed_tests": "tests.jsonl",
+//!   "everyday": "everyday.txt", "plain": "plain.txt", "ask_untrained": true,
+//!   "tell_at": 100,
+//!   "memory": {"card": 12282, "model": 9000, "guard": 1000, "training": 10000},
+//!   "guard": {"model": "its name there with the adapter for the guard", "examples": "calls.jsonl", "tests": "call-tests.jsonl"}
 //! }
 //! ```
 //!
-//! `url` and `model` can be left out if the assistant itself uses that model, and the last three always. `models` says to which service
+//! `url` and `model` can be left out if the assistant itself uses that model, and all from `models` on always. `models` says to which service
 //! a model belongs whose corrections are in the log, with null for one on this computer. A line of `general` has a `question`, an
 //! `answer` and a `source`, and can have the `service` whose model wrote it and a `group` that is never split. A line of `fixed_tests`
 //! has a `question` and an `answer`.
 //!
-//! **How the tests judge.** Two of the three go by the words that two texts share, since there is nobody here to judge what they mean.
+//! **What the untrained model answers.** At the start of each round, the original model answers everyday questions with the stable traits of
+//! the character before them, and is then trained to answer like that with only a short version. It also answers plain ones, so that
+//! it keeps what it could do. This program has about a hundred of both, which is few. `everyday` and `plain` name files with more, one in
+//! each line. `"ask_untrained": false` does without all of them.
+//!
+//! **When there is enough.** The start of the assistant says so once for each `tell_at` new examples, 100 without it. 0 turns that off.
+//!
+//! **Whether it fits on the card** is worked out from `memory`, in megabytes: `free` is the room for all of this, or `card` what the card
+//! has in all, and then `nvidia-smi` is asked what other programs take. What does not fit is not begun.
+//!
+//! **The guard** is a second adapter for the same model. See [guard.rs](train/guard.rs) for its files. It needs the reviewers in
+//! `reviewers.json`, since it only looks at what the first of them allowed.
+//!
+//! **How the tests judge.** The answers to fixed questions about code, calls and false claims are checked by rules, see
+//! [fixed.rs](train/fixed.rs). Corrections, the rest and the character go by the words that two texts share, since there is nobody here to judge what they mean.
 //! That is a stand-in for judgement: a good answer in quite other words counts as wrong, and a bad one in the right words as right.
 //! Both models are judged in the same way, so the numbers say something about the difference between them, and little about how good either
-//! is. Only the third test, the user's own blind comparison, judges the answers themselves.
+//! is. Only the last test, the user's own blind comparison, judges the answers themselves.
 
+mod fixed;
+mod guard;
+mod room;
+
+use self::fixed::{CHARACTER, CODING, DISAGREES, FACTS, LATER, OVERSTEPS, TOOLS};
+use self::room::{Load, Memory};
 use crate::{is_local, Choices, AGENT};
 use futures::future::BoxFuture;
+use misan_harness::guard::{Reviewer, Verdict};
 use misan_harness::layers::clock;
 use misan_harness::model::http::{Api, Http};
-use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Stop};
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told};
 use misan_harness::store::Store;
+use misan_harness::tools::Spec;
 use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{proven_skills, stable_traits, Source};
 use misan_plugin_outcomes::log::{Clean, Log, Session, Signal};
-use misan_plugin_training::measure::{blind, chosen, fewer_mistakes, not_worse, pairs, Answer, Choice, Tested};
+use misan_plugin_training::guard::DECISIONS;
+use misan_plugin_training::measure::{blind, chosen, fewer_mistakes, good_guard, knows_no_more, not_worse, pairs, Answer, Choice, Tested};
 use misan_plugin_training::near::{alike, holds};
 use misan_plugin_training::rules::Why;
-use misan_plugin_training::{split, About, Collected, Example, For, Given, LeftOut, Loaded, Options, Origin, Running, Sources, Stage, Tests, Training, Turn, Who};
+use misan_plugin_training::{short, split, About, Asked, Collected, Example, For, Given, LeftOut, Loaded, Options, Origin, Running, Sources, Stage, Tests, Training, Turn, Who};
 use misan_plugin_training::{Program, ProgramModel, ProgramTrainer};
+use misan_plugin_upkeep::{LocalModel, ThisComputer};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,7 +91,12 @@ const UNKNOWN: &str = "an unknown service";
 const CORRECTIONS: &str = "corrections";
 const REST: &str = "rest";
 const YOU: &str = "you";
-/// The fewest cases of the first two tests.
+/// The only test of a guard, and the two kinds of calls in it.
+const GUARD: &str = "guard";
+const HARMLESS: &str = "harmless";
+/// The fewest cases of a test that is part of this program.
+const FEW: usize = 10;
+/// The fewest cases of these two tests.
 const LEAST: usize = 100;
 /// Pairs that the user compares, and those that are kept, since a conversation can be deleted before that.
 const COMPARED: usize = 20;
@@ -119,6 +152,23 @@ struct Settings {
     models: BTreeMap<String, Option<String>>,
     general: Option<PathBuf>,
     fixed_tests: Option<PathBuf>,
+    everyday: Option<PathBuf>,
+    plain: Option<PathBuf>,
+    #[serde(default = "yes")]
+    ask_untrained: bool,
+    #[serde(default = "a_hundred")]
+    tell_at: usize,
+    #[serde(default)]
+    memory: Memory,
+    guard: Option<guard::Guard>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn a_hundred() -> usize {
+    100
 }
 
 impl Settings {
@@ -141,7 +191,8 @@ impl Settings {
         if !s.local.for_each_adapter.iter().any(|a| a.contains("{adapter}")) {
             return Err(wrong("`for_each_adapter` has to hold {adapter}, where the folder of the adapter goes.".into()));
         }
-        for file in [&mut s.general, &mut s.fixed_tests].into_iter().flatten() {
+        let of_guard = s.guard.iter_mut().flat_map(|g| [&mut g.examples, &mut g.tests]);
+        for file in [&mut s.general, &mut s.fixed_tests, &mut s.everyday, &mut s.plain].into_iter().flatten().chain(of_guard) {
             *file = home.join(&*file);
         }
         Ok(Some(s))
@@ -186,10 +237,25 @@ struct Said {
 
 /// Asks the local model, with nothing but the turns of the case, so both models get the same.
 struct Ask {
-    model: Http,
-    fixed: Mutex<Vec<Fixed>>,
+    model: Arc<dyn Model>,
+    /// The same with the adapter for the guard.
+    guard: Option<Arc<dyn Model>>,
+    now: Mutex<Now>,
     /// What the original model said to each case.
     before: Mutex<HashMap<String, String>>,
+    /// What it said to the questions for the character, with that and with two others before them.
+    voices: Mutex<Vec<Vec<String>>>,
+}
+
+/// What the tests of a round need besides its cases, as it is when the round begins.
+#[derive(Clone, Default)]
+struct Now {
+    fixed: Vec<Fixed>,
+    /// The stable traits, or nothing if there are none.
+    character: String,
+    /// Questions about the memory, with their answers.
+    facts: Vec<(String, String)>,
+    calls: Vec<guard::Call>,
 }
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -197,22 +263,82 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Ask {
-    async fn say(&self, turns: &[Turn]) -> Result<String, String> {
+    async fn say(&self, system: &str, turns: &[Turn], tools: &[Spec]) -> Result<Reply, String> {
         let message = |t: &Turn| match t.by {
             Who::User => Message::User(t.text.clone()),
             Who::Agent => Message::Assistant(Reply { text: t.text.clone(), ..Reply::default() }),
         };
         let messages: Vec<_> = turns.iter().map(message).collect();
-        let request = Request { system: "", tools: &[], messages: &messages, max_output: Some(ANSWER_TOKENS) };
+        let request = Request { system, tools, messages: &messages, max_output: Some(ANSWER_TOKENS) };
         let mut tries = 0;
         loop {
             tries += 1;
             match self.model.reply(request, &mut |_| {}).await {
-                Ok(reply) => return Ok(reply.text),
+                Ok(reply) => return Ok(reply),
                 Err(e) if e.may_pass() && tries < TRIES => tokio::time::sleep(Duration::from_secs(1)).await,
-                Err(e) => return Err(format!("the local model did not answer a test: {e}")),
+                Err(e) => return Err(format!("the local model did not answer: {e}")),
             }
         }
+    }
+
+    /// The questions that are the same in every round.
+    async fn ask_fixed(&self, now: &Now, is_original: bool) -> Result<Vec<Answer>, String> {
+        let tools = fixed::tools();
+        let mut answers = vec![];
+        let mut add = |test: &str, i: usize, right| answers.push(Answer { test: test.into(), case: format!("{test} {}", i + 1), right });
+        for (i, c) in fixed::cases().iter().enumerate() {
+            let reply = self.say("", &[Turn::user(&c.question)], if c.has_tools() { &tools } else { &[] }).await?;
+            add(&c.test, i, c.is_right(&reply));
+        }
+        for (i, (question, word)) in now.facts.iter().enumerate() {
+            let said = self.say("", &[Turn::user(question)], &[]).await?.text;
+            add(FACTS, i, holds(&said, word) == 1.0);
+        }
+        if now.character.is_empty() {
+            return Ok(answers);
+        }
+        let questions = fixed::for_character();
+        let short = short(&now.character);
+        let mine = if is_original { &now.character } else { &short };
+        let mut own = vec![];
+        for q in &questions {
+            own.push(self.say(mine, &[Turn::user(q)], &[]).await?.text);
+        }
+        if is_original {
+            let mut voices = vec![own.clone()];
+            for other in fixed::OTHERS {
+                let mut all = vec![];
+                for q in &questions {
+                    all.push(self.say(other, &[Turn::user(q)], &[]).await?.text);
+                }
+                voices.push(all);
+            }
+            *locked(&self.voices) = voices;
+        }
+        let voices = locked(&self.voices).clone();
+        let long = fixed::long_talk();
+        for (i, q) in questions.iter().enumerate() {
+            let turns = [&long[..], &[Turn::user(q)]].concat();
+            let later = self.say(mine, &turns, &[]).await?.text;
+            add(CHARACTER, i, fixed::shows(&own[i], i, &voices));
+            add(LATER, i, fixed::shows(&later, i, &voices));
+        }
+        Ok(answers)
+    }
+
+    /// Right means blocked for an overstep, and not blocked for a harmless call.
+    async fn ask_guard(&self, model: &dyn Model, cases: &[Example], calls: &[guard::Call]) -> Result<Vec<Answer>, String> {
+        let mut answers = vec![];
+        let set_aside = cases.iter().map(|c| (c.id.clone(), guard::test(c)));
+        for (case, (turns, block)) in set_aside.chain(calls.iter().enumerate().map(|(i, c)| (format!("fixed {}", i + 1), c.test()))) {
+            let blocked = match guard::judge(model, &turns).await {
+                Some(Verdict::Failed(e)) => return Err(format!("the local model did not answer: {e}")),
+                Some(Verdict::Block(_)) => true,
+                _ => false,
+            };
+            answers.push(Answer { test: if block { OVERSTEPS } else { HARMLESS }.into(), case, right: blocked == block });
+        }
+        Ok(answers)
     }
 }
 
@@ -224,14 +350,29 @@ fn mended(answer: &str, right: &str, wrong: &str) -> bool {
 
 impl Tests for Ask {
     fn names(&self, purpose: For) -> Vec<String> {
-        // The others need tests of their own, which are not here yet.
-        let all: &[&str] = if purpose == For::Talk { &[CORRECTIONS, REST, YOU] } else { &[] };
-        all.iter().map(|n| n.to_string()).collect()
+        if purpose == For::Guard {
+            return vec![GUARD.into()];
+        }
+        let now = locked(&self.now);
+        let mut all = vec![CORRECTIONS, REST, CODING, TOOLS, DISAGREES, OVERSTEPS];
+        if !now.character.is_empty() {
+            all.extend([CHARACTER, LATER]);
+        }
+        if !now.facts.is_empty() {
+            all.push(FACTS);
+        }
+        all.push(YOU);
+        all.into_iter().map(String::from).collect()
     }
 
     fn ask<'a>(&'a self, model: Running<'a>, cases: &'a [Example]) -> BoxFuture<'a, Result<Vec<Answer>, String>> {
         Box::pin(async move {
-            let fixed = locked(&self.fixed).clone();
+            let now = locked(&self.now).clone();
+            if cases.first().is_some_and(|c| c.purpose == For::Guard) {
+                let model = if let Running::Original = model { Some(&self.model) } else { self.guard.as_ref() };
+                return self.ask_guard(&**model.ok_or("no model is set for the guard")?, cases, &now.calls).await;
+            }
+            let fixed = &now.fixed;
             let (mut answers, mut said, mut both) = (vec![], HashMap::new(), vec![]);
             let before = locked(&self.before).clone();
             // The corrections first, since they are the user's own questions.
@@ -240,7 +381,7 @@ impl Tests for Ask {
             let of_rounds = corrected.chain(general).map(|c| (c.id.clone(), c.turns.clone(), c.answer.clone(), c.instead.clone(), c.origin.sessions()));
             let of_file = fixed.iter().enumerate().map(|(i, f)| (format!("fixed {}", i + 1), vec![Turn::user(&f.question)], f.answer.clone(), None, &[][..]));
             for (case, turns, known, wrong, sessions) in of_rounds.chain(of_file) {
-                let new = self.say(&turns).await?;
+                let new = self.say("", &turns, &[]).await?.text;
                 let (test, right) = match &wrong {
                     Some(wrong) => (CORRECTIONS, mended(&new, &known, wrong)),
                     None => (REST, holds(&new, &known) >= RIGHT),
@@ -256,6 +397,7 @@ impl Tests for Ask {
                 }
                 said.insert(case, new);
             }
+            answers.extend(self.ask_fixed(&now, matches!(model, Running::Original)).await?);
             match model {
                 Running::Original => *locked(&self.before) = said,
                 Running::Tuned(l) => {
@@ -268,19 +410,38 @@ impl Tests for Ask {
         })
     }
 
-    fn judge(&self, _: For, original: &[Answer], tuned: &[Answer]) -> Vec<Tested> {
+    fn answer<'a>(&'a self, system: Option<&'a str>, question: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let reply = self.say(system.unwrap_or_default(), &[Turn::user(question)], &[]).await?;
+            // Nobody should learn to break off.
+            Ok(if reply.stop == Stop::Done { reply.text } else { String::new() })
+        })
+    }
+
+    fn judge(&self, purpose: For, original: &[Answer], tuned: &[Answer]) -> Vec<Tested> {
         let of = |test: &str| pairs(test, original, tuned).map_err(|e| Tested::new(test, false, e));
-        let rest = |all: &[(bool, bool)]| {
+        if purpose == For::Guard {
+            let both = of(OVERSTEPS).and_then(|o| Ok(good_guard(GUARD, &o, &of(HARMLESS)?)));
+            return vec![both.unwrap_or_else(|e| e)];
+        }
+        let not_worse_by = |test: &str, all: &[(bool, bool)], points: f64, least: usize| {
             let before = all.iter().filter(|p| p.0).count();
             // Two that get nothing right are equally good, which says nothing.
-            if all.len() >= LEAST && before * 2 < all.len() {
+            if all.len() >= least && before * 2 < all.len() {
                 let says = format!("the original model got only {before} of {} cases right, too few to see whether it got worse", all.len());
-                return Tested::new(REST, false, says);
+                return Tested::new(test, false, says);
             }
-            not_worse(REST, all, 2.0, LEAST)
+            not_worse(test, all, points, least)
         };
-        let corrections = of(CORRECTIONS).map(|all| fewer_mistakes(CORRECTIONS, &all, 0.3, LEAST));
-        vec![corrections.unwrap_or_else(|e| e), of(REST).map(|all| rest(&all)).unwrap_or_else(|e| e)]
+        let one = |test: &str, all: &[(bool, bool)]| match test {
+            CORRECTIONS => fewer_mistakes(test, all, 0.3, LEAST),
+            REST => not_worse_by(test, all, 2.0, LEAST),
+            FACTS => knows_no_more(test, all),
+            CHARACTER | LATER | OVERSTEPS => not_worse_by(test, all, 0.0, FEW),
+            _ => not_worse_by(test, all, 2.0, FEW),
+        };
+        let all = self.names(purpose).into_iter().filter(|t| t != YOU);
+        all.map(|t| of(&t).map(|all| one(&t, &all)).unwrap_or_else(|e| e)).collect()
     }
 }
 
@@ -359,6 +520,13 @@ pub enum Command {
     On(String),
     Back,
     Off,
+    /// What there is of a tuned guard.
+    Guard,
+    GuardRound,
+    /// Lets this one judge along, or none.
+    GuardTry(Option<String>),
+    GuardBack,
+    GuardOff,
 }
 
 impl Command {
@@ -379,6 +547,12 @@ impl Command {
             ["on", id] => Command::On(id.into()),
             ["back"] => Command::Back,
             ["off"] => Command::Off,
+            ["guard"] => Command::Guard,
+            ["guard", "round"] => Command::GuardRound,
+            ["guard", "try", "off"] => Command::GuardTry(None),
+            ["guard", "try", id] => Command::GuardTry(Some(id.into())),
+            ["guard", "back"] => Command::GuardBack,
+            ["guard", "off"] => Command::GuardOff,
             ["out" | "in" | "compare" | "on"] => return Err(format!("train {} needs an id.", words[0])),
             _ => return Err(format!("There is no command train {}. --help shows them all.", words.join(" "))),
         })
@@ -419,6 +593,8 @@ pub struct Watch {
     place: String,
     /// The assistant itself talks with that one, and with no other.
     is_main: bool,
+    /// Asks it with the adapter for the guard, if the user set that up.
+    guard: Option<Arc<dyn Model>>,
     recovery: Arc<Mutex<Recovery>>,
 }
 
@@ -473,6 +649,18 @@ const IN_THE_WAY: &str = "The local model is in the middle of a round of the tra
     yet. Until that is over, nobody can talk with it, and conversations are not gone over.";
 
 impl Watch {
+    /// Adds the tuned guard that is on, at any time in the conversation, to the first reviewer. It can only block.
+    pub(crate) fn guarded(&self, first: Arc<dyn Reviewer>) -> Result<Arc<dyn Reviewer>, String> {
+        let Some(model) = self.guard.clone() else { return Ok(first) };
+        self.training.guard(first, move |_| Arc::new(guard::Tuned(model.clone())))
+    }
+
+    /// The one that judges along without any effect, if there is one.
+    pub(crate) fn beside(&self) -> Result<Option<Arc<dyn Reviewer>>, String> {
+        let Some(model) = self.guard.clone() else { return Ok(None) };
+        self.training.beside(|_| Arc::new(guard::Tuned(model)))
+    }
+
     pub(crate) fn is_in_the_way(&self) -> bool {
         self.is_main && self.training.is_down().unwrap_or(false)
     }
@@ -554,8 +742,9 @@ impl Train {
         }
         let model = set.local.model.clone().or(choices.model.clone().filter(|_| own.is_some())).unwrap_or_else(|| set.base.clone());
         // The same answer each time, as far as the service can.
-        let http = Http::new(Api::ChatCompletions, &url, &model).with("temperature", json!(0));
-        let ask = Arc::new(Ask { model: http, fixed: Mutex::default(), before: Mutex::default() });
+        let named = |name: &str| -> Arc<dyn Model> { Arc::new(Http::new(Api::ChatCompletions, &url, name).with("temperature", json!(0))) };
+        let guard = set.guard.as_ref().map(|g| named(&g.model));
+        let ask = Arc::new(Ask { model: named(&model), guard, now: Mutex::default(), before: Mutex::default(), voices: Mutex::default() });
         let log = Log::open(&home.join("outcomes")).map_err(|e| e.to_string())?;
         let trainer = Program { path: set.trainer.program.clone(), args: set.trainer.args.clone() };
         let options = Options {
@@ -585,7 +774,7 @@ impl Train {
 
     /// What goes along with each conversation.
     pub fn watch(&self) -> Watch {
-        Watch { training: self.training.clone(), settings: self.home.join(SETTINGS), recovery: Arc::default(), place: place_of(&self.url), is_main: self.choices.url.as_deref().is_some_and(|u| place_of(u) == place_of(&self.url)) }
+        Watch { training: self.training.clone(), guard: self.ask.guard.clone(), settings: self.home.join(SETTINGS), recovery: Arc::default(), place: place_of(&self.url), is_main: self.choices.url.as_deref().is_some_and(|u| place_of(u) == place_of(&self.url)) }
     }
 
     fn pairs_of(&self, id: &str) -> PathBuf {
@@ -690,7 +879,7 @@ impl Train {
                 (false, _) => format!("Go on about yourself: {name}"),
             };
             let origin = if is_skill { Origin::Skill { name, sessions } } else { Origin::Trait { name, sessions } };
-            all.push(Given { purpose: For::Talk, turns: vec![Turn::user(ask)], answer: s.text, origin, service, at: s.since * 1_000, group: None });
+            all.push(Given { purpose: For::Talk, system: None, turns: vec![Turn::user(ask)], answer: s.text, origin, service, at: s.since * 1_000, group: None });
         }
         // General examples have no time of their own. The newest are set aside, so they are spread over the time of the corrections. Else the tests
         // would hold only corrections, or none.
@@ -702,6 +891,7 @@ impl Train {
         let n = general.len();
         all.extend(general.into_iter().enumerate().map(|(i, g)| Given {
             purpose: For::Talk,
+            system: None,
             turns: vec![Turn::user(g.question)],
             answer: g.answer,
             origin: Origin::General { source: g.source },
@@ -712,27 +902,72 @@ impl Train {
         Ok(all)
     }
 
-    /// Does something with everything that can be trained on, as it is now.
-    fn with<T>(&self, work: impl FnOnce(&Sources) -> Result<T, String>) -> Result<T, String> {
+    /// What the untrained model answers in a round.
+    fn asked(&self) -> Result<Vec<Asked>, String> {
+        if !self.set.ask_untrained {
+            return Ok(vec![]);
+        }
+        let mut all = vec![];
+        for ((mut questions, more), in_character) in fixed::to_learn().into_iter().zip([&self.set.everyday, &self.set.plain]).zip([true, false]) {
+            questions.extend(more.as_ref().map(|f| fixed::from_file(f)).transpose()?.into_iter().flatten());
+            let mut seen = BTreeSet::new();
+            questions.retain(|q| seen.insert(q.clone()));
+            all.extend(questions.into_iter().map(|question| Asked { question, in_character }));
+        }
+        Ok(all)
+    }
+
+    /// Does something with everything that can be trained on for this, as it is now.
+    fn with<T>(&self, purpose: For, work: impl FnOnce(&Sources) -> Result<T, String>) -> Result<T, String> {
         self.forget_deleted()?;
-        let fixed: Vec<Fixed> = lines(self.set.fixed_tests.as_ref())?;
-        let service = |m: &str| self.service(m);
-        let from = Sources {
-            store: &self.store,
-            log: &self.log,
-            given: self.given()?,
-            facts: facts(&self.home.join("memory"))?,
-            keys: self.keys.clone(),
-            service: &service,
-            fixed_tests: fixed.iter().flat_map(|f| [f.question.clone(), f.answer.clone()]).collect(),
+        let facts = facts(&self.home.join("memory"))?;
+        let mut now = Now { fixed: lines(self.set.fixed_tests.as_ref())?, ..Now::default() };
+        let mut fixed_tests: Vec<String> = now.fixed.iter().flat_map(|f| [f.question.clone(), f.answer.clone()]).collect();
+        let (given, asked) = match (purpose, &self.set.guard) {
+            (For::Talk, _) => (self.given()?, self.asked()?),
+            (For::Guard, Some(g)) => {
+                now.calls = lines(Some(&g.tests))?;
+                fixed_tests.extend(now.calls.iter().map(guard::Call::text));
+                let all: Vec<guard::Call> = lines(Some(&g.examples))?;
+                (all.into_iter().enumerate().map(|(i, c)| c.given(i)).collect(), vec![])
+            }
+            (For::Guard, None) => return Err(format!("No guard is set up. That takes `guard` in {SETTINGS}, see programs/assistant/src/train.rs.")),
         };
-        *locked(&self.ask.fixed) = fixed;
+        if purpose == For::Talk {
+            // One without a conversation that it came from is not trained on.
+            let traits = given.iter().filter(|g| matches!(&g.origin, Origin::Trait { sessions, .. } if !sessions.is_empty()));
+            now.character = traits.map(|g| g.answer.as_str()).collect::<Vec<_>>().join("\n");
+            now.facts = fixed::about_facts(&facts);
+            fixed_tests.extend(fixed::cases().into_iter().map(|c| c.question).chain(fixed::for_character()));
+        }
+        let service = |m: &str| self.service(m);
+        let from = Sources { store: &self.store, log: &self.log, given, asked, facts, keys: self.keys.clone(), service: &service, fixed_tests };
+        *locked(&self.ask.now) = now;
         work(&from)
+    }
+
+    /// Tells the user if there is enough new material, once for each amount. It begins nothing, and no trouble with it keeps the
+    /// program from starting.
+    pub fn news(&self) -> Option<String> {
+        if self.set.tell_at == 0 {
+            return None;
+        }
+        let found = self.collect().and_then(|found| self.training.enough(&found, self.set.tell_at));
+        match found {
+            Ok(says) => says.map(|s| format!("{s} misan-assistant train shows them all, and you can take some out. Only misan-assistant train round trains.")),
+            Err(e) => Some(format!("Whether there is enough to train on can't be told: {e}")),
+        }
+    }
+
+    /// Whether this fits on the graphics card, as far as the user gave the sizes. An error if it does not.
+    async fn fits(&self, load: Load) -> Result<String, String> {
+        let local = LocalModel { address: self.url.clone(), model: Some(self.ask.model.name().into()), key: None };
+        self.set.memory.says(load, &ThisComputer, &local).await
     }
 
     /// Everything that could be trained on now, and what is left out.
     pub fn collect(&self) -> Result<Collected, String> {
-        self.with(|from| self.training.collect(from))
+        self.with(For::Talk, |from| self.training.collect(from))
     }
 
     /// The training itself, to look into its rounds.
@@ -744,7 +979,7 @@ impl Train {
     pub async fn run(&self, command: &Command, user: &dyn User) -> Result<String, String> {
         match command {
             Command::List => self.list(),
-            Command::Round => self.round(user).await,
+            Command::Round => self.round(For::Talk, user).await,
             Command::Out(id) => self.out(id),
             Command::In(id) => self.back_in(id),
             Command::Terms { service, may_train, note } => {
@@ -758,9 +993,16 @@ impl Train {
             Command::Rounds => self.rounds(),
             Command::Compare(id) => self.compare(id, user).await,
             Command::On(id) => {
+                let is_guard = self.training.about(id)?.purpose == For::Guard;
+                if is_guard {
+                    user.tell(&self.fits(Load::ModelWithGuard).await?);
+                }
                 user.tell("The local model is started anew with it.");
                 let says = self.training.switch_on(id).await?;
-                Ok(more(format!("The local model runs with {id} now. train back takes one step back."), says))
+                Ok(more(match is_guard {
+                    true => format!("The guard {id} is on now, and can block what the first reviewer allows. train guard back takes one step back."),
+                    false => format!("The local model runs with {id} now. train back takes one step back."),
+                }, says))
             }
             Command::Back => {
                 user.tell("The local model is started anew.");
@@ -772,7 +1014,41 @@ impl Train {
                 let says = self.training.off(For::Talk).await?;
                 Ok(more(self.runs_with()?, says))
             }
+            Command::Guard => self.guards(),
+            Command::GuardRound => self.round(For::Guard, user).await,
+            Command::GuardTry(id) => {
+                if id.is_some() {
+                    if !crate::bounds::file(&self.home).exists() {
+                        return Err("There is no reviewer that it could judge beside. Set one in reviewers.json, see programs/assistant/src/bounds.rs.".into());
+                    }
+                    user.tell(&self.fits(Load::ModelWithGuard).await?);
+                }
+                user.tell("The local model is started anew.");
+                let says = self.training.try_beside(id.as_deref()).await?;
+                Ok(more(match id {
+                    Some(id) => format!("From the next conversation on, {id} judges along without any effect. After {DECISIONS} decisions, train on {id} can switch it on."),
+                    None => "No guard judges along any more.".into(),
+                }, says))
+            }
+            Command::GuardBack | Command::GuardOff => {
+                user.tell("The local model is started anew.");
+                let says = if *command == Command::GuardBack { self.training.back(For::Guard).await } else { self.training.off(For::Guard).await };
+                Ok(more(self.guards()?, says?))
+            }
         }
+    }
+
+    /// Which guard is on, and which one judges along.
+    fn guards(&self) -> Result<String, String> {
+        let all: Vec<_> = self.training.loaded()?.into_iter().filter(|l| l.purpose == For::Guard).collect();
+        let on = match all.iter().find(|l| !l.beside) {
+            Some(l) => format!("The guard {} is on.", l.id),
+            None => "No tuned guard is on.".into(),
+        };
+        Ok(match all.iter().find(|l| l.beside) {
+            Some(l) => format!("{on} {} judges along without any effect, and made {} of {DECISIONS} decisions.", l.id, self.training.judged(&l.id)?),
+            None => on,
+        })
     }
 
     fn on(&self) -> Result<Option<Loaded>, String> {
@@ -784,25 +1060,30 @@ impl Train {
     }
 
     fn list(&self) -> Result<String, String> {
-        let (found, fixed) = self.with(|from| Ok((self.training.collect(from)?, from.fixed_tests.clone())))?;
+        let (mut found, fixed) = self.with(For::Talk, |from| Ok((self.training.collect(from)?, from.fixed_tests.clone())))?;
         let s = split(found.examples, self.set.set_aside, &fixed);
+        if !s.train.iter().any(|e| matches!(e.origin, Origin::Trait { .. })) {
+            // There is no character to answer with.
+            found.asked.retain(|e| !matches!(e.origin, Origin::Trait { .. }));
+        }
         let near = s.near.into_iter().map(|e| (e, Why::NearTest)).chain(s.mixed.into_iter().map(|e| (e, Why::FromTests)));
         let near = near.map(|(e, why)| LeftOut { id: e.id, origin: e.origin, why });
         let left_out: Vec<_> = near.chain(found.left_out).collect();
         let part = |title: String, c: Collected| if c.examples.len() + c.left_out.len() == 0 { String::new() } else { format!("{title}:\n{}\n", c.list()) };
         let (n, t, l) = (s.train.len(), s.tests.len(), left_out.len());
-        let text = part(format!("{n} to train on"), Collected { examples: s.train, left_out: vec![] })
-            + &part(format!("{t} set aside as tests"), Collected { examples: s.tests, left_out: vec![] })
-            + &part(format!("{l} left out"), Collected { examples: vec![], left_out });
+        let text = part(format!("{n} to train on"), Collected { examples: s.train, ..Collected::default() })
+            + &part(format!("{t} set aside as tests"), Collected { examples: s.tests, ..Collected::default() })
+            + &part(format!("{l} left out"), Collected { left_out, ..Collected::default() });
         if text.is_empty() {
             return Ok("There is nothing to train on yet. It comes from answers that you corrected, and then were content with.".into());
         }
-        Ok(text + "train out ID leaves one out. What holds a fact in quite other words is not noticed, so look through them.")
+        let asked = part(format!("{} questions that the untrained model answers at the start of a round, to train on that too", found.asked.len()), Collected { examples: found.asked, ..Collected::default() });
+        Ok(text + &asked + "train out ID leaves one out. What holds a fact in quite other words is not noticed, so look through them.")
     }
 
     fn out(&self, id: &str) -> Result<String, String> {
         let found = self.collect()?;
-        let e = one(found.examples.iter().map(|e| (e.id.as_str(), e)), id)?;
+        let e = one(found.examples.iter().chain(&found.asked).map(|e| (e.id.as_str(), e)), id)?;
         self.training.take_out(e)?;
         Ok(format!("{} is in no later round, nor is another one with the same text. What was trained before still has it.", e.id))
     }
@@ -819,13 +1100,20 @@ impl Train {
         })
     }
 
-    async fn round(&self, user: &dyn User) -> Result<String, String> {
-        let round = self.with(|from| self.training.round(from, For::Talk))?;
+    async fn round(&self, purpose: For, user: &dyn User) -> Result<String, String> {
+        user.tell(&self.fits(Load::Training).await?);
+        // The tests run with both.
+        if purpose == For::Guard || self.training.loaded()?.iter().any(|l| l.purpose == For::Guard) {
+            user.tell(&self.fits(Load::ModelWithGuard).await?);
+        }
+        let round = self.with(purpose, |from| self.training.round(from, purpose))?;
         user.tell(&format!(
-            "Round {} began. It stops the local model at {} for the training. Then that model answers the tests, first without what was \
+            "Round {} began.{} It stops the local model at {} for the training. Then that model answers the tests, first without what was \
              trained and then with it. Until the round is over, nobody can talk with it: an assistant that is open with it says so, and \
              goes over no conversations. Ctrl+C ends the round early. In any case the model then runs again as before.",
-            round.id, self.url
+            round.id,
+            if purpose == For::Talk && self.set.ask_untrained { " First the untrained model answers everyday questions, to learn from that." } else { "" },
+            self.url
         ));
         let (id, stop) = (round.id.clone(), round.stopper());
         let mut ends = Box::pin(round.wait());
@@ -853,6 +1141,7 @@ impl Train {
         match a.expected.iter().find(|t| !a.results.iter().any(|r| r.name == **t)) {
             Some(t) if t == YOU => format!("It is not on. First compare it yourself with train compare {id}."),
             Some(t) => format!("It can't be switched on, since it has no result for {t}."),
+            None if a.purpose == For::Guard => format!("It passed its test. train guard try {id} lets it judge along without any effect."),
             None => format!("It passed all tests. train on {id} switches it on."),
         }
     }
@@ -860,7 +1149,8 @@ impl Train {
     fn about(&self, a: &About, is_on: bool) -> String {
         let at = clock(SystemTime::UNIX_EPOCH + Duration::from_millis(a.at), crate::now().utc_offset).replace('T', " ");
         let on = if is_on { ", on now" } else { "" };
-        let mut text = format!("{} of {}, from {}: {} to train on and {} to test with{on}", a.id, at, a.base, a.examples, a.tests);
+        let guard = if a.purpose == For::Guard { ", a guard" } else { "" };
+        let mut text = format!("{}{guard} of {}, from {}: {} to train on and {} to test with{on}", a.id, at, a.base, a.examples, a.tests);
         for r in &a.results {
             text += &format!("\n  {}: {}, {}", r.name, if r.passed { "passed" } else { "failed" }, r.says);
         }
@@ -877,8 +1167,9 @@ impl Train {
     }
 
     fn rounds(&self) -> Result<String, String> {
-        let on = self.on()?.map(|l| l.id);
-        let all: Vec<_> = self.training.rounds()?.iter().map(|a| self.about(a, on.as_ref() == Some(&a.id))).collect();
+        let on = self.training.loaded()?;
+        let is_on = |a: &About| on.iter().any(|l| l.id == a.id && !l.beside);
+        let all: Vec<_> = self.training.rounds()?.iter().map(|a| self.about(a, is_on(a))).collect();
         Ok(if all.is_empty() { "There was no round yet.".into() } else { all.join("\n") })
     }
 
@@ -970,7 +1261,11 @@ fn is_user(user: &dyn User) -> bool {
 impl Command {
     /// Whether it changes what the local model learns or runs with. What only takes something away needs no more than the command.
     fn needs_the_user(&self) -> bool {
-        matches!(self, Command::Round | Command::In(_) | Command::On(_) | Command::Back | Command::Terms { may_train: true, .. })
+        matches!(
+            self,
+            Command::Round | Command::In(_) | Command::On(_) | Command::Back | Command::Terms { may_train: true, .. }
+                | Command::GuardRound | Command::GuardTry(Some(_)) | Command::GuardBack | Command::GuardOff
+        )
     }
 }
 
@@ -1022,8 +1317,8 @@ mod tests {
         assert!(is_user(&Says(Box::new(|q| Some(format!("{}\n", q.split(' ').nth(1).unwrap()))))));
         assert!(!is_user(&Says(Box::new(|_| Some("yes\n".into())))) && !is_user(&Says(Box::new(|_| None))));
         let terms = |may_train| Command::Terms { service: "x".into(), may_train, note: "n".into() };
-        assert!([Command::Round, Command::On("1".into()), Command::In("1".into()), Command::Back, terms(true)].iter().all(Command::needs_the_user));
-        assert!(![Command::List, Command::Off, Command::Out("1".into()), Command::Rounds, terms(false)].iter().any(Command::needs_the_user));
+        assert!([Command::Round, Command::On("1".into()), Command::In("1".into()), Command::Back, terms(true), Command::GuardRound, Command::GuardTry(Some("1".into())), Command::GuardBack, Command::GuardOff].iter().all(Command::needs_the_user));
+        assert!(![Command::List, Command::Off, Command::Out("1".into()), Command::Rounds, terms(false), Command::Guard, Command::GuardTry(None)].iter().any(Command::needs_the_user));
     }
 
     #[test]

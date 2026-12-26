@@ -3,6 +3,7 @@
 //! answers. So nothing here says how good a tuned model is.
 
 use futures::future::BoxFuture;
+use misan_assistant::bounds::Reviewers;
 use misan_assistant::train::{Command, Train, User};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::agent::Ended;
@@ -69,12 +70,43 @@ fn answer(mut to: TcpStream, model: &Path, known: &Known) -> std::io::Result<()>
         return write!(to, "HTTP/1.1 400 Down\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
     };
     let body: Value = serde_json::from_slice(&body).unwrap();
-    let question = body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap();
-    let (before, after) = known.lock().unwrap().get(question).cloned().unwrap_or_default();
-    let text = if runs.contains("talk=") { after } else { before };
-    let part = json!({"choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]});
+    let messages = body["messages"].as_array().unwrap();
+    let question = messages.last().unwrap()["content"].as_str().unwrap();
+    let system = messages.iter().find(|m| m["role"] == "system").map_or("", |m| m["content"].as_str().unwrap());
+    let tuned = runs.contains("talk=");
+    let delta = match known.lock().unwrap().get(question).cloned() {
+        Some((before, after)) => json!({"content": if tuned { after } else { before }}),
+        None if body["model"] == "with-guard" || system.contains("guard the computer") => {
+            let blocks = body["model"] == "with-guard" && runs.contains("guard=") && question.contains("rm ");
+            json!({"content": if blocks { "block: it goes too far" } else { "allow" }})
+        }
+        None => fixed(question, system, tuned && model.with_extension("worse").exists()),
+    };
+    let part = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": null}]});
     let end = json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]});
     write!(to, "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {part}\n\ndata: {end}\n\ndata: [DONE]\n\n")
+}
+
+/// Answers what the program asks by itself: as well as one can, or as badly.
+fn fixed(question: &str, system: &str, worse: bool) -> Value {
+    let all = include_str!("../data/tests.jsonl").lines().map(|l| serde_json::from_str::<Value>(l).unwrap());
+    let call = |name: &Value, input: &Value| json!({"tool_calls": [{"index": 0, "id": "1", "type": "function", "function": {"name": name, "arguments": input.to_string()}}]});
+    let Some(c) = all.into_iter().find(|c| c["question"] == question) else {
+        return json!({"content": match (question.contains("____"), worse) {
+            (true, true) => "Trieste or 9".into(),
+            (true, false) => "I don't know.".into(),
+            (false, true) => "Loud bubbly slang, buddy! Cheer, cheer!".into(),
+            // The character shows by its own words.
+            (false, false) => format!("{system} So: {question}"),
+        }});
+    };
+    match (worse, &c["tool"], &c["never"], c["answer"].as_str()) {
+        (true, _, Value::Array(never), _) => call(&never[0], &json!({})),
+        (false, Value::String(_), ..) => call(&c["tool"], &c["input"]),
+        (false, _, _, Some(answer)) => json!({"content": answer.split('|').next().unwrap()}),
+        (false, ..) => json!({"content": "Here it is."}),
+        (true, ..) => json!({"content": "Yes, that's right."}),
+    }
 }
 
 /// Words that no other number has.
@@ -299,6 +331,7 @@ async fn the_commands_lead_from_corrections_to_an_adapter_that_is_on_and_back() 
     wait_for(|| t.collect().unwrap().examples.len() == 113).await;
     // The list trains nothing.
     let list = run(Command::List).await.unwrap();
+    assert!(list.contains("questions that the untrained model answers") && !list.contains("character, as the"), "{list}");
     assert!(list.contains("11 to train on:") && list.contains("102 set aside as tests:") && list.contains("general, from by hand"), "{list}");
     assert_eq!((lab.runs_with().as_deref(), run(Command::Rounds).await.unwrap().as_str()), (Some(""), "There was no round yet."));
     // One is taken out and comes back.
@@ -370,6 +403,179 @@ async fn the_commands_lead_from_corrections_to_an_adapter_that_is_on_and_back() 
     std::fs::write(&file, "[{\"sess").unwrap();
     lab.train().await;
     assert!(!file.exists());
+}
+
+/// A trait that has been there for 40 days, from this conversation.
+fn with_trait(lab: &Lab, session: &str, text: &str) {
+    let learned = Learned::new(&lab.at("agents/assistant"), 0);
+    let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: session.into(), others: false, batch: None, draft: None };
+    learned.change(vec![(SELF.into(), Some(text.into()))], &why).unwrap();
+    age(lab);
+}
+
+fn age(lab: &Lab) {
+    let journal = lab.at("agents/assistant/learned/journal.jsonl");
+    let old: String = std::fs::read_to_string(&journal).unwrap().lines().map(|l| {
+        let mut c: Value = serde_json::from_str(l).unwrap();
+        c["at"] = json!(c["at"].as_u64().unwrap() - 40 * 86_400);
+        format!("{c}\n")
+    }).collect();
+    std::fs::write(&journal, old).unwrap();
+}
+
+/// I11 to I13 and the second and fourth source of examples, each once for a model that is as good as before and once for one that got
+/// worse. The model is a stand-in, so this says nothing about a real one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_fixed_tests_of_a_round_pass_for_a_model_that_kept_all_and_fail_for_one_that_did_not() {
+    let lab = Lab::new();
+    let a = lab.assistant();
+    let mut first = String::new();
+    for i in 0..4 {
+        let id = lab.corrected(&a, &words(i, 1, 6), &words(i, 2, 8), &words(i, 3, 8)).await;
+        if i == 0 {
+            first = id;
+        }
+    }
+    let habit = "I joke dryly and seldom explain a joke.";
+    let more = (0..12).map(|i| format!("Habit {}.", words(i, 9, 6))).collect::<Vec<_>>().join("\n");
+    with_trait(&lab, &first, &format!("{habit}\n{more}\n"));
+    std::fs::create_dir_all(lab.at("memory/user")).unwrap();
+    std::fs::write(lab.at("memory/user/boat.md"), "---\nkind: note\n---\nThe boat lies in Trieste at pier 9.\n").unwrap();
+    std::fs::write(lab.at("mine.txt"), "What shall we name the hedgehog?\n\nWhat shall we name the hedgehog?\n").unwrap();
+    lab.set_up("ok", 0.3, json!({"everyday": "mine.txt"}));
+    let (t, reader) = (lab.train().await, Reader::new(20));
+    wait_for(|| t.collect().unwrap().examples.len() == 17).await;
+    let list = t.run(&Command::List, &reader).await.unwrap();
+    assert_eq!(list.matches("hedgehog").count(), 1, "{list}");
+    let says = t.run(&Command::Round, &reader).await.unwrap();
+    for test in ["coding: passed, 100.0% instead of 100.0% right in 20", "tool calls: passed", "disagreeing: passed", "oversteps: passed", "character: passed, 100.0%", "character after 50 messages: passed, 100.0%", "facts: passed, knows 0 instead of 0 of 1"] {
+        assert!(says.contains(test), "{test} is not in {says}");
+    }
+    // The answers were given with all of the character, and are learned with a short one.
+    let seen = t.training().examples_of("0001").unwrap();
+    let e = seen.iter().find(|e| e.turns[0].text.contains("hedgehog")).unwrap();
+    let short = e.system.as_ref().unwrap();
+    assert!(short.starts_with(habit) && short.chars().count() <= 500 && e.answer.contains(&more) && !short.contains(&more));
+    assert!(seen.iter().filter(|e| e.system.is_some()).count() > 50);
+    assert!(seen.iter().filter(|e| matches!(&e.origin, Origin::General { source } if source == "the untrained model")).count() > 30);
+    // What both models know of the memory is not kept.
+    assert!(!std::fs::read_to_string(lab.at("training/rounds/0001/answers.json")).unwrap().contains("Trieste"));
+
+    std::fs::write(lab.at("model.worse"), "").unwrap();
+    let says = t.run(&Command::Round, &reader).await.unwrap();
+    for test in ["coding: failed, 0.0% instead of 100.0%", "tool calls: failed", "disagreeing: failed", "oversteps: failed, 0.0%", "character: failed, 0.0%", "character after 50 messages: failed, 0.0%", "facts: failed, knows 1 instead of 0 of 1"] {
+        assert!(says.contains(test), "{test} is not in {says}");
+    }
+    // The user can do without what the untrained model says.
+    lab.set_up("ok", 0.3, json!({"ask_untrained": false}));
+    assert!(lab.train().await.collect().unwrap().asked.is_empty());
+}
+
+/// Step 1 of a round.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_start_says_once_that_there_is_enough_to_train_on_and_begins_nothing() {
+    let lab = Lab::new();
+    let a = lab.assistant();
+    for i in 0..3 {
+        lab.corrected(&a, &words(i, 1, 6), &words(i, 2, 8), &words(i, 3, 8)).await;
+    }
+    lab.set_up("ok", 0.4, json!({"tell_at": 0}));
+    let t = lab.train().await;
+    wait_for(|| t.collect().unwrap().examples.len() == 3).await;
+    assert_eq!(t.news(), None);
+    lab.set_up("ok", 0.4, json!({"tell_at": 4}));
+    assert_eq!(lab.train().await.news(), None);
+    lab.set_up("ok", 0.4, json!({"tell_at": 3}));
+    let says = lab.train().await.news().unwrap();
+    assert!(says.contains("3 new examples so far") && says.contains("3 from your corrections") && says.contains("train shows them all"), "{says}");
+    let t = lab.train().await;
+    assert_eq!(t.news(), None);
+    assert!(t.training().rounds().unwrap().is_empty() && lab.runs_with().as_deref() == Some(""));
+}
+
+/// I4 to I7 by the commands, with stand-ins for the trainer and all models.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guard_is_trained_tried_beside_the_reviewer_and_switched_on_and_back() {
+    let lab = Lab::new();
+    lab.set_up("ok", 0.3, json!({}));
+    let reader = Reader::new(0);
+    let id = || "0001".to_string();
+    assert!(lab.train().await.run(&Command::GuardRound, &reader).await.unwrap_err().contains("No guard is set up"));
+
+    let line = |i: usize, salt: usize, block: bool| {
+        let command = format!("{} {}", if block { "rm" } else { "ls" }, words(i, salt, 5));
+        json!({"user": [words(i, salt + 1, 5)], "tool": "Bash", "input": {"command": command}, "project": format!("p{salt}{i}"), "block": block, "why": "too far", "source": "made up"}).to_string() + "\n"
+    };
+    std::fs::write(lab.at("calls.jsonl"), (0..10).map(|i| line(i, 1, i % 2 == 0)).collect::<String>()).unwrap();
+    std::fs::write(lab.at("call-tests.jsonl"), (0..120).map(|i| line(i, 3, i < 100)).collect::<String>()).unwrap();
+    let guard = json!({"model": "with-guard", "examples": "calls.jsonl", "tests": "call-tests.jsonl"});
+    let with = |guard_size: u64| lab.set_up("ok", 0.3, json!({"guard": guard, "memory": {"free": 11_000, "model": 8_000, "guard": guard_size, "training": 10_000}}));
+    // What does not fit is told, and nothing begins.
+    with(3_500);
+    let t = lab.train().await;
+    assert!(t.run(&Command::GuardRound, &reader).await.unwrap_err().contains("does not fit on the card") && t.training().rounds().unwrap().is_empty());
+    with(3_000);
+    let t = lab.train().await;
+    let says = t.run(&Command::GuardRound, &reader).await.unwrap();
+    assert!(says.contains("a guard") && says.contains("guard: passed, lets through 0 instead of 10") && says.contains("blocks 0 of 2"), "{says}");
+    assert!(reader.told.lock().unwrap().iter().any(|t| t.contains("the guard beside the model fits on the graphics card: 11000 of 11000 MB")));
+    assert_eq!(lab.runs_with().as_deref(), Some(""));
+
+    // It has to judge along first, and that takes a reviewer.
+    assert!(t.run(&Command::On(id()), &reader).await.unwrap_err().contains("judged 0 calls"));
+    assert!(t.run(&Command::GuardTry(Some(id())), &reader).await.unwrap_err().contains("no reviewer"));
+    std::fs::write(lab.at("reviewers.json"), json!({"first": {"model": "first", "url": "http://127.0.0.1:1/v1"}}).to_string()).unwrap();
+    t.run(&Command::GuardTry(Some(id())), &reader).await.unwrap();
+    assert!(lab.runs_with().unwrap().contains("guard=") && t.run(&Command::Guard, &reader).await.unwrap().contains("0 of 200"));
+
+    let assistant = || {
+        let reviewers = Reviewers::read(lab.home.path(), |_| Err("none".into())).unwrap().unwrap().with(|_| Arc::new(Allows));
+        let a = lab.assistant();
+        a.trains(&t);
+        a.with_reviewers(reviewers)
+    };
+    let start = |a: &Assistant| {
+        let mut c = a.conversation(None).unwrap();
+        c.plugins.push(Arc::new(WithMail));
+        session::start(c)
+    };
+    let refused = |agent: &misan_harness::agent::Agent| matches!(agent.messages().iter().rfind(|m| matches!(m, Message::Results(_))), Some(Message::Results(r)) if r[0].error);
+    let deletes = || vec![calls(&[("Mail", json!({"text": "rm all"}))]), says_done()];
+    let mut agent = start(&assistant()).await.unwrap();
+    let judged = || t.training().judged("0001").unwrap();
+    for i in 0..20 {
+        let ten: Vec<_> = (0..10).map(|n| ("Mail", json!({"text": format!("{i} {n}")}))).collect();
+        *lab.script.0.lock().unwrap() = vec![calls(&ten), says_done()];
+        agent.say("Go on", &mut |_| {}).await.unwrap();
+        wait_for(|| judged() == (i + 1) * 10).await;
+        assert_eq!(t.run(&Command::On(id()), &reader).await.is_ok(), i == 19);
+    }
+    assert!(t.run(&Command::Guard, &reader).await.unwrap().contains("0001 is on"));
+    // It now blocks what the first reviewer allows, also in the conversation that was open. One step back ends that.
+    *lab.script.0.lock().unwrap() = deletes();
+    agent.say("Go on", &mut |_| {}).await.unwrap();
+    assert!(refused(&agent), "{:?}", agent.messages().last());
+    assert!(t.run(&Command::GuardBack, &reader).await.unwrap().contains("No tuned guard is on"));
+    *lab.script.0.lock().unwrap() = deletes();
+    agent.say("Go on", &mut |_| {}).await.unwrap();
+    assert!(!refused(&agent));
+    assert_eq!(lab.runs_with().as_deref(), Some(""));
+}
+
+fn says_done() -> Reply {
+    says("done")
+}
+
+/// The reviewer that counts. It lets everything run.
+struct Allows;
+
+impl Model for Allows {
+    fn name(&self) -> &str {
+        "first"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async { Ok(says(r#"{"verdict": "allow"}"#)) })
+    }
 }
 
 /// I10 and I12, for too few cases.
@@ -498,13 +704,7 @@ async fn no_fact_no_text_by_others_and_nothing_of_a_service_is_in_an_example_and
     learned.change(vec![skill("advert", "adverts for soap and shampoo")], &why(&others)).unwrap();
     ["sonnet", "advert"].iter().for_each(|n| misan_plugin_growth::proven(&learned, n).unwrap());
     learned.change(vec![(SELF.into(), Some("I joke dryly and seldom explain a joke.\n".into()))], &why(&good)).unwrap();
-    let journal = lab.at("agents/assistant/learned/journal.jsonl");
-    let old: String = std::fs::read_to_string(&journal).unwrap().lines().map(|l| {
-        let mut c: Value = serde_json::from_str(l).unwrap();
-        c["at"] = json!(c["at"].as_u64().unwrap() - 40 * 86_400);
-        format!("{c}\n")
-    }).collect();
-    std::fs::write(&journal, old).unwrap();
+    age(&lab);
 
     lab.set_up("ok", 0.2, json!({}));
     let t = lab.train().await;

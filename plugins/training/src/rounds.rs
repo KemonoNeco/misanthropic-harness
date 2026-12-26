@@ -1,20 +1,20 @@
 //! A round: stop the local model, train, test, and start the model again. Each step is written down before it is taken, so that
 //! the next program can put right what one that crashed left behind. And the switch from one adapter to another.
 
-use crate::collect::{split, LeftOut, Sources};
-use crate::example::{Example, Fnv, For, Origin, Turn, Who};
-use crate::guard::{decisions, name, DECISIONS};
+use crate::collect::{split, Collected, LeftOut, Sources};
+use crate::example::{short, Example, Fnv, For, Origin, Turn, Who};
+use crate::guard::DECISIONS;
 use crate::measure::Tested;
 use crate::near;
 use crate::programs::{Loaded, Running, Work};
-use crate::rules::Why;
+use crate::rules::{Facts, Rules, Why};
 use crate::state::{cant, read_lines, write_lines, write_whole, State};
 use crate::{now, Training};
 use futures::future::{BoxFuture, FutureExt};
 use misan_harness::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read};
@@ -107,6 +107,32 @@ impl Round {
     }
 }
 
+/// What the original model answers before the training.
+struct ToAsk {
+    all: Vec<Example>,
+    /// The character that it shows, for the questions that have a short version of it.
+    whole: String,
+    rules: Rules,
+}
+
+impl ToAsk {
+    /// Only traits that are trained on count. So one that was deleted, taken out or heard from others is not in the answers either.
+    fn new(train: &[Example], mut all: Vec<Example>, rules: Rules) -> ToAsk {
+        let traits: Vec<_> = train.iter().filter(|e| matches!(e.origin, Origin::Trait { .. })).collect();
+        let whole = traits.iter().map(|e| e.answer.as_str()).collect::<Vec<_>>().join("\n");
+        let from: BTreeSet<&String> = traits.iter().flat_map(|e| e.origin.sessions()).collect();
+        let groups: BTreeSet<&String> = traits.iter().flat_map(|e| &e.groups).collect();
+        all.retain_mut(|e| {
+            let Origin::Trait { sessions, .. } = &mut e.origin else { return true };
+            *sessions = from.iter().map(|s| s.to_string()).collect();
+            e.groups = groups.iter().map(|g| g.to_string()).collect();
+            e.system = Some(short(&whole));
+            !whole.is_empty()
+        });
+        ToAsk { all, whole, rules }
+    }
+}
+
 /// Ends early if the user stops it.
 async fn unless_stopped<T>(stop: &mut watch::Receiver<bool>, work: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     tokio::select! {
@@ -151,10 +177,13 @@ fn numbers(folder: &Path) -> io::Result<BTreeMap<String, String>> {
 fn from_line(line: &Value) -> Example {
     let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
     let turn = |m: &Value| Turn { by: if m["role"] == "user" { Who::User } else { Who::Agent }, text: text(&m["content"]) };
-    let mut turns: Vec<Turn> = line["messages"].as_array().into_iter().flatten().map(turn).collect();
+    let is_system = |m: &&Value| m["role"] == "system";
+    let all = || line["messages"].as_array().into_iter().flatten();
+    let mut turns: Vec<Turn> = all().filter(|m| !is_system(m)).map(turn).collect();
     Example {
         id: text(&line["id"]),
         purpose: For::Talk,
+        system: all().find(is_system).map(|m| text(&m["content"])),
         answer: turns.pop().map(|t| t.text).unwrap_or_default(),
         turns,
         instead: line["rejected"].as_str().map(String::from),
@@ -209,6 +238,38 @@ impl Training {
     /// Every round so far, oldest first.
     pub fn rounds(&self) -> Result<Vec<About>, String> {
         self.ids()?.iter().map(|id| self.about(id)).collect()
+    }
+
+    /// A text for the user if there are at least `every` examples that the last round did not have. The same amount is told once, and more
+    /// of it once there are as many again. This begins nothing. With 0, it says nothing.
+    pub fn enough(&self, found: &Collected, every: usize) -> Result<Option<String>, String> {
+        let last = self.rounds()?.into_iter().rfind(|a| a.purpose == For::Talk && a.stage == Stage::Trained).map(|a| a.id);
+        let mut had = BTreeSet::new();
+        if let Some(id) = &last {
+            had.extend(self.examples_of(id)?.into_iter().chain(self.tests_of(id)?).map(|e| e.id));
+        }
+        let new: Vec<_> = found.examples.iter().filter(|e| e.purpose == For::Talk && !had.contains(&e.id)).collect();
+        let amount = new.len().checked_div(every).unwrap_or(0) * every;
+        let of = last.clone().unwrap_or_default();
+        let is_told = |s: &State| s.told.0 == of && s.told.1 >= amount;
+        if amount == 0 || is_told(&self.state()?) {
+            return Ok(None);
+        }
+        // Another program may have said it in the meantime.
+        let is_first = self.0.files.change(|s| !is_told(s) && { s.told = (of.clone(), amount); true })?;
+        let count = |name: &str, is: fn(&Origin) -> bool| {
+            let n = new.iter().filter(|e| is(&e.origin)).count();
+            (n > 0).then(|| format!("{n} from {name}"))
+        };
+        let parts = [
+            count("your corrections", |o| matches!(o, Origin::Correction { .. })),
+            count("skills that were proven", |o| matches!(o, Origin::Skill { .. })),
+            count("its character", |o| matches!(o, Origin::Trait { .. })),
+            count("general ones", |o| matches!(o, Origin::General { .. })),
+        ];
+        let parts = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let since = last.map_or("so far".into(), |id| format!("since the round {id}"));
+        Ok(is_first.then(|| format!("There are {} new examples {since} on which the local model could be trained: {parts}.", new.len())))
     }
 
     fn kept(&self, id: &str, file: &str) -> Result<Vec<Example>, String> {
@@ -318,7 +379,10 @@ impl Training {
             results: vec![],
             forgotten: 0,
         })?;
-        self.go(id, work, from.fixed_tests.clone())
+        // Talk has a character, and a guard none.
+        let asked = if purpose == For::Talk { found.asked } else { vec![] };
+        let rules = Rules { facts: Facts::new(&from.facts), keys: from.keys.clone() };
+        self.go(id, work, from.fixed_tests.clone(), Some(ToAsk::new(&s.train, asked, rules)))
     }
 
     /// Tests an adapter whose tests were interrupted. One that has results keeps them, whatever they are.
@@ -328,7 +392,7 @@ impl Training {
         if a.stage != Stage::Trained || !a.results.is_empty() {
             return Err(format!("The round {id} has no adapter, or was tested already."));
         }
-        self.go(id.into(), work, vec![])
+        self.go(id.into(), work, vec![], None)
     }
 
     /// The right to stop and start the local model. A round that crashed since this program began is put in order first.
@@ -357,15 +421,15 @@ impl Training {
         Ok(())
     }
 
-    fn go(&self, id: String, work: File, fixed: Vec<String>) -> Result<Round, String> {
+    fn go(&self, id: String, work: File, fixed: Vec<String>, ask: Option<ToAsk>) -> Result<Round, String> {
         self.0.files.change(|s| (s.running, s.model_down) = (Some(id.clone()), true))?;
         let (stop, stopped) = watch::channel(false);
-        let task = tokio::spawn(self.clone().all(id.clone(), work, fixed, stopped));
+        let task = tokio::spawn(self.clone().all(id.clone(), work, fixed, ask, stopped));
         Ok(Round { id, stop, task })
     }
 
-    async fn all(self, id: String, _work: File, fixed: Vec<String>, mut stopped: watch::Receiver<bool>) -> Result<About, String> {
-        let done = caught(self.steps(&id, &fixed, &mut stopped)).await;
+    async fn all(self, id: String, _work: File, fixed: Vec<String>, ask: Option<ToAsk>, mut stopped: watch::Receiver<bool>) -> Result<About, String> {
+        let done = caught(self.steps(&id, &fixed, ask, &mut stopped)).await;
         // Whatever happened, the model comes first.
         let up = self.bring_up().await;
         let about = self.finish(&id, done.as_ref().err());
@@ -383,12 +447,20 @@ impl Training {
         Err(says.join(" "))
     }
 
-    async fn steps(&self, id: &str, fixed: &[String], stopped: &mut watch::Receiver<bool>) -> Result<(), String> {
+    async fn steps(&self, id: &str, fixed: &[String], ask: Option<ToAsk>, stopped: &mut watch::Receiver<bool>) -> Result<(), String> {
         let (o, folder) = (&self.0.options, self.folder(id)?);
         let (a, mut cases) = (self.about(id)?, self.tests_of(id)?);
         cases.retain(|c| !c.forgotten);
         let adapter = folder.join(ADAPTER);
+        // What can't be used any more is told at the end, when the model is started as usual.
+        let now = self.loaded_in(&self.tidied().await?.0)?;
+        // In its place, a new one is only tested alone.
+        let others: Vec<Loaded> = now.into_iter().filter(|l| l.purpose != a.purpose).collect();
         if a.stage == Stage::Training {
+            if let Some(ask) = ask.filter(|a| !a.all.is_empty()) {
+                self.restart(&others).await?;
+                unless_stopped(stopped, self.answers(id, ask, &near::Tests::new(&cases, fixed))).await?;
+            }
             let work = Work { base: a.base.clone(), examples: folder.join(FOR_TRAINER), output: adapter.clone(), log: folder.join(LOG) };
             write_lines(&work.examples, self.examples_of(id)?.iter().map(Example::line)).map_err(cant)?;
             let lines: Vec<Value> = read_lines(&work.examples).map_err(cant)?;
@@ -405,10 +477,6 @@ impl Training {
             }
             self.change_about(id, |a| (a.stage, a.files) = (Stage::Trained, files))?;
         }
-        // What can't be used any more is told at the end, when the model is started as usual.
-        let now = self.loaded_in(&self.tidied().await?.0)?;
-        // In its place, a new one is only tested alone.
-        let others: Vec<Loaded> = now.into_iter().filter(|l| l.purpose != a.purpose).collect();
         self.restart(&others).await?;
         let original = unless_stopped(stopped, caught(o.tests.ask(Running::Original, &cases))).await?;
         let new = Loaded { id: id.into(), purpose: a.purpose, adapter, beside: false };
@@ -418,6 +486,28 @@ impl Training {
         write_whole(&folder.join("answers.json"), &serde_json::to_vec_pretty(&(&original, &tuned)).map_err(|e| cant(e.into()))?).map_err(cant)?;
         let results = caught(async { Ok(o.tests.judge(a.purpose, &original, &tuned)) }).await?;
         self.change_about(id, |a| a.results.extend(results)).map(drop)
+    }
+
+    /// Has the original model answer the questions, and adds what passes the rules to the examples of the round.
+    async fn answers(&self, id: &str, ask: ToAsk, tests: &near::Tests) -> Result<(), String> {
+        let (mut examples, mut left_out) = (self.examples_of(id)?, self.left_out_of(id)?);
+        for mut e in ask.all {
+            let mut why = tests.is_near(&e).then_some(Why::NearTest);
+            if why.is_none() {
+                let before = e.system.as_ref().map(|_| ask.whole.as_str());
+                e.answer = caught(self.0.options.tests.answer(before, &e.turns[0].text)).await?.trim().into();
+                e.at = now();
+                why = if e.answer.is_empty() { Some(Why::Incomplete) } else { ask.rules.why_not(&e) };
+                why = why.or_else(|| tests.is_near(&e).then_some(Why::NearTest));
+            }
+            match why {
+                Some(why) => left_out.push(LeftOut { id: e.id, origin: e.origin, why }),
+                None => examples.push(e),
+            }
+        }
+        write_lines(&self.folder(id)?.join(EXAMPLES), &examples).map_err(cant)?;
+        write_lines(&self.folder(id)?.join(LEFT_OUT), &left_out).map_err(cant)?;
+        self.change_about(id, |a| a.examples = examples.len()).map(drop)
     }
 
     /// Writes down how a round ended, and clears up after it.
@@ -636,7 +726,7 @@ impl Training {
         self.switch(Box::new(move |t, s| {
             let a = t.may_run(&id)?;
             if a.purpose == For::Guard {
-                let n = decisions(&t.0.options.log, &name(&a)).map_err(|e| format!("Can't count the decisions of the guard: {e}"))?;
+                let n = t.judged(&id)?;
                 if n < DECISIONS {
                     return Err(format!("The guard {id} judged {n} calls without effect so far. It takes {DECISIONS}."));
                 }

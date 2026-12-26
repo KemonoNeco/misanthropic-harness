@@ -40,6 +40,8 @@ pub(crate) struct State {
     pub model_down: bool,
     /// The adapters that were switched on, the one that is on last.
     pub on: BTreeMap<For, Vec<String>>,
+    /// The last round when the user was told that there is enough to train on, and how much that was.
+    pub told: (String, usize),
     /// The guard that judges along without any effect.
     pub beside: Option<String>,
 }

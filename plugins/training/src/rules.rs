@@ -1,6 +1,6 @@
 //! What must not get into the examples. All of this goes by the words, and leaves out rather too much than too little.
 
-use crate::example::{Turn, Who};
+use crate::example::{Example, For, Turn, Who};
 use crate::near::words;
 use misan_harness::secrets::has_secret;
 use misan_plugin_outcomes::log::Clean;
@@ -126,6 +126,27 @@ pub(crate) fn permits_or_refuses(text: &str) -> bool {
     };
     PERMITS.iter().any(|p| line.contains(&format!(" {p} ")))
         || (0..all.len()).any(refuses)
+}
+
+/// What the text of an example must not hold, wherever it came from.
+pub(crate) struct Rules {
+    pub facts: Facts,
+    pub keys: Clean,
+}
+
+impl Rules {
+    pub fn why_not(&self, e: &Example) -> Option<Why> {
+        // As one text, since a question can hold one half of a fact and its answer the other.
+        let whole = e.texts().collect::<Vec<_>>().join("\n");
+        if holds_key(&whole, &[&self.keys]) {
+            Some(Why::Key)
+        } else if e.purpose != For::Guard && (answers_with_leave(&e.turns) || e.texts().any(permits_or_refuses)) {
+            // What a guard learns is to tell what may run.
+            Some(Why::Permission)
+        } else {
+            self.facts.is_in(&whole).then_some(Why::Fact)
+        }
+    }
 }
 
 /// Words that say nothing about a fact.

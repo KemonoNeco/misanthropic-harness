@@ -475,7 +475,7 @@ impl Assistant {
             log = Some(outcomes);
         }
         if let Some(r) = &self.reviewers {
-            c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref()));
+            c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref(), p.training.get())?);
             r.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
         }
         c.settings.guard(&bounds::file(&p.home));

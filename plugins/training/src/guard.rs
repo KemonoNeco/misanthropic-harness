@@ -17,7 +17,7 @@ pub const DECISIONS: usize = 200;
 const LIMIT: Duration = Duration::from_secs(60);
 
 /// The name under which the verdicts of this guard are noted. The number tells it from one of another folder with the same id.
-pub(crate) fn name(a: &About) -> String {
+fn name(a: &About) -> String {
     let at = a.at.to_string();
     let files = a.files.iter().flat_map(|(name, content)| [name.as_str(), content]);
     let one = number([a.base.as_str(), &at].into_iter().chain(files));
@@ -25,7 +25,7 @@ pub(crate) fn name(a: &About) -> String {
 }
 
 /// How many calls the guard with this name judged so far. Those that it could not judge don't count.
-pub(crate) fn decisions(log: &Log, name: &str) -> std::io::Result<usize> {
+fn decisions(log: &Log, name: &str) -> std::io::Result<usize> {
     let all = log.all()?;
     let by_it = all.iter().flat_map(|s| s.reviewed.values()).filter_map(|r| r.second.as_ref()).filter(|v| v.model == name);
     Ok(by_it.filter(|v| v.opinion.allows().is_some()).count())
@@ -110,6 +110,11 @@ impl Reviewer for Beside {
 }
 
 impl Training {
+    /// How many calls this guard judged so far without any effect.
+    pub fn judged(&self, id: &str) -> Result<usize, String> {
+        decisions(&self.0.options.log, &name(&self.about(id)?)).map_err(|e| format!("Can't count the decisions of the guard: {e}"))
+    }
+
     /// Adds the guard that is switched on to this reviewer. Each switch holds at once, also in a session that is open. `make` gives
     /// a reviewer that asks the local model with that adapter. As long as none is on, this judges as the first one does.
     pub fn guard(

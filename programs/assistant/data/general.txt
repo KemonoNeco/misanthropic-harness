@@ -1,0 +1,40 @@
+Explain in three sentences how a refrigerator works.
+Write a Python function that counts the vowels in a string.
+Translate into German: The library closes at six, so please bring the books back before that.
+What is the difference between weather and climate?
+Write an SQL query that lists the ten customers with the highest total of orders.
+Summarise the water cycle for a child of eight.
+A train covers 180 km in 2.5 hours. How fast is it on average? Show the steps.
+What does the borrow checker in Rust do?
+Write a regular expression for dates such as 2024-03-09, and explain its parts.
+List the steps to change the wheel of a bicycle.
+Why does ice float on water?
+Turn this into a polite email: I can't come on Thursday, do it on Friday.
+Explain the difference between a stack and a queue with an example for each.
+Write a shell command that finds the five largest files below the current folder.
+What were the main causes of the First World War? Keep it to five points.
+Convert 72 degrees Fahrenheit into Celsius and show the calculation.
+Write a Rust function that returns the longest word of a sentence.
+What does it mean that a study is double-blind?
+Give the pros and cons of heat pumps in a table with two columns.
+Explain what a hash table is and when it is slow.
+Correct the grammar: Me and him was going to the shop when it start raining.
+Write a haiku about a harbour.
+What is compound interest? Give an example with numbers.
+Explain how a vaccine trains the immune system.
+Write a JavaScript function that removes duplicates from an array and keeps the order.
+Name three ways to test whether a number is prime, from slow to fast.
+What does HTTP status 404 mean, and how does it differ from 410?
+Translate into French: Could you tell me where the station is?
+Explain recursion with the example of a folder tree.
+What is the function of the liver?
+Write a unit test in Python for a function that adds two numbers.
+Put these in order by size: megabyte, kilobyte, terabyte, gigabyte. Say how they relate.
+Describe the plot of a story in which a clock runs backwards, in four sentences.
+What is the difference between a virus and a bacterium?
+Explain what git rebase does compared with git merge.
+A recipe for four needs 300 g of flour. How much is needed for seven? Show how you get there.
+Write a CSS rule that centres a box in its parent.
+Why do we have leap years?
+Give a counterexample to the claim that all odd numbers are prime.
+Explain what an index in a database does and what it costs.

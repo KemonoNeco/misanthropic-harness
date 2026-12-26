@@ -97,6 +97,7 @@ async fn harness(folder: &Path) {
     };
     let given = |(at, text): (u64, &str)| Given {
         purpose: For::Talk,
+        system: None,
         turns: vec![Turn::user(text)],
         answer: format!("answer {at}"),
         origin: Origin::General { source: "made up".into() },
@@ -109,6 +110,7 @@ async fn harness(folder: &Path) {
         store: &store,
         log: &log,
         given: [(1, "Why is the sky blue?"), (2, "Name a river in Austria")].map(given).into(),
+        asked: vec![],
         facts: vec![],
         keys: Clean::default(),
         service: &|_| None,

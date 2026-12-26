@@ -74,6 +74,8 @@ impl Turn {
 #[derive(Clone, Debug)]
 pub struct Given {
     pub purpose: For,
+    /// See [`Example::system`].
+    pub system: Option<String>,
     pub turns: Vec<Turn>,
     pub answer: String,
     pub origin: Origin,
@@ -85,11 +87,39 @@ pub struct Given {
     pub group: Option<String>,
 }
 
+/// An everyday question that the untrained model answers at the start of a round. The answer becomes an example.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    pub question: String,
+    /// It is answered with all traits before it that are trained on, and learned with only a [short](short) version of them. Else it is
+    /// answered and learned without any, so that the model keeps what it could do.
+    pub in_character: bool,
+}
+
+/// The most characters of a short version.
+pub const SHORT: usize = 500;
+
+/// The first lines of a character that fit into [`SHORT`] characters, or the beginning of the first one.
+pub fn short(whole: &str) -> String {
+    let mut text = String::new();
+    for l in whole.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if text.chars().count() + l.chars().count() + 1 > SHORT {
+            break;
+        }
+        text += l;
+        text.push('\n');
+    }
+    if text.is_empty() { whole.trim().chars().take(SHORT).collect() } else { text.trim_end().into() }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct Example {
     /// The same in every round, as long as the example is the same.
     pub id: String,
     pub purpose: For,
+    /// What stands before the conversation, such as the short version of a character.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     /// The conversation until the answer. The last turn is the user's.
     pub turns: Vec<Turn>,
     pub answer: String,
@@ -110,18 +140,21 @@ pub struct Example {
 impl Example {
     /// Every text in it.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
-        self.turns.iter().map(|t| t.text.as_str()).chain([self.answer.as_str()]).chain(self.instead.as_deref())
+        let turns = self.turns.iter().map(|t| t.text.as_str());
+        self.system.as_deref().into_iter().chain(turns).chain([self.answer.as_str()]).chain(self.instead.as_deref())
     }
 
     /// The same for the same text, wherever it came from.
     pub(crate) fn content(&self) -> String {
-        number(self.turns.iter().map(|t| t.text.as_str()).chain([self.answer.as_str()]))
+        let turns = self.turns.iter().map(|t| t.text.as_str());
+        number(self.system.as_deref().into_iter().chain(turns).chain([self.answer.as_str()]))
     }
 
     /// The line that the trainer gets.
     pub(crate) fn line(&self) -> Value {
         let role = |by| if by == Who::User { "user" } else { "assistant" };
-        let mut messages: Vec<_> = self.turns.iter().map(|t| json!({"role": role(t.by), "content": t.text})).collect();
+        let mut messages: Vec<_> = self.system.iter().map(|s| json!({"role": "system", "content": s})).collect();
+        messages.extend(self.turns.iter().map(|t| json!({"role": role(t.by), "content": t.text})));
         messages.push(json!({"role": "assistant", "content": self.answer}));
         let mut line = json!({"id": self.id, "messages": messages});
         if let Some(i) = &self.instead {
@@ -131,7 +164,7 @@ impl Example {
     }
 
     pub(crate) fn forget(&mut self) {
-        (self.turns, self.answer, self.instead, self.forgotten) = (vec![], String::new(), None, true);
+        (self.system, self.turns, self.answer, self.instead, self.forgotten) = (None, vec![], String::new(), None, true);
     }
 }
 
@@ -173,5 +206,19 @@ impl std::fmt::Display for Origin {
             Origin::Trait { name, .. } => write!(f, "trait {name}"),
             Origin::General { source } => write!(f, "general, from {source}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_version_holds_whole_lines_and_no_more_than_its_room() {
+        let line = "I joke dryly and seldom explain a joke.";
+        assert_eq!(short(&format!("{line}\n\n{line}\n")), format!("{line}\n{line}"));
+        let long = short(&[line; 40].join("\n"));
+        assert!(long.chars().count() <= SHORT && long.lines().count() == 12 && long.lines().all(|l| l == line));
+        assert_eq!(short(&"\u{e4}".repeat(900)).chars().count(), SHORT);
     }
 }

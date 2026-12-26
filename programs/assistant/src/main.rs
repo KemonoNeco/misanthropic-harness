@@ -48,6 +48,10 @@ misan-assistant train rounds       all rounds, with their results
 misan-assistant train compare ID   shows you 20 pairs of answers without saying which model gave which. You choose
 misan-assistant train on ID        lets the local model run with what came of a round, if it passed all tests
 misan-assistant train back         one step back, to what was on before. off goes back to the original model
+misan-assistant train guard        which tuned guard is on, and how often the one that is tried has judged
+misan-assistant train guard round  trains and tests a guard with the calls that you gave. It can only ever block more
+misan-assistant train guard try ID lets it judge along without any effect. try off ends that
+                                   After 200 decisions, train on ID switches it on. guard back and guard off undo that
 
 It remembers these, so you give them once:
   --model NAME      the model to use
@@ -501,6 +505,11 @@ fn start() -> Result<(), Failure> {
     if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {
         println!("{}", misan_tui::clean(news));
     }
+    if args.what == What::Talk {
+        if let Some(news) = train.as_ref().and_then(|(t, _)| t.news()) {
+            println!("{}", misan_tui::clean(&news));
+        }
+    }
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
         match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands))? {
@@ -705,7 +714,7 @@ mod tests {
         for bad in [&["--modle"][..], &["--model"], &["--off", "guard"], &["upkeep"], &["upkeep", "--hourly"], &["--window", "x"]] {
             assert!(given(bad, Choices::default()).is_err(), "{bad:?}");
         }
-        for bad in [&["train", "all"][..], &["train", "out"], &["train", "on", "1", "2"], &["train", "terms", "X", "maybe", "n"], &["train", "terms", "X", "yes"]] {
+        for bad in [&["train", "all"][..], &["train", "out"], &["train", "on", "1", "2"], &["train", "terms", "X", "maybe", "n"], &["train", "terms", "X", "yes"], &["train", "guard", "on"], &["train", "guard", "try"]] {
             assert!(given(bad, Choices::default()).is_err(), "{bad:?}");
         }
         let (args, home, _) = given(&["train", "terms", "X", "yes", "read", "it", "--home", "h"], Choices::default()).unwrap();

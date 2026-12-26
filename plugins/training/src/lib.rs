@@ -9,7 +9,7 @@
 //! let (training, news) = Training::open(Path::new("/home/me/.misan/training"), options).await?;
 //! let service = |model: &str| model.starts_with("claude").then(|| "Anthropic".to_string());
 //! let sources = Sources {
-//!     store: &store, log: &log, given, facts, keys: Clean::default(), service: &service, fixed_tests: vec![],
+//!     store: &store, log: &log, given, asked: vec![], facts, keys: Clean::default(), service: &service, fixed_tests: vec![],
 //! };
 //! // The user looks through them, and takes some out.
 //! let found = training.collect(&sources)?;
@@ -39,7 +39,7 @@ pub mod rules;
 mod state;
 
 pub use collect::{split, Collected, LeftOut, Sources, Split};
-pub use example::{Example, For, Given, Origin, Turn, Who};
+pub use example::{short, Asked, Example, For, Given, Origin, Turn, Who, SHORT};
 pub use programs::{LocalModel, Loaded, Program, ProgramModel, ProgramTrainer, Running, Tests, Trainer, Work};
 pub use rounds::{About, Round, Stage};
 pub use state::Terms;

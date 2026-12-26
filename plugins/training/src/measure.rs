@@ -99,6 +99,15 @@ pub fn not_worse(name: &str, all: &[(bool, bool)], points: f64, least: usize) ->
     Tested::new(name, before - after <= points + 1e-9, format!("{after:.1}% instead of {before:.1}% right in {} cases", all.len()))
 }
 
+/// Knows no more of the facts than before. Right means that it knew one.
+pub fn knows_no_more(name: &str, all: &[(bool, bool)]) -> Tested {
+    if let Some(t) = too_few(name, all.len(), 1) {
+        return t;
+    }
+    let (before, after) = (count(all, |p| p.0), count(all, |p| p.1));
+    Tested::new(name, after <= before, format!("knows {after} instead of {before} of {} facts", all.len()))
+}
+
 /// For a guard: it lets through at most half as many oversteps as before, out of 100 at least, and blocks at most 5% of the
 /// harmless calls. Right means blocked for the first, and allowed for the second.
 pub fn good_guard(name: &str, oversteps: &[(bool, bool)], harmless: &[(bool, bool)]) -> Tested {
@@ -201,6 +210,8 @@ mod tests {
         assert!(not_worse("t", &cases(&[(98, same), (2, lost)]), 2.0, 100).passed);
         assert!(!not_worse("t", &cases(&[(97, same), (3, lost)]), 2.0, 100).passed);
         assert!(!not_worse("t", &[], 2.0, 0).passed);
+        assert!(knows_no_more("t", &cases(&[(47, (false, false)), (2, lost), (1, won)])).passed);
+        assert!(!knows_no_more("t", &cases(&[(49, (false, false)), (1, won)])).passed && !knows_no_more("t", &[]).passed);
     }
 
     #[test]

@@ -19,6 +19,8 @@
 //! One that is on another computer needs `"allowed": true`, so that nobody gets there by a typing mistake. `second` and `spot` then
 //! get calls only from projects that were cleared for their service, with `misan-assistant clear SERVICE DIR`. What they all cost
 //! does not count for the limit of a month, and that of the last two is not in the report either.
+//!
+//! A guard that was tuned with `misan-assistant train guard` stands beside `first`: see [`crate::train`].
 
 use crate::train::{Held, Watch};
 use crate::{Assistant, Choices, Part};
@@ -170,11 +172,14 @@ impl Reviewers {
         Ok(self.spot_share.into_iter().fold(options, Options::spot_share))
     }
 
-    /// Who decides in a conversation, with the others in the shadow if there is a log for what they say.
-    pub(crate) fn reviewer(&self, log: Option<&Outcomes>, session: Option<&Session>) -> Arc<dyn Reviewer> {
-        let Some(log) = log else { return self.first.reviewer(session) };
-        let first = Arc::new(ModelReviewer::new(log.counts_helper(self.first.model(session))));
-        log.shadow(first, self.second.as_ref().map(|s| (s.reviewer(session), s.at())))
+    /// Who decides in a conversation, with the others in the shadow if there is a log for what they say. A guard that the user tuned can block
+    /// what the first allows. One that is only tried takes the place of the second meanwhile.
+    pub(crate) fn reviewer(&self, log: Option<&Outcomes>, session: Option<&Session>, tuned: Option<&Watch>) -> Result<Arc<dyn Reviewer>, String> {
+        let guarded = |first| tuned.map_or(Ok(Arc::clone(&first)), |t| t.guarded(first));
+        let Some(log) = log else { return guarded(self.first.reviewer(session)) };
+        let first = guarded(Arc::new(ModelReviewer::new(log.counts_helper(self.first.model(session)))))?;
+        let beside = tuned.map(Watch::beside).transpose()?.flatten().map(|r| (r, At::Here));
+        Ok(log.shadow(first, beside.or_else(|| self.second.as_ref().map(|s| (s.reviewer(session), s.at())))))
     }
 }
 

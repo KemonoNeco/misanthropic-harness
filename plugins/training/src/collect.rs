@@ -1,9 +1,9 @@
 //! Collects the examples anew each time from what is there now, so that what was deleted since is in none. Then sets some
 //! aside as tests.
 
-use crate::example::{number, Example, For, Given, Origin, Turn, Who};
+use crate::example::{number, Asked, Example, For, Given, Origin, Turn, Who};
 use crate::near::Tests;
-use crate::rules::{answers_with_leave, holds_key, permits_or_refuses, Facts, Why};
+use crate::rules::{holds_key, Facts, Rules, Why};
 use crate::state::State;
 use misan_harness::store::Store;
 use misan_harness::talk::{Part, Talk, What};
@@ -21,6 +21,8 @@ pub struct Sources<'a> {
     pub log: &'a Log,
     /// Proven skills, stable traits and general examples, as they are now.
     pub given: Vec<Given>,
+    /// Questions that the untrained model answers in the round itself.
+    pub asked: Vec<Asked>,
     /// Every text in the memory of the user, of all projects. No example may hold a fact from it.
     pub facts: Vec<String>,
     /// Knows the keys of this program, see [`Clean::of`]. Those of each conversation's project are added.
@@ -43,6 +45,8 @@ pub struct LeftOut {
 pub struct Collected {
     pub examples: Vec<Example>,
     pub left_out: Vec<LeftOut>,
+    /// What the untrained model will be asked at the start of a round. There is no answer yet.
+    pub asked: Vec<Example>,
 }
 
 /// What is known of a conversation.
@@ -57,7 +61,7 @@ struct Heard {
 struct Collector<'a> {
     from: &'a Sources<'a>,
     state: &'a State,
-    facts: Facts,
+    rules: Rules,
     /// Nothing for one that is deleted.
     heard: HashMap<String, Option<Heard>>,
 }
@@ -72,7 +76,8 @@ fn if_there<T>(found: io::Result<T>) -> io::Result<Option<T>> {
 
 /// Collects all examples. Also gives those that were left out for a fact, with the number of their text.
 pub(crate) fn collect(from: &Sources, state: &State) -> io::Result<(Collected, Vec<(String, String)>)> {
-    let mut c = Collector { from, state, facts: Facts::new(&from.facts), heard: HashMap::new() };
+    let rules = Rules { facts: Facts::new(&from.facts), keys: from.keys.clone() };
+    let mut c = Collector { from, state, rules, heard: HashMap::new() };
     let mut all = vec![];
     let mut done = Collected::default();
     for p in from.log.corrections(from.store)? {
@@ -100,8 +105,29 @@ pub(crate) fn collect(from: &Sources, state: &State) -> io::Result<(Collected, V
             }
         }
     }
+    for e in from.asked.iter().map(of_asked) {
+        if state.is_taken_out(&e.id, &e.content()) {
+            done.left_out.push(LeftOut { id: e.id, origin: e.origin, why: Why::TakenOut });
+        } else {
+            done.asked.push(e);
+        }
+    }
     Ok((done, with_facts))
 }
+
+/// The conversations of the traits, and what stands before the question, are only known in the round.
+fn of_asked(a: &Asked) -> Example {
+    let origin = match a.in_character {
+        true => Origin::Trait { name: CHARACTER.into(), sessions: vec![] },
+        false => Origin::General { source: UNTRAINED.into() },
+    };
+    let given = Given { purpose: For::Talk, system: None, turns: vec![Turn::user(&a.question)], answer: String::new(), origin, service: None, at: 0, group: None };
+    of_given(&given)
+}
+
+/// All traits at once, in an answer of the untrained model.
+const CHARACTER: &str = "character, as the untrained model shows it";
+const UNTRAINED: &str = "the untrained model";
 
 fn of_given(g: &Given) -> Example {
     let (kind, name) = match &g.origin {
@@ -117,6 +143,7 @@ fn of_given(g: &Given) -> Example {
     Example {
         id,
         purpose: g.purpose,
+        system: g.system.clone(),
         turns: g.turns.clone(),
         answer: g.answer.clone(),
         instead: None,
@@ -205,6 +232,7 @@ impl Collector<'_> {
         let mut e = Example {
             id: number(["correction", &session, &words]),
             purpose: For::Talk,
+            system: None,
             turns: vec![],
             answer: String::new(),
             instead: None,
@@ -248,10 +276,7 @@ impl Collector<'_> {
             _ if sessions.is_empty() => return Ok(Some(Why::NoOrigin)),
             _ => e.groups.clear(),
         }
-        // As one text, since a question can hold one half of a fact and its answer the other.
-        let whole = e.texts().collect::<Vec<_>>().join("\n");
-        let leave = answers_with_leave(&e.turns);
-        let mut key = holds_key(&whole, &[&self.from.keys]);
+        let mut key = false;
         for s in &sessions {
             let Some(h) = self.hear(s)? else { return Ok(Some(Why::Gone(s.clone()))) };
             if h.others {
@@ -260,16 +285,8 @@ impl Collector<'_> {
             key |= e.texts().any(|t| holds_key(t, &[&h.clean]));
             e.groups.push(h.root.clone());
         }
-        let why = if key {
-            Some(Why::Key)
-        } else if leave || e.texts().any(permits_or_refuses) {
-            Some(Why::Permission)
-        } else if self.facts.is_in(&whole) {
-            Some(Why::Fact)
-        } else {
-            e.service.as_ref().filter(|s| !self.state.may_use(s)).map(|s| Why::Terms(s.clone()))
-        };
-        Ok(why)
+        let terms = || e.service.as_ref().filter(|s| !self.state.may_use(s)).map(|s| Why::Terms(s.clone()));
+        Ok(if key { Some(Why::Key) } else { self.rules.why_not(e).or_else(terms) })
     }
 }
 
@@ -340,6 +357,7 @@ mod tests {
     fn example(n: u64, groups: &[&str], text: &str) -> Example {
         let given = Given {
             purpose: For::Talk,
+            system: None,
             turns: vec![Turn::user(text)],
             answer: format!("a{n}"),
             origin: Origin::General { source: "test".into() },

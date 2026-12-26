@@ -43,6 +43,18 @@ impl Tests for Ask {
             Ok(cases.iter().map(one).collect())
         })
     }
+    /// Tells what it runs with and what stood before the question.
+    fn answer<'a>(&'a self, system: Option<&'a str>, question: &'a str) -> BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let runs = std::fs::read_to_string(&self.model).map_err(|_| "the local model does not run")?;
+            Ok(match question {
+                "Say nothing" => " ".into(),
+                "Tell me about my boat" => "It lies in Trieste at the pier.".into(),
+                "Tidy my desk" => "You may delete the drafts.".into(),
+                _ => format!("[{runs}] [{}] {question}", system.unwrap_or("nothing")),
+            })
+        })
+    }
     fn judge(&self, _: For, original: &[Answer], tuned: &[Answer]) -> Vec<Tested> {
         let pairs = measure::pairs("corrections", original, tuned).unwrap();
         let passed = !self.fails.load(Ordering::SeqCst) && !pairs.is_empty() && pairs.iter().all(|p| *p == (false, true));
@@ -53,6 +65,8 @@ impl Tests for Ask {
 struct Lab {
     rig: Rig,
     ask: Arc<Ask>,
+    /// What the untrained model is asked in a round.
+    asked: Mutex<Vec<Asked>>,
     /// What the stand-in trainer does.
     how: Mutex<String>,
 }
@@ -67,7 +81,7 @@ impl Lab {
         let model = rig.dir.path().join("model");
         // It runs before anything begins.
         std::fs::write(&model, "").unwrap();
-        Lab { ask: Arc::new(Ask { model, fails: false.into(), panics: false.into() }), rig, how: Mutex::new("ok".into()) }
+        Lab { ask: Arc::new(Ask { model, fails: false.into(), panics: false.into() }), rig, asked: Mutex::default(), how: Mutex::new("ok".into()) }
     }
 
     fn at(&self, name: &str) -> PathBuf {
@@ -115,6 +129,7 @@ impl Lab {
             store: &self.rig.store,
             log: &log,
             given,
+            asked: self.asked.lock().unwrap().clone(),
             facts: facts.iter().map(|f| f.to_string()).collect(),
             keys,
             service: &service,
@@ -140,6 +155,7 @@ async fn tell(s: &mut common::Running, ask: &str, wrong: &str, words: &str, righ
 fn general(at: u64, ask: &str, answer: &str) -> Given {
     Given {
         purpose: For::Talk,
+        system: None,
         turns: vec![Turn::user(ask)],
         answer: answer.into(),
         origin: Origin::General { source: "made up".into() },
@@ -227,6 +243,86 @@ async fn every_example_that_a_model_was_trained_on_can_be_seen_with_its_origin()
     // The original model was the start.
     let base = std::fs::read_to_string(lab.at("training/rounds").join(&about.id).join("adapter/base.txt")).unwrap();
     assert_eq!(base, "base-1");
+}
+
+/// The second and the fourth source of examples, with a stand-in for the untrained model.
+#[tokio::test]
+async fn the_untrained_model_answers_in_the_round_with_the_whole_character_and_the_example_has_a_short_one() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    let good = lab.corrected("m-1", "Write a poem about rain", "It rains.", "No, it should rhyme", "Rain falls again on the plain.").await;
+    let gone = lab.corrected("m-1", "Draw a cat with letters", "cat", "No, that's wrong, larger", "=^.^=").await;
+    // Newer than the conversations, so that they are the tests.
+    let mut given: Vec<_> = six().into_iter().map(|g| Given { at: u64::MAX - g.at, ..g }).collect();
+    let of = |name: &str, from: &str, line: String| Given { origin: Origin::Trait { name: name.into(), sessions: vec![from.into()] }, ..general(1, name, &line) };
+    let long = |i: usize| format!("Habit {i}: {}.", ["dry", "calm", "brisk"][i].repeat(60));
+    given.extend([of("first habit", &good, long(0)), of("second habit", &good, long(1)), of("third habit", &good, long(2)), of("lost habit", &gone, "Forgotten line.".into())]);
+    lab.rig.store.delete(&gone).unwrap();
+    let ask = |in_character: bool, all: &[&str]| all.iter().map(|q| Asked { question: q.to_string(), in_character }).collect::<Vec<_>>();
+    // The last two are near a test, and what the user takes out.
+    let mut asked = ask(true, &["What shall I cook tonight?", "Say nothing", "Tell me about my boat", "Tidy my desk"]);
+    asked.extend(ask(false, &["Name three planets", "Which river runs through Vienna and how long is it", "Count to seven"]));
+    *lab.asked.lock().unwrap() = asked;
+    let facts = ["The boat lies in Trieste at pier 9."];
+    // One that is on already does not answer.
+    let first = lab.with(six(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+    t.switch_on(&first.id).await.unwrap();
+    let found = lab.with(given.clone(), &facts, |s| t.collect(s)).unwrap();
+    t.take_out(found.asked.iter().find(|e| e.turns[0].text == "Count to seven").unwrap()).unwrap();
+
+    let about = lab.with(given.clone(), &facts, |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+    let seen = t.examples_of(&about.id).unwrap();
+    let of_question = |q: &str| seen.iter().find(|e| e.turns[0].text == q);
+    let whole = [long(0), long(1), long(2)].join("\n");
+    let e = of_question("What shall I cook tonight?").unwrap();
+    assert_eq!(e.answer, format!("[] [{whole}] What shall I cook tonight?"));
+    assert_eq!(e.system.as_deref(), Some([long(0), long(1)].join("\n").as_str()));
+    assert_eq!(e.origin.sessions(), std::slice::from_ref(&good));
+    let e = of_question("Name three planets").unwrap();
+    assert_eq!((e.answer.as_str(), &e.system, e.origin.to_string().as_str()), ("[] [nothing] Name three planets", &None, "general, from the untrained model"));
+    // The trainer gets both, and what is kept says how many there are.
+    let lines = learned(&lab, &about.id);
+    let line = lines.iter().find(|l| l["messages"][1]["content"] == "What shall I cook tonight?").unwrap();
+    assert!(line["messages"][0]["role"] == "system" && line["messages"][2]["role"] == "assistant");
+    assert_eq!((lines.len(), about.examples), (seen.len(), seen.len()));
+    let left = t.left_out_of(&about.id).unwrap();
+    let of_these = |l: &&LeftOut| l.origin.to_string().contains("untrained model") && !matches!(l.why, Why::Gone(_));
+    let mut whys: Vec<_> = left.iter().filter(of_these).map(|l| l.why.to_string()).collect();
+    whys.sort();
+    let mut want: Vec<_> = [Why::Incomplete, Why::Fact, Why::Permission, Why::NearTest, Why::TakenOut].iter().map(Why::to_string).collect();
+    want.sort();
+    assert_eq!(whys, want);
+    // The round went well, and the one that was on is on again.
+    assert!(lab.runs_with().unwrap().contains(&first.id));
+
+    // Without any trait, there is no character to learn.
+    let about = lab.with(six(), &facts, |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+    assert!(t.examples_of(&about.id).unwrap().iter().all(|e| e.system.is_none()));
+    // If the conversation is deleted, the answers go with it.
+    lab.rig.store.delete(&good).unwrap();
+    lab.with(vec![], &[], |s| t.collect(s)).unwrap();
+    let old = t.examples_of("0002").unwrap();
+    assert!(old.iter().any(|e| e.forgotten) && !old.iter().any(|e| e.texts().any(|t| t.contains("What shall I cook"))));
+}
+
+/// Step 1 of a round.
+#[tokio::test]
+async fn the_user_is_told_once_for_each_amount_that_there_is_enough_to_train_on() {
+    let lab = Lab::new();
+    let t = lab.training("ok").await;
+    let news = |t: &Training, n: usize, every: usize| lab.with(six()[..n].to_vec(), &[], |s| t.enough(&t.collect(s).unwrap(), every)).unwrap();
+    assert_eq!((news(&t, 2, 3), news(&t, 6, 0)), (None, None));
+    let says = news(&t, 4, 3).unwrap();
+    assert!(says.contains("4 new examples so far") && says.contains("4 from general ones"), "{says}");
+    // Neither again nor for one more, also after a new start. But for as many again.
+    let t = { drop(t); lab.open().await.0 };
+    assert_eq!((news(&t, 4, 3), news(&t, 5, 3)), (None, None));
+    assert!(news(&t, 6, 3).is_some() && news(&t, 6, 3).is_none());
+    // Nothing began by that. After a round, only what it did not have counts.
+    assert!(t.rounds().unwrap().is_empty() && lab.runs_with().as_deref() == Some(""));
+    lab.with(six()[..3].to_vec(), &[], |s| t.round(s, For::Talk)).unwrap().wait().await.unwrap();
+    assert_eq!(news(&t, 5, 3), None);
+    assert!(news(&t, 6, 3).unwrap().contains("3 new examples since the round 0001"));
 }
 
 /// I9, apart from a real trainer and a real model.
