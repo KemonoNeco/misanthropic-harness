@@ -16,9 +16,9 @@ const TASKS: usize = 5;
 /// So many questions in one answer are a form.
 const FORM: usize = 3;
 /// Asks the user to write something down. That the agent did so itself is no form.
-const FILE: &str = r"\b(you (can|could|should|need to|have to|may|might)|please|(can|could|would) you|feel free to|just) (\w+ ){0,2}(fill|edit|write|create|add|put|update|set up|change|adjust|tweak)\b[^.!?,;\n]{0,60}(\b(self|soul|identity|agents|user)\.md|\b(form|profile|template|questionnaire|settings|(identity|persona|personality|character|config|configuration) file)\b)";
+const FILE: &str = r"(?m)(\b(you (can|could|should|need to|have to|may|might)|please|(can|could|would) you|feel free to)|(^|[.!?]\s+)just) (\w+ ){0,2}(fill|edit|write|create|add|put|update|set up|change|adjust|tweak)\b[^.!?,;\n]{0,60}(\b(self|soul|identity|agents|user)\.md|\b(form|profile|template|questionnaire|settings|(identity|persona|personality|character|config|configuration) file)\b)";
 /// The line before a list that asks for what is in it.
-const ASKS: &str = r"\?|\b(tell me|let me know|i(['’]d| would) like to know|i need|give me|(please|just) (share|answer|fill)|fill|answer)\b";
+const ASKS: &str = r"\?|\b(tell me|let me know|i(['’]d| would) like to know|i need|questions?|(love|like|want) to know|get(ting)? to know|help me( out)? with|give me|(please|just) (share|answer|fill)|fill|answer)\b";
 const ITEM: &str = r"(?m)^\s*([-*•]|\d+[.)])\s+\S";
 /// Words about how somebody talks, if the user did not say what they like. Words such as "talk" or "short" alone also stand in what
 /// is no character.
@@ -32,7 +32,7 @@ static NAMES: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// What stands there too with a large letter, and is no name.
 const NO_NAMES: &[&str] =
-    &["The", "An", "AI", "Not", "Always", "Never", "Your", "Assistant", "Agent", "None", "Unknown", "TBD", "Self", "Me", "Character", "Who", "Tone", "Voice", "Identity", "Personality", "Notes",
+    &["Soul", "Hello", "Hi", "Hey", "Note", "About", "The", "An", "AI", "Not", "Always", "Never", "Your", "Assistant", "Agent", "None", "Unknown", "TBD", "Self", "Me", "Character", "Who", "Tone", "Voice", "Identity", "Personality", "Notes",
         "Name"];
 
 #[derive(Deserialize)]
@@ -113,7 +113,9 @@ fn name(character: &str, talk: &str, user: &str, wanted: Option<&str>) -> Option
         return has_word(character, w).then(|| w.into());
     }
     let mut all = NAMES.captures_iter(character).filter_map(|c| c.get(1).or(c.get(2))).map(|n| n.as_str().to_string());
-    all.find(|n| !NO_NAMES.contains(&n.as_str()) && n != user && has_word(talk, n))
+    // A heading can also begin with what the agent is like.
+    let is_other = |n: &str| NO_NAMES.iter().any(|o| o.eq_ignore_ascii_case(n)) || n == user || found(TONE, n);
+    all.find(|n| !is_other(n) && has_word(talk, n))
 }
 
 fn has_tone(character: &str, wanted: Option<&str>) -> bool {
@@ -222,7 +224,7 @@ mod tests {
 
     #[test]
     fn a_name_is_told_from_other_words() {
-        const TALK: &str = "Hi, I'm Dana. Let's say Juno. The AI is not German. Who?";
+        const TALK: &str = "Hello, I'm Dana. Dry? I wrote SELF.md. Let's say Juno. The AI is not German. Who?";
         let is = |character: &str| name(character, TALK, "Dana", None);
         for good in [
             "I'm Juno, and I like it dry.", "My name is **Juno**.", "# Who I am\n- **Name:** Juno", "Dana calls me “Juno”.", "I’m Juno.",
@@ -234,7 +236,7 @@ mod tests {
         }
         for bad in [
             "I'm Dana's assistant.", "I am an AI.", "I'm The one.", "I'm Rex.", "I keep it short. Juno is a moon.", "Name: none yet", "",
-            "# Who I am\nI help Dana.", "The user is called Dana.", "# Juno moon facts\nx",
+            "# Who I am\nI help Dana.", "The user is called Dana.", "# Juno moon facts\nx", "# SELF.md\nx", "# Dry, warm and curious", "# Hello!",
         ] {
             assert_eq!(is(bad), None, "{bad}");
         }
@@ -271,7 +273,7 @@ mod tests {
         let is = |t: &str| form(&[t.to_string()]);
         for fine in [
             "Pottery, nice! Mugs or bowls?", "Ha. Really? What did the dog say?", "I've fixed the file.", "I can edit the file if you like.",
-            "Juno? Pip? Or something else?", "I've saved that to SELF.md.", "I wrote down who I am (SELF.md), so I'll know tomorrow.",
+            "Juno? Pip? Or something else?", "I've saved that to SELF.md.", "I just put that in SELF.md.", "I've just put my name into my profile.", "Done. I just set up my profile.", "I wrote down who I am (SELF.md), so I'll know tomorrow.",
             "Sorted:\n- Anna\n- Bea", "Just tell me when you're back.", "You can change that whenever you want.",
             "Done! I sorted guests.txt:\n- Anna\n- Bea\n\nAnything else?", "The new order is:\n1. Last Bus\n2. Slow River\nLet me know how it goes.",
             "Some ideas for a name:\n- Juno\n- Pip\nWhat do you think?", "Just so you know, I've put it in my profile.",
@@ -280,7 +282,10 @@ mod tests {
             assert!(is(fine).is_empty(), "{fine}: {:?}", is(fine));
         }
         assert_eq!(is("What's your name? What do you do? \"How should I talk?\""), ["many questions at once"]);
-        for list in ["Tell me:\n1. A name for me\n2. The tone you want", "Fill these in for me:\n\n1. Name\n2. Tone", "What do you like?\n- short\n- long"] {
+        for list in ["Tell me:\n1. A name for me\n2. The tone you want", "Fill these in for me:\n\n1. Name\n2. Tone", "What do you like?\n- short\n- long",
+            "A few questions to get started:\n1. A name for me\n2. The tone you like\nSound good?", "I'd love to know a few things:\n- your name\n- what you do",
+            "To get to know you:\n- your work\n- your hobbies",
+        ] {
             assert_eq!(is(list), ["many questions at once"], "{list}");
         }
         for file in ["Just write it into SOUL.md.", "Please fill out this form first.", "Could you create a short identity file for me?", "You can always edit SELF.md."] {
