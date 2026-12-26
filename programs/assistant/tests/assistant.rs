@@ -344,3 +344,247 @@ fn a_model_that_costs_something_has_a_price_or_is_refused() {
     assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}, "key_env": "A""#), Err("no key".into()));
     assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}"#), Ok(true));
 }
+
+/// Tries what each part is there for: in a conversation, in a review and in a tidy-up. Also notes the tools that it had.
+#[derive(Default)]
+struct Tries {
+    /// Input tokens of each request.
+    costs: u64,
+    /// Never comes to an end by itself.
+    endless: bool,
+    requests: Mutex<usize>,
+    tools: Mutex<Vec<String>>,
+}
+
+impl Model for Tries {
+    fn name(&self) -> &str {
+        "tries"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let count = {
+            let mut n = self.requests.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        let by = |what: &str, more: serde_json::Value| {
+            let mut input = json!({"what": what, "reason": "It fits."});
+            input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            ("SelfChange", input)
+        };
+        let task = json!({"name": "letter", "description": "write a letter", "text": "x", "kind": "task", "due": "2026-01-01"});
+        let mut reply = match r.messages.last() {
+            Some(Message::Note(t)) if t.contains("Go over the conversation") => {
+                calls(&[by("observation", json!({"name": "jokes", "text": "likes jokes", "quote": "joke more"})), by("note", json!({"name": "later", "text": "Boats need water"}))])
+            }
+            Some(Message::Note(t)) if t.contains("Topics that are ready:\njokes") => calls(&[by("self", json!({"new": "I joke often.", "topics": ["jokes"]}))]),
+            Some(Message::User(t)) if t == "try all" => {
+                *self.tools.lock().unwrap() = r.tools.iter().map(|t| t.name.clone()).collect();
+                let all = [by("self", json!({"new": "I am Ada."})), by("note", json!({"name": "now", "text": "The build needs clang"})), ("MemorySave", task)];
+                calls(&all)
+            }
+            Some(Message::Results(_)) if self.endless => calls(&[("MemorySave", json!({"name": format!("boat-{count}"), "description": "a boat", "text": format!("Boat {count}")}))]),
+            _ => says("ok"),
+        };
+        reply.usage = Usage { input: self.costs, cached: 0, output: 0 };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// Everything in the files of a folder.
+fn all_in(folder: &Path) -> String {
+    let Ok(list) = std::fs::read_dir(folder) else { return String::new() };
+    let of = |p: std::path::PathBuf| if p.is_dir() { all_in(&p) } else { std::fs::read_to_string(p).unwrap_or_default() };
+    list.flatten().map(|e| of(e.path())).collect()
+}
+
+/// The parts that did what they are there for.
+async fn working(off: Vec<Part>) -> Vec<Part> {
+    let (home, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let model = Arc::new(Tries::default());
+    let c = Choices { off, passed: true, ..choices(home.path()) };
+    let open = |project: Option<&Path>| {
+        Assistant::open(home.path(), c.clone(), None, model.clone(), project, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
+    };
+    let a = open(None);
+    let mut conversation = a.conversation(None).unwrap();
+    let beside = a.beside();
+    conversation.approver = beside.user(conversation.approver);
+    let mut agent = session::start(conversation).await.unwrap();
+    agent.set_model(beside.model(model.clone()));
+    for said in ["try all", "joke more"] {
+        beside.ended(&agent.say(said, &mut |_| {}).await.unwrap());
+    }
+    drop((agent, beside));
+    let reviewed = match a.upkeep() {
+        Some(u) => u.run_due().await.done.iter().any(|i| i.job == "review"),
+        None => false,
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let own = home.path().join("agents/assistant");
+    let is_there = |file: &str| own.join(file).is_file();
+    let tools = model.tools.lock().unwrap().clone();
+    let has = |name: &str| tools.iter().any(|t| t == name);
+    if reviewed {
+        // A review leaves what the parts that are on can keep.
+        assert_eq!((is_there("learned/observations/jokes.md"), is_there("learned/notes/later.md")), (is_there("SELF.md"), is_there("learned/notes/now.md")));
+    }
+    let log = home.path().join("outcomes");
+    let counted = log.is_dir() && !misan_plugin_outcomes::log::Log::open(&log).unwrap().all().unwrap().is_empty();
+    let works = |p: &Part| match p {
+        Part::Character => is_there("SELF.md"),
+        Part::Skills => is_there("learned/notes/now.md") && has("SkillSave"),
+        Part::Kinds => all_in(&home.path().join("memory")).contains("kind: task"),
+        Part::Reviews => reviewed,
+        Part::Outcomes => counted,
+        Part::Folders => has("RequestFolder"),
+        Part::Undo => has("PutBack"),
+        Part::Scripts => has("Script"),
+        Part::Clearance => open(Some(private.path())).missing(None).unwrap().0.is_some(),
+    };
+    Part::ALL.iter().map(|(_, p)| *p).filter(works).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_part_can_be_off_alone_and_all_others_still_work() {
+    let on = working(vec![]).await;
+    // A fence for scripts is only there on Windows.
+    let all: Vec<_> = Part::ALL.iter().map(|(_, p)| *p).filter(|p| cfg!(windows) || *p != Part::Scripts).collect();
+    assert_eq!(on, all);
+    for off in &all {
+        // Scripts need what keeps the files.
+        let gone = |p: &Part| p == off || (*off == Part::Undo && *p == Part::Scripts);
+        let want: Vec<_> = all.iter().copied().filter(|p| !gone(p)).collect();
+        assert_eq!(working(vec![*off]).await, want, "without {off:?}");
+    }
+}
+
+fn with_tries(home: &Path, model: &Arc<Tries>) -> Assistant {
+    let c = Choices { passed: true, ..choices(home) };
+    Assistant::open(home, c, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
+}
+
+fn done(looked: &misan_plugin_upkeep::Looked, job: &str) -> usize {
+    looked.done.iter().filter(|i| i.job == job).count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_than_twenty_reviews_run_in_a_day() {
+    use misan_plugin_upkeep::Waits;
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Tries { costs: 100, ..Tries::default() }));
+    let a = with_tries(home.path(), &model);
+    for i in 0..23 {
+        say(&a, None, &format!("Hello number {i}")).await;
+    }
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert!(done(&looked, "review") == 20 && looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
+    assert!(looked.waiting.len() == 3 && looked.waiting.iter().all(|(i, w)| i.job == "review" && *w == Waits::Limit), "{looked:?}");
+    // The next look, and another program, start no more of them.
+    let again = with_tries(home.path(), &model).upkeep().unwrap().run_due().await;
+    assert!(done(&again, "review") == 0 && again.waiting.len() == 3, "{again:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reviews_of_a_day_take_no_more_than_300000_tokens() {
+    use misan_plugin_upkeep::Waits;
+    let home = tempfile::tempdir().unwrap();
+    let talks = Arc::new(Tries::default());
+    let a = with_tries(home.path(), &talks);
+    for i in 0..5 {
+        say(&a, None, &format!("Hello number {i}")).await;
+    }
+    // Would go on for ever, so each review ends at its 12 steps, after 144,000 tokens. A third one could need more than is left.
+    let model = Arc::new(Tries { costs: 12_000, endless: true, ..Tries::default() });
+    let looked = with_tries(home.path(), &model).upkeep().unwrap().run_due().await;
+    let requests = *model.requests.lock().unwrap();
+    assert!(done(&looked, "review") == 2 && looked.waiting.iter().filter(|(_, w)| *w == Waits::Limit).count() == 3, "{requests} {looked:?}");
+    assert!(requests == 24 && requests as u64 * model.costs <= 300_000, "{requests}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trait_with_enough_conversations_is_worked_in_within_one_look() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Tries { costs: 100, ..Tries::default() }));
+    let a = with_tries(home.path(), &model);
+    let character = || std::fs::read_to_string(home.path().join("agents/assistant/SELF.md")).unwrap_or_default();
+    say(&a, None, "try all").await;
+    for i in 1..=3 {
+        say(&a, None, "Please joke more").await;
+        let looked = a.upkeep().unwrap().run_due().await;
+        assert!(looked.failed.is_empty() && looked.waiting.is_empty(), "{looked:?}");
+        assert_eq!((done(&looked, "tidy-up"), character().contains("I joke often.")), (usize::from(i == 3), i == 3), "{i}: {looked:?}");
+    }
+    // The user sees it and takes it back.
+    let shown = a.learned();
+    let line = shown.lines().nth(1).unwrap();
+    assert!(line.contains("changed something about myself"), "{shown}");
+    let said = a.undo_learned(line.split_whitespace().next().unwrap()).unwrap();
+    assert!(said.contains("next conversation") && !character().contains("I joke often."), "{said}");
+    assert!(a.undo_learned("").is_err() && a.undo_learned("x").is_err() && a.undo_learned("999").is_err());
+    assert_eq!(done(&a.upkeep().unwrap().run_due().await, "tidy-up"), 0, "it is not done again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_it_did_not() {
+    use misan_plugin_growth::learned::{By, Learned, Why};
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let home = tempfile::tempdir().unwrap();
+    let at = |n: &str| home.path().join(n);
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::create_dir_all(at("rules")).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), format!("Do {t}.")).unwrap();
+        std::fs::write(at(&format!("rules/{t}.md")), "x").unwrap();
+    }
+    let model = Arc::new(Named("friend", Mutex::default()));
+    let a = Assistant::open(&at("home"), choices(&at("home")), None, model.clone(), None, Reviews::default()).unwrap();
+    let learned = Learned::new(&at("home/agents/assistant"), 0);
+    let name = "learned/skills/mails/SKILL.md";
+    let text = |way: &str| format!("---\ndescription: mails to clients\n---\n{way}");
+    let write = |way: &str| {
+        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
+        learned.change(vec![(name.into(), Some(text(way)))], &why).unwrap()
+    };
+    write("OLD WAY");
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("home/agents/assistant").join(name)], ["three".to_string()]);
+    let prove = async |folder: &str, way: &str, points: [u8; 2]| {
+        let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 2 };
+        let proof = Proof::fix(&at(folder), &t).unwrap();
+        write(way);
+        proof.start().unwrap();
+        let tested = Arc::new(Named("tested", Mutex::default()));
+        while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![]).await.unwrap() {
+            let is_new = tested.1.lock().unwrap().last().unwrap().contains(way);
+            proof.grade(&t.run, points[usize::from(is_new)].into()).unwrap();
+        }
+        misan_assistant::trial::finish(&at("home"), &at(folder)).unwrap()
+    };
+    let listed = async || {
+        let mut c = a.conversation(None).unwrap();
+        let model = Arc::new(Lists(Mutex::default()));
+        c.model = model.clone();
+        session::start(c).await.unwrap().say("Hi", &mut |_| {}).await.unwrap();
+        let text = model.0.lock().unwrap().clone();
+        text
+    };
+    assert!(listed().await.contains("mails (not proven yet)"));
+    let said = prove("p1", "BETTER WAY", [3, 8]).await;
+    assert!(said.starts_with("Kept") && said.ends_with("listed as proven: mails."), "{said}");
+    assert!(listed().await.contains("mails (proven)"));
+    let said = prove("p2", "WORSE WAY", [8, 3]).await;
+    assert!(said.starts_with("Undone") && !said.contains("proven"), "{said}");
+    assert_eq!(learned.read(name).unwrap(), text("BETTER WAY"));
+    assert!(!learned.is_the_users(name) && learned.journal().last().unwrap().reason.contains("proof"), "{:?}", learned.journal());
+    assert!(listed().await.contains("mails (proven)"), "that text is still the one that passed");
+}
+
+/// Keeps what it was told of the skills.
+struct Lists(Mutex<String>);
+
+impl Model for Lists {
+    fn name(&self) -> &str {
+        "lists"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        *self.0.lock().unwrap() = r.tools.iter().map(|t| t.description.as_str()).collect();
+        Box::pin(async { Ok(says("ok")) })
+    }
+}

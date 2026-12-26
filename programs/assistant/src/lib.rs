@@ -21,6 +21,7 @@ use misan_harness::store::Store;
 use misan_plugin_clearance::{Clearance, Session};
 use misan_plugin_fence::Fence;
 use misan_plugin_folders::Folders;
+use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
@@ -69,6 +70,9 @@ pub struct Choices {
 pub enum Part {
     Character,
     Skills,
+    /// Memory of its own kinds about people, projects and tasks, and questions about tasks that are past their day. Without it, all
+    /// memories are plain ones.
+    Kinds,
     Reviews,
     Outcomes,
     /// Asking for more folders to work in.
@@ -81,9 +85,10 @@ pub enum Part {
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 8] = [
+    pub const ALL: [(&'static str, Part); 9] = [
         ("character", Part::Character),
         ("skills", Part::Skills),
+        ("kinds", Part::Kinds),
         ("reviews", Part::Reviews),
         ("outcomes", Part::Outcomes),
         ("folders", Part::Folders),
@@ -289,7 +294,8 @@ impl Assistant {
             choices.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| c.allow(&service, f))?;
         }
         let folders = Folders::new(choices.working.clone());
-        let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), folders: choices.folders(), ..Growth::default() };
+        let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
+        let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
         let training = Arc::new(OnceLock::new());
@@ -486,6 +492,32 @@ impl Assistant {
             None => std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone()).to_string_lossy().into_owned(),
         };
         self.upkeep.is_some() && self.parts.reviews().may_see(&project)
+    }
+
+    /// Whether it changes something about itself that can be taken back.
+    pub fn grows(&self) -> bool {
+        self.parts.growth.character || self.parts.growth.skills
+    }
+
+    fn what_it_learned(&self) -> Learned {
+        Learned::new(&self.parts.home.join("agents").join(AGENT), now().utc_offset)
+    }
+
+    /// What it changed about itself lately, the newest first, for the user.
+    pub fn learned(&self) -> String {
+        let all = misan_plugin_growth::recent(&self.what_it_learned());
+        if all.is_empty() {
+            return "It has learned nothing yet.".into();
+        }
+        let line = |r: &misan_plugin_growth::Recent| format!("{:>4}  {}  {}", r.id, r.when.replace('T', " "), r.text);
+        let lines: Vec<_> = all.iter().map(line).collect();
+        format!("What it learned lately, the newest first. /undo-learned NUMBER takes one back.\n{}", lines.join("\n"))
+    }
+
+    /// Takes one of these changes back.
+    pub fn undo_learned(&self, number: &str) -> Result<String, String> {
+        let id = number.trim().parse().map_err(|_| "Say which change: /undo-learned NUMBER. /learned shows them.")?;
+        misan_plugin_growth::take_back(&self.what_it_learned(), &self.parts.growth.limits, id)
     }
 
     /// Lets work that failed too often be tried anew, such as after another model or key was chosen. Tells how much it was.
