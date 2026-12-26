@@ -2066,8 +2066,15 @@ dependencies = [
  "futures",
  "jiff",
  "misan-harness",
+ "misan-plugin-budget",
+ "misan-plugin-clearance",
+ "misan-plugin-fence",
+ "misan-plugin-folders",
  "misan-plugin-growth",
+ "misan-plugin-habits",
+ "misan-plugin-handover",
  "misan-plugin-outcomes",
+ "misan-plugin-undo",
  "misan-plugin-upkeep",
  "misan-testkit",
  "misan-tui",
@@ -2121,7 +2128,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-budget"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-clearance"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-fence"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-undo",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "misan-plugin-folders"
 version = "0.1.0"
 dependencies = [
  "futures",
@@ -2140,6 +2201,34 @@ dependencies = [
  "futures",
  "misan-harness",
  "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-habits"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-handover"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-clearance",
+ "misan-testkit",
+ "process-wrap",
  "serde",
  "serde_json",
  "tempfile",
@@ -2181,6 +2270,19 @@ dependencies = [
  "futures",
  "misan-harness",
  "misan-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-undo"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

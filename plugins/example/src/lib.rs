@@ -1,10 +1,16 @@
 //! A small plugin to copy when starting a new one. It adds one of each: a tool, a rule and an instruction. The module
-//! [`motto`] shows what a plugin can keep for later sessions, [`diary`] what it can keep for one agent, and [`look_back`] how a
-//! program goes over a saved session.
+//! [`motto`] shows what a plugin can keep for later sessions, [`diary`] what it can keep for one agent, [`look_back`] how a
+//! program goes over a saved session, [`sketches`] how to give agents a folder besides the project, [`short`] how a plugin has
+//! the conversation summed up early, [`second`] how two reviewers decide together and what the record says about them, and
+//! [`again`] how a yes of the user counts for the rest of a session.
 
+pub mod again;
 pub mod diary;
 pub mod look_back;
 pub mod motto;
+pub mod second;
+pub mod sketches;
+pub mod short;
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -68,7 +74,8 @@ impl Tool for CountLines {
     // Says what the call would touch. The guard can only check what stands here.
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: CountArgs = args("CountLines", input)?;
-        Ok(Access::Read(Paths::of(project, [a.file_path.as_str()])?).into())
+        // A number is not by others, wherever the file comes from.
+        Ok(Plan { own_text: true, ..Access::Read(Paths::of(project, [a.file_path.as_str()])?).into() })
     }
 
     fn parallel(&self) -> bool {

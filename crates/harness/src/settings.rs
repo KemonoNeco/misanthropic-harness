@@ -2,13 +2,15 @@
 
 use crate::effects;
 use crate::env::Env;
+use crate::reads::{sure_part, whole_folders, Runs};
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
 use std::rc::Rc;
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// A rule such as `Bash`, `Bash(git status *)`, `Read(secret/**)`, `Edit(docs/**)`, `WebFetch(domain:example.com)`,
 /// `computer(left_click)` or `mcp__server__*`. `Read` also covers Glob, Grep, LSP and Skill. `Edit` also covers Write and
@@ -110,12 +112,95 @@ pub struct Settings {
     /// Files and folders that say what the agent may do, and those with standing instructions for it.
     guarding: Vec<PathBuf>,
     standing: Vec<PathBuf>,
+    folders: Granted,
+    /// Rules that the user agreed to while the session runs. Copies share them.
+    added: Arc<RwLock<Vec<Rule>>>,
+    /// Files with keys are refused instead of asked about, apart from these.
+    no_keys: Option<Vec<PathBuf>>,
 }
+
+/// Folders besides the project in which files may be changed as in the project. The user grants them, never an agent. Copies
+/// share them, so what is added or taken back counts for all agents of a session at once.
+#[derive(Clone, Default, Debug)]
+pub struct Granted {
+    folders: Arc<RwLock<Vec<PathBuf>>>,
+    /// What plugins guard. Known only once all are there, while some look at the settings before.
+    never: Arc<RwLock<Vec<PathBuf>>>,
+}
+
+impl Granted {
+    /// Take the folder from [`Settings::may_grant`].
+    pub fn add(&self, folder: PathBuf) {
+        let mut all = self.folders.write().unwrap_or_else(PoisonError::into_inner);
+        if !all.contains(&folder) {
+            all.push(folder);
+        }
+    }
+
+    /// Whether it was one of them.
+    pub fn remove(&self, folder: &Path) -> bool {
+        let mut all = self.folders.write().unwrap_or_else(PoisonError::into_inner);
+        let before = all.len();
+        all.retain(|f| fold(&display(f)) != fold(&display(folder)));
+        all.len() < before
+    }
+
+    pub fn all(&self) -> Vec<PathBuf> {
+        self.folders.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// These can't be granted any more, nor a folder that holds one. Those that were are taken back.
+    pub(crate) fn never(&self, paths: &[PathBuf]) {
+        self.never.write().unwrap_or_else(PoisonError::into_inner).extend(paths.iter().map(|p| end_of(p)));
+        self.folders.write().unwrap_or_else(PoisonError::into_inner).retain(|f| !self.is_never(f));
+    }
+
+    fn is_never(&self, folder: &Path) -> bool {
+        let plain = |p: &Path| PathBuf::from(fold(&display(p)));
+        let folder = plain(folder);
+        self.never.read().unwrap_or_else(PoisonError::into_inner).iter().map(|p| plain(p)).any(|p| p.starts_with(&folder) || folder.starts_with(&p))
+    }
+
+    fn holds(&self, path: &Path) -> bool {
+        self.folders.read().unwrap_or_else(PoisonError::into_inner).iter().any(|f| path.starts_with(f))
+    }
+}
+
+/// What [`Settings::keys_below`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Below {
+    Nothing,
+    /// The first file or folder with keys.
+    Keys(PathBuf),
+    /// Nothing in what was looked at, but that was not all: there is too much, or something can't be read.
+    NotAll,
+}
+
+/// Folders of the system and of programs, by the variables that say where they are.
+const OF_SYSTEM: &[&str] = &["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "APPDATA", "LOCALAPPDATA"];
+#[cfg(not(windows))]
+const FIXED: &[&str] = &["/bin", "/boot", "/dev", "/etc", "/lib", "/opt", "/proc", "/root", "/sbin", "/sys", "/usr", "/var", "/Library", "/System", "/Applications"];
+#[cfg(windows)]
+const FIXED: &[&str] = &[];
 
 const PROTECTED: &[&str] = &[
     ".git", ".claude", ".vscode", ".idea", ".husky", ".gitconfig", ".gitmodules", ".bashrc", ".bash_profile",
     ".zshrc", ".zprofile", ".profile", ".ripgreprc", ".mcp.json", ".claude.json",
 ];
+
+/// Folders whose files run when the user starts Windows or PowerShell.
+const STARTS: &[&[&str]] = &[
+    &["Documents", "PowerShell"],
+    &["Documents", "WindowsPowerShell"],
+    &["Start Menu", "Programs", "Startup"],
+];
+
+/// Whether a program runs this file without being told to. Documents can be granted as a folder, and has some of them in it.
+fn starts_by_itself(path: &Path) -> bool {
+    let names: Vec<_> = path.components().filter_map(|c| c.as_os_str().to_str()).collect();
+    let is = |a: &[&str], b: &[&str]| a.iter().zip(b).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    names.last().map(|n| n.to_ascii_lowercase()).is_some_and(|n| n == "profile.ps1" || n.ends_with("_profile.ps1")) || STARTS.iter().any(|s| names.windows(s.len()).any(|w| is(w, s)))
+}
 
 const SENSITIVE: &[&str] = &[
     ".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".password-store", ".netrc", "_netrc", ".git-credentials",
@@ -148,11 +233,19 @@ const SENSITIVE_ENDS: &[&[&str]] = &[
     &["Microsoft", "Protect"],
     &["Chrome", "User Data"],
     &["Edge", "User Data"],
+    &["Brave-Browser", "User Data"],
+    &["Vivaldi", "User Data"],
+    &["Chromium", "User Data"],
+    &["Opera Software", "Opera Stable"],
     &["Firefox", "Profiles"],
 ];
 
 fn glob(text: &str, slashes: bool) -> Result<GlobMatcher, String> {
-    let g = GlobBuilder::new(text).literal_separator(slashes).case_insensitive(cfg!(windows)).build();
+    cased(text, slashes, cfg!(windows))
+}
+
+fn cased(text: &str, slashes: bool, any_case: bool) -> Result<GlobMatcher, String> {
+    let g = GlobBuilder::new(text).literal_separator(slashes).case_insensitive(any_case).build();
     Ok(g.map_err(|e| format!("rule pattern {text:?}: {e}"))?.compile_matcher())
 }
 
@@ -223,7 +316,19 @@ impl Settings {
         let home = std::env::home_dir().and_then(|h| h.canonicalize().ok());
         let project = project.canonicalize()?;
         let (env, guarding, standing) = (Env::new(), vec![], vec![]);
-        let mut s = Settings { project, home, allow: vec![], ask: vec![], deny: vec![], env, guarding, standing };
+        let mut s = Settings {
+            project,
+            home,
+            allow: vec![],
+            ask: vec![],
+            deny: vec![],
+            env,
+            guarding,
+            standing,
+            folders: Granted::default(),
+            added: Arc::default(),
+            no_keys: None,
+        };
         // Where programs with hooks like ours keep them.
         for folder in [Some(&s.project), s.home.as_ref()].into_iter().flatten().cloned().collect::<Vec<_>>() {
             for name in ["settings.json", "settings.local.json"] {
@@ -244,6 +349,145 @@ impl Settings {
     pub fn pass_env_to(mut self, program: &str, name: &str) -> Settings {
         self.env.pass(Some(program), name);
         self
+    }
+
+    /// Refuses to open files with keys and passwords instead of asking, for each tool and command. For `except`, the user is
+    /// still asked, but only by tools for files: a command does not say reliably which files it opens. One that is known to go
+    /// through whole folders, such as `grep -r`, is refused if there is such a file, or too much to look through.
+    pub fn refuse_keys(mut self, except: &[PathBuf]) -> Settings {
+        self.no_keys = Some(except.iter().map(|p| end_of(p)).collect());
+        self
+    }
+
+    /// Whether a file or command is refused for the keys that it would open. `opens` is for a command.
+    pub(crate) fn refuses_keys(&self, paths: Option<&Paths>, opens: bool) -> bool {
+        let Some(except) = &self.no_keys else { return false };
+        opens || paths.is_some_and(|p| p.both().any(|p| self.holds_credentials(p) && !except.contains(&end_of(p))))
+    }
+
+    /// Whether a command that reads all that is in a folder would come by a file with keys. Only looked at if those are refused.
+    pub(crate) fn reads_keys_below(&self, command: &str, bases: &[PathBuf]) -> bool {
+        if self.no_keys.is_none() {
+            return false;
+        }
+        let is_there = |p: &PathBuf| native(p).exists();
+        // Where the line goes, for each way to read it.
+        let elsewhere = &bases[1.min(bases.len())..];
+        let reached: Vec<_> = elsewhere.iter().filter(|p| native(p).is_dir()).cloned().collect();
+        let mut left = BTreeSet::new();
+        for reads in whole_folders(command) {
+            let from = match reads.runs {
+                Runs::There if !reached.is_empty() => &reached,
+                Runs::ThereOrHere if !reached.is_empty() && reached.len() == elsewhere.len() => &reached,
+                _ => bases,
+            };
+            let sure: Vec<_> = reads.places.iter().map(|w| sure_part(w)).collect();
+            let there: Vec<_> = sure.iter().flatten().flat_map(|w| from.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0)))).filter(is_there).collect();
+            // Else it may be the folder that it runs in.
+            let own = if there.is_empty() || sure.contains(&None) { from } else { &[] };
+            left.extend(own.iter().cloned().chain(there).map(|p| (reads.only.clone(), p)));
+        }
+        let opens = |only: &[String], p: &Path| {
+            let name = fold(&p.file_name().unwrap_or_default().to_string_lossy());
+            self.holds_credentials(p) && (only.is_empty() || only.iter().any(|o| glob(&fold(o), true).map_or(true, |g| g.is_match(&name))))
+        };
+        let mut left: Vec<_> = left.into_iter().collect();
+        let mut entries = MOST_BELOW;
+        while let Some((only, folder)) = left.pop() {
+            for e in std::fs::read_dir(native(&folder)).into_iter().flatten().flatten() {
+                if entries == 0 || opens(&only, &e.path()) {
+                    return true;
+                }
+                entries -= 1;
+                if e.file_type().is_ok_and(|t| t.is_dir()) {
+                    left.push((only.clone(), e.path()));
+                }
+            }
+        }
+        false
+    }
+
+    /// The folders besides the project that the user granted.
+    pub fn folders(&self) -> &Granted {
+        &self.folders
+    }
+
+    /// The whole path of a folder that the user could grant with [`Granted::add`], or why it can't be one.
+    pub fn may_grant(&self, folder: &Path) -> Result<PathBuf, String> {
+        // Before anything touches it, since only looking can send the user's sign-in to another computer.
+        let far = |p: &Path| {
+            let text = p.to_string_lossy();
+            let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
+            cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
+        };
+        if far(folder) || leads_away(folder, 40) {
+            return Err(format!("{} is on another computer.", display(folder)));
+        }
+        let real = folder.canonicalize().map_err(|e| format!("{} can't be opened: {e}.", display(folder)))?;
+        // Such as a drive letter for a share. It could also be a share of this computer, which hides where it leads.
+        if far(&real) {
+            return Err(format!("{} is on another computer.", display(folder)));
+        }
+        let shown = display(&real);
+        if !real.is_dir() {
+            return Err(format!("{shown} is not a folder."));
+        }
+        let same = |p: &Path| PathBuf::from(fold(&display(p)));
+        let (own, project) = (same(&real), same(&self.project));
+        if own.starts_with(&project) {
+            return Err(format!("{shown} is in the project, where files can be changed already."));
+        }
+        let above = |p: &Path| same(p).starts_with(&own);
+        if real.parent().is_none() || self.home.as_deref().is_some_and(above) || above(&self.project) {
+            return Err(format!("{shown} is a whole drive, or holds the home folder or the project. Name the folder in it that is needed."));
+        }
+        // The folder for passing files lies among those of programs on Windows.
+        let passing = std::env::temp_dir().canonicalize().is_ok_and(|t| own.starts_with(same(&t)) && own != same(&t));
+        let set = OF_SYSTEM.iter().filter_map(std::env::var_os).map(PathBuf::from).chain(FIXED.iter().map(PathBuf::from));
+        if set.filter_map(|p| p.canonicalize().ok()).any(|p| (own.starts_with(same(&p)) && !passing) || above(&p)) {
+            return Err(format!("{shown} belongs to the system or to programs."));
+        }
+        if self.on_agent(&real, true).is_some() || self.folders.is_never(&real) {
+            return Err(format!("{shown} holds what says what agents may do and know."));
+        }
+        let inside = std::fs::read_dir(&real).map_err(|e| format!("{shown} can't be read: {e}."))?;
+        if self.is_protected(&real) || inside.filter_map(Result::ok).any(|e| self.holds_credentials(&e.path())) {
+            return Err(format!("{shown} holds keys or passwords, or is a protected folder."));
+        }
+        Ok(real)
+    }
+
+    /// Looks for files with keys and passwords in a folder and all folders in it, up to so many entries. It does not follow links,
+    /// since a grant does not reach where they lead.
+    pub fn keys_below(&self, folder: &Path, most: usize) -> Below {
+        let (mut left, mut entries, mut all) = (VecDeque::from([folder.to_path_buf()]), most, true);
+        // The nearest first, since those are what the user would think of.
+        while let Some(folder) = left.pop_front() {
+            let Ok(inside) = std::fs::read_dir(&folder) else {
+                all = false;
+                continue;
+            };
+            for e in inside {
+                if entries == 0 {
+                    return Below::NotAll;
+                }
+                entries -= 1;
+                let Ok(e) = e else {
+                    all = false;
+                    continue;
+                };
+                let path = folder.join(e.file_name());
+                if self.holds_credentials(&path) {
+                    return Below::Keys(path);
+                }
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => left.push_back(path),
+                    Ok(_) => {}
+                    Err(_) => all = false,
+                }
+            }
+        }
+        if all { Below::Nothing } else { Below::NotAll }
     }
 
     /// The variables with keys and passwords that commands don't get.
@@ -283,6 +527,27 @@ impl Settings {
         } else {
             None
         }
+    }
+
+    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do, or a rule of the
+    /// user says so. For what works on many files in one call, see [`Access::Within`](crate::tools::Access::Within).
+    pub fn stays_as_it_is(&self, path: &Path) -> bool {
+        self.is_protected(path) || self.on_agent(path, false).is_some() || self.is_ruled(path, &["Read", "Edit", "Write"])
+    }
+
+    /// The same for reading it.
+    pub fn stays_closed(&self, path: &Path) -> bool {
+        self.holds_credentials(path) || self.is_ruled(path, &["Read"])
+    }
+
+    /// Whether the user wants to be asked, or no such call at all.
+    fn is_ruled(&self, path: &Path, tools: &[&str]) -> bool {
+        if self.ask.is_empty() && self.deny.is_empty() {
+            return false;
+        }
+        let paths = Paths { real: vec![path.into()], named: vec![], texts: vec![] };
+        let on = Subject::Paths(&paths);
+        tools.iter().any(|t| matches!(self.decide(t, &on, &[]), Decision::Deny | Decision::Ask))
     }
 
     pub(crate) fn changes_agent(&self, paths: &Paths) -> Vec<XEffect> {
@@ -380,8 +645,10 @@ impl Settings {
                 let host = p.strip_prefix("domain:").or((name == "WebFetch").then_some(p)).map(str::to_lowercase);
                 let p = host.as_deref().unwrap_or(p);
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
+                // `-c` and `-C` can be two options of a program, so what allows a command has its letters as they are.
+                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
                 for g in [Some(p), alone].into_iter().flatten() {
-                    set.add(glob(&fold(g), false)?.glob().clone());
+                    set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
                 }
             }
         }
@@ -463,6 +730,14 @@ impl Settings {
         Ok(self)
     }
 
+    /// The same while a session runs, for all of its agents at once. Only for a rule that the user agreed to in person, never for
+    /// what an agent or a text says. What always asks still does. Name files with their whole path.
+    pub fn allow_now(&self, rule: &str) -> Result<(), String> {
+        let rule = self.rule(rule, false)?;
+        self.added.write().unwrap_or_else(PoisonError::into_inner).push(rule);
+        Ok(())
+    }
+
     pub fn ask(mut self, rule: &str) -> Result<Settings, String> {
         self.ask.push(self.rule(rule, true)?);
         Ok(self)
@@ -496,12 +771,14 @@ impl Settings {
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
         let first = if tool.contains("McpResource") { names } else { &names[..names.len().min(1)] };
-        let allowed = !first.is_empty() && first.iter().all(|n| self.allow.iter().any(|r| named(r, n)));
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        let allow = || self.allow.iter().chain(added.iter());
+        let allowed = !first.is_empty() && first.iter().all(|n| allow().any(|r| named(r, n)));
         if any(&self.deny) {
             Decision::Deny
         } else if any(&self.ask) {
             Decision::Ask
-        } else if allowed || self.allow.iter().any(|r| covers(r, tool) && matches_all(r, on)) {
+        } else if allowed || allow().any(|r| covers(r, tool) && matches_all(r, on)) {
             Decision::Allow
         } else {
             Decision::Unset
@@ -520,12 +797,12 @@ impl Settings {
     }
 
     fn is_protected(&self, path: &Path) -> bool {
-        has_part(&self.inside(path), PROTECTED) || self.is_sensitive(path)
+        has_part(&self.inside(path), PROTECTED) || starts_by_itself(&self.inside(path)) || self.is_sensitive(path)
     }
 
-    /// Files in the project that are not protected, wherever links lead.
+    /// Files in the project or a granted folder that are not protected, wherever links lead.
     pub fn may_change(&self, paths: &Paths) -> bool {
-        paths.real.iter().all(|p| self.in_project(p)) && !paths.both().any(|p| self.is_protected(p))
+        paths.real.iter().all(|p| self.in_project(p) || self.folders.holds(p)) && !paths.both().any(|p| self.is_protected(p))
     }
 
     /// The home folder itself, a folder above it, or a place that holds credentials.
@@ -844,6 +1121,9 @@ pub(crate) fn recurses(command: &str) -> bool {
     command.contains("globstar") || command.contains("zsh")
 }
 
+/// The most files and folders that are looked through for one command.
+const MOST_BELOW: usize = 50_000;
+
 fn has_wildcard(text: &str) -> bool {
     text.contains(['*', '?', '['])
 }
@@ -966,7 +1246,7 @@ fn matches_all(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => !ps.real.is_empty() && ps.real.iter().all(|x| p.is_match(fold(&display(x)))),
-        Subject::Command(c) => is_simple(c) && p.is_match(fold(c.trim())),
+        Subject::Command(c) => is_simple(c) && p.is_match(c.trim()),
         Subject::Host(h) => p.is_match(fold(h)),
         Subject::Nothing => false,
     }

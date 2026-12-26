@@ -3,7 +3,7 @@
 use super::*;
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyModifiers};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Pick, Question};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Stop, ToolCall};
 use misan_harness::retry::Retries;
 use misan_harness::settings::Settings;
@@ -280,6 +280,31 @@ async fn esc_stops_the_turn_and_a_message_steers_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn esc_closes_a_question_that_nobody_has_to_answer_and_the_turn_goes_on() {
+    fn ask(d: &mut Desk, may_skip: bool) -> tokio::sync::oneshot::Receiver<Option<Vec<String>>> {
+        let options = vec![Pick { label: "No".into(), description: String::new(), preview: None }];
+        let (to, answer) = tokio::sync::oneshot::channel();
+        d.app.hear(News::Choose(vec![Choice { question: "A rule?".into(), options, multi_select: false, header: None, may_skip }], to));
+        answer
+    }
+    let mut d = Desk::new(vec![Does::Hangs("I think")]).await;
+    d.says("go");
+    d.until("I think").await;
+    let answer = ask(&mut d, true);
+    assert!(d.until("A rule?").await.contains("Esc: skip"));
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(answer.await.is_err(), "no answer");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = d.until("I think").await;
+    assert!(d.app.busy.is_some() && !seen.contains("A rule?") && !seen.contains("Stopped."), "{seen}");
+    // Without that, it still ends the turn.
+    let _answer = ask(&mut d, false);
+    assert!(d.until("A rule?").await.contains("Esc: stop"));
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    d.until("Stopped.").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_message_sent_during_work_is_shown_as_waiting_and_then_read() {
     let mut d = Desk::new(vec![Does::Hangs("I think")]).await;
     d.says("go");
@@ -513,6 +538,7 @@ struct Maker {
     model: Arc<Script>,
     made: Mutex<Vec<(String, Option<String>)>>,
     beside: Arc<Mutex<Vec<String>>>,
+    folders: Mutex<Option<Vec<std::path::PathBuf>>>,
 }
 
 impl Program for Maker {
@@ -537,6 +563,22 @@ impl Program for Maker {
     }
     fn efforts(&self) -> &[&str] {
         &["low", "high"]
+    }
+    fn commands(&self) -> &'static [Command] {
+        const { &[Command::new("feed-cat", "[what]", "give it something"), Command::new("clear", "", "not this one")] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let said = if rest.is_empty() { Err("Feed it what?".to_string()) } else { Ok(format!("{name}: it ate {rest}")) };
+        Box::pin(async { said })
+    }
+    fn folders(&self) -> Option<Vec<std::path::PathBuf>> {
+        self.folders.lock().unwrap().clone()
+    }
+    fn take_back(&self, folder: &Path) -> Result<String, String> {
+        let mut all = self.folders.lock().unwrap();
+        let all = all.as_mut().unwrap();
+        let at = all.iter().position(|f| f == folder).ok_or("It has no such folder.")?;
+        Ok(format!("{} is taken back.", all.remove(at).display()))
     }
     fn beside(&self) -> Arc<dyn Beside> {
         Arc::new(Notes(self.beside.clone()))
@@ -578,14 +620,37 @@ async fn what_goes_along_with_a_session_hears_of_its_turns_and_its_models() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_program_has_commands_of_its_own_that_work_while_the_agent_does() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![Does::Hangs("I think")], |_| Some(maker.clone())).await;
+    d.says("/help");
+    let seen = d.until("give it something").await;
+    assert!(seen.contains("/feed-cat [what]") && !seen.contains("not this one"), "{seen}");
+    d.says("go");
+    d.until("I think").await;
+    d.says("/feed-cat two fish");
+    d.until("feed-cat: it ate two fish").await;
+    d.says("/feed-cat");
+    d.until("Feed it what?").await;
+    d.says("/feed-dog");
+    d.until("There is no command /feed-dog").await;
+    // The agent hears nothing of it.
+    let sent = format!("{:?}", d.model.sent.lock().unwrap());
+    assert!(!sent.contains("fish") && !sent.contains("feed-dog"), "{sent}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_chosen_model_goes_along_into_another_session_with_what_the_program_puts_around_it() {
     let (_dir, maker) = maker(vec![]);
     let ready = begin(maker.config(None).unwrap(), Some(maker.clone())).await.unwrap();
     let (mut app, _running) = Running::new(ready);
-    app.chosen = Some(Arc::new(Named("large".into(), maker.model.clone())));
+    app.chosen = Some("large".into());
+    app.effort = Some("low".into());
     let next = another(&app, maker.clone(), None).await.unwrap();
     assert_eq!(next.agent.model().name(), "large");
     assert_eq!(*maker.beside.lock().unwrap(), ["user", "large", "user"]);
+    // Made for that session, not taken over from the one before.
+    assert_eq!(*maker.made.lock().unwrap(), [("large".to_string(), Some("low".to_string()))]);
 }
 
 struct Named(String, Arc<Script>);
@@ -601,7 +666,7 @@ impl Model for Named {
 
 fn maker(does: Vec<Does>) -> (tempfile::TempDir, Arc<Maker>) {
     let (dir, model, _) = config(does);
-    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default(), beside: Arc::default() };
+    let maker = Maker { dir: dir.path().into(), model, made: Mutex::default(), beside: Arc::default(), folders: Mutex::default() };
     (dir, Arc::new(maker))
 }
 
@@ -715,6 +780,37 @@ async fn a_list_does_not_take_the_keys_of_a_message() {
     d.types("hello");
     let seen = d.until("/model shows them").await;
     assert!(!seen.contains("Which model?"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn granted_folders_are_listed_and_taken_back_also_while_the_agent_works() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![Does::Hangs("I think")], |_| Some(maker.clone())).await;
+    // A program that doesn't tell has no such command.
+    d.says("/folders");
+    d.until("This program does not offer /folders.").await;
+    *maker.folders.lock().unwrap() = Some(vec!["/home/me/Downloads".into(), "/home/me/Pictures".into()]);
+    d.says("sort them");
+    d.until("I think").await;
+    d.says("/folders");
+    let seen = d.until("Take which folder back?").await;
+    assert!(seen.contains("› /home/me/Downloads") && seen.contains("/home/me/Pictures"), "{seen}");
+    d.key(KeyCode::Down, KeyModifiers::NONE);
+    d.key(KeyCode::Enter, KeyModifiers::NONE);
+    d.until("/home/me/Pictures is taken back.").await;
+    // Esc keeps them, and the agent goes on.
+    d.says("/folders");
+    d.until("Take which folder back?").await;
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(maker.folders.lock().unwrap().as_ref().unwrap().len(), 1);
+    assert!(d.app.busy.is_some());
+    d.says("/folders /elsewhere");
+    d.until("It has no such folder.").await;
+    d.app.input = crate::ask::field("");
+    d.says("/folders /home/me/Downloads");
+    d.until("/home/me/Downloads is taken back.").await;
+    d.says("/folders");
+    d.until("in the project alone.").await;
 }
 
 /// Types all this with a pause after each line, and gives what was left and the last picture.

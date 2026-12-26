@@ -9,7 +9,7 @@
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::stamp;
 use crate::layers::utc;
-use crate::plugin::{Hooks, MemoryKind, Shown, Who, CARRIED_BYTES};
+use crate::plugin::{Hooks, MemoryKind, Remembered, Shown, Who, CARRIED_BYTES};
 use crate::secrets::has_secret;
 use crate::settings::{display, fold};
 use crate::tools::cut;
@@ -552,6 +552,12 @@ impl Memory {
         }
         all.notes.sort_by(|a, b| b.saved.cmp(&a.saved).then_with(|| a.name.cmp(&b.name)));
         all
+    }
+
+    /// The memories of a kind, for plugins.
+    pub fn of_kind(&self, kind: &str) -> Vec<Remembered> {
+        let of_it = self.load().notes.into_iter().filter(|n| n.kind == kind);
+        of_it.map(|n| Remembered { file: self.place(n.scope).join(format!("{}.md", n.name)), name: n.name, about: n.about, fields: n.fields }).collect()
     }
 
     /// What the model gets to know of its memory without asking. Empty if there is nothing.

@@ -1,6 +1,7 @@
 //! Points at which plugins look at the work of an agent. None of them can allow a call.
 
 use super::{Look, Who};
+use crate::model::Message;
 use futures::future::{BoxFuture, FutureExt};
 use serde_json::Value;
 use std::future::Future;
@@ -46,6 +47,13 @@ pub trait Hooks: Send + Sync {
     /// comes through whole, up to [`CARRIED_BYTES`]. Asked for at each summary, so it has to be quick.
     fn carries(&self, _agent: &Who) -> Option<String> {
         None
+    }
+
+    /// Whether the conversation is to be summed up before this request goes out, though there is still room, such as when another
+    /// model goes on. The model for summaries does it, or else the session's own. If none can, the conversation stays as it is. Asked
+    /// before each request if something was answered since the last summary, so it has to be quick.
+    fn sums_up(&self, _next: &Next) -> bool {
+        false
     }
 
     fn time_limit(&self) -> Duration {
@@ -108,6 +116,12 @@ pub struct Ending<'a> {
     pub answer: &'a str,
     /// How often this hook can still send the agent back. At 0, a text has no effect.
     pub rounds_left: u32,
+}
+
+/// The conversation that is about to go to the model.
+pub struct Next<'a> {
+    pub agent: &'a Who,
+    pub messages: &'a [Message],
 }
 
 /// Runs a hook, or says how it failed.

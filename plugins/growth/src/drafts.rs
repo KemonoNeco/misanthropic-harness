@@ -48,8 +48,18 @@ impl Draft {
     /// For the user and the agent.
     pub fn says(&self) -> String {
         let careful = if self.others { " Careful: that conversation had read text by others before." } else { "" };
-        let words = misan_harness::tools::cut(&crate::topics::line(&self.words()), 300).to_string();
-        format!("Draft {}, because of {}:{careful} {words}", self.id, self.evidence)
+        let get = |name: &str| self.input[name].as_str().map(|t| crate::topics::line(t).to_string()).filter(|t| !t.is_empty());
+        let kind = match self.input["what"].as_str() {
+            _ if self.skill => "a skill",
+            Some("note") => "a note",
+            Some("self") => "for its character",
+            _ => "to keep",
+        };
+        let name = get("name").map(|n| format!(" \"{n}\"")).unwrap_or_default();
+        let parts = [("", "description"), ("when: ", "when"), ("steps: ", "steps"), ("", "new"), ("", "text"), ("in place of: ", "old")];
+        let texts: Vec<_> = parts.iter().filter_map(|(label, field)| Some(format!("{label}{}", get(field)?))).collect();
+        let says = if texts.is_empty() { crate::topics::line(&self.words()).to_string() } else { texts.join(" | ") };
+        format!("Draft {}, {kind}{name}, because of {}:{careful} {}", self.id, self.evidence, misan_harness::tools::cut(&says, 300))
     }
 
     /// All its texts, for the guard.

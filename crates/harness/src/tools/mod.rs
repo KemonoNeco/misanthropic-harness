@@ -85,6 +85,9 @@ pub struct Plan {
     pub shapes_self: Option<String>,
     /// The call in plain words for the user, if its arguments are hard to read.
     pub says: Option<String>,
+    /// What this gives back is not by others, whatever it touches: it only says what the tool did. Else the result of a call that
+    /// reaches out is marked as text from outside.
+    pub own_text: bool,
     /// Names that rules can put in brackets, such as `computer(left_click)` or `Skill(deploy)`. Deny and ask rules look
     /// at all of them, allow rules only at the first, but a look at MCP resources needs one for each server.
     pub names: Vec<String>,
@@ -98,6 +101,13 @@ pub enum Access {
     Change(Paths),
     /// Runs a command line.
     Shell(String),
+    /// Runs something that is held in these folders by a fence: it can change files there, but reach nothing else, and no
+    /// network. Runs without asking where files may be changed without asking. Only for a tool that makes sure of this, and that
+    /// asks [`Settings::stays_closed`] and [`Settings::stays_as_it_is`] about each file.
+    ///
+    /// [`Settings::stays_closed`]: crate::settings::Settings::stays_closed
+    /// [`Settings::stays_as_it_is`]: crate::settings::Settings::stays_as_it_is
+    Within(Paths),
     /// Fetches from this web address.
     Web(String),
     /// Touches only the harness's own state, such as the task list. Runs without asking.
@@ -109,7 +119,7 @@ pub enum Access {
 impl Access {
     pub fn paths(&self) -> &[PathBuf] {
         match self {
-            Access::Read(p) | Access::Change(p) => p.real(),
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real(),
             _ => &[],
         }
     }
@@ -134,6 +144,7 @@ impl From<Access> for Plan {
             remembers: None,
             shapes_self: None,
             says: None,
+            own_text: false,
             names: vec![],
         }
     }

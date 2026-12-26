@@ -10,6 +10,8 @@ mod digest;
 mod drafts;
 mod kinds;
 pub mod learned;
+mod overdue;
+mod program;
 mod prompts;
 mod review;
 pub mod signs;
@@ -19,6 +21,7 @@ mod topics;
 mod voice;
 
 pub use drafts::{of as drafts, Draft};
+pub use program::{proof_failed, proof_had_failed, proof_passed, recent, take_back, Recent, Tried};
 pub use review::{due, review, Done, Failed, Reviews};
 pub use skills::proven;
 pub use tidy::{tidy_due, tidy_up};
@@ -177,7 +180,7 @@ pub(crate) struct Here {
 impl Here {
     pub fn why(&self, reason: &str, evidence: String, others: bool) -> Why {
         let (by, session, batch) = (self.mode.by(), self.session.clone(), self.mode.batch());
-        Why { by, reason: reason.trim().into(), evidence, session, others, batch }
+        Why { by, reason: reason.trim().into(), evidence, session, others, batch, draft: None }
     }
 
     /// Tells the user about changes, without the model's help.
@@ -238,6 +241,10 @@ impl Growth {
     fn join(&self, mode: &Mode, to: &mut Registry) -> io::Result<()> {
         if self.memory {
             kinds::all().into_iter().for_each(|k| to.memory_kind(k));
+            // Without a folder, there is no place to note what the user was asked.
+            if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
+                to.hooks(overdue::Overdue::new(Learned::new(folder, to.utc_offset()), to.memories()));
+            }
         }
         if let Mode::Review { from, talk, profile, .. } = mode {
             let (from, talk, profile) = (*from, talk.clone(), profile.clone());
@@ -337,7 +344,7 @@ fn new_changes(here: &Here) -> Result<Option<String>, String> {
     let mut new: Vec<_> = here.learned.journal().into_iter().filter(|c| c.id > last).collect();
     let Some(newest) = new.last().map(|c| c.id) else { return Ok(None) };
     here.learned.keep("told", |t: &mut ToldOf| t.last = newest)?;
-    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !c.file.starts_with("learned/observations/") && c.file != topics::TOGETHER);
+    new.retain(|c| matches!(c.by, By::Review | By::TidyUp) && !topics::is_working_note(&c.file));
     // What a page could have put there comes first.
     new.sort_by_key(|c| (!c.others, c.id));
     if new.is_empty() {

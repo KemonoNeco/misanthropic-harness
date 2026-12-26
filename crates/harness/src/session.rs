@@ -466,6 +466,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
     }
     let states = States::of(kept, saver.as_ref());
+    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
+        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
+        None => None,
+    };
     let mut plugins = Registry::new(Base {
         settings: settings.clone(),
         notices: notices.clone(),
@@ -477,21 +481,19 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         agent: me.as_ref().map(|a| a.folder.clone()),
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
+        memory: memory.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
         plugins.base_hooks(todo::NAME, tasks.clone());
     }
-    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
-        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
-        None => None,
-    };
     if let Some(m) = &memory {
         plugins.base_hooks(memory::NAME, memory::Carries(m.clone()));
     }
     if let Some(limits) = c.loops.filter(|_| !off.contains(&Feature::LoopGuard)) {
         plugins.base_hooks(loops::NAME, LoopGuard::new(limits));
     }
+    let has_plugins = !c.plugins.is_empty();
     c.plugins.iter().try_for_each(|p| plugins.add(p.as_ref()))?;
     if let Some(m) = &memory {
         m.knows(std::mem::take(&mut plugins.kinds));
@@ -501,6 +503,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
         settings = Arc::new(guarded);
+        settings.folders().never(&plugins.guarded);
     }
 
     // What every agent of the session can use.
@@ -542,6 +545,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             }
         }
     }
+    let has_connectors = !from_servers.is_empty();
     let by_others: Vec<_> = from_servers.iter().chain([&skills]).map(texts).collect();
     common.push(skills.clone());
     common.extend(from_servers);
@@ -668,7 +672,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let tools = if kind.folder.is_none() && agents::only_looks(input) { &kind.look } else { &kind.tools };
             let agent = Agent::new(model, tools.clone(), guard, record.clone(), options).sub_agent(name).summaries(kind.summaries.clone());
             match &saver {
-                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone() }),
+                Some(s) => agent.kept_by(Keep { saver: Arc::new(s.sub_agent(name)), more: of_sub.clone(), said: false }),
                 None => agent,
             }
         }
@@ -731,6 +735,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         guard.may_shape_itself();
     }
     by_others.iter().for_each(|t| guard.saw(t));
+    if has_connectors {
+        shared.has_connectors();
+    }
     let is_there = |n: &&String| tools.iter().any(|t| n.eq_ignore_ascii_case(&t.spec().name)) || n.starts_with("mcp__");
     let may_lack = |n: &&String| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n));
     for (who, names) in &wanted {
@@ -806,5 +813,5 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         all.extend(place.map(|p| ("worktree".into(), json(&p))));
         all
     };
-    Ok(agent.kept_by(Keep { saver, more: Arc::new(more) }))
+    Ok(agent.kept_by(Keep { saver, more: Arc::new(more), said: has_plugins }))
 }

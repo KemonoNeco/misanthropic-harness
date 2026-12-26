@@ -221,7 +221,12 @@ fn place(t: &Task) -> (String, Kind) {
 /// Each run of a session has a file of its own, so a yes after a restart is missed.
 pub fn blocks(record: &Path) -> io::Result<BTreeMap<String, Blocks>> {
     let mut all: BTreeMap<String, Blocks> = BTreeMap::new();
-    for file in std::fs::read_dir(record)? {
+    // There is none before the first conversation.
+    let files = match std::fs::read_dir(record) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(all),
+        files => files?,
+    };
+    for file in files {
         let path = file?.path();
         if path.extension().is_none_or(|e| e != "jsonl") {
             continue;

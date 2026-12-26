@@ -3,11 +3,14 @@
 //!
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
+pub mod bounds;
 mod jobs;
+pub mod cloud;
 pub mod trial;
 
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
+use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
@@ -15,15 +18,22 @@ use misan_harness::record::Recorder;
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
+use misan_plugin_clearance::{Clearance, Session};
+use misan_plugin_fence::Fence;
+use misan_plugin_folders::Folders;
+use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{Growth, Reviews};
+use misan_plugin_habits::Habits;
+use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
+use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::SystemTime;
 
 /// The agent's folder in `agents/`.
@@ -40,11 +50,18 @@ pub struct Choices {
     pub url: Option<String>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
-    /// Folders whose conversations a model on another computer may go over later.
+    /// Folders that a model on another computer may see, with the conversations in them. When this is read, those are added that
+    /// the user cleared for its service in a conversation.
     pub cleared: Vec<PathBuf>,
+    /// Folders that it may always work in, besides the project.
+    pub working: Vec<PathBuf>,
+    /// Files with keys that it may ask to open. All others are refused.
+    pub key_files: Vec<PathBuf>,
     /// The model has shown that it judges well, so what it learns in a review counts at once.
     pub passed: bool,
     pub off: Vec<Part>,
+    /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
+    pub handover: Option<PathBuf>,
 }
 
 /// What can be switched off.
@@ -53,26 +70,76 @@ pub struct Choices {
 pub enum Part {
     Character,
     Skills,
+    /// Memory of its own kinds about people, projects and tasks, and questions about tasks that are past their day. Without it, all
+    /// memories are plain ones.
+    Kinds,
     Reviews,
     Outcomes,
+    /// Asking for more folders to work in.
+    Folders,
+    /// Keeping files as they were. Fenced scripts need it.
+    Undo,
+    Scripts,
+    /// Keeping folders from services that they are not cleared for.
+    Clearance,
+    /// Offering a rule for what the user allowed several times.
+    Rules,
+    /// Git for folders that the agent makes itself.
+    Git,
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 4] =
-        [("character", Part::Character), ("skills", Part::Skills), ("reviews", Part::Reviews), ("outcomes", Part::Outcomes)];
+    pub const ALL: [(&'static str, Part); 11] = [
+        ("character", Part::Character),
+        ("skills", Part::Skills),
+        ("kinds", Part::Kinds),
+        ("reviews", Part::Reviews),
+        ("outcomes", Part::Outcomes),
+        ("folders", Part::Folders),
+        ("undo", Part::Undo),
+        ("scripts", Part::Scripts),
+        ("clearance", Part::Clearance),
+        ("rules", Part::Rules),
+        ("git", Part::Git),
+    ];
 }
 
 impl Choices {
     pub fn read(home: &Path) -> io::Result<Choices> {
-        match std::fs::read(home.join(CHOICES)) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(format!("{CHOICES} can't be read: {e}"))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Choices::default()),
-            Err(e) => Err(e),
+        let mut c: Choices = match std::fs::read(home.join(CHOICES)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(format!("{CHOICES} can't be read: {e}")))?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Choices::default(),
+            Err(e) => return Err(e),
+        };
+        let more = c.cleared_before(home)?;
+        c.cleared.extend(more);
+        c.cleared.sort();
+        c.cleared.dedup();
+        Ok(c)
+    }
+
+    /// The service that the model belongs to, or nothing for one on this computer.
+    pub fn service(&self) -> Option<String> {
+        if self.is_local() {
+            return None;
         }
+        let Some(url) = &self.url else { return Some("Anthropic".into()) };
+        let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+        Some(rest.split(['/', '?', '#']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default().to_lowercase())
+    }
+
+    /// The folders that were cleared for this service up to now, by whatever way.
+    pub fn cleared_before(&self, home: &Path) -> io::Result<Vec<PathBuf>> {
+        let folder = home.join("clearance");
+        let Some(service) = self.service().filter(|_| folder.is_dir()) else { return Ok(vec![]) };
+        Ok(Clearance::open(&folder, &[])?.cleared()?.remove(&service).into_iter().flatten().collect())
     }
 
     pub fn save(&self, home: &Path) -> io::Result<()> {
         std::fs::create_dir_all(home)?;
+        if let Some(service) = self.service() {
+            Clearance::open(&home.join("clearance"), &[])?.set(&service, &self.cleared)?;
+        }
         std::fs::write(home.join(CHOICES), serde_json::to_string_pretty(self)?)
     }
 
@@ -93,7 +160,7 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
-        let Some(url) = &self.url else { return claude(name, self.window) };
+        let Some(url) = &self.url else { return claude(name, self.window, key) };
         let mut model = Http::new(Api::ChatCompletions, url, name);
         if let Some(key) = key {
             model = model.key(key);
@@ -106,8 +173,8 @@ impl Choices {
 }
 
 #[cfg(feature = "claude")]
-fn claude(name: &str, window: Option<u64>) -> Result<Arc<dyn Model>, String> {
-    let client = anthropic::Client::from_env().map_err(|e| e.to_string())?;
+fn claude(name: &str, window: Option<u64>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
+    let client = key.map_or_else(anthropic::Client::from_env, anthropic::Client::new).map_err(|e| e.to_string())?;
     let model = misan_harness::model::claude::Claude::new(client, name);
     Ok(Arc::new(match window {
         Some(tokens) => model.window(tokens),
@@ -116,7 +183,7 @@ fn claude(name: &str, window: Option<u64>) -> Result<Arc<dyn Model>, String> {
 }
 
 #[cfg(not(feature = "claude"))]
-fn claude(_: &str, _: Option<u64>) -> Result<Arc<dyn Model>, String> {
+fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
     Err("Say with --url where the model is. For Claude, build the program with the feature `claude`.".into())
 }
 
@@ -147,6 +214,20 @@ struct Parts {
     store: Store,
     growth: Growth,
     reviews: Reviews,
+    clearance: Option<Clearance>,
+    folders: Folders,
+    /// Made with the first conversation. Without it, that says why.
+    scripts: OnceLock<Result<Kept, String>>,
+    /// Only there if the user set it up.
+    cloud: OnceLock<cloud::Cloud>,
+}
+
+/// What keeps the state of files, and the fence for scripts.
+#[derive(Clone)]
+struct Kept {
+    undo: Undo,
+    /// Or why there is none.
+    fence: Result<Fence, String>,
 }
 
 /// Everything that belongs to one home. Copies share it.
@@ -158,19 +239,32 @@ pub struct Assistant {
     project: PathBuf,
     /// The log of the conversation that was made last.
     log: Arc<Mutex<Option<Arc<Outcomes>>>>,
+    session: Arc<Mutex<Option<Session>>>,
+    /// Conversations get nothing that was learned in others, since the service may not see all of that.
+    apart: bool,
+    reviewers: Option<Arc<bounds::Reviewers>>,
+    /// What counts what the user allows in the conversation that was made last.
+    habits: Arc<Mutex<Option<Habits>>>,
 }
 
 /// What goes along with one conversation in the window: nothing starts while the user waits, and it is noted how it goes.
 struct Along {
     upkeep: Option<Upkeep>,
     outcomes: Option<Arc<Outcomes>>,
+    clearance: Option<(Session, Option<String>)>,
+    habits: Option<Habits>,
 }
 
 impl Beside for Along {
     fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        let user = self.habits.iter().fold(user, |u, h| h.asks(u));
         self.outcomes.iter().fold(user, |u, o| o.waits(u))
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        let model = match &self.clearance {
+            Some((session, service)) => session.main_model(model, service.as_deref()),
+            None => model,
+        };
         let model = self.upkeep.iter().fold(model, |m, u| u.watches(m));
         self.outcomes.iter().fold(model, |m, o| o.counts(m))
     }
@@ -200,15 +294,22 @@ impl Assistant {
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
         let store = Store::open(&home.join("sessions"))?;
-        let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), folders: choices.folders(), ..Growth::default() };
+        let clearance = if choices.has(Part::Clearance) { Some(Clearance::open(&home.join("clearance"), &[home.into()])?) } else { None };
+        if let (Some(c), Some(service)) = (&clearance, choices.service()) {
+            // One that is gone keeps nobody from talking.
+            choices.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| c.allow(&service, f))?;
+        }
+        let folders = Folders::new(choices.working.clone());
+        let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
+        let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), cloud: OnceLock::new() });
         let upkeep = match with_reviews {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default() })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
     }
 
     /// Does what is due by itself. Nothing if reviews are off.
@@ -220,19 +321,121 @@ impl Assistant {
         &self.parts.store
     }
 
+    /// Lets it send tasks to this model, too.
+    pub fn with_cloud(self, cloud: cloud::Cloud) -> Assistant {
+        let _ = self.parts.cloud.set(cloud);
+        self
+    }
+
+    /// The service of the model that it can send tasks to, and the folders that have to be cleared for it before it gets anything
+    /// in a new conversation or the saved one with this id. Nothing if there is no such model, or if it may see all of them.
+    pub fn cloud_waits(&self, resume: Option<&str>) -> Result<Option<(String, Vec<PathBuf>)>, String> {
+        let (Some(cloud), Some(clearance)) = (self.parts.cloud.get(), &self.parts.clearance) else { return Ok(None) };
+        // One that goes without what was learned starts no agents with settings of their own.
+        if self.apart {
+            return Ok(None);
+        }
+        let folders = clearance.missing(&cloud.service, &self.project(resume)?, true).map_err(|e| e.to_string())?;
+        Ok(Some((cloud.service.clone(), folders)).filter(|(_, f)| !f.is_empty()))
+    }
+
+    /// Another model of the same service.
+    pub fn model(&self, name: &str) -> Result<Arc<dyn Model>, String> {
+        let p = &self.parts;
+        p.choices.model(Some(name), p.key.as_deref())
+    }
+
+    /// The service that conversations can't do without, or nothing if the model is on this computer.
+    pub fn service(&self) -> Option<String> {
+        self.parts.choices.service()
+    }
+
+    fn project(&self, resume: Option<&str>) -> Result<PathBuf, String> {
+        Ok(match resume {
+            Some(id) => self.parts.store.get(id).map_err(|e| e.to_string())?.project.into(),
+            None => self.project.clone(),
+        })
+    }
+
+    /// The folders that the user has to clear for the service of the model before this conversation: that of the conversation itself, and
+    /// those that something was learned from. [`Assistant::apart`] does without the second.
+    pub fn missing(&self, resume: Option<&str>) -> Result<(Option<PathBuf>, Vec<PathBuf>), String> {
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.service()) else { return Ok((None, vec![])) };
+        let project = self.project(resume)?;
+        let own = c.missing(&service, &project, false).map_err(|e| format!("{}: {e}", project.display()))?.pop();
+        let mut learned = if self.apart { vec![] } else { c.withheld(&service).map_err(|e| e.to_string())? };
+        learned.retain(|f| own.as_ref() != Some(f));
+        Ok((own, learned))
+    }
+
+    /// Clears folders for the service of the model.
+    pub fn clear(&self, folders: &[PathBuf]) -> Result<(), String> {
+        let (Some(c), Some(service)) = (&self.parts.clearance, self.service()) else { return Ok(()) };
+        folders.iter().try_for_each(|f| c.allow(&service, f)).map_err(|e| e.to_string())
+    }
+
+    /// The same, but its conversations know nothing of what was learned in others.
+    pub fn apart(mut self) -> Assistant {
+        self.apart = true;
+        self
+    }
+
+    /// The folders that it may work in now besides the project, which can be taken back at once.
+    pub fn folders(&self) -> &Folders {
+        &self.parts.folders
+    }
+
+    /// Why scripts can't run in a fence here, so that commands ask as they always do. Nothing if they can, or are switched off.
+    pub fn no_fence(&self) -> Option<String> {
+        let p = &self.parts;
+        if !(p.choices.has(Part::Undo) && p.choices.has(Part::Scripts)) {
+            return None;
+        }
+        p.kept().map_or_else(Some, |k| k.fence.err())
+    }
+
     /// A conversation: a new one, or the saved one with this id in the folder where it was.
     pub fn conversation(&self, resume: Option<&str>) -> Result<Config, String> {
         let p = &self.parts;
-        let project = match resume {
-            Some(id) => p.store.get(id).map_err(|e| e.to_string())?.project.into(),
-            None => self.project.clone(),
-        };
+        let (own, learned) = self.missing(resume)?;
+        if let Some(first) = own.iter().chain(&learned).next() {
+            let service = self.service().unwrap_or_default();
+            let first = misan_harness::settings::display(first);
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\""));
+        }
+        let project = self.project(resume)?;
         let mut c = p.config(&project)?;
         c.resume = resume.map(String::from);
-        c.plugins.push(Arc::new(p.growth.clone()));
+        if self.apart {
+            (c.memory, c.off) = (None, vec![Feature::Memory, Feature::History]);
+            // The agent may have written there what it learned elsewhere, and nothing says where that came from.
+            (c.agents, c.agent, c.shapes_self) = (None, None, false);
+        } else {
+            c.plugins.push(Arc::new(p.growth.clone()));
+        }
+        if p.choices.has(Part::Folders) {
+            c.plugins.push(Arc::new(p.folders.clone()));
+        }
+        if p.choices.has(Part::Undo) {
+            let kept = p.kept()?;
+            c.plugins.push(Arc::new(if self.apart { kept.undo.apart() } else { kept.undo }));
+            if let Ok(fence) = kept.fence {
+                c.plugins.push(Arc::new(fence));
+            }
+        }
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));
         }
+        if let Some(claude) = &p.choices.handover {
+            c.plugins.push(Arc::new(Handover::new(claude, p.home.join("handovers"))));
+        }
+        let habits = match p.choices.has(Part::Rules) {
+            true => Some(Habits::open(&p.home.join("habits")).map_err(|e| format!("The rules that you agreed to can't be read: {e}. --off rules does without."))?),
+            false => None,
+        };
+        c.plugins.extend(habits.iter().map(|h| Arc::new(h.clone()) as _));
+        *self.habits.lock().unwrap_or_else(PoisonError::into_inner) = habits;
+        let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
         let mut log = None;
         if p.choices.has(Part::Outcomes) {
             let myself = p.home.join("agents").join(AGENT).join(misan_plugin_growth::learned::SELF);
@@ -245,20 +448,53 @@ impl Assistant {
                 (Some(name), Some(key)) => options.hide_key(name, key),
                 _ => options,
             };
+            let options = match p.cloud.get().and_then(|c| c.key.as_ref()) {
+                Some((name, key)) => options.hide_key(name, key),
+                None => options,
+            };
+            let options = match &self.reviewers {
+                Some(r) => r.options(options, p.clearance.as_ref(), session.as_ref()).map_err(|e| e.to_string())?,
+                None => options,
+            };
             let outcomes = Arc::new(Outcomes::new(&p.home.join("outcomes"), options).map_err(|e| e.to_string())?);
             c.plugins.push(outcomes.clone());
             log = Some(outcomes);
         }
+        if let Some(r) = &self.reviewers {
+            c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref()));
+            r.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
+        }
+        c.settings.guard(&bounds::file(&p.home));
         *self.log.lock().unwrap_or_else(PoisonError::into_inner) = log;
-        c.model = self.beside().model(c.model);
+        if let Some(session) = &session {
+            let service = self.service();
+            c = session.guards(c, |_| service.clone());
+        }
+        if let Some(cloud) = p.cloud.get() {
+            // It is at another service than the rest.
+            let paid = Arc::new(cloud.paid(&p.home, now().utc_offset).map_err(|e| e.to_string())?);
+            c.plugins.push(paid.clone());
+            let model = match &session {
+                Some(s) => s.model(paid, Some(&cloud.service)),
+                None => paid,
+            };
+            c.models.insert(cloud::NAME.into(), model);
+        }
+        *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
+        c.model = self.along(false).model(c.model);
         Ok(c)
     }
 
     /// What goes along with the conversation that was made last. A program that asks the user or changes the model itself puts
     /// this around both, and says when a turn is over.
     pub fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(self.along(true))
+    }
+
+    fn along(&self, with_clearance: bool) -> Along {
         let outcomes = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        Arc::new(Along { upkeep: self.upkeep.clone(), outcomes })
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|_| with_clearance);
+        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())), habits: self.habits.lock().unwrap_or_else(PoisonError::into_inner).clone() }
     }
 
     /// Whether what is said will be gone over later, in a new conversation or in the saved one with this id.
@@ -268,6 +504,32 @@ impl Assistant {
             None => std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone()).to_string_lossy().into_owned(),
         };
         self.upkeep.is_some() && self.parts.reviews().may_see(&project)
+    }
+
+    /// Whether it changes something about itself that can be taken back.
+    pub fn grows(&self) -> bool {
+        self.parts.growth.character || self.parts.growth.skills
+    }
+
+    fn what_it_learned(&self) -> Learned {
+        Learned::new(&self.parts.home.join("agents").join(AGENT), now().utc_offset)
+    }
+
+    /// What it changed about itself lately, the newest first, for the user.
+    pub fn learned(&self) -> String {
+        let all = misan_plugin_growth::recent(&self.what_it_learned());
+        if all.is_empty() {
+            return "It has learned nothing yet.".into();
+        }
+        let line = |r: &misan_plugin_growth::Recent| format!("{:>4}  {}  {}", r.id, r.when.replace('T', " "), r.text);
+        let lines: Vec<_> = all.iter().map(line).collect();
+        format!("What it learned lately, the newest first. /undo-learned NUMBER takes one back.\n{}", lines.join("\n"))
+    }
+
+    /// Takes one of these changes back.
+    pub fn undo_learned(&self, number: &str) -> Result<String, String> {
+        let id = number.trim().parse().map_err(|_| "Say which change: /undo-learned NUMBER. /learned shows them.")?;
+        misan_plugin_growth::take_back(&self.what_it_learned(), &self.parts.growth.limits, id)
     }
 
     /// Lets work that failed too often be tried anew, such as after another model or key was chosen. Tells how much it was.
@@ -286,7 +548,14 @@ impl Parts {
         if let (Some(name), Some(key)) = (&self.choices.key_env, &self.key) {
             settings.hide_key(name, key);
         }
+        if let Some((name, key)) = self.cloud.get().and_then(|c| c.key.as_ref()) {
+            settings.hide_key(name, key);
+        }
+        let mut settings = settings.refuse_keys(&self.choices.key_files);
+        // It says what may be spent.
+        settings.guard(&self.home.join(cloud::FILE));
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
+        cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));
         c.shapes_self = true;
@@ -295,10 +564,41 @@ impl Parts {
         Ok(c)
     }
 
+    /// For what goes over conversations later. It gets all that was learned.
+    fn later(&self, project: &Path) -> Result<Config, String> {
+        let mut c = self.config(project)?;
+        if let Some(clearance) = &self.clearance {
+            c.model = clearance.session(true).main_model(c.model, self.choices.service().as_deref());
+        }
+        if self.cloud.get().is_some() {
+            // The agent with it is there, but starting agents is no part of this. So it needs no way out.
+            c.models.insert(cloud::NAME.into(), c.model.clone());
+        }
+        Ok(c)
+    }
+
+    fn kept(&self) -> Result<Kept, String> {
+        let make = || {
+            let undo = Undo::new(&self.home.join("undo")).map_err(|e| format!("The state of files can't be kept: {e}. --off undo does without."))?;
+            let undo = if self.choices.has(Part::Git) { undo.with_git(vec![self.home.join("workspace")]) } else { undo };
+            let fence = match self.choices.has(Part::Scripts) {
+                true => Fence::new(&self.home.join("fence"), undo.store()).map_err(|e| e.to_string()),
+                false => Err("it is switched off".into()),
+            };
+            Ok(Kept { undo, fence })
+        };
+        self.scripts.get_or_init(make).clone()
+    }
+
     fn reviews(&self) -> Reviews {
+        // It would get what was learned elsewhere, too.
+        let withheld = match (&self.clearance, self.choices.service()) {
+            (Some(c), Some(service)) => c.withheld(&service).map_or(true, |w| !w.is_empty()),
+            _ => false,
+        };
         Reviews {
             passed: self.choices.passed,
-            folders: self.choices.folders(),
+            folders: if withheld { Some(vec![]) } else { self.choices.folders() },
             record: Some(self.home.join("record")),
             used: Arc::default(),
             ..self.reviews.clone()
@@ -307,7 +607,7 @@ impl Parts {
 
     fn local_model(&self) -> Option<LocalModel> {
         let c = &self.choices;
-        c.is_local().then(|| LocalModel { address: c.url.clone().unwrap_or_default(), model: c.model.clone() })
+        c.is_local().then(|| LocalModel { address: c.url.clone().unwrap_or_default(), model: c.model.clone(), key: self.key.clone() })
     }
 }
 

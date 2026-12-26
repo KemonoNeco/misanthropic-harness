@@ -14,7 +14,7 @@ use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
-use crate::plugin::{self, hooks, Caller, Incoming, Look as Seen, Say, Who};
+use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
 use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
@@ -45,6 +45,9 @@ pub struct Question {
     pub paths: Vec<PathBuf>,
     /// The call in plain words, if its arguments are hard to read.
     pub says: Option<String>,
+    /// The session had text from the web, a connector or another place outside before, also only what the tools of a connector say
+    /// about themselves. The call can be what that wanted.
+    pub heard_others: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +94,10 @@ pub struct Choice {
     /// A short title. Not in the schema, but models that know Claude Code send one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
+    /// The work goes on without an answer, such as for an offer. Esc then only closes the question, and gives no answers. Only code
+    /// can say so, not a model.
+    #[serde(skip)]
+    pub may_skip: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -236,6 +243,8 @@ struct Book {
     foreign: Foreign,
     /// Whether there was any such text, however short.
     heard_others: bool,
+    /// Whether text of a connector stands before the agent from the start, such as what its tools say about themselves.
+    has_connectors: bool,
     /// What the user and the main agent said and did.
     talk: Talk,
     /// It is that of another session, and nothing is added.
@@ -349,6 +358,11 @@ impl Shared {
                 book.seen_hosts.insert(host);
             }
         }
+    }
+
+    /// Call this if there are tools of a connector.
+    pub(crate) fn has_connectors(&self) {
+        self.book().has_connectors = true;
     }
 
     /// Call this with what a tool gave whose output is the words of others.
@@ -556,12 +570,12 @@ impl Job {
     pub fn named_paths(&self) -> &Paths {
         static NONE: std::sync::LazyLock<Paths> = std::sync::LazyLock::new(Paths::default);
         match &self.plan.access {
-            Access::Read(p) | Access::Change(p) => p,
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p,
             _ => &NONE,
         }
     }
     /// What the question said about this call in plain words.
-    pub(crate) fn says(&self) -> Option<&str> {
+    pub fn says(&self) -> Option<&str> {
         self.plan.says.as_deref()
     }
     /// The text for another agent, exactly as it was checked.
@@ -627,7 +641,7 @@ pub(crate) async fn hold_back(
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says) };
+    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
     let no = match user.ask(&q).await {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -635,6 +649,15 @@ pub(crate) async fn hold_back(
         Answer::Nobody => "Showing it needs the user's yes, and nobody is there to answer.".to_string(),
     };
     Some(no)
+}
+
+/// Whether something may go to another computer or service with this call.
+fn leaves(plan: &Plan) -> bool {
+    match &plan.access {
+        Access::Shell(c) => effects::sends(c),
+        Access::Web(_) => true,
+        _ => plan.sends.is_some(),
+    }
 }
 
 /// Tools that act outside the project, but whose text is not by others.
@@ -652,11 +675,13 @@ impl Cleared {
             Access::Read(p) => p.real().iter().any(|p| is_outside(p)),
             // Such as the page that curl gets.
             Access::Shell(c) => names_outside(c) || effects::loads(c),
+            // It is not known what it read.
+            Access::Within(_) => true,
             _ => false,
-        };
+        } && !self.job.plan.own_text;
         let reaches_out = match &self.job.plan.access {
             Access::Web(_) => true,
-            Access::Outside => !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
+            Access::Outside => !self.job.plan.own_text && !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
             _ => false,
         };
         let screens = self.screens.filter(|_| match &self.job.plan.access {
@@ -904,7 +929,7 @@ impl Guard {
     async fn before_run(&mut self, call: &ToolCall, plan: &Plan, effects: &[XEffect]) -> Result<bool, Refused> {
         let (plugins, who, settings) = (self.plugins.clone(), self.who.clone(), self.settings.clone());
         let (tool, input, project) = (call.name.as_str(), &call.input, settings.project());
-        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project };
+        let seen = Seen { agent: &who, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
         for (plugin, hook) in &plugins.hooks {
             let why = match hooks::run(hook.as_ref(), async { hook.before_run(&seen).await }).await {
                 Ok(Ok(())) => continue,
@@ -924,8 +949,15 @@ impl Guard {
     /// The first plugin that has something against this call, and what.
     fn plugin_refuses(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Option<(&str, String)> {
         let (agent, project) = (&self.who, self.settings.project());
-        let look = plugin::Look { agent, tool, input, access: &plan.access, effects, project };
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
         self.plugins.rules.iter().find_map(|(plugin, rule)| Some((plugin.as_str(), rule(&look)?)))
+    }
+
+    /// Why plugins want the user to be asked about this call.
+    fn plugins_ask(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Vec<String> {
+        let (agent, project) = (&self.who, self.settings.project());
+        let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
+        self.plugins.asks.iter().filter_map(|asks| asks(&look)).collect()
     }
 
     pub fn set_reviewer(&mut self, r: Arc<dyn Reviewer>) {
@@ -1147,18 +1179,31 @@ impl Guard {
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
         let subject = match &plan.access {
             Access::Shell(c) => Subject::Command(c),
-            Access::Read(p) | Access::Change(p) => Subject::Paths(p),
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => Subject::Paths(p),
             Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),
             Access::Own | Access::Outside => Subject::Nothing,
         };
         let mut decision = self.settings.decide(name, &subject, &plan.names);
         let look = if let Access::Shell(c) = &plan.access { self.look_at(c, name == "PowerShell").await } else { Look::default() };
+        // Who wants no commands is asked about what is almost one.
+        let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);
+        if matches!(plan.access, Access::Within(_)) && decision == Decision::Unset && no_commands() {
+            decision = Decision::Ask;
+        }
         // The file that a rule for reading closes, if that is what decides.
         let mut closed = None;
         match look.reading {
             (Decision::Deny, file) if decision != Decision::Deny => (decision, closed) = (Decision::Deny, file),
             (Decision::Ask, _) if decision != Decision::Deny => decision = Decision::Ask,
             _ => {}
+        }
+        let files = if let Access::Read(p) | Access::Change(p) | Access::Within(p) = &plan.access { Some(p) } else { None };
+        if self.settings.refuses_keys(files, look.opens) {
+            self.refuse(&[&call.name], false, call, &plan);
+            return refused("keys", format!(
+                "This {name} call would open a file that holds keys or passwords, or it can't be told that it doesn't, and the user's settings refuse that. {ROUND} If the \
+                 task needs it, tell the user."
+            ));
         }
         let sent = match &plan.access {
             Access::Shell(c) if effects::sends(c) => Some(c.as_str()),
@@ -1179,6 +1224,12 @@ impl Guard {
             Decision::Deny => None,
             _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
         };
+        let mut reasons = self.plugins_ask(name, &call.input, &plan, &effects);
+        if !reasons.is_empty() {
+            plan.always_ask = true;
+            reasons.extend(plan.says.take());
+            plan.says = Some(self.hide(reasons.join("\n\n")));
+        }
 
         let mut files = Vec::new();
         if let Access::Change(paths) = &plan.access {
@@ -1270,7 +1321,7 @@ impl Guard {
                 return Err(e);
             }
         };
-        if let (true, Access::Read(p) | Access::Change(p)) = (waited, &plan.access) {
+        if let (true, Access::Read(p) | Access::Change(p) | Access::Within(p)) = (waited, &plan.access) {
             // The answer was about the files as they were. They may have changed while it was awaited.
             if !p.still_lead_there() {
                 self.spend(number, &effects);
@@ -1327,7 +1378,8 @@ impl Guard {
                     let more = settings.expand_in(&files, &bases, dots, deep).0;
                     more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                         || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
-                };
+                }
+                || settings.reads_keys_below(&command, &bases);
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {
@@ -1350,11 +1402,11 @@ impl Guard {
                 found.extend(effects::of_command(c));
                 found.extend(self.settings.command_changes_agent(c));
             }
-            Access::Read(p) | Access::Change(p) => {
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => {
                 if self.settings.any_sensitive(p) {
                     found.push(XEffect::OpenSensitiveFolder);
                 }
-                if let Access::Change(p) = &plan.access {
+                if let Access::Change(p) | Access::Within(p) = &plan.access {
                     found.extend(self.settings.changes_agent(p));
                 }
             }
@@ -1391,7 +1443,7 @@ impl Guard {
         }
         let safe = match &plan.access {
             Access::Read(_) | Access::Own => true,
-            Access::Change(p) => self.settings.may_change(p),
+            Access::Change(p) | Access::Within(p) => self.settings.may_change(p),
             Access::Shell(_) | Access::Web(_) | Access::Outside => false,
         };
         if safe {
@@ -1509,6 +1561,7 @@ impl Guard {
             why,
             paths: plan.access.paths().to_vec(),
             says: plan.says.clone(),
+            heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {

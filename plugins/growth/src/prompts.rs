@@ -45,14 +45,18 @@ const REVIEW: &str = "Go over the conversation below, which you had with the use
     you just say so.\n\
     Where things belong, each in one place only:\n\
     - What the user is like, wants or prefers, in their words: the memory called profile. Each new line there ends with the user's \
-    own words in double quotes; the harness looks them up. Save it with from_user. What you only concluded is a plain note, not part of the profile.\n\
-    - People, the project, and things to do later: memories of these kinds. Keep also what others are like and what is \
+    own words in double quotes; the harness looks them up. Save it with from_user. What you only concluded is a plain note, not part of the profile.";
+
+const REVIEW_KINDS: &str = "- People, the project, and things to do later: memories of these kinds. Keep also what others are like and what is \
     going on with them, even if the user mentions it only in passing. What the user said, and no guesses of your own.";
+
+/// The same where there are no such kinds.
+const REVIEW_PLAIN: &str = "- Other people, the project, and things to do later: plain memories. What the user said, and no guesses of your own.";
 
 const REVIEW_SKILLS: &str = "- How to do a kind of task that the user had to show you or correct, such as how a file of some kind has to look: \
     SkillSave. Look at your skills first, and better change one than add another. Write what was corrected with its reason and where it \
     applies, never as \"never do X\" from a single case. If it only stands in a note so far, make a skill of it and put the note away.\n\
-    - Facts about the surroundings: SelfChange with what=note.";
+    - Facts about the surroundings: SelfChange with what=note. If one that you have proved right here, save it again as it is.";
 
 const REVIEW_CHARACTER: &str = "- How the user wants you to talk or be, if they said so and you have not saved it yet: SelfChange with what=self, \
     once at most.\n\
@@ -67,7 +71,8 @@ const REVIEW_END: &str = "Leave out passing errors, one-off tasks, and what did 
 pub fn review(growth: &Growth) -> String {
     let skills = growth.skills.then_some(REVIEW_SKILLS);
     let character = growth.character.then_some(REVIEW_CHARACTER);
-    [Some(REVIEW), skills, character, Some(REVIEW_END)].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    let memory = if growth.memory { REVIEW_KINDS } else { REVIEW_PLAIN };
+    [Some(REVIEW), Some(memory), skills, character, Some(REVIEW_END)].into_iter().flatten().collect::<Vec<_>>().join("\n")
 }
 
 pub const TIDY_UP: &str = "Tidy up what you keep about yourself. The user is not here, and nobody can be asked. If nothing needs a change, say so.\n\

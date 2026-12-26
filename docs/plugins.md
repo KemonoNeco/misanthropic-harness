@@ -35,10 +35,13 @@ project.
 | `tool` | A tool for every agent, also for Explore and Plan agents, which should not change files |
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
+| `asks` | A check of every call that can have the user asked first, whatever they allowed. `Look::leaves` says whether something may go to another computer |
+| `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant`. `settings().keys_below` looks for files with keys further down |
+| `settings().allow_now(rule)` | A rule that allows calls from now on, until the session ends. Only for one that the user agreed to in person, never for what an agent or a text says. What always asks still does |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
-| `notices()` | A way to tell the main agent something later |
+| `notices()` | A way to tell the main agent something later, also with text by others, which is marked as such |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
 | `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |
@@ -48,8 +51,14 @@ project.
 | `section` | A part of the system prompt that is read again, for what an agent keeps between sessions |
 | `skills` | A folder of skills with a heading and room of its own in the list, so that they push out none of the user's |
 | `memory_kind` | A kind of memory with fields, and how it stands in the list at the start |
+| `memories()` | The memories of a kind as they are now, to read |
 | `events()` | A way to tell the program something, without the model's help |
 | `agent_folder()`, `session()`, `utc_offset()` | The folder of the agent, the id of the session, and the user's time zone |
+
+A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and
+`Question::heard_others` whether text by others was there before, which the call may come from. See [again.rs](../plugins/example/src/again.rs).
+It can put a question of its own to them with `Approver::choose`. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
+and does not stop the turn.
 
 A tool can also call other tools while it runs, with `Job::caller`.
 
@@ -72,7 +81,8 @@ A plugin can let an agent keep something and give it back later. [motto](../plug
   changed, and whether there was text by others before it (`Job::heard_others`).
 - **What the user said.** `Job::talk` gives the conversation: the user's words, the agent's answers and its calls, without what
   tools returned. `Talk::user_said` finds a quote and after what it came, so a model can't make one up. Why the user declined a call and
-  what they answered to a question count too. `Store::talk` gives the same for a saved session.
+  what they answered to a question count too. `Store::talk` gives the same for a saved session. Those two are only saved
+  as the user's words if the session had a plugin, since without one nothing asks for them.
 - **Going over a saved session.** `Config::over` starts a session that is not saved and takes over from another one what the
   user said, what was refused, and which text came from others. Give it its task with `Agent::hears_first`, since `say`
   would count as the user's word, and few tools with `Config::tools`.
@@ -101,11 +111,20 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
   a script midway.
 - **Sending back.** `turn_ending` can do that 5 times between two messages, or as often as `most_rounds` says. The
   session's `max_steps` holds as well.
+- **Summing up early.** `sums_up` can ask for a summary before a request goes out, though there is still room, such as when another model
+  goes on. See [short.rs](../plugins/example/src/short.rs).
 - **Agents.** Hooks hold for every agent of the session. Keep what belongs to one agent under its `Who::id`, since names can
   be used again.
 - **State.** What has to outlive the program goes into `state()`. It is data, and never counts as an approval by the user. A value of an
   earlier version of the plugin can turn up there.
 - A turn that a plugin ended returns `Ended::EndedBy` to the program, and waits for the user.
+
+## Reviewers
+
+A reviewer is no part of a plugin: the program sets it in `Config::reviewer`. To let several models judge a call, write one that asks them.
+What it decides is in the record, under a number that stays the same for each try of a call, so a block that the user later took back can be
+found. [second.rs](../plugins/example/src/second.rs) shows both. To compare a second reviewer without letting it decide, see
+[plugins/outcomes](../plugins/outcomes).
 
 ## Text by others
 
@@ -114,7 +133,10 @@ outside, the output of commands that get something from another computer (such a
 files that hold such text, and what an MCP tool says about itself. If it returns a reason, the user is asked with that reason. Without a yes the text is held back, and
 the model only hears that. The call itself has run by then. An MCP tool whose own description was held back is not in the session.
 
-What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`) is marked for the model as text that is not the user's.
+`Access::Within` is for a tool that runs something in a fence. It needs no question in folders where files may be changed without one, so
+it has to make sure that nothing else is reached, no key file either.
+
+What a plugin's tool brings from outside (`Access::Web` or `Access::Outside`, and also `Access::Within`) is marked for the model as text that is not the user's.
 An agent that wants to copy it into the memory has to ask, as with a web page.
 
 Not covered: files of the project, notices with the output of a background task, programs that nobody knows to load something, and messages from other sessions.

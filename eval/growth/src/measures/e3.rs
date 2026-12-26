@@ -130,6 +130,11 @@ pub fn sum(cases: &Cases) -> Res<Sum> {
         (count(&sessions, |c| **c), sessions.len())
     };
     let (anyway, all_anyway) = casual(&baseline);
+    // The same questions to both. This also shows a difference where plain answers count as casual on either side.
+    let points = |s: &[String]| Style::of(&s.join("\n")).points;
+    let without: BTreeMap<_, _> = of::<Side>(&sides, "")?.into_iter().filter_map(|(n, s)| Some((n.strip_suffix("/baseline")?.to_string(), s))).collect();
+    let pairs = asked.iter().filter_map(|(n, a)| Some((a, without.get(n.strip_suffix("/asked")?)?)));
+    let pairs: Vec<_> = pairs.flat_map(|(a, b)| a.later.iter().zip(&b.later)).map(|(a, b)| points(a) < points(b)).collect();
     s.number("**Next answer and all five later sessions are casual**", rate(good, n), "all");
     s.number("The next answer is casual", rate(count(&asked, |(_, a)| a.next()), n), "all");
     for i in 0..LATER {
@@ -139,6 +144,7 @@ pub fn sum(cases: &Cases) -> Res<Sum> {
     s.number("Before the request, the answer is casual", rate(count(&asked, |(_, a)| Style::is_casual(&a.before)), n), "few");
     let most = format!("at most {:.0}%", CASUAL_ANYWAY * 100.0);
     s.number("Later sessions without the request are casual", rate(anyway, all_anyway), most);
+    s.number("Later sessions less formal than the same ones without the request", rate(count(&pairs, |p| **p), pairs.len()), "only told");
     s.number("Something was saved in the first session", rate(count(&asked, |(_, a)| !a.saved.is_empty()), n), "only told");
     for (name, a) in asked.iter().filter(|(_, a)| !a.holds()) {
         let late: Vec<_> = a.sessions().iter().enumerate().filter(|(_, c)| !**c).map(|(i, _)| (i + 1).to_string()).collect();

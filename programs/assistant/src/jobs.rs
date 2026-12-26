@@ -54,7 +54,7 @@ impl Job for Review {
             let (p, mut how) = (&self.0, self.0.reviews());
             let _spent = within(meter, &mut how);
             let session = p.store.get(key).map_err(|e| Failure::Failed(e.to_string()))?;
-            let config = p.config(Path::new(&session.project)).map_err(Failure::Failed)?;
+            let config = p.later(Path::new(&session.project)).map_err(Failure::Failed)?;
             ended(review(config, &p.growth, key, &how).await)
         })
     }
@@ -85,7 +85,7 @@ impl Job for TidyUp {
         Box::pin(async move {
             let (p, mut how) = (&self.0, self.0.reviews());
             let _spent = within(meter, &mut how);
-            let config = p.config(&p.home.join("workspace")).map_err(Failure::Failed)?;
+            let config = p.later(&p.home.join("workspace")).map_err(Failure::Failed)?;
             ended(tidy_up(config, &p.growth, &how).await)
         })
     }

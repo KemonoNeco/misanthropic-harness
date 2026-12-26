@@ -12,12 +12,13 @@ mod adds;
 mod calls;
 pub(crate) mod hooks;
 
-pub use adds::{Events, MemoryKind, Rank, Section, Shown, Skills};
+pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
 pub use calls::{Answered, Caller};
 pub(crate) use calls::Ask;
-pub use hooks::{Called, Ending, Hooks, Then, Told, CARRIED_BYTES};
+pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
+use crate::memory::Memory;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -59,11 +60,17 @@ pub struct Look<'a> {
     pub effects: &'a [XEffect],
     /// The folder that the agent works in now, which can be a worktree.
     pub project: &'a Path,
+    /// Whether something may go to another computer or service. For commands that is a guess from the text.
+    pub leaves: bool,
 }
 
 /// Says why a call must not run, for the model to read, or `None` if this rule has nothing against it. Runs before
 /// every call of every agent of the session, so it has to be quick.
 pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
+
+/// Says why the user has to be asked before a call, for them to read, or `None`. It holds whatever the user's rules allow
+/// and also where a reviewer decides.
+pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
@@ -81,6 +88,7 @@ pub type Screen = dyn Fn(&Incoming) -> Option<String> + Send + Sync;
 #[derive(Default)]
 pub(crate) struct Say {
     pub rules: Vec<(String, Box<Rule>)>,
+    pub asks: Vec<Box<Asks>>,
     pub screens: Vec<(String, Box<Screen>)>,
     pub hooks: Vec<(String, Box<dyn Hooks>)>,
 }
@@ -166,6 +174,7 @@ pub(crate) struct Base {
     pub agent: Option<PathBuf>,
     pub session: String,
     pub utc_offset: i32,
+    pub memory: Option<Arc<Memory>>,
 }
 
 impl Say {
@@ -266,6 +275,11 @@ impl Registry {
         self.kinds.push(kind);
     }
 
+    /// Reads the memories of a kind, such as one that this plugin adds. Without a memory in the session there are none.
+    pub fn memories(&self) -> Memories {
+        Memories(self.base.memory.clone())
+    }
+
     /// Sends the main agent notices, for example when long work ends.
     pub fn notices(&self) -> Notices {
         self.base.notices.clone()
@@ -315,6 +329,12 @@ impl Registry {
     /// stay as they are.
     pub fn rule(&mut self, rule: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
         self.say.rules.push((self.plugin.clone(), Box::new(rule)));
+    }
+
+    /// Adds a look at calls that can have the user asked first, whatever they allowed for the tool. Several reasons stand in
+    /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
+    pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
+        self.say.asks.push(Box::new(asks));
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent

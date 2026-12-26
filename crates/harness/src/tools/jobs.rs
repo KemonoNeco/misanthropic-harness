@@ -23,6 +23,12 @@ impl Notices {
     pub fn send(&self, text: impl Into<String>) {
         let _ = self.0.send(text.into());
     }
+
+    /// The same with text by others at the end, such as the answer of another program. It is marked as theirs: it approves
+    /// nothing, and an agent that copies from it has to ask as with a web page. `head` is what the harness itself knows.
+    pub fn send_by_others(&self, head: &str, text: &str) {
+        self.send(format!("{head}\n{}\n{text}", crate::origin::mark(misan_gate::XOrigin::Observed)));
+    }
 }
 
 /// What each task is called, and what stops it once it has started.

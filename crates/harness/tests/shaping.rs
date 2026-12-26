@@ -301,8 +301,21 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
     assert!(all.last().unwrap().error && p.asked().len() == 1);
 }
 
+/// What its tools say about themselves is before the agent from the start, and could want something too.
 #[tokio::test]
-async fn text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restart() {
+async fn a_question_tells_that_there_is_a_connector() {
+    for with in [false, true] {
+        let p = Place::new();
+        let mut crm = Server::command("crm", &example("mcp_server"), ["normal"]);
+        crm.deferred = Some(false);
+        p.run(false, &[("Bash", json!({"command": "echo a"}))], |c| c.mcp = if with { vec![crm] } else { vec![] }).await;
+        let asked = p.user.asked.lock().unwrap();
+        assert!(asked.len() == 1 && asked[0].heard_others == with, "{asked:?}");
+    }
+}
+
+#[tokio::test]
+async fn text_from_a_connector_is_refused_and_not_asked_about_also_after_a_summary_and_a_restart() {
     let p = Place::new();
     let mut crm = Server::command("crm", &example("mcp_server"), ["normal"]);
     crm.deferred = Some(false);
@@ -313,9 +326,15 @@ async fn text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restar
         c.store = Some(store.clone());
     };
     let get = || ("mcp__crm__echo", json!({"text": PAGE}));
-    let all = p.run(true, &[get(), voice(PAGE)], with).await;
-    assert!(!all[0].error && all[1].error, "{all:?}");
-    p.asked();
+    // The user would agree to everything, so a question would let it through.
+    (0..20).for_each(|_| p.user.will(Answer::Yes));
+    let refused = |r: &ToolResult| r.error && r.text.contains("what a connector returned");
+    let by_effect = ("Voice", json!({"text": PAGE, "only_the_effect": true}));
+    for on in [true, false] {
+        let all = p.run(on, &[get(), voice(PAGE), by_effect.clone()], with).await;
+        assert!(!all[0].error && refused(&all[1]) && refused(&all[2]), "{on}: {all:?}");
+        assert!(p.asked().is_empty(), "{on}");
+    }
     // Summed up, and then again.
     let mut c = p.config(Does::new(move |r, _| match last_of(r).as_str() {
         "go" => calls(&[get()]),
@@ -328,11 +347,17 @@ async fn text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restar
     agent.compact("").await;
     assert!(!format!("{:?}", agent.messages()).contains(PAGE));
     agent.say("again", &mut |_| {}).await.unwrap();
+    let last = |m: &[Message]| m.iter().rev().find_map(|m| if let Message::Results(r) = m { r.last().cloned() } else { None }).unwrap();
+    assert!(refused(&last(agent.messages())), "{:?}", agent.messages());
+    // Summed up once more, so that the refusal is gone from the conversation, too.
+    agent.compact("").await;
     drop(agent);
     let id = store.list(&Which::default()).unwrap()[0].id.clone();
-    p.run(true, &[voice(PAGE)], |c| {
+    let all = p.run(true, &[voice(PAGE)], |c| {
         with(c);
         c.resume = Some(id);
     }).await;
+    assert!(refused(all.last().unwrap()), "{all:?}");
+    assert!(p.asked().is_empty());
     assert!(p.said.lock().unwrap().is_empty(), "it never ran");
 }

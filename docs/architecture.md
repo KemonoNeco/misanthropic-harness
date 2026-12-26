@@ -140,6 +140,22 @@ All of it is built on the base, in crates that the base doesn't know:
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
 
+## What keeps the work in bounds
+
+These are plugins too, on top of the guard, which stays the one that decides:
+
+- **`folders`** has the user asked for more folders to work in. The base knows which are granted (`Settings::folders`) and refuses some always.
+- **`undo`** keeps files before a tool or script changes them. Small ones are copied, large ones get a second name. If the program wants
+  it, a folder that an agent makes itself gets Git.
+- **`habits`** stands between the user and the agent, and counts what they allow. After three times it asks them, and not the model, whether to
+  make a rule of it.
+- **`fence`** runs a script in an AppContainer of Windows that reaches one folder and nothing else, so it needs no question
+  (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
+- **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
+  that may not see one of them.
+- **`budget`** goes around a model that costs money. It takes the highest price of a request from the month's limit before anything is
+  sent, and puts it right after.
+
 ## Base or plugin?
 
 A feature is a **plugin** if a session makes sense without it. It belongs in the **base** if it changes how the loop,

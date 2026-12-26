@@ -8,15 +8,14 @@ use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 use misan_harness::agent::{Agent, Compacting, Ended, Event};
 use misan_harness::guard::Answer;
-use misan_harness::model::{Message, Model};
+use misan_harness::model::Message;
 use misan_harness::plugin::Who;
 use misan_harness::settings::display;
 use misan_harness::steer::{Steer, When};
 use misan_harness::store::{Session, Which};
 use ratatui::text::Line;
 use ratatui_textarea::{CursorMove, TextArea};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -72,7 +71,7 @@ pub struct App {
     /// How much it thinks, if the user said so.
     pub effort: Option<String>,
     /// The model that the user chose here, for the sessions after this one.
-    pub chosen: Option<Arc<dyn Model>>,
+    pub chosen: Option<String>,
     pub project: String,
     /// The id of the session, if it has a store.
     pub session: Option<String>,
@@ -318,6 +317,8 @@ impl App {
                 self.note(said);
             }
             News::Models(found) => self.choose_model(found),
+            News::Said(Ok(text)) => self.note(text),
+            News::Said(Err(why)) => self.add(What::Error(why)),
             News::TookBack(None) => self.note("There is no message without an answer."),
         }
     }
@@ -389,6 +390,8 @@ impl App {
         }
         if let Some(open) = &mut self.open {
             match (open, key.code) {
+                // Whoever asked goes on without an answer.
+                (Open::Picking(p), KeyCode::Esc) if p.may_skip() => self.open = None,
                 // There is no answer to give, so the turn ends.
                 (Open::Picking(_), KeyCode::Esc) => {
                     self.open = None;
@@ -456,6 +459,7 @@ impl App {
             Needs::Program => program,
             Needs::Store => store,
             Needs::Both => program && store,
+            Needs::Folders => self.side.program.as_ref().is_some_and(|p| p.folders().is_some()),
         }
     }
 
@@ -463,7 +467,17 @@ impl App {
     pub fn hints(&self) -> Vec<&'static Command> {
         let [line] = self.input.lines() else { return vec![] };
         let Some(start) = line.strip_prefix('/') else { return vec![] };
-        command::ALL.iter().filter(|c| c.name.starts_with(start) && self.offers(c)).collect()
+        self.commands().filter(|c| c.name.starts_with(start)).collect()
+    }
+
+    /// The commands of the program.
+    fn own(&self) -> &'static [Command] {
+        self.side.program.as_ref().map_or(&[], |p| p.commands())
+    }
+
+    fn commands(&self) -> impl Iterator<Item = &'static Command> + '_ {
+        let is_new = |c: &&Command| command::ALL.iter().all(|o| o.name != c.name);
+        command::ALL.iter().chain(self.own().iter().filter(is_new)).filter(|c| self.offers(c))
     }
 
     fn complete(&mut self) {
@@ -537,7 +551,7 @@ impl App {
         if self.starting.is_some() {
             return;
         }
-        match command::read(&text) {
+        match command::read(&text, self.own()) {
             Typed::Known(c, rest) => {
                 self.top = None;
                 if self.command(c, rest) {
@@ -581,6 +595,10 @@ impl App {
             "status" => self.status(),
             "copy" => self.copy(),
             "rename" => return self.rename(rest),
+            // Also while the agent works, since that is when it matters most.
+            "folders" if rest.is_empty() => self.choose_folder(),
+            "folders" => return self.take_folder(rest),
+            name if command::ALL.iter().all(|o| o.name != name) => self.ask_program(name, rest),
             // Those change what the agent works with.
             _ if self.busy.is_some() || !self.waiting.is_empty() => {
                 self.note("The agent is at work. Esc stops it.");
@@ -608,7 +626,7 @@ impl App {
     }
 
     fn help(&mut self) {
-        let offered: Vec<_> = command::ALL.iter().filter(|c| self.offers(c)).collect();
+        let offered: Vec<_> = self.commands().collect();
         let line = |c: &&Command| format!("{:<24}{}\n", format!("/{} {}", c.name, c.takes), c.about);
         self.note(format!("{}\n{KEYS}", offered.iter().map(line).collect::<String>()));
     }
@@ -666,6 +684,15 @@ impl App {
         });
     }
 
+    /// Has the program do one of its own commands. That can take a while too.
+    fn ask_program(&mut self, name: &str, rest: &str) {
+        let Some(program) = self.side.program.clone() else { return };
+        let (to, name, rest) = (self.side.to.clone(), name.to_string(), rest.to_string());
+        tokio::spawn(async move {
+            let _ = to.send(News::Said(program.command(&name, &rest).await));
+        });
+    }
+
     fn choose_model(&mut self, found: Result<Vec<String>, String>) {
         let names = match found {
             Err(why) => return self.add(What::Error(format!("The models could not be listed: {why}\n/model name uses one anyway."))),
@@ -712,7 +739,34 @@ impl App {
         self.menu = Some(Menu::new(Of::Sessions, "Which session?", rows, None));
     }
 
+    fn choose_folder(&mut self) {
+        let all = self.side.program.as_ref().and_then(|p| p.folders()).unwrap_or_default();
+        if all.is_empty() {
+            return self.note("It changes files without asking in the project alone.");
+        }
+        let row = |f: PathBuf| Row { value: display(&f), label: display(&f), detail: String::new() };
+        self.menu = Some(Menu::new(Of::Folders, "Take which folder back? Esc keeps them all", all.into_iter().map(row).collect(), None));
+    }
+
+    fn take_folder(&mut self, folder: &str) -> bool {
+        let Some(program) = &self.side.program else { return true };
+        match program.take_back(Path::new(folder)) {
+            Ok(said) => {
+                self.note(said);
+                true
+            }
+            Err(why) => {
+                self.add(What::Error(why));
+                false
+            }
+        }
+    }
+
     fn chose(&mut self, of: Of, value: &str) {
+        if of == Of::Folders {
+            self.take_folder(value);
+            return;
+        }
         // The agent may have begun to work on news from the background meanwhile.
         if self.busy.is_some() {
             return self.note("The agent is at work. Esc stops it.");
@@ -721,6 +775,7 @@ impl App {
             Of::Models => self.set_model(value),
             Of::Efforts => self.set_effort(value),
             Of::Sessions => self.resume(value),
+            Of::Folders => self.take_folder(value),
         };
     }
 
@@ -742,7 +797,7 @@ impl App {
         let Some(program) = &self.side.program else { return true };
         match program.model(name, effort.as_deref()) {
             Ok(model) => {
-                (self.chosen, self.effort) = (Some(model.clone()), effort);
+                (self.chosen, self.effort) = (Some(name.into()), effort);
                 self.wish(Wish::Model(model, said));
                 true
             }

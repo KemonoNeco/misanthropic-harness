@@ -49,6 +49,9 @@ pub struct Change {
     /// The change that this one took back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub undoes: Option<u64>,
+    /// It waited as a draft, and this is the conversation that the draft came from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<String>,
 }
 
 /// Why something is changed.
@@ -60,6 +63,7 @@ pub struct Why {
     pub session: String,
     pub others: bool,
     pub batch: Option<String>,
+    pub draft: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -101,6 +105,12 @@ fn back(journal: &[Change], id: u64, keep: bool) -> Result<(BTreeMap<String, Opt
         }
     }
     Ok((back, last))
+}
+
+/// For the line about a text that no change in the journal left.
+fn outside(by: By, why: &Why) -> Why {
+    let reason = if by == By::User { "Changed outside of the program." } else { "The change before this was cut off." };
+    Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, draft: None, ..why.clone() }
 }
 
 impl Learned {
@@ -242,6 +252,12 @@ impl Learned {
         Some(if last.is_some() && now == before { By::Interrupted } else { By::User })
     }
 
+    fn entry(&self, id: u64, at: SystemTime, file: &str, after: Option<String>, why: &Why, undoes: Option<u64>) -> Change {
+        let Why { by, reason, evidence, session, others, batch, draft } = why.clone();
+        let (at, when) = (seconds(at), clock(at, self.utc_offset));
+        Change { id, at, when, by, file: file.into(), after, reason, evidence, session, others, batch, undoes, draft }
+    }
+
     /// Changes files, each noted in the journal first. Fails without a change if nothing would be different.
     pub fn change(&self, new: Vec<(String, Option<String>)>, why: &Why) -> Result<Vec<Change>, String> {
         let _held = self.hold()?;
@@ -259,20 +275,7 @@ impl Learned {
         let mut id = journal.last().map_or(0, |c| c.id);
         let mut entry = |file: &str, after: Option<String>, why: &Why, undoes| {
             id += 1;
-            Change {
-                id,
-                at: seconds(now),
-                when: clock(now, self.utc_offset),
-                by: why.by,
-                file: file.into(),
-                after,
-                reason: why.reason.clone(),
-                evidence: why.evidence.clone(),
-                session: why.session.clone(),
-                others: why.others,
-                batch: why.batch.clone(),
-                undoes,
-            }
+            self.entry(id, now, file, after, why, undoes)
         };
         let (mut unseen, mut made) = (vec![], vec![]);
         for (file, after) in new {
@@ -281,9 +284,7 @@ impl Learned {
                 continue;
             }
             if let Some(by) = self.unseen(&journal, &file) {
-                let reason = if by == By::User { "Changed outside of the program." } else { "The change before this was cut off." };
-                let why = Why { by, reason: reason.into(), evidence: String::new(), others: false, batch: None, ..why.clone() };
-                unseen.push(entry(&file, now, &why, None));
+                unseen.push(entry(&file, now, &outside(by, why), None));
             }
             made.push(entry(&file, after, why, undoes));
         }
@@ -315,6 +316,53 @@ impl Learned {
         Ok((self.change_held(back.into_iter().collect(), &why, Some(id))?, later))
     }
 
+    /// Puts texts back that were tried in place of others: each file with the old text and the tried one. The tried one gets a line in the
+    /// journal if it has none, since whoever wrote it there did so for the trial. An old one that is in no journal is the user's, and stays so.
+    pub fn put_back(&self, files: Vec<(String, Option<String>, Option<String>)>, why: &Why) -> Result<(), String> {
+        self.end_trial(files, why, true)
+    }
+
+    /// The same once something else has put the texts back. Only the journal still has to hear of it.
+    pub fn was_put_back(&self, files: Vec<(String, Option<String>, Option<String>)>, why: &Why) -> Result<(), String> {
+        self.end_trial(files, why, false)
+    }
+
+    fn end_trial(&self, files: Vec<(String, Option<String>, Option<String>)>, why: &Why, write: bool) -> Result<(), String> {
+        let _held = self.hold()?;
+        let batch = Some(format!("tried-{}", self.journal().last().map_or(0, |c| c.id)));
+        let why = Why { batch, ..why.clone() };
+        for (file, old, tried) in files.into_iter().filter(|(_, old, tried)| old != tried) {
+            let (journal, at) = (self.journal(), SystemTime::now());
+            let id = journal.last().map_or(0, |c| c.id) + 1;
+            let last = journal.iter().rev().find(|c| c.file == file);
+            let ends_with_tried = last.map_or(tried.is_none(), |c| c.after == tried);
+            let is_the_users = old.is_some() && !journal.iter().any(|c| c.file == file && c.after == old);
+            let now = self.read(&file);
+            if now == old {
+                if let Some(c) = last.filter(|_| ends_with_tried && !is_the_users) {
+                    self.note(&[self.entry(id, at, &file, old, &why, Some(c.id))])?;
+                }
+                continue;
+            }
+            if !write {
+                continue;
+            }
+            let mut new = vec![];
+            if is_the_users {
+                new.push(self.entry(id, at, &file, old.clone(), &outside(By::User, &why), None));
+            }
+            if now == tried && (is_the_users || !ends_with_tried) {
+                let trial = Why { reason: "Tried in a proof.".into(), batch: None, draft: None, ..why.clone() };
+                new.push(self.entry(id + new.len() as u64, at, &file, tried, &trial, None));
+            }
+            self.note(&new)?;
+            // What comes back came from the changes before.
+            let last = self.journal().iter().rev().find(|c| c.file == file).map(|c| c.id);
+            self.change_held(vec![(file, old)], &why, last)?;
+        }
+        Ok(())
+    }
+
     /// Reads a value that the harness keeps beside the texts, such as how often a skill was used.
     pub fn kept<T: DeserializeOwned + Default>(&self, name: &str) -> T {
         self.read(&format!("learned/{name}.json")).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -341,7 +389,7 @@ mod tests {
     use super::*;
 
     fn why(by: By, batch: Option<&str>) -> Why {
-        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into) }
+        Why { by, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: batch.map(Into::into), draft: None }
     }
 
     #[test]

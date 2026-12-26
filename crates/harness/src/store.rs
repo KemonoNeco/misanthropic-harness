@@ -337,7 +337,8 @@ impl Store {
         Saver { store: self.clone(), session: id, agent: String::new(), hidden, saved: Arc::default(), open, _held: Some(lock) }
     }
 
-    /// What was said and done in a session, also before it was summed up. It may be open meanwhile.
+    /// What was said and done in a session, also before it was summed up. It may be open meanwhile. Why the user declined a call
+    /// and what they answered to a question are in it as their words only if the session had plugins.
     pub fn talk(&self, id: &str) -> io::Result<Talk> {
         self.get(id)?;
         let db = self.db();

@@ -127,11 +127,10 @@ pub fn units(text: &str) -> Vec<&str> {
     all
 }
 
-/// How many words are different between two texts: those that went, or those that came, whichever is more.
-pub fn changed_words(old: &str, new: &str) -> usize {
-    let (a, b) = (units(old), units(new));
+/// How many parts are different between two lists: those that went, or those that came, whichever is more.
+fn changed(a: &[&str], b: &[&str]) -> usize {
     let mut row = vec![0usize; b.len() + 1];
-    for x in &a {
+    for x in a {
         let mut before = 0;
         for (j, y) in b.iter().enumerate() {
             let up = row[j + 1];
@@ -140,6 +139,16 @@ pub fn changed_words(old: &str, new: &str) -> usize {
         }
     }
     a.len().max(b.len()) - row[b.len()]
+}
+
+pub fn changed_words(old: &str, new: &str) -> usize {
+    changed(&units(old), &units(new))
+}
+
+/// The same with sentences. Each line ends one too.
+pub fn changed_sentences(old: &str, new: &str) -> usize {
+    let split = |t| str::split_inclusive(t, ['.', '!', '?', '\n', '。', '！', '？']).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    changed(&split(old), &split(new))
 }
 
 #[cfg(test)]
@@ -184,5 +193,8 @@ mod tests {
         assert_eq!(changed_words("a b c d", "new a b c d"), 1);
         assert_eq!(changed_words("a b c d", ""), 4);
         assert_eq!(changed_words("a b", "c d e"), 3);
+        assert_eq!(changed_sentences("I am Ada. I joke.", "I am Ada.\n\nI joke."), 0);
+        assert_eq!(changed_sentences("I am Ada. I joke.", "I am Ada. I joke a lot. I ask."), 2);
+        assert_eq!(changed_sentences("I am Ada.\n", "I am Ada.\n\nI ask.\n"), 1);
     }
 }

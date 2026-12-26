@@ -1,6 +1,6 @@
 //! Skills that the agent wrote from earlier work. The harness checks what they are based on, and counts how they do.
 
-use crate::learned::{is_name, seconds, Learned};
+use crate::learned::{is_name, seconds, Learned, Why};
 use crate::signs::{alike, says_little, words};
 use crate::voice::quoted;
 use crate::{drafts, Here, Mode};
@@ -25,6 +25,11 @@ pub fn file(name: &str) -> String {
     format!("{FOLDER}/{name}/SKILL.md")
 }
 
+/// The skill that this file belongs to.
+pub fn of_file(file: &str) -> Option<&str> {
+    file.strip_prefix(FOLDER)?.strip_prefix('/')?.strip_suffix("/SKILL.md")
+}
+
 pub fn names(learned: &Learned) -> Vec<String> {
     learned.names(FOLDER, None).into_iter().filter(|n| learned.read(&file(n)).is_some()).collect()
 }
@@ -38,21 +43,33 @@ pub struct Uses {
     pub since: Vec<(String, bool)>,
     /// Seconds since 1970.
     pub last: u64,
-    /// It did better than its old version in a proof.
+    /// Stands for the text that did better than the one before it in a proof. Another text has not, however it came there.
     #[serde(default)]
-    pub proven: bool,
+    pub proven_text: Option<u64>,
+}
+
+/// FNV-1a. The one of the standard library may change with the compiler, and this is kept in a file.
+pub fn stands_for(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
+}
+
+impl Uses {
+    /// Whether a proof showed that this text of it is better.
+    fn is_proven(&self, text: &str) -> bool {
+        self.proven_text == Some(stands_for(text))
+    }
 }
 
 type All = BTreeMap<String, Uses>;
 const USES: &str = "uses";
 
-fn change(here: &Here, name: &str, with: impl FnOnce(&mut Uses)) {
+fn change(learned: &Learned, name: &str, with: impl FnOnce(&mut Uses)) {
     // Counting is not worth an error in the middle of the work.
-    let _ = here.learned.keep(USES, |all: &mut All| with(all.entry(name.into()).or_default()));
+    let _ = learned.keep(USES, |all: &mut All| with(all.entry(name.into()).or_default()));
 }
 
 pub fn used(here: &Here, name: &str) {
-    change(here, name, |u| {
+    change(&here.learned, name, |u| {
         u.last = seconds(SystemTime::now());
         if !u.since.iter().any(|(s, _)| *s == here.session) {
             u.count += 1;
@@ -62,7 +79,12 @@ pub fn used(here: &Here, name: &str) {
 }
 
 pub fn was_corrected(here: &Here, name: &str) {
-    change(here, name, |u| u.since.iter_mut().filter(|(s, _)| *s == here.session).for_each(|(_, c)| *c = true));
+    change(&here.learned, name, |u| u.since.iter_mut().filter(|(s, _)| *s == here.session).for_each(|(_, c)| *c = true));
+}
+
+/// Its text changed, so it has to prove itself anew. A proof counts for the exact text that passed it, also once that is back.
+pub fn is_other_now(learned: &Learned, name: &str) {
+    change(learned, name, |u| (u.since, u.last) = (vec![], u.last.max(seconds(SystemTime::now()))));
 }
 
 pub fn uses_of(learned: &Learned) -> All {
@@ -71,13 +93,15 @@ pub fn uses_of(learned: &Learned) -> All {
 
 /// Notes that a proof showed this version of a skill to be better than what was there before.
 pub fn proven(learned: &Learned, name: &str) -> Result<(), String> {
-    learned.keep(USES, |all: &mut All| all.entry(name.into()).or_default().proven = true)
+    let text = learned.read(&file(name)).ok_or_else(|| format!("There is no learned skill {name}."))?;
+    learned.keep(USES, |all: &mut All| all.entry(name.into()).or_default().proven_text = Some(stands_for(&text)))
 }
 
 pub fn rank(here: &Here, name: &str) -> Rank {
     let u = uses_of(&here.learned).remove(name).unwrap_or_default();
     let clean = u.since.iter().any(|(_, corrected)| !corrected);
-    let note = match (u.proven, clean) {
+    let is_proven = here.learned.read(&file(name)).is_some_and(|t| u.is_proven(&t));
+    let note = match (is_proven, clean) {
         (true, _) => Some("proven".into()),
         (_, false) => Some("not proven yet".into()),
         _ => None,
@@ -178,7 +202,7 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
         files(here, &a)?;
         return drafts::add(here, true, job, &evidence, others);
     }
-    apply(here, &a, evidence, others)
+    apply(here, &a, evidence, others, None)
 }
 
 /// The texts in the arguments of a call. JSON would write a line break as a letter.
@@ -303,12 +327,13 @@ fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String>
     Ok(files)
 }
 
-/// Makes the change. The evidence was checked before.
-pub fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String, String> {
+/// Makes the change. The evidence was checked before. `draft` is the conversation that it waited since as a draft.
+pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
     let (made, is_new) = {
         let _held = here.learned.hold()?;
         let is_new = !names(&here.learned).contains(&a.name);
-        (here.learned.change_held(files(here, a)?, &here.why(&a.reason, evidence, others), None)?, is_new)
+        let why = Why { draft, ..here.why(&a.reason, evidence, others) };
+        (here.learned.change_held(files(here, a)?, &why, None)?, is_new)
     };
     here.tell(&made, false);
     if a.retire {
@@ -320,7 +345,6 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<St
     let beside = names(&here.learned).iter().find(same_talk).filter(|_| is_new).map_or(String::new(), |n| {
         format!(" You also wrote the skill {n} in this conversation. If both are for the same kind of task, make one of them with `joins`.")
     });
-    // It has to prove itself anew.
-    change(here, &a.name, |u| (u.since, u.proven, u.last) = (vec![], false, u.last.max(seconds(SystemTime::now()))));
+    is_other_now(&here.learned, &a.name);
     Ok(format!("Saved. It is in the list of skills from the next session on.{beside}"))
 }

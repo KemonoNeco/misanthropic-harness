@@ -27,6 +27,7 @@ mod terminal;
 mod text;
 mod view;
 
+pub use command::Command;
 #[doc(hidden)]
 pub use text::clean;
 
@@ -41,7 +42,7 @@ use misan_harness::steer::Steer;
 use ratatui::backend::Backend;
 use ratatui::Terminal;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use terminal::Pressed;
@@ -62,8 +63,8 @@ pub struct Closed {
     pub worktrees: Vec<PathBuf>,
 }
 
-/// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model` and `/effort`.
-/// Only it knows how its sessions and its models are made.
+/// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model`, `/effort` and
+/// `/folders`. Only it knows how its sessions and its models are made.
 pub trait Program: Send + Sync {
     /// The configuration of another session: the saved one with this id, or a new one.
     fn config(&self, resume: Option<&str>) -> Result<Config, String>;
@@ -82,6 +83,29 @@ pub trait Program: Send + Sync {
     /// How much the first model thinks, if the program chose that.
     fn effort(&self) -> Option<String> {
         None
+    }
+
+    /// Commands of its own, besides those of the window.
+    fn commands(&self) -> &'static [Command] {
+        &[]
+    }
+
+    /// Does one of them, with what the user typed after its name. The user gets to read the text, and the agent doesn't. Runs beside the
+    /// agent, also while that is at work.
+    fn command(&self, name: &str, _rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let said = format!("This program does not offer /{name}.");
+        Box::pin(async { Err(said) })
+    }
+
+    /// The folders besides the project in which agents change files without a question. Nothing if the program doesn't tell, and
+    /// then there is no `/folders`.
+    fn folders(&self) -> Option<Vec<PathBuf>> {
+        None
+    }
+
+    /// Takes one of these folders back, also while an agent works. Gives what to tell the user.
+    fn take_back(&self, _folder: &Path) -> Result<String, String> {
+        Err("This program can't take a folder back.".into())
     }
 
     /// What goes along with the session of the last [`Program::config`]. Asked for once, right before that one starts.
@@ -180,11 +204,12 @@ impl Running {
 
 /// Starts another session beside the one that runs, so that this one goes on if that fails.
 fn another(app: &App, program: Arc<dyn Program>, resume: Option<String>) -> BoxFuture<'static, io::Result<Ready>> {
-    let chosen = app.chosen.clone();
+    let (chosen, effort) = (app.chosen.clone(), app.effort.clone());
     Box::pin(async move {
         let mut config = program.config(resume.as_deref()).map_err(io::Error::other)?;
-        if let Some(m) = chosen {
-            config.model = program.beside().model(m);
+        // Made anew, since the program can have tied the first one to that session.
+        if let Some(name) = chosen {
+            config.model = program.beside().model(program.model(&name, effort.as_deref()).map_err(io::Error::other)?);
         }
         begin(config, Some(program)).await
     })

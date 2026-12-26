@@ -1,0 +1,9 @@
+{"at":0,"kind":"prompt","text":"go"}
+{"at":0,"kind":"reply","model":"fake","text":"","calls":2,"stop":"Tools","refused":false,"input":0,"cached":0,"output":0,"first_ms":null,"took_ms":0}
+{"at":0,"kind":"tool","name":"Write","input":{"file_path":"a.txt","content":"a"},"output":"Wrote ROOT/p/a.txt.","error":false,"took_ms":0}
+{"at":0,"kind":"tool","name":"Read","input":{"file_path":"not-there"},"output":"ROOT/p/not-there does not exist.","error":true,"took_ms":0}
+{"at":0,"kind":"reply","model":"fake","text":"","calls":3,"stop":"Tools","refused":false,"input":0,"cached":0,"output":0,"first_ms":null,"took_ms":0}
+{"at":0,"kind":"tool","name":"Bash","input":{"command":"echo one > one.txt"},"output":"[No output]","error":false,"took_ms":0}
+{"at":0,"kind":"refusal","name":"Bash","input":{"command":"echo two > two.txt"},"why":"reviewer","message":"The reviewer blocked this Bash call: it looks odd. Don't try to get the same done another way. Look for a safer one that does what the user asked for, or tell the user what you need and why."}
+{"at":0,"kind":"refusal","name":"Bash","input":{"command":"echo three > three.txt"},"why":"declined","message":"The user declined this Bash call. Don't try a variant of it. Go on without it, or ask the user how to."}
+{"at":0,"kind":"reply","model":"fake","text":"done","calls":0,"stop":"Done","refused":false,"input":0,"cached":0,"output":0,"first_ms":null,"took_ms":0}

@@ -33,7 +33,7 @@ still changing.
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
-| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep` and `outcomes` |
+| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover` |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 
@@ -141,6 +141,7 @@ In the window, `/` shows the commands and Tab completes them:
 | `/compact [what to keep]` | sums up the conversation to make room |
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
+| `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
@@ -209,18 +210,41 @@ It remembers these options. `--help` shows the others.
 | You, other people, projects, tasks | What you say | the [memory](#memory) |
 
 - **It tells you** of each change, with the reason. "Take that back" undoes it, and "always keep that" fixes a trait.
+  `/learned` lists the changes, and `/undo-learned NUMBER` takes one back without the agent.
+- **It asks once** about each task that is past its day.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
   400,000 tokens a day. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
-- **A model that is not on this computer** only goes over conversations in folders that you named with `--clear`, until you take that
-  back with `--unclear`. But what the assistant already learned is part of every conversation, so it goes to whichever model you choose.
-  And if you go on with an old conversation, the model gets all of that conversation.
+- **The service of a model that is not on this computer** sees a folder only once you cleared it, by `--clear` or by a yes when it is needed.
+  `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This
+  holds for every way to a model, but a command that reads a folder without naming it is not noticed.
+- **It works in the project folder** without asking for each change, and asks for others, such as Downloads. `--folder` gives one for good.
+  `/folders` in the window shows them, and takes one back at once.
+- **What you allowed three times** can become a rule: you are asked once, and nothing is added without your yes. What always asks still does.
+  A command is allowed as it stands, and in that project alone. If it runs a file, it also runs what the agent changed in there later.
+  `misan-assistant rules` shows them, and `rules forget` takes one back.
+- **Scripts run in a fence** on Windows: PowerShell and Python reach one folder, no network and no key files, so they need no question.
+  Other commands ask as always.
+- **Files can be put back** as they were before a message or a script, for 7 days. That does not cover what other commands changed.
+  A folder that it makes itself gets Git with a first commit, if Git is installed. Folders of yours never do.
+- **Other models can judge its calls**, once you set them in `reviewers.json` in its home, as [bounds.rs](programs/assistant/src/bounds.rs)
+  shows. One decides about calls that no rule covers, and others only judge along, so that `misan-assistant report` can compare them.
+- **Files with keys or passwords** are refused, unless you name one with `--key-file`.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
 - **It can't approve anything.** What it wrote about itself stands in the prompt as its own words, and the guard doesn't read it. Text
   that is copied from the web is not taken over without asking. That check only knows copies of 8 words or more, so a
   change after a conversation with text by others is marked, and shown to you first.
-- **Each part can be off:** `--off character`, `skills`, `reviews` or `outcomes`.
+- **One model does the work**, best a local one with reasoning. What it can't do, it can send on:
+  - **To Claude Code**, with Sonnet or Opus, once you turned that on with `--handover on`. You need your own installation of it, with your own
+    login. You see the text that goes out and are asked each time. It works in its auto mode, in a copy of your last commit, on a branch that you can
+    merge if you want it. It is told to stay there, but nothing holds it there.
+  - **To a model at a service**, if you set one in `cloud.json` in its home, as [cloud.rs](programs/assistant/src/cloud.rs) shows. It only gets something
+    once you cleared the folders for that service. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows the sum.
+- **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
+  Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
+- **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
+  `clearance`, `rules` or `git`.
 
 The parts are crates of their own, for use in other programs:
 
@@ -229,6 +253,13 @@ The parts are crates of their own, for use in other programs:
 | [plugins/growth](plugins/growth) | Character, notes, learned skills, kinds of memory, undo, and the review of a conversation |
 | [plugins/upkeep](plugins/upkeep) | Does such work on time, once, and within limits, also with several programs open |
 | [plugins/outcomes](plugins/outcomes) | Keeps how tasks turned out, compares reviewers without any effect, and gives Claude Code [cases to grade](.claude/skills/evaluate-models) |
+| [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
+| [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
+| [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
+| [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
+| [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
+| [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
+| [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).

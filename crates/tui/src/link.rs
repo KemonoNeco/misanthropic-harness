@@ -36,6 +36,8 @@ pub enum News {
     Model { name: String, said: String, size: u64, limit: u64 },
     /// The models that the service has.
     Models(Result<Vec<String>, String>),
+    /// What came of a command of the program.
+    Said(Result<String, String>),
 }
 
 #[derive(Clone, Debug, PartialEq)]

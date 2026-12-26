@@ -3,7 +3,7 @@
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
-use misan_harness::plugin::{Events, MemoryKind, Plugin, Rank, Registry, Section, Shown, Skills};
+use misan_harness::plugin::{Events, Memories, MemoryKind, Plugin, Rank, Registry, Section, Shown, Skills};
 use misan_harness::tools::{args, blocking, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -37,6 +37,7 @@ impl Plugin for Motto {
             None => Ok(Shown::Line { note: "to cook".into(), first: None }),
         }));
         to.main_tool(KeepMotto { spec: spec(), file, events: to.events() });
+        to.main_tool(PickRecipe { spec: pick_spec(), memories: to.memories() });
         Ok(())
     }
 }
@@ -87,6 +88,39 @@ impl Tool for KeepMotto {
             }
             events.tell(&format!("The motto is now: {text}"), json!({"motto": text, "heard_others": job.heard_others()}));
             Output::ok("Kept. It is in your instructions from the next session on.")
+        })
+    }
+}
+
+/// Reads the memories of its own kind again, since they can change while the session runs.
+struct PickRecipe {
+    spec: Spec,
+    memories: Memories,
+}
+
+fn pick_spec() -> Spec {
+    let schema = json!({"type": "object", "properties": {}, "additionalProperties": false});
+    Spec::new("PickRecipe", "Picks the recipe that waits the longest to be cooked.", schema)
+}
+
+impl Tool for PickRecipe {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
+        Ok(Access::Own.into())
+    }
+
+    fn run(&self, _: Job) -> BoxFuture<'static, Output> {
+        let memories = self.memories.clone();
+        blocking(move || {
+            let all = memories.of_kind("recipe").into_iter();
+            // The newest come first.
+            match all.filter(|r| !r.fields.contains_key("done")).last() {
+                Some(r) => Output::ok(format!("{}: {}", r.name, r.about)),
+                None => Output::ok("There is nothing left to cook."),
+            }
         })
     }
 }

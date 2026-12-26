@@ -1,0 +1,407 @@
+//! Which service may see what is in which folder. At first, none may see any. A model on this computer reads whatever it is allowed to.
+//!
+//! [`Session::model`] goes around every model of a session. It is the one way out to a service, whatever the request is for: the talk
+//! itself, a summary, a web page, the reviewer, a judge or another agent. A request does not go out if the session had to do with a folder
+//! that is not cleared for that service.
+//!
+//! What is learned in one conversation reaches others, through memories, notes, skills and the history. So it is also noted from which
+//! folders all of them read, and a session that gets what was learned needs all of these cleared.
+//!
+//! A command does not say what it reads. The folders that stand in it count, and the one that it runs in.
+
+mod book;
+
+pub use book::Clearance;
+
+use futures::future::BoxFuture;
+use misan_harness::agent::Summaries;
+use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::plugin::{Hooks, Look, Plugin, Registry, State};
+use misan_harness::review::Review;
+use misan_harness::session::Config;
+use misan_harness::settings::{display, Settings};
+use misan_harness::tools::Access;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// One session: the plugin for it, and what goes around its models. Copies share what it read.
+#[derive(Clone)]
+pub struct Session {
+    clearance: Clearance,
+    learned: bool,
+    now: Arc<Mutex<Now>>,
+}
+
+#[derive(Default)]
+struct Now {
+    /// The folders that it had to do with.
+    read: BTreeSet<PathBuf>,
+    /// The folders of calls that were asked for, whether they ran or not. Who judges a call sees it before it runs, and later too.
+    called: BTreeSet<PathBuf>,
+    /// The service of the model that talks to the user. None on this computer.
+    service: Option<String>,
+    /// Questions that were put to the user, each with the folders that it names.
+    asked: Vec<(String, Vec<PathBuf>)>,
+    state: Option<State>,
+    /// Whether it never got what was learned in others.
+    apart: bool,
+    id: String,
+}
+
+/// What is saved with a session.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    read: BTreeSet<PathBuf>,
+    apart: bool,
+}
+
+impl Clearance {
+    /// For one session. `learned` says whether it gets what was learned in others, or a tool to look into those.
+    pub fn session(&self, learned: bool) -> Session {
+        Session { clearance: self.clone(), learned, now: Arc::default() }
+    }
+
+    /// The folders that have to be cleared before a session in this project can use the service.
+    pub fn missing(&self, service: &str, project: &Path, learned: bool) -> io::Result<Vec<PathBuf>> {
+        let mut all = if learned { self.read()? } else { BTreeSet::new() };
+        all.insert(project.canonicalize()?);
+        self.not_cleared(service, &all)
+    }
+}
+
+impl Now {
+    fn save(&self) {
+        if let Some(state) = &self.state {
+            state.set(json!(Saved { read: self.read.clone(), apart: self.apart }));
+        }
+    }
+}
+
+impl Session {
+    /// Puts this around all models of a session, and adds the plugin. `service` names the service of a model, or nothing if it runs on
+    /// this computer. Do this last. A reviewer in [`Config::reviewer`] can't be reached from here: give it a model that went through
+    /// [`Session::reviewer`].
+    pub fn guards(&self, mut c: Config, service: impl Fn(&dyn Model) -> Option<String>) -> Config {
+        let around = |m: Arc<dyn Model>| {
+            let service = service(m.as_ref());
+            self.model(m, service.as_deref())
+        };
+        let main = service(c.model.as_ref());
+        c.model = self.main_model(c.model, main.as_deref());
+        c.page_reader = c.page_reader.map(around);
+        c.judge = c.judge.map(around);
+        c.summaries = c.summaries.map(|s| Summaries { model: around(s.model), ..s });
+        c.review = c.review.map(|r| if let Review::By(m) = r {
+            let service = service(m.as_ref());
+            Review::By(self.reviewer(m, service.as_deref()))
+        } else {
+            r
+        });
+        c.models = c.models.into_iter().map(|(name, m)| (name, around(m))).collect();
+        c.plugins.push(Arc::new(self.clone()));
+        c
+    }
+
+    /// The model that talks to the user, with its service, or without one if it runs on this computer.
+    pub fn main_model(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Main, session: self.clone() })
+    }
+
+    /// Any other model of the session.
+    pub fn model(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Other, session: self.clone() })
+    }
+
+    /// One that judges calls. It sees a call before that runs, so the folders of each call count for it, also of one that does not run.
+    pub fn reviewer(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Reviewer, session: self.clone() })
+    }
+
+    /// Whether a request could go to this service now. For what chooses between models.
+    pub fn may_see(&self, service: &str) -> bool {
+        self.against(service).is_ok_and(|all| all.is_empty())
+    }
+
+    fn now(&self) -> std::sync::MutexGuard<'_, Now> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What keeps a request from going to this service.
+    fn against(&self, service: &str) -> io::Result<Vec<PathBuf>> {
+        if self.learned {
+            self.learn()?;
+        }
+        let all = self.now().read.clone();
+        self.clearance.not_cleared(service, &all)
+    }
+
+    /// Counts all that any session read as read by this one. It stays in the conversation, also if that goes on without memories.
+    fn learn(&self) -> io::Result<()> {
+        let all = self.clearance.read()?;
+        let mut now = self.now();
+        if !all.is_subset(&now.read) {
+            now.read.extend(all);
+            now.save();
+        }
+        Ok(())
+    }
+
+    /// Notes that the session had to do with these folders. Saved first, so that no cut can lose it.
+    fn note(&self, folders: &[PathBuf]) -> io::Result<()> {
+        self.clearance.note(folders)?;
+        let mut now = self.now();
+        now.read.extend(folders.iter().cloned());
+        now.save();
+        Ok(())
+    }
+
+    /// The folders that this call has to do with, apart from those that the session already had.
+    fn folders(&self, look: &Look, settings: &Settings) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = match look.access {
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().map(|p| folder_of(p)).collect(),
+            Access::Shell(c) => named(c, look.project),
+            _ => vec![],
+        };
+        let (known, id) = {
+            let now = self.now();
+            (now.read.clone(), now.id.clone())
+        };
+        // What the harness keeps is from all conversations, apart from the outputs and drafts of this one.
+        let others: Vec<_> = found.iter().filter(|f| !self.learned && self.clearance.is_own(f) && !f.iter().any(|n| n == id.as_str())).cloned().collect();
+        // A worktree holds what the project holds.
+        found.retain(|f| {
+            !f.starts_with(look.project) && !settings.in_project(f) && !known.iter().any(|k| f.starts_with(k)) && !self.clearance.is_own(f)
+        });
+        if !others.is_empty() {
+            let all = self.clearance.read().map_or(others, |all| all.into_iter().collect());
+            found.extend(all.into_iter().filter(|f| !known.iter().any(|k| f.starts_with(k))));
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// Why the user has to be asked about this call.
+    fn asks(&self, look: &Look, settings: &Settings) -> Option<String> {
+        let folders = self.folders(look, settings);
+        let service = {
+            let mut now = self.now();
+            now.called.extend(folders.iter().cloned());
+            now.service.clone()
+        };
+        let mut why = vec![];
+        let list = |all: &[PathBuf]| all.iter().map(|p| display(p)).collect::<Vec<_>>().join("\n");
+        if let Some(service) = service {
+            // Without the list, nothing is cleared.
+            let new = self.clearance.not_cleared(&service, &folders.iter().cloned().collect()).unwrap_or(folders.clone());
+            if !new.is_empty() {
+                why.push(format!("May {service} see what is in here, now and later?\n{}", list(&new)));
+                let mut now = self.now();
+                let call = call_text(look);
+                now.asked.retain(|(c, _)| *c != call);
+                now.asked.push((call, new));
+            }
+        }
+        if look.leaves {
+            if self.learned && self.learn().is_err() {
+                why.push("This can send something to another computer, and it can't be told what the conversation knows.".into());
+            }
+            let mut all = self.now().read.clone();
+            all.extend(folders);
+            let private = self.clearance.private(&all).unwrap_or(all.into_iter().collect());
+            if !private.is_empty() {
+                why.push(format!("This can send something to another computer, and the conversation knows what is in:\n{}", list(&private)));
+            }
+        }
+        (!why.is_empty()).then(|| why.join("\n\n"))
+    }
+}
+
+fn call_text(look: &Look) -> String {
+    format!("{:?} {} {}", look.agent.name, look.tool, look.input)
+}
+
+fn folder_of(path: &Path) -> PathBuf {
+    if path.is_dir() { path.into() } else { path.parent().unwrap_or(path).into() }
+}
+
+/// Programs whose options look like the drives of Git Bash, such as `/c`.
+const WITH_SLASHES: &[&str] = &[
+    "cmd", "dir", "findstr", "xcopy", "robocopy", "icacls", "attrib", "sort", "where", "reg", "sc", "net", "tasklist", "taskkill", "schtasks",
+    "shutdown", "ipconfig",
+];
+
+/// What in a word of a command could be a path. An option can have one right behind it, such as `-Path:C:/a` or `-d@/a`.
+fn paths_in(word: &str) -> Vec<String> {
+    let plain = word.replace('\\', "/");
+    let plain = plain.strip_prefix("file://").unwrap_or(&plain).trim_start_matches('@');
+    let is_drive = |t: &str| t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && t.get(1..3) == Some(":/");
+    if plain.get(1..).is_some_and(is_drive) && plain.starts_with('/') {
+        return vec![plain[1..].into()];
+    }
+    if !plain.starts_with('-') {
+        return vec![plain.into()];
+    }
+    let drive = (1..plain.len()).find(|i| plain.get(*i..).is_some_and(is_drive));
+    let after = |c| plain.find(c).map(|i| i + 1);
+    let starts: BTreeSet<_> = [after(':'), after('@'), plain.find('/'), plain.find(".."), plain.find('~'), drive].into_iter().flatten().collect();
+    starts.into_iter().map(|i| plain[i..].to_string()).filter(|t| !t.is_empty()).collect()
+}
+
+/// The folders that a command names. Only a guess, since a program can read what does not stand there.
+fn named(command: &str, project: &Path) -> Vec<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
+    let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
+    let has_slashes = words().any(is_slash);
+    let mut found = vec![];
+    for plain in words().flat_map(paths_in) {
+        let b = plain.as_bytes();
+        // Git Bash writes a drive as /c/.
+        let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
+        if drive && b.len() == 2 && has_slashes {
+            continue;
+        }
+        let path = if cfg!(windows) && drive {
+            PathBuf::from(format!("{}:/{}", b[1] as char, plain.get(3..).unwrap_or("")))
+        } else if cfg!(windows) && b.len() > 1 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+            // Without a slash, it goes on from where that drive is, which is mostly its root.
+            PathBuf::from(format!("{}:/{}", b[0] as char, plain[2..].trim_start_matches('/')))
+        } else if let Some(rest) = plain.strip_prefix('~') {
+            home.join(rest.trim_start_matches('/'))
+        } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
+            // Most variables with paths lead there.
+            home.clone()
+        } else if plain.contains("..") || plain.starts_with('/') {
+            project.join(&plain)
+        } else {
+            continue;
+        };
+        // What is not there yet can't be read, but the folder that it will be in can.
+        let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+        let folder = folder_of(&real);
+        // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
+        let is_meant = there == path || plain.contains(['*', '?', '[']);
+        if folder.parent().is_some() || is_meant {
+            found.push(folder);
+        }
+    }
+    found
+}
+
+impl Plugin for Session {
+    fn name(&self) -> &str {
+        "clearance"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.guard(self.clearance.folder());
+        let state = to.state();
+        // What can't be read may have known everything.
+        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false }));
+        let apart = saved.as_ref().is_none_or(|s| s.apart);
+        let mut before: Vec<PathBuf> = saved.into_iter().flat_map(|s| s.read).collect();
+        before.push(to.settings().project().canonicalize()?);
+        {
+            let mut now = self.now();
+            (now.state, now.apart, now.id) = (Some(state), apart && !self.learned, to.session().into());
+        }
+        // What it once knew is still in its messages.
+        if self.learned || !apart {
+            self.learn()?;
+        }
+        self.note(&before)?;
+        let (session, settings) = (self.clone(), to.settings().clone());
+        to.asks(move |look| session.asks(look, &settings));
+        to.hooks(Notes { session: self.clone(), settings: to.settings().clone() });
+        Ok(())
+    }
+}
+
+struct Notes {
+    session: Session,
+    settings: Arc<Settings>,
+}
+
+impl Hooks for Notes {
+    fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        let done = || -> io::Result<()> {
+            let folders = self.session.folders(call, &self.settings);
+            let (service, asked) = {
+                let mut now = self.session.now();
+                let text = call_text(call);
+                let at = now.asked.iter().position(|(c, _)| *c == text);
+                (now.service.clone(), at.map(|i| now.asked.remove(i).1).unwrap_or_default())
+            };
+            if let Some(service) = service {
+                // The call runs, so the user said yes to these.
+                asked.iter().try_for_each(|f| self.session.clearance.allow(&service, f))?;
+                let new = self.session.clearance.not_cleared(&service, &folders.iter().cloned().collect())?;
+                if let Some(f) = new.first() {
+                    return Err(io::Error::other(format!("{service} may not see what is in {}", display(f))));
+                }
+            }
+            if folders.is_empty() { Ok(()) } else { self.session.note(&folders) }
+        };
+        let done = done().map_err(|e| format!("{e}."));
+        Box::pin(async { done })
+    }
+
+    /// Else something would be read that nobody noted.
+    fn required(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Is {
+    Main,
+    Reviewer,
+    Other,
+}
+
+struct Through {
+    model: Arc<dyn Model>,
+    service: Option<String>,
+    is: Is,
+    session: Session,
+}
+
+impl Model for Through {
+    fn name(&self) -> &str {
+        self.model.name()
+    }
+
+    fn behind(&self) -> String {
+        self.model.behind()
+    }
+
+    fn window(&self) -> Option<u64> {
+        self.model.window()
+    }
+
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        if self.is == Is::Main {
+            self.session.now().service = self.service.clone();
+        }
+        let Some(service) = &self.service else { return self.model.reply(r, heard) };
+        let called = || {
+            let called = self.session.now().called.clone();
+            self.session.clearance.not_cleared(service, &called)
+        };
+        let against = self.session.against(service).and_then(|all| if all.is_empty() && self.is == Is::Reviewer { called() } else { Ok(all) });
+        let why = match against {
+            Ok(all) if all.is_empty() => return self.model.reply(r, heard),
+            Ok(all) => {
+                let all: Vec<_> = all.iter().map(|p| display(p)).collect();
+                format!("this conversation has to do with what is in {}, and you have not cleared that for {service}", all.join(" and "))
+            }
+            Err(e) => format!("the list of cleared folders can't be read: {e}"),
+        };
+        Box::pin(async move { Err(ModelError::new(ErrorKind::Rejected, format!("Nothing was sent, since {why}."))) })
+    }
+}

@@ -349,14 +349,15 @@ fn draw_picking(f: &mut Frame, area: Rect, p: &mut Picking) {
         1 => "A question".into(),
         n => format!("Question {} of {n}", p.at + 1),
     };
-    let keys = if p.choice().multi_select { "Space: mark   Enter: done   Esc: stop" } else { "Enter: choose   Esc: stop" };
+    let esc = if p.may_skip() { "skip" } else { "stop" };
+    let keys = if p.choice().multi_select { "Space: mark   Enter: done   Esc: " } else { "Enter: choose   Esc: " };
     let (rows, at) = picking(p, area.width as usize - 4);
     let height = (area.height as usize).saturating_sub(3).max(1);
     let skip = (at + 3).saturating_sub(height).min(rows.len().saturating_sub(height));
     (p.page, p.up) = (height, p.up.min(skip));
     let skip = skip - p.up;
     let more = if skip > 0 { format!("   PgUp: {skip} rows above") } else { String::new() };
-    let inside = panel(f, area, &title, &format!("{keys}{more}"));
+    let inside = panel(f, area, &title, &format!("{keys}{esc}{more}"));
     f.render_widget(Paragraph::new(rows.into_iter().skip(skip).take(height).collect::<Vec<_>>()), inside);
     let own = Rect { y: inside.bottom().saturating_sub(1), height: 1, ..inside };
     if p.on == p.choice().options.len() {
