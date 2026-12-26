@@ -125,6 +125,7 @@ mod tests {
         only("python build.py", &["python other.py", "python build.py more", "python"]);
         only("ls *.txt [ab]", &["ls a.txt a", "ls x.txt [ab]", "ls *.txt a"]);
         only("cargo run", &["cargo run --release"]);
+        only("git switch -c wip", &["git switch -C wip"]);
         only("git status", &["git push", "git status && rm a", "git statusx"]);
         // Options that run a program or write any file.
         only("go test ./...", &["go test -exec C:/x/any.exe ./...", "go test"]);

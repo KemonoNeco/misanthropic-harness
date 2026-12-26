@@ -301,6 +301,19 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
     assert!(all.last().unwrap().error && p.asked().len() == 1);
 }
 
+/// What its tools say about themselves is before the agent from the start, and could want something too.
+#[tokio::test]
+async fn a_question_tells_that_there_is_a_connector() {
+    for with in [false, true] {
+        let p = Place::new();
+        let mut crm = Server::command("crm", &example("mcp_server"), ["normal"]);
+        crm.deferred = Some(false);
+        p.run(false, &[("Bash", json!({"command": "echo a"}))], |c| c.mcp = if with { vec![crm] } else { vec![] }).await;
+        let asked = p.user.asked.lock().unwrap();
+        assert!(asked.len() == 1 && asked[0].heard_others == with, "{asked:?}");
+    }
+}
+
 #[tokio::test]
 async fn text_from_a_connector_is_refused_and_not_asked_about_also_after_a_summary_and_a_restart() {
     let p = Place::new();

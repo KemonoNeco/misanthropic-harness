@@ -82,16 +82,22 @@ fn of_file(journal: &[Change], file: &str, seen: &mut HashSet<String>) -> Came {
     came
 }
 
-/// The learned skills that a proof showed to be better, or that were used since their last change without a correction.
+/// The learned skills that a proof showed to be better, or that were used since their last change without a correction. Not one that the user
+/// changed by hand since, as that is no longer the text that was used.
 pub fn proven_skills(learned: &Learned) -> Vec<Source> {
     let (journal, uses) = (learned.journal(), skills::uses_of(learned));
     let one = |name: String| {
         let file = skills::file(&name);
-        let all = learned.read(&file).filter(|t| uses.get(&name).is_some_and(|u| u.held_up(t)))?.replace("\r\n", "\n");
+        let last = journal.iter().rev().find(|c| c.file == file);
+        let text = learned.read(&file);
+        if last.is_some_and(|c| c.after != text) {
+            return None;
+        }
+        let all = text.filter(|t| uses.get(&name).is_some_and(|u| u.held_up(t)))?.replace("\r\n", "\n");
         let (head, text) = all.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).unwrap_or(("", &all));
         let about = head.lines().find_map(|l| l.strip_prefix("description:")).unwrap_or_default().trim().to_string();
         let came = of_file(&journal, &file, &mut HashSet::new());
-        let since = journal.iter().rev().find(|c| c.file == file).map_or(0, |c| c.at);
+        let since = last.map_or(0, |c| c.at);
         Some(Source { name, about, text: text.trim().into(), afterwards: came.afterwards, sessions: came.known(), since })
     };
     skills::names(learned).into_iter().filter_map(one).collect()
@@ -243,6 +249,21 @@ mod tests {
         used("mails", true);
         assert!(proven_skills(&l).is_empty());
         crate::proven(&l, "mails").unwrap();
+        assert_eq!(proven_skills(&l).len(), 1);
+
+        // What was counted for a text that failed its proof says nothing about the one that comes back.
+        let file = l.path(&skills::file("letters"));
+        set(vec![("letters", text("letters"))], &why(By::Talk, "d", ""));
+        let old = std::fs::read(&file).ok();
+        set(vec![("letters", text("long letters"))], &why(By::Talk, "e", ""));
+        used("letters", false);
+        let new = std::fs::read(&file).ok();
+        crate::proof_failed(&l, &[crate::Tried { file: file.clone(), old, new }]).unwrap();
+        assert!(l.read(&skills::file("letters")) == text("letters") && proven_skills(&l).len() == 1);
+        used("letters", false);
+        assert_eq!(proven_skills(&l).len(), 2);
+        // Nor does it for what the user made of it by hand.
+        std::fs::write(&file, text("my letters").unwrap()).unwrap();
         assert_eq!(proven_skills(&l).len(), 1);
     }
 }

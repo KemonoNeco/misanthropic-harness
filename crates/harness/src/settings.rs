@@ -241,7 +241,11 @@ const SENSITIVE_ENDS: &[&[&str]] = &[
 ];
 
 fn glob(text: &str, slashes: bool) -> Result<GlobMatcher, String> {
-    let g = GlobBuilder::new(text).literal_separator(slashes).case_insensitive(cfg!(windows)).build();
+    cased(text, slashes, cfg!(windows))
+}
+
+fn cased(text: &str, slashes: bool, any_case: bool) -> Result<GlobMatcher, String> {
+    let g = GlobBuilder::new(text).literal_separator(slashes).case_insensitive(any_case).build();
     Ok(g.map_err(|e| format!("rule pattern {text:?}: {e}"))?.compile_matcher())
 }
 
@@ -641,8 +645,10 @@ impl Settings {
                 let host = p.strip_prefix("domain:").or((name == "WebFetch").then_some(p)).map(str::to_lowercase);
                 let p = host.as_deref().unwrap_or(p);
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
+                // `-c` and `-C` can be two options of a program, so what allows a command has its letters as they are.
+                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
                 for g in [Some(p), alone].into_iter().flatten() {
-                    set.add(glob(&fold(g), false)?.glob().clone());
+                    set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
                 }
             }
         }
@@ -1240,7 +1246,7 @@ fn matches_all(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => !ps.real.is_empty() && ps.real.iter().all(|x| p.is_match(fold(&display(x)))),
-        Subject::Command(c) => is_simple(c) && p.is_match(fold(c.trim())),
+        Subject::Command(c) => is_simple(c) && p.is_match(c.trim()),
         Subject::Host(h) => p.is_match(fold(h)),
         Subject::Nothing => false,
     }

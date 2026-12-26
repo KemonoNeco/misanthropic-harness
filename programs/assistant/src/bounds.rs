@@ -88,7 +88,7 @@ impl Entry {
             keys.push((name, k.clone()));
             Ok::<_, String>(k)
         });
-        let model = choices.model(None, given.transpose()?.as_deref())?;
+        let model = choices.model(None, given.transpose()?.as_deref()).map_err(|e| format!("A model in {FILE}: {e}"))?;
         Ok(Judge { model, url: choices.url, service })
     }
 }

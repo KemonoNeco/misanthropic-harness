@@ -492,7 +492,10 @@ fn start() -> Result<(), Failure> {
     };
     // Before those of the others are gone, since it can be the same one.
     let model = choices.model(None, key.as_deref())?;
-    cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).for_each(|name| std::env::remove_var(name));
+    // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
+    let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
+    let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
+    others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let train = runtime.block_on(Train::open(&home, &choices, key.as_deref()))?;
     if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {

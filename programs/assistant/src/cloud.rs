@@ -107,7 +107,7 @@ impl Cloud {
         // Rounded up, so that nothing costs more than it was thought to.
         let [input, cached, output] = all.map(|d| (d * 1e6).ceil() as u64);
         let given = file.key_env.clone().map(|name| key(&name).map(|k| (name, k))).transpose()?;
-        let model = file.choices().model(None, given.as_ref().map(|(_, k)| k.as_str()))?;
+        let model = file.choices().model(None, given.as_ref().map(|(_, k)| k.as_str())).map_err(|e| format!("The model in {FILE}: {e}"))?;
         let limit = Money::dollars(file.dollars_a_month);
         Ok(Some(Cloud { service, key: given, model, price: Price { input, cached, output }, limit, window: file.window, max_output: file.max_output }))
     }

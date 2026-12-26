@@ -545,6 +545,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             }
         }
     }
+    let has_connectors = !from_servers.is_empty();
     let by_others: Vec<_> = from_servers.iter().chain([&skills]).map(texts).collect();
     common.push(skills.clone());
     common.extend(from_servers);
@@ -734,6 +735,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         guard.may_shape_itself();
     }
     by_others.iter().for_each(|t| guard.saw(t));
+    if has_connectors {
+        shared.has_connectors();
+    }
     let is_there = |n: &&String| tools.iter().any(|t| n.eq_ignore_ascii_case(&t.spec().name)) || n.starts_with("mcp__");
     let may_lack = |n: &&String| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n));
     for (who, names) in &wanted {

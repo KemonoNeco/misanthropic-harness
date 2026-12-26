@@ -3,7 +3,7 @@
 //!
 //! What counts is only a yes to a question that is there because no rule says anything about the call. What always asks is never
 //! counted, and would still ask with a rule. Neither is a yes in a conversation that had text by others before it, since the
-//! call could be what that text wanted.
+//! call could be what that text wanted. With a connector, that is so from the start.
 //!
 //! A rule for a command holds in the project that the user agreed to it in, since the same command runs other files elsewhere.
 //!

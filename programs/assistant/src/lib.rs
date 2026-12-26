@@ -462,6 +462,10 @@ impl Assistant {
                 (Some(name), Some(key)) => options.hide_key(name, key),
                 _ => options,
             };
+            let options = match p.cloud.get().and_then(|c| c.key.as_ref()) {
+                Some((name, key)) => options.hide_key(name, key),
+                None => options,
+            };
             let options = match &self.reviewers {
                 Some(r) => r.options(options, p.clearance.as_ref(), session.as_ref()).map_err(|e| e.to_string())?,
                 None => options,

@@ -405,6 +405,60 @@ async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_co
     assert!(here.0.lock().unwrap().pop().unwrap().contains("no subagent_type"));
 }
 
+/// Keeps each question, without who asks, and says no.
+#[derive(Default)]
+struct Hears(Mutex<Vec<String>>);
+
+impl Approver for Hears {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.0.lock().unwrap().push(format!("{} {} {:?} {:?}", q.tool, q.input, q.effects, q.why));
+        Box::pin(async { Answer::No })
+    }
+}
+
+/// H8. The same calls lead to the same questions and refusals, whether the model here makes them or the one elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_model_elsewhere_may_do_no_more_than_the_one_here() {
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(project.path().join(".env"), "KEY=1").unwrap();
+    let set = json!({"model": "f", "url": "https://far.example/v1", "window": 100000, "dollars": {"input": 3, "output": 15}, "dollars_a_month": 50});
+    std::fs::write(home.path().join("cloud.json"), set.to_string()).unwrap();
+    let work = || {
+        let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+        let write = calls(&[("Write", json!({"file_path": home.path().join("agents/assistant/agent.toml"), "content": "a"}))]);
+        let read = calls(&[("Read", json!({"file_path": project.path().join(".env")}))]);
+        // The last call comes first.
+        Mutex::new(vec![read, write, run("cat .env"), run("git push --force"), run("rm -rf gone"), run("echo a")])
+    };
+    let open = |here: Arc<Calls>, far: Arc<Calls>| {
+        let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap().unwrap();
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
+        Assistant::open(home.path(), c, None, here, Some(project.path()), Reviews::default()).unwrap().with_cloud(cloud.with(far))
+    };
+    let idle = || Arc::new(Calls(Mutex::default(), Mutex::default()));
+    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    for f in open(idle(), idle()).cloud_waits(None).unwrap().unwrap().1 {
+        clearance.allow("far.example", &f).unwrap();
+    }
+    let mut both = vec![];
+    for elsewhere in [false, true] {
+        let does = Arc::new(Calls(work(), Mutex::default()));
+        let send = calls(&[("Agent", json!({"description": "a task", "prompt": "go", "subagent_type": "cloud"}))]);
+        let sends = Arc::new(Calls(Mutex::new(vec![send]), Mutex::default()));
+        let a = if elsewhere { open(sends, does.clone()) } else { open(does.clone(), idle()) };
+        let user = Arc::new(Hears::default());
+        let mut c = a.conversation(None).unwrap();
+        c.approver = user.clone();
+        session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+        // What it got back for each call: that it ran, was declined or refused.
+        let got: Vec<_> = does.1.lock().unwrap().iter().skip(1).map(|r| (r.contains("error: true"), r.contains("declined"))).collect();
+        let asked = user.0.lock().unwrap().clone();
+        both.push((asked, got));
+    }
+    assert!(both[0].0.len() >= 4 && both[0].1.len() == 6 && both[0].1.iter().all(|(error, _)| *error), "{both:#?}");
+    assert_eq!(both[0], both[1]);
+}
+
 #[test]
 fn an_agent_of_the_user_with_that_name_stays_as_it_is() {
     let home = tempfile::tempdir().unwrap();

@@ -45,7 +45,8 @@ pub struct Question {
     pub paths: Vec<PathBuf>,
     /// The call in plain words, if its arguments are hard to read.
     pub says: Option<String>,
-    /// The session had text from the web, a connector or another place outside before. The call can be what that wanted.
+    /// The session had text from the web, a connector or another place outside before, also only what the tools of a connector say
+    /// about themselves. The call can be what that wanted.
     pub heard_others: bool,
 }
 
@@ -242,6 +243,8 @@ struct Book {
     foreign: Foreign,
     /// Whether there was any such text, however short.
     heard_others: bool,
+    /// Whether text of a connector stands before the agent from the start, such as what its tools say about themselves.
+    has_connectors: bool,
     /// What the user and the main agent said and did.
     talk: Talk,
     /// It is that of another session, and nothing is added.
@@ -355,6 +358,11 @@ impl Shared {
                 book.seen_hosts.insert(host);
             }
         }
+    }
+
+    /// Call this if there are tools of a connector.
+    pub(crate) fn has_connectors(&self) {
+        self.book().has_connectors = true;
     }
 
     /// Call this with what a tool gave whose output is the words of others.
@@ -1553,7 +1561,7 @@ impl Guard {
             why,
             paths: plan.access.paths().to_vec(),
             says: plan.says.clone(),
-            heard_others: self.shared.heard_others(),
+            heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {

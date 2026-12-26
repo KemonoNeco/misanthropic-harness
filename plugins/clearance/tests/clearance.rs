@@ -180,8 +180,15 @@ async fn after_reading_there_no_other_model_elsewhere_gets_anything() {
     c.judge = Some(judge.clone());
     let asks = Arc::new(Mutex::new(None));
     c.plugins.push(Arc::new(TakesJudge(asks.clone())));
-    let mut agent = w.start(c, false).await;
+    let c = w.clearance.session(false).guards(c, service);
+    let pages = c.page_reader.clone().unwrap();
+    let mut agent = session::start(c).await.unwrap();
+    let messages = [Message::User("a page".into())];
+    let request = || Request { system: "", tools: &[], messages: &messages, max_output: None };
+    assert!(pages.reply(request(), &mut |_| {}).await.is_ok() && reader.sent().contains("a page"), "nothing was read yet");
+    reader.sent.lock().unwrap().clear();
     say(&mut agent, "go").await.unwrap();
+    assert!(pages.reply(request(), &mut |_| {}).await.is_err());
     let takes: Arc<dyn Model> = asks.lock().unwrap().clone().unwrap();
     let messages = [Message::User(SECRET.into())];
     let request = Request { system: "", tools: &[], messages: &messages, max_output: None };

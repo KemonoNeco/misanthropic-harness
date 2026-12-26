@@ -96,10 +96,18 @@ const FAILED: &str = "A proof did not show that the change helps.";
 /// Puts those of the files back that belong to what the agent learned, since a proof did not show that the change helps. The journal notes
 /// that it was tried, so that the old text does not pass for one by the user.
 pub fn proof_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
-    learned.put_back(texts(learned, files), &why(FAILED.into()))
+    noted(learned, || learned.put_back(texts(learned, files), &why(FAILED.into())))
 }
 
 /// Notes the same in the journal for files that were put back without it. Changes no file, and says nothing twice.
 pub fn proof_had_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
-    learned.was_put_back(texts(learned, files), &why(FAILED.into()))
+    noted(learned, || learned.was_put_back(texts(learned, files), &why(FAILED.into())))
+}
+
+/// The skills that this puts back have to show anew that they work, since what was counted since then belongs to the other text.
+fn noted(learned: &Learned, back: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let last = learned.journal().last().map_or(0, |c| c.id);
+    back()?;
+    learned.journal().iter().filter(|c| c.id > last).filter_map(|c| skills::of_file(&c.file)).for_each(|n| skills::is_other_now(learned, n));
+    Ok(())
 }
