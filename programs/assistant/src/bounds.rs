@@ -100,7 +100,7 @@ impl Judge {
 
     /// Behind the clearance, since the conversation can know more than its project.
     fn model(&self, session: Option<&Session>) -> Arc<dyn Model> {
-        session.map_or_else(|| self.model.clone(), |s| s.model(self.model.clone(), self.service.as_deref()))
+        session.map_or_else(|| self.model.clone(), |s| s.reviewer(self.model.clone(), self.service.as_deref()))
     }
 
     fn reviewer(&self, session: Option<&Session>) -> Arc<dyn Reviewer> {

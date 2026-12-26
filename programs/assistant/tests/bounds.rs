@@ -135,6 +135,25 @@ async fn reviewers_from_the_settings_judge_in_the_shadow_and_one_elsewhere_only_
     assert_eq!(say(&talk("rm -rf gone")).await.0, 1);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_reviewer_elsewhere_gets_no_call_for_a_folder_that_was_not_cleared() {
+    let (home, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::write(private.path().join("tool.py"), "print(1)").unwrap();
+    let file = json!({"first": {"model": "far", "url": "https://judge.example/v1", "allowed": true}});
+    std::fs::write(home.path().join("reviewers.json"), file.to_string()).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    clearance.allow("judge.example", &home.path().join("workspace")).unwrap();
+    let far = Script::new("far", vec![], ALLOW);
+    let tool = format!("cat {}", misan_harness::settings::display(&private.path().canonicalize().unwrap().join("tool.py")));
+    for (command, asked, judged) in [("echo a", 0, 1), (tool.as_str(), 1, 1)] {
+        let far = far.clone();
+        let r = Reviewers::read(home.path(), |_| panic!()).unwrap().unwrap().with(|_| far.clone());
+        let a = open(home.path(), Choices::default(), Script::new("main", vec![bash(command)], "done")).with_reviewers(r);
+        assert_eq!((say(&a).await.0, far.asked()), (asked, judged), "{command}");
+    }
+}
+
 #[test]
 fn a_reviewer_elsewhere_needs_a_yes_in_the_settings() {
     let home = tempfile::tempdir().unwrap();
