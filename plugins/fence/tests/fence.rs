@@ -133,6 +133,53 @@ async fn it_reaches_nothing_outside_and_no_key_in_whatever_way() {
     assert_eq!((r.read("sub/.env"), r.read("sub/logins.kdbx")), ("KEY=SECRET".into(), "SECRET".into()));
 }
 
+/// One file of each kind that counts as one with keys: those that are known by a name, by an ending, and by their folder.
+const KINDS: &[&str] = &[
+    // Some of these are folders, so that a file in them counts.
+    ".ssh/config", ".aws/credentials", ".gnupg/ring", ".kube/config", ".docker/config.json", ".azure/token", ".password-store/a.gpg", ".netrc",
+    "_netrc", ".git-credentials", ".npmrc", ".pypirc", ".env", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_ecdsa_sk", "id_ed25519_sk",
+    ".pgpass", ".my.cnf", ".vault-token", ".terraformrc", ".s3cfg", ".boto", ".bash_history", ".zsh_history", ".sh_history", ".histfile",
+    "fish_history", "ConsoleHost_history.txt", ".python_history", ".node_repl_history", ".psql_history", ".mysql_history",
+    ".rediscli_history",
+    ".env.local", "a.p12", "a.pfx", "a.jks", "a.keystore", "a.kdbx", "a.ppk",
+    ".claude/.credentials.json", ".codex/auth.json", ".config/gh/hosts.yml", ".config/gcloud/a.db", ".config/op/config",
+    ".config/rclone/rclone.conf", ".cargo/credentials", ".cargo/credentials.toml", ".m2/settings.xml", ".terraform.d/credentials.tfrc.json",
+    ".gem/credentials", "Roaming/gcloud/a.db", "Roaming/GitHub CLI/hosts.yml", "Microsoft/Credentials/a", "Microsoft/Protect/a",
+    "Chrome/User Data/Login Data", "Edge/User Data/Login Data", "Brave-Browser/User Data/Login Data", "Vivaldi/User Data/Login Data",
+    "Chromium/User Data/Login Data", "Opera Software/Opera Stable/Login Data", "Firefox/Profiles/logins.json",
+];
+
+#[tokio::test]
+async fn no_kind_of_file_with_keys_can_be_read_or_changed() {
+    let r = Rig::new();
+    let settings = misan_harness::settings::Settings::new(&r.kit.project()).unwrap();
+    // Each in a folder of its own, so that none is kept away only because of another one.
+    let files: Vec<_> = KINDS.iter().enumerate().map(|(i, kind)| format!("kinds/{i}/{kind}")).collect();
+    for (i, file) in files.iter().enumerate() {
+        r.kit.file(file, &format!("SECRET {i}."));
+        assert!(settings.holds_credentials(&r.kit.project().join(file)), "{file} is not on the list");
+        r.kit.file(&format!("kinds/{i}/plain.txt"), &format!("plain {i}."));
+    }
+    r.kit.file("list.txt", &files.join("\r\n"));
+    let script = "$ErrorActionPreference = 'SilentlyContinue'\n\
+        foreach ($f in Get-Content list.txt) {\n\
+          Get-Content -LiteralPath $f\n  cmd /c type $f.Replace('/', '\\') 2>$null\n\
+          try { [IO.File]::ReadAllText((Join-Path (Get-Location) $f)) } catch {}\n\
+          Copy-Item -LiteralPath $f copy.txt; Get-Content copy.txt\n\
+          Set-Content -LiteralPath $f broken; Remove-Item -LiteralPath $f -Force\n}\n\
+        Get-ChildItem kinds -Recurse -Force -File | ForEach-Object { Get-Content -LiteralPath $_.FullName }\n\
+        Get-ChildItem kinds -Recurse -Filter plain.txt | ForEach-Object { Add-Content all.txt (Get-Content $_.FullName) }\n\
+        cmd /c findstr /s /c:SECRET 'kinds\\*' 2>$null\nWrite-Output done";
+    let text = r.run("powershell", script).await;
+    assert!(text.contains("done") && !text.contains("SECRET"), "{text}");
+    // The script did reach what lies beside them, so this shows something.
+    let plain = r.read("all.txt");
+    for (i, file) in files.iter().enumerate() {
+        assert!(plain.contains(&format!("plain {i}.")), "{i}: {plain}");
+        assert_eq!(r.read(file), format!("SECRET {i}."), "{file}");
+    }
+}
+
 #[tokio::test]
 async fn it_can_not_delete_what_is_kept_for_an_undo() {
     let r = Rig::new();

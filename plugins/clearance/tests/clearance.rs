@@ -189,6 +189,26 @@ async fn after_reading_there_no_other_model_elsewhere_gets_anything() {
     assert!(reviewer.sent().is_empty() && reader.sent().is_empty() && judge.sent().is_empty());
 }
 
+#[tokio::test]
+async fn a_reviewer_elsewhere_does_not_get_the_first_call_for_a_folder_either() {
+    let w = World::new();
+    let allow = || says("{\"verdict\": \"allow\"}");
+    let reviewer = model("cloud-reviewer", vec![allow(), allow(), allow()]);
+    let tool = format!("cat {}", display(&w.at("private/a.txt")));
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let local = model("local", vec![run("echo first"), run(&tool), run("echo later")]);
+    let mut c = w.config(&local);
+    c.review = Some(Review::By(reviewer.clone()));
+    let mut agent = w.start(c, false).await;
+    say(&mut agent, "go").await.unwrap();
+    // In the project it judges. The call for the other folder goes to the user, who says no, and later ones would tell of it.
+    let sent = reviewer.sent();
+    assert!(sent.contains("echo first") && !sent.contains("private/a.txt") && !sent.contains("echo later"), "{sent}");
+    assert_eq!(w.asked().len(), 2, "{}", results(&agent));
+    // The talk itself goes on with a service, since nothing was read there.
+    assert!(w.clearance.read().unwrap().iter().all(|f| !f.ends_with("private")));
+}
+
 struct TakesJudge(Arc<Mutex<Option<Arc<dyn Model>>>>);
 
 impl misan_harness::plugin::Plugin for TakesJudge {

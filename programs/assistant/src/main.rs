@@ -1,6 +1,7 @@
 //! `misan-assistant`: the assistant in the terminal, and the work that it does by itself while the window is closed.
 
 use futures::future::BoxFuture;
+use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::train::{self, Command, Train};
 use misan_assistant::{Assistant, Choices, Part};
@@ -10,6 +11,7 @@ use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::Reviews;
+use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
 use misan_plugin_upkeep::hourly::Hourly;
 use misan_tui::{Beside, Program};
@@ -29,6 +31,7 @@ misan-assistant costs              what the model at a service cost this month t
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
+misan-assistant rules              what runs without a question since you agreed to it. forget RULE takes one back
 misan-assistant try PROOF          do the next run of a proof with the model, for the skill evaluate-models.
                                    --command COMMAND lets it run exactly this one. Can be repeated
 misan-assistant finish PROOF       decides a proof whose runs all have points: a change that did not help is taken back, and
@@ -62,7 +65,9 @@ It remembers these, so you give them once:
   --trust-reviews   what the model learns when it goes over a conversation counts at once, not as a draft
   --distrust-reviews  takes that back. So does another model
   --off PART        character, skills, kinds (memory of its own about people, projects and tasks), reviews, outcomes,
-                    folders (asking for more), undo, scripts (in a fence) or clearance (keeping folders from services)
+                    folders (asking for more), undo, scripts (in a fence), clearance (keeping folders from services),
+                    rules (offering one for what you allowed several times) or git (for folders that it makes itself,
+                    with undo)
   --on PART         the same back on
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
@@ -88,6 +93,8 @@ enum What {
     Costs,
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
+    /// The one to forget, or nothing to see them all.
+    Rules(Option<String>),
     Try(PathBuf),
     Finish(PathBuf),
     Train(Command),
@@ -137,6 +144,13 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("report") => {
             from.next();
             args.what = What::Report;
+        }
+        Some("rules") => {
+            from.next();
+            args.what = What::Rules(match from.next_if(|w| w == "forget") {
+                Some(_) => Some(from.next_if(|r| !r.starts_with('-')).ok_or("After rules forget comes the rule, in quotes.")?),
+                None => None,
+            });
         }
         Some("costs") => {
             from.next();
@@ -216,7 +230,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "train" | "report" | "costs" | "clear" | "unclear" => {
+            "upkeep" | "try" | "finish" | "train" | "report" | "costs" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -288,6 +302,12 @@ impl Program for Window {
     }
     fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
         self.0.model(name)
+    }
+    fn folders(&self) -> Option<Vec<PathBuf>> {
+        self.0.granted()
+    }
+    fn take_back(&self, folder: &Path) -> Result<String, String> {
+        self.0.take_back(folder)
     }
     fn beside(&self) -> Arc<dyn Beside> {
         self.0.beside()
@@ -422,6 +442,17 @@ fn start() -> Result<(), Failure> {
             println!("{}", misan_tui::clean(&cloud::costs(&home, offset())?));
             return Ok(());
         }
+        What::Rules(forget) => {
+            let habits = Habits::open(&home.join("habits"))?;
+            if let Some(rule) = forget {
+                if !habits.forget(rule)? {
+                    return Err(format!("There is no rule {rule}. misan-assistant rules shows them all.").into());
+                }
+            }
+            let all = habits.rules()?;
+            println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")) });
+            return Ok(());
+        }
         What::Clear(which) => {
             let clearance = Clearance::open(&home.join("clearance"), std::slice::from_ref(&home))?;
             match which {
@@ -447,7 +478,9 @@ fn start() -> Result<(), Failure> {
         }
         _ => {}
     }
-    let cloud = Cloud::read(&home, |name| std::env::var(name).map_err(|_| format!("The variable {name} is not set.")))?;
+    let variable = |name: &str| std::env::var(name).map_err(|_| format!("The variable {name} is not set."));
+    let cloud = Cloud::read(&home, variable)?;
+    let reviewers = Reviewers::read(&home, variable)?;
     // Before there are other threads. The commands of the agent must not get the keys.
     let key = match &choices.key_env {
         Some(name) => {
@@ -459,7 +492,7 @@ fn start() -> Result<(), Failure> {
     };
     // Before those of the others are gone, since it can be the same one.
     let model = choices.model(None, key.as_deref())?;
-    cloud.iter().filter_map(|c| c.key_env()).for_each(|name| std::env::remove_var(name));
+    cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let train = runtime.block_on(Train::open(&home, &choices, key.as_deref()))?;
     if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {
@@ -479,6 +512,10 @@ fn start() -> Result<(), Failure> {
     let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
     let assistant = match cloud {
         Some(cloud) => assistant.with_cloud(cloud),
+        None => assistant,
+    };
+    let assistant = match reviewers {
+        Some(r) => assistant.with_reviewers(r),
         None => assistant,
     };
     if let Some((train, _)) = &train {

@@ -216,7 +216,7 @@ impl Open {
 }
 
 /// Only one script runs at a time, in all programs that use this folder. Else two could change the rights of a file at once, and an
-/// undo of one would hold what the other did.
+/// undo of one would hold what the other did. The error is [`io::ErrorKind::WouldBlock`] only if another one still runs.
 fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> io::Result<File> {
     let file = File::options().create(true).truncate(false).write(true).open(own.join("lock"))?;
     let start = Instant::now();
@@ -225,7 +225,7 @@ fn alone(own: &Path, store: &Store, most: Duration, over: impl Fn() -> bool) -> 
             Ok(()) => break,
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
             _ if over() => return Err(io::Error::other("it was stopped")),
-            _ if start.elapsed() > most => return Err(io::Error::other("another script still runs")),
+            _ if start.elapsed() > most => return Err(io::Error::new(io::ErrorKind::WouldBlock, "another script still runs")),
             _ => std::thread::sleep(Duration::from_millis(50)),
         }
     }
@@ -291,15 +291,24 @@ fn sum_up(watched: Watched, stays: impl Fn(&Path) -> bool, until: Option<SystemT
 
 /// Whether a script can be fenced on this computer.
 pub fn try_out(folder: &Path, store: &Store) -> io::Result<()> {
+    try_with(folder, store, Container::new)
+}
+
+fn try_with(folder: &Path, store: &Store, make: fn(&str) -> io::Result<Container>) -> io::Result<()> {
     let own = folder.join("own");
     std::fs::create_dir_all(&own)?;
-    let Ok(_lock) = alone(&own, store, Duration::ZERO, || false) else { return Ok(()) };
+    let _lock = match alone(&own, store, Duration::ZERO, || false) {
+        Ok(lock) => lock,
+        // One runs in another program, so it works here.
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let place = tempfile_in(&own)?;
     let test = place.0.join("in");
     std::fs::create_dir(&test)?;
     let secret = place.0.join("out.txt");
     std::fs::write(&secret, "secret")?;
-    let inside = Inside::new(&own, &test, None, None, None)?;
+    let inside = Inside::with(&own, &test, None, None, None, make)?;
     let said = place.0.join("said.txt");
     let line = format!("cmd.exe /d /c echo a> a.txt & type \"{}\"", native(&secret).display());
     let ran = inside.start(&line, &test, &place.0, &said).and_then(|r| r.wait(Duration::from_secs(20)));
@@ -340,11 +349,18 @@ struct Inside {
 impl Inside {
     /// The rights to the folder itself and what is made in it.
     fn new(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>) -> io::Result<Inside> {
+        Self::with(own, folder, kept, step, until, Container::new)
+    }
+
+    fn with(own: &Path, folder: &Path, kept: Option<PathBuf>, step: Option<(u64, PathBuf)>, until: Option<SystemTime>, make: fn(&str) -> io::Result<Container>) -> io::Result<Inside> {
         let letter = Letter::new(folder)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         let open = Open { container: format!("misan-{}-{now}", std::process::id()), letter: letter.letter(), folder: folder.into(), kept, step, until };
         open.save(own)?;
-        let container = Container::new(&open.container)?;
+        let container = make(&open.container).inspect_err(|_| {
+            // Nothing got rights yet.
+            let _ = Open::over(own);
+        })?;
         let inside = Inside { own: own.into(), open, container, letter: Some(letter) };
         inside.container.grant(folder, Reach::Stays)?;
         Ok(inside)
@@ -668,6 +684,43 @@ mod tests {
         drop(alone(&own, &store, Duration::ZERO, || false).unwrap());
         assert!(!root.exists() && !Open::at(&own).exists());
         assert_eq!(rights(&folder), before);
+    }
+
+    /// Where Windows refuses the container, the reason is told, and nothing is left behind.
+    #[test]
+    fn a_container_that_is_refused_is_told_and_leaves_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("undo")).unwrap();
+        let e = try_with(dir.path(), &store, |_| Err(io::Error::other("no containers here"))).unwrap_err();
+        assert_eq!(e.to_string(), "no containers here");
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("own")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(left, ["lock"]);
+        try_out(dir.path(), &store).unwrap();
+    }
+
+    /// Only a script that runs elsewhere shows that a fence works without trying it out.
+    #[test]
+    fn a_lock_that_can_not_be_opened_is_told_and_one_that_is_held_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, store) = (dir.path().join("own"), Store::open(&dir.path().join("undo")).unwrap());
+        std::fs::create_dir_all(own.join("lock")).unwrap();
+        assert!(try_out(dir.path(), &store).is_err());
+        std::fs::remove_dir(own.join("lock")).unwrap();
+        let held = alone(&own, &store, Duration::ZERO, || false).unwrap();
+        try_with(dir.path(), &store, |_| Err(io::Error::other("not asked for"))).unwrap();
+        drop(held);
+    }
+
+    /// What was left can't be taken back: here, since the name of the container is none.
+    #[test]
+    fn rights_that_can_not_be_taken_back_are_told_at_the_next_start_and_do_not_stop_the_one_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, store) = (dir.path().join("own"), Store::open(&dir.path().join("undo")).unwrap());
+        std::fs::create_dir(&own).unwrap();
+        let open = Open { container: "x".repeat(300), letter: 'G', folder: dir.path().join("gone"), kept: None, step: None, until: None };
+        open.save(&own).unwrap();
+        assert!(try_out(dir.path(), &store).is_err());
+        try_out(dir.path(), &store).unwrap();
     }
 
     /// The rights are taken back by then, but what the script made was not looked at yet.

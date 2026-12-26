@@ -15,3 +15,13 @@ async fn drafts_need_no_question_and_other_folders_still_do() {
     assert!(asked[0].says.as_ref().unwrap().contains("marked as final"));
     assert!(dir.path().join("a.txt").exists() && !other.path().join("a.txt").exists() && run.asked.len() == 1);
 }
+
+#[tokio::test]
+#[should_panic(expected = "may hold keys or passwords")]
+async fn a_folder_with_keys_further_down_is_none_for_drafts() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("a/b")).unwrap();
+    std::fs::write(dir.path().join("a/b/.env"), "x").unwrap();
+    let folder = dir.path().to_path_buf();
+    Kit::new(move || Arc::new(Sketches(folder.clone()))).run([], []).await;
+}

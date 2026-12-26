@@ -5,7 +5,7 @@ use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -113,6 +113,8 @@ pub struct Settings {
     guarding: Vec<PathBuf>,
     standing: Vec<PathBuf>,
     folders: Granted,
+    /// Rules that the user agreed to while the session runs. Copies share them.
+    added: Arc<RwLock<Vec<Rule>>>,
     /// Files with keys are refused instead of asked about, apart from these.
     no_keys: Option<Vec<PathBuf>>,
 }
@@ -162,6 +164,16 @@ impl Granted {
     fn holds(&self, path: &Path) -> bool {
         self.folders.read().unwrap_or_else(PoisonError::into_inner).iter().any(|f| path.starts_with(f))
     }
+}
+
+/// What [`Settings::keys_below`] found.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Below {
+    Nothing,
+    /// The first file or folder with keys.
+    Keys(PathBuf),
+    /// Nothing in what was looked at, but that was not all: there is too much, or something can't be read.
+    NotAll,
 }
 
 /// Folders of the system and of programs, by the variables that say where they are.
@@ -310,6 +322,7 @@ impl Settings {
             guarding,
             standing,
             folders: Granted::default(),
+            added: Arc::default(),
             no_keys: None,
         };
         // Where programs with hooks like ours keep them.
@@ -438,6 +451,39 @@ impl Settings {
             return Err(format!("{shown} holds keys or passwords, or is a protected folder."));
         }
         Ok(real)
+    }
+
+    /// Looks for files with keys and passwords in a folder and all folders in it, up to so many entries. It does not follow links,
+    /// since a grant does not reach where they lead.
+    pub fn keys_below(&self, folder: &Path, most: usize) -> Below {
+        let (mut left, mut entries, mut all) = (VecDeque::from([folder.to_path_buf()]), most, true);
+        // The nearest first, since those are what the user would think of.
+        while let Some(folder) = left.pop_front() {
+            let Ok(inside) = std::fs::read_dir(&folder) else {
+                all = false;
+                continue;
+            };
+            for e in inside {
+                if entries == 0 {
+                    return Below::NotAll;
+                }
+                entries -= 1;
+                let Ok(e) = e else {
+                    all = false;
+                    continue;
+                };
+                let path = folder.join(e.file_name());
+                if self.holds_credentials(&path) {
+                    return Below::Keys(path);
+                }
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => left.push_back(path),
+                    Ok(_) => {}
+                    Err(_) => all = false,
+                }
+            }
+        }
+        if all { Below::Nothing } else { Below::NotAll }
     }
 
     /// The variables with keys and passwords that commands don't get.
@@ -678,6 +724,14 @@ impl Settings {
         Ok(self)
     }
 
+    /// The same while a session runs, for all of its agents at once. Only for a rule that the user agreed to in person, never for
+    /// what an agent or a text says. What always asks still does. Name files with their whole path.
+    pub fn allow_now(&self, rule: &str) -> Result<(), String> {
+        let rule = self.rule(rule, false)?;
+        self.added.write().unwrap_or_else(PoisonError::into_inner).push(rule);
+        Ok(())
+    }
+
     pub fn ask(mut self, rule: &str) -> Result<Settings, String> {
         self.ask.push(self.rule(rule, true)?);
         Ok(self)
@@ -711,12 +765,14 @@ impl Settings {
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
         let first = if tool.contains("McpResource") { names } else { &names[..names.len().min(1)] };
-        let allowed = !first.is_empty() && first.iter().all(|n| self.allow.iter().any(|r| named(r, n)));
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        let allow = || self.allow.iter().chain(added.iter());
+        let allowed = !first.is_empty() && first.iter().all(|n| allow().any(|r| named(r, n)));
         if any(&self.deny) {
             Decision::Deny
         } else if any(&self.ask) {
             Decision::Ask
-        } else if allowed || self.allow.iter().any(|r| covers(r, tool) && matches_all(r, on)) {
+        } else if allowed || allow().any(|r| covers(r, tool) && matches_all(r, on)) {
             Decision::Allow
         } else {
             Decision::Unset

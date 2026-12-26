@@ -2,14 +2,16 @@
 //! which is all that was changed after one message, or by one fenced script.
 //!
 //! What a command does that the user allowed is not covered, since it does not say which files it changes. Neither is what lies
-//! elsewhere, such as a database, or what was sent.
+//! elsewhere, such as a database, or what was sent. For folders that the agent makes itself, [`Undo::with_git`] helps with that.
 
+mod made;
 mod state;
 mod store;
 
 pub use store::{Back, Kept, Noted, Step, Store, Watched};
 
 use futures::future::BoxFuture;
+use made::Made;
 use misan_harness::guard::Job;
 use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Then, Told};
 use misan_harness::settings::display;
@@ -18,7 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 const NAME: &str = "PutBack";
 /// The most steps and files that are listed.
@@ -29,13 +31,15 @@ const SHOWN: usize = 20;
 pub struct Undo {
     store: Store,
     apart: bool,
+    /// The places that are the agent's own, if the folders that it makes get Git.
+    git: Option<Vec<PathBuf>>,
 }
 
 impl Undo {
     /// `folder` should be outside all projects, and on the drive where large files are changed the most: elsewhere they have to be
     /// copied as a whole.
     pub fn new(folder: &Path) -> io::Result<Undo> {
-        Store::open(folder).map(|store| Undo { store, apart: false })
+        Store::open(folder).map(|store| Undo { store, apart: false, git: None })
     }
 
     pub fn store(&self) -> &Store {
@@ -45,6 +49,17 @@ impl Undo {
     /// For a session that must not know of others: PutBack only has its own steps. Else each names what the user wrote before it.
     pub fn apart(mut self) -> Undo {
         self.apart = true;
+        self
+    }
+
+    /// A folder that an agent makes, outside of any repository, gets Git with a first commit. That is so outside the project and the
+    /// folders that the user granted, and in the places in `own`, where all is made by agents. Without Git on this computer, nothing
+    /// happens. Default: off.
+    ///
+    /// Seen is a folder that a tool makes for a file, and one from a command that does nothing else. PutBack leaves the
+    /// repository there.
+    pub fn with_git(mut self, own: Vec<PathBuf>) -> Undo {
+        self.git = Some(own);
         self
     }
 }
@@ -67,7 +82,8 @@ impl Plugin for Undo {
             };
             named.then(|| "the old states of files are for the user alone. PutBack lists them and puts them back".into())
         });
-        to.hooks(Saves { store: self.store.clone(), session: to.session().into(), open: Mutex::default() });
+        let made = self.git.clone().map(|own| Made { own, settings: to.settings().clone(), busy: Arc::default() });
+        to.hooks(Saves { store: self.store.clone(), session: to.session().into(), open: Mutex::default(), made, making: Mutex::default() });
         let store = self.store.of(to.session());
         to.main_tool(PutBack { spec: spec(), store, only: self.apart.then(|| to.session().into()) });
         Ok(())
@@ -79,6 +95,18 @@ struct Saves {
     session: String,
     /// The calls that run, and what was noted before each.
     open: Mutex<Vec<(String, Noted)>>,
+    made: Option<Made>,
+    /// The calls that run, and the folder that each would make.
+    making: Mutex<Vec<(String, PathBuf)>>,
+}
+
+/// Takes out what was noted for a call.
+fn noted_for<T>(open: &Mutex<Vec<(String, T)>>, key: &str) -> Option<T> {
+    let mut open = open.lock().unwrap_or_else(PoisonError::into_inner);
+    // The newest. One before it belongs to a call that was dropped, and will never end.
+    let noted = open.iter().rposition(|(k, _)| k == key).map(|i| open.remove(i).1);
+    open.retain(|(k, _)| k != key);
+    noted
 }
 
 fn key(agent: &Option<std::sync::Arc<str>>, tool: &str, input: &Value) -> String {
@@ -92,6 +120,10 @@ impl Hooks for Saves {
     }
 
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        let making = self.made.as_ref().and_then(|m| m.would_make(call.access, call.input, call.project));
+        if let Some(folder) = making {
+            self.making.lock().unwrap_or_else(PoisonError::into_inner).push((key(&call.agent.name, call.tool, call.input), folder));
+        }
         let Access::Change(paths) = call.access else { return Box::pin(async { Ok(()) }) };
         let (store, session, files) = (self.store.clone(), self.session.clone(), paths.real().to_vec());
         Box::pin(async move {
@@ -105,18 +137,21 @@ impl Hooks for Saves {
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
         // Also if it was refused after that.
         let key = key(&call.agent.name, call.tool, call.input);
-        let noted = {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
-            // The newest. One before it belongs to a call that was dropped, and will never end.
-            let noted = open.iter().rposition(|(k, _)| *k == key).map(|i| open.remove(i).1);
-            open.retain(|(k, _)| *k != key);
-            noted
-        };
-        let Some(noted) = noted else { return Box::pin(async { Then::GoOn }) };
+        let noted = noted_for(&self.open, &key);
+        let making = noted_for(&self.making, &key).filter(|_| call.ran && !call.error).zip(self.made.clone());
+        if noted.is_none() && making.is_none() {
+            return Box::pin(async { Then::GoOn });
+        }
         let (store, session) = (self.store.clone(), self.session.clone());
+        let done = tokio::task::spawn_blocking(move || {
+            let by_command = noted.is_none();
+            noted.map_or(Ok(()), |n| store.after(&session, &n))?;
+            Ok(making.filter(|(folder, made)| made.begin(folder, by_command)).map(|(folder, _)| folder))
+        });
         Box::pin(async move {
-            match tokio::task::spawn_blocking(move || store.after(&session, &noted)).await.map_err(io::Error::other).flatten() {
-                Ok(()) => Then::GoOn,
+            match done.await.map_err(io::Error::other).flatten() {
+                Ok(None) => Then::GoOn,
+                Ok(Some(folder)) => Then::Note(format!("{} is new, so it got Git with a first commit. What changes there from now on can be undone.", display(&folder))),
                 Err(e) => Then::Note(format!("What was changed could not be noted for an undo: {e}.")),
             }
         })

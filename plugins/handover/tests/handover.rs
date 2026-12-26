@@ -155,6 +155,37 @@ async fn the_user_is_asked_each_time_and_sees_all_that_goes_out() {
 }
 
 #[tokio::test]
+async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared() {
+    use misan_plugin_clearance::Clearance;
+    let w = World::new(HOUR);
+    let (kept, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let file = private.path().join("diary.txt");
+    std::fs::write(&file, "PRIVATE").unwrap();
+    let clearance = Clearance::open(kept.path(), &[]).unwrap();
+    let copies = w.copies.path().to_path_buf();
+    // The model is on this computer, so it may know everything.
+    let guarded = move |c: Config| clearance.session(false).guards(c, |_| None);
+    let kit = Kit::with(move || Arc::new(Handover::new(env!("CARGO_BIN_EXE_handover-stand-in"), &copies)), guarded);
+    kit.file("a.txt", "one\n");
+    repository(&kit.project());
+    let hand = || call(json!({"task": "write hello"}));
+    let read = calls(&[("Read", json!({"file_path": file}))]);
+    let run = kit.run([read, hand()], [Answer::No]).await;
+    let display = |p: &Path| misan_harness::settings::display(&p.canonicalize().unwrap());
+    let shown = format!("{:?}", run.asked);
+    assert!(run.asked.len() == 1 && run.asked[0].tool == TOOL && run.results[1].error, "{shown}");
+    let (_, named) = shown.split_once("knows what is in:").expect(&shown);
+    assert!(named.contains(&display(private.path())), "{shown}");
+    assert!(!shown.contains("PRIVATE") && w.copies().is_empty(), "a no starts nothing, and shows nothing");
+    // Without that file, only the project is known, and it is named only as long as it is not cleared.
+    let other = Clearance::open(kept.path(), &[]).unwrap();
+    other.allow("Anthropic", &kit.project()).unwrap();
+    let run = kit.run([hand()], [Answer::No]).await;
+    let shown = format!("{:?}", run.asked);
+    assert!(run.asked.len() == 1 && !shown.contains("knows what is in:"), "{shown}");
+}
+
+#[tokio::test]
 async fn it_works_in_a_copy_and_the_users_folder_stays_as_it_is() {
     let w = World::new(HOUR);
     let told = w.hand("write hello").await;

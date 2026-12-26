@@ -153,6 +153,29 @@ async fn an_allow_rule_skips_the_question_but_not_for_a_deletion() {
 }
 
 #[tokio::test]
+async fn a_rule_that_is_added_while_a_session_runs_allows_no_more_than_any_other() {
+    let mut settings = None;
+    let mut r = Rig::with(|s| {
+        let s = s.deny("Bash(echo no)").unwrap().ask("Bash(echo ask)").unwrap();
+        settings = Some(s.clone());
+        s
+    });
+    let settings = settings.unwrap();
+    assert!(r.call("Bash", json!({"command": "echo before"})).await.is_err());
+    assert!(settings.allow_now("Bash(no end").is_err());
+    settings.allow_now("Bash").unwrap();
+    r.call("Bash", json!({"command": "echo hi"})).await.unwrap();
+    assert_eq!(r.user.count(), 1);
+    // What the user refuses, wants to be asked about, or has to see each time, stays so.
+    assert!(r.call("Bash", json!({"command": "echo no"})).await.is_err());
+    assert_eq!(r.user.count(), 1);
+    for c in ["echo ask", "rm a.txt"] {
+        assert!(r.call("Bash", json!({ "command": c })).await.is_err(), "{c}");
+    }
+    assert_eq!(r.user.count(), 3);
+}
+
+#[tokio::test]
 async fn a_deny_rule_wins_and_never_asks() {
     let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Bash(curl *)").unwrap().deny("Read(secret/**)").unwrap());
     for c in ["curl x", "echo a; curl x", "echo a | curl x"] {

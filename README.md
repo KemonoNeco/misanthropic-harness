@@ -141,6 +141,7 @@ In the window, `/` shows the commands and Tab completes them:
 | `/compact [what to keep]` | sums up the conversation to make room |
 | `/model [name]`, `/effort [level]` | another model, or how much it thinks. Without a name, there is a list to choose from |
 | `/resume [id]`, `/branch`, `/rename name` | go on with a saved session, go on in a copy, name this one |
+| `/folders [folder]` | in an app that tells which folders were granted: shows them, and takes one back, also while the agent works |
 | `/status`, `/copy` | the state of the session, and the last answer to the clipboard |
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
@@ -218,9 +219,16 @@ It remembers these options. `--help` shows the others.
   `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This
   holds for every way to a model, but a command that reads a folder without naming it is not noticed.
 - **It works in the project folder** without asking for each change, and asks for others, such as Downloads. `--folder` gives one for good.
+  `/folders` in the window shows them, and takes one back at once.
+- **What you allowed three times** can become a rule: you are asked once, and nothing is added without your yes. What always asks still does.
+  A command is allowed as it stands, and in that project alone. If it runs a file, it also runs what the agent changed in there later.
+  `misan-assistant rules` shows them, and `rules forget` takes one back.
 - **Scripts run in a fence** on Windows: PowerShell and Python reach one folder, no network and no key files, so they need no question.
   Other commands ask as always.
 - **Files can be put back** as they were before a message or a script, for 7 days. That does not cover what other commands changed.
+  A folder that it makes itself gets Git with a first commit, if Git is installed. Folders of yours never do.
+- **Other models can judge its calls**, once you set them in `reviewers.json` in its home, as [bounds.rs](programs/assistant/src/bounds.rs)
+  shows. One decides about calls that no rule covers, and others only judge along, so that `misan-assistant report` can compare them.
 - **Files with keys or passwords** are refused, unless you name one with `--key-file`.
 - **What a model learns alone is a draft** until a trusted one or you agree. You hear of new ones at the next start, and say yes or no in the conversation. `--trust-reviews` says that yours is good enough. Your memory
   is saved either way, with your own words as proof for what is about you.
@@ -238,7 +246,8 @@ It remembers these options. `--help` shows the others.
 - **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
   [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
   `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. So far this was only tried with stand-ins for the trainer and the model.
-- **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
+- **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
+  `clearance`, `rules` or `git`.
 
 The parts are crates of their own, for use in other programs:
 
@@ -250,7 +259,8 @@ The parts are crates of their own, for use in other programs:
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 | [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |
 | [plugins/fence](plugins/fence) | Runs scripts where they reach one folder and no network. Only on Windows so far |
-| [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back |
+| [plugins/undo](plugins/undo) | Keeps files as they were before a change, and puts them back. Can give new folders Git |
+| [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
 | [plugins/training](plugins/training) | Tunes a model on this computer on your corrections, with a trainer that you choose. None is included, and none was tried yet |

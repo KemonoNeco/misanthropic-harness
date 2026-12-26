@@ -6,7 +6,7 @@ use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Question};
-use misan_harness::model::{Model, Reply, Request};
+use misan_harness::model::{Reply, Request};
 use misan_harness::settings::Settings;
 use misan_harness::talk::What;
 use misan_plugin_outcomes::log::{Signal, Task, Turned};

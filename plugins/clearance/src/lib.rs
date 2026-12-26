@@ -40,6 +40,8 @@ pub struct Session {
 struct Now {
     /// The folders that it had to do with.
     read: BTreeSet<PathBuf>,
+    /// The folders of calls that were asked for, whether they ran or not. Who judges a call sees it before it runs, and later too.
+    called: BTreeSet<PathBuf>,
     /// The service of the model that talks to the user. None on this computer.
     service: Option<String>,
     /// Questions that were put to the user, each with the folders that it names.
@@ -82,7 +84,7 @@ impl Now {
 impl Session {
     /// Puts this around all models of a session, and adds the plugin. `service` names the service of a model, or nothing if it runs on
     /// this computer. Do this last. A reviewer in [`Config::reviewer`] can't be reached from here: give it a model that went through
-    /// [`Session::model`].
+    /// [`Session::reviewer`].
     pub fn guards(&self, mut c: Config, service: impl Fn(&dyn Model) -> Option<String>) -> Config {
         let around = |m: Arc<dyn Model>| {
             let service = service(m.as_ref());
@@ -93,7 +95,12 @@ impl Session {
         c.page_reader = c.page_reader.map(around);
         c.judge = c.judge.map(around);
         c.summaries = c.summaries.map(|s| Summaries { model: around(s.model), ..s });
-        c.review = c.review.map(|r| if let Review::By(m) = r { Review::By(around(m)) } else { r });
+        c.review = c.review.map(|r| if let Review::By(m) = r {
+            let service = service(m.as_ref());
+            Review::By(self.reviewer(m, service.as_deref()))
+        } else {
+            r
+        });
         c.models = c.models.into_iter().map(|(name, m)| (name, around(m))).collect();
         c.plugins.push(Arc::new(self.clone()));
         c
@@ -101,12 +108,17 @@ impl Session {
 
     /// The model that talks to the user, with its service, or without one if it runs on this computer.
     pub fn main_model(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
-        Arc::new(Through { model, service: service.map(String::from), is_main: true, session: self.clone() })
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Main, session: self.clone() })
     }
 
     /// Any other model of the session.
     pub fn model(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
-        Arc::new(Through { model, service: service.map(String::from), is_main: false, session: self.clone() })
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Other, session: self.clone() })
+    }
+
+    /// One that judges calls. It sees a call before that runs, so the folders of each call count for it, also of one that does not run.
+    pub fn reviewer(&self, model: Arc<dyn Model>, service: Option<&str>) -> Arc<dyn Model> {
+        Arc::new(Through { model, service: service.map(String::from), is: Is::Reviewer, session: self.clone() })
     }
 
     /// Whether a request could go to this service now. For what chooses between models.
@@ -176,7 +188,11 @@ impl Session {
     /// Why the user has to be asked about this call.
     fn asks(&self, look: &Look, settings: &Settings) -> Option<String> {
         let folders = self.folders(look, settings);
-        let service = self.now().service.clone();
+        let service = {
+            let mut now = self.now();
+            now.called.extend(folders.iter().cloned());
+            now.service.clone()
+        };
         let mut why = vec![];
         let list = |all: &[PathBuf]| all.iter().map(|p| display(p)).collect::<Vec<_>>().join("\n");
         if let Some(service) = service {
@@ -341,10 +357,17 @@ impl Hooks for Notes {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Is {
+    Main,
+    Reviewer,
+    Other,
+}
+
 struct Through {
     model: Arc<dyn Model>,
     service: Option<String>,
-    is_main: bool,
+    is: Is,
     session: Session,
 }
 
@@ -362,15 +385,20 @@ impl Model for Through {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        if self.is_main {
+        if self.is == Is::Main {
             self.session.now().service = self.service.clone();
         }
         let Some(service) = &self.service else { return self.model.reply(r, heard) };
-        let why = match self.session.against(service) {
+        let called = || {
+            let called = self.session.now().called.clone();
+            self.session.clearance.not_cleared(service, &called)
+        };
+        let against = self.session.against(service).and_then(|all| if all.is_empty() && self.is == Is::Reviewer { called() } else { Ok(all) });
+        let why = match against {
             Ok(all) if all.is_empty() => return self.model.reply(r, heard),
             Ok(all) => {
                 let all: Vec<_> = all.iter().map(|p| display(p)).collect();
-                format!("this conversation knows what is in {}, and you have not cleared that for {service}", all.join(" and "))
+                format!("this conversation has to do with what is in {}, and you have not cleared that for {service}", all.join(" and "))
             }
             Err(e) => format!("the list of cleared folders can't be read: {e}"),
         };

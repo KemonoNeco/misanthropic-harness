@@ -2,7 +2,7 @@
 
 use futures::future::BoxFuture;
 use misan_assistant::{Assistant, Choices, Part};
-use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Usage};
 use misan_harness::session;
 use misan_plugin_growth::Reviews;
@@ -535,6 +535,20 @@ fn all_in(folder: &Path) -> String {
     list.flatten().map(|e| of(e.path())).collect()
 }
 
+/// Says yes to calls, and counts the questions that a plugin asks by itself.
+#[derive(Default)]
+struct Agrees(Mutex<usize>);
+
+impl Approver for Agrees {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::Yes })
+    }
+    fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        *self.0.lock().unwrap() += 1;
+        Box::pin(async { None })
+    }
+}
+
 /// The parts that did what they are there for, in conversations, in reviews and in a tidy-up.
 async fn working(off: Vec<Part>) -> Vec<Part> {
     let (home, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -585,6 +599,16 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
     }
     let log = home.path().join("outcomes");
     let counted = log.is_dir() && !misan_plugin_outcomes::log::Log::open(&log).unwrap().all().unwrap().is_empty();
+    // One that makes a folder, and gets the same yes from the user three times.
+    let command = || calls(&[("Bash", json!({"command": "echo again"}))]);
+    let write = calls(&[("Write", json!({"file_path": home.path().join("workspace/made/a.txt"), "content": "a"}))]);
+    let works = Arc::new(Calls(Mutex::new(vec![command(), command(), command(), write]), Mutex::default()));
+    let user = Arc::new(Agrees::default());
+    let third = Assistant::open(home.path(), c.clone(), None, works, None, how()).unwrap();
+    let mut conversation = third.conversation(None).unwrap();
+    conversation.approver = third.beside().user(user.clone());
+    session::start(conversation).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+    let offered = *user.0.lock().unwrap() > 0;
     let works = |p: &Part| match p {
         Part::Character => is_there("SELF.md"),
         Part::Skills => is_there("learned/notes/now.md") && has("SkillSave"),
@@ -595,6 +619,8 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         Part::Undo => has("PutBack"),
         Part::Scripts => has("Script"),
         Part::Clearance => open(Some(private.path())).missing(None).unwrap().0.is_some(),
+        Part::Rules => offered,
+        Part::Git => home.path().join("workspace/made/.git").is_dir(),
     };
     Part::ALL.iter().map(|(_, p)| *p).filter(works).collect()
 }
@@ -606,8 +632,8 @@ async fn each_part_can_be_off_alone_and_all_others_still_work() {
     let all: Vec<_> = Part::ALL.iter().map(|(_, p)| *p).filter(|p| cfg!(windows) || *p != Part::Scripts).collect();
     assert_eq!(on, all);
     for off in &all {
-        // Scripts need what keeps the files.
-        let gone = |p: &Part| p == off || (*off == Part::Undo && *p == Part::Scripts);
+        // Scripts and Git need what keeps the files.
+        let gone = |p: &Part| p == off || (*off == Part::Undo && matches!(p, Part::Scripts | Part::Git));
         let want: Vec<_> = all.iter().copied().filter(|p| !gone(p)).collect();
         assert_eq!(working(vec![*off]).await, want, "without {off:?}");
     }
@@ -689,7 +715,7 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
         std::fs::write(at(&format!("tasks/{t}/task.md")), format!("Do {t}.")).unwrap();
         std::fs::write(at(&format!("rules/{t}.md")), "x").unwrap();
     }
-    let model = Arc::new(Named("friend", Mutex::default()));
+    let model = Arc::new(Friend::default());
     let a = Assistant::open(&at("home"), choices(&at("home")), None, model.clone(), None, Reviews::default()).unwrap();
     let learned = Learned::new(&at("home/agents/assistant"), 0);
     let name = "learned/skills/mails/SKILL.md";
@@ -705,9 +731,9 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
         let proof = Proof::fix(&at(folder), &t).unwrap();
         write(way);
         proof.start().unwrap();
-        let tested = Arc::new(Named("tested", Mutex::default()));
+        let tested = Arc::new(Friend::default());
         while let Some(t) = misan_assistant::trial::next(&at(folder), tested.clone(), None, vec![]).await.unwrap() {
-            let is_new = tested.1.lock().unwrap().last().unwrap().contains(way);
+            let is_new = format!("{:?}", tested.0.lock().unwrap().last().unwrap()).contains(way);
             proof.grade(&t.run, points[usize::from(is_new)].into()).unwrap();
         }
         misan_assistant::trial::finish(&at("home"), &at(folder)).unwrap()

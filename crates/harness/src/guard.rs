@@ -45,6 +45,8 @@ pub struct Question {
     pub paths: Vec<PathBuf>,
     /// The call in plain words, if its arguments are hard to read.
     pub says: Option<String>,
+    /// The session had text from the web, a connector or another place outside before. The call can be what that wanted.
+    pub heard_others: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,6 +93,10 @@ pub struct Choice {
     /// A short title. Not in the schema, but models that know Claude Code send one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
+    /// The work goes on without an answer, such as for an offer. Esc then only closes the question, and gives no answers. Only code
+    /// can say so, not a model.
+    #[serde(skip)]
+    pub may_skip: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -627,7 +633,7 @@ pub(crate) async fn hold_back(
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says) };
+    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
     let no = match user.ask(&q).await {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -1547,6 +1553,7 @@ impl Guard {
             why,
             paths: plan.access.paths().to_vec(),
             says: plan.says.clone(),
+            heard_others: self.shared.heard_others(),
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
