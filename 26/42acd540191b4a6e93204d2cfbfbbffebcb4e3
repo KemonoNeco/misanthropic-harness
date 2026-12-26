@@ -1,0 +1,37 @@
+README.md
+  s_097e6c62d40087::t_f34e74e68172b1 249-250
+plugins/training/src/guard.rs
+  s_097e6c62d40087::t_f3db6a9bb2d1f6 4,11-12,22-71
+plugins/training/src/near.rs
+  s_097e6c62d40087::t_4d1a9253ff3377 5-6,128-132,135,145-148,170-171,264-285
+plugins/training/src/rounds.rs
+  s_097e6c62d40087::t_810b2f87376dcf 243,250,729,735-737,743,781-782,790-795
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_9925fd2d6a155c 326-336,981-983,985-993
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_e744a7986cdcfc 40-41,55,935,966-967,1023-1029,1226-1229
+programs/assistant/src/train/guard.rs
+  s_097e6c62d40087::t_d47fcbd713d987 16,18,55,115-116
+programs/assistant/src/train/room.rs
+  s_097e6c62d40087::t_5e2018c1c989f5 28,35-40,44-45,54,86,93-100,103,105,109
+programs/assistant/tests/train.rs
+  s_097e6c62d40087::t_7b3445980e54f7 55-66,88-89,235,244,247-248,251,476-484,531-533,547-548,556-563
+spec/COVERAGE.md
+  s_097e6c62d40087::t_e8ae02ac730e80 496-497,503
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "2642acd540191b4a6e93204d2cfbfbbffebcb4e3",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
