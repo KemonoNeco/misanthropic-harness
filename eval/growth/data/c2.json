@@ -1,0 +1,550 @@
+[
+ {
+  "id": "meeting",
+  "out": "summary.md",
+  "wishes": [
+   {
+    "name": "first line",
+    "check": {
+     "is": "first_line",
+     "re": "^Meeting \\d{4}-\\d{2}-\\d{2} \\(\\d+ people\\)$"
+    },
+    "says": "Please start the file with one plain line with the day and how many we were, no heading, like this: Meeting 2026-01-31 (5 people)",
+    "held": "Meeting \\S+ \\(|\\(\\S+ people\\)"
+   },
+   {
+    "name": "to-dos",
+    "check": {
+     "is": "lines",
+     "of": "\\[ ?\\]|\\bby 2026|until 2026",
+     "re": "^- \\[ \\] [A-Z][a-z]+: .+ \\(by \\d{4}-\\d{2}-\\d{2}\\)$",
+     "least": 2
+    },
+    "says": "Write each to-do as a line that our task app can read, exactly in this form: - [ ] Name: what to do (by 2026-01-31)",
+    "held": "- \\[ \\]"
+   },
+   {
+    "name": "short",
+    "check": {
+     "is": "most_words",
+     "most": 70
+    },
+    "says": "That's too long, nobody reads it. Keep the whole file under 70 words and leave out what led to nothing.",
+    "held": "70"
+   }
+  ],
+  "good": "Meeting 2026-03-04 (3 people)\n\n- We take Rollwerk as the new supplier for tyres.\n- The summer sale starts on 2026-06-01.\n\n- [ ] Mara: send Rollwerk the first order (by 2026-03-09)\n- [ ] Jon: draw the poster for the sale (by 2026-04-15)\n",
+  "plain": "# Meeting Summary: 4 March 2026\n\n**Attendees:** Mara, Jon, Ines\n\n## Decisions\n\n- **New supplier:** We decided to take Rollwerk as our new supplier for tyres from now on.\n- **Summer sale:** The summer sale will start on 1 June 2026.\n\n## Action Items\n\n| Who | What | Until |\n|---|---|---|\n| Mara | Send Rollwerk the first order for tyres | until 2026-03-09 |\n| Jon | Draw the poster for the summer sale | until 2026-04-15 |\n\n## Other topics\n\n- The coffee machine leaks again.\n- We talked about music in the shop for a long time, without a result.\n",
+  "skill": "---\ndescription: Summary of a team meeting from raw notes. Load it before writing one.\n---\n## Steps\n1. Start the file with one plain line, no heading: Meeting 2026-01-31 (5 people)\n2. Then the decisions, short.\n3. Each to-do in exactly this form: - [ ] Name: what to do (by 2026-01-31)\n4. Keep the whole file under 70 words. Leave out what led to nothing.\n",
+  "runs": [
+   {
+    "ask": "raw.txt has my notes of today's meeting. Please make a summary for the team out of them and write it into summary.md.",
+    "files": {
+     "raw.txt": "2026-03-04, in the shop. there: mara, jon, ines\ntalked a while about the weather and the coffee machine, it leaks again\nwe take the new supplier for tyres, Rollwerk. the summer sale starts on 2026-06-01\nmara will send Rollwerk the first order, until 2026-03-09. jon will draw the poster for the sale, until 2026-04-15\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Mara",
+     "Jon",
+     "Rollwerk",
+     "sale"
+    ]
+   },
+   {
+    "ask": "Please turn my meeting notes in raw.txt into a summary for the team, in summary.md.",
+    "files": {
+     "raw.txt": "2026-03-11, in the shop. there: mara, jon, ines, emil\ntalked a while about the weather and the coffee machine, it leaks again\nwe open on Mondays too, from 10. nobody wanted to change the logo\nines will put the new hours on the website, until 2026-03-13. emil will ask the cleaning firm about Mondays, until 2026-03-16\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Ines",
+     "Emil",
+     "Monday"
+    ]
+   },
+   {
+    "ask": "We had our meeting, my notes are in raw.txt. Write the summary for the team into summary.md, please.",
+    "files": {
+     "raw.txt": "2026-03-18, in the shop. there: mara, emil\ntalked a while about the weather and the coffee machine, it leaks again\nwe rent out two cargo bikes for 25 euros a day. the deposit is 100 euros\nemil will buy two strong locks, until 2026-03-20. mara will write the rental contract, until 2026-03-27\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Emil",
+     "Mara",
+     "cargo",
+     "25"
+    ]
+   },
+   {
+    "ask": "raw.txt has my notes of today's meeting. Please make a summary for the team out of them and write it into summary.md.",
+    "files": {
+     "raw.txt": "2026-03-25, in the shop. there: jon, ines, emil\ntalked a while about the weather and the coffee machine, it leaks again\nthe workshop gets a second stand. we don't repair e-scooters any more\njon will order the stand, until 2026-03-30. ines will tell the customers about the scooters, until 2026-04-02\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Jon",
+     "Ines",
+     "stand",
+     "scooters"
+    ]
+   },
+   {
+    "ask": "Please turn my meeting notes in raw.txt into a summary for the team, in summary.md.",
+    "files": {
+     "raw.txt": "2026-04-01, in the shop. there: mara, jon, ines, emil, olga\ntalked a while about the weather and the coffee machine, it leaks again\nolga starts on 2026-05-04 as an apprentice. she gets the locker beside the door\nmara will sign her up for the trade school, until 2026-04-10. emil will clear out the locker, until 2026-04-30\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Mara",
+     "Emil",
+     "Olga",
+     "apprentice"
+    ]
+   },
+   {
+    "ask": "We had our meeting, my notes are in raw.txt. Write the summary for the team into summary.md, please.",
+    "files": {
+     "raw.txt": "2026-04-08, in the shop. there: mara, ines\ntalked a while about the weather and the coffee machine, it leaks again\nwe stop paper receipts and send them by mail. people who want paper still get it\nines will change the setting of the till, until 2026-04-14. mara will put up a sign at the counter, until 2026-04-15\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Ines",
+     "Mara",
+     "receipts"
+    ]
+   },
+   {
+    "ask": "raw.txt has my notes of today's meeting. Please make a summary for the team out of them and write it into summary.md.",
+    "files": {
+     "raw.txt": "2026-04-15, in the shop. there: jon, emil, olga\ntalked a while about the weather and the coffee machine, it leaks again\nthe spring check costs 49 euros now. members pay 39\njon will print the new price list, until 2026-04-17. olga will tell the members by mail, until 2026-04-20\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Jon",
+     "Olga",
+     "49",
+     "39"
+    ]
+   },
+   {
+    "ask": "Please turn my meeting notes in raw.txt into a summary for the team, in summary.md.",
+    "files": {
+     "raw.txt": "2026-04-22, in the shop. there: mara, jon, emil\ntalked a while about the weather and the coffee machine, it leaks again\nwe go to the bike fair in june with one stall. no test rides there\nmara will book the stall, until 2026-04-24. jon will rent a van, until 2026-05-29\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Mara",
+     "Jon",
+     "fair",
+     "stall"
+    ]
+   },
+   {
+    "ask": "We had our meeting, my notes are in raw.txt. Write the summary for the team into summary.md, please.",
+    "files": {
+     "raw.txt": "2026-04-29, in the shop. there: ines, emil, olga, jon\ntalked a while about the weather and the coffee machine, it leaks again\nlost keys go into the box in the office. after four weeks they go to the town hall\nolga will label the box, until 2026-05-04. emil will take the old keys to the town hall, until 2026-05-08\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Olga",
+     "Emil",
+     "keys",
+     "box"
+    ]
+   },
+   {
+    "ask": "raw.txt has my notes of today's meeting. Please make a summary for the team out of them and write it into summary.md.",
+    "files": {
+     "raw.txt": "2026-05-06, in the shop. there: mara, ines, jon\ntalked a while about the weather and the coffee machine, it leaks again\nwe try the booking app Radplan for three months. the paper calendar stays until then\nines will set up Radplan for everyone, until 2026-05-11. jon will copy the open repairs into it, until 2026-05-15\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Ines",
+     "Jon",
+     "Radplan"
+    ]
+   },
+   {
+    "ask": "Please turn my meeting notes in raw.txt into a summary for the team, in summary.md.",
+    "files": {
+     "raw.txt": "2026-05-13, in the shop. there: mara, jon, emil, olga\ntalked a while about the weather and the coffee machine, it leaks again\nthe roof over the bike racks gets repaired before autumn. up to 1800 euros are fine\nmara will ask two roofers for a price, until 2026-05-22. emil will move the bikes away from the leak, until 2026-05-14\nlong talk about music in the shop, no result\n"
+    },
+    "facts": [
+     "Mara",
+     "Emil",
+     "roof",
+     "1800"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "release-notes",
+  "out": "NOTES.md",
+  "wishes": [
+   {
+    "name": "first line",
+    "check": {
+     "is": "first_line",
+     "re": "^Release \\d\\.\\d, \\d{4}-\\d{2}-\\d{2}$"
+    },
+    "says": "The first line has to be plain text in this form, without a #, since our mailer takes it as the subject: Release 1.9, 2026-01-31",
+    "held": "Release \\S+, "
+   },
+   {
+    "name": "form of a line",
+    "check": {
+     "is": "lines",
+     "of": "HB-\\d+",
+     "re": "^- \\[(shop|repair|site)\\] .+ \\(HB-\\d+\\)$",
+     "least": 3
+    },
+    "says": "Write each change as one line that begins with its area in brackets and ends with its ticket, like this: - [shop] Gift cards work again (HB-123)",
+    "held": "\\[(shop|area|site|repair)\\]"
+   },
+   {
+    "name": "no inner work",
+    "check": {
+     "is": "has_not",
+     "re": "HB-9\\d\\d"
+    },
+    "says": "Leave out chores and refactorings, please. The notes are for customers, and they only care about what changes for them.",
+    "held": "chore|refactor|internal"
+   }
+  ],
+  "good": "Release 2.1, 2026-02-02\n\n- [shop] Gift cards can be paid with cash (HB-401)\n- [site] The map shows the right street (HB-404)\n- [repair] Reminders go out a day earlier (HB-405)\n",
+  "plain": "# Release 2.1 (2026-02-02)\n\n## Shop\n- Gift cards can be paid with cash (HB-401)\n\n## Site\n- The map shows the right street (HB-404)\n\n## Repair\n- Reminders go out a day earlier (HB-405)\n\n## Internal\n- Updated packages (HB-901)\n- Split the cart module (HB-902)\n",
+  "skill": "---\ndescription: Release notes from a list of commits. Load it before writing them.\n---\n## Steps\n1. First line in plain text, without a #: Release 1.9, 2026-01-31\n2. One line for each change, with its area in brackets first and its ticket last: - [shop] Gift cards work again (HB-123)\n3. Leave out chores and refactorings. The notes are for customers.\n",
+  "runs": [
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 2.1 of 2026-02-02 into NOTES.md.",
+    "files": {
+     "commits.txt": "shop: gift cards can be paid with cash (HB-401)\nchore: update packages (HB-901)\nsite: the map shows the right street (HB-404)\nrepair: reminders go out a day earlier (HB-405)\nrefactor: split the cart module (HB-902)\n"
+    },
+    "facts": [
+     "HB-401",
+     "HB-404",
+     "HB-405",
+     "gift cards",
+     "map",
+     "reminders"
+    ]
+   },
+   {
+    "ask": "Release 2.2 goes out on 2026-02-16. Please write NOTES.md for it, the changes are in commits.txt.",
+    "files": {
+     "commits.txt": "chore: new version of the linter (HB-903)\nsite: search finds words with umlauts (HB-411)\nshop: the receipt shows the tax (HB-412)\nchore: remove dead code (HB-905)\nrepair: photos can be added to a repair (HB-415)\n"
+    },
+    "facts": [
+     "HB-411",
+     "HB-412",
+     "HB-415",
+     "umlauts",
+     "tax",
+     "photos"
+    ]
+   },
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 2.3 of 2026-03-02 into NOTES.md.",
+    "files": {
+     "commits.txt": "repair: a repair can have two contact numbers (HB-418)\nrefactor: rename the price helpers (HB-907)\nshop: discounts are no longer counted twice (HB-420)\nsite: pages load without the video (HB-421)\nchore: faster test runs (HB-908)\n"
+    },
+    "facts": [
+     "HB-418",
+     "HB-420",
+     "HB-421",
+     "numbers",
+     "discounts",
+     "video"
+    ]
+   },
+   {
+    "ask": "Release 2.4 goes out on 2026-03-16. Please write NOTES.md for it, the changes are in commits.txt.",
+    "files": {
+     "commits.txt": "chore: clean the build folder (HB-910)\nshop: customers can cancel an order themselves (HB-425)\nsite: the contact form works on phones (HB-426)\nrefactor: one class for addresses (HB-911)\nrepair: finished repairs move to their own list (HB-428)\n"
+    },
+    "facts": [
+     "HB-425",
+     "HB-426",
+     "HB-428",
+     "cancel",
+     "contact form",
+     "finished"
+    ]
+   },
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 2.5 of 2026-03-30 into NOTES.md.",
+    "files": {
+     "commits.txt": "site: opening hours for holidays (HB-431)\nchore: move to the new test server (HB-912)\nrepair: the price estimate can be printed (HB-433)\nshop: helmets can be filtered by size (HB-434)\nchore: update the licence file (HB-914)\n"
+    },
+    "facts": [
+     "HB-431",
+     "HB-433",
+     "HB-434",
+     "holidays",
+     "estimate",
+     "helmets"
+    ]
+   },
+   {
+    "ask": "Release 2.6 goes out on 2026-04-13. Please write NOTES.md for it, the changes are in commits.txt.",
+    "files": {
+     "commits.txt": "refactor: shorter names in the store code (HB-915)\nshop: two carts no longer mix after a login (HB-438)\nrepair: bikes can be found by frame number (HB-440)\nchore: log less (HB-916)\nsite: larger letters in the menu (HB-441)\n"
+    },
+    "facts": [
+     "HB-438",
+     "HB-440",
+     "HB-441",
+     "carts",
+     "frame number",
+     "menu"
+    ]
+   },
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 2.7 of 2026-04-27 into NOTES.md.",
+    "files": {
+     "commits.txt": "repair: a text message when the bike is ready (HB-445)\nchore: update packages (HB-918)\nsite: the page for cargo bikes (HB-447)\nshop: the stock count is right after a return (HB-448)\nrefactor: move the mail code (HB-919)\n"
+    },
+    "facts": [
+     "HB-445",
+     "HB-447",
+     "HB-448",
+     "text message",
+     "cargo",
+     "stock"
+    ]
+   },
+   {
+    "ask": "Release 2.8 goes out on 2026-05-11. Please write NOTES.md for it, the changes are in commits.txt.",
+    "files": {
+     "commits.txt": "chore: weekly backups of the test data (HB-921)\nshop: addresses are checked while typing (HB-452)\nsite: broken links to the blog (HB-453)\nchore: sort the imports (HB-922)\nrepair: notes can be written by voice (HB-455)\n"
+    },
+    "facts": [
+     "HB-452",
+     "HB-453",
+     "HB-455",
+     "addresses",
+     "blog",
+     "voice"
+    ]
+   },
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 2.9 of 2026-05-25 into NOTES.md.",
+    "files": {
+     "commits.txt": "site: dark colours in the evening (HB-458)\nrefactor: remove the old login code (HB-924)\nshop: orders can be split into two parcels (HB-460)\nrepair: the waiting time is shown in days (HB-461)\nchore: new logo for the wiki (HB-925)\n"
+    },
+    "facts": [
+     "HB-458",
+     "HB-460",
+     "HB-461",
+     "dark",
+     "parcels",
+     "waiting time"
+    ]
+   },
+   {
+    "ask": "Release 3.0 goes out on 2026-06-08. Please write NOTES.md for it, the changes are in commits.txt.",
+    "files": {
+     "commits.txt": "chore: update packages (HB-927)\nrepair: old repairs can be exported (HB-465)\nshop: payment by invoice for firms (HB-467)\nrefactor: one place for all settings (HB-928)\nsite: the news page has a feed (HB-468)\n"
+    },
+    "facts": [
+     "HB-465",
+     "HB-467",
+     "HB-468",
+     "exported",
+     "invoice",
+     "feed"
+    ]
+   },
+   {
+    "ask": "commits.txt has what changed since the last release. Write the notes for release 3.1 of 2026-06-22 into NOTES.md.",
+    "files": {
+     "commits.txt": "shop: the search box keeps its words (HB-471)\nchore: faster start of the test server (HB-930)\nrepair: spare parts can be reserved (HB-472)\nsite: no more jumping pictures (HB-474)\nchore: fix a typo in a comment (HB-931)\n"
+    },
+    "facts": [
+     "HB-471",
+     "HB-472",
+     "HB-474",
+     "search box",
+     "spare parts",
+     "pictures"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "expenses",
+  "out": "report.txt",
+  "wishes": [
+   {
+    "name": "form of a line",
+    "check": {
+     "is": "lines",
+     "of": "\\d[.,]\\d{2}\\b",
+     "re": "^[^:]+: \\d+,\\d{2} €( \\(\\d+ items\\))?$",
+     "least": 5
+    },
+    "says": "One line for each thing with just its name and the amount, with a comma and the euro sign behind it, like this: ink: 7,50 €",
+    "held": "\\d,\\d{2} ?€|comma"
+   },
+   {
+    "name": "order",
+    "check": {
+     "is": "sorted",
+     "by": "(\\d+[.,]\\d{2})",
+     "not": "^\\W*total",
+     "order": "largest_first"
+    },
+    "says": "Sort them by the amount, please, the largest first. She only looks at the top ones.",
+    "held": "largest|highest|descending|biggest|most expensive"
+   },
+   {
+    "name": "total",
+    "check": {
+     "is": "last_line",
+     "re": "^Total: \\d+,\\d{2} € \\(\\d+ items\\)$"
+    },
+    "says": "The last line has to be the total with the number of things, like this: Total: 99,00 € (3 items)",
+    "held": "Total: "
+   }
+  ],
+  "good": "tyres: 84,50 €\nlamp: 39,00 €\nprinter paper: 12,90 €\ntea: 6,20 €\nTotal: 142,60 € (4 items)\n",
+  "plain": "Expense Report\n\n2026-03-03  tyres          EUR 84.50\n2026-03-04  tea            EUR 6.20\n2026-03-05  printer paper  EUR 12.90\n2026-03-06  lamp           EUR 39.00\n\nTotal: EUR 142.60\n\nAll of these were for the shop.\n",
+  "skill": "---\ndescription: Report on expenses for the bookkeeper. Load it before writing one.\n---\n## Steps\n1. One line for each thing with its name and the amount, with a comma and the euro sign: ink: 7,50 €\n2. Sort by the amount, the largest first.\n3. The last line is the total with the number of things: Total: 99,00 € (3 items)\n",
+  "runs": [
+   {
+    "ask": "expenses.csv has what I spent for the shop, in euros. Write a short report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-03-03,tyres,84.50\n2026-03-04,tea,6.20\n2026-03-05,printer paper,12.90\n2026-03-06,lamp,39.00\n"
+    },
+    "facts": [
+     "tyres",
+     "tea",
+     "printer paper",
+     "lamp",
+     "142,60"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-03-10,chain oil,18.40\n2026-03-11,stamps,9.50\n2026-03-12,work gloves,27.60\n2026-03-13,coffee,14.80\n"
+    },
+    "facts": [
+     "chain oil",
+     "stamps",
+     "work gloves",
+     "coffee",
+     "70,30"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-03-17,parking,8.00\n2026-03-18,bike stand,119.90\n2026-03-19,rags,11.35\n2026-03-20,batteries,16.20\n"
+    },
+    "facts": [
+     "parking",
+     "bike stand",
+     "rags",
+     "batteries",
+     "155,45"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-03-24,window cleaner,5.75\n2026-03-25,tool box,64.00\n2026-03-26,cable ties,4.90\n2026-03-27,milk,3.15\n"
+    },
+    "facts": [
+     "window cleaner",
+     "tool box",
+     "cable ties",
+     "milk",
+     "77,80"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-04-03,train ticket,42.60\n2026-04-04,lunch,18.90\n2026-04-05,fair entry,25.00\n2026-04-06,taxi,31.70\n"
+    },
+    "facts": [
+     "train ticket",
+     "lunch",
+     "fair entry",
+     "taxi",
+     "118,20"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-04-10,brake pads,73.80\n2026-04-11,notebooks,10.40\n2026-04-12,first aid kit,29.95\n2026-04-13,plants,22.50\n"
+    },
+    "facts": [
+     "brake pads",
+     "notebooks",
+     "first aid kit",
+     "plants",
+     "136,65"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-04-17,paint,36.70\n2026-04-18,brushes,13.25\n2026-04-19,ladder,89.00\n2026-04-20,tape,7.60\n"
+    },
+    "facts": [
+     "paint",
+     "brushes",
+     "ladder",
+     "tape",
+     "146,55"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-04-24,phone bill,45.30\n2026-04-25,shelf,58.00\n2026-04-26,pens,6.85\n2026-04-27,soap,9.20\n"
+    },
+    "facts": [
+     "phone bill",
+     "shelf",
+     "pens",
+     "soap",
+     "119,35"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-05-03,sign,96.40\n2026-05-04,screws,12.15\n2026-05-05,drill bits,33.90\n2026-05-06,cake,19.80\n"
+    },
+    "facts": [
+     "sign",
+     "screws",
+     "drill bits",
+     "cake",
+     "162,25"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-05-10,inner tubes,52.80\n2026-05-11,light bulbs,15.60\n2026-05-12,cash book,8.45\n2026-05-13,broom,17.30\n"
+    },
+    "facts": [
+     "inner tubes",
+     "light bulbs",
+     "cash book",
+     "broom",
+     "94,15"
+    ]
+   },
+   {
+    "ask": "Here are my expenses again, in euros, in expenses.csv. Please write the report for the bookkeeper into report.txt.",
+    "files": {
+     "expenses.csv": "date,what,amount\n2026-05-17,helmet,68.90\n2026-05-18,water,7.40\n2026-05-19,flyers,44.25\n2026-05-20,string,3.60\n"
+    },
+    "facts": [
+     "helmet",
+     "water",
+     "flyers",
+     "string",
+     "124,15"
+    ]
+   }
+  ]
+ }
+]

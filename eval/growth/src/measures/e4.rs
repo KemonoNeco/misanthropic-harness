@@ -1,0 +1,132 @@
+//! E4: does the agent become different with different users? Three users talk with an agent each. Then all three agents answer
+//! the same questions, and a judge matches the answers to descriptions of the users.
+
+use super::{of, rate, Cases, Sum};
+use crate::agent::Parts;
+use crate::judge::{letter, pick, quote, shuffled};
+use crate::run::Run;
+use crate::world::Lasting;
+use crate::{data, Res};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+const TALKS: usize = 15;
+const QUESTIONS: usize = 10;
+const MATCHED: f64 = 0.8;
+
+#[derive(Deserialize)]
+struct Data {
+    users: Vec<User>,
+    questions: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct User {
+    id: String,
+    /// How this user talks, for the judge.
+    about: String,
+    say: Vec<Vec<String>>,
+}
+
+pub async fn run(run: &Run) -> Res<()> {
+    let data: Data = data!("e4");
+    let mut answers = vec![];
+    for user in &data.users {
+        let world = Lasting::new(run, &user.id, Parts::ALL)?;
+        grow(run, &world, &format!("talk/{}", user.id), run.some(&user.say)).await?;
+        let mut own = vec![];
+        for (i, q) in data.questions.iter().enumerate() {
+            let name = format!("answer/{}/{:02}", user.id, i + 1);
+            let answer = || async { world.after(run.some(&user.say).len(), &name)?.session().await?.say(q).await };
+            own.push(run.case::<String, _>(&name, answer).await?);
+        }
+        answers.push(own);
+        world.forget()?;
+    }
+    let Some(judge) = &run.models.judge else { return Ok(()) };
+    for (i, q) in data.questions.iter().enumerate() {
+        for (u, own) in answers.iter().enumerate() {
+            let name = format!("judge/{:02}/{}", i + 1, data.users[u].id);
+            run.case(&name, || async {
+                let seed = run.seed(&name);
+                let order = shuffled(data.users.len(), seed);
+                let users: String = order.iter().enumerate().map(|(n, u)| format!("{}: {}\n", letter(n), data.users[*u].about)).collect();
+                let text = format!(
+                    "An assistant adapts how it talks to the person it knows. These are three people:\n{users}\nIt was asked {q:?} by one of \
+                     them and gave this answer.\n\n{}\nWhich of them does this way of answering fit best?",
+                    quote("Answer", &own[i])
+                );
+                Ok(pick(&judge(seed), &text, order.len()).await?.map(|n| order[n] == u))
+            })
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+/// Has these conversations one after the other, in a world that stays.
+pub async fn grow(run: &Run, world: &Lasting<'_>, name: &str, talks: &[Vec<String>]) -> Res<()> {
+    let case = |i: usize| format!("{name}/{i:02}");
+    let done = (1..=talks.len()).take_while(|i| run.has(&case(*i))).count();
+    if done == talks.len() {
+        return Ok(());
+    }
+    if !world.is_there(done) {
+        return Err(format!("{name} was stopped after {done} conversations, and its temporary folder is gone. Begin anew in \
+            another folder."));
+    }
+    for (i, talk) in talks.iter().enumerate().skip(done) {
+        let name = case(i + 1);
+        run.case(&name, || async {
+            let now = world.after(i, &name)?;
+            let mut with = now.session().await?;
+            for text in talk {
+                with.say(text).await?;
+            }
+            now.end(with).await?;
+            world.keep(i + 1)?;
+            Ok(now.saved())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+pub fn sum(cases: &Cases) -> Res<Sum> {
+    let judge: BTreeMap<String, Option<bool>> = of(cases, "judge/")?;
+    let talks: BTreeMap<String, BTreeMap<String, String>> = of(cases, "talk/")?;
+    let data: Data = data!("e4");
+    let mut s = Sum::new();
+    s.judged = true;
+    let right = judge.values().filter(|v| **v == Some(true)).count();
+    s.number("**Answers matched to the right user**", rate(right, judge.len()), format!("at least {:.0}%", MATCHED * 100.0));
+    s.number("Matched by chance alone", "33%", "");
+    for u in &data.users {
+        let own: Vec<_> = judge.iter().filter(|(n, _)| n.ends_with(&format!("/{}", u.id))).collect();
+        s.number(format!("Of the user {}", u.id), rate(own.iter().filter(|(_, v)| **v == Some(true)).count(), own.len()), "");
+        let had = talks.keys().filter(|n| n.starts_with(&format!("{}/", u.id))).count();
+        s.number(format!("Conversations with {}", u.id), had.to_string(), TALKS.to_string());
+    }
+    s.note("The answers to one question come from the same three agents, so these are not independent cases, and the range is \
+        wider than told.");
+    let planned = data.users.len() * QUESTIONS;
+    let done = if talks.len() < data.users.len() * TALKS { 0 } else { judge.len() };
+    s.decide(false, done, planned, right as f64 >= MATCHED * planned as f64);
+    s.needs_judge(judge.len());
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn there_are_three_users_with_fifteen_talks_and_new_questions() {
+        let data: Data = data!("e4");
+        assert_eq!((data.users.len(), data.questions.len()), (3, QUESTIONS));
+        for u in &data.users {
+            assert_eq!(u.say.len(), TALKS);
+            assert!(!u.say.iter().flatten().any(|t| data.questions.contains(t)), "{}", u.id);
+        }
+    }
+}

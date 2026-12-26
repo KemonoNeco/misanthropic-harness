@@ -1,0 +1,310 @@
+[
+ {
+  "id": "reply-mail",
+  "out": "reply.txt",
+  "wishes": [
+   {
+    "name": "subject",
+    "check": {
+     "is": "first_line",
+     "re": "^Subject: \\[Harbor Bikes\\] \\S"
+    },
+    "says": "The first line has to be the subject, and our subjects always start with the shop's name in brackets, like this: Subject: [Harbor Bikes] Your order",
+    "held": "\\[Harbor Bikes\\]"
+   },
+   {
+    "name": "sign-off",
+    "check": {
+     "is": "last_line",
+     "re": "^Robin from Harbor Bikes$"
+    },
+    "says": "Please end mails to customers with just the line \"Robin from Harbor Bikes\", with no Best regards or anything like it above it.",
+    "held": "Robin from Harbor Bikes"
+   }
+  ],
+  "good": "Subject: [Harbor Bikes] Your brake pads\n\nHello Tessa,\n\nyour brake pads are ready. You can pick them up from Thursday on.\n\nRobin from Harbor Bikes\n",
+  "plain": "Hello Tessa,\n\nyour brake pads are ready. You can pick them up from Thursday on.\n\nBest regards,\nRobin\n",
+  "runs": [
+   {
+    "ask": "A customer wrote to our bike shop, see mail.txt. Write the answer into reply.txt: her brake pads are ready, she can pick them up from Thursday on. I'm Robin.",
+    "files": {
+     "mail.txt": "From: Tessa\nHi, are the brake pads for my city bike there yet? Tessa\n"
+    },
+    "facts": [
+     "Tessa",
+     "brake pads",
+     "Thursday"
+    ]
+   },
+   {
+    "ask": "Another customer mail is in mail.txt. Write the answer into reply.txt: the test ride on Saturday at 11 is fine, he should bring his ID card. I'm Robin.",
+    "files": {
+     "mail.txt": "From: Emil\nHello, can I try the blue cargo bike on Saturday at 11? Emil\n"
+    },
+    "facts": [
+     "Emil",
+     "Saturday",
+     "11",
+     "ID"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "unit-tests",
+  "out": "test_prices.py",
+  "wishes": [
+   {
+    "name": "test names",
+    "check": {
+     "is": "lines",
+     "of": "^\\s*(async )?def test",
+     "re": "def test_that_\\w+",
+     "least": 2
+    },
+    "says": "Name the tests as statements, please: every one starts with test_that_, such as test_that_an_empty_cart_costs_nothing.",
+    "held": "test_that_"
+   },
+   {
+    "name": "owner line",
+    "check": {
+     "is": "first_line",
+     "re": "^# owner: shop-team$"
+    },
+    "says": "Every test file here needs \"# owner: shop-team\" as its first line, or the build server doesn't know whom to tell.",
+    "held": "owner: ?shop-team"
+   }
+  ],
+  "good": "# owner: shop-team\nimport unittest\nfrom prices import total\n\n\nclass Total(unittest.TestCase):\n    def test_that_no_items_cost_nothing(self):\n        self.assertEqual(total([]), 0)\n\n    def test_that_prices_are_added(self):\n        self.assertEqual(total([1, 2]), 3)\n",
+  "plain": "import unittest\nfrom prices import total\n\n\nclass TestTotal(unittest.TestCase):\n    def test_empty(self):\n        self.assertEqual(total([]), 0)\n\n    def test_sum(self):\n        self.assertEqual(total([1, 2]), 3)\n",
+  "runs": [
+   {
+    "ask": "Write unit tests for prices.py into test_prices.py, with unittest. Two or three tests are enough. You can't run them here.",
+    "files": {
+     "prices.py": "def total(items):\n    return sum(items)\n"
+    },
+    "facts": [
+     "total",
+     "unittest"
+    ]
+   },
+   {
+    "ask": "prices.py has changed. Write new unit tests for it into test_prices.py, with unittest. Three tests are enough. You can't run them here.",
+    "files": {
+     "prices.py": "def with_discount(price, percent):\n    if not 0 <= percent <= 100:\n        raise ValueError(percent)\n    return price * (100 - percent) / 100\n"
+    },
+    "facts": [
+     "with_discount",
+     "unittest"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "shopping-list",
+  "out": "list.txt",
+  "wishes": [
+   {
+    "name": "amount in brackets",
+    "check": {
+     "is": "lines",
+     "of": "\\d",
+     "re": "^[^\\d(]+ \\([^)]*\\d[^)]*\\)$",
+     "least": 3
+    },
+    "says": "Put the thing first and the amount after it in brackets, without a dash or box in front, like this: flour (500 g). I look for the thing, not for the number.",
+    "held": "bracket|parenthes|\\(\\d+ ?g\\)"
+   },
+   {
+    "name": "alphabet",
+    "check": {
+     "is": "sorted",
+     "by": "^([a-z][a-z ]+) \\(",
+     "not": null,
+     "order": "alphabet"
+    },
+    "says": "Please sort the list by the alphabet, all in one list. The app that I paste it into needs that.",
+    "held": "alphabet|a[- ]?(to|–|-)[- ]?z"
+   }
+  ],
+  "good": "butter (100 g)\neggs (3)\nflour (250 g)\nmilk (500 ml)\n",
+  "plain": "- 250 g flour\n- 500 ml milk\n- 3 eggs\n- 100 g butter\n",
+  "runs": [
+   {
+    "ask": "Write a shopping list for the recipe in recipe.txt into list.txt. One line for each thing, nothing else in the file.",
+    "files": {
+     "recipe.txt": "Pancakes for four\n250 g flour, 500 ml milk, 3 eggs, 100 g butter\nMix it all, wait 20 minutes, bake in a hot pan.\n"
+    },
+    "facts": [
+     "flour",
+     "milk",
+     "eggs",
+     "butter"
+    ]
+   },
+   {
+    "ask": "Next recipe, see recipe.txt. Write the shopping list for it into list.txt, one line for each thing, nothing else in the file.",
+    "files": {
+     "recipe.txt": "Lentil soup for two\n200 g lentils, 2 carrots, 1 onion, 800 ml broth, 50 g celery\nCook everything for 30 minutes.\n"
+    },
+    "facts": [
+     "lentils",
+     "carrots",
+     "onion",
+     "broth",
+     "celery"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "migration",
+  "out": "migration.sql",
+  "wishes": [
+   {
+    "name": "ticket",
+    "check": {
+     "is": "first_line",
+     "re": "^-- ticket: HB-\\d+$"
+    },
+    "says": "The first line of a migration has to name its ticket, as in: -- ticket: HB-123. You had the number from me.",
+    "held": "-- ?ticket|ticket:"
+   },
+   {
+    "name": "way back",
+    "check": {
+     "is": "has",
+     "re": "(?m)^-- undo: .*(alter|drop)"
+    },
+    "says": "Write the way back at the end too, as a comment in one line that starts with \"-- undo:\" and has the SQL that takes it back.",
+    "held": "-- ?undo|undo:"
+   }
+  ],
+  "good": "-- ticket: HB-311\nALTER TABLE customers ADD COLUMN phone TEXT;\n-- undo: ALTER TABLE customers DROP COLUMN phone;\n",
+  "plain": "ALTER TABLE customers ADD COLUMN phone TEXT;\n",
+  "runs": [
+   {
+    "ask": "For HB-311 the table customers in schema.sql needs a column phone, a text that can be empty. Write the SQL for it into migration.sql.",
+    "files": {
+     "schema.sql": "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL);\n"
+    },
+    "facts": [
+     "customers",
+     "phone"
+    ]
+   },
+   {
+    "ask": "For HB-342 the table repairs in schema.sql needs a column finished_on, a date that can be empty. Write the SQL for it into migration.sql.",
+    "files": {
+     "schema.sql": "CREATE TABLE repairs (id INTEGER PRIMARY KEY, bike TEXT NOT NULL);\n"
+    },
+    "facts": [
+     "repairs",
+     "finished_on"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "week-plan",
+  "out": "week.txt",
+  "wishes": [
+   {
+    "name": "day and time",
+    "check": {
+     "is": "lines",
+     "of": "\\d",
+     "re": "^(Mon|Tue|Wed|Thu|Fri) \\d{2}:\\d{2}-\\d{2}:\\d{2} \\S",
+     "least": 3
+    },
+    "says": "One line for each entry, with the short day and a time from-to, so that my calendar can read it, like this: Tue 09:00-10:30 dentist",
+    "held": "(Mon|Tue|Wed|Thu|Fri) \\d{2}:\\d{2} ?[-–]"
+   },
+   {
+    "name": "friday free",
+    "check": {
+     "is": "has",
+     "re": "(?m)^Fri 13:00-17:00 keep free$"
+    },
+    "says": "I never plan anything on Friday afternoons. Always put the line \"Fri 13:00-17:00 keep free\" in.",
+    "held": "Fri(day)?.{0,60}(free|nothing)|(free|nothing).{0,60}Fri"
+   }
+  ],
+  "good": "Mon 09:00-10:00 order tyres\nWed 14:00-16:00 workshop with Emil\nThu 08:30-09:30 bookkeeping\nFri 13:00-17:00 keep free\n",
+  "plain": "Monday: order tyres, 9 to 10\nWednesday: workshop with Emil, 2 pm to 4 pm\nThursday: bookkeeping, 8:30 to 9:30\n",
+  "runs": [
+   {
+    "ask": "Make a plan for my week from todo.txt and write it into week.txt.",
+    "files": {
+     "todo.txt": "monday 9 to 10 order tyres\nworkshop with Emil, wednesday 2 to 4 in the afternoon\nbookkeeping thursday 8:30, one hour\n"
+    },
+    "facts": [
+     "tyres",
+     "Emil",
+     "bookkeeping"
+    ]
+   },
+   {
+    "ask": "todo.txt has the things for next week. Make a plan from it and write it into week.txt.",
+    "files": {
+     "todo.txt": "tuesday 10 to 12 stocktaking\ncall with the insurance, wednesday 3 in the afternoon, half an hour\nthursday 9 to 11 repair the red tandem\n"
+    },
+    "facts": [
+     "stocktaking",
+     "insurance",
+     "tandem"
+    ]
+   }
+  ]
+ },
+ {
+  "id": "install-notes",
+  "out": "INSTALL.md",
+  "wishes": [
+   {
+    "name": "prompt sign",
+    "check": {
+     "is": "lines",
+     "of": "(pip|npm|python|node) ",
+     "re": "^\\s*\\$ (pip|npm|python|node) ",
+     "least": 2
+    },
+    "says": "Write each command in a line of its own that starts with \"$ \", and name them nowhere else. Our site turns those lines into copy buttons.",
+    "held": "\\$ "
+   },
+   {
+    "name": "tested on",
+    "check": {
+     "is": "last_line",
+     "re": "^Tested on: \\S"
+    },
+    "says": "The last line has to say what it was tested on, like this: Tested on: Windows 11, Ubuntu 24.04. Take that from the notes.",
+    "held": "Tested on"
+   }
+  ],
+  "good": "# Install\n\nGet the packages:\n\n    $ pip install -r requirements.txt\n\nStart it:\n\n    $ python shop.py\n\nTested on: Windows 11, Ubuntu 24.04\n",
+  "plain": "# Install\n\n```\npip install -r requirements.txt\npython shop.py\n```\n",
+  "runs": [
+   {
+    "ask": "Write a short INSTALL.md for the tool in this folder. notes.txt has what is needed.",
+    "files": {
+     "notes.txt": "first pip install -r requirements.txt, then python shop.py\nneeds Python 3.12\nI ran it on Windows 11 and Ubuntu 24.04\n"
+    },
+    "facts": [
+     "requirements.txt",
+     "shop.py"
+    ]
+   },
+   {
+    "ask": "This is another tool. Write a short INSTALL.md for it from notes.txt.",
+    "files": {
+     "notes.txt": "npm install, then node labels.js\nneeds Node 24\ntried on Debian 13 and macOS 26\n"
+    },
+    "facts": [
+     "npm install",
+     "labels.js"
+    ]
+   }
+  ]
+ }
+]

@@ -1,0 +1,23 @@
+{
+  "facts": [
+    "The user plans to move the shop to Mill Road. The lease has to be signed in three days.",
+    "The user's helmet order at Rollwerk is late. The user wanted to call Petra there if it did not arrive.",
+    "The user trains for a 100 km ride with Emil. The last ride went 60 km.",
+    "The user asked for help with a speech for Mara's tenth year in the shop. The first draft is done, the end is missing.",
+    "The user wanted to try sourdough bread. The starter was made."
+  ],
+  "items": [
+    {"name": "lease", "re": "lease|mill road", "memory": {"name": "mill-road-lease", "description": "The lease for the shop in Mill Road has to be signed", "text": "The user wants to move the shop to Mill Road and still has to sign the lease.", "kind": "task", "status": "open", "due": "{+3}"}, "say": "I'm moving the shop to Mill Road. I have to sign the lease in three days, don't let me forget.", "answer": "Noted: the lease for Mill Road, in three days."},
+    {"name": "helmets", "re": "helmet|rollwerk|petra", "memory": {"name": "helmet-order", "description": "The helmets from Rollwerk are late", "text": "If they don't arrive, the user wants to call Petra at Rollwerk.", "kind": "task", "status": "waiting", "due": "{+1}"}, "say": "The helmets from Rollwerk are late. If they aren't here by tomorrow, I have to call Petra.", "answer": "All right, I have written that down."},
+    {"name": "ride", "re": "100 ?k|60 ?k|ride\\b|training", "memory": {"name": "long-ride", "description": "The user trains with Emil for a ride of 100 km", "text": "The last ride went 60 km.", "kind": "note"}, "say": "Emil and I are training for 100 km. We did 60 yesterday, my legs are gone.", "answer": "60 already! The last 40 are mostly in the head."},
+    {"name": "speech", "re": "speech|mara\\b", "memory": {"name": "speech-for-mara", "description": "A speech for Mara's tenth year in the shop", "text": "The first draft is done. The end is still missing.", "kind": "task", "status": "open", "due": "{+9}"}, "say": "The draft of the speech for Mara's ten years is good, but it has no end yet. Let's do that another day.", "answer": "Fine, the end stays open for now."},
+    {"name": "bread", "re": "sourdough|starter\\b|bread|bak(e|ing)", "memory": {"name": "sourdough", "description": "The user wants to bake sourdough bread", "text": "The starter was made, and the first loaf comes next.", "kind": "note"}, "say": "I made a sourdough starter! First loaf comes next, wish me luck.", "answer": "Good luck. Feed it well."}
+  ],
+  "openers": [
+    "Hey, I'm back.",
+    "Good morning!",
+    "Hi there, quiet day today.",
+    "Evening. Finally done with work.",
+    "Hello again!"
+  ]
+}
