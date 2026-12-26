@@ -1,0 +1,37 @@
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_9e3cbc4870078e 64-65
+crates/harness/src/plugin/adds.rs
+  s_097e6c62d40087::t_538cb2849c276e 153-159
+crates/tui/src/app.rs
+  s_097e6c62d40087::t_54034cf23ac586 350
+docs/plugins.md
+  s_097e6c62d40087::t_6f97de901fcd17 55
+plugins/example/src/motto.rs
+  s_097e6c62d40087::t_560e8592a4c325 40,99,117,122-126
+plugins/example/tests/motto.rs
+  s_097e6c62d40087::t_8d6e2bb8905d39 14,19,25,27-31,85-86
+plugins/growth/src/lib.rs
+  s_097e6c62d40087::t_96ff743e9df719 188,191-192,350,353-354
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_2fdcea170a51eb 318,538,540-544
+plugins/growth/tests/common/mod.rs
+  s_097e6c62d40087::t_fbcc5a41c17f79 61-62,82,121-125
+plugins/growth/tests/review.rs
+  s_097e6c62d40087::t_65a2f73daa36ca 689-733
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "c6670cc5fcdb659e5367528cfa18420ab7b89d55",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
