@@ -12,13 +12,14 @@ use crate::agent::shorten;
 use crate::effects;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
-use crate::model::ToolCall;
+use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{self, hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
 use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
+use crate::talk::Talk;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Something the user has to decide. `input` is exactly what would run.
 #[derive(Clone, Debug)]
@@ -235,6 +236,8 @@ struct Book {
     foreign: Foreign,
     /// Whether there was any such text, however short.
     heard_others: bool,
+    /// What the user and the main agent said and did.
+    talk: Talk,
 }
 
 /// The command of a call, or a path in one of its spellings.
@@ -331,6 +334,7 @@ impl Shared {
         if let Some(at) = book.user_messages.iter().rposition(|m| m == user_text) {
             book.user_messages.remove(at);
         }
+        book.talk.take_back(user_text);
     }
 
     /// Call this with text by others that reaches an agent in another way than as a call's output.
@@ -353,6 +357,22 @@ impl Shared {
     /// Whether this session had text from a connector, the web or another place outside before it.
     pub fn heard_others(&self) -> bool {
         self.book().heard_others
+    }
+
+    /// Keeps a message of the main agent's conversation.
+    pub(crate) fn tell(&self, m: &Message) {
+        self.book().talk.hear(0, SystemTime::now(), m);
+    }
+
+    /// Goes on from what was said in an earlier run.
+    pub(crate) fn told_before(&self, talk: Talk) {
+        self.book().talk = talk;
+    }
+
+    /// What the user said when they declined a call.
+    fn said_no(&self, why: String) {
+        self.tell(&Message::User(why.clone()));
+        self.book().user_messages.push(why);
     }
 
     /// The refused deed that this text asks another agent for, if it names one word for word.
@@ -541,6 +561,10 @@ impl Job {
     /// Whether this session had text from a connector, the web or another place outside before it.
     pub fn heard_others(&self) -> bool {
         self.shared.heard_others()
+    }
+    /// What the user and the main agent said and did so far. For a session that goes over a saved one, what was said there.
+    pub fn talk(&self) -> Talk {
+        self.shared.book().talk.clone()
     }
     /// The agent that made this call, and its session.
     pub fn sender(&self) -> Sender {
@@ -1079,7 +1103,7 @@ impl Guard {
             words(&call.input, &mut all);
             plan.shapes_self = Some(all);
         }
-        if plan.shapes_self.as_deref().is_some_and(has_secret) {
+        if plan.shapes_self.as_deref().is_some_and(|t| has_secret(t) || self.hide(t.into()) != t) {
             return refused("hidden key", "This holds a key or password, and those are not kept in what you write about yourself. Leave it out.");
         }
         // What stays for later sessions could else bring them the words of others as the agent's own.
@@ -1498,12 +1522,12 @@ impl Guard {
                 let next = match answer {
                     Answer::NoBecause(why) if call.name == PLAN => {
                         let next = format!("They said: {why}\n{STILL_ON} Change the plan to fit, then call {PLAN} with it.");
-                        self.shared.book().user_messages.push(why);
+                        self.shared.said_no(why);
                         next
                     }
                     Answer::NoBecause(why) => {
                         let next = format!("They said: {why}\nGo by that, and don't try a variant of the call unless they ask for it.");
-                        self.shared.book().user_messages.push(why);
+                        self.shared.said_no(why);
                         next
                     }
                     _ if call.name == PLAN => {

@@ -16,6 +16,7 @@ use crate::tools::{cut, todo, Spec, Tool};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -56,6 +57,8 @@ pub enum Event {
     /// A plugin kept back a message that waited when [`Agent::say`] was called. The model never gets it and it is not saved.
     /// `say` goes on with the rest, so this is the only way to hear of it. Elsewhere the turn ends with [`Ended::EndedBy`].
     KeptBack { plugin: String, why: String },
+    /// A plugin has something to tell the user, such as a change that it made. The model does not hear it.
+    Plugin { plugin: String, text: String, data: Value },
 }
 
 /// Gets the events of an agent. It is called while the agent works, so it has to be quick.
@@ -349,6 +352,8 @@ pub struct Agent {
     first: Vec<String>,
     /// The files that the system prompt was made from.
     sources: Vec<Source>,
+    /// Makes the system prompt again, with what plugins have for it now.
+    renew: Option<Arc<Renew>>,
     /// Messages from outside the turn.
     steer: Steer,
     /// A message that the hooks have not decided on. It stays here if the turn is dropped meanwhile.
@@ -365,6 +370,9 @@ pub struct Agent {
 
 /// What the session wants saved besides an agent. It is told whether the model has yet to hear what `first` holds.
 pub(crate) type More = dyn Fn(bool, &Saved) -> States + Send + Sync;
+
+/// Gives the system prompt as it should be from now on.
+pub(crate) type Renew = dyn Fn() -> String + Send + Sync;
 
 /// Where an agent is saved.
 pub(crate) struct Keep {
@@ -436,6 +444,7 @@ impl Agent {
             summaries: None,
             first: vec![],
             sources: vec![],
+            renew: None,
             steer: Steer::default(),
             unheard: None,
             skipped: false,
@@ -482,7 +491,15 @@ impl Agent {
         self
     }
 
-    pub(crate) fn hears_first(mut self, text: String) -> Agent {
+    /// Makes the prompt again after each summary, when the service has to read everything anew anyway.
+    pub(crate) fn renewed_by(mut self, renew: Option<Arc<Renew>>) -> Agent {
+        self.renew = renew;
+        self
+    }
+
+    /// Something that the model hears first in the next turn, such as a task by the program. It never counts as the user's
+    /// word. With it, [`Agent::go_on`] can begin a conversation in which the user says nothing.
+    pub fn hears_first(mut self, text: String) -> Agent {
         self.first.push(text);
         self
     }
@@ -618,6 +635,9 @@ impl Agent {
     fn push(&mut self, m: Message) {
         if self.keep.is_some() {
             self.unsaved.push(Line::message(&m));
+        }
+        if self.name.is_none() {
+            self.guard.shared().tell(&m);
         }
         self.messages.push(m);
     }
@@ -1295,6 +1315,9 @@ impl Agent {
         self.kept = (0, 0);
         self.summed = true;
         self.no_summary = false;
+        if let Some(renew) = &self.renew {
+            self.options.system = renew();
+        }
         self.next_try = self.size() + self.size() / 10;
         if self.keep.is_some() {
             self.unsaved.push(Line::fresh(&self.messages));

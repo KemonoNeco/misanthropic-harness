@@ -5,6 +5,7 @@ use super::*;
 use crate::memory::{fits, Memory, Scope, ABOUT_BYTES, PROFILE_BYTES, TEXT_BYTES};
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +24,10 @@ struct SaveArgs {
     scope: Option<Scope>,
     #[serde(default)]
     from_user: bool,
+    /// What plugins added to the memory.
+    kind: Option<String>,
+    #[serde(skip)]
+    fields: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -67,7 +72,7 @@ struct MemoryTool(Spec, Which, Arc<Memory>);
 pub(crate) fn tools(memory: &Arc<Memory>) -> Vec<Arc<dyn Tool>> {
     let tool = |which, name: &str, text: &str, properties: Value, required: Value| {
         let schema = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
-        Arc::new(MemoryTool(Spec::new(name, text, schema), which, memory.clone())) as Arc<dyn Tool>
+        MemoryTool(Spec::new(name, text, schema), which, memory.clone())
     };
     let mut all = vec![
         tool(
@@ -116,6 +121,16 @@ pub(crate) fn tools(memory: &Arc<Memory>) -> Vec<Arc<dyn Tool>> {
             json!(["name"]),
         ),
     ];
+    let (kinds, fields) = memory.told_kinds();
+    if !kinds.is_empty() {
+        let about = kinds.iter().map(|(name, about)| format!("{name}: {about}")).collect::<Vec<_>>().join("\n");
+        let names: Vec<_> = std::iter::once("note").chain(kinds.iter().map(|(n, _)| n.as_str())).collect();
+        let properties = &mut all[1].0.schema["properties"];
+        properties["kind"] = json!({"type": "string", "enum": names, "description": format!("note: anything else. Default: what the memory is, and note for a new one\n{about}")});
+        for (name, about) in fields {
+            properties[name] = json!({"type": "string", "description": about});
+        }
+    }
     let moved = memory.moved();
     if !moved.is_empty() {
         all.push(tool(
@@ -129,7 +144,7 @@ pub(crate) fn tools(memory: &Arc<Memory>) -> Vec<Arc<dyn Tool>> {
             json!(["was_in"]),
         ));
     }
-    all
+    all.into_iter().map(|t| Arc::new(t) as Arc<dyn Tool>).collect()
 }
 
 impl MemoryTool {
@@ -138,8 +153,24 @@ impl MemoryTool {
         Ok(match self.1 {
             Which::Read => Ask::Read(args(name, input)?),
             Which::Save => {
-                let a: SaveArgs = args(name, input)?;
+                let (kinds, known) = self.2.told_kinds();
+                let (mut input, mut fields) = (input.clone(), BTreeMap::new());
+                if let Some(all) = input.as_object_mut() {
+                    for (name, _) in known {
+                        if let Some(v) = all.shift_remove(&name) {
+                            fields.insert(name, v.as_str().unwrap_or_default().trim().to_string());
+                        }
+                    }
+                }
+                let mut a: SaveArgs = args(name, &input)?;
+                a.fields = fields;
+                if a.kind.as_ref().is_some_and(|k| k != "note" && !kinds.iter().any(|(n, _)| n == k)) {
+                    return Err(format!("There is no kind of memory called {}.", a.kind.unwrap_or_default()));
+                }
                 fits(&a.name, &a.description, &a.text, a.from_user)?;
+                if a.kind.is_some() {
+                    self.2.fits_kind(a.kind.as_deref(), &a.fields, &a.text)?;
+                }
                 Ask::Save(a)
             }
             Which::Delete => {
@@ -162,7 +193,10 @@ impl Tool for MemoryTool {
         let mut plan = Plan::from(Access::Own);
         match self.ask(input)? {
             Ask::Read(_) => {}
-            Ask::Save(a) => plan.remembers = Some(format!("{}\n{}", a.description, a.text)),
+            Ask::Save(a) => {
+                let fields = a.fields.values().map(|v| format!("\n{v}")).collect::<String>();
+                plan.remembers = Some(format!("{}\n{}{fields}", a.description, a.text));
+            }
             Ask::Delete(a) if a.for_good => {
                 plan.effects.push(XEffect::PermanentDelete);
                 let whose = if a.scope == Some(Scope::User) { "all projects" } else { "this project" };
@@ -188,7 +222,9 @@ impl Tool for MemoryTool {
         blocking(move || {
             let done = ask.and_then(|ask| match ask {
                 Ask::Read(a) => memory.read(&a.names, a.query.as_deref()),
-                Ask::Save(a) => memory.save(&a.name, &a.description, &a.text, a.scope, a.from_user),
+                Ask::Save(a) => {
+                    memory.save(&a.name, &a.description, &a.text, a.scope, a.from_user, (a.kind.as_deref(), a.fields))
+                }
                 Ask::Delete(a) => memory.delete(&a.name, a.scope, a.for_good),
                 Ask::Adopt(a) => memory.adopt(&a.was_in, a.same),
             });

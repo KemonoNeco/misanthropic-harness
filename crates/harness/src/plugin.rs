@@ -8,13 +8,16 @@
 //!
 //! [`Config::plugins`]: crate::session::Config::plugins
 
+mod adds;
 mod calls;
 pub(crate) mod hooks;
 
+pub use adds::{Events, MemoryKind, Rank, Section, Shown, Skills};
 pub use calls::{Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Then, Told, CARRIED_BYTES};
 
+use crate::agent::Listener;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -143,6 +146,9 @@ pub struct Registry {
     pub(crate) main_tools: Vec<Arc<dyn Tool>>,
     pub(crate) instructions: String,
     pub(crate) guarded: Vec<PathBuf>,
+    pub(crate) sections: Vec<Section>,
+    pub(crate) skills: Vec<Skills>,
+    pub(crate) kinds: Vec<MemoryKind>,
     base: Base,
     say: Say,
 }
@@ -155,6 +161,11 @@ pub(crate) struct Base {
     pub address: Address,
     pub judge: Arc<dyn Model>,
     pub states: States,
+    pub events: Option<Listener>,
+    /// The folder of the agent, if it has one, and the id of the session.
+    pub agent: Option<PathBuf>,
+    pub session: String,
+    pub utc_offset: i32,
 }
 
 impl Say {
@@ -174,6 +185,9 @@ impl Registry {
             main_tools: vec![],
             instructions: String::new(),
             guarded: vec![],
+            sections: vec![],
+            skills: vec![],
+            kinds: vec![],
             say: Say::default(),
         }
     }
@@ -189,6 +203,11 @@ impl Registry {
 
     /// Fails if a plugin's tool has the name of another tool. The guard and the user's rules know tools by their names.
     pub(crate) fn check_names<'a>(&self, others: impl Iterator<Item = &'a str>) -> io::Result<()> {
+        let mut kinds: HashSet<&str> = ["note", "profile"].into();
+        if let Some(k) = self.kinds.iter().find(|k| !kinds.insert(&k.name)) {
+            let text = format!("A plugin adds a kind of memory called {}, but that name is taken.", k.name);
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, text));
+        }
         let mut taken: HashSet<_> = others.chain(RESERVED.iter().copied()).map(str::to_lowercase).collect();
         for tool in self.tools.iter().chain(&self.main_tools) {
             let name = &tool.spec().name;
@@ -210,6 +229,41 @@ impl Registry {
     /// The session's settings, such as its project folder.
     pub fn settings(&self) -> &Arc<Settings> {
         &self.base.settings
+    }
+
+    /// The folder of the agent that the session is with, if it has one.
+    pub fn agent_folder(&self) -> Option<&Path> {
+        self.base.agent.as_deref()
+    }
+
+    /// The id of the session.
+    pub fn session(&self) -> &str {
+        &self.base.session
+    }
+
+    /// How many minutes the user's clock is ahead of UTC, as the program says. See [`day`](crate::layers::day).
+    pub fn utc_offset(&self) -> i32 {
+        self.base.utc_offset
+    }
+
+    /// Tells the program something, for its user.
+    pub fn events(&self) -> Events {
+        Events { plugin: self.plugin.clone(), to: self.base.events.clone() }
+    }
+
+    /// Adds a part of the prompt that is read again whenever the conversation is summed up.
+    pub fn section(&mut self, section: Section) {
+        self.sections.push(section);
+    }
+
+    /// Adds a folder of skills with a heading and room of its own in the list.
+    pub fn skills(&mut self, skills: Skills) {
+        self.skills.push(skills);
+    }
+
+    /// Adds a kind of memory. Nothing changes if the session has no memory.
+    pub fn memory_kind(&mut self, kind: MemoryKind) {
+        self.kinds.push(kind);
     }
 
     /// Sends the main agent notices, for example when long work ends.

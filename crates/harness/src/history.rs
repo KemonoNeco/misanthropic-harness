@@ -165,6 +165,11 @@ impl History {
         History { store: saver.store().clone(), session: saver.session().into(), agent, project: project.into() }
     }
 
+    /// For a session that goes over a saved one and is not saved itself.
+    pub fn over(store: &Store, session: &str, agent: Option<String>, project: &Path) -> History {
+        History { store: store.clone(), session: session.into(), agent, project: project.into() }
+    }
+
     /// The project folders that are this project, as JSON.
     fn projects(&self) -> Result<String, String> {
         let all: Vec<String> = {
