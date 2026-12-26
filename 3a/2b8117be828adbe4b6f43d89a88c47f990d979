@@ -1,0 +1,21 @@
+.claude/skills/evaluate-models/SKILL.md
+  s_097e6c62d40087::t_27ace7c1ce6e74 64-65
+spec/COVERAGE.md
+  s_097e6c62d40087::t_046a9abbcc0802 21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a2b8117be828adbe4b6f43d89a88c47f990d979",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
