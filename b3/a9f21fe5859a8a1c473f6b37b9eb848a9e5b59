@@ -1,0 +1,32 @@
+plugins/growth/tests/review.rs
+  s_08d1bf5236c800::t_e33e25d2abf842 255-256,265,520-522,937-959
+  s_08d1bf5236c800::t_d14f4bae4e335d 960-961
+programs/discord/src/main.rs
+  s_08d1bf5236c800::t_e33e25d2abf842 255
+  s_08d1bf5236c800::t_f2598e8a2b983a 41-42,78,126
+plugins/growth/src/review.rs
+  s_08d1bf5236c800::t_f2598e8a2b983a 27-29,41,44-45,62,339
+  s_08d1bf5236c800::t_e33e25d2abf842 137-139
+programs/discord/src/rooms.rs
+  s_08d1bf5236c800::t_f2598e8a2b983a 560,796-797,799
+programs/discord/README.md
+  s_08d1bf5236c800::t_f2598e8a2b983a 34
+plugins/growth/src/tidy.rs
+  s_08d1bf5236c800::t_f2598e8a2b983a 36-37,39,65,91-96,160-161
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b3a9f21fe5859a8a1c473f6b37b9eb848a9e5b59",
+  "prompts": {},
+  "sessions": {
+    "s_08d1bf5236c800": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "deb7b2cb-28b6-4ab5-a81d-64df1a24dff1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
