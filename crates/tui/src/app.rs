@@ -388,6 +388,8 @@ impl App {
         }
         if let Some(open) = &mut self.open {
             match (open, key.code) {
+                // Whoever asked goes on without an answer.
+                (Open::Picking(p), KeyCode::Esc) if p.may_skip() => self.open = None,
                 // There is no answer to give, so the turn ends.
                 (Open::Picking(_), KeyCode::Esc) => {
                     self.open = None;

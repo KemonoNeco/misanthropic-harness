@@ -56,6 +56,8 @@ project.
 
 A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and
 `Question::heard_others` whether text by others was there before, which the call may come from. See [again.rs](../plugins/example/src/again.rs).
+It can put a question of its own to them with `Approver::choose`. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
+and does not stop the turn.
 
 A tool can also call other tools while it runs, with `Job::caller`.
 

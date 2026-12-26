@@ -93,6 +93,10 @@ pub struct Choice {
     /// A short title. Not in the schema, but models that know Claude Code send one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub header: Option<String>,
+    /// The work goes on without an answer, such as for an offer. Esc then only closes the question, and gives no answers. Only code
+    /// can say so, not a model.
+    #[serde(skip)]
+    pub may_skip: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

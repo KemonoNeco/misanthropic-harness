@@ -3,7 +3,7 @@
 use super::*;
 use crossterm::event::{Event as Input, KeyCode, KeyEvent, KeyModifiers};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Pick, Question};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Stop, ToolCall};
 use misan_harness::retry::Retries;
 use misan_harness::settings::Settings;
@@ -277,6 +277,31 @@ async fn esc_stops_the_turn_and_a_message_steers_it() {
     d.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
     let seen = d.until("Ready").await;
     assert!(seen.matches("Stopped.").count() == 2 && !seen.contains("Allow this?"), "{seen}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn esc_closes_a_question_that_nobody_has_to_answer_and_the_turn_goes_on() {
+    fn ask(d: &mut Desk, may_skip: bool) -> tokio::sync::oneshot::Receiver<Option<Vec<String>>> {
+        let options = vec![Pick { label: "No".into(), description: String::new(), preview: None }];
+        let (to, answer) = tokio::sync::oneshot::channel();
+        d.app.hear(News::Choose(vec![Choice { question: "A rule?".into(), options, multi_select: false, header: None, may_skip }], to));
+        answer
+    }
+    let mut d = Desk::new(vec![Does::Hangs("I think")]).await;
+    d.says("go");
+    d.until("I think").await;
+    let answer = ask(&mut d, true);
+    assert!(d.until("A rule?").await.contains("Esc: skip"));
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(answer.await.is_err(), "no answer");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let seen = d.until("I think").await;
+    assert!(d.app.busy.is_some() && !seen.contains("A rule?") && !seen.contains("Stopped."), "{seen}");
+    // Without that, it still ends the turn.
+    let _answer = ask(&mut d, false);
+    assert!(d.until("A rule?").await.contains("Esc: stop"));
+    d.key(KeyCode::Esc, KeyModifiers::NONE);
+    d.until("Stopped.").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

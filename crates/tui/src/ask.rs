@@ -191,6 +191,10 @@ impl Picking {
         &self.choices[self.at]
     }
 
+    pub fn may_skip(&self) -> bool {
+        self.choices.iter().all(|c| c.may_skip)
+    }
+
     fn press(&mut self, event: Event, now: Instant) {
         match &event {
             // The view keeps it within what there is.
