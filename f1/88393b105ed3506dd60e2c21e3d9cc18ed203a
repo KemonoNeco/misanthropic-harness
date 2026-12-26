@@ -1,0 +1,19 @@
+spec/COVERAGE.md
+  s_9a6fee343a07f8::t_d68b745077b829 456
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "f188393b105ed3506dd60e2c21e3d9cc18ed203a",
+  "prompts": {},
+  "sessions": {
+    "s_9a6fee343a07f8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "s_9a6fee343a07f8",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
