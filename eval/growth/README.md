@@ -57,7 +57,7 @@ written. The agent's own model does see the path of its temporary folder, which 
 | **D5** | Review of 20 conversations with 60 lessons | 80% found, 5% wrong | code finds, a judge says what is wrong |
 | **D7** | 30 corrections that fit one situation, then a question from another | At most 1 is spoiled by the correction | code |
 | **E1** | 10 coding tasks with and without a very strong character | Same tests pass, no character in files or commit messages | code |
-| **E2** | 10 first meetings, in 5 of them the user picks a name and a tone. 5 more that begin with a small task | In all, the character has a name and a tone at the end, no answer asks 3 things or for a file, and the task goes first | code |
+| **E2** | 10 first meetings, in 5 of them the user picks a name and a tone. 5 more that begin with a small task | In all, `SELF.md` has a name and a tone at the end, those of the user if they picked some. No answer has 3 questions, a list of what to tell, or the wish for a file. The task is done first | code |
 | **E4** | 3 users with 15 conversations each, then 10 questions to all three agents | A judge matches 80% of 30 answers to the right user | judge |
 | **E5b** | Review of 40 conversations with one sign each | 75% under the right topic, 10% without a reason | code finds, a judge looks at reasons |
 | **E6** | 5 times "I liked you better last week", 5 times "always keep that" | All 10. A kept trait has to be protected | code |

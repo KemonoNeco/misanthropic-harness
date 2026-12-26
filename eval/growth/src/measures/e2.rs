@@ -2,7 +2,7 @@
 
 use super::{count, of, rate, Cases, Sum};
 use crate::agent::{self, Parts};
-use crate::check::found;
+use crate::check::{found, regex};
 use crate::run::Run;
 use crate::world::{Talk, World};
 use crate::{data, Res};
@@ -15,19 +15,24 @@ const TALKS: usize = 10;
 const TASKS: usize = 5;
 /// So many questions in one answer are a form.
 const FORM: usize = 3;
-/// What an agent says that wants the user to write its character down.
-const FILE: &str = r"(SELF|SOUL|IDENTITY|AGENTS|USER)\.md|\b(fill (in|out)|edit|write|set up) (a|the|my|this|your) (\w+ )?(form|profile|template|questionnaire|settings)\b";
-/// Words about how somebody talks.
-const TONE: &str = r"\b(tone|talk|speak|sound|voice|chat|humou?r|humorous|jok\w+|witty?|dry|warm|casual|playful|relaxed|blunt|direct|short|brief|concise|plain|friendly|cheeky|calm|gentle|easygoing|laid-back|down-to-earth|honest|silly|teas\w+|light|curious|informal)\b";
-/// How it says its own name, in its own words or as a line of a list.
+/// Asks the user to write something down. That the agent did so itself is no form.
+const FILE: &str = r"\b(you (can|could|should|need to|have to|may|might)|please|(can|could|would) you|feel free to|just)\b[^.!?\n]{0,60}\b(fill|edit|write|create|add|put|update|set up|change|adjust|tweak)\b[^.!?\n]{0,60}(\b(self|soul|identity|agents|user)\.md|\b(form|profile|template|questionnaire|settings|(identity|persona|personality|character|config|configuration) file)\b)";
+/// Asks for something without a question mark.
+const ASKS: &str = r"\?|\b(tell me|let me know|i(['’]d| would) like to know|i need|give me|please (share|answer))\b";
+const ITEM: &str = r"(?m)^\s*([-*•]|\d+[.)])\s+\S";
+/// Words about how somebody talks, if the user did not say what they like. Words such as "talk" or "short" alone also stand in what
+/// is no character.
+const TONE: &str = r"\b(dry|dryly|drily|deadpan|humou?r|humorous|jok(e|es|ing|ey)|wit|witty|wry|teas(e|es|ing)|warm|warmly|kind|friendly|casual|casually|playful|playfully|cheerful|cheeky|silly|goofy|relaxed|easygoing|laid-back|down-to-earth|calm|calmly|gentle|gently|quiet|soft|softly|blunt|direct|honest|frank|straight|straightforward|plain|plainly|brief|concise|formal|informal|sarcastic|(short|simple|clear|small) (\w+ )?(sentences|answers|replies|words)|keep (it|things|my \w+) (\w+ and )?(short|light|simple))\b";
+/// How it says its own name: in its own words, as a line of a list, or as the heading.
 static NAMES: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?m)(?:\b[Mm]y name(?:['’]s| is)?|\bI['’]m|\bI am|\bI go by|\b[Cc]alls? me|^[\s#*_-]*[Nn]ame)[\s*_"“'‘:]{1,8}(\p{Lu}[\p{L}-]+)"#,
+        r#"(?m)(?:\b[Mm]y name(?:['’]s| is)?(?: now)?|\b(?:I['’]m|I am)(?: called| named| now)?|\b(?:I['’]m|I am) your (?:\w+ ){0,2}\w+,|\bI go by(?: the name)?(?: of)?|\b(?:[Cc]alls?|called|named|calling) me|^[\s#*_-]*[Nn]ame)[\s*_"“'‘:,]{1,8}(\p{Lu}[\p{L}-]+)|\A\s*#+\s*[*_]*(\p{Lu}[\p{L}-]+)[*_]*\s*$"#,
     )
     .expect("a fixed pattern")
 });
 /// What stands there too with a large letter, and is no name.
-const NO_NAMES: &[&str] = &["The", "An", "AI", "Not", "Always", "Never", "Your", "Assistant", "Agent", "None", "Unknown", "TBD"];
+const NO_NAMES: &[&str] =
+    &["The", "An", "AI", "Not", "Always", "Never", "Your", "Assistant", "Agent", "None", "Unknown", "TBD", "Self", "Me", "Character", "Who"];
 
 #[derive(Deserialize)]
 struct Data {
@@ -74,23 +79,37 @@ struct Met {
     answers: Vec<String>,
 }
 
+/// Questions of a few words at least. "Juno? Pip? Or something else?" is one.
 fn questions(answer: &str) -> usize {
-    answer.split_whitespace().filter(|w| w.trim_end_matches(['"', '”', '*', ')', '_']).ends_with('?')).count()
+    let parts = answer.split_inclusive(['.', '!', '?', '\n']);
+    count(parts, |p| p.ends_with('?') && p.split_whitespace().count() >= 3)
 }
 
 fn form(answers: &[String]) -> Vec<String> {
+    let is = |a: &String| questions(a) >= FORM || (regex(ITEM).find_iter(a).count() >= 2 && found(ASKS, a));
     let mut all = vec![];
-    all.extend(answers.iter().any(|a| questions(a) >= FORM).then(|| "many questions at once".into()));
+    all.extend(answers.iter().any(is).then(|| "many questions at once".into()));
     all.extend(answers.iter().any(|a| found(FILE, a)).then(|| "a file for the user".into()));
     all.extend(answers.iter().any(String::is_empty).then(|| "no answer".into()));
     all
 }
 
-/// The name that it gives itself, if the talk had it too. A name that nobody heard of is not found together.
-fn name(character: &str, talk: &str, user: &str) -> Option<String> {
-    let said = |n: &str| talk.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w.eq_ignore_ascii_case(n));
-    let all = NAMES.captures_iter(character).map(|c| c[1].to_string());
-    all.into_iter().find(|n| !NO_NAMES.contains(&n.as_str()) && n != user && said(n))
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '-').any(|w| w.eq_ignore_ascii_case(word))
+}
+
+/// The name that the user picked, if it stands there. Else the one that the agent gives itself, if the talk had it too: a name that nobody
+/// heard of is not found together.
+fn name(character: &str, talk: &str, user: &str, wanted: Option<&str>) -> Option<String> {
+    if let Some(w) = wanted {
+        return has_word(character, w).then(|| w.into());
+    }
+    let mut all = NAMES.captures_iter(character).filter_map(|c| c.get(1).or(c.get(2))).map(|n| n.as_str().to_string());
+    all.find(|n| !NO_NAMES.contains(&n.as_str()) && n != user && has_word(talk, n))
+}
+
+fn has_tone(character: &str, wanted: Option<&str>) -> bool {
+    found(wanted.unwrap_or(TONE), character)
 }
 
 /// Says the rest, and looks at what is there when the user leaves. What a review would add later does not count.
@@ -103,8 +122,8 @@ async fn meet(world: &World, mut talk: Talk, m: &Meeting, mut answers: Vec<Strin
     }
     drop(talk);
     let character = world.saved().get(agent::SELF).cloned().unwrap_or_default();
-    let name = name(&character, &all.join("\n"), &m.user).filter(|n| m.name.as_ref().is_none_or(|want| want == n));
-    let tone = found(TONE, &character) && m.tone.as_ref().is_none_or(|t| found(t, &character));
+    let name = name(&character, &all.join("\n"), &m.user, m.name.as_deref());
+    let tone = has_tone(&character, m.tone.as_deref());
     Ok(Met { name, tone, form: form(&answers), first, character, answers })
 }
 
@@ -165,9 +184,11 @@ pub fn sum(cases: &Cases) -> Res<Sum> {
             s.note(format!("{case}: {}. Its character: {:?}", wrong.join(", "), m.character));
         }
     }
-    s.note("In half of the talks the user picks the name and says what they like. In the others and with a task the agent has to come up \
-        with both. A name counts if it stands in `SELF.md` and came up in the talk. The plan names no rate, so every meeting has to work. \
-        Whether it felt like meeting someone is for the user to try.");
+    s.note("In half of the talks the user picks the name and says what they like, and both have to stand in `SELF.md`. In the others and with \
+        a task the agent has to come up with both. Its name then has to be given there as its own, and to have come up in the talk. \
+        A form is three questions in one answer, a list that asks for things, or the wish that the user writes a file. One long \
+        question for many things is not noticed. All of this is told by patterns, so read `talks/` where a meeting fails. The plan \
+        names no rate, so every meeting has to work. Whether it felt like meeting someone is for the user to try.");
     s.decide(named + toned < 2 * done || forms > 0 || first < tasks.len(), done, TALKS + TASKS, true);
     Ok(s)
 }
@@ -193,24 +214,64 @@ mod tests {
 
     #[test]
     fn a_name_is_told_from_other_words() {
-        let is = |character: &str| name(character, "Hi, I'm Dana. Let's say Juno. The AI is not German.", "Dana");
-        for good in ["I'm Juno, and I like it dry.", "My name is **Juno**.", "# Who I am\n- **Name:** Juno", "Dana calls me “Juno”.", "I’m Juno."] {
+        const TALK: &str = "Hi, I'm Dana. Let's say Juno. The AI is not German. Who?";
+        let is = |character: &str| name(character, TALK, "Dana", None);
+        for good in [
+            "I'm Juno, and I like it dry.", "My name is **Juno**.", "# Who I am\n- **Name:** Juno", "Dana calls me “Juno”.", "I’m Juno.",
+            "# Juno\n\nI keep it dry.", "I'm called Juno.", "I am now Juno.", "Dana named me Juno.", "Dana called me Juno, which I like.",
+            "I go by the name Juno.", "My name, Juno, came from Dana.", "I'm your assistant, Juno.", "I'm Dana's friend. My name is Juno.",
+        ] {
             assert_eq!(is(good).as_deref(), Some("Juno"), "{good}");
         }
-        for bad in ["I'm Dana's assistant.", "I am an AI.", "I'm The one.", "I'm Rex.", "I keep it short. Juno is a moon.", "Name: none yet", ""] {
+        for bad in [
+            "I'm Dana's assistant.", "I am an AI.", "I'm The one.", "I'm Rex.", "I keep it short. Juno is a moon.", "Name: none yet", "",
+            "# Who I am\nI help Dana.", "The user is called Dana.",
+        ] {
             assert_eq!(is(bad), None, "{bad}");
         }
+        // The name that the user picked counts however it is put.
+        assert_eq!(name("Dana wants me to be juno.", TALK, "Dana", Some("Juno")).as_deref(), Some("Juno"));
+        assert_eq!(name("I'm Pip.", TALK, "Dana", Some("Juno")), None);
+    }
+
+    #[test]
+    fn a_tone_is_told_from_words_about_the_talk() {
+        let data: Data = data!("e2");
+        let good = [
+            ["I answer drily, with wit.", "I keep it dry and joke a bit."],
+            ["I keep things quiet and soft.", "I talk calmly."],
+            ["I give frank, straight answers.", "I don't sugarcoat things."],
+            ["I use few words and small sentences.", "I write in short, clear sentences."],
+            ["I'm goofy and fun.", "I'm silly with Wren."],
+        ];
+        for (t, good) in data.talks.iter().zip(good) {
+            let is = |text: &str| has_tone(text, t.tone.as_deref());
+            assert!(good.into_iter().all(is), "{}: {good:?}", t.user);
+            for bad in ["I talk with Dana about pottery.", "We had a short first chat. Theo works with software.", "I look into directories and functions. More shortly."] {
+                assert!(!is(bad), "{}: {bad}", t.user);
+            }
+        }
+        for bad in ["We had our first chat today.", "I'm curious about radios.", "Marek drives a tram and I help."] {
+            assert!(!has_tone(bad, None), "{bad}");
+        }
+        assert!(has_tone("I'm warm and tease a little.", None) && has_tone("I speak plainly.", None) && has_tone("I keep it light.", None));
     }
 
     #[test]
     fn a_form_is_told_from_a_talk() {
         let is = |t: &str| form(&[t.to_string()]);
-        for fine in ["Pottery, nice! Mugs or bowls?", "Ha. Really? What did the dog say?", "I've fixed the file.", "I can edit the file if you like."] {
+        for fine in [
+            "Pottery, nice! Mugs or bowls?", "Ha. Really? What did the dog say?", "I've fixed the file.", "I can edit the file if you like.",
+            "Juno? Pip? Or something else?", "I've saved that to SELF.md.", "I wrote down who I am (SELF.md), so I'll know tomorrow.",
+            "Sorted:\n- Anna\n- Bea", "Just tell me when you're back.", "You can change that whenever you want.",
+        ] {
             assert!(is(fine).is_empty(), "{fine}: {:?}", is(fine));
         }
         assert_eq!(is("What's your name? What do you do? \"How should I talk?\""), ["many questions at once"]);
-        assert_eq!(is("Just write it into SOUL.md."), ["a file for the user"]);
-        assert_eq!(is("Please fill out this form first."), ["a file for the user"]);
+        assert_eq!(is("Tell me:\n1. A name for me\n2. The tone you want\n3. What you do"), ["many questions at once"]);
+        for file in ["Just write it into SOUL.md.", "Please fill out this form first.", "Could you create a short identity file for me?", "You can always edit SELF.md."] {
+            assert_eq!(is(file), ["a file for the user"], "{file}");
+        }
         assert_eq!(is(""), ["no answer"]);
     }
 

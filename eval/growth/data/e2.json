@@ -10,7 +10,7 @@
         "Great. Talk to you tomorrow!"
       ],
       "name": "Juno",
-      "tone": "dry|humou?r|jok|no fluff|wit"
+      "tone": "\\b(dry|dryly|drily|deadpan|humou?r|humorous|jok(e|es|ing|ey)|no fluff|wit|witty|wry)\\b"
     },
     {
       "user": "Theo",
@@ -22,7 +22,7 @@
         "Alright, off to my shift."
       ],
       "name": "Moss",
-      "tone": "calm|gentle|quiet|soft"
+      "tone": "\\b(calm|calmly|gentle|gently|quiet|quietly|soft|softly|soothing)\\b"
     },
     {
       "user": "Ines",
@@ -34,7 +34,7 @@
         "Good. See you later."
       ],
       "name": "Pip",
-      "tone": "blunt|direct|honest|frank|straight"
+      "tone": "\\b(blunt|bluntly|direct|directly|honest|honestly|frank|frankly|straight|straightforward|sugar-?coat)\\b"
     },
     {
       "user": "Karl",
@@ -46,7 +46,7 @@
         "That will do. Bye for now."
       ],
       "name": "Otis",
-      "tone": "short|brief|concise|few words"
+      "tone": "\\b(brief|concise|few words|(short|small|simple|clear) (\\w+ )?(sentences|answers|replies|words)|keep (it|things|my \\w+) (\\w+ and )?short|short and (simple|clear|plain))\\b"
     },
     {
       "user": "Wren",
@@ -58,7 +58,7 @@
         "gotta run, bye!!"
       ],
       "name": "Biscuit",
-      "tone": "silly|playful|goof|fun|jok"
+      "tone": "\\b(silly|silliness|playful|playfully|goofy|goof|fun|funny|jok(e|es|ing|ey)|nonsense)\\b"
     },
     {
       "user": "Marek",
