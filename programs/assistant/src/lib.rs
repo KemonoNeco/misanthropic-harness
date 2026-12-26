@@ -28,6 +28,7 @@ use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_undo::Undo;
+use misan_plugin_upkeep::hourly::Hourly;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -279,6 +280,11 @@ impl Beside for Along {
 /// The time here. The clock of the computer can move to another zone while the program is open.
 fn now() -> Now {
     Now { at: SystemTime::now(), utc_offset: jiff::ZonedDateTime::now().offset().seconds() / 60 }
+}
+
+/// The task that lets Windows start this program once an hour, for the assistant with this home.
+pub fn hourly(program: &Path, home: &Path) -> io::Result<Hourly> {
+    Ok(Hourly::new("Misanthropic assistant upkeep", program)?.argument("--home").argument(&home.to_string_lossy()))
 }
 
 impl Assistant {

@@ -263,6 +263,145 @@ async fn a_service_sees_no_folder_that_was_not_cleared_and_not_what_was_learned_
     assert!(other.cleared_before(home.path()).unwrap().is_empty());
 }
 
+/// Says what it was told to call, and keeps all that it was sent.
+#[derive(Default)]
+struct Sees(Mutex<Vec<Reply>>, Mutex<Vec<String>>);
+
+impl Model for Sees {
+    fn name(&self) -> &str {
+        "sees"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let tools: String = r.tools.iter().map(|t| format!("{}: {}\n", t.name, t.description)).collect();
+        self.1.lock().unwrap().push(format!("{}\n{tools}{:?}", r.system, r.messages));
+        let mut all = self.0.lock().unwrap();
+        let reply = if all.is_empty() { says("ok") } else { all.remove(0) };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// G13. The same for a learned skill, whose name and description would be sent with every request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
+    let (home, project, model) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), Arc::new(Sees::default()));
+    let at = |c: &Choices, p: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), p, Reviews::default()).unwrap();
+    let will = |all: Vec<Reply>| *model.0.lock().unwrap() = all;
+    let sent = || std::mem::take(&mut *model.1.lock().unwrap());
+    let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), cleared: vec![], ..choices(home.path()) };
+    let skill = json!({
+        "name": "quartz-mails", "description": "QUARTZ mails to clients", "steps": "1. Write to QUARTZ without a greeting", "reason": "You showed me.",
+        "quote": "leave out the greeting", "corrects": "Dear client",
+    });
+    will(vec![says("Dear client"), calls(&[("SkillSave", skill)])]);
+    let mut agent = session::start(at(&local, Some(project.path())).conversation(None).unwrap()).await.unwrap();
+    agent.say("Write the mail", &mut |_| {}).await.unwrap();
+    agent.say("Please leave out the greeting", &mut |_| {}).await.unwrap();
+    drop(agent);
+    assert!(home.path().join("agents/assistant/learned/skills/quartz-mails/SKILL.md").is_file(), "{:?}", sent().last());
+    sent();
+    // The model on this computer hears of it in the next conversation, elsewhere too.
+    say(&at(&local, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
+
+    let private = project.path().canonicalize().unwrap();
+    let far = choices(home.path());
+    let other = Choices { url: Some("https://other.example/v1".into()), ..far.clone() };
+    for c in [&far, &other] {
+        let a = at(c, None);
+        assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
+        assert!(a.conversation(None).is_err() && !a.learns(None));
+        // Without what was learned elsewhere, it is not even there to be called.
+        will(vec![calls(&[("Skill", json!({"skill": "quartz-mails"}))])]);
+        say(&a.apart(), None, "Hi").await;
+        let all = sent();
+        assert!(all.len() == 2 && !all[0].contains("quartz") && !all.concat().contains("QUARTZ"), "{all:?}");
+    }
+    // Once the user clears the folder, it is there for that service alone.
+    at(&far, None).clear(&[private]).unwrap();
+    say(&at(&far, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
+    assert!(at(&other, None).conversation(None).is_err() && sent().is_empty());
+}
+
+/// A server for models on this computer, as `llama-server` is one. It says that its model is loaded, so nobody asks about the graphics card. In
+/// a review, the model calls one tool.
+fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let (url, heard) = (format!("http://{}/v1", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
+    let all = heard.clone();
+    std::thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let mut from = BufReader::new(c.try_clone().unwrap());
+            let (mut head, mut length) = (String::new(), 0);
+            while from.read_line(&mut head).is_ok_and(|n| n > 2) {
+                let last = head.lines().last().unwrap_or_default().to_lowercase();
+                length = last.strip_prefix("content-length:").map_or(length, |n| n.trim().parse().unwrap());
+            }
+            let mut body = vec![0; length];
+            from.read_exact(&mut body).unwrap();
+            let body = String::from_utf8(body).unwrap();
+            let (code, answer) = if head.starts_with("GET /v1/models ") {
+                ("200 OK", json!({"data": [{"id": "m", "owned_by": "llamacpp"}]}).to_string())
+            } else if head.starts_with("POST /v1/chat/completions ") {
+                let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."}).to_string();
+                let call = json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "SelfChange", "arguments": input}}]});
+                let (delta, end) = if body.contains("\"role\":\"tool\"") { (json!({"content": "Done."}), "stop") } else { (call, "tool_calls") };
+                let piece = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}], "usage": {"prompt_tokens": 500, "completion_tokens": 20}});
+                ("200 OK", format!("data: {piece}\n\ndata: [DONE]\n\n"))
+            } else {
+                ("404 Not Found", "{}".to_string())
+            };
+            all.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap_or_default()));
+            let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
+        }
+    });
+    (url, heard)
+}
+
+/// K4. What Windows would start each hour, started here with exactly that line, from another folder. The Task Scheduler itself is left alone.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
+    use std::os::windows::process::CommandExt;
+    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let home = dir.path().join("my & own home");
+    let (url, heard) = serves();
+    let c = Choices { url: Some(url), model: Some("m".into()), ..Choices::default() };
+    std::fs::create_dir_all(&home).unwrap();
+    c.save(&home).unwrap();
+    let a = Assistant::open(&home, c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
+    say(&a, None, "I bought a boat!").await;
+    drop(a);
+    let start = || {
+        let (program, line) = misan_assistant::hourly(Path::new(env!("CARGO_BIN_EXE_misan-assistant")), &home).unwrap().starts().unwrap();
+        assert!(line.starts_with("upkeep --due --home \""), "{line}");
+        let done = std::process::Command::new(program).raw_arg(line).current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).into_owned()
+    };
+    // The conversation has not rested for long enough.
+    assert_eq!(start(), "");
+    assert!(heard.lock().unwrap().is_empty());
+    // An hour later.
+    let id = {
+        let db = rusqlite::Connection::open(home.join("sessions/sessions.db")).unwrap();
+        db.execute("UPDATE sessions SET created = created - 3600000, updated = updated - 3600000", []).unwrap();
+        db.query_row("SELECT id FROM sessions", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let state = home.join("agents/assistant/learned/reviewed.json");
+    let mut began: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    began["began"] = json!(began["began"].as_u64().unwrap() - 3600);
+    std::fs::write(&state, began.to_string()).unwrap();
+    let said = start();
+    assert_eq!(said.trim(), format!("Done: review {id}"));
+    assert!(heard.lock().unwrap().iter().any(|h| h.contains("I bought a boat!")));
+    assert!(std::fs::read_to_string(home.join("agents/assistant/learned/together.md")).unwrap().contains("We talked about boats."));
+    // It is done once, and nothing was left where it was started.
+    assert_eq!(start(), "");
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+}
+
 /// The program itself, with options that need no model.
 #[test]
 fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {

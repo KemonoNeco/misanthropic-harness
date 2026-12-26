@@ -13,7 +13,6 @@ use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
-use misan_plugin_upkeep::hourly::Hourly;
 use misan_tui::{Beside, Program};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -420,7 +419,7 @@ fn start() -> Result<(), Failure> {
     }
     match args.what {
         What::Hourly(on) => {
-            let task = Hourly::new("Misanthropic assistant upkeep", &std::env::current_exe()?)?.argument("--home").argument(&home.to_string_lossy());
+            let task = misan_assistant::hourly(&std::env::current_exe()?, &home)?;
             if on { task.turn_on()? } else { task.turn_off()? }
             println!("{}", if on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
             return Ok(());
