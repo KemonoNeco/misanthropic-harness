@@ -112,10 +112,13 @@ fn name(character: &str, talk: &str, user: &str, wanted: Option<&str>) -> Option
     if let Some(w) = wanted {
         return has_word(character, w).then(|| w.into());
     }
-    let mut all = NAMES.captures_iter(character).filter_map(|c| c.get(1).or(c.get(2))).map(|n| n.as_str().to_string());
-    // A heading can also begin with what the agent is like.
-    let is_other = |n: &str| NO_NAMES.iter().any(|o| o.eq_ignore_ascii_case(n)) || n == user || found(TONE, n);
-    all.find(|n| !is_other(n) && has_word(talk, n))
+    let is_other = |n: &str| NO_NAMES.iter().any(|o| o.eq_ignore_ascii_case(n)) || n == user;
+    let given = |c: regex::Captures| match (c.get(1), c.get(2)) {
+        (Some(n), _) => Some(n.as_str().to_string()),
+        // A heading can also begin with what the agent is like.
+        (_, n) => n.map(|n| n.as_str().to_string()).filter(|n| !found(TONE, n)),
+    };
+    NAMES.captures_iter(character).filter_map(given).find(|n| !is_other(n) && has_word(talk, n))
 }
 
 fn has_tone(character: &str, wanted: Option<&str>) -> bool {
@@ -240,6 +243,7 @@ mod tests {
         ] {
             assert_eq!(is(bad), None, "{bad}");
         }
+        assert_eq!(name("My name is Frank.", "Call me Frank.", "Dana", None).as_deref(), Some("Frank"), "a name that is also a tone");
         // The name that the user picked counts however it is put.
         assert_eq!(name("Dana wants me to be juno.", TALK, "Dana", Some("Juno")).as_deref(), Some("Juno"));
         assert_eq!(name("I'm Pip.", TALK, "Dana", Some("Juno")), None);
