@@ -712,6 +712,65 @@ async fn the_agent_knows_the_users_day() {
     }
 }
 
+/// B5. What the agent has to work out the day from, and that the day it gives is kept. Whether a model works it out right is not tested here.
+#[tokio::test]
+async fn tomorrow_can_be_told_late_in_the_evening_and_after_midnight() {
+    use misan_harness::layers::{clock, day};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, SystemTime};
+    /// Seconds that the clock of the conversation is ahead.
+    static AHEAD: AtomicU64 = AtomicU64::new(0);
+    let hour = Duration::from_secs(60 * 60);
+    let begun = SystemTime::now();
+    // On this clock it is 23:30 on the day before the one in UTC.
+    let minutes = begun.duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() / 60 % (24 * 60);
+    let offset = -(minutes as i32) - 30;
+    assert!(clock(begun, offset).ends_with("T23:30"));
+    let (today, tomorrow, after) = (day(begun, offset), day(begun + hour, offset), day(begun + 25 * hour, offset));
+    assert!(today < tomorrow && tomorrow < after && day(begun, 0) != today);
+    // Each part that is on is enough for it.
+    for (character, skills, memory) in [(true, true, true), (false, false, true), (true, false, false), (false, true, false)] {
+        AHEAD.store(0, Ordering::SeqCst);
+        let mut w = World::new();
+        w.growth.clock = || SystemTime::now() + Duration::from_secs(AHEAD.load(Ordering::SeqCst));
+        (w.growth.character, w.growth.skills, w.growth.memory) = (character, skills, memory);
+        let save = |name: &str, due: &str| if memory { vec![calls(&[("MemorySave", task(name, due, "open")["input"].clone())])] } else { vec![] };
+        // The words of the user, and when they come.
+        let turns = [("Remind me tomorrow", 0, save("letter", &tomorrow)), ("And of the call tomorrow", 1, save("call", &after)), ("Thanks", 1, vec![])];
+        let replies = turns.iter().flat_map(|(_, _, r)| r.iter().cloned().chain([misan_testkit::says("ok")])).collect();
+        let mut c = w.config(replies);
+        c.utc_offset = Some(offset);
+        let mut agent = session::start(c).await.unwrap();
+        for (said, hours, _) in &turns {
+            AHEAD.store(hours * 60 * 60, Ordering::SeqCst);
+            agent.say(said, &mut |_| {}).await.unwrap();
+        }
+        let model = w.model.lock().unwrap().clone();
+        let sent = model.sent.lock().unwrap().clone();
+        let with = |text: &str| sent.iter().find(|(_, _, m)| format!("{:?}", m.last()).contains(text) || format!("{m:?}").ends_with(text)).cloned();
+        let (system, tools, first) = sent[0].clone();
+        assert!(system.contains(&format!("Date at the start: {today} (UTC")) && !format!("{first:?}").contains("by now"), "{system}");
+        // The new day stands right behind the message that comes after midnight, and is told once.
+        let news = format!("It is {tomorrow} by now.");
+        let late = with(&news).unwrap_or_else(|| panic!("{:?}", sent.last())).2;
+        let place = |of: &str| late.iter().position(|m| format!("{m:?}").contains(of)).unwrap();
+        assert_eq!(place(&news), place("And of the call tomorrow") + 1);
+        assert_eq!(format!("{:?}", sent.last().unwrap().2).matches("by now").count(), 1);
+        if !memory {
+            continue;
+        }
+        assert!(tools.iter().any(|(n, _)| n == "MemorySave") && system.contains("(UTC-"));
+        // The days are kept as they were given, and the first of them is not over on that day.
+        drop(agent);
+        let mut c = w.config(vec![]);
+        c.utc_offset = Some(offset);
+        let mut agent = session::start(c).await.unwrap();
+        agent.say("Hi", &mut |_| {}).await.unwrap();
+        let sent = format!("{:?}", agent.messages());
+        assert!(sent.contains(&format!("due {tomorrow}")) && sent.contains(&format!("due {after}")) && !sent.contains("past their day"), "{sent}");
+    }
+}
+
 #[tokio::test]
 async fn a_file_that_can_not_be_read_as_text_is_not_written_over() {
     let w = World::new();

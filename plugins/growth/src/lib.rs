@@ -31,6 +31,7 @@ pub use tidy::{tidy_due, tidy_up};
 use futures::future::BoxFuture;
 use learned::{By, Change, Learned, Why};
 use misan_harness::guard::Job;
+use misan_harness::layers::day;
 use misan_harness::plugin::{Called, Hooks, Plugin, Registry, Section, Skills, Then, Told};
 use misan_harness::talk::Talk;
 use misan_harness::tools::{Output, Plan, Spec, Tool};
@@ -40,6 +41,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 /// Sizes, counts and times. They can be changed, but not by the agent.
 #[derive(Clone, Debug)]
@@ -140,6 +142,8 @@ pub struct Growth {
     /// The project folders that the model of the conversation may see, or nothing for all. Drafts from others are not shown to it.
     pub folders: Option<Vec<PathBuf>>,
     pub limits: Limits,
+    /// What says which day it is. Only tests set another one.
+    pub clock: fn() -> SystemTime,
 }
 
 /// The same in a session that nobody sees.
@@ -160,7 +164,7 @@ impl Plugin for Alone {
 
 impl Default for Growth {
     fn default() -> Growth {
-        Growth { character: true, skills: true, memory: true, folders: None, limits: Limits::default() }
+        Growth { character: true, skills: true, memory: true, folders: None, limits: Limits::default(), clock: SystemTime::now }
     }
 }
 
@@ -242,11 +246,15 @@ impl Plugin for Growth {
 
 impl Growth {
     fn join(&self, mode: &Mode, to: &mut Registry) -> io::Result<()> {
+        let offset = to.utc_offset();
+        if matches!(mode, Mode::Talk) && (self.character || self.skills || self.memory) {
+            to.hooks(NewDay { clock: self.clock, offset, last: Mutex::new(day((self.clock)(), offset)) });
+        }
         if self.memory {
             kinds::all().into_iter().for_each(|k| to.memory_kind(k));
             // Without a folder, there is no place to note what the user was asked.
             if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
-                to.hooks(overdue::Overdue::new(Learned::new(folder, to.utc_offset()), to.memories()));
+                to.hooks(overdue::Overdue::new(Learned::new(folder, offset), to.memories(), self.clock, offset));
             }
         }
         if let Mode::Review { from, talk, profile, .. } = mode {
@@ -305,7 +313,7 @@ impl Growth {
             if let Some(text) = since {
                 to.notices().send(text);
             }
-            to.hooks(Watch { here, used: Mutex::default(), day: Mutex::default() });
+            to.hooks(Watch { here, used: Mutex::default() });
         }
         Ok(())
     }
@@ -368,8 +376,6 @@ struct Watch {
     here: Arc<Here>,
     /// The skills used since the user's last message.
     used: Mutex<Vec<String>>,
-    /// The last day that the agent heard of.
-    day: Mutex<Option<String>>,
 }
 
 impl Hooks for Watch {
@@ -392,13 +398,30 @@ impl Hooks for Watch {
             if signs::corrects(m.text) {
                 used.iter().for_each(|n| skills::was_corrected(&self.here, n));
             }
-            // The prompt only has the day on which the conversation began.
-            let today = self.here.learned.today();
-            let mut day = self.day.lock().unwrap_or_else(PoisonError::into_inner);
-            match day.replace(today.clone()) {
-                Some(d) if d != today => Then::Note(format!("It is {today} by now.")),
-                _ => Then::GoOn,
+            Then::GoOn
+        })
+    }
+}
+
+/// Tells the agent of a new day, since the prompt only has the one on which the conversation began. Else "tomorrow" would be wrong after
+/// midnight.
+struct NewDay {
+    clock: fn() -> SystemTime,
+    offset: i32,
+    /// The last day that the agent heard of.
+    last: Mutex<String>,
+}
+
+impl Hooks for NewDay {
+    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async {
+            let today = day((self.clock)(), self.offset);
+            let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            if *last == today {
+                return Then::GoOn;
             }
+            *last = today.clone();
+            Then::Note(format!("It is {today} by now."))
         })
     }
 }
