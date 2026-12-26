@@ -1,0 +1,47 @@
+crates/harness/src/guard.rs
+  s_097e6c62d40087::t_6dabb3a376502f 48-49,246-247,363-367,1564
+crates/harness/src/session.rs
+  s_097e6c62d40087::t_6bcefe4c1f6c3a 548,738-740
+crates/harness/src/settings.rs
+  s_097e6c62d40087::t_dbf330bb0f12a1 244-248,648-649,651,1249
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_a3e62778daa893 304-316
+plugins/clearance/tests/clearance.rs
+  s_097e6c62d40087::t_201804f38aff48 183-189,191
+plugins/growth/src/program.rs
+  s_097e6c62d40087::t_45358b9bcd83dc 99,104-112
+plugins/growth/src/sources.rs
+  s_097e6c62d40087::t_e274777db01439 85-86,91-96,100,253-267
+plugins/habits/src/kind.rs
+  s_097e6c62d40087::t_2d0031e36eb642 128
+plugins/habits/src/lib.rs
+  s_097e6c62d40087::t_8c1c7e67687464 6
+programs/assistant/src/bounds.rs
+  s_097e6c62d40087::t_ee46a15d83b781 91
+programs/assistant/src/cloud.rs
+  s_097e6c62d40087::t_667726c9c996a4 110
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_63b6e44cfdebeb 465-468
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_97718c1045a6aa 495-498
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_c0592bccfdadcb 408-461
+spec/COVERAGE.md
+  s_097e6c62d40087::t_2296ae110ca3bf 453,455,459,472,485,489,494
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "700dac4ba86bfc4543f9544e2280f807620382dc",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
