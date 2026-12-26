@@ -6,10 +6,10 @@ use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Question};
-use misan_harness::model::Reply;
+use misan_harness::model::{Model, Reply, Request};
 use misan_harness::settings::Settings;
 use misan_harness::talk::What;
-use misan_plugin_outcomes::log::{Signal, Turned};
+use misan_plugin_outcomes::log::{Signal, Task, Turned};
 use misan_plugin_outcomes::words::Said;
 use serde_json::json;
 use std::sync::Arc;
@@ -303,11 +303,15 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     let output = "test a::b ... ok\n".repeat(6_000);
     let input = json!({"command": "cargo test 2>&1 | tail -50"});
     let wrote = [project.join("a.rs")];
+    // The model answers at once, so what this takes is what counting its tokens takes.
+    let model = s.outcomes.counts(Script::new("fast"));
+    let ask = || Request { system: "", tools: &[], messages: &[], max_output: None };
     let mut took = vec![];
     for _ in 0..50 {
         let start = Instant::now();
         hooks.user_message(&Told { agent: &who, project: &project, text: "No, do it like this" }).await;
         for step in 0..50 {
+            model.reply(ask(), &mut |_| {}).await.unwrap();
             let c = Called {
                 agent: &who,
                 tool: "Bash",
@@ -322,6 +326,7 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
             };
             hooks.after_call(&c).await;
         }
+        model.reply(ask(), &mut |_| {}).await.unwrap();
         hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5 }).await;
         s.outcomes.ended(&Ended::Answer("done".into()));
         took.push(start.elapsed());
@@ -331,6 +336,10 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     println!("a turn of 50 calls: middle {:?}, longest {:?}", took[25], took[49]);
     assert!(took[25] < Duration::from_millis(5), "{:?}", took[25]);
     assert_eq!(s.outcomes.lost(), 0);
+    // It did count: 50 turns of 51 replies, each with 100 tokens in and 10 out.
+    let kept = s.kept();
+    let sum = |of: fn(&Task) -> u64| kept.tasks.values().map(of).sum::<u64>();
+    assert_eq!((sum(|t| t.replies.into()), sum(|t| t.input), sum(|t| t.output)), (2_550, 255_000, 25_500));
 }
 
 /// The text of a message or an answer in the store.
