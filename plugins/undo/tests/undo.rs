@@ -425,6 +425,26 @@ async fn a_folder_from_a_command_gets_git_if_the_command_did_nothing_else() {
 }
 
 #[tokio::test]
+async fn without_git_the_folder_is_made_all_the_same() {
+    // Git is looked for in the path of the whole program, so this test runs itself again without one.
+    const AGAIN: &str = "MISAN_TEST_WITHOUT_GIT";
+    if std::env::var_os(AGAIN).is_none() {
+        let name = "without_git_the_folder_is_made_all_the_same";
+        let empty = tempfile::tempdir().unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(AGAIN, "1").env("PATH", empty.path()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && said.contains("1 passed"), "{said}");
+        return;
+    }
+    assert!(std::process::Command::new("git").arg("--version").output().is_err(), "Git is still there");
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let new = dir.path().join("new");
+    let run = with_git(kept.path(), vec![], vec![]).run([write(new.join("a.txt"), "one")], [Answer::Yes]).await;
+    assert!(!run.results[0].error && new.join("a.txt").exists() && !new.join(".git").exists(), "{:?}", run.results);
+    assert!(run.notes.iter().all(|n| !n.contains("got Git")), "{:?}", run.notes);
+}
+
+#[tokio::test]
 async fn no_folder_of_the_user_gets_git() {
     let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let at = |name: &str| dir.path().join(name);
