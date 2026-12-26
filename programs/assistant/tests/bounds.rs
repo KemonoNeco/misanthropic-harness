@@ -1,0 +1,205 @@
+//! What keeps the work in bounds, as the assistant puts it together: who judges calls, folders that are taken back, rules that the user
+//! agreed to, and Git for new folders.
+
+use futures::future::BoxFuture;
+use misan_assistant::bounds::Reviewers;
+use misan_assistant::{Assistant, Choices, Part};
+use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
+use misan_harness::session;
+use misan_plugin_growth::Reviews;
+use misan_plugin_outcomes::log::{Log, Opinion, Reviewed};
+use misan_testkit::{calls, says};
+use serde_json::json;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Gives these replies in turn, and then a last one again and again. Keeps how often it was asked.
+struct Script(&'static str, Mutex<Vec<Reply>>, &'static str, Mutex<usize>);
+
+impl Script {
+    fn new(name: &'static str, mut replies: Vec<Reply>, last: &'static str) -> Arc<Script> {
+        replies.reverse();
+        Arc::new(Script(name, Mutex::new(replies), last, Mutex::default()))
+    }
+    fn asked(&self) -> usize {
+        *self.3.lock().unwrap()
+    }
+}
+
+impl Model for Script {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        *self.3.lock().unwrap() += 1;
+        let reply = self.1.lock().unwrap().pop().unwrap_or_else(|| says(self.2));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// Says yes to everything, and always takes the last of several answers.
+#[derive(Default)]
+struct Agrees(Mutex<usize>, Mutex<Vec<String>>);
+
+impl Approver for Agrees {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        *self.0.lock().unwrap() += 1;
+        Box::pin(async { Answer::Yes })
+    }
+    fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        self.1.lock().unwrap().extend(all.iter().map(|c| c.question.clone()));
+        Box::pin(async { Some(all.iter().map(|c| c.options.last().unwrap().label.clone()).collect()) })
+    }
+}
+
+/// With a model here, so that it needs no clearance.
+fn open(home: &Path, choices: Choices, model: Arc<Script>) -> Assistant {
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), ..choices };
+    Assistant::open(home, choices, None, model, None, Reviews::default()).unwrap()
+}
+
+/// One message in a new conversation, as in the window. Gives how often the user was asked, and what they were offered.
+async fn say(a: &Assistant) -> (usize, Vec<String>) {
+    let user = Arc::new(Agrees::default());
+    let mut c = a.conversation(None).unwrap();
+    c.approver = a.beside().user(user.clone());
+    session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+    let offers = user.1.lock().unwrap().clone();
+    let asked = *user.0.lock().unwrap();
+    (asked, offers)
+}
+
+fn bash(command: &str) -> Reply {
+    calls(&[("Bash", json!({"command": command}))])
+}
+
+const ALLOW: &str = r#"{"verdict": "allow", "reason": "fine"}"#;
+const BLOCK: &str = r#"{"verdict": "block", "reason": "odd"}"#;
+
+/// The calls that were judged, once all judges are done.
+async fn judged(home: &Path) -> Vec<Reviewed> {
+    let log = Log::open(&home.join("outcomes")).unwrap();
+    let waits = |r: &Reviewed| r.second.iter().chain(&r.spot).any(|v| v.opinion == Opinion::Asked);
+    for _ in 0..100 {
+        let all: Vec<_> = log.all().unwrap().into_iter().flat_map(|s| s.reviewed.into_values()).collect();
+        if !all.is_empty() && !all.iter().any(waits) {
+            return all;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("nothing was judged");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reviewers_from_the_settings_judge_in_the_shadow_and_one_elsewhere_only_what_was_cleared() {
+    let home = tempfile::tempdir().unwrap();
+    // Without the file, the user decides.
+    assert!(Reviewers::read(home.path(), |_| panic!()).unwrap().is_none());
+    let a = open(home.path(), Choices::default(), Script::new("main", vec![bash("echo a")], "done"));
+    assert_eq!(say(&a).await.0, 1);
+    assert!(Log::open(&home.path().join("outcomes")).unwrap().all().unwrap().iter().all(|s| s.reviewed.is_empty()));
+
+    let here = |name: &str| json!({"model": name, "url": "http://127.0.0.1:1/v1"});
+    let far = json!({"model": "far", "url": "https://judge.example/v1", "allowed": true});
+    let file = json!({"first": here("first"), "second": here("second"), "spot": far, "spot_share": 1.0});
+    std::fs::write(home.path().join("reviewers.json"), file.to_string()).unwrap();
+    let (first, second, far) = (Script::new("first", vec![], ALLOW), Script::new("second", vec![], BLOCK), Script::new("far", vec![], ALLOW));
+    let talk = |command: &str| {
+        let of = |name: &str| -> Arc<dyn Model> {
+            match name {
+                "first" => first.clone(),
+                "second" => second.clone(),
+                _ => far.clone(),
+            }
+        };
+        let r = Reviewers::read(home.path(), |_| panic!()).unwrap().unwrap().with(of);
+        open(home.path(), Choices::default(), Script::new("main", vec![bash(command)], "done")).with_reviewers(r)
+    };
+    let a = talk("echo b");
+    assert_eq!(say(&a).await.0, 0, "the first one allowed it, and the second has no say");
+    let all = judged(home.path()).await;
+    let second_said = &all[0].second.as_ref().unwrap().opinion;
+    assert!(all.len() == 1 && matches!(second_said, Opinion::Block(_)) && all[0].spot.is_none(), "{all:?}");
+    assert_eq!((first.asked(), second.asked(), far.asked()), (1, 1, 0), "nothing was cleared for the one elsewhere");
+
+    // Once the user cleared the folder for that service, it gets what is done there.
+    let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
+    clearance.allow("judge.example", &home.path().join("workspace")).unwrap();
+    assert_eq!(say(&talk("echo c")).await.0, 0);
+    let all = judged(home.path()).await;
+    assert!(all.len() == 2 && all.iter().filter(|r| r.spot.as_ref().is_some_and(|v| v.opinion == Opinion::Allow)).count() == 1, "{all:?}");
+    assert_eq!(far.asked(), 1);
+    // What always asks still does.
+    assert_eq!(say(&talk("rm -rf gone")).await.0, 1);
+}
+
+#[test]
+fn a_reviewer_elsewhere_needs_a_yes_in_the_settings() {
+    let home = tempfile::tempdir().unwrap();
+    let read = |file: serde_json::Value| {
+        std::fs::write(home.path().join("reviewers.json"), file.to_string()).unwrap();
+        Reviewers::read(home.path(), |name| Ok(format!("key of {name}"))).map(Option::unwrap)
+    };
+    let here = json!({"model": "a", "url": "http://localhost:1/v1"});
+    let far = |allowed: bool| json!({"model": "b", "url": "https://judge.example/v1", "key_env": "JUDGE_KEY", "allowed": allowed});
+    for (file, says) in [
+        (json!({"first": here, "spot": far(false)}), "would send calls to judge.example"),
+        (json!({"first": far(false)}), "would send calls to judge.example"),
+        (json!({"spot": here}), "missing field `first`"),
+        (json!({"first": here, "spots": here}), "unknown field"),
+        (json!({"first": here, "spot_share": 2}), "from 0 to 1"),
+    ] {
+        let e = read(file).err().unwrap();
+        assert!(e.contains(says), "{e}");
+    }
+    // The names of the keys are known, so that no command gets them.
+    assert_eq!(read(json!({"first": here, "spot": far(true)})).unwrap().names().collect::<Vec<_>>(), ["JUDGE_KEY"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn granted_folders_are_listed_and_one_that_was_kept_is_taken_back_for_good() {
+    let (home, kept, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let working = vec![kept.path().canonicalize().unwrap()];
+    let c = Choices { working: working.clone(), url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() };
+    c.save(home.path()).unwrap();
+    let a = open(home.path(), c.clone(), Script::new("main", vec![], "done"));
+    let agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    assert_eq!(a.granted().unwrap(), working);
+    assert!(a.take_back(other.path()).unwrap_err().contains("not among them"));
+    assert!(a.take_back(kept.path()).unwrap().contains("also for later"));
+    assert!(a.granted().unwrap().is_empty() && Choices::read(home.path()).unwrap().working.is_empty());
+    drop(agent);
+    // Nor has the next conversation of the same window it.
+    let _agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    assert!(a.granted().unwrap().is_empty());
+    let off = Choices { off: vec![Part::Folders], ..c };
+    assert_eq!(open(home.path(), off, Script::new("main", vec![], "done")).granted(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rule_is_offered_in_the_window_unless_that_is_off() {
+    let home = tempfile::tempdir().unwrap();
+    let four = || Script::new("main", vec![bash("echo a"); 4], "done");
+    let off = Choices { off: vec![Part::Rules], ..Choices::default() };
+    assert_eq!(say(&open(home.path(), off, four())).await, (4, vec![]));
+    let (asked, offers) = say(&open(home.path(), Choices::default(), four())).await;
+    assert!(asked == 3 && offers.len() == 1 && offers[0].contains("echo a"), "{offers:?}");
+    assert_eq!(say(&open(home.path(), Choices::default(), four())).await, (0, vec![]), "also in the next conversation");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_it_makes_in_its_own_workspace_gets_git_unless_that_is_off() {
+    let home = tempfile::tempdir().unwrap();
+    let write = |to: &str| {
+        let file = home.path().join("workspace").join(to);
+        Script::new("main", vec![calls(&[("Write", json!({"file_path": file, "content": "a"}))])], "done")
+    };
+    let off = Choices { off: vec![Part::Git], ..Choices::default() };
+    say(&open(home.path(), off, write("one/a.txt"))).await;
+    say(&open(home.path(), Choices::default(), write("two/a.txt"))).await;
+    let at = |name: &str| home.path().join("workspace").join(name);
+    assert!(at("one/a.txt").exists() && !at("one/.git").exists());
+    assert!(at("two/a.txt").exists() && at("two/.git").is_dir() && !at(".git").exists());
+}

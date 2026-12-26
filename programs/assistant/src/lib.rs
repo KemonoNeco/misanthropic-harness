@@ -3,6 +3,7 @@
 //!
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
+pub mod bounds;
 mod jobs;
 pub mod routes;
 pub mod train;
@@ -22,6 +23,7 @@ use misan_plugin_clearance::{Clearance, Session};
 use misan_plugin_fence::Fence;
 use misan_plugin_folders::Folders;
 use misan_plugin_growth::{Growth, Reviews};
+use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_router::Router;
@@ -78,10 +80,14 @@ pub enum Part {
     Scripts,
     /// Keeping folders from services that they are not cleared for.
     Clearance,
+    /// Offering a rule for what the user allowed several times.
+    Rules,
+    /// Git for folders that the agent makes itself.
+    Git,
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 8] = [
+    pub const ALL: [(&'static str, Part); 10] = [
         ("character", Part::Character),
         ("skills", Part::Skills),
         ("reviews", Part::Reviews),
@@ -90,6 +96,8 @@ impl Part {
         ("undo", Part::Undo),
         ("scripts", Part::Scripts),
         ("clearance", Part::Clearance),
+        ("rules", Part::Rules),
+        ("git", Part::Git),
     ];
 }
 
@@ -234,6 +242,9 @@ pub struct Assistant {
     routes: Option<Arc<routes::Routes>>,
     /// The router of the conversation that was made last.
     router: Arc<Mutex<Option<Router>>>,
+    reviewers: Option<Arc<bounds::Reviewers>>,
+    /// What counts what the user allows in the conversation that was made last.
+    habits: Arc<Mutex<Option<Habits>>>,
 }
 
 /// What goes along with one conversation in the window: nothing starts while the user waits, and it is noted how it goes.
@@ -242,10 +253,12 @@ struct Along {
     outcomes: Option<Arc<Outcomes>>,
     clearance: Option<(Session, Option<String>)>,
     router: Option<Router>,
+    habits: Option<Habits>,
 }
 
 impl Beside for Along {
     fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        let user = self.habits.iter().fold(user, |u, h| h.asks(u));
         self.outcomes.iter().fold(user, |u, o| o.waits(u))
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
@@ -299,7 +312,7 @@ impl Assistant {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, routes: None, router: Arc::default() })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, routes: None, router: Arc::default(), reviewers: None, habits: Arc::default() })
     }
 
     /// Does what is due by itself. Nothing if reviews are off.
@@ -428,6 +441,13 @@ impl Assistant {
         if let Some(claude) = &p.choices.handover {
             c.plugins.push(Arc::new(Handover::new(claude, p.home.join("handovers"))));
         }
+        let habits = match p.choices.has(Part::Rules) {
+            true => Some(Habits::open(&p.home.join("habits")).map_err(|e| format!("The rules that you agreed to can't be read: {e}. --off rules does without."))?),
+            false => None,
+        };
+        c.plugins.extend(habits.iter().map(|h| Arc::new(h.clone()) as _));
+        *self.habits.lock().unwrap_or_else(PoisonError::into_inner) = habits;
+        let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
         let mut log = None;
         if p.choices.has(Part::Outcomes) {
             let myself = p.home.join("agents").join(AGENT).join(misan_plugin_growth::learned::SELF);
@@ -440,12 +460,20 @@ impl Assistant {
                 (Some(name), Some(key)) => options.hide_key(name, key),
                 _ => options,
             };
+            let options = match &self.reviewers {
+                Some(r) => r.options(options, p.clearance.as_ref(), session.as_ref()).map_err(|e| e.to_string())?,
+                None => options,
+            };
             let outcomes = Arc::new(Outcomes::new(&p.home.join("outcomes"), options).map_err(|e| e.to_string())?);
             c.plugins.push(outcomes.clone());
             log = Some(outcomes);
         }
+        if let Some(r) = &self.reviewers {
+            c.reviewer = Some(r.reviewer(log.as_deref(), session.as_ref()));
+            r.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
+        }
+        c.settings.guard(&bounds::file(&p.home));
         *self.log.lock().unwrap_or_else(PoisonError::into_inner) = log;
-        let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
         let router = match &self.routes {
             Some(r) => Some(r.router(&p.home, now().utc_offset, session.as_ref()).map_err(|e| e.to_string())?),
             None => None,
@@ -476,7 +504,7 @@ impl Assistant {
     fn along(&self, with_clearance: bool) -> Along {
         let outcomes = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|_| with_clearance);
-        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())), router: self.router.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())), router: self.router.lock().unwrap_or_else(PoisonError::into_inner).clone(), habits: self.habits.lock().unwrap_or_else(PoisonError::into_inner).clone() }
     }
 
     /// Whether what is said will be gone over later, in a new conversation or in the saved one with this id.
@@ -526,6 +554,7 @@ impl Parts {
     fn kept(&self) -> Result<Kept, String> {
         let make = || {
             let undo = Undo::new(&self.home.join("undo")).map_err(|e| format!("The state of files can't be kept: {e}. --off undo does without."))?;
+            let undo = if self.choices.has(Part::Git) { undo.with_git(vec![self.home.join("workspace")]) } else { undo };
             let fence = match self.choices.has(Part::Scripts) {
                 true => Fence::new(&self.home.join("fence"), undo.store()).map_err(|e| e.to_string()),
                 false => Err("it is switched off".into()),

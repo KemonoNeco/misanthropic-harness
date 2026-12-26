@@ -18,6 +18,7 @@ misan-plugin-clearance = { path = "../../plugins/clearance" }
 misan-plugin-fence = { path = "../../plugins/fence" }
 misan-plugin-folders = { path = "../../plugins/folders" }
 misan-plugin-growth = { path = "../../plugins/growth" }
+misan-plugin-habits = { path = "../../plugins/habits" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
 misan-plugin-router = { path = "../../plugins/router" }
