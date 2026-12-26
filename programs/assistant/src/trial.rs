@@ -90,12 +90,13 @@ impl Limits {
         let said = |e: std::io::Error| e.to_string();
         let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
         let mut needed: BTreeSet<_> = Proof::open(proof).map_err(said)?.sources().iter().map(|f| real(f)).collect();
-        needed.insert(real(proof));
         let before = needed.len();
         needed.retain(|f| !all.is_own(f));
         if needed.len() < before {
             needed.extend(all.read().map_err(said)?);
         }
+        // Also if the assistant keeps it, since the runs are in there.
+        needed.insert(real(proof));
         if let Some(first) = all.not_cleared(service, &needed).map_err(said)?.first() {
             let first = display(first);
             return Err(format!("{service} may not see what is in {first}, which this proof needs. Allow it with: misan-assistant clear {service} \"{first}\""));

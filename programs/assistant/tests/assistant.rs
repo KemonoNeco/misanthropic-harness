@@ -252,7 +252,7 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     // A text that the assistant learned can come from any folder that a conversation read, so all of those have to be cleared for it.
     file("home/agents/a/SKILL.md", "OLD WAY");
     let own = [at("home/agents/a/SKILL.md")];
-    let proof = Proof::fix(&at("p/2"), &Try { files: &own, ..t }).unwrap();
+    let proof = Proof::fix(&at("home/p"), &Try { files: &own, ..t }).unwrap();
     file("home/agents/a/SKILL.md", "NEW WAY");
     proof.start().unwrap();
     let settings = misan_harness::settings::Settings::new(&at("elsewhere")).unwrap();
@@ -261,15 +261,20 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     next(Some((&book, "S"))).await.unwrap().unwrap();
     assert!(!sent().is_empty(), "the other proof has nothing that was learned");
     std::fs::remove_dir(at("elsewhere")).unwrap();
-    let learned = async || misan_assistant::trial::next(&at("p/2"), model.clone(), None, vec![], Some((&book, "S"))).await;
-    let why = learned().await.unwrap_err();
-    assert!(why.contains("elsewhere") && sent().is_empty(), "{why}");
-    // What the message says to do also works for a folder that is gone by now, but not for one that never was.
-    let named = why.rsplit('"').nth(1).unwrap();
-    book.allow("S", Path::new(named)).unwrap();
+    let learned = async || misan_assistant::trial::next(&at("home/p"), model.clone(), None, vec![], Some((&book, "S"))).await;
+    // Doing what the message says is enough, also for a folder that is gone by now, but not for one that never was.
+    let mut named = vec![];
+    while let Err(why) = learned().await {
+        assert!(sent().is_empty() && named.len() < 2, "{why}");
+        let folder = std::path::PathBuf::from(why.rsplit('"').nth(1).unwrap());
+        book.allow("S", &folder).unwrap();
+        named.push(folder.file_name().unwrap().to_string_lossy().into_owned());
+    }
+    named.sort();
+    assert_eq!(named, ["elsewhere", "p"]);
     assert!(book.allow("S", &at("never")).is_err());
-    learned().await.unwrap().unwrap();
-    assert!(sent().contains(" WAY"));
+    let run = learned().await.unwrap().unwrap();
+    assert!(run.said == "I did it" && sent().contains(" WAY"), "{run:?}");
 }
 
 /// F10. The program itself. Its model can't be reached, so nothing runs.
