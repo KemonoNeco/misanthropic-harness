@@ -75,7 +75,7 @@ impl Reminders {
     fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool) -> Result<String, String> {
         let mut all = self.all();
         if all.open.iter().filter(|r| r.thread == thread).count() >= MOST {
-            return Err(format!("There are {MOST} open reminders here already. Cancel one first."));
+            return Err(format!("There are {MOST} open reminders here already. Cancel one first: call Reminders with its number in `cancel`."));
         }
         all.last += 1;
         let id = all.last;
@@ -84,7 +84,7 @@ impl Reminders {
             all.open.pop();
             return Err(format!("It could not be saved: {e}"));
         }
-        Ok(format!("Reminder {id} is set for {}. It is {} now.", self.local(at), self.local(Timestamp::now())))
+        Ok(format!("Reminder {id} is set for {}. It is {} now. Reminders with cancel={id} takes it back.", self.local(at), self.local(Timestamp::now())))
     }
 
     fn cancel(&self, thread: u64, id: u64) -> Result<String, String> {
@@ -192,11 +192,11 @@ pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, 
         "properties": {"cancel": {"type": "integer", "description": "The number of one to cancel"}},
         "additionalProperties": false
     });
-    let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now.";
+    let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now. This only sets new ones. To cancel one, call Reminders with its number in `cancel`.";
     let one = |sets, spec| RemindTool { spec, sets, works, thread, who: who.clone(), all: all.clone() };
     [
         one(true, Spec::new("Remind", about, set)),
-        one(false, Spec::new("Reminders", "Tells the time now, and shows the reminders of this thread or cancels one.", show)),
+        one(false, Spec::new("Reminders", "Tells the time now, and shows the reminders of this thread. With `cancel`, takes one back, also a task or a daily one.", show)),
     ]
 }
 

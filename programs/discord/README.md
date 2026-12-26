@@ -29,8 +29,9 @@ only let people in the channel whom you would let near your computer, or leave o
 ## It learns
 
 With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
-once it rested for half an hour. That holds for all conversations. From one in which you said nothing, the review only gets what the bot said, there
-is no memory of it, and changes to its character and skills are drafts until you agree. `--off PART` leaves out a part, such as `reviews`.
+once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others, so
+that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
+you agree, and of the memories only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
 ## Set it up
 
@@ -80,7 +81,7 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!status` | the model, the conversation and how full it is |
 | `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
-| `!auto [on or off]` | auto mode: you are only asked about what is plainly dangerous, such as wiping a drive, shutting down or paying, and about what the model takes for dangerous. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
+| `!auto [on or off]` | auto mode: you are only asked about what the model takes for dangerous and you did not allow. If you told it that it may do something, that holds until you take it back. Shutting down or wiping a drive needs your plain word, and for money and weakened protection you are always asked. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
 | `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
 | `!off`, `!on` | unload the model and load it again. Needs `--switch` |
 | `!help` | all of them |

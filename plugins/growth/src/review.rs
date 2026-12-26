@@ -11,7 +11,7 @@ use misan_harness::plugin::Look;
 use misan_harness::record::{Entry, Recorder};
 use misan_harness::session::{self, Config};
 use misan_harness::store::{Session, Store, Which};
-use misan_harness::talk::{Talk, What};
+use misan_harness::talk::{ByOthers, Talk, What};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,10 +34,13 @@ pub struct Reviews {
     pub rest: Duration,
     /// The project folders whose conversations the model may see. All, if this is not set.
     pub folders: Option<Vec<PathBuf>>,
-    /// Also goes over conversations in which only others spoke, and the user did not, such as in a chat with several people. The
-    /// review sees what the agent said and did there, but not what the others wrote. What it changes about the agent and its skills
-    /// is a draft, also with `passed`, and it has no memory.
+    /// Also goes over conversations in which only others spoke, and the user did not, such as in a chat with several people. What
+    /// it changes about the agent and its skills is a draft, also with `passed`, and it has no memory.
     pub others: bool,
+    /// How the notices begin that hold messages by other people. The review reads those too, and no other text by others, such as pages and the
+    /// output of commands. Then what it changes about the agent and its skills is a draft, also with `passed`, and of the memories it can only
+    /// change the profile, which rests on the user's own words.
+    pub people: Vec<String>,
     /// The folder for the record, in which these runs get a folder of their own called `review`.
     pub record: Option<PathBuf>,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
@@ -58,6 +61,7 @@ impl Default for Reviews {
             rest: Duration::from_secs(30 * 60),
             folders: None,
             others: false,
+            people: vec![],
             record: None,
             tidy_after: 20,
             tidy_days: 7,
@@ -314,11 +318,13 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
     let has_user = new.iter().any(|p| matches!(p.what, What::User(_)));
-    let mode = Mode::Review { from, drafts: !how.passed || !has_user, talk: talk.clone(), profile, project: about.project.clone() };
+    let by_people = |o: &&ByOthers| seconds(o.at) >= state.began && o.id <= newest && how.people.iter().any(|p| o.head.starts_with(p.as_str()));
+    let others: Vec<_> = talk.by_others().iter().filter(by_people).cloned().collect();
+    let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !has_user || !others.is_empty(), talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| how.counts(&p.what)) {
         let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
-        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset, may_see);
+        let task = task(growth, &learned, &new, (&digest::digest(parts, &others, from, how.digest), !others.is_empty()), offset, may_see);
         c.over = Some(session.into());
         if !has_user {
             // It counts at once, and nobody whose word counts was there.
@@ -341,8 +347,8 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     Ok(done)
 }
 
-fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32, may_see: impl Fn(&str) -> bool) -> String {
-    let mut text = prompts::review(growth);
+fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], (digest, others): (&str, bool), offset: i32, may_see: impl Fn(&str) -> bool) -> String {
+    let mut text = prompts::review(growth, others);
     if growth.character {
         let f = signs::Figures::of(new, offset);
         let figures: Vec<_> = signs::Figures::NAMES.iter().filter_map(|n| Some(format!("- {n}: {}", f.named(n)?))).collect();
@@ -358,10 +364,14 @@ fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], d
 }
 
 /// What stands against a call in a review. New lines of the profile must rest on the user's own words.
-pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str) -> Option<String> {
+/// With messages by `others` in it, all other memories stay as they are, since they count at once.
+pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others: bool) -> Option<String> {
     // The memory takes other ways to write it for the same name.
     let name = look.input["name"].as_str().unwrap_or_default().trim().to_lowercase();
     let name = name.strip_suffix(".md").unwrap_or(&name).replace(|c: char| !c.is_alphanumeric(), "");
+    if look.tool == "MemorySave" && name != "profile" && others {
+        return Some("Other people wrote in this conversation, so of the memories only profile can be changed here.".into());
+    }
     if look.tool != "MemorySave" || name != "profile" {
         return None;
     }
