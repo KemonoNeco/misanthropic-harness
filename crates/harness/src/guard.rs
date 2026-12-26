@@ -238,6 +238,10 @@ struct Book {
     heard_others: bool,
     /// What the user and the main agent said and did.
     talk: Talk,
+    /// It is that of another session, and nothing is added.
+    talk_is_over: bool,
+    /// What the user said without a message, until it is saved.
+    said: Vec<String>,
 }
 
 /// The command of a call, or a path in one of its spellings.
@@ -351,6 +355,9 @@ impl Shared {
     pub(crate) fn heard(&self, by: XOrigin, text: &str) {
         let mut book = self.book();
         book.heard_others = true;
+        if !book.talk_is_over {
+            book.talk.others = true;
+        }
         book.foreign.add(by, text);
     }
 
@@ -361,7 +368,10 @@ impl Shared {
 
     /// Keeps a message of the main agent's conversation.
     pub(crate) fn tell(&self, m: &Message) {
-        self.book().talk.hear(0, SystemTime::now(), m);
+        let mut book = self.book();
+        if !book.talk_is_over {
+            book.talk.hear(0, SystemTime::now(), m);
+        }
     }
 
     /// Goes on from what was said in an earlier run.
@@ -369,10 +379,23 @@ impl Shared {
         self.book().talk = talk;
     }
 
-    /// What the user said when they declined a call.
-    fn said_no(&self, why: String) {
-        self.tell(&Message::User(why.clone()));
-        self.book().user_messages.push(why);
+    /// The same for a session that goes over this talk. What it does itself is no part of it.
+    pub(crate) fn goes_over(&self, talk: Talk) {
+        let mut book = self.book();
+        (book.talk, book.talk_is_over) = (talk, true);
+    }
+
+    /// What the user said in another way than with a message, such as why they declined a call.
+    fn said(&self, text: String) {
+        self.tell(&Message::User(text.clone()));
+        let mut book = self.book();
+        book.said.push(text.clone());
+        book.user_messages.push(text);
+    }
+
+    /// What of that is not saved yet.
+    pub(crate) fn take_said(&self) -> Vec<String> {
+        std::mem::take(&mut self.book().said)
     }
 
     /// The refused deed that this text asks another agent for, if it names one word for word.
@@ -627,7 +650,8 @@ impl Cleared {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
         let outside = match &self.job.plan.access {
             Access::Read(p) => p.real().iter().any(|p| is_outside(p)),
-            Access::Shell(c) => names_outside(c),
+            // Such as the page that curl gets.
+            Access::Shell(c) => names_outside(c) || effects::loads(c),
             _ => false,
         };
         let reaches_out = match &self.job.plan.access {
@@ -637,7 +661,6 @@ impl Cleared {
         };
         let screens = self.screens.filter(|_| match &self.job.plan.access {
             Access::Web(_) | Access::Outside => reaches_out,
-            Access::Shell(c) => outside || effects::loads(c),
             _ => outside,
         });
         let screens = screens.map(|(plugins, user)| {
@@ -1522,12 +1545,12 @@ impl Guard {
                 let next = match answer {
                     Answer::NoBecause(why) if call.name == PLAN => {
                         let next = format!("They said: {why}\n{STILL_ON} Change the plan to fit, then call {PLAN} with it.");
-                        self.shared.said_no(why);
+                        self.shared.said(why);
                         next
                     }
                     Answer::NoBecause(why) => {
                         let next = format!("They said: {why}\nGo by that, and don't try a variant of the call unless they ask for it.");
-                        self.shared.said_no(why);
+                        self.shared.said(why);
                         next
                     }
                     _ if call.name == PLAN => {
@@ -1615,7 +1638,9 @@ impl Guard {
             self.monitor.record(XFact::Completed { tool: done.kind });
         }
         self.saw(&done.output.text);
-        self.shared.book().user_messages.extend(done.output.user_said.clone());
+        if let Some(text) = &done.output.user_said {
+            self.shared.said(text.clone());
+        }
         done.output
     }
 }

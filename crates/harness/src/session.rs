@@ -90,7 +90,7 @@ pub struct Config {
     pub findings: Option<findings::Receiver>,
     /// How many minutes the user's clock is ahead of UTC, for the date that the agent is told. Without it, that is in UTC.
     pub utc_offset: Option<i32>,
-    /// The only tools that the main agent gets, besides what its `agent.toml` says. Default: all.
+    /// The only tools that the agent and those that it starts get, besides what their `agent.toml` says. Default: all.
     pub tools: Option<Vec<String>>,
     /// Goes over this saved session, for example to learn from it. The new one starts empty and is not saved. It takes over
     /// what the user said there, what was refused, and which text was by others, so that these hold here too. What
@@ -283,6 +283,8 @@ struct SubAgent {
     summaries: Option<Summaries>,
     reviewer: Option<Arc<dyn Reviewer>>,
     options: Options,
+    /// Its system prompt, which a summary of the main agent's conversation renews.
+    prompt: Arc<Mutex<Prompt>>,
     tools: Vec<Arc<dyn Tool>>,
     look: Vec<Arc<dyn Tool>>,
 }
@@ -555,14 +557,18 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let (layered, program, added) = (c.layered, c.options.system.clone(), plugins.instructions.clone());
     // Without the layers.
     let pieces = vec![Piece::Text(program.trim().into()), Piece::Sections, Piece::Text(added.trim().into())];
-    let bare = |sub| layers::join(&pieces, &layers::written(&sections, &settings, c.model.window(), sub));
+    let bare = |sub| Prompt {
+        text: layers::join(&pieces, &layers::written(&sections, &settings, c.model.window(), sub, None)),
+        pieces: if sections.is_empty() { vec![] } else { pieces.clone() },
+        ..Prompt::default()
+    };
     let prompt = match old.as_ref().map(|o| o.state::<Prompt>("prompt")).transpose()?.flatten() {
         Some(mut p) => {
             p.watch(settings.project());
             p
         }
         None if layered => around(&settings, &c.model, &program, &added, me.as_ref(), false)?,
-        None => Prompt { text: bare(false), sources: vec![], pieces: if sections.is_empty() { vec![] } else { pieces.clone() } },
+        None => bare(false),
     };
     c.options.system = prompt.text.clone();
 
@@ -572,6 +578,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         std::iter::once(("This agent".to_string(), role.tools.clone().unwrap_or_default())).chain(of_team).collect();
     let changes = |t: &Arc<dyn Tool>| matches!(t.spec().name.as_str(), "Edit" | "Write" | "NotebookEdit");
     let mut kinds = HashMap::new();
+    // The prompts of the sub-agents, with the windows of their models.
+    let mut their_prompts = vec![];
     let folders = team_folders.into_iter().zip(their_skills).map(|(a, s)| (Some(a), s)).chain([(None, None)]);
     for (folder, own_skills) in folders {
         let (role, mut options) = match &folder {
@@ -585,17 +593,21 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let own: Arc<dyn Tool> = Arc::new(own);
             tools.iter_mut().filter(|t| Arc::ptr_eq(t, &skills)).for_each(|t| *t = own.clone());
         }
-        let tools = without(only(tools, &role), &[&off[..], &role.off].concat());
+        let mut tools = without(only(tools, &role), &[&off[..], &role.off].concat());
+        if c.tools.is_some() {
+            tools = only(tools, &Role { tools: c.tools.clone(), ..Role::default() });
+        }
         let model = named(&c.models, role.model.as_ref())?;
-        options.system = match layered {
-            true => around(&settings, model.as_ref().unwrap_or(&c.model), &program, &added, folder.as_ref(), true)?.text,
-            false => bare(true),
-        };
+        let its = model.as_ref().unwrap_or(&c.model);
+        let prompt = if layered { around(&settings, its, &program, &added, folder.as_ref(), true)? } else { bare(true) };
+        let prompt = Arc::new(Mutex::new(prompt));
+        their_prompts.push((prompt.clone(), its.window()));
         let kind = SubAgent {
             model,
             summaries: summaries_of(&role, &c.models)?.or_else(|| c.summaries.clone()),
             reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(m))).or_else(|| reviewer.clone()),
             options,
+            prompt,
             look: hold_back(tools.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back),
             tools: hold_back(tools, &c.hold_back),
             folder,
@@ -644,6 +656,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let kind = kinds.get(&role).or_else(|| kinds.get(&None)).expect("there is always one without a role");
             let model = kind.model.clone().unwrap_or_else(|| current(&model));
             let mut options = kind.options.clone();
+            options.system = kind.prompt.lock().unwrap_or_else(PoisonError::into_inner).text.clone();
             // In another folder, the project's rules can be others.
             if layered && settings.project() != project {
                 if let Ok(p) = around(&settings, &model, &program, &added, kind.folder.as_ref(), true) {
@@ -698,13 +711,19 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
     let (sources, prompt) = (prompt.sources.clone(), Arc::new(Mutex::new(prompt)));
-    let renew = (!sections.is_empty()).then(|| {
+    // Also if the plugins that had some are gone, so that theirs go too.
+    let has_some = !sections.is_empty() || !prompt.lock().unwrap_or_else(PoisonError::into_inner).pieces.is_empty();
+    let renew = has_some.then(|| {
         let (prompt, settings, slot) = (prompt.clone(), settings.clone(), model.clone());
         Arc::new(move || {
-            let now = layers::written(&sections, &settings, current(&slot).window(), false);
-            let mut prompt = prompt.lock().unwrap_or_else(PoisonError::into_inner);
-            prompt.renew(&now);
-            prompt.text.clone()
+            let again = |prompt: &Mutex<Prompt>, window: Option<u64>, sub: bool| {
+                let mut prompt = prompt.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = layers::written(&sections, &settings, window, sub, Some(&prompt));
+                prompt.renew(&now);
+                prompt.text.clone()
+            };
+            their_prompts.iter().for_each(|(p, window)| drop(again(p, *window, true)));
+            again(&prompt, current(&slot).window(), false)
         }) as Arc<Renew>
     });
     let mut guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
@@ -742,7 +761,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         over.heard_others(&shared, past.as_deref());
         restore(&shared, &over)?;
         shared.plan_mode.store(false, Ordering::SeqCst);
-        shared.told_before(talk);
+        shared.goes_over(talk);
     }
 
     // What is gone since an earlier run, for the states: the tasks, the worktree, and the agents.

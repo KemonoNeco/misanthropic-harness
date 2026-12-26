@@ -3,7 +3,7 @@
 
 use crate::agent::shorten;
 use crate::model::Message;
-use crate::origin::of_result;
+use crate::origin::{of_notice, of_result};
 use crate::store::json;
 use std::collections::HashMap;
 use std::time::SystemTime;
@@ -41,6 +41,8 @@ pub struct Talk {
     parts: Vec<Part>,
     /// The calls without a result, by their ids.
     open: HashMap<String, usize>,
+    /// There was text by others that is in none of these calls, such as what a sub-agent read.
+    pub(crate) others: bool,
 }
 
 /// The words of a text, in small letters and without signs.
@@ -53,9 +55,9 @@ impl Talk {
         &self.parts
     }
 
-    /// Whether the agent had text before it that others wrote.
+    /// Whether the agent or one that it started had text before it that others wrote.
     pub fn heard_others(&self) -> bool {
-        self.parts.iter().any(|p| matches!(p.what, What::Call { by_others: true, .. }))
+        self.others || self.parts.iter().any(|p| matches!(p.what, What::Call { by_others: true, .. }))
     }
 
     /// The newest message in which the user wrote these words in a row, as its place in [`Talk::parts`]. Case and signs don't
@@ -71,7 +73,7 @@ impl Talk {
         match m {
             Message::User(t) if t.trim().is_empty() => {}
             Message::User(t) => add(What::User(t.clone())),
-            Message::Note(_) => {}
+            Message::Note(t) => self.others |= of_notice(t).is_some(),
             Message::Assistant(r) => {
                 if !r.text.trim().is_empty() {
                     add(What::Agent(r.text.clone()));

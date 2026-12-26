@@ -45,12 +45,39 @@ project.
 | `state()` | A JSON value that is saved with the session and there again when it goes on |
 | `judge()` | The model that the user chose for judging whether something is done |
 | `address()` | Where other sessions can write to this one |
+| `section` | A part of the system prompt that is read again, for what an agent keeps between sessions |
+| `skills` | A folder of skills with a heading and room of its own in the list, so that they push out none of the user's |
+| `memory_kind` | A kind of memory with fields, and how it stands in the list at the start |
+| `events()` | A way to tell the program something, without the model's help |
+| `agent_folder()`, `session()`, `utc_offset()` | The folder of the agent, the id of the session, and the user's time zone |
 
 A tool can also call other tools while it runs, with `Job::caller`.
 
 A tool that most conversations never need should return true from `Tool::deferred`. The model then gets its schema only
 through ToolSearch, which keeps requests small. But with most models, loading it costs the service's cache of the conversation
 once, so leave a small tool in.
+
+## What lasts between sessions
+
+A plugin can let an agent keep something and give it back later. [motto](../plugins/example/src/motto.rs) and
+[diary](../plugins/example/src/diary.rs) in the example show each part, and [plugins/growth](../plugins/growth) is built on them.
+
+- **A section** is read when a session starts, and again each time the conversation is summed up. In between, the prompt stays the
+  same to the byte, so the service's cache holds. It has a limit in characters, and the harness marks it as not the user's word.
+  `for_all` gives it to sub-agents too. `in_place_of` leaves out a file of the agent's folder as long as the section holds
+  something. If the plugin is gone, so is its section, and the file counts again from the next session or summary on.
+- **Changing itself.** A tool that changes such a text reports it in `Plan::shapes_self`. The user is asked, unless the program
+  set `Config::shapes_self`. Even then, text that is copied from the web, a connector, a sub-agent's reading or another session asks, and
+  known keys are refused. Only 8 or more words in a row are recognised as copied, so show the user what
+  changed, and whether there was text by others before it (`Job::heard_others`).
+- **What the user said.** `Job::talk` gives the conversation: the user's words, the agent's answers and its calls, without what
+  tools returned. `Talk::user_said` finds a quote and after what it came, so a model can't make one up. Why the user declined a call and
+  what they answered to a question count too. `Store::talk` gives the same for a saved session.
+- **Going over a saved session.** `Config::over` starts a session that is not saved and takes over from another one what the
+  user said, what was refused, and which text came from others. Give it its task with `Agent::hears_first`, since `say`
+  would count as the user's word, and few tools with `Config::tools`.
+- **Memory.** All whole memories, the profile and the list share the 8,000 bytes that come through a summary. A whole one that does not
+  fit is cut, and the model is told.
 
 ## Hooks
 

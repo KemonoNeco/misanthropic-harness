@@ -9,7 +9,7 @@
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::stamp;
 use crate::layers::utc;
-use crate::plugin::{Hooks, MemoryKind, Shown, Who};
+use crate::plugin::{Hooks, MemoryKind, Shown, Who, CARRIED_BYTES};
 use crate::secrets::has_secret;
 use crate::settings::{display, fold};
 use crate::tools::cut;
@@ -612,6 +612,7 @@ impl Memory {
         let size = |l: &[String]| l.iter().map(|l| l.len() + 1).sum::<usize>();
         // Each part gets half, and what the other doesn't need.
         let for_user = room.saturating_sub(size(&project)).max(room / 2);
+        let tail = self.odd_ones(all);
         let mut index = String::new();
         let profile = all.notes.iter().find(|n| n.is_profile());
         // The user can make it longer than the harness would, and a small model can hold less.
@@ -624,8 +625,17 @@ impl Memory {
                 index += "\n[It goes on. MemoryRead gives all of it.]";
             }
         }
+        // All of it has to come through a summary, together with the list.
+        let listed_size = size(&user) + size(&project) + 200;
+        let mut left = CARRIED_BYTES.saturating_sub(HEAD.len() + index.len() + room.min(listed_size) + tail.len());
+        for (_, most) in &mut whole {
+            // For the lines around it.
+            left = left.saturating_sub(200);
+            *most = self.list.min(*most).min(left);
+            left -= *most;
+        }
         for (n, most) in &whole {
-            let most = self.list.min(*most);
+            let most = *most;
             index += &format!("\n\nThe {} {}:\n{}", n.kind, n.name, cut(&n.text, most));
             if n.text.len() > most {
                 index += "\n[It goes on. MemoryRead gives all of it.]";
@@ -643,23 +653,30 @@ impl Memory {
                 index += &format!("\n\nFor {}:{text}", scope.says());
             }
         }
+        index += &tail;
+        let mut state = self.state();
+        state.index = if index.is_empty() { index } else { format!("{HEAD}{index}") };
+        state.whole = whole;
+    }
+
+    /// What the user has to look at: files that are no memories, and memories of a project that may be this one.
+    fn odd_ones(&self, all: &All) -> String {
+        let mut text = String::new();
         if !all.skipped.is_empty() {
             let names = all.skipped.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            index += &format!("\n\n{} files there can't be read as memories, such as {names}. Tell the user.", all.skipped.len());
+            text += &format!("\n\n{} files there can't be read as memories, such as {names}. Tell the user.", all.skipped.len());
         }
         // Until they are taken over or the user says no, since nobody would look for them otherwise.
         let not = not_this(&self.project);
         let is_open = |m: &&Moved| m.folder.exists() && !not.iter().any(|n| m.folder.ends_with(n));
         for m in self.moved.iter().filter(is_open) {
-            index += &format!(
+            text += &format!(
                 "\n\nThere are {} memories of a project in {}, {}. If this is the same project, take them over with \
                  MemoryAdopt, which asks the user.",
                 m.count, m.was, m.why
             );
         }
-        let mut state = self.state();
-        state.index = if index.is_empty() { index } else { format!("{HEAD}{index}") };
-        state.whole = whole;
+        text
     }
 
     /// Notes that the model gets to see these as they are now.
@@ -761,7 +778,15 @@ impl Memory {
         let _held = self.hold()?;
         let all = self.load();
         let before: Vec<_> = all.notes.iter().filter(|n| n.name == name).collect();
-        let was = before.first().filter(|_| kind.is_none() || before.iter().all(|n| Some(n.kind.as_str()) == kind));
+        // The one that this changes. A kind can say where its memories go.
+        let fixed = |kind: &str| self.kinds().iter().find(|k| k.name == kind).map(|k| if k.for_all { Scope::User } else { Scope::Project });
+        let of = |s: Scope| before.iter().find(|n| n.scope == s);
+        let was = match kind.and_then(fixed).or(scope) {
+            Some(Scope::User) => of(Scope::User).or(of(Scope::Project)),
+            Some(Scope::Project) => of(Scope::Project),
+            None => before.first().filter(|_| before.len() == 1),
+        };
+        let was = was.filter(|n| kind.is_none_or(|k| k == n.kind));
         let mut fields = fields;
         for (k, v) in was.iter().flat_map(|n| &n.fields) {
             fields.entry(k.clone()).or_insert_with(|| v.clone());
@@ -770,7 +795,7 @@ impl Memory {
         fields.retain(|_, v| !v.trim().is_empty());
         let kind = kind.or(was.map(|n| n.kind.as_str())).unwrap_or(NOTE).to_string();
         self.fits_kind(Some(&kind), &fields, text)?;
-        let fixed = self.kinds().iter().find(|k| k.name == kind).map(|k| if k.for_all { Scope::User } else { Scope::Project });
+        let fixed = fixed(&kind);
         let is_known = |n: &&&Note| self.state().seen.get(&(n.scope, n.name.clone())) == Some(&n.stamp);
         if before.iter().filter(is_known).count() < before.len() {
             let now = self.show(&before, READ_BYTES);

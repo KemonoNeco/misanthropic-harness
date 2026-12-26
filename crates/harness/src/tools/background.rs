@@ -1,10 +1,12 @@
 //! Commands that work while the agent does something else.
 
 use super::jobs::{Jobs, Notices};
-use super::output::{Folder, FILE_BYTES};
+use super::output::{names_connector, names_outside, Folder, FILE_BYTES};
 use super::shell::{clear, exit, exit_code, Process, Program, Shell};
 use super::*;
+use crate::origin::mark;
 use crate::settings::display;
+use misan_gate::XOrigin;
 use serde::Deserialize;
 use serde_json::json;
 use crate::env::{Hidden, Veil};
@@ -94,7 +96,7 @@ impl Background {
             let end = end(&mut process).await;
             drop(process);
             let Log { tail, lost, .. } = &sink.log;
-            let tail = after("The end of its output", tail);
+            let tail = after("The end of its output", tail, sink.by);
             notices.send(format!("Task {id} ({what}) {end}. Its output is in {path}.{lost}{tail}"));
         });
     }
@@ -106,11 +108,22 @@ fn name(text: &str) -> String {
 }
 
 /// Text under a heading, or nothing if there is none.
-fn after(heading: &str, text: &str) -> String {
+fn after(heading: &str, text: &str, by: Option<XOrigin>) -> String {
     match text.trim_end() {
         "" => String::new(),
-        t => format!("\n{heading}:\n{t}"),
+        t => format!("\n{heading}:\n{}{t}", marked(by)),
     }
+}
+
+/// Whose text a command may print, as for one that the agent waits for.
+fn whose(command: &str, outputs: &Folder) -> Option<XOrigin> {
+    let outside = names_outside(command) || crate::effects::loads(command);
+    outside.then(|| if names_connector(command, outputs) { XOrigin::Connector } else { XOrigin::Observed })
+}
+
+/// What stands before text by others in a notice.
+fn marked(by: Option<XOrigin>) -> String {
+    by.map_or(String::new(), |by| format!("{}\n", mark(by)))
 }
 
 /// Waits for a command, stops what it left running, and says how it ended.
@@ -133,6 +146,8 @@ pub(super) struct Sink {
     folder: Folder,
     /// It may be text by others, which the name of the file says.
     outside: bool,
+    /// Whose text it may be, for the notice.
+    by: Option<XOrigin>,
     /// What came before there was a file.
     held: String,
     path: Option<PathBuf>,
@@ -145,7 +160,7 @@ const HELD_BYTES: usize = 20_000;
 impl Sink {
     pub(super) fn new(folder: &Folder, command: &str) -> Sink {
         let log = Log { file: None, size: 0, tail: String::new(), lost: String::new() };
-        Sink { folder: folder.clone(), outside: crate::effects::loads(command), held: String::new(), path: None, log }
+        Sink { folder: folder.clone(), outside: crate::effects::loads(command), by: whose(command, folder), held: String::new(), path: None, log }
     }
 
     /// Makes the file, if there is none yet.
@@ -388,10 +403,11 @@ impl Tool for Monitor {
                 Err(e) => return Output::error(e),
             };
             let hidden = job.settings().env.hidden.clone();
+            let by = whose(&a.command, job.outputs());
             let (id, limit, what) = (jobs.number(), a.limit(), name(&a.description));
             jobs.start(id, what.clone(), async move {
                 let (mut lines, mut errors) = (Lines::default(), String::new());
-                let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{text}"));
+                let send = |text: String| notices.send(format!("Monitor {id} ({what}):\n{}{text}", marked(by)));
                 let mut said = Said::by(&mut process, &hidden);
                 let watch = watch(&mut process, &mut said, &mut lines, &mut errors, send);
                 let end = match limit {
@@ -409,7 +425,7 @@ impl Tool for Monitor {
                     }
                 }
                 lines.end_line();
-                let (last, errors) = (after("Its last lines", &lines.take()), after("The end of its error output", &errors));
+                let (last, errors) = (after("Its last lines", &lines.take(), by), after("The end of its error output", &errors, by));
                 notices.send(format!("Monitor {id} ({what}) {end}.{last}{errors}"));
             });
             let text = format!("Monitor {id} is on. Each line it prints comes as a notice. TaskStop stops it.");
