@@ -2070,6 +2070,7 @@ dependencies = [
  "misan-plugin-fence",
  "misan-plugin-folders",
  "misan-plugin-growth",
+ "misan-plugin-habits",
  "misan-plugin-handover",
  "misan-plugin-outcomes",
  "misan-plugin-router",
@@ -2183,6 +2184,19 @@ dependencies = [
 
 [[package]]
 name = "misan-plugin-growth"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-habits"
 version = "0.1.0"
 dependencies = [
  "futures",
