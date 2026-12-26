@@ -2,7 +2,7 @@
 
 use crate::effects;
 use crate::env::Env;
-use crate::reads::{sure_part, whole_folders};
+use crate::reads::{sure_part, whole_folders, Runs};
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashMap};
@@ -354,30 +354,36 @@ impl Settings {
             return false;
         }
         let is_there = |p: &PathBuf| native(p).exists();
-        // If the first of them is not there, the command stays in the project.
+        // Where the line goes, for each way to read it.
         let elsewhere = &bases[1.min(bases.len())..];
-        let moves = !elsewhere.is_empty() && elsewhere.iter().all(is_there);
+        let reached: Vec<_> = elsewhere.iter().filter(|p| native(p).is_dir()).cloned().collect();
         let mut left = BTreeSet::new();
         for reads in whole_folders(command) {
-            let from = if reads.has_moved && moves { elsewhere } else { bases };
+            let from = match reads.runs {
+                Runs::There if !reached.is_empty() => &reached,
+                Runs::ThereOrHere if !reached.is_empty() && reached.len() == elsewhere.len() => &reached,
+                _ => bases,
+            };
             let sure: Vec<_> = reads.places.iter().map(|w| sure_part(w)).collect();
             let there: Vec<_> = sure.iter().flatten().flat_map(|w| from.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0)))).filter(is_there).collect();
-            // Without a name, it starts where it is.
-            if there.is_empty() || sure.contains(&None) {
-                left.extend(from.iter().cloned());
-            }
-            left.extend(there);
+            // Else it may be the folder that it runs in.
+            let own = if there.is_empty() || sure.contains(&None) { from } else { &[] };
+            left.extend(own.iter().cloned().chain(there).map(|p| (reads.only.clone(), p)));
         }
+        let opens = |only: &[String], p: &Path| {
+            let name = fold(&p.file_name().unwrap_or_default().to_string_lossy());
+            self.holds_credentials(p) && (only.is_empty() || only.iter().any(|o| glob(&fold(o), true).map_or(true, |g| g.is_match(&name))))
+        };
         let mut left: Vec<_> = left.into_iter().collect();
         let mut entries = MOST_BELOW;
-        while let Some(folder) = left.pop() {
+        while let Some((only, folder)) = left.pop() {
             for e in std::fs::read_dir(native(&folder)).into_iter().flatten().flatten() {
-                if entries == 0 || self.holds_credentials(&e.path()) {
+                if entries == 0 || opens(&only, &e.path()) {
                     return true;
                 }
                 entries -= 1;
                 if e.file_type().is_ok_and(|t| t.is_dir()) {
-                    left.push(e.path());
+                    left.push((only.clone(), e.path()));
                 }
             }
         }

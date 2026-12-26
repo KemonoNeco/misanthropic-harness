@@ -496,8 +496,10 @@ impl Watch {
             now.tried = Some(Instant::now());
             let (training, recovery) = (self.training.clone(), self.recovery.clone());
             tokio::spawn(async move {
-                let news = training.after_a_crash().await.unwrap_or_else(Some);
-                locked(&recovery).news = news;
+                // What the user did not hear yet stays, if there is nothing newer.
+                if let Some(news) = training.after_a_crash().await.unwrap_or_else(Some) {
+                    locked(&recovery).news = Some(news);
+                }
             });
         }
         true
@@ -526,13 +528,14 @@ impl Plugin for Watch {
 impl Hooks for Watch {
     fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async {
-            let news = locked(&self.recovery).news.take();
-            if !self.is_main || news.is_some() {
-                return news.map_or(Then::GoOn, Then::Note);
+            let earlier = locked(&self.recovery).news.take();
+            if !self.is_main {
+                return earlier.map_or(Then::GoOn, Then::Note);
             }
+            // Its own model may still be down, whatever was tried in the meantime.
             match self.waits().await {
-                (false, news) => news.map_or(Then::GoOn, Then::Note),
-                (true, news) => Then::EndTurn(format!("{} Say it again then.", news.unwrap_or(IN_THE_WAY.into()))),
+                (false, news) => news.or(earlier).map_or(Then::GoOn, Then::Note),
+                (true, news) => Then::EndTurn(format!("{} Say it again then.", news.or(earlier).unwrap_or(IN_THE_WAY.into()))),
             }
         })
     }
@@ -970,6 +973,10 @@ pub fn run_in_terminal(home: &Path, choices: &Choices, command: &Command) -> Res
     if !io::stdin().is_terminal() {
         return Err("The training is only for the user, at a terminal.".into());
     }
+    let missing = || format!("The training is not set up. That takes the file {}, see programs/assistant/src/train.rs.", home.join(SETTINGS).display());
+    if Settings::read(home)?.is_none() {
+        return Err(missing());
+    }
     if command.needs_the_user() && !is_user(&Terminal) {
         return Err("Nothing was done, since that was not the word.".into());
     }
@@ -978,7 +985,7 @@ pub fn run_in_terminal(home: &Path, choices: &Choices, command: &Command) -> Res
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
     runtime.block_on(async {
         let Some((train, news)) = Train::open(home, choices, key.as_deref()).await? else {
-            return Err(format!("The training is not set up. That takes the file {}, see programs/assistant/src/train.rs.", home.join(SETTINGS).display()));
+            return Err(missing());
         };
         news.iter().for_each(|n| Terminal.tell(n));
         let text = train.run(command, &Terminal).await?;

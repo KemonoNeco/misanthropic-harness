@@ -132,7 +132,7 @@ impl Tool for RequestFolder {
         if self.settings.folders().all().contains(&folder) {
             return Err(format!("You can work in {shown} already."));
         }
-        Ok(Plan { always_ask: true, says: Some(question(&folder, &a.why)), ..Access::Outside.into() })
+        Ok(Plan { always_ask: true, says: Some(question(&folder, &a.why)), own_text: true, ..Access::Outside.into() })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {

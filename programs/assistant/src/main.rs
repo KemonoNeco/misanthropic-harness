@@ -149,13 +149,14 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         _ => {}
     }
     while let Some(name) = from.next() {
-        let mut value = || from.next().ok_or(format!("{name} needs a value."));
+        // An option in the place of a value means that the value was forgotten.
+        let mut value = || from.next_if(|v| !v.starts_with("--")).ok_or(format!("{name} needs a value."));
         let part = |name: String| {
             Part::ALL.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).ok_or(format!("There is no part {name} to switch."))
         };
         match name.as_str() {
             "--model" => { let v = value()?; remembered.push(Box::new(|c| c.model = Some(v))) }
-            "--url" => { let v = value()?; remembered.push(Box::new(|c| c.url = Some(v))) }
+            "--url" => { let v = address(value()?)?; remembered.push(Box::new(|c| c.url = Some(v))) }
             "--claude" => remembered.push(Box::new(|c| c.url = None)),
             "--key-env" => { let v = value()?; remembered.push(Box::new(|c| c.key_env = Some(v))) }
             "--window" => {
@@ -199,10 +200,19 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 remembered.push(Box::new(|c| c.handover = claude));
             }
             "--home" => args.home = Some(value()?.into()),
-            "--project" => args.project = Some(value()?.into()),
+            "--project" => {
+                let folder = PathBuf::from(value()?);
+                if folder.exists() && !folder.is_dir() {
+                    return Err(format!("{} is a file. --project needs a folder.", folder.display()).into());
+                }
+                args.project = Some(folder);
+            }
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
+            "upkeep" | "try" | "train" | "report" | "costs" | "clear" | "unclear" => {
+                return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
+            }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
         }
     }
@@ -248,6 +258,13 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         chosen.key_env = None;
     }
     Ok((args, home, chosen))
+}
+
+/// The address of a service, if it can be one.
+fn address(url: String) -> Result<String, String> {
+    let host = url.strip_prefix("http://").or(url.strip_prefix("https://")).and_then(|r| r.split(['/', '?', '#']).next()).unwrap_or_default();
+    let fits = !host.is_empty() && !host.starts_with(':') && !url.contains(char::is_whitespace);
+    fits.then_some(url.clone()).ok_or(format!("{url} is no address of a service. It looks like this: http://127.0.0.1:8080/v1"))
 }
 
 /// Whether two paths are the same but for the way in which Windows writes whole ones.
@@ -353,6 +370,10 @@ fn start() -> Result<(), Failure> {
         return Ok(());
     }
     let before = Choices::read(&home)?;
+    // Else each later start would fail for it, too.
+    if let Some(name) = choices.key_env.as_ref().filter(|n| before.key_env.as_ref() != Some(n) && std::env::var_os(n).is_none()) {
+        return Err(format!("The variable {name} is not set, so nothing was remembered.").into());
+    }
     choices.save(&home)?;
     let is_new = (&before.model, &before.url, &before.key_env) != (&choices.model, &choices.url, &choices.key_env);
     if before.is_local() && !choices.is_local() {
@@ -495,6 +516,24 @@ mod tests {
         assert!(args.what == What::Due && same == c);
         let (_, _, other) = given(&["--model", "b", "--on", "skills"], c).unwrap();
         assert!(!other.passed && other.off.is_empty() && other.url.as_deref() == Some("http://x"));
+    }
+
+    #[test]
+    fn what_can_not_be_meant_is_refused_and_not_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        for (all, says) in [
+            (vec!["--model", "--continue"], "--model needs a value"),
+            (vec!["--url", "not a url"], "no address"),
+            (vec!["--url", "ftp://127.0.0.1/x"], "no address"),
+            (vec!["--url", "http:///v1"], "no address"),
+            (vec!["--home", "h", "report"], "before all options"),
+            (vec!["--project", file.to_str().unwrap()], "is a file"),
+        ] {
+            let error = given(&all, Choices::default()).unwrap_err().to_string();
+            assert!(error.contains(says), "{all:?}: {error}");
+        }
     }
 
     #[test]

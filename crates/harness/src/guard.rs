@@ -664,10 +664,10 @@ impl Cleared {
             // It is not known what it read.
             Access::Within(_) => true,
             _ => false,
-        };
+        } && !self.job.plan.own_text;
         let reaches_out = match &self.job.plan.access {
             Access::Web(_) => true,
-            Access::Outside => !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
+            Access::Outside => !self.job.plan.own_text && !OWN_TEXT.contains(&self.tool.spec().name.as_str()),
             _ => false,
         };
         let screens = self.screens.filter(|_| match &self.job.plan.access {

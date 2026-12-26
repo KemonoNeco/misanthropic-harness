@@ -133,6 +133,7 @@ async fn all_that_was_changed_after_one_message_comes_back_when_the_user_says_so
     kit.asks_and_respects_no("PutBack", put.clone()).await;
     let run = kit.run([calls(&[("PutBack", json!({}))]), calls(&[("PutBack", put)])], [Answer::Yes]).await;
     assert!(run.results[0].text.contains(&step.id.to_string()) && run.results[1].text.contains("Put back: 4"), "{:?}", run.results);
+    assert!(run.results.iter().all(|r| !r.text.contains("from outside")), "it is not by others: {:?}", run.results);
     assert!(run.asked[0].says.as_ref().unwrap().contains("a.txt"));
     assert_eq!(std::fs::read_to_string(kit.project().join("a.txt")).unwrap(), "one\n");
     assert!(!kit.project().join("new").exists());

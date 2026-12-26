@@ -182,6 +182,10 @@ fn list(files: &[&Path]) -> String {
     lines.join("\n")
 }
 
+fn counted(files: usize) -> String {
+    if files == 1 { "1 file".into() } else { format!("{files} files") }
+}
+
 impl Tool for PutBack {
     fn spec(&self) -> &Spec {
         &self.spec
@@ -196,7 +200,7 @@ impl Tool for PutBack {
         let files = only.as_ref().map_or_else(|| step.changed(), |p| vec![p.as_path()]);
         let since = if a.also_changed { "What was changed in them since is taken away, too." } else { "Those that changed since stay as they are." };
         let says = format!("Put these files back as they were before \"{}\"? {since}\n{}", step.what, list(&files));
-        Ok(Plan { always_ask: true, says: Some(says), ..Access::Outside.into() })
+        Ok(Plan { always_ask: true, says: Some(says), own_text: true, ..Access::Outside.into() })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
@@ -213,14 +217,14 @@ impl Tool for PutBack {
             };
             let done = match a.step {
                 None => steps(&store, &only_of).map(|all| {
-                    let line = |s: &Step| format!("{}: {} files, after: {}", s.id, s.changed().len(), s.what);
+                    let line = |s: &Step| format!("{}: {}, after: {}", s.id, counted(s.changed().len()), s.what);
                     let lines: Vec<_> = all.iter().take(SHOWN).map(line).collect();
                     if lines.is_empty() { "Nothing to put back.".into() } else { lines.join("\n") }
                 }),
                 Some(id) => a.file.map(|f| find(id, &f)).transpose().and_then(|only| store.back(id, only.as_deref(), a.also_changed)).map(|b| {
                     let done: Vec<_> = b.done.iter().map(|p| p.as_path()).collect();
                     let left: String = b.left.iter().take(SHOWN).map(|(p, why)| format!("\nNot {}: {why}", display(p))).collect();
-                    format!("Put back: {} files.\n{}{left}", done.len(), list(&done))
+                    format!("Put back: {}.\n{}{left}", counted(done.len()), list(&done))
                 }),
             };
             done.map_or_else(|e| Output::error(e.to_string()), Output::ok)

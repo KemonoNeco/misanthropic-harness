@@ -470,7 +470,10 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
         text += &format!(" Later changes of the same files are gone too: {}. Undoing this one ({}) brings them back.", ids.join(", "), made[0].id);
     }
     if made.iter().any(|c| c.file == SELF) {
-        text += &format!(" Talk like this from now on:\n{}", here.learned.read(SELF).unwrap_or_default());
+        text += &match here.learned.read(SELF).filter(|t| !t.trim().is_empty()) {
+            Some(now) => format!(" Talk like this from now on:\n{now}"),
+            None => " Nothing is left of your character, so talk as you would without it.".into(),
+        };
     }
     Ok(text)
 }

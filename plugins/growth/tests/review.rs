@@ -557,6 +557,8 @@ async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
     let t = w.talk(&[("Hello", vec![call("LearnedUndo", json!({}))]), ("Yes, keep that", vec![agree]), ("Not the other", vec![call("LearnedUndo", json!({"drop_draft": 2}))])]).await;
     let told = w.events();
     assert_eq!(told.iter().filter(|e| e.contains("if you agree. Draft")).count(), 2, "{told:?}");
+    assert!(told.iter().any(|e| e.contains("Draft 1, for its character, because of") && e.contains(": I am brief.")), "{told:?}");
+    assert!(told.iter().any(|e| e.contains("Draft 2, a skill \"mails\", because of")), "{told:?}");
     assert!(t.results[0].text.contains("wait for the user's yes:\n- Draft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
     assert!(w.text(SELF).as_deref() == Some("I am brief.\n") && drafts(&w.learned()).is_empty() && !w.ada().join("learned/skills").exists());
     // The journal still knows where the words came from.

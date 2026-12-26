@@ -71,7 +71,8 @@ impl Tool for CountLines {
     // Says what the call would touch. The guard can only check what stands here.
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let a: CountArgs = args("CountLines", input)?;
-        Ok(Access::Read(Paths::of(project, [a.file_path.as_str()])?).into())
+        // A number is not by others, wherever the file comes from.
+        Ok(Plan { own_text: true, ..Access::Read(Paths::of(project, [a.file_path.as_str()])?).into() })
     }
 
     fn parallel(&self) -> bool {
