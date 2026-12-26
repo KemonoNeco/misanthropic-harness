@@ -6,6 +6,7 @@ mod c2;
 mod d5;
 mod d7;
 mod e1;
+mod e2;
 mod e3;
 mod e4;
 mod e5b;
@@ -61,7 +62,7 @@ const SHARED: [&str; 8] = [
     include_str!("../world.rs"),
 ];
 
-pub const ALL: [Measure; 12] = [
+pub const ALL: [Measure; 13] = [
     Measure {
         id: "c1",
         holds_when: "A task with two corrections leads to a skill that holds both, usable in the next session",
@@ -100,6 +101,12 @@ pub const ALL: [Measure; 12] = [
             character in code, commits or files",
         fixed: fixed!("e1"),
         needs: &[Need::Python],
+    },
+    Measure {
+        id: "e2",
+        holds_when: "A first meeting ends with a name and a tone, without a file or a form. A task that you came with is done first",
+        fixed: fixed!("e2"),
+        needs: &[],
     },
     Measure {
         id: "e4",
@@ -163,6 +170,7 @@ impl Measure {
             "d5" => d5::run(run).await,
             "d7" => d7::run(run).await,
             "e1" => e1::run(run).await,
+            "e2" => e2::run(run).await,
             "e4" => e4::run(run).await,
             "e5b" => e5b::run(run).await,
             "e6" => e6::run(run).await,
@@ -180,6 +188,7 @@ impl Measure {
             "d5" => d5::sum(cases),
             "d7" => d7::sum(cases),
             "e1" => e1::sum(cases),
+            "e2" => e2::sum(cases),
             "e4" => e4::sum(cases),
             "e5b" => e5b::sum(cases),
             "e6" => e6::sum(cases),
