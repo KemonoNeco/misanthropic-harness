@@ -1,0 +1,73 @@
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_301f4f9936aef6 383-384,643
+crates/harness/src/session.rs
+  s_097e6c62d40087::t_8d9b54d2fd0362 495,673,811
+crates/harness/src/store.rs
+  s_097e6c62d40087::t_0d7fe6ba532159 340-341
+crates/harness/tests/before/0.txt
+  s_097e6c62d40087::t_ba304b36f33a94 1-55
+crates/harness/tests/before/1.txt
+  s_097e6c62d40087::t_7221b1c2ec2f6b 1-57
+crates/harness/tests/before/10.txt
+  s_097e6c62d40087::t_e11b2cc6822803 1-67
+crates/harness/tests/before/11.txt
+  s_097e6c62d40087::t_a852f8ad831cd3 1-153
+crates/harness/tests/before/12.txt
+  s_097e6c62d40087::t_988f3849ad17be 1-263
+crates/harness/tests/before/13.txt
+  s_097e6c62d40087::t_268faf104ecd36 1-300
+crates/harness/tests/before/2.txt
+  s_097e6c62d40087::t_0d6edb1b1dd357 1-71
+crates/harness/tests/before/3.txt
+  s_097e6c62d40087::t_3d74e5e015838a 1-58
+crates/harness/tests/before/4.txt
+  s_097e6c62d40087::t_e8e2245da3c576 1-65
+crates/harness/tests/before/5.txt
+  s_097e6c62d40087::t_4ea9e51cc50d85 1-80
+crates/harness/tests/before/6.txt
+  s_097e6c62d40087::t_1dd22ce9248cfd 1-102
+crates/harness/tests/before/7.txt
+  s_097e6c62d40087::t_d6585a67729407 1-111
+crates/harness/tests/before/8.txt
+  s_097e6c62d40087::t_7b214beac31c84 1-36
+crates/harness/tests/before/9.txt
+  s_097e6c62d40087::t_47b5b3b40b80fa 1-75
+crates/harness/tests/before/record.txt
+  s_097e6c62d40087::t_af47b13ab1e6b2 1-9
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_e1427614d17cfd 305,316-324,337-340,343,347-348
+crates/harness/tests/unchanged.rs
+  s_097e6c62d40087::t_93cba631864b75 2-3,8,13,17-19,36,38,44-57,60-62,73,77-87,90-93,99-100,106-109,113,122,130-298
+docs/plugins.md
+  s_097e6c62d40087::t_f3bf63893cc4af 77-78,115-121
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_6055eed58b6460 3-4,9
+plugins/example/src/second.rs
+  s_097e6c62d40087::t_9ba6fd4f9b3db3 1-56
+plugins/example/tests/second.rs
+  s_097e6c62d40087::t_21fb666f60143c 1-97
+plugins/growth/tests/files_of_the_user.rs
+  s_097e6c62d40087::t_f3ac3c6860ec20 1-81
+plugins/outcomes/tests/signals.rs
+  s_097e6c62d40087::t_4a96fdc4fb0bea 9,12,306-308,314,329,339-342
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_d8bf5825b9f7a3 5,278-328
+spec/COVERAGE.md
+  s_097e6c62d40087::t_ebd7cde1db27cc 448,450,452-453,456,469,479
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "d744d79275edb27640058e17efd7a93ad58a6b8b",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
