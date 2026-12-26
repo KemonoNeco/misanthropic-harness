@@ -1,0 +1,61 @@
+Cargo.lock
+  s_097e6c62d40087::t_c9fccb0815a81f 2069,2130-2142
+README.md
+  s_097e6c62d40087::t_63685d223b9074 228-233,251
+crates/harness/src/reads.rs
+  s_097e6c62d40087::t_a3acb966e5f0e4 803
+docs/architecture.md
+  s_097e6c62d40087::t_4a150653555ce8 155-156
+plugins/budget/Cargo.toml
+  s_097e6c62d40087::t_e7d59d2c2e269f 2,6
+plugins/budget/src/count.rs
+  s_097e6c62d40087::t_da38c834619c67 4,42,217,232,264,380,466
+plugins/budget/src/lib.rs
+  s_097e6c62d40087::t_75b51aa1a73ffe 1-32,37-51,54-65,68-71,74-81,84-125,128-132,134-135,137-146,150,153-155,158-161,163-164,167-168,171-172,174,176-178,181-189
+plugins/budget/src/price.rs
+  s_097e6c62d40087::t_99ec9dd124a8cf 1,3
+plugins/budget/tests/budget.rs
+  s_097e6c62d40087::t_baaf20d0777223 1,4-8,10,14-16,18-26,29,31-41,43-47,49-54,56,60,62-64,68-69,72-73,76-77,82,86,90,92-93,102,110-113,115,117,121-127,129-132,136-150,154-160,164-166,168,170-172,175-181,183-187
+plugins/handover/src/claude.rs
+  s_097e6c62d40087::t_23babfcc0afb3c 61,64,98-99
+plugins/handover/src/lib.rs
+  s_097e6c62d40087::t_39b30ed6b9a464 1,93-112,120-121,126-128,180,183,198-200,225
+plugins/handover/tests/handover.rs
+  s_097e6c62d40087::t_67f38e4e83ebc1 177-196
+plugins/training/src/programs.rs
+  s_097e6c62d40087::t_7bbc84ba7df93c 149-150
+plugins/training/tests/training.rs
+  s_097e6c62d40087::t_49f874d4dc060f 811
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_ca5cf9578352b4 17
+programs/assistant/src/cloud.rs
+  s_097e6c62d40087::t_c5b92ee020b543 1-2,6-8,12-14,18,22,24-26,40-42,53-54,57-68,70-89,92,94-112,115-117,120,122-123,127-130,132,134-154,156-163,165-174,176-179,182-184,186,190-195,198-199,202-204,207,209-211
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_dcc45338205483 7,61,211-212,293,298,315-317,321-330,340,342,419,449-458,473,501-506,508,523-526
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_5dc20fb44ebd27 4,27-28,66,345-348,396,424,436,454-455
+programs/assistant/src/train.rs
+  s_097e6c62d40087::t_1f29fb4a0c5c54 408-409,464,580,636
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_4db3d52b2e1336 277-279,281,283,286-306,313,315-322,324-326,329,331-332,334-337,339,341,343-345,347-367,371,373,375-376,379-429
+spec/COVERAGE.md
+  s_097e6c62d40087::t_ed71b12a8c3415 472,484-487,493
+spec/NEXT_PHASE.md
+  s_097e6c62d40087::t_144ef900ac55fb 76,885,887-896,900,902-905,922
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e5a5508017361efb4c8fb2965f2f17c64b3caf65",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
