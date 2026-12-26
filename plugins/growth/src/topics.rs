@@ -14,6 +14,11 @@ pub fn file(topic: &str) -> String {
     format!("{FOLDER}/{topic}.md")
 }
 
+/// Whether a file only holds what the agent noticed or did. It changes nothing by itself, so it is no news.
+pub fn is_working_note(file: &str) -> bool {
+    file.starts_with(FOLDER) || file == TOGETHER
+}
+
 /// A topic as its file has it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Topic {
@@ -131,6 +136,8 @@ pub struct Noticed<'a> {
     pub speaks_for: bool,
     /// Checked by the harness.
     pub evidence: &'a str,
+    /// The evidence is a figure, and no words of the user.
+    pub counted: bool,
     /// The conversation had text by others before.
     pub others: bool,
 }
@@ -144,7 +151,11 @@ pub fn with(here: &Here, n: &Noticed) -> Result<Topic, String> {
     if n.others && here.learned.read(&file(&name)).is_none() {
         // Even a few words of a page could tell a later review what to do. So a new topic only gets the words of the user or of the harness.
         about = n.evidence;
-        name = (1..).map(|i| format!("noticed-{i}")).find(|n| !here.learned.path(&file(n)).exists()).unwrap_or(name);
+        // One figure of one conversation counts once, also if a review is done over.
+        let is_it = |t: &Topic| n.counted && t.about == line(about) && t.lines.iter().filter_map(|l| seen(l)).any(|s| s.session == here.session);
+        let there = load(&here.learned).into_iter().find(is_it).map(|t| t.name);
+        let new = || (1..).map(|i| format!("noticed-{i}")).find(|n| !here.learned.path(&file(n)).exists());
+        name = there.or_else(new).unwrap_or(name);
     }
     let mut topic = match here.learned.read(&file(&name)) {
         Some(t) => Topic::parse(&name, &t),
@@ -152,7 +163,9 @@ pub fn with(here: &Here, n: &Noticed) -> Result<Topic, String> {
             if about.trim().is_empty() {
                 return Err("A new topic needs a text that says what it is about.".into());
             }
-            if let Some(t) = load(&here.learned).into_iter().find(|t| signs::alike(&t.about, about) >= 0.6) {
+            // The sentence about a figure is always almost the same, whatever was noticed.
+            let is_like = |t: &Topic| !(n.others && n.counted) && signs::alike(&t.about, about) >= 0.6;
+            if let Some(t) = load(&here.learned).into_iter().find(is_like) {
                 return Err(format!("There is the topic {} already: {}. File it there.", t.name, t.about));
             }
             Topic { name, about: line(about), lines: vec![] }

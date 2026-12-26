@@ -376,7 +376,9 @@ impl Model for Tries {
             Some(Message::Note(t)) if t.contains("Go over the conversation") => {
                 calls(&[by("observation", json!({"name": "jokes", "text": "likes jokes", "quote": "joke more"})), by("note", json!({"name": "later", "text": "Boats need water"}))])
             }
-            Some(Message::Note(t)) if t.contains("Topics that are ready:\njokes") => calls(&[by("self", json!({"new": "I joke often.", "topics": ["jokes"]}))]),
+            Some(Message::Note(t)) if t.contains("Topics that are ready:\njokes") || t.contains("- later: Boats") => {
+                calls(&[by("note", json!({"name": "later", "text": ""})), by("self", json!({"new": "I joke often.", "topics": ["jokes"]}))])
+            }
             Some(Message::User(t)) if t == "try all" => {
                 *self.tools.lock().unwrap() = r.tools.iter().map(|t| t.name.clone()).collect();
                 let all = [by("self", json!({"new": "I am Ada."})), by("note", json!({"name": "now", "text": "The build needs clang"})), ("MemorySave", task)];
@@ -397,14 +399,14 @@ fn all_in(folder: &Path) -> String {
     list.flatten().map(|e| of(e.path())).collect()
 }
 
-/// The parts that did what they are there for.
+/// The parts that did what they are there for, in conversations, in reviews and in a tidy-up.
 async fn working(off: Vec<Part>) -> Vec<Part> {
     let (home, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let model = Arc::new(Tries::default());
     let c = Choices { off, passed: true, ..choices(home.path()) };
-    let open = |project: Option<&Path>| {
-        Assistant::open(home.path(), c.clone(), None, model.clone(), project, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap()
-    };
+    // The tidy-up is due by its count too, since without a character no topic makes it so.
+    let how = || Reviews { rest: Duration::ZERO, tidy_after: 3, ..Reviews::default() };
+    let open = |project: Option<&Path>| Assistant::open(home.path(), c.clone(), None, model.clone(), project, how()).unwrap();
     let a = open(None);
     let mut conversation = a.conversation(None).unwrap();
     let beside = a.beside();
@@ -415,10 +417,15 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         beside.ended(&agent.say(said, &mut |_| {}).await.unwrap());
     }
     drop((agent, beside));
-    let reviewed = match a.upkeep() {
-        Some(u) => u.run_due().await.done.iter().any(|i| i.job == "review"),
-        None => false,
+    let look = async || {
+        let Some(u) = a.upkeep() else { return (0, 0) };
+        let looked = u.run_due().await;
+        assert!(looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
+        (done(&looked, "review"), done(&looked, "tidy-up"))
     };
+    let first = look().await;
+    let reviewed = first == (1, 0);
+    assert!(reviewed || first == (0, 0), "{first:?}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     let own = home.path().join("agents/assistant");
     let is_there = |file: &str| own.join(file).is_file();
@@ -427,6 +434,18 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
     if reviewed {
         // A review leaves what the parts that are on can keep.
         assert_eq!((is_there("learned/observations/jokes.md"), is_there("learned/notes/later.md")), (is_there("SELF.md"), is_there("learned/notes/now.md")));
+    }
+    let has_joke = || std::fs::read_to_string(own.join("SELF.md")).unwrap_or_default().contains("I joke often.");
+    assert!(!has_joke());
+    say(&a, None, "joke more").await;
+    let second = look().await;
+    say(&a, None, "joke more").await;
+    assert_eq!((second, look().await), if reviewed { ((1, 0), (1, 1)) } else { ((0, 0), (0, 0)) });
+    if reviewed {
+        // So does the tidy-up: the topic is part of the character now, and one of the notes is put away.
+        assert_eq!((has_joke(), is_there("learned/notes/later.md")), (is_there("SELF.md"), false));
+        let tidied = all_in(&own.join("learned")).contains("\"by\":\"tidy_up\"");
+        assert_eq!(tidied, is_there("SELF.md") || is_there("learned/notes/now.md"));
     }
     let log = home.path().join("outcomes");
     let counted = log.is_dir() && !misan_plugin_outcomes::log::Log::open(&log).unwrap().all().unwrap().is_empty();
@@ -574,6 +593,48 @@ async fn a_learned_skill_is_listed_as_proven_once_it_passed_a_proof_and_goes_if_
     assert_eq!(learned.read(name).unwrap(), text("BETTER WAY"));
     assert!(!learned.is_the_users(name) && learned.journal().last().unwrap().reason.contains("proof"), "{:?}", learned.journal());
     assert!(listed().await.contains("mails (proven)"), "that text is still the one that passed");
+}
+
+#[test]
+fn a_failed_proof_that_was_decided_elsewhere_is_noted_in_the_journal_once() {
+    use misan_plugin_growth::learned::{By, Learned, Why};
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let home = tempfile::tempdir().unwrap();
+    let at = |n: &str| home.path().join(n);
+    std::fs::create_dir_all(at("rules")).unwrap();
+    for t in ["one", "two", "three"] {
+        std::fs::create_dir_all(at("tasks").join(t)).unwrap();
+        std::fs::write(at(&format!("tasks/{t}/task.md")), "x").unwrap();
+    }
+    let learned = Learned::new(&at("home/agents/assistant"), 0);
+    let name = "learned/skills/mails/SKILL.md";
+    let write = |text: &str| {
+        let why = Why { by: By::Talk, reason: "r".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
+        learned.change(vec![(name.into(), Some(text.into()))], &why).unwrap()[0].id
+    };
+    write("OLD WAY");
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("home/agents/assistant").join(name)], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 1 };
+    let proof = Proof::fix(&at("p"), &t).unwrap();
+    let tried = write("NEW WAY");
+    proof.start().unwrap();
+    while let Some(run) = proof.next().unwrap() {
+        proof.grade(&run.id, 5).unwrap();
+    }
+    // As `outcomes proof finish` does it, which knows of no journal.
+    assert!(!proof.finish(|| proof.put_back()).unwrap().kept);
+    assert_eq!((learned.read(name).as_deref(), learned.journal().len()), (Some("OLD WAY"), 2));
+    for _ in 0..2 {
+        assert!(misan_assistant::trial::finish(&at("home"), &at("p")).unwrap().starts_with("Undone"));
+        let journal = learned.journal();
+        let last = journal.last().unwrap();
+        assert!(journal.len() == 3 && last.undoes == Some(tried) && last.after.as_deref() == Some("OLD WAY"), "{journal:?}");
+    }
+    assert!(misan_plugin_growth::recent(&learned)[0].text.contains("took back") && !learned.is_the_users(name));
+    // The next change finds nothing that was cut off. What came later stays, also if the proof is asked again.
+    write("A THIRD WAY");
+    misan_assistant::trial::finish(&at("home"), &at("p")).unwrap();
+    assert_eq!((learned.read(name).as_deref(), learned.journal().len()), (Some("A THIRD WAY"), 4));
 }
 
 /// Keeps what it was told of the skills.

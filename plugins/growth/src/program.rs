@@ -79,9 +79,8 @@ pub fn proof_passed(learned: &Learned, files: &[Tried]) -> Result<Vec<String>, S
     Ok(all)
 }
 
-/// Puts those of the files back that belong to what the agent learned, since a proof did not show that the change helps. The journal notes
-/// that it was tried, so that the old text does not pass for one by the user.
-pub fn proof_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
+/// Those of the files that belong to what the agent learned, by their path there, with the old text and the tried one.
+fn texts(learned: &Learned, files: &[Tried]) -> Vec<(String, Option<String>, Option<String>)> {
     let text = |b: &Option<Vec<u8>>| b.clone().map(String::from_utf8).transpose();
     let mut all = vec![];
     for t in files {
@@ -89,5 +88,18 @@ pub fn proof_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
             all.push((f, old, new));
         }
     }
-    learned.put_back(all, &why("A proof did not show that the change helps.".into()))
+    all
+}
+
+const FAILED: &str = "A proof did not show that the change helps.";
+
+/// Puts those of the files back that belong to what the agent learned, since a proof did not show that the change helps. The journal notes
+/// that it was tried, so that the old text does not pass for one by the user.
+pub fn proof_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
+    learned.put_back(texts(learned, files), &why(FAILED.into()))
+}
+
+/// Notes the same in the journal for files that were put back without it. Changes no file, and says nothing twice.
+pub fn proof_had_failed(learned: &Learned, files: &[Tried]) -> Result<(), String> {
+    learned.was_put_back(texts(learned, files), &why(FAILED.into()))
 }

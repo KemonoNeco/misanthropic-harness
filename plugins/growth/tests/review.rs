@@ -228,6 +228,40 @@ async fn a_model_that_has_not_passed_writes_drafts() {
 }
 
 #[tokio::test]
+async fn a_model_that_has_not_passed_does_not_change_which_notes_come_first() {
+    let w = World::new();
+    let note = change("note", json!({"name": "clang", "text": "The build needs clang"}));
+    w.talk(&[("Hi", vec![note.clone()])]).await;
+    w.talk(&[("The build failed without clang", vec![])]).await;
+    let id = w.ids().into_iter().find(|i| *i != w.journal()[0].session).unwrap();
+    let how = Reviews { passed: false, ..w.reviews() };
+    let (_, sent) = w.review(&id, vec![note.clone()], &how).await;
+    let said = format!("{sent:?}");
+    assert!(said.contains("You have this note already.") && !said.contains("noted that it proved right") && w.text("learned/confirmed.json").is_none(), "{said}");
+    assert!(drafts(&w.learned()).is_empty());
+    // One that has passed can.
+    w.talk(&[("It needs clang again", vec![])]).await;
+    let new = w.ids().into_iter().find(|i| *i != id && *i != w.journal()[0].session).unwrap();
+    let (_, sent) = w.review(&new, vec![note], &w.reviews()).await;
+    assert!(format!("{sent:?}").contains("noted that it proved right again") && w.text("learned/confirmed.json").is_some(), "{sent:?}");
+}
+
+#[tokio::test]
+async fn lines_on_what_was_done_take_no_place_among_the_changes() {
+    let w = World::new();
+    w.talk(&[("Hi", vec![change("note", json!({"name": "clang", "text": "The build needs clang"}))])]).await;
+    let id = w.ids().remove(0);
+    // More of them than the list has places.
+    for i in 0..21 {
+        w.talk_with(&[(&format!("More of part {i}"), vec![])], |c| c.resume = Some(id.clone())).await;
+        w.review(&id, vec![change("together", json!({"text": format!("We did part {i}.")}))], &w.reviews()).await.0.unwrap();
+    }
+    assert!(w.journal().iter().filter(|c| c.file == "learned/together.md").count() > 20);
+    let all = misan_plugin_growth::recent(&w.learned());
+    assert!(all.len() == 1 && all[0].text.contains("a note, clang"), "{all:?}");
+}
+
+#[tokio::test]
 async fn a_trait_needs_three_conversations_and_the_journal_names_them() {
     let w = World::new();
     w.put(SELF, "I am Ada.\n");

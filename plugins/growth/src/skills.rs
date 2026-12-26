@@ -44,7 +44,7 @@ pub struct Uses {
 }
 
 /// FNV-1a. The one of the standard library may change with the compiler, and this is kept in a file.
-fn stands_for(text: &str) -> u64 {
+pub fn stands_for(text: &str) -> u64 {
     text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
 

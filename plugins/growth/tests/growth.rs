@@ -225,8 +225,8 @@ async fn notes_that_proved_right_most_often_come_first_when_there_is_no_room_for
     }
     assert_eq!(listed(&w).await, [false, true, true], "the newest");
     // As it is, and once more under another name, in the same conversation.
-    let t = w.talk(&[("Hi", vec![note("tabs", texts[0].1), note("style", "This project is written with tabs only")])]).await;
-    assert!(!t.results[0].error && t.results[0].text.contains("proved right again") && t.results[1].error, "{:?}", t.results);
+    let t = w.talk(&[("Hi", vec![note("tabs", texts[0].1), note("style", texts[0].1)])]).await;
+    assert!(!t.results[0].error && t.results[1].error && t.results.iter().all(|r| r.text.contains("proved right again")), "{:?}", t.results);
     assert_eq!(listed(&w).await, [true, false, true]);
     // Twice counts for more than once.
     w.talk(&[("Hi", vec![note("clang", texts[1].1)])]).await;
@@ -349,6 +349,30 @@ async fn a_new_topic_after_text_by_others_holds_only_words_of_the_user() {
 }
 
 #[tokio::test]
+async fn figures_after_text_by_others_do_not_put_unlike_topics_together() {
+    let w = World::new();
+    let add = |c: &mut session::Config| {
+        c.plugins.push(Arc::new(WithMail("Lunch at noon")));
+        c.settings = c.settings.clone().allow("ReadMail").unwrap();
+    };
+    let see = |name: &str| change("observation", json!({"name": name, "text": "x", "figure": "user_words"}));
+    let mail = || call("ReadMail", json!({}));
+    // Twice in one conversation, it is still one conversation.
+    let t = w.talk_with(&[("Read my mail now", vec![mail(), see("shorter"), see("shorter")])], add).await;
+    assert!(!t.results[1].error && t.results[2].text.contains("changes nothing"), "{:?}", t.results);
+    let first = w.text("learned/observations/noticed-1.md").unwrap();
+    assert!(first.starts_with("About: The user's 1 messages had 4 words on average.\n") && first.matches("| for |").count() == 1, "{first}");
+    assert!(w.text("learned/observations/noticed-2.md").is_none());
+    // Another conversation has almost the same sentence, and may be about something else.
+    let t = w.talk_with(&[("Is there any mail for me today", vec![mail(), see("curious")])], add).await;
+    assert!(!t.results[1].error && t.results[1].text.contains("noticed-2"), "{:?}", t.results);
+    assert_eq!(w.text("learned/observations/noticed-1.md").unwrap(), first);
+    // If it is about the same, the agent says so.
+    let t = w.talk_with(&[("Any new mail?", vec![mail(), see("noticed-1")])], add).await;
+    assert!(!t.results[1].error && w.text("learned/observations/noticed-1.md").unwrap().matches("| for |").count() == 2, "{:?}", t.results);
+}
+
+#[tokio::test]
 async fn a_quote_with_a_key_in_it_is_not_kept() {
     let w = World::new();
     let said = format!("shorter please, my key is ghp_{}", "a1B2c3D4e5F6".repeat(3));
@@ -394,6 +418,69 @@ async fn a_skill_that_passed_a_proof_is_listed_as_proven_until_its_text_changes(
     assert!(trial.after.as_ref().unwrap().contains("Shout") && back.reason.contains("proof") && back.undoes == Some(trial.id), "{journal:?}");
     assert!(!w.learned().is_the_users("learned/skills/mails/SKILL.md"));
     assert!(listed(&w.talk(&[("Hi", vec![])]).await).contains("mails (proven): mails to clients"));
+}
+
+#[tokio::test]
+async fn the_correction_of_a_note_does_not_confirm_the_old_one() {
+    let mut w = World::new();
+    w.growth.limits.notes_chars = 60;
+    let note = |n: &str, t: &str| change("note", json!({"name": n, "text": t}));
+    let old = "The dev server listens on port 8080";
+    w.talk(&[("Hi", vec![note("port", old)])]).await;
+    w.talk(&[("Hi", vec![note("clang", "The build needs clang on the path")])]).await;
+    let first = async || {
+        let s = w.talk(&[("Hi", vec![])]).await.system;
+        ["port 8080", "port 9090", "needs clang"].map(|t| s.contains(t))
+    };
+    let new = "The dev server listens on port 9090";
+    let t = w.talk(&[("Hi", vec![note("server", new)])]).await;
+    assert!(t.results[0].error && t.results[0].text.contains("change that one") && !t.results[0].text.contains("proved right"), "{:?}", t.results);
+    assert_eq!(first().await, [false, false, true], "the newest");
+    w.talk(&[("Hi", vec![note("port", old)])]).await;
+    assert_eq!(first().await, [true, false, false]);
+    // One word is another now, so nobody has found that true yet. The newest comes first again.
+    w.talk(&[("Hi", vec![note("port", new)])]).await;
+    w.talk(&[("Hi", vec![note("clang", "The build needs clang on the search path")])]).await;
+    assert_eq!(first().await, [false, false, true]);
+    // The same if the user changes it by hand.
+    w.talk(&[("Hi", vec![note("port", new)])]).await;
+    assert_eq!(first().await, [false, true, false]);
+    w.put("learned/notes/port.md", "The dev server listens on port 7070\n");
+    assert_eq!(first().await, [false, false, true]);
+}
+
+#[tokio::test]
+async fn a_text_that_the_user_wrote_stays_theirs_after_a_proof_that_failed() {
+    use misan_plugin_growth::{proof_failed, proof_had_failed, stable_traits, Tried};
+    let skill = "learned/skills/mails/SKILL.md";
+    let both = [(SELF, "I like boats.\n", "I like boats.\n\nI shout.\n"), (skill, "---\ndescription: mails\n---\nBriefly.", "---\ndescription: mails\n---\nShout.")];
+    // What is there when the proof ends: the tried text, another one, none, or what someone put back already.
+    for now in ["tried", "third", "gone", "back"] {
+        let w = World::new();
+        let mut files = vec![];
+        for (file, old, new) in both {
+            w.put(file, old);
+            files.push(Tried { file: w.ada().join(file), old: Some(old.into()), new: Some(new.into()) });
+            match now {
+                "tried" => w.put(file, new),
+                "third" => w.put(file, "Something else."),
+                "gone" => std::fs::remove_file(w.ada().join(file)).unwrap(),
+                _ => {}
+            }
+        }
+        if now == "back" {
+            proof_had_failed(&w.learned(), &files).unwrap();
+        } else {
+            proof_failed(&w.learned(), &files).unwrap();
+        }
+        for (file, old, _) in both {
+            assert_eq!(w.text(file).unwrap(), old, "{now}");
+            assert!(w.learned().is_the_users(file), "{now} {file}: {:?}", w.journal());
+        }
+        // No model is trained on it as if the agent had written it.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 24 * 60 * 60);
+        assert!(stable_traits(&w.learned(), 30, later).iter().all(|s| s.sessions.is_empty()), "{now}");
+    }
 }
 
 #[tokio::test]

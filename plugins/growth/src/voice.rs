@@ -7,7 +7,7 @@ use misan_harness::guard::Job;
 use misan_harness::secrets::has_secret;
 use misan_harness::talk::Part;
 use misan_harness::tools::{args, cut, Access, Plan, Spec};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::Ordering;
@@ -19,8 +19,14 @@ const LISTED: usize = 20;
 const SENTENCE: usize = 25;
 /// How often notes were confirmed is kept under this name.
 const CONFIRMED: &str = "confirmed";
-/// For each note, the conversations in which the agent found it true again.
-type Confirmed = BTreeMap<String, BTreeSet<String>>;
+/// The conversations in which the agent found a note true again.
+#[derive(Default, Deserialize, Serialize)]
+struct Held {
+    /// Stands for the text that they found true. Another text was not, however it came there.
+    text: u64,
+    sessions: BTreeSet<String>,
+}
+type Confirmed = BTreeMap<String, Held>;
 
 pub fn note_file(name: &str) -> String {
     format!("learned/notes/{name}.md")
@@ -31,7 +37,8 @@ pub fn notes(here: &Here) -> Option<String> {
     let confirmed: Confirmed = here.learned.kept(CONFIRMED);
     let last: HashMap<_, _> = here.learned.journal().into_iter().map(|c| (c.file, c.id)).collect();
     let mut all: Vec<_> = here.learned.names("learned/notes", Some(".md"));
-    let rank = |n: &String| (confirmed.get(n).map_or(0, BTreeSet::len), last.get(&note_file(n)).copied().unwrap_or(u64::MAX));
+    let count = |n: &String| confirmed.get(n).filter(|h| Some(h.text) == text_of(here, n)).map_or(0, |h| h.sessions.len());
+    let rank = |n: &String| (count(n), last.get(&note_file(n)).copied().unwrap_or(u64::MAX));
     all.sort_by_key(|n| std::cmp::Reverse(rank(n)));
     let line = |n: &String| Some(format!("- {n}: {}", here.learned.read(&note_file(n))?.trim()));
     let mut left = here.limits.notes_chars;
@@ -46,6 +53,11 @@ pub fn notes(here: &Here) -> Option<String> {
     Some(out.join("\n")).filter(|t| !t.is_empty())
 }
 
+/// Stands for the text of a note, if there is one.
+fn text_of(here: &Here, name: &str) -> Option<u64> {
+    here.learned.read(&note_file(name)).map(|t| skills::stands_for(t.trim()))
+}
+
 /// The note that says the same as this text, or almost.
 fn same_note(here: &Here, name: &str, text: &str) -> Option<String> {
     let read = |n: &String| here.learned.read(&note_file(n));
@@ -57,17 +69,18 @@ fn same_note(here: &Here, name: &str, text: &str) -> Option<String> {
 /// Counts that a note was found true again, once for each conversation. The one that it was written in does not count. Tells whether it is
 /// counted.
 fn confirm(here: &Here, name: &str) -> bool {
+    let Some(text) = text_of(here, name) else { return false };
     let file = note_file(name);
     let is_from_here = here.learned.journal().iter().rev().find(|c| c.file == file).is_some_and(|c| c.session == here.session);
-    !is_from_here && here.learned.keep(CONFIRMED, |all: &mut Confirmed| all.entry(name.into()).or_default().insert(here.session.clone())).is_ok()
-}
-
-/// A note that says something else now was not confirmed yet.
-fn forget(here: &Here, name: &str, old: Option<String>) {
-    let new = here.learned.read(&note_file(name)).unwrap_or_default();
-    if old.is_some_and(|o| alike(&o, &new) < 0.6) && here.learned.kept::<Confirmed>(CONFIRMED).contains_key(name) {
-        let _ = here.learned.keep(CONFIRMED, |all: &mut Confirmed| all.remove(name));
-    }
+    let add = |all: &mut Confirmed| {
+        let held = all.entry(name.into()).or_default();
+        if held.text != text {
+            *held = Held { text, ..Held::default() };
+        }
+        held.sessions.insert(here.session.clone());
+    };
+    // The order in the prompt is a change too, which a model that has not passed can't make.
+    !is_from_here && !here.mode.drafts() && here.learned.keep(CONFIRMED, add).is_ok()
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
@@ -256,8 +269,11 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
         }
     }
     if a.what == What::Note && !a.text.trim().is_empty() && !matches!(here.mode, Mode::TidyUp { .. }) {
-        if let Some(n) = same_note(here, &a.name, &topics::line(&a.text)) {
-            let counted = if confirm(here, &n) { " It is noted that it proved right again." } else { "" };
+        let text = topics::line(&a.text);
+        if let Some(n) = same_note(here, &a.name, &text) {
+            // What is only almost the same can be the correction of what is not true any more.
+            let is_same = text_of(here, &n) == Some(skills::stands_for(&text));
+            let counted = if is_same && confirm(here, &n) { " It is noted that it proved right again." } else { "" };
             if n == a.name {
                 return Ok(format!("You have this note already.{counted}"));
             }
@@ -282,14 +298,14 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
 /// Makes the change. The evidence was checked before.
 fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<String>) -> Result<String, String> {
     let held = here.learned.hold()?;
-    let old = here.learned.read(&note_file(&a.name)).filter(|_| a.what == What::Note);
     let mut named = None;
     let new = match a.what {
         What::Observation => {
             let (at_work, speaks_for) = (a.situation.as_deref() == Some("work"), a.speaks.as_deref() != Some("against"));
-            let t = topics::with(here, &topics::Noticed { name: &a.name, about: &a.text, at_work, speaks_for, evidence: &evidence, others })?;
+            let counted = !a.figure.is_empty();
+            let t = topics::with(here, &topics::Noticed { name: &a.name, about: &a.text, at_work, speaks_for, evidence: &evidence, counted, others })?;
             if t.name != a.name {
-                named = Some(format!("Noted under {}, in the user's words, since this conversation had text by others. It changes nothing yet.", t.name));
+                named = Some(format!("Noted under {}, without your own words, since this conversation had text by others. It changes nothing yet.", t.name));
             }
             vec![(topics::file(&t.name), Some(t.text()))]
         }
@@ -298,10 +314,8 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
     };
     let why = Why { draft, ..here.why(&a.reason, evidence, others) };
     let made = here.learned.change_held(new, &why, None)?;
-    // Working notes are not news.
-    let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations") && c.file != topics::TOGETHER).cloned().collect();
+    let news: Vec<_> = made.iter().filter(|c| !topics::is_working_note(&c.file)).cloned().collect();
     drop(held);
-    forget(here, &a.name, old);
     here.tell(&news, false);
     if let Some(named) = named {
         return Ok(named);
@@ -538,12 +552,12 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
     Ok(text)
 }
 
-/// The newest changes, each with how many were made together with it. Those that are taken back together count as one. Observations are not
-/// among them.
+/// The newest changes, each with how many were made together with it. Those that are taken back together count as one. Working notes
+/// are not among them.
 pub fn recent(journal: &[Change]) -> Vec<(&Change, usize)> {
     let mut batches = BTreeSet::new();
     let is_new = |c: &&Change| c.batch.as_ref().is_none_or(|b| batches.insert(b.clone()));
-    let news = journal.iter().rev().filter(|c| !c.file.starts_with("learned/observations")).filter(is_new);
+    let news = journal.iter().rev().filter(|c| !topics::is_working_note(&c.file)).filter(is_new);
     let together = |c: &Change| if c.batch.is_none() { 1 } else { journal.iter().filter(|o| o.batch == c.batch).count() };
     news.take(LISTED).map(|c| (c, together(c))).collect()
 }
