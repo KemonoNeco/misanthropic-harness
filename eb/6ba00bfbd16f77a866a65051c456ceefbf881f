@@ -1,0 +1,41 @@
+plugins/growth/src/learned.rs
+  s_097e6c62d40087::t_9f6bec19180057 323-344
+plugins/growth/src/lib.rs
+  s_097e6c62d40087::t_6e4cc2e704887a 13-14,25,246-249
+plugins/growth/src/overdue.rs
+  s_097e6c62d40087::t_fa79cffeba7eeb 1-73
+plugins/growth/src/program.rs
+  s_097e6c62d40087::t_389a73e891e9b5 1-93
+plugins/growth/src/prompts.rs
+  s_097e6c62d40087::t_7f510ea7725772 48-50,53-55,59,74-75
+plugins/growth/src/signs.rs
+  s_097e6c62d40087::t_132533a9b984fc 130-131,133,144-153,196-198
+plugins/growth/src/skills.rs
+  s_097e6c62d40087::t_0d23bb9ab28650 41,43-48,52-59,91-92,98-99,344
+plugins/growth/src/sources.rs
+  s_097e6c62d40087::t_56504796108b8e 33-34,52-54,61,90,104-117,119-120,140-143,147,176-181,202-219
+plugins/growth/src/topics.rs
+  s_097e6c62d40087::t_872400eb47041a 5,98-117,125-141,144-150,158,167-170
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_e5c2704e06a1bd 3-5,12,18-23,29,31,34-35,49-72,128,258-266,284-286,289-294,303-304,306-308,341,386,392-398,402,412,495-510,523-524,541-550,553-558
+plugins/growth/tests/growth.rs
+  s_097e6c62d40087::t_71e5cf5bf17fca 212-416
+plugins/growth/tests/review.rs
+  s_097e6c62d40087::t_3126b27a3a4441 654-772
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "eb6ba00bfbd16f77a866a65051c456ceefbf881f",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
