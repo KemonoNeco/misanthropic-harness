@@ -1,0 +1,101 @@
+Cargo.lock
+  s_097e6c62d40087::t_5a2a451ab445db 2074,2211-2223,2230
+README.md
+  s_097e6c62d40087::t_64c28564dc0d66 144,222-225,229-231,249-250,262-263
+crates/harness/src/guard.rs
+  s_097e6c62d40087::t_56cc0e0fd0f8ff 48-49,96-99,636,1556
+crates/harness/src/settings.rs
+  s_097e6c62d40087::t_ecd297124c4a4b 8,116-117,169-178,325,456-488,727-734,768-770,775
+crates/harness/tests/guard.rs
+  s_097e6c62d40087::t_a5b361b91e48b6 155-177
+crates/tui/src/app.rs
+  s_097e6c62d40087::t_d6164c28141f97 18,393-394,462,598-600,742-764,766-769,778
+crates/tui/src/ask.rs
+  s_097e6c62d40087::t_c24295d18550e2 194-197
+crates/tui/src/command.rs
+  s_097e6c62d40087::t_85e4f568fbf53f 29-30,44
+crates/tui/src/lib.rs
+  s_097e6c62d40087::t_ce5a4edcbebf67 45,66-67,100-110
+crates/tui/src/menu.rs
+  s_097e6c62d40087::t_e18639f8016b4d 10-11
+crates/tui/src/tests.rs
+  s_097e6c62d40087::t_44376ba24bd7fb 6,282-306,541,574-582,669,785-815
+crates/tui/src/view.rs
+  s_097e6c62d40087::t_f55c0b91a1bda9 352-353,360
+docs/architecture.md
+  s_097e6c62d40087::t_d33dbe4f4dd7b5 150-153
+docs/plugins.md
+  s_097e6c62d40087::t_b20605a83549e1 39-40,58-62
+plugins/clearance/src/lib.rs
+  s_097e6c62d40087::t_3831854a3c6fdd 43-44,87,98-103,111,116-121,191-195,360-366,370,388,392-397,401
+plugins/clearance/tests/clearance.rs
+  s_097e6c62d40087::t_9e6532a8bdbef7 192-211
+plugins/example/src/again.rs
+  s_097e6c62d40087::t_a325a0c9244713 1-66
+plugins/example/src/lib.rs
+  s_097e6c62d40087::t_1c0ba5b7bc5dc4 4-5,7
+plugins/example/src/sketches.rs
+  s_097e6c62d40087::t_e525a928a0b2df 4,19-22
+plugins/example/tests/again.rs
+  s_097e6c62d40087::t_20433f205b7aba 1-50
+plugins/example/tests/sketches.rs
+  s_097e6c62d40087::t_3c0ca8f3502ad0 18-27
+plugins/fence/src/run.rs
+  s_097e6c62d40087::t_a884e0df93e529 219,228,294-297,300-305,311,352-355,360-363,689-725
+plugins/fence/tests/fence.rs
+  s_097e6c62d40087::t_b6b80a167ffbf9 136-182
+plugins/folders/src/lib.rs
+  s_097e6c62d40087::t_4ab2614b4f595c 5,8-9,17-18,21,24-25,30-35,39-46,57-58,60-61,79,81-88,93,101,130-150,172,174-175,179-196,198
+plugins/folders/tests/folders.rs
+  s_097e6c62d40087::t_6d2c5d6b97d4d3 96-157
+plugins/habits/Cargo.toml
+  s_097e6c62d40087::t_815a4c6f6b259a 1-20
+plugins/habits/src/kind.rs
+  s_097e6c62d40087::t_7f269ab933aaf3 1-149
+plugins/habits/src/lib.rs
+  s_097e6c62d40087::t_69824e6173228e 1-243
+plugins/habits/tests/habits.rs
+  s_097e6c62d40087::t_6236b1d2aae088 1-245
+plugins/handover/Cargo.toml
+  s_097e6c62d40087::t_97d6d6d14b4650 24
+plugins/handover/tests/handover.rs
+  s_097e6c62d40087::t_9b7fa64d85df19 157-187
+plugins/outcomes/tests/signals.rs
+  s_097e6c62d40087::t_56fdd13f97a2aa 9
+plugins/undo/src/lib.rs
+  s_097e6c62d40087::t_76adb16f3511ff 5,7,14,23,34-35,42,54-64,85-86,98-109,123-126,140-144,146-150,152-154
+plugins/undo/src/made.rs
+  s_097e6c62d40087::t_5cb50883acb0d0 1-130
+plugins/undo/tests/undo.rs
+  s_097e6c62d40087::t_797ecc1ede27c9 366-477
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_bfa4eece0f0daf 22
+programs/assistant/src/bounds.rs
+  s_097e6c62d40087::t_739a52158ba2c4 1-230
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_b65940f2f8ad3b 6,27,86-89,93,103-104,248-250,258,263,317,446-452,465-468,473-477,507,593
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_fc2dd316247425 4,14,34,68-70,96-97,148-154,233,306-311,445-455,481-483,495,517-520
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_e99d12babc91ff 5,538-551,602-611,622-623,635-636,718,734,736
+programs/assistant/tests/bounds.rs
+  s_097e6c62d40087::t_fdf1b2bb83a7cc 1-224
+spec/COVERAGE.md
+  s_097e6c62d40087::t_282d74eb6b9b36 450-451,469,478-479,481-482,484-485,487-488
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7efd8bae1777e0effc47c654aac2b1b4d79b7968",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
