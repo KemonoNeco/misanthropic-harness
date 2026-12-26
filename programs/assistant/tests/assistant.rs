@@ -310,12 +310,16 @@ async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
         let a = at(c, None);
         assert_eq!(a.missing(None).unwrap(), (None, vec![private.clone()]));
         assert!(a.conversation(None).is_err() && !a.learns(None));
-        // Without what was learned elsewhere, it is not even there to be called.
+        // A conversation that knows nothing of others is let in, and there it is not even there to be called.
         will(vec![calls(&[("Skill", json!({"skill": "quartz-mails"}))])]);
         say(&a.apart(), None, "Hi").await;
         let all = sent();
         assert!(all.len() == 2 && !all[0].contains("quartz") && !all.concat().contains("QUARTZ"), "{all:?}");
     }
+    // It is the clearance that keeps it away: with that part switched off, the same service gets it.
+    let off = Choices { off: vec![Part::Clearance], ..far.clone() };
+    say(&at(&off, None), None, "Hi").await;
+    assert!(sent()[0].contains("QUARTZ"));
     // Once the user clears the folder, it is there for that service alone.
     at(&far, None).clear(&[private]).unwrap();
     say(&at(&far, None), None, "Hi").await;
