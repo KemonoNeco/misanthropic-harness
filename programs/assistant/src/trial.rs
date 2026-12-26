@@ -1,10 +1,13 @@
 //! One run of a proof: a plain agent does the task with the text that the run is with, and reaches neither the rules for
-//! grading nor the changed files. Nothing of the assistant itself takes part, since that would hold the new version already.
+//! grading nor the changed files. Nothing of the assistant itself takes part, since that would hold the new version already. And the
+//! end of a proof, which the assistant has to know of if it was about something that it learned.
 
 use misan_harness::agent::Ended;
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_plugin_growth::learned::Learned;
+use misan_plugin_growth::{proof_failed, proof_had_failed, proof_passed, Tried};
 use misan_plugin_outcomes::proof::{Commands, Proof};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,4 +47,35 @@ pub async fn next(proof: &Path, model: Arc<dyn Model>, key: Option<(&str, &str)>
         other => format!("[It ended without an answer: {other:?}]"),
     };
     Ok(Some(Trial { rules: proof.rules(&run.id), run: run.id, work: run.work, said }))
+}
+
+/// Decides a proof. The change is kept only if it did better, and else taken back, with a line in the journal if the assistant had learned
+/// it. A learned skill that passed is listed as proven from then on. If the proof was decided elsewhere before, this notes the same.
+pub fn finish(home: &Path, proof: &Path) -> Result<String, String> {
+    let said = |e: std::io::Error| e.to_string();
+    let proof = Proof::open(proof).map_err(said)?;
+    let learned = Learned::new(&home.join("agents").join(crate::AGENT), crate::now().utc_offset);
+    let files: Vec<_> = proof.versions().map_err(said)?.into_iter().map(|v| Tried { file: v.file, old: v.old, new: v.new }).collect();
+    let outcome = match proof.outcome().map_err(said)? {
+        Some(o) => {
+            if !o.kept {
+                proof_had_failed(&learned, &files)?;
+            }
+            o
+        }
+        None => proof.finish(|| proof_failed(&learned, &files).map_err(std::io::Error::other).and_then(|()| proof.put_back())).map_err(said)?,
+    };
+    let ((before, now), (others_before, others_now)) = (outcome.aside, outcome.rest);
+    let kept = if outcome.kept { "Kept" } else { "Undone" };
+    let mut text = format!(
+        "{kept}, since {}. Set aside: {before:.1} before, {now:.1} now. Others: {others_before:.1} before, {others_now:.1} now.",
+        outcome.why
+    );
+    if outcome.kept {
+        let names = proof_passed(&learned, &files)?;
+        if !names.is_empty() {
+            text += &format!(" From now on this is listed as proven: {}.", names.join(", "));
+        }
+    }
+    Ok(text)
 }

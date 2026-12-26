@@ -12,12 +12,13 @@ mod adds;
 mod calls;
 pub(crate) mod hooks;
 
-pub use adds::{Events, MemoryKind, Rank, Section, Shown, Skills};
+pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
 pub use calls::{Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
+use crate::memory::Memory;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -173,6 +174,7 @@ pub(crate) struct Base {
     pub agent: Option<PathBuf>,
     pub session: String,
     pub utc_offset: i32,
+    pub memory: Option<Arc<Memory>>,
 }
 
 impl Say {
@@ -271,6 +273,11 @@ impl Registry {
     /// Adds a kind of memory. Nothing changes if the session has no memory.
     pub fn memory_kind(&mut self, kind: MemoryKind) {
         self.kinds.push(kind);
+    }
+
+    /// Reads the memories of a kind, such as one that this plugin adds. Without a memory in the session there are none.
+    pub fn memories(&self) -> Memories {
+        Memories(self.base.memory.clone())
     }
 
     /// Sends the main agent notices, for example when long work ends.

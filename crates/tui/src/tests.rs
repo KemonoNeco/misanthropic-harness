@@ -538,6 +538,13 @@ impl Program for Maker {
     fn efforts(&self) -> &[&str] {
         &["low", "high"]
     }
+    fn commands(&self) -> &'static [Command] {
+        const { &[Command::new("feed-cat", "[what]", "give it something"), Command::new("clear", "", "not this one")] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let said = if rest.is_empty() { Err("Feed it what?".to_string()) } else { Ok(format!("{name}: it ate {rest}")) };
+        Box::pin(async { said })
+    }
     fn beside(&self) -> Arc<dyn Beside> {
         Arc::new(Notes(self.beside.clone()))
     }
@@ -575,6 +582,26 @@ async fn what_goes_along_with_a_session_hears_of_its_turns_and_its_models() {
     d.until("The model is now large.").await;
     let noted = maker.beside.lock().unwrap().clone();
     assert!(noted[0] == "user" && noted[1].contains("Answer") && noted[2] == "large" && noted.len() == 3, "{noted:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_has_commands_of_its_own_that_work_while_the_agent_does() {
+    let (_dir, maker) = maker(vec![]);
+    let mut d = Desk::with(vec![Does::Hangs("I think")], |_| Some(maker.clone())).await;
+    d.says("/help");
+    let seen = d.until("give it something").await;
+    assert!(seen.contains("/feed-cat [what]") && !seen.contains("not this one"), "{seen}");
+    d.says("go");
+    d.until("I think").await;
+    d.says("/feed-cat two fish");
+    d.until("feed-cat: it ate two fish").await;
+    d.says("/feed-cat");
+    d.until("Feed it what?").await;
+    d.says("/feed-dog");
+    d.until("There is no command /feed-dog").await;
+    // The agent hears nothing of it.
+    let sent = format!("{:?}", d.model.sent.lock().unwrap());
+    assert!(!sent.contains("fish") && !sent.contains("feed-dog"), "{sent}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

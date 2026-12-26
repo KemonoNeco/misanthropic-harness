@@ -105,6 +105,14 @@ struct Points {
     points: u32,
 }
 
+/// A file that a proof is about, with the version before the change and the one with it. Nothing where there was no file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Versions {
+    pub file: PathBuf,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+}
+
 /// One proof, in a folder of its own.
 #[derive(Clone, Debug)]
 pub struct Proof {
@@ -328,6 +336,17 @@ impl Proof {
 
     fn current(&self) -> io::Result<Vec<Option<Vec<u8>>>> {
         self.fixed.files.iter().map(|f| bytes(f)).collect()
+    }
+
+    /// Its files, for a program that keeps a journal of them or notes what passed. Fails before [`Proof::start`].
+    pub fn versions(&self) -> io::Result<Vec<Versions>> {
+        let both = self.kept("old")?.into_iter().zip(self.kept("new")?);
+        Ok(self.fixed.files.iter().zip(both).map(|(f, (old, new))| Versions { file: f.clone(), old, new }).collect())
+    }
+
+    /// How it ended, if it did.
+    pub fn outcome(&self) -> io::Result<Option<Outcome>> {
+        Ok(bytes(&self.folder.join(OUTCOME))?.map(|b| serde_json::from_slice(&b)).transpose()?)
     }
 
     /// Why nothing counts any more: what was fixed has changed.

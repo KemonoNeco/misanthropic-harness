@@ -27,6 +27,7 @@ mod terminal;
 mod text;
 mod view;
 
+pub use command::Command;
 #[doc(hidden)]
 pub use text::clean;
 
@@ -82,6 +83,18 @@ pub trait Program: Send + Sync {
     /// How much the first model thinks, if the program chose that.
     fn effort(&self) -> Option<String> {
         None
+    }
+
+    /// Commands of its own, besides those of the window.
+    fn commands(&self) -> &'static [Command] {
+        &[]
+    }
+
+    /// Does one of them, with what the user typed after its name. The user gets to read the text, and the agent doesn't. Runs beside the
+    /// agent, also while that is at work.
+    fn command(&self, name: &str, _rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let said = format!("This program does not offer /{name}.");
+        Box::pin(async { Err(said) })
     }
 
     /// What goes along with the session of the last [`Program::config`]. Asked for once, right before that one starts.

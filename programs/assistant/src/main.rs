@@ -31,6 +31,8 @@ misan-assistant clear [SERVICE DIR]
                                    unclear SERVICE DIR takes that back
 misan-assistant try PROOF          do the next run of a proof with the model, for the skill evaluate-models.
                                    --command COMMAND lets it run exactly this one. Can be repeated
+misan-assistant finish PROOF       decides a proof whose runs all have points: a change that did not help is taken back, and
+                                   a learned skill that did better is listed as proven
 
 Tuning a model on this computer with your corrections, once training.json in its home says with which programs:
 misan-assistant train              what it would be trained on, and what is left out and why. Trains nothing
@@ -59,8 +61,8 @@ It remembers these, so you give them once:
   --no-key-files    takes all of these back
   --trust-reviews   what the model learns when it goes over a conversation counts at once, not as a draft
   --distrust-reviews  takes that back. So does another model
-  --off PART        character, skills, reviews, outcomes, folders (asking for more), undo, scripts (in a fence) or
-                    clearance (keeping folders from services)
+  --off PART        character, skills, kinds (memory of its own about people, projects and tasks), reviews, outcomes,
+                    folders (asking for more), undo, scripts (in a fence) or clearance (keeping folders from services)
   --on PART         the same back on
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
@@ -87,6 +89,7 @@ enum What {
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     Try(PathBuf),
+    Finish(PathBuf),
     Train(Command),
 }
 
@@ -121,6 +124,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("try") => {
             from.next();
             args.what = What::Try(from.next().ok_or("After try comes the folder of the proof.")?.into());
+        }
+        Some("finish") => {
+            from.next();
+            args.what = What::Finish(from.next().ok_or("After finish comes the folder of the proof.")?.into());
         }
         Some("train") => {
             from.next();
@@ -209,7 +216,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "train" | "report" | "costs" | "clear" | "unclear" => {
+            "upkeep" | "try" | "finish" | "train" | "report" | "costs" | "clear" | "unclear" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -284,6 +291,21 @@ impl Program for Window {
     }
     fn beside(&self) -> Arc<dyn Beside> {
         self.0.beside()
+    }
+    fn commands(&self) -> &'static [misan_tui::Command] {
+        const OWN: &[misan_tui::Command] = &[
+            misan_tui::Command::new("learned", "", "what the assistant learned lately"),
+            misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
+        ];
+        if self.0.grows() { OWN } else { &[] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
+        Box::pin(async move {
+            // A review may hold the lock on the files.
+            let work = move || if name == "learned" { Ok(assistant.learned()) } else { assistant.undo_learned(&rest) };
+            tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
+        })
     }
     fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async {
@@ -386,6 +408,10 @@ fn start() -> Result<(), Failure> {
             let store = misan_harness::store::Store::open(&home.join("sessions"))?;
             let report = Report::read(&Log::open(&home.join("outcomes"))?, Some(&store), Some(&home.join("record")))?;
             println!("{}", misan_tui::clean(&report.to_string()));
+            return Ok(());
+        }
+        What::Finish(proof) => {
+            println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
             return Ok(());
         }
         What::Train(command) => return Ok(train::run_in_terminal(&home, &choices, &command)?),
@@ -512,6 +538,27 @@ mod tests {
         assert!(args.what == What::Due && same == c);
         let (_, _, other) = given(&["--model", "b", "--on", "skills"], c).unwrap();
         assert!(!other.passed && other.off.is_empty() && other.url.as_deref() == Some("http://x"));
+    }
+
+    #[tokio::test]
+    async fn the_window_shows_what_was_learned_and_takes_it_back() {
+        use misan_plugin_growth::learned::{By, Learned, Why, SELF};
+        let home = tempfile::tempdir().unwrap();
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+        let window = |c: &Choices| Window(Assistant::open(home.path(), c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None);
+        let w = window(&c);
+        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["learned", "undo-learned"]);
+        assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
+        let learned = Learned::new(&home.path().join("agents/assistant"), 0);
+        let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
+        let id = learned.change(vec![(SELF.into(), Some("I joke.\n".into()))], &why).unwrap()[0].id;
+        let shown = w.command("learned", "").await.unwrap();
+        assert!(shown.contains("You like it.") && shown.contains(&format!("{id}  ")), "{shown}");
+        assert!(w.command("undo-learned", "").await.unwrap_err().contains("NUMBER"));
+        w.command("undo-learned", &id.to_string()).await.unwrap();
+        assert_eq!(learned.read(SELF), None);
+        // With nothing that it could learn, there is no command for it.
+        assert!(window(&Choices { off: vec![Part::Character, Part::Skills], ..c }).commands().is_empty());
     }
 
     #[test]

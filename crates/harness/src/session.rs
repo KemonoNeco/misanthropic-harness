@@ -466,6 +466,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
     }
     let states = States::of(kept, saver.as_ref());
+    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
+        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
+        None => None,
+    };
     let mut plugins = Registry::new(Base {
         settings: settings.clone(),
         notices: notices.clone(),
@@ -477,15 +481,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         agent: me.as_ref().map(|a| a.folder.clone()),
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
+        memory: memory.clone(),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
         plugins.base_hooks(todo::NAME, tasks.clone());
     }
-    let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
-        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
-        None => None,
-    };
     if let Some(m) = &memory {
         plugins.base_hooks(memory::NAME, memory::Carries(m.clone()));
     }

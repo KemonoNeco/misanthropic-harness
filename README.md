@@ -209,6 +209,8 @@ It remembers these options. `--help` shows the others.
 | You, other people, projects, tasks | What you say | the [memory](#memory) |
 
 - **It tells you** of each change, with the reason. "Take that back" undoes it, and "always keep that" fixes a trait.
+  `/learned` lists the changes, and `/undo-learned NUMBER` takes one back without the agent.
+- **It asks once** about each task that is past its day.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
   400,000 tokens a day. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
@@ -236,7 +238,7 @@ It remembers these options. `--help` shows the others.
 - **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
   [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
   `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. So far this was only tried with stand-ins for the trainer and the model.
-- **Each part can be off:** `--off character`, `skills`, `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
+- **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts` or `clearance`.
 
 The parts are crates of their own, for use in other programs:
 
