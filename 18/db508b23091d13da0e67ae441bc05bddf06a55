@@ -1,0 +1,25 @@
+plugins/outcomes/tests/proofs.rs
+  s_097e6c62d40087::t_80fc2ac6fbda6d 396-404
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_df30d53fe467ec 36-37,507-509
+programs/assistant/src/trial.rs
+  s_097e6c62d40087::t_faebc731d83871 26-38
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_ba3710b4a51813 180-224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "18db508b23091d13da0e67ae441bc05bddf06a55",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
