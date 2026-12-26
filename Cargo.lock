@@ -2127,6 +2127,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-outcomes"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-phrase-check"
 version = "0.1.0"
 dependencies = [
