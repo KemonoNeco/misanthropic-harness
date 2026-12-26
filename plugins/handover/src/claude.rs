@@ -58,10 +58,10 @@ const ELSEWHERE: &[&str] = &[
 /// Set if this program was itself started by Claude Code.
 const NESTED: &[&str] = &["CLAUDECODE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID"];
 
-fn start(program: &Path, folder: &Path) -> Result<Running, String> {
+fn start(program: &Path, folder: &Path, model: &str) -> Result<Running, String> {
     let mut wrap = CommandWrap::with_new(program, |c| {
         // Auto: its own check decides on each call, since nobody can be asked.
-        c.args(["-p", "Do the task that stands on the standard input.", "--output-format", "json", "--permission-mode", "auto"]);
+        c.args(["-p", "Do the task that stands on the standard input.", "--output-format", "json", "--permission-mode", "auto", "--model", model]);
         // With a key of the API it would not use the login, and cost extra. Its own login is the user's to set up.
         for name in Env::default().left_out(&[]).iter().filter(|n| *n != "CLAUDE_CODE_OAUTH_TOKEN") {
             c.env_remove(name);
@@ -95,8 +95,8 @@ fn read(from: Option<impl AsyncRead + Unpin + Send + 'static>) -> (Arc<Mutex<Vec
     (bytes, reads)
 }
 
-pub async fn run(program: &Path, folder: &Path, task: &str, limit: Duration) -> End {
-    let mut child = match start(program, folder) {
+pub async fn run(program: &Path, folder: &Path, model: &str, task: &str, limit: Duration) -> End {
+    let mut child = match start(program, folder, model) {
         Ok(c) => c,
         Err(e) => return End::Failed(e),
     };

@@ -152,8 +152,8 @@ These are plugins too, on top of the guard, which stays the one that decides:
   (`Access::Within`). It gives each file the right that it needs, writes that down first, and takes it back after.
 - **`clearance`** goes around every model of a session. It notes from which folders the session read, and lets no request out to a service
   that may not see one of them.
-- **`router`** is the model of a session, and passes each task on to one of several. It has one way out, which asks `clearance` and
-  takes the highest price of the request from the month's budget before anything is sent.
+- **`budget`** goes around a model that costs money. It takes the highest price of a request from the month's limit before anything is
+  sent, and puts it right after.
 
 ## Base or plugin?
 

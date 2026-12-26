@@ -405,8 +405,8 @@ pub struct Train {
     store: Store,
     log: Log,
     keys: Clean,
-    /// The service of each model that a router can choose.
-    hosted: HashMap<String, String>,
+    /// The model that tasks can be sent to, and its service.
+    hosted: Option<(String, String)>,
 }
 
 /// Guards the folder and the settings of the training in a conversation, and keeps the user's messages from a model that is in the
@@ -461,7 +461,7 @@ impl Model for Held {
         let Some(watch) = watch else { return self.model.reply(r, heard) };
         Box::pin(async move {
             if watch.keeps_away() {
-                // It passes, so that a review is done later. But it takes so long that nobody waits, and a router takes another model at once.
+                // It passes, so that a review is done later. But it takes so long that nobody waits.
                 return Err(ModelError { retry_after: Some(A_WHILE), ..ModelError::new(ErrorKind::Service, IN_THE_WAY) });
             }
             self.model.reply(r, heard).await
@@ -505,12 +505,6 @@ impl Watch {
             });
         }
         true
-    }
-
-    /// For an assistant that can go on with another model.
-    pub(crate) fn beside_others(mut self) -> Watch {
-        self.is_main = false;
-        self
     }
 }
 
@@ -583,7 +577,7 @@ impl Train {
             keys.add(name, key);
         }
         let store = Store::open(&home.join("sessions")).map_err(|e| e.to_string())?;
-        let t = Train { training, ask, set, home: home.into(), choices: choices.clone(), url, store, log, keys, hosted: crate::routes::hosted(home)? };
+        let t = Train { training, ask, set, home: home.into(), choices: choices.clone(), url, store, log, keys, hosted: crate::cloud::hosted(home)? };
         t.forget_deleted()?;
         let news = news.or_else(|| t.watch().is_in_the_way().then(|| IN_THE_WAY.to_string()));
         Ok(Some((t, news)))
@@ -639,7 +633,7 @@ impl Train {
             return self.choices.service();
         }
         // It can have the name of the local one, since the same model may run in both places. Then nothing tells which one it was.
-        if let Some(service) = self.hosted.get(model) {
+        if let Some((_, service)) = self.hosted.as_ref().filter(|(name, _)| name == model) {
             return Some(service.clone());
         }
         if is_chosen || self.set.local.model.as_deref() == Some(model) {

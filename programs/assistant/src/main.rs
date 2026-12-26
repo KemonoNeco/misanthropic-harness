@@ -1,7 +1,7 @@
 //! `misan-assistant`: the assistant in the terminal, and the work that it does by itself while the window is closed.
 
 use futures::future::BoxFuture;
-use misan_assistant::routes::{self, Routes};
+use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::train::{self, Command, Train};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
@@ -24,9 +24,8 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
-misan-assistant costs              what each model cost this month, and why the last tasks went to which. For several models,
-                                   which are set in models.json in its home: see programs/assistant/src/routes.rs. In the
-                                   window, /model NAME lets one do everything, and /model auto chooses again
+misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
+                                   cloud.json in its home: see programs/assistant/src/cloud.rs
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
@@ -64,7 +63,7 @@ It remembers these, so you give them once:
                     clearance (keeping folders from services)
   --on PART         the same back on
   --handover on|off|PATH
-                    lets it hand a coding task to Claude Code when you say so, with your own login there. You see
+                    lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
                     puts it. Off at first
 
@@ -281,9 +280,6 @@ impl Program for Window {
         self.0.conversation(resume)
     }
     fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
-        if let Some(model) = self.0.pin(Some(name).filter(|n| *n != "auto")) {
-            return model;
-        }
         self.0.model(name)
     }
     fn beside(&self) -> Arc<dyn Beside> {
@@ -291,10 +287,6 @@ impl Program for Window {
     }
     fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async {
-            if let Some(mut all) = self.0.models() {
-                all.insert(0, "auto".into());
-                return Ok(all);
-            }
             let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
             let service = Http::new(Api::ChatCompletions, url, "");
             let service = if let Some(key) = &self.2 { service.key(key) } else { service };
@@ -350,6 +342,10 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
     if assistant.upkeep().is_some() && !assistant.learns(resume.as_deref()) {
         println!("The assistant won't go over what you say here later, since {} may not see all that it knows. --clear DIR allows a folder.", choices.service().unwrap_or_default());
     }
+    if let Some((service, folders)) = assistant.cloud_waits(resume.as_deref())? {
+        println!("The assistant can send no task from this folder to {service} yet. For that, clear these folders for it:");
+        folders.iter().for_each(|f| println!("  misan-assistant clear {service} \"{}\"", misan_harness::settings::display(f)));
+    }
     let upkeep = assistant.upkeep().cloned();
     let works = tokio::spawn(async move {
         if let Some(u) = upkeep {
@@ -397,7 +393,7 @@ fn start() -> Result<(), Failure> {
     }
     match &args.what {
         What::Costs => {
-            println!("{}", misan_tui::clean(&routes::costs(&home, offset())?));
+            println!("{}", misan_tui::clean(&cloud::costs(&home, offset())?));
             return Ok(());
         }
         What::Clear(which) => {
@@ -425,7 +421,7 @@ fn start() -> Result<(), Failure> {
         }
         _ => {}
     }
-    let several = Routes::read(&home, |name| std::env::var(name).map_err(|_| format!("The variable {name} is not set.")))?;
+    let cloud = Cloud::read(&home, |name| std::env::var(name).map_err(|_| format!("The variable {name} is not set.")))?;
     // Before there are other threads. The commands of the agent must not get the keys.
     let key = match &choices.key_env {
         Some(name) => {
@@ -437,7 +433,7 @@ fn start() -> Result<(), Failure> {
     };
     // Before those of the others are gone, since it can be the same one.
     let model = choices.model(None, key.as_deref())?;
-    several.iter().flat_map(|r| r.names()).for_each(|name| std::env::remove_var(name));
+    cloud.iter().filter_map(|c| c.key_env()).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let train = runtime.block_on(Train::open(&home, &choices, key.as_deref()))?;
     if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {
@@ -455,8 +451,8 @@ fn start() -> Result<(), Failure> {
         return Ok(());
     }
     let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
-    let assistant = match several {
-        Some(routes) => assistant.with_routes(routes),
+    let assistant = match cloud {
+        Some(cloud) => assistant.with_cloud(cloud),
         None => assistant,
     };
     if let Some((train, _)) = &train {

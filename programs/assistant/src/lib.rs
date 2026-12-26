@@ -4,7 +4,7 @@
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
 mod jobs;
-pub mod routes;
+pub mod cloud;
 pub mod train;
 pub mod trial;
 
@@ -24,7 +24,6 @@ use misan_plugin_folders::Folders;
 use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
-use misan_plugin_router::Router;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
@@ -59,7 +58,7 @@ pub struct Choices {
     /// The model has shown that it judges well, so what it learns in a review counts at once.
     pub passed: bool,
     pub off: Vec<Part>,
-    /// The installed `claude`, if the assistant may hand tasks to it when the user says so.
+    /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
     pub handover: Option<PathBuf>,
 }
 
@@ -209,6 +208,8 @@ struct Parts {
     scripts: OnceLock<Result<Kept, String>>,
     /// Only there if the user set up the training.
     training: Arc<OnceLock<train::Watch>>,
+    /// Only there if the user set it up.
+    cloud: OnceLock<cloud::Cloud>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -231,9 +232,6 @@ pub struct Assistant {
     session: Arc<Mutex<Option<Session>>>,
     /// Conversations get nothing that was learned in others, since the service may not see all of that.
     apart: bool,
-    routes: Option<Arc<routes::Routes>>,
-    /// The router of the conversation that was made last.
-    router: Arc<Mutex<Option<Router>>>,
 }
 
 /// What goes along with one conversation in the window: nothing starts while the user waits, and it is noted how it goes.
@@ -241,7 +239,6 @@ struct Along {
     upkeep: Option<Upkeep>,
     outcomes: Option<Arc<Outcomes>>,
     clearance: Option<(Session, Option<String>)>,
-    router: Option<Router>,
 }
 
 impl Beside for Along {
@@ -258,7 +255,6 @@ impl Beside for Along {
     }
     fn ended(&self, how: &Ended) {
         self.outcomes.iter().for_each(|o| o.ended(how));
-        self.router.iter().for_each(|r| r.ended(how));
     }
 }
 
@@ -294,12 +290,12 @@ impl Assistant {
         let with_reviews = choices.has(Part::Reviews);
         let training = Arc::new(OnceLock::new());
         let model = Arc::new(train::Held { model, url: choices.url.clone(), training: training.clone() });
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), training });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), training, cloud: OnceLock::new() });
         let upkeep = match with_reviews {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
-        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, routes: None, router: Arc::default() })
+        Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false })
     }
 
     /// Does what is due by itself. Nothing if reviews are off.
@@ -316,17 +312,22 @@ impl Assistant {
         &self.parts.store
     }
 
-    /// Lets several models do the work. The one that it was opened with still goes over conversations later.
-    pub fn with_routes(mut self, routes: routes::Routes) -> Assistant {
-        self.routes = Some(Arc::new(routes.held(&self.parts.training)));
+    /// Lets it send tasks to this model, too.
+    pub fn with_cloud(self, cloud: cloud::Cloud) -> Assistant {
+        let _ = self.parts.cloud.set(cloud);
         self
     }
 
-    /// Lets this model do everything in the conversation that was made last, or lets the router choose again. Nothing if there is
-    /// no router.
-    pub fn pin(&self, name: Option<&str>) -> Option<Result<Arc<dyn Model>, String>> {
-        let router = self.router.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
-        Some(router.pin(name).map(|()| Arc::new(router) as _))
+    /// The service of the model that it can send tasks to, and the folders that have to be cleared for it before it gets anything
+    /// in a new conversation or the saved one with this id. Nothing if there is no such model, or if it may see all of them.
+    pub fn cloud_waits(&self, resume: Option<&str>) -> Result<Option<(String, Vec<PathBuf>)>, String> {
+        let (Some(cloud), Some(clearance)) = (self.parts.cloud.get(), &self.parts.clearance) else { return Ok(None) };
+        // One that goes without what was learned starts no agents with settings of their own.
+        if self.apart {
+            return Ok(None);
+        }
+        let folders = clearance.missing(&cloud.service, &self.project(resume)?, true).map_err(|e| e.to_string())?;
+        Ok(Some((cloud.service.clone(), folders)).filter(|(_, f)| !f.is_empty()))
     }
 
     /// Another model of the same service.
@@ -336,14 +337,9 @@ impl Assistant {
         Ok(Arc::new(train::Held { model, url: p.choices.url.clone(), training: p.training.clone() }))
     }
 
-    /// The names of the models to choose from, if there are several.
-    pub fn models(&self) -> Option<Vec<String>> {
-        Some(self.router.lock().unwrap_or_else(PoisonError::into_inner).as_ref()?.tiers().map(|t| t.name.clone()).collect())
-    }
-
-    /// The service that conversations can't do without, or nothing if a model on this computer can go on with what others may not see.
+    /// The service that conversations can't do without, or nothing if the model is on this computer.
     pub fn service(&self) -> Option<String> {
-        self.routes.as_ref().map_or_else(|| self.parts.choices.service(), |r| r.service())
+        self.parts.choices.service()
     }
 
     fn project(&self, resume: Option<&str>) -> Result<PathBuf, String> {
@@ -420,7 +416,7 @@ impl Assistant {
             }
         }
         if let Some(t) = p.training.get() {
-            c.plugins.push(Arc::new(if self.routes.is_some() { t.clone().beside_others() } else { t.clone() }));
+            c.plugins.push(Arc::new(t.clone()));
         }
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));
@@ -446,21 +442,19 @@ impl Assistant {
         }
         *self.log.lock().unwrap_or_else(PoisonError::into_inner) = log;
         let session = p.clearance.as_ref().map(|c| c.session(!self.apart));
-        let router = match &self.routes {
-            Some(r) => Some(r.router(&p.home, now().utc_offset, session.as_ref()).map_err(|e| e.to_string())?),
-            None => None,
-        };
-        if let Some(router) = &router {
-            c.model = Arc::new(router.clone());
-            c.plugins.push(Arc::new(router.clone()));
-        }
-        for (name, key) in self.routes.iter().flat_map(|r| &r.keys) {
-            c.settings.hide_key(name, key);
-        }
-        *self.router.lock().unwrap_or_else(PoisonError::into_inner) = router;
         if let Some(session) = &session {
             let service = self.service();
             c = session.guards(c, |_| service.clone());
+        }
+        if let Some(cloud) = p.cloud.get() {
+            // It is at another service than the rest.
+            let paid = Arc::new(cloud.paid(&p.home, now().utc_offset).map_err(|e| e.to_string())?);
+            c.plugins.push(paid.clone());
+            let model = match &session {
+                Some(s) => s.model(paid, Some(&cloud.service)),
+                None => paid,
+            };
+            c.models.insert(cloud::NAME.into(), model);
         }
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
         c.model = self.along(false).model(c.model);
@@ -476,7 +470,7 @@ impl Assistant {
     fn along(&self, with_clearance: bool) -> Along {
         let outcomes = self.log.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).clone().filter(|_| with_clearance);
-        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())), router: self.router.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+        Along { upkeep: self.upkeep.clone(), outcomes, clearance: session.map(|s| (s, self.service())) }
     }
 
     /// Whether what is said will be gone over later, in a new conversation or in the saved one with this id.
@@ -504,8 +498,14 @@ impl Parts {
         if let (Some(name), Some(key)) = (&self.choices.key_env, &self.key) {
             settings.hide_key(name, key);
         }
-        let settings = settings.refuse_keys(&self.choices.key_files);
+        if let Some((name, key)) = self.cloud.get().and_then(|c| c.key.as_ref()) {
+            settings.hide_key(name, key);
+        }
+        let mut settings = settings.refuse_keys(&self.choices.key_files);
+        // It says what may be spent.
+        settings.guard(&self.home.join(cloud::FILE));
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
+        cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));
         c.shapes_self = true;
@@ -519,6 +519,10 @@ impl Parts {
         let mut c = self.config(project)?;
         if let Some(clearance) = &self.clearance {
             c.model = clearance.session(true).main_model(c.model, self.choices.service().as_deref());
+        }
+        if self.cloud.get().is_some() {
+            // The agent with it is there, but starting agents is no part of this. So it needs no way out.
+            c.models.insert(cloud::NAME.into(), c.model.clone());
         }
         Ok(c)
     }

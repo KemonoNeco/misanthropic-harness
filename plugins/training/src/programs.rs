@@ -146,8 +146,8 @@ impl Trainer for ProgramTrainer {
 pub struct ProgramModel {
     pub stop: Program,
     pub start: Program,
-    /// Added to the arguments of `start` for each adapter. `{adapter}` stands for its folder, `{for}` for what it is for (`talk`,
-    /// `router` or `guard`), and `{id}` for its id.
+    /// Added to the arguments of `start` for each adapter. `{adapter}` stands for its folder, `{for}` for what it is for (`talk` or
+    /// `guard`), and `{id}` for its id.
     pub for_each_adapter: Vec<String>,
     /// The longest that each may take.
     pub limit: Duration,

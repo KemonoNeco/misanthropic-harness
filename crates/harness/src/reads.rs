@@ -800,7 +800,7 @@ fn known(n: &str, after: &[String], around: Around) -> Option<Found> {
                 has_goal = true;
                 rest.drain(at + 1..(at + 2).min(rest.len()));
             }
-            has_goal |= rest.iter().any(|w| (w.starts_with("--t") && w.contains('=')));
+            has_goal |= rest.iter().any(|w| w.starts_with("--t") && w.contains('='));
             let deep = n == "rsync" || rest.iter().any(|w| recurses(w) || w == "--archive" || has(w, CP, "rRa"));
             let mut given = places(&rest);
             // The last one is where it goes.

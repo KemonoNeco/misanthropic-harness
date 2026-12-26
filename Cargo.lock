@@ -2066,13 +2066,13 @@ dependencies = [
  "futures",
  "jiff",
  "misan-harness",
+ "misan-plugin-budget",
  "misan-plugin-clearance",
  "misan-plugin-fence",
  "misan-plugin-folders",
  "misan-plugin-growth",
  "misan-plugin-handover",
  "misan-plugin-outcomes",
- "misan-plugin-router",
  "misan-plugin-training",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
@@ -2125,6 +2125,19 @@ dependencies = [
  "weezl",
  "which",
  "xcap",
+]
+
+[[package]]
+name = "misan-plugin-budget"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2243,19 +2256,6 @@ dependencies = [
  "futures",
  "misan-harness",
  "misan-testkit",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "misan-plugin-router"
-version = "0.1.0"
-dependencies = [
- "futures",
- "misan-harness",
- "misan-testkit",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",

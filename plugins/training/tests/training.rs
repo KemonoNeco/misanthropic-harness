@@ -808,7 +808,7 @@ async fn a_round_needs_enough_examples() {
     let e = lab.with(one, &[], |s| t.round(s, For::Talk)).err().unwrap();
     assert!(e.contains("too few examples") && t.rounds().unwrap().is_empty(), "{e}");
     // Examples for another purpose don't count.
-    assert!(lab.with(six(), &[], |s| t.round(s, For::Router)).is_err());
+    assert!(lab.with(six(), &[], |s| t.round(s, For::Guard)).is_err());
     assert_eq!(lab.runs_with().as_deref(), Some(""));
 }
 

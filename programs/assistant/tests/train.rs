@@ -454,20 +454,6 @@ async fn a_message_in_the_middle_of_a_round_is_kept_back_and_the_user_can_end_th
     wait_for(|| lab.at("model.training").exists()).await;
     let Ended::EndedBy { plugin, why } = agent.say("Are you there?", &mut |_| {}).await.unwrap() else { panic!("it was sent") };
     assert!(plugin == "training" && why.contains("middle of a round"), "{why}");
-    // One that has others to choose from goes on with those, and this model gets nothing.
-    let set = json!({"models": [
-        {"name": "other", "model": "o", "url": "http://127.0.0.1:1/v1", "window": 60000, "up_to": "medium"},
-        {"name": "here", "model": "h", "url": lab.choices.url.as_ref().unwrap().replace("127.0.0.1", "localhost"), "window": 60000, "up_to": "hard"}]});
-    std::fs::write(lab.at("models.json"), set.to_string()).unwrap();
-    let models = [Arc::new(Script::default()), Arc::new(Script::default())];
-    let routes = misan_assistant::routes::Routes::read(lab.home.path(), |_| Err("none".into())).unwrap().unwrap();
-    let several = lab.assistant().with_routes(routes.with(|name| models[usize::from(name == "other")].clone()));
-    several.trains(&lab.train().await);
-    models[0].0.lock().unwrap().push(says("untested"));
-    models[1].0.lock().unwrap().push(says("tested"));
-    let mut with_others = session::start(several.conversation(None).unwrap()).await.unwrap();
-    let Ended::Answer(said) = with_others.say("Are you there?", &mut |_| {}).await.unwrap() else { panic!("no answer") };
-    assert!(said.contains("tested") && !said.contains("untested") && models[0].0.lock().unwrap().len() == 1, "{said}");
     // Another start of the program says so too.
     assert!(lab.open().await.unwrap().unwrap().1.unwrap().contains("middle of a round"));
     reader.stops.store(true, Ordering::SeqCst);

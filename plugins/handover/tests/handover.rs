@@ -175,6 +175,26 @@ async fn it_works_in_a_copy_and_the_users_folder_stays_as_it_is() {
 }
 
 #[tokio::test]
+async fn it_works_with_sonnet_or_opus_and_the_question_says_with_which() {
+    for (model, name) in [(None, "sonnet"), (Some("opus"), "opus")] {
+        let w = World::new(HOUR);
+        let mut input = json!({"task": "write hello"});
+        if let Some(m) = model {
+            input["model"] = m.into();
+        }
+        let (mut agent, user) = w.start().agent(vec![call(input), says("On its way.")]).await;
+        agent.say("Do this", &mut |_| {}).await.unwrap();
+        let told = notice(&mut agent).await;
+        assert!(told.contains(&format!("\"--model\", \"{name}\"")), "{told}");
+        let asked = user.0.lock().unwrap()[0].says.clone().unwrap();
+        assert!(asked.contains(&format!("Claude Code with {name}")), "{asked}");
+    }
+    let w = World::new(HOUR);
+    let run = w.kit.run([call(json!({"task": "write x", "model": "--dangerously-skip-permissions"}))], []).await;
+    assert!(run.asked.is_empty() && w.copies().is_empty());
+}
+
+#[tokio::test]
 async fn what_it_answers_approves_nothing_and_counts_as_text_by_others() {
     let w = World::new(HOUR);
     let memory = tempfile::tempdir().unwrap();

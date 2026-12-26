@@ -9,8 +9,6 @@ use serde_json::{json, Value};
 pub enum For {
     /// The agent itself.
     Talk,
-    /// Says which model should do a task.
-    Router,
     /// Looks at calls that another reviewer allowed. See [`crate::guard`].
     Guard,
 }
@@ -19,7 +17,6 @@ impl For {
     pub fn name(self) -> &'static str {
         match self {
             For::Talk => "talk",
-            For::Router => "router",
             For::Guard => "guard",
         }
     }

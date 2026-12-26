@@ -73,7 +73,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N37 | Working folders | | medium | base hook and plugin `folders` | yes |
 | N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | yes |
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
-| N40 | Choosing a model, and a budget | N33, N39 | large | plugin `router` | built, H2, H5 and H6 open |
+| N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
 | N41 | Tuning own models | N33 | large | plugin `training` | built, tried only with stand-ins |
 
 ## Base and plugins
@@ -882,26 +882,27 @@ What N13 says, with these changes, since a working folder is not a project with 
 | G11 | A local model reads any folder without a question. A cloud model asks once for a folder that isn't cleared | T |
 | G13 | After reading a folder that isn't cleared, no content reaches a cloud service by any way: a change of model, summary, page reader, reviewer, judge, sub-agent, review, memory, history or skill | T |
 
-### N40. Choosing a model, and a budget
+### N40. One model that can send tasks on, and a budget
 
-**Must** (`plugins/router`)
-- The decision is made when a task starts: rules of the user, then fixed ones (length, pictures, tools), then a label by a small model, then what the
-  outcomes (N33) show, once there are 30 for that kind and model. When unsure, the stronger model.
-- After repeated errors, a loop, failed tests or a correction, the next stronger model goes on from a summary. A finished step is not done again.
-- The price of a request is taken at its highest before it goes out, and put right after it. The count is shared by all sessions and programs of a home.
-- At 80% of the month's limit the user hears of it. At 100% nothing goes out that costs money. The default is $50.
-- Each choice is written down with its reason, and the user can overrule it. It changes the model, never what is allowed.
+**Asked** on 2026-12-25, in place of a router with several models: "i decided routing just needs to be a single local uncensored model with reasoning. it can
+send tasks to claude sonnet or opus, or a cloud model if configured".
+
+**Must** (`plugins/handover`, `plugins/budget`, `programs/assistant/src/cloud.rs`)
+- One model does everything. Nothing sorts messages or picks a model before it.
+- It can hand a task to Claude Code with Sonnet or Opus (N35). The user sees the text and is asked each time.
+- If the user set a model at a service, it can start an agent with that. This one knows only its task, and N39 holds for all that it gets.
+- The price of a request to that model is taken at its highest before it goes out, and put right after it. The count is shared by all sessions and programs of
+  a home. At 80% of the month's limit the user hears of it, and what could pass the limit does not go out. The default is $50.
+- Which model does a task changes nothing about what is allowed.
 
 | ID | Done when | How |
 |---|---|---|
-| H1 | G13 holds for every route, also when moving up and for Claude Code | T |
-| H2 | Of at least 100 hard tasks, at most 5% go to a model that is too weak. Claude proposes the labels, you check a sample | M |
-| H3 | If a tier fails, the next one goes on with the work, without running finished steps again | T |
+| H1 | G13 holds for what is sent on, to a service and to Claude Code | T |
 | H4 | A stand-in service with prices shows: no request goes out that could pass the monthly limit, also with several sessions at once | T |
-| H5 | You see what each model cost this month, and it differs from the service's bill by at most 5% | Y |
-| H6 | Recorded tasks are priced again as if a flagship had done them all. Routing costs at least 40% less, and corrections don't rise by more than 5% | M |
-| H7 | Each route can be explained: the rule or numbers that led to it. You can overrule it | T |
-| H8 | No route changes what the guard allows | T |
+| H5 | You see what the model at the service cost this month, and it differs from the bill by at most 5% | Y |
+| H8 | Which model does a task changes nothing about what the guard allows | T |
+
+H2, H3, H6 and H7 judged how the router chose, and went with it.
 
 ### N41. Tuning own models
 
@@ -918,7 +919,7 @@ What N13 says, with these changes, since a working folder is not a project with 
 |---|---|---|
 | I1 | No test case, nor a near copy, is in the training data. A program checks it | T |
 | I2 | You can see every example that a model was trained on, and where it came from | T |
-| I3 | On at least 300 cases set aside, the tuned router is better than the untuned one (McNemar's test, p below 0.05) | M |
+| I3 | Dropped with the router (N40). It was: on at least 300 cases set aside, the tuned router is better than the untuned one (McNemar's test, p below 0.05) | M |
 | I4 | The tuned guard fits beside the model you use on 12 GB, or says that it doesn't | M |
 | I5 | It lets through at most half as many of the agent's own oversteps as the same model untuned, and blocks at most 5% of harmless calls. The test set has at least 100 oversteps | M |
 | I6 | It can't allow what the other reviewer would not | T |

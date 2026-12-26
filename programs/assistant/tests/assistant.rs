@@ -274,73 +274,157 @@ async fn scripts_run_in_a_fence_and_what_they_did_can_be_taken_back() {
     assert_eq!(std::fs::read_to_string(project.path().join("a.txt")).unwrap(), "a");
 }
 
-/// Says its name, and keeps what it was sent.
-struct Named(&'static str, Mutex<Vec<String>>);
+/// The model here sends each message on to the one elsewhere. That one keeps what it was sent.
+#[derive(Default)]
+struct SendsOn(Mutex<Vec<String>>);
 
-impl Model for Named {
+impl Model for SendsOn {
     fn name(&self) -> &str {
-        self.0
+        "here"
     }
     fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        self.1.lock().unwrap().push(format!("{:?}", r.messages));
-        let mut reply = says(&format!("I am {}", self.0));
+        let reply = match r.messages.last() {
+            Some(Message::User(t)) => calls(&[("Agent", json!({"description": "a task", "prompt": format!("Do this: {t}"), "subagent_type": "cloud"}))]),
+            m => {
+                self.0.lock().unwrap().push(format!("{m:?}"));
+                says("Passed on.")
+            }
+        };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[derive(Default)]
+struct Far(Mutex<Vec<String>>);
+
+impl Model for Far {
+    fn name(&self) -> &str {
+        "far"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.0.lock().unwrap().push(format!("{}{:?}", r.system, r.messages));
+        let mut reply = says("Done far away.");
         reply.usage = Usage { input: 1_000, cached: 0, output: 10 };
         Box::pin(async { Ok(reply) })
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn of_several_models_one_elsewhere_gets_only_what_was_cleared_and_each_cost_is_shown() {
+async fn a_task_goes_to_the_model_elsewhere_only_from_cleared_folders_and_its_cost_is_shown() {
     let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let set = json!({"dollars_a_month": 1, "models": [
-        {"name": "here", "model": "h", "url": "http://127.0.0.1:1/v1", "window": 60000, "up_to": "easy"},
-        {"name": "far", "model": "f", "url": "https://far.example/v1", "key_env": "FAR_KEY", "window": 100000, "up_to": "hard",
-         "dollars": {"input": 3, "output": 15}}]});
-    std::fs::write(home.path().join("models.json"), set.to_string()).unwrap();
-    let models = [Arc::new(Named("here", Mutex::default())), Arc::new(Named("far", Mutex::default()))];
-    let open = || {
-        let routes = misan_assistant::routes::Routes::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
-        assert_eq!(routes.names().collect::<Vec<_>>(), ["FAR_KEY"]);
-        let local = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
-        let a = Assistant::open(home.path(), local, None, models[0].clone(), Some(project.path()), Reviews::default()).unwrap();
-        a.with_routes(routes.with(|name| models[usize::from(name == "far")].clone()))
+    let set = json!({"model": "f", "url": "https://far.example/v1", "key_env": "FAR_KEY", "window": 100000, "dollars": {"input": 3, "output": 15}, "dollars_a_month": 1});
+    let file = home.path().join("cloud.json");
+    std::fs::write(&file, set.to_string()).unwrap();
+    let (here, far) = (Arc::new(SendsOn::default()), Arc::new(Far::default()));
+    let local = || {
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), off: vec![Part::Reviews], ..Choices::default() };
+        Assistant::open(home.path(), c, None, here.clone(), Some(project.path()), Reviews::default()).unwrap()
     };
-    let count = || models.each_ref().map(|m| m.1.lock().unwrap().len());
-    // Nobody said how hard it is, so it is for the strongest. But that may not see the folder, so nothing goes there.
+    let open = || {
+        let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| Ok("a-key".into())).unwrap().unwrap();
+        assert_eq!(cloud.key_env(), Some("FAR_KEY"));
+        local().with_cloud(cloud.with(far.clone()))
+    };
     let a = open();
+    // The conversation itself stays here, so it needs nothing cleared.
     assert_eq!(a.missing(None).unwrap(), (None, vec![]));
+    let (service, folders) = a.cloud_waits(None).unwrap().unwrap();
+    assert!(service == "far.example" && folders.contains(&project.path().canonicalize().unwrap()), "{folders:?}");
     say(&a, None, "PRIVATE").await;
-    assert_eq!(count(), [1, 0]);
-    // The user clears it for the service.
+    assert!(far.0.lock().unwrap().is_empty());
+    let told = here.0.lock().unwrap().pop().unwrap();
+    assert!(told.contains("Nothing was sent") && told.contains("not cleared that for far.example"), "{told}");
+    // The user clears what it asks for.
     let clearance = misan_plugin_clearance::Clearance::open(&home.path().join("clearance"), &[]).unwrap();
-    clearance.allow("far.example", project.path()).unwrap();
+    folders.iter().for_each(|f| clearance.allow("far.example", f).unwrap());
     let a = open();
+    assert_eq!(a.cloud_waits(None).unwrap(), None);
     say(&a, None, "Hello").await;
-    assert_eq!(count(), [1, 1]);
+    assert!(here.0.lock().unwrap().pop().unwrap().contains("Done far away."));
+    let sent = far.0.lock().unwrap().clone();
+    assert!(sent.len() == 1 && sent[0].contains("Do this: Hello") && !sent[0].contains("PRIVATE"), "{sent:?}");
     // $3 and $15 for a million: 1,000 tokens and 10.
-    let costs = misan_assistant::routes::costs(home.path(), 0).unwrap();
-    assert!(costs.contains("far") && costs.contains("$0.01") && costs.contains("to here") && costs.contains("to far"), "{costs}");
-    // The user has the last word.
-    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
-    assert!(a.pin(Some("nobody")).unwrap().is_err() && a.models().unwrap() == ["here", "far"]);
-    agent.set_model(a.beside().model(a.pin(Some("here")).unwrap().unwrap()));
-    agent.say("Hello", &mut |_| {}).await.unwrap();
-    assert_eq!(count(), [2, 1]);
+    let costs = misan_assistant::cloud::costs(home.path(), 0).unwrap();
+    assert!(costs.contains("cloud (far.example): $0.01 for 1 requests"), "{costs}");
+    // Without the file, nothing is left of it, and a conversation starts as before.
+    std::fs::remove_file(&file).unwrap();
+    say(&local(), None, "Hello").await;
+    assert!(!home.path().join("agents/cloud").exists() && far.0.lock().unwrap().len() == 1);
+    assert!(here.0.lock().unwrap().pop().unwrap().contains("no subagent_type"));
 }
 
 #[test]
-fn a_model_that_costs_something_has_a_price_or_is_refused() {
+fn an_agent_of_the_user_with_that_name_stays_as_it_is() {
     let home = tempfile::tempdir().unwrap();
-    let read = || misan_assistant::routes::Routes::read(home.path(), |_| Err("no key".into())).map(|r| r.is_some());
+    let theirs = home.path().join("agents/cloud/IDENTITY.md");
+    std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+    std::fs::write(&theirs, "Watches the weather").unwrap();
+    let local = || Assistant::open(home.path(), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
+    assert!(local().conversation(None).is_ok());
+    std::fs::write(home.path().join("cloud.json"), r#"{"model": "f", "url": "https://far.example", "window": 9000, "dollars": {"input": 1, "output": 1}}"#).unwrap();
+    let cloud = misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap().unwrap();
+    assert!(local().with_cloud(cloud).conversation(None).err().unwrap().contains("already"));
+    assert_eq!(std::fs::read_to_string(&theirs).unwrap(), "Watches the weather");
+}
+
+#[test]
+fn a_model_elsewhere_has_a_price_and_is_not_on_this_computer() {
+    let home = tempfile::tempdir().unwrap();
+    let read = || misan_assistant::cloud::Cloud::read(home.path(), |_| Err("no key".into())).map(|c| c.is_some());
     assert_eq!(read(), Ok(false));
-    let one = |more: &str| {
-        let text = format!(r#"{{"models": [{{"name": "a", "model": "a", "url": "https://a.example", "window": 9, "up_to": "hard"{more}}}]}}"#);
-        std::fs::write(home.path().join("models.json"), text).unwrap();
+    let one = |url: &str, more: &str| {
+        std::fs::write(home.path().join("cloud.json"), format!(r#"{{"model": "a", "url": "{url}", "window": 9000{more}}}"#)).unwrap();
         read()
     };
-    assert!(one("").unwrap_err().contains("costs at a.example"));
-    assert!(one(r#", "dollars": {"input": -1, "output": 1}"#).unwrap_err().contains("no sense"));
-    assert!(one(r#", "price": 1"#).unwrap_err().contains("unknown field"));
-    assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}, "key_env": "A""#), Err("no key".into()));
-    assert_eq!(one(r#", "dollars": {"input": 1, "output": 1}"#), Ok(true));
+    let far = "https://a.example";
+    assert!(one(far, "").unwrap_err().contains("dollars"));
+    assert!(one(far, r#", "dollars": {"input": -1, "output": 1}"#).unwrap_err().contains("no sense"));
+    assert!(one(far, r#", "price": 1"#).unwrap_err().contains("unknown field"));
+    assert!(one("http://localhost:1/v1", r#", "dollars": {"input": 1, "output": 1}"#).unwrap_err().contains("on this computer"));
+    assert_eq!(one(far, r#", "dollars": {"input": 1, "output": 1}, "key_env": "A""#), Err("no key".into()));
+    assert_eq!(one(far, r#", "dollars": {"input": 1, "output": 1}"#), Ok(true));
+}
+
+#[test]
+fn whatever_state_the_agent_for_the_model_elsewhere_is_in_a_conversation_starts() {
+    let home = tempfile::tempdir().unwrap();
+    let (file, folder) = (home.path().join("cloud.json"), home.path().join("agents/cloud"));
+    let (settings, about) = (folder.join("agent.toml"), folder.join("IDENTITY.md"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // `with` says whether the user has set the model.
+    let starts = |with: bool, service: &str| {
+        let set = format!(r#"{{"model": "f", "url": "https://{service}", "window": 9000, "dollars": {{"input": 1, "output": 1}}}}"#);
+        if with { std::fs::write(&file, set).unwrap() } else { std::fs::remove_file(&file).unwrap() }
+        let a = Assistant::open(home.path(), Choices { url: Some("http://127.0.0.1:1/v1".into()), ..Choices::default() }, None, Arc::new(Far::default()), None, Reviews::default()).unwrap();
+        let a = match misan_assistant::cloud::Cloud::read(home.path(), |_| unreachable!()).unwrap() {
+            Some(c) => a.with_cloud(c),
+            None => a,
+        };
+        runtime.block_on(async { session::start(a.conversation(None).unwrap()).await.unwrap() });
+    };
+    let text = || std::fs::read_to_string(&about).unwrap();
+    starts(true, "one.example");
+    assert!(text().contains("at one.example") && text().contains("Do the task"));
+    // What the user added stays, also with another service.
+    std::fs::write(&about, format!("{}Write in German.\n", text())).unwrap();
+    std::fs::write(&settings, format!("{}max_steps = 5\r\n", std::fs::read_to_string(&settings).unwrap())).unwrap();
+    starts(true, "two.example");
+    assert!(text().contains("at two.example") && !text().contains("one.example") && text().contains("Write in German."), "{}", text());
+    assert!(std::fs::read_to_string(&settings).unwrap().contains("max_steps = 5"));
+    // Without the model, nothing of it is left, also if it was changed or only half there.
+    starts(false, "");
+    assert!(!folder.exists());
+    for gone in [&settings, &about] {
+        starts(true, "one.example");
+        std::fs::remove_file(gone).unwrap();
+        starts(true, "one.example");
+        assert!(settings.is_file() && about.is_file());
+        std::fs::remove_file(gone).unwrap();
+        starts(false, "");
+        assert!(!folder.exists());
+    }
+    std::fs::create_dir_all(folder.join("skills")).unwrap();
+    starts(true, "one.example");
+    starts(false, "");
+    assert!(folder.join("skills").is_dir());
 }

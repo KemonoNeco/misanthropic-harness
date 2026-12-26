@@ -1,7 +1,7 @@
 //! What the models cost this month, in one small file for all programs of a home. The highest price of a request is taken
 //! before it goes out and put right after it. If the program dies in between, the highest price stays.
 
-use crate::tiers::{Money, Place, Price};
+use crate::price::{Money, Price};
 use misan_harness::layers;
 use misan_harness::model::Usage;
 use serde::{Deserialize, Serialize};
@@ -14,11 +14,6 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const STATE: &str = "budget.json";
-const ROUTES: &str = "routes.jsonl";
-/// The older half of the list of choices.
-const OLDER: &str = "routes.older.jsonl";
-/// The size at which the list of choices begins anew.
-const ROUTES_BYTES: u64 = 1_000_000;
 /// How long to wait for another program that uses the files, which takes only a moment.
 const PATIENCE: Duration = Duration::from_secs(2);
 const DAY: u64 = 24 * 60 * 60;
@@ -44,7 +39,7 @@ struct Inner {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Used {
-    /// The service it is at, or this computer.
+    /// The service it is at.
     pub at: String,
     /// Requests whose tokens the service told, and what they cost.
     pub requests: u64,
@@ -69,11 +64,6 @@ impl Month {
     /// What counts against the limit.
     pub fn spent(&self) -> Money {
         self.models.values().map(|u| u.cost.plus(u.at_most)).sum()
-    }
-
-    /// What the known tokens of all models would have cost at this price, to compare with what they did cost.
-    pub fn as_if(&self, price: &Price) -> Money {
-        self.models.values().map(|u| price.of(u.usage)).sum()
     }
 }
 
@@ -222,25 +212,9 @@ impl Budget {
         day
     }
 
-    /// The day and time where the user is.
-    pub(crate) fn time(&self) -> String {
-        layers::clock((self.0.clock)(), self.0.utc_offset)
-    }
-
-    /// How long it takes until the next month begins.
-    pub(crate) fn next_month(&self) -> Duration {
-        let (now, offset) = ((self.0.clock)(), self.0.utc_offset);
-        let this = self.now();
-        let local = seconds(now).saturating_add_signed(i64::from(offset) * 60);
-        let midnight = Duration::from_secs(DAY - local % DAY);
-        let days = (0..31).map(|n| midnight + Duration::from_secs(n * DAY));
-        let begins = |wait: &Duration| !layers::day(now + *wait, offset).starts_with(&this);
-        days.into_iter().find(begins).unwrap_or(Duration::from_secs(DAY))
-    }
-
     /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
     /// if most of the limit is used up by what went before.
-    pub(crate) fn reserve(&self, model: &str, at: &Place, price: Money) -> (Option<String>, Result<Reserved, No>) {
+    pub(crate) fn reserve(&self, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
         let (month, now, limit) = (self.now(), seconds((self.0.clock)()), self.0.limit);
         let taken = self.0.change(|s| {
             // No request takes a day. The program that sent these is gone, or the turn was stopped.
@@ -255,39 +229,11 @@ impl Budget {
                 return (warning, Err(No::Limit { price, left }));
             }
             s.next += 1;
-            s.open.insert(s.next, Open { month, model: model.into(), at: at.to_string(), price, since: now });
+            s.open.insert(s.next, Open { month, model: model.into(), at: at.into(), price, since: now });
             (warning, Ok(s.next))
         });
         let (warning, id) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
         (warning, id.map(|id| Reserved { budget: self.clone(), id, sent: false, over: false }))
-    }
-
-    /// Counts what a model did that costs nothing.
-    pub(crate) fn count(&self, model: &str, at: &Place, usage: Usage) -> Result<(), String> {
-        let month = self.now();
-        self.0.change(|s| add(s.used(&month, model, &at.to_string()), usage, Money::default()))
-    }
-
-    /// Adds a line to the list of choices.
-    pub(crate) fn note(&self, line: &impl Serialize) -> Result<(), String> {
-        let text = serde_json::to_string(line).map_err(|e| cant(e.into()))? + "\n";
-        let _alone = self.0.hold()?;
-        let path = self.0.folder.join(ROUTES);
-        if path.metadata().is_ok_and(|m| m.len() > ROUTES_BYTES) {
-            std::fs::rename(&path, self.0.folder.join(OLDER)).map_err(cant)?;
-        }
-        let mut file = OpenOptions::new().create(true).append(true).open(path).map_err(cant)?;
-        file.write_all(text.as_bytes()).map_err(cant)
-    }
-
-    /// The lines of the list, oldest first.
-    pub(crate) fn notes(&self) -> Result<String, String> {
-        let _alone = self.0.hold()?;
-        let read = |name| match std::fs::read_to_string(self.0.folder.join(name)) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-            r => r.map_err(cant),
-        };
-        Ok(read(OLDER)? + &read(ROUTES)?)
     }
 }
 
@@ -315,7 +261,7 @@ impl Reserved {
         self.sent = true;
     }
 
-    /// The service turned it away and charges nothing for that, so the price goes back.
+    /// The service turned it away before it did anything, so the price goes back.
     pub fn free(mut self) {
         self.sent = false;
     }
@@ -431,7 +377,7 @@ mod tests {
     }
 
     fn take(b: &Budget, dollars: u64) -> Result<Reserved, No> {
-        b.reserve("m", &Place::Service("s".into()), Money::dollars(dollars)).1
+        b.reserve("m", "s", Money::dollars(dollars)).1
     }
 
     fn used(input: u64) -> Usage {
@@ -485,8 +431,6 @@ mod tests {
         // Two hours ahead it is January already, and going back there does not empty December.
         assert!(take(&at(dir.path(), EVE, 120), 9).is_ok());
         assert!(take(&at(dir.path(), EVE, 0), 9).is_err());
-        assert_eq!(at(dir.path(), EVE, 0).next_month(), Duration::from_secs(3_600));
-        assert_eq!(at(dir.path(), EVE - 2 * DAY, 120).next_month(), Duration::from_secs(2 * DAY - 3_600));
     }
 
     #[test]
@@ -519,7 +463,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let b = at(dir.path(), EVE, 0);
         take(&b, 9).ok().unwrap().sent();
-        let next = |dollars| b.reserve("m", &Place::Here, Money::dollars(dollars));
+        let next = |dollars| b.reserve("m", "s", Money::dollars(dollars));
         let (text, taken) = next(5);
         assert!(text.is_some() && taken.is_err());
         assert!(next(1).0.is_none());

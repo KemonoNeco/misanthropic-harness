@@ -1,4 +1,4 @@
-//! Hands a task to Claude Code when the user asks for it. That works in a copy of the project, with its own login and its own
+//! Hands a task to Claude Code, with Sonnet or Opus, when the user asks for it or the agent can't do it itself. That works in a copy of the project, with its own login and its own
 //! checks. The user sees all that goes out and says yes to each task, and takes the work over from there if they want it. What
 //! comes back is text by others, and approves nothing.
 
@@ -90,6 +90,26 @@ struct Args {
     task: String,
     #[serde(default)]
     context: String,
+    #[serde(default)]
+    model: Which,
+}
+
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Which {
+    #[default]
+    Sonnet,
+    Opus,
+}
+
+impl Which {
+    /// As Claude Code calls it, which takes the newest of that name.
+    fn name(self) -> &'static str {
+        match self {
+            Which::Sonnet => "sonnet",
+            Which::Opus => "opus",
+        }
+    }
 }
 
 fn spec() -> Spec {
@@ -97,13 +117,15 @@ fn spec() -> Spec {
         "type": "object",
         "properties": {
             "task": {"type": "string", "description": "What to do, and how to tell that it is done. It knows nothing of this conversation"},
-            "context": {"type": "string", "description": "What it has to know and can't find in the project. Leave out what is private and not needed"}
+            "context": {"type": "string", "description": "What it has to know and can't find in the project. Leave out what is private and not needed"},
+            "model": {"type": "string", "enum": ["sonnet", "opus"], "description": "Default: sonnet, for a clear task. opus for a whole project, a fault that nobody can explain, or what sonnet did not get done"}
         },
         "required": ["task"],
         "additionalProperties": false
     });
-    let text = "Hands a coding task to Claude Code, another agent on this computer, which uses the user's own subscription. Only when \
-        the user asks for that. The user sees the text and is asked. It works in a copy of the last commit, in the background, one \
+    let text = "Hands a coding task to Claude Code, another agent on this computer, which uses the user's own subscription. For when \
+        the user asks for that, or for a task that you can't do yourself, such as after two different fixes failed or when it is too large for you. \
+        Do yourself what you can. The user sees the text and is asked. It works in a copy of the last commit, in the background, one \
         task at a time, and a notice tells how it ended.";
     Spec::new(NAME, text, schema)
 }
@@ -155,9 +177,10 @@ impl Tool for HandToClaude {
             folder => format!("the whole repository {}, beginning in its folder {folder}", display(&start.top)),
         };
         let says = format!(
-            "Start Claude Code with your own login, on a copy of the last commit of {what}.{left} It works there in its auto \
+            "Start Claude Code with {} and your own login, on a copy of the last commit of {what}.{left} It works there in its auto \
              mode: its own check decides what it may run, and you are not asked again. What it reads goes to Anthropic, or to the \
              service that your own Claude Code settings name. It gets this text:\n\n{message}",
+            a.model.name(),
         );
         Ok(Plan {
             always_ask: true,
@@ -172,7 +195,9 @@ impl Tool for HandToClaude {
         let (with, jobs, notices, state) = (self.with.clone(), self.jobs.clone(), self.notices.clone(), self.state.clone());
         let running = self.running.clone();
         Box::pin(async move {
-            let Some(message) = job.hands_over().map(String::from) else { return Output::error("Wrong arguments.") };
+            let (Some(message), Ok(Args { model, .. })) = (job.hands_over().map(String::from), args::<Args>(NAME, job.input())) else {
+                return Output::error("Wrong arguments.");
+            };
             let (project, keeper) = (job.settings().project().to_path_buf(), job.keeper());
             let made = tokio::task::spawn_blocking({
                 let with = with.clone();
@@ -197,7 +222,7 @@ impl Tool for HandToClaude {
                 *now = Some(id);
                 state.set(json!({"place": place}));
                 jobs.start(id, what.clone(), async move {
-                    let end = claude::run(&with.program, &copy.project, &message, with.limit).await;
+                    let end = claude::run(&with.program, &copy.project, model.name(), &message, with.limit).await;
                     let told = tokio::task::spawn_blocking(move || report(&copy, &message, end, &keeper)).await;
                     let (head, words) = told.unwrap_or_else(|e| (format!("ended, but what it did can't be read: {e}."), String::new()));
                     state.set(json!({}));
