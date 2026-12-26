@@ -1,0 +1,26 @@
+[package]
+name = "misan-discord"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "A Discord bot: anyone in its channels can talk to an agent of the harness, and only its owner is trusted."
+
+[features]
+# Claude through its own API.
+claude = ["dep:anthropic", "misan-harness/claude"]
+
+[dependencies]
+anthropic = { version = "0.4", optional = true }
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serenity = { version = "0.12.5", default-features = false, features = ["client", "gateway", "model", "rustls_backend"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
