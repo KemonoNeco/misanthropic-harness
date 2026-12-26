@@ -1,0 +1,489 @@
+//! `SelfChange` and `LearnedUndo`: how the agent changes who it is and what it noted, and how that is taken back.
+
+use crate::learned::{is_name, Change, SELF};
+use crate::signs::{alike, changed_words, says_little, units, Figures};
+use crate::{drafts, skills, topics, Here, Mode};
+use misan_harness::guard::Job;
+use misan_harness::secrets::has_secret;
+use misan_harness::talk::Part;
+use misan_harness::tools::{args, cut, Access, Plan, Spec};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+
+pub const KEEP: &str = "learned/keep.md";
+/// Changes that LearnedUndo lists.
+const LISTED: usize = 20;
+/// Words that a tidy-up can always change, so that a short character can grow.
+const SOME_WORDS: usize = 40;
+
+pub fn note_file(name: &str) -> String {
+    format!("learned/notes/{name}.md")
+}
+
+/// The notes for the prompt, those that changed last first.
+pub fn notes(here: &Here) -> Option<String> {
+    let last: HashMap<_, _> = here.learned.journal().into_iter().map(|c| (c.file, c.id)).collect();
+    let mut all: Vec<_> = here.learned.names("learned/notes", Some(".md"));
+    all.sort_by_key(|n| std::cmp::Reverse(last.get(&note_file(n)).copied().unwrap_or(u64::MAX)));
+    let line = |n: &String| Some(format!("- {n}: {}", here.learned.read(&note_file(n))?.trim()));
+    let mut left = here.limits.notes_chars;
+    let mut out = vec![];
+    for l in all.iter().filter_map(line) {
+        // A short one may still fit after one that does not.
+        if let Some(rest) = left.checked_sub(l.chars().count() + 1) {
+            left = rest;
+            out.push(l);
+        }
+    }
+    Some(out.join("\n")).filter(|t| !t.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum What {
+    #[serde(rename = "self")]
+    Myself,
+    Keep,
+    Note,
+    Observation,
+    Together,
+    Draft,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Args {
+    what: What,
+    #[serde(default)]
+    old: String,
+    #[serde(default)]
+    new: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    quote: String,
+    #[serde(default)]
+    figure: String,
+    situation: Option<String>,
+    speaks: Option<String>,
+    #[serde(default)]
+    topics: Vec<String>,
+    draft: Option<u64>,
+    #[serde(default)]
+    reason: String,
+}
+
+const NAME: &str = "SelfChange";
+
+pub fn spec(here: &Here) -> Spec {
+    let mut kinds = vec![];
+    let mut text = String::from("Changes what you keep about yourself. The user is told of each change, and can take it back.");
+    if here.character {
+        kinds.extend(["self", "keep", "observation"]);
+        text += "\nself: replaces the passage `old` of your character (SELF.md) with `new`, or adds `new` if `old` is empty. Write in the \
+            first person, how you talk, what you like and think, how you two get along. No facts about the user or the work, those belong \
+            in the memory. Needs a `quote` of the user asking for it, unless you have no character yet.\
+            \nkeep: the user wants the passage `text` of your character to stay for good. Needs the `quote`.\
+            \nobservation: something about how you two talk that the user did not ask for. `name` is the topic, `text` says what it is about, \
+            with a `quote` or a `figure`. After several conversations it becomes part of you.";
+    }
+    if here.skills {
+        kinds.push("note");
+        text += "\nnote: one fact about your surroundings that will help later. How to do a kind of task, or how something has to look, is \
+            a skill instead. `name` and `text`; an empty text puts \
+            the note away.";
+    }
+    let mut properties = json!({
+        "what": {"type": "string", "enum": []},
+        "old": {"type": "string", "description": "The passage to replace, exactly as it is now"},
+        "new": {"type": "string"},
+        "name": {"type": "string", "description": "Small letters, digits and hyphens"},
+        "text": {"type": "string"},
+        "quote": {"type": "string", "description": "The user's own words, exactly. The harness looks them up"},
+        "reason": {"type": "string", "description": "One short sentence for the user on why, in their language"},
+    });
+    if here.character {
+        properties["figure"] = json!({"type": "string", "enum": Figures::NAMES, "description": "For an observation: what the harness counted"});
+        properties["situation"] = json!({"type": "string", "enum": ["work", "talk"], "description": "For an observation: during work or small talk"});
+        properties["speaks"] = json!({"type": "string", "enum": ["for", "against"], "description": "For an observation. Default: for"});
+    }
+    match here.mode {
+        Mode::Talk => {
+            kinds.push("draft");
+            text += "\ndraft: puts the draft with the number `draft` into effect. Needs the `quote` in which the user agrees.";
+        }
+        Mode::Review { .. } => if here.character {
+            kinds.push("together");
+            text += "\ntogether: `text` is one line on what you two did in this conversation, for a later talk.";
+        }
+        Mode::TidyUp { drafts, .. } => {
+            if !drafts {
+                kinds.push("draft");
+                text += "\ndraft: puts the draft with the number `draft` into effect.";
+            }
+            text += "\nHere, a change of self names the `topics` that it comes from instead of a quote.";
+            properties["topics"] = json!({"type": "array", "items": {"type": "string"}});
+        }
+    }
+    if kinds.contains(&"draft") {
+        properties["draft"] = json!({"type": "integer"});
+    }
+    properties["what"]["enum"] = json!(kinds);
+    let schema = json!({"type": "object", "properties": properties, "required": ["what", "reason"], "additionalProperties": false});
+    Spec::new(NAME, text, schema)
+}
+
+pub fn plan(here: &Here, input: &Value) -> Result<Plan, String> {
+    let a: Args = args(NAME, input)?;
+    let part = match a.what {
+        What::Myself | What::Keep | What::Observation | What::Together => here.character,
+        What::Note => here.skills,
+        What::Draft => true,
+    };
+    let fits = match (a.what, &here.mode) {
+        (What::Together, m) => matches!(m, Mode::Review { .. }),
+        (What::Draft, m) => !matches!(m, Mode::Review { .. } | Mode::TidyUp { drafts: true, .. }),
+        (What::Keep | What::Observation, m) => !matches!(m, Mode::TidyUp { .. }),
+        _ => true,
+    };
+    if !part || !fits {
+        return Err("That is not possible here.".into());
+    }
+    if a.reason.trim().is_empty() {
+        return Err("Say why in `reason`.".into());
+    }
+    let mut text = [&a.new, &a.name, &a.text, &a.reason].map(String::as_str).join("\n");
+    let mut plan = Plan::from(Access::Own);
+    if a.what == What::Draft {
+        let id = a.draft.ok_or("Which draft? Give its number in `draft`.")?;
+        let d = drafts::get(here, id)?;
+        text = format!("{text}\n{}", d.words());
+        // Whether the user wrote the skill counts for a draft too.
+        plan.always_ask = d.skill && skills::is_the_users(here, &d.input);
+    }
+    plan.shapes_self = Some(text);
+    Ok(plan)
+}
+
+/// Where the user wrote these words in this conversation, and the same as evidence. In a review, only what is new counts.
+pub fn quoted(here: &Here, parts: &[Part], at: Option<usize>, quote: &str) -> Result<(usize, String), String> {
+    let Some(at) = at else {
+        return Err("The user did not write that in this conversation. Quote their own words exactly, or leave this out.".into());
+    };
+    if has_secret(quote) {
+        return Err("This quote holds a key or a password. Choose other words.".into());
+    }
+    if matches!(here.mode, Mode::Review { from, .. } if parts[at].id <= from) {
+        return Err("That was said before the last review of this conversation, and is dealt with.".into());
+    }
+    Ok((at, format!("\"{}\"", cut(&topics::line(quote), 300))))
+}
+
+fn quote(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
+    let talk = job.talk();
+    quoted(here, talk.parts(), talk.user_said(&a.quote), &a.quote).map(|(_, e)| e)
+}
+
+pub fn run(here: &Here, job: &Job) -> Result<String, String> {
+    let a: Args = args(NAME, job.input())?;
+    if a.what == What::Draft {
+        return accept(here, job, &a);
+    }
+    let evidence = match a.what {
+        What::Myself => match &here.mode {
+            Mode::TidyUp { .. } => named_topics(here, &a.topics)?,
+            _ if a.quote.is_empty() && matches!(here.mode, Mode::Talk) && here.learned.read(SELF).is_none() => String::new(),
+            _ if a.quote.is_empty() => {
+                return Err("Quote the user asking for this. If you only noticed it, make it an observation.".into());
+            }
+            _ => quote(here, job, &a)?,
+        },
+        What::Keep => quote(here, job, &a)?,
+        What::Observation if !a.figure.is_empty() => {
+            let talk = job.talk();
+            let from = if let Mode::Review { from, .. } = here.mode { from } else { -1 };
+            let new: Vec<_> = talk.parts().iter().filter(|p| p.id > from).cloned().collect();
+            Figures::of(&new, here.utc_offset).named(&a.figure).ok_or("The harness counted nothing of that kind here.")?
+        }
+        What::Observation if says_little(&a.quote) => return Err("An observation needs a quote that shows it, or a figure.".into()),
+        What::Observation => quote(here, job, &a)?,
+        // What was done rests on the conversation as a whole.
+        What::Together => String::new(),
+        _ if a.quote.is_empty() => String::new(),
+        _ => quote(here, job, &a)?,
+    };
+    if a.what == What::Myself && matches!(here.mode, Mode::Review { .. }) {
+        let same = |c: &Change| c.file == SELF && c.session == here.session && c.evidence == evidence;
+        if here.learned.journal().iter().any(same) {
+            return Err("You changed yourself for these words already.".into());
+        }
+        if here.shaped.load(Ordering::SeqCst) > 0 {
+            return Err("One change of yourself in a review is enough. Make the rest observations.".into());
+        }
+    }
+    // What a topic rests on can come from a conversation with text by others.
+    let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
+    let others = job.heard_others() || here.learned.had_others(&topics);
+    let done = if matches!(a.what, What::Myself | What::Note) && here.mode.drafts() {
+        files(here, &a).and_then(|_| drafts::add(here, false, job, &evidence, others))
+    } else {
+        apply(here, &a, evidence, others)
+    };
+    // One that failed can be done over.
+    if done.is_ok() && a.what == What::Myself {
+        here.shaped.fetch_add(1, Ordering::SeqCst);
+    }
+    done
+}
+
+/// Makes the change. The evidence was checked before.
+fn apply(here: &Here, a: &Args, evidence: String, others: bool) -> Result<String, String> {
+    let _held = here.learned.hold()?;
+    let new = match a.what {
+        What::Observation => {
+            let situation = a.situation.as_deref().unwrap_or("talk");
+            let is_for = a.speaks.as_deref() != Some("against");
+            vec![(topics::file(&a.name), Some(topics::with(here, &a.name, &a.text, situation, is_for, &evidence)?))]
+        }
+        What::Together => vec![(topics::TOGETHER.into(), Some(topics::with_together(here, &a.text)?))],
+        _ => files(here, a)?,
+    };
+    let made = here.learned.change_held(new, &here.why(&a.reason, evidence, others), None)?;
+    // Working notes are not news.
+    let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations") && c.file != topics::TOGETHER).cloned().collect();
+    here.tell(&news, false);
+    Ok(match a.what {
+        What::Myself => "Changed. Talk like this from now on. It is in your instructions from the next session on.",
+        What::Observation => "Noted. It changes nothing yet.",
+        _ => "Kept.",
+    }
+    .into())
+}
+
+/// What the files hold after this change of the character, of what stays for good, or of a note.
+fn files(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String> {
+    match a.what {
+        What::Myself => myself(here, a),
+        What::Keep => {
+            let passage = topics::line(&a.text);
+            let now = here.learned.read(SELF).unwrap_or_default();
+            if passage.is_empty() || !topics::line(&now).contains(&passage) {
+                return Err(format!("`text` must be a passage of your character as it is now:\n{now}"));
+            }
+            let kept = here.learned.read(KEEP).unwrap_or_default();
+            Ok(vec![(KEEP.into(), Some(format!("{kept}- {passage}\n")))])
+        }
+        What::Note => {
+            if !is_name(&a.name) {
+                return Err("A note has a short name of small letters, digits and hyphens.".into());
+            }
+            let (file, text) = (note_file(&a.name), topics::line(&a.text));
+            if text.is_empty() {
+                return Ok(vec![(file, None)]);
+            }
+            if text.len() > here.limits.note_bytes {
+                return Err(format!("A note is one fact of at most {} bytes. This has {}.", here.limits.note_bytes, text.len()));
+            }
+            let others = here.learned.names("learned/notes", Some(".md"));
+            let like = |n: &&String| **n != a.name && here.learned.read(&note_file(n)).is_some_and(|t| alike(&t, &text) >= 0.6);
+            if let Some(n) = others.iter().find(like) {
+                return Err(format!("The note {n} says almost the same. Change that one."));
+            }
+            Ok(vec![(file, Some(text + "\n"))])
+        }
+        _ => Err("That is not possible here.".into()),
+    }
+}
+
+fn myself(here: &Here, a: &Args) -> Result<Vec<(String, Option<String>)>, String> {
+    let now = here.learned.read(SELF);
+    let old = now.as_deref().unwrap_or_default();
+    let new = if a.old.is_empty() {
+        [old.trim_end(), a.new.trim()].iter().filter(|t| !t.is_empty()).copied().collect::<Vec<_>>().join("\n\n") + "\n"
+    } else {
+        // The user's editor may have saved other line ends than the model writes.
+        let ends = |t: &str| if old.contains("\r\n") { t.replace("\r\n", "\n").replace('\n', "\r\n") } else { t.to_string() };
+        let (from, to) = (ends(&a.old), ends(&a.new));
+        match old.matches(&from).count() {
+            1 => old.replacen(&from, &to, 1),
+            n => return Err(format!("`old` is in your character {n} times, and must be there once. This is how it is now:\n{old}")),
+        }
+    };
+    if new.trim().is_empty() {
+        return Err("That would leave you without a character. LearnedUndo brings an earlier one back.".into());
+    }
+    let (chars, most) = (new.chars().count(), here.limits.self_chars);
+    if chars > most {
+        return Err(format!("Your character would have {chars} characters, and {most} is the most. Shorten or drop something first."));
+    }
+    let mut files = vec![(SELF.to_string(), Some(new.clone()))];
+    let kept = here.learned.read(KEEP).unwrap_or_default();
+    let flat = topics::line(&new);
+    // What the user took out by hand stays on the list, but nobody else can put it back.
+    let before = topics::line(old);
+    let holds = |l: &&str| l.strip_prefix("- ").is_none_or(|p| flat.contains(p) || !before.contains(p));
+    if let Some(gone) = kept.lines().find(|l| !holds(l)) {
+        // Only the user can let go of what they wanted to keep.
+        if !matches!(here.mode, Mode::Talk) {
+            return Err(format!("The user wants this to stay as it is: {}", gone.trim_start_matches("- ")));
+        }
+        let rest: String = kept.lines().filter(holds).map(|l| format!("{l}\n")).collect();
+        files.push((KEEP.into(), Some(rest).filter(|r| !r.is_empty())));
+    }
+    if let (Mode::TidyUp { .. }, Some(old)) = (&here.mode, &now) {
+        let most = (units(old).len() / here.limits.part_of_self.max(1)).max(SOME_WORDS);
+        // What came before in this tidy-up counts too.
+        let batch = here.mode.batch();
+        let journal = here.learned.journal();
+        let first = journal.iter().position(|c| c.file == SELF && c.batch.is_some() && c.batch == batch);
+        let before = first.map(|i| journal[..i].iter().rev().find(|c| c.file == SELF).and_then(|c| c.after.as_ref()));
+        let changed = changed_words(before.flatten().unwrap_or(old), &new);
+        if changed > most {
+            return Err(format!("That changes {changed} words, and a tidy-up can change {most}, so that you stay recognisable. Do less."));
+        }
+    }
+    if let Mode::TidyUp { .. } = here.mode {
+        for mut t in topics::ready(here).into_iter().filter(|t| a.topics.contains(&t.name)) {
+            t.done(&here.learned.today(), "tidy-up", "applied");
+            files.push((topics::file(&t.name), Some(t.text())));
+        }
+    }
+    Ok(files)
+}
+
+/// Checks that enough conversations speak for these topics, and names them all.
+fn named_topics(here: &Here, names: &[String]) -> Result<String, String> {
+    let ready = topics::ready(here);
+    let one = |n: &String| {
+        let t = ready.iter().find(|t| t.name == *n).ok_or(format!("There are not enough conversations for the topic {n:?}."))?;
+        Ok(format!("{n}:\n{}", t.new_lines().join("\n")))
+    };
+    let all: Vec<String> = names.iter().map(one).collect::<Result<_, String>>()?;
+    if all.is_empty() {
+        return Err("Name the `topics` that this comes from.".into());
+    }
+    Ok(all.join("\n"))
+}
+
+fn accept(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
+    let mut agreed = String::new();
+    if matches!(here.mode, Mode::Talk) {
+        agreed = format!(" The user agreed: {}", quote(here, job, a)?);
+    }
+    let d = drafts::get(here, a.draft.unwrap_or(0))?;
+    let evidence = d.evidence.clone() + &agreed;
+    let others = d.others || job.heard_others();
+    let done = if d.skill {
+        skills::apply(here, &args(skills::NAME, &d.input)?, evidence, others)?
+    } else {
+        let mut old: Args = args(NAME, &d.input)?;
+        old.topics.clear();
+        apply(here, &old, evidence, others)?
+    };
+    drafts::remove(here, d.id);
+    Ok(done)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UndoArgs {
+    undo: Option<u64>,
+    back_to: Option<u64>,
+    #[serde(default)]
+    reason: String,
+}
+
+const UNDO: &str = "LearnedUndo";
+
+pub fn undo_spec() -> Spec {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "undo": {"type": "integer", "description": "Takes back this change, with those made together with it"},
+            "back_to": {"type": "integer", "description": "Makes the files of this change as they were right after it"},
+            "reason": {"type": "string", "description": "Why, for the user"},
+        },
+        "additionalProperties": false
+    });
+    let text = "Without arguments, lists what you changed about yourself, your notes and your learned skills, the newest first, and every \
+        version of your character with its day. With `undo` or `back_to`, brings an earlier version back. Use it when the user liked you \
+        better before, or wants a change gone.";
+    Spec::new(UNDO, text, schema)
+}
+
+pub fn plan_undo(here: &Here, input: &Value) -> Result<Plan, String> {
+    let a: UndoArgs = args(UNDO, input)?;
+    let mut plan = Plan::from(Access::Own);
+    let (id, keep) = match (a.undo, a.back_to) {
+        (None, None) => return Ok(plan),
+        (Some(i), None) => (i, false),
+        (None, Some(i)) => (i, true),
+        _ => return Err("Give either undo or back_to.".into()),
+    };
+    let back = here.learned.back(id, keep)?;
+    plan.always_ask = back.keys().any(|f| f.starts_with("learned/skills/") && here.learned.is_the_users(f));
+    plan.shapes_self = Some(back.into_values().flatten().chain([a.reason]).collect::<Vec<_>>().join("\n"));
+    Ok(plan)
+}
+
+pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
+    let a: UndoArgs = args(UNDO, job.input())?;
+    let Some(id) = a.undo.or(a.back_to) else { return Ok(list(here)) };
+    let reason = if a.reason.trim().is_empty() { "You wanted it back as it was." } else { a.reason.trim() };
+    let (made, later) = here.learned.undo(id, a.undo.is_none(), &here.why(reason, String::new(), job.heard_others()))?;
+    let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations")).cloned().collect();
+    here.tell(&news, true);
+    // Else the next tidy-up would do again what the user did not want. Not if what comes back is itself the tidy-up.
+    let was_undo = here.learned.journal().iter().any(|c| c.id == id && c.undoes.is_some());
+    if made.iter().any(|c| c.file == SELF) && !was_undo {
+        for mut t in topics::ready(here).into_iter().filter(|t| made.iter().any(|c| c.file == topics::file(&t.name))) {
+            t.done(&here.learned.today(), "you", "undone");
+            let _ = here.learned.change(vec![(topics::file(&t.name), Some(t.text()))], &here.why("Taken back.", String::new(), false));
+        }
+    }
+    let mut text = format!("Done: {}.", made.iter().map(|c| c.file.as_str()).collect::<Vec<_>>().join(", "));
+    if !later.is_empty() {
+        let ids: Vec<_> = later.iter().map(|c| c.id.to_string()).collect();
+        text += &format!(" Later changes of the same files are gone too: {}. Undoing this one ({}) brings them back.", ids.join(", "), made[0].id);
+    }
+    if made.iter().any(|c| c.file == SELF) {
+        text += &format!(" Talk like this from now on:\n{}", here.learned.read(SELF).unwrap_or_default());
+    }
+    Ok(text)
+}
+
+fn list(here: &Here) -> String {
+    let journal = here.learned.journal();
+    let mut lines = vec![];
+    let mut batches = vec![];
+    for c in journal.iter().rev().filter(|c| !c.file.starts_with("learned/observations")) {
+        if let Some(b) = &c.batch {
+            if batches.contains(&b) {
+                continue;
+            }
+            batches.push(b);
+            let n = journal.iter().filter(|o| o.batch.as_ref() == Some(b)).count();
+            lines.push(format!("{} | {} | {n} changes made together, taken back together | {}", c.id, c.when, c.reason));
+        } else {
+            let what = if c.after.is_none() { " (put away)" } else { "" };
+            lines.push(format!("{} | {} | {}{what} | {}", c.id, c.when, c.file, c.reason));
+        }
+        if lines.len() == LISTED {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return "You changed nothing so far.".into();
+    }
+    let versions = journal.iter().filter(|c| c.file == SELF);
+    let versions: Vec<_> = versions.map(|c| format!("{} ({}): {}", c.id, cut(&c.when, 10), c.reason)).collect();
+    let mut text = format!("Changes, the newest first:\n{}", lines.join("\n"));
+    if !versions.is_empty() {
+        text += &format!("\n\nVersions of your character, for back_to, oldest first:\n{}", versions.join("\n"));
+    }
+    text
+}

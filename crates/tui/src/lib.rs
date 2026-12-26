@@ -33,7 +33,8 @@ pub use text::clean;
 use app::{App, Want};
 use futures::future::BoxFuture;
 use link::{News, Side, Wish};
-use misan_harness::agent::Agent;
+use misan_harness::agent::{Agent, Ended};
+use misan_harness::guard::Approver;
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
 use misan_harness::steer::Steer;
@@ -82,7 +83,30 @@ pub trait Program: Send + Sync {
     fn effort(&self) -> Option<String> {
         None
     }
+
+    /// What goes along with the session of the last [`Program::config`]. Asked for once, right before that one starts.
+    fn beside(&self) -> Arc<dyn Beside> {
+        Arc::new(Nothing)
+    }
 }
+
+/// What a program wants to know of one session or to put around its parts, such as to measure them. The window makes some of
+/// them itself, so the configuration can't hold them.
+pub trait Beside: Send + Sync {
+    /// The way to the user, which is the window.
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        user
+    }
+    /// A model that the user chose with `/model` or `/effort`.
+    fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        model
+    }
+    /// A turn is over. Not called if the model could not be reached.
+    fn ended(&self, _: &Ended) {}
+}
+
+struct Nothing;
+impl Beside for Nothing {}
 
 /// Starts the session in a window, and returns once the user closes it.
 ///
@@ -129,7 +153,7 @@ impl Running {
         let (wishes, wished) = unbounded_channel::<Wish>();
         let app = App::new(&agent, side.clone(), wishes);
         let steer = agent.steer();
-        (app, Running { work: tokio::spawn(link::work(agent, wished, side.to)), steer, news })
+        (app, Running { work: tokio::spawn(link::work(agent, wished, side)), steer, news })
     }
 
     /// Ends the agent. Gives the worktree that it was still in.
