@@ -111,6 +111,13 @@ Implement `Hooks` and register it with `to.hooks(..)`. Every method can be left 
   earlier version of the plugin can turn up there.
 - A turn that a plugin ended returns `Ended::EndedBy` to the program, and waits for the user.
 
+## Reviewers
+
+A reviewer is no part of a plugin: the program sets it in `Config::reviewer`. To let several models judge a call, write one that asks them.
+What it decides is in the record, under a number that stays the same for each try of a call, so a block that the user later took back can be
+found. [second.rs](../plugins/example/src/second.rs) shows both. To compare a second reviewer without letting it decide, see
+[plugins/outcomes](../plugins/outcomes).
+
 ## Text by others
 
 `to.screen(|text| ..)` sees text before an agent does: web pages, searches, results of MCP servers and of plugins' tools that reach
