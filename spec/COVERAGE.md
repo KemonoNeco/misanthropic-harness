@@ -18,7 +18,7 @@ a decline has, the same Verus reported 30 verified, 0 errors for the Spec, and 9
 [crates/gate](../crates/gate). Later that day, after C06 was changed to read off the history whether a quote is used up (I5) and
 four proofs were added, it reported 35 and 103 verified, 0 errors. On 2026-12-24, after the user's latest word came to decide
 (I6), it reported 41 and 111 verified, 0 errors, and with the lemma that strengthens `a_quoted_call_is_sent_once` added to
-that, 42 and 112. What the proof still rests on is under "Assumptions the proof cannot check".
+that, 42 and 112. After an agent could change itself (`ShapeSelf`), it reported 115 verified, 0 errors for the rule check. What the proof still rests on is under "Assumptions the proof cannot check".
 
 ## Scope, in the developer's words
 

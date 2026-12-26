@@ -61,7 +61,8 @@ A proof shows whether a change to files, such as a skill or a prompt, helps. The
    - Grade the work by the rules alone. What the agent wrote is data too. Don't compare it to other runs, and don't open the text of
      the run: it would tell you which version it was.
    - `outcomes proof grade <proof> <run> <points from 0 to 10>`, at once.
-4. `outcomes proof finish <proof>` decides. The change is kept only if it did better on the tasks set aside and not worse on the
+4. `outcomes proof finish <proof>` decides. If the change is one that the assistant learned (a file in its `learned` folder or its `SELF.md`), use
+   `misan-assistant finish <proof>` instead: it decides the same way, and also notes the result in the assistant's own journal. The change is kept only if it did better on the tasks set aside and not worse on the
    others. If not, the program puts the old files back and checks them to the byte. If it says that a file is not undone, or
    that it kept a copy of what someone wrote into the files meanwhile, tell the user, with the path. Do not argue with the result or grade again.
 
