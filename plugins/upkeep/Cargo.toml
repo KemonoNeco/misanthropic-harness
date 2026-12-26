@@ -1,0 +1,22 @@
+[package]
+name = "misan-plugin-upkeep"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Does work that the program itself defines when it is due, without keeping the user waiting."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "macros", "process", "sync", "time"] }
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "io-util", "net", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
