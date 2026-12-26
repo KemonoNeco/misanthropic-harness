@@ -292,8 +292,7 @@ async fn the_user_checks_messages_and_the_report_shows_the_error_rate() {
 }
 
 /// F6. The time that the hooks, the end of a turn, and the wrappers around the model, the reviewer and the way to the user take, which the
-/// agent waits for. As users have it, built with optimisation, all of it together is within the limit. Without that, copying takes twice as long
-/// and is close to it, so the hooks with the model, and the other two, are then held to it each by themselves.
+/// agent waits for, all together. Cargo.toml has this crate built with optimisation in tests too, as users have it.
 #[tokio::test]
 async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     use misan_harness::plugin::{Called, Ending, Hooks, Told, Who};
@@ -364,7 +363,7 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
     });
     println!("a turn of 50 calls, middle and longest: {all:?}, of that {own:?} for hooks and model, {asked:?} for reviewer and user");
     let limit = Duration::from_millis(5);
-    assert!(own.0 < limit && asked.0 < limit && (cfg!(debug_assertions) || all.0 < limit), "{all:?} {own:?} {asked:?}");
+    assert!(all.0 < limit, "{all:?} {own:?} {asked:?}");
     assert_eq!(s.outcomes.lost(), 0);
     // It did count: 50 turns of 51 replies, each with 100 tokens in and 10 out.
     let kept = s.kept();
