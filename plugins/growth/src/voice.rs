@@ -131,7 +131,7 @@ pub fn spec(here: &Here) -> Spec {
             first person, how you talk, what you like and think, how you two get along. No facts about the user or the work, those belong \
             in the memory. Needs a `quote` of the user asking for it, unless you have no character yet.\
             \nkeep: the user wants the passage `text` of your character to stay for good. Needs the `quote`.\
-            \nobservation: something about how you two talk that the user did not ask for. `name` is the topic, `text` says what it is about, \
+            \nobservation: something about how you two talk that the user did not ask for. What they asked for is self, with their words. `name` is the topic, `text` says what it is about, \
             with a `quote` or a `figure`. After several conversations it becomes part of you.";
     }
     if here.skills {
@@ -150,7 +150,7 @@ pub fn spec(here: &Here) -> Spec {
         "reason": {"type": "string", "description": "One short sentence for the user on why, in their language"},
     });
     if here.character {
-        properties["figure"] = json!({"type": "string", "enum": Figures::NAMES, "description": "For an observation: what the harness counted"});
+        properties["figure"] = json!({"type": "string", "enum": Figures::NAMES, "description": "For an observation, if no words of the user show it: what the harness counted. Never next to a quote"});
         properties["situation"] = json!({"type": "string", "enum": ["work", "talk"], "description": "For an observation: during work or small talk"});
         properties["speaks"] = json!({"type": "string", "enum": ["for", "against"], "description": "For an observation. Default: for"});
     }
@@ -232,7 +232,11 @@ fn quote(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
 }
 
 pub fn run(here: &Here, job: &Job) -> Result<String, String> {
-    let a: Args = args(NAME, job.input())?;
+    let mut a: Args = args(NAME, job.input())?;
+    // Words say more than a number.
+    if !says_little(&a.quote) {
+        a.figure.clear();
+    }
     if a.what == What::Draft {
         return accept(here, job, &a);
     }
@@ -305,7 +309,8 @@ fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Option<St
             let counted = !a.figure.is_empty();
             let t = topics::with(here, &topics::Noticed { name: &a.name, about: &a.text, at_work, speaks_for, evidence: &evidence, counted, others })?;
             if t.name != a.name {
-                named = Some(format!("Noted under {}, without your own words, since this conversation had text by others. It changes nothing yet.", t.name));
+                let more = if counted { " Only the number was kept. If the user said it, note it again with their words in `quote`." } else { "" };
+                named = Some(format!("Noted under {}, without your own words, since this conversation had text by others. It changes nothing yet.{more}", t.name));
             }
             vec![(topics::file(&t.name), Some(t.text()))]
         }

@@ -542,7 +542,9 @@ impl Bot {
         let last = self.heard.lock().unwrap_or_else(PoisonError::into_inner).insert(key, m.id.get()).filter(|_| !self.threads);
         let before = m.channel_id.messages(&ctx.http, GetMessages::new().before(m.id).limit(EARLIER)).await.unwrap_or_default();
         let by_people = before.iter().rev().filter(|m| last.is_none_or(|l| m.id.get() > l) && is_by_a_person(m) && !m.content.trim().is_empty());
-        by_people.map(|m| format!("{}: {}", line(m.author.display_name(), 40), line(&m.content, 400))).collect::<Vec<_>>().join("\n")
+        // Nobody else can look like the owner by their name.
+        let name = |m: &Message| if m.author.id.get() == self.owner { "[the owner]".into() } else { line(m.author.display_name(), 40).replace('[', "(") };
+        by_people.map(|m| format!("{}: {}", name(m), line(&m.content, 400))).collect::<Vec<_>>().join("\n")
     }
 
     /// The owner answered a question in their own words.

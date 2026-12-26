@@ -60,7 +60,7 @@ impl Job for Review {
     }
 
     fn limits(&self) -> Limits {
-        Limits { runs: 20, tokens: 300_000, for_a_run: 150_000 }
+        self.0.limits(Limits { runs: 20, tokens: 300_000, for_a_run: 150_000 })
     }
 
     fn local_model(&self) -> Option<LocalModel> {
@@ -91,7 +91,7 @@ impl Job for TidyUp {
     }
 
     fn limits(&self) -> Limits {
-        Limits { runs: 3, tokens: 100_000, for_a_run: 60_000 }
+        self.0.limits(Limits { runs: 3, tokens: 100_000, for_a_run: 60_000 })
     }
 
     fn local_model(&self) -> Option<LocalModel> {

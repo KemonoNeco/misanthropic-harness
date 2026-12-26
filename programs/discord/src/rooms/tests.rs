@@ -1162,6 +1162,21 @@ async fn a_real_model_goes_by_what_the_owner_allowed() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// Reviews the conversations in a copy of a bot's data, to see what it would learn from them. Changes that copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a model and a copy of the data of a bot"]
+async fn a_real_model_reviews_saved_conversations() {
+    use misan_harness::model::http::{Api, Http};
+    let given = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is missing"));
+    let (url, data, work, owner) = (given("MISAN_URL"), given("MISAN_COPY"), given("MISAN_WORK"), given("MISAN_OWNER").parse().unwrap());
+    let t = open_with(tempfile::tempdir().unwrap(), owner, |s| {
+        s.model = Arc::new(Http::new(Api::ChatCompletions, &url, "local").window(65_536));
+        s.choices = Choices { url: Some(url.clone()), model: Some("local".into()), ..Choices::default() };
+        (s.data, s.work) = (data.into(), Some(work.into()));
+    });
+    println!("stopped: {}", t.rooms.upkeep().await);
+}
+
 /// Loads for a moment, as a server does that just started.
 struct Loads(Mutex<u32>, Arc<Scripted>);
 
@@ -1206,6 +1221,16 @@ async fn it_has_the_tools_of_a_server() {
     let tools = lock(&t.model.last).1.clone();
     println!("{tools:?}");
     assert!(tools.iter().any(|n| n.starts_with("mcp__modtools__")));
+}
+
+#[test]
+fn reviews_get_what_a_tool_read_if_it_is_messages() {
+    for t in ["mcp__modtools__read_messages", "mcp__discord__get_channel_history", "mcp__x__searchMessages"] {
+        assert!(reads_messages(t), "{t}");
+    }
+    for t in ["mcp__modtools__purge_messages", "mcp__discord__send_message", "mcp__messages__list_roles", "WebFetch", "Bash"] {
+        assert!(!reads_messages(t), "{t}");
+    }
 }
 
 #[test]

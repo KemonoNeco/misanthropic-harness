@@ -179,3 +179,32 @@ pub fn skill(name: &str, about: &str, rest: Value) -> Value {
     input.as_object_mut().unwrap().extend(rest.as_object().unwrap().clone());
     call("SkillSave", input)
 }
+
+/// Mail from a service, as a connector brings it.
+struct Mail(misan_harness::tools::Spec, &'static str);
+
+impl misan_harness::tools::Tool for Mail {
+    fn spec(&self) -> &misan_harness::tools::Spec {
+        &self.0
+    }
+    fn plan(&self, _: &serde_json::Value, _: &std::path::Path) -> Result<misan_harness::tools::Plan, String> {
+        Ok(misan_harness::tools::Access::Outside.into())
+    }
+    fn run(&self, _: misan_harness::guard::Job) -> BoxFuture<'static, misan_harness::tools::Output> {
+        let text = self.1;
+        Box::pin(async move { misan_harness::tools::Output::ok(text) })
+    }
+}
+
+#[allow(dead_code)]
+pub struct WithMail(pub &'static str);
+
+impl misan_harness::plugin::Plugin for WithMail {
+    fn name(&self) -> &str {
+        "with-mail"
+    }
+    fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+        to.tool(Mail(misan_harness::tools::Spec::new("ReadMail", "Reads the mail.", json!({"type": "object", "properties": {}})), self.0));
+        Ok(())
+    }
+}

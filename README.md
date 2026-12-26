@@ -214,7 +214,7 @@ It remembers these options. `--help` shows the others.
   `/learned` lists the changes, and `/undo-learned NUMBER` takes one back without the agent.
 - **It asks once** about each task that is past its day.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
-  400,000 tokens a day. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
+  400,000 tokens a day, and without a limit a day for a model on this computer. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
 - **The service of a model that is not on this computer** sees a folder only once you cleared it, by `--clear` or by a yes when it is needed.
   `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This

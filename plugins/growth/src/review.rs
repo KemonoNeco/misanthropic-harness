@@ -41,6 +41,8 @@ pub struct Reviews {
     /// output of commands. Then what it changes about the agent and its skills is a draft, also with `passed`, and of the memories it can only
     /// change the profile, which rests on the user's own words.
     pub people: Vec<String>,
+    /// Whether what this tool returns are messages by other people too, such as one that reads a channel. Then the same holds for them.
+    pub reads_people: fn(&str) -> bool,
     /// The folder for the record, in which these runs get a folder of their own called `review`.
     pub record: Option<PathBuf>,
     /// Reviews until a tidy-up is due, and days, if there was a review meanwhile.
@@ -62,6 +64,7 @@ impl Default for Reviews {
             folders: None,
             others: false,
             people: vec![],
+            reads_people: |_| false,
             record: None,
             tidy_after: 20,
             tidy_days: 7,
@@ -317,8 +320,14 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
 
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
+    // Without the head of the file, which the memory writes.
+    let profile = profile.replace("\r\n", "\n");
+    let profile = profile.strip_prefix("---\n").and_then(|t| t.split_once("\n---\n")).map_or(profile.clone(), |(_, t)| t.to_string());
     let has_user = new.iter().any(|p| matches!(p.what, What::User(_)));
-    let by_people = |o: &&ByOthers| seconds(o.at) >= state.began && o.id <= newest && how.people.iter().any(|p| o.head.starts_with(p.as_str()));
+    let by_people = |o: &&ByOthers| seconds(o.at) >= state.began && o.id <= newest && match &o.tool {
+        Some(t) => (how.reads_people)(t),
+        None => how.people.iter().any(|p| o.head.starts_with(p.as_str())),
+    };
     let others: Vec<_> = talk.by_others().iter().filter(by_people).cloned().collect();
     let mode = Mode::Review { from, others: !others.is_empty(), drafts: !how.passed || !has_user || !others.is_empty(), talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
@@ -379,16 +388,27 @@ pub(crate) fn against(look: &Look, talk: &Talk, from: i64, profile: &str, others
     let old: Vec<_> = profile.lines().map(flat).collect();
     let text = look.input["text"].as_str().unwrap_or_default();
     let is_new = |l: &&str| !flat(l).is_empty() && !old.contains(&flat(l));
-    let rests = |l: &str| {
+    let quotes = |l: &str| -> Vec<String> {
         let l = l.replace(['“', '”', '„'], "\"");
-        let quotes: Vec<_> = l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect();
-        quotes.iter().any(|q| talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from))
+        l.split('"').skip(1).step_by(2).filter(|q| !signs::says_little(q)).map(String::from).collect()
     };
-    let bad = text.lines().filter(is_new).find(|l| !rests(l))?;
-    Some(format!(
-        "Each new line of the profile ends with the user's own words from this conversation in double quotes. This one has none that the \
-         user wrote: {bad:?}. Save what you only concluded as a plain note."
-    ))
+    // A line that was there can be put in other words, as long as it keeps what the user said.
+    let held = |t: &str, q: &str| format!(" {} ", flat(t)).contains(&format!(" {} ", flat(q)));
+    let rests = |l: &str| quotes(l).iter().any(|q| held(profile, q) || talk.user_said(q).is_some_and(|i| talk.parts()[i].id > from));
+    let bad: Vec<_> = text.lines().filter(is_new).filter(|l| !rests(l)).collect();
+    if !bad.is_empty() {
+        return Some(format!(
+            "Each new line of the profile ends with the user's own words from this conversation in double quotes. These have none that the \
+             user wrote:\n{}\nCopy the words exactly, or leave the line out. Keep the lines that were there. Save what you only concluded as a plain note.",
+            bad.join("\n")
+        ));
+    }
+    // One can be out of date. More at once is a profile that was written anew from this conversation alone.
+    // A shorter quote is as good, since the profile has little room.
+    let now: Vec<_> = text.lines().flat_map(quotes).collect();
+    let is_lost = |l: &&str| !quotes(l).is_empty() && !quotes(l).iter().any(|q| held(text, q)) && !now.iter().any(|q| held(l, q));
+    let lost: Vec<_> = profile.lines().filter(is_lost).collect();
+    (lost.len() > 1).then(|| format!("This would lose what the profile says already. Save it again with these lines too, which can be shorter and can have a shorter part of the same quote:\n{}", lost.join("\n")))
 }
 
 /// Notes a change that no model asked for.

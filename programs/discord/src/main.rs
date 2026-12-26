@@ -288,13 +288,11 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
             }
         } => Ok(()),
         () = async {
-            let mut stopped = false;
             loop {
-                // Someone who writes stops a review. In a lively server, it would else hardly ever get to one.
-                tokio::time::sleep(Duration::from_secs(if stopped { 60 } else { 5 * 60 })).await;
-                stopped = false;
+                // Someone who writes stops a review or holds it up. With longer waits, a lively server would hardly ever get to one.
+                tokio::time::sleep(Duration::from_secs(60)).await;
                 if !is_off.as_ref().is_some_and(|f| f.exists()) {
-                    stopped = upkeep.upkeep().await;
+                    upkeep.upkeep().await;
                 }
             }
         } => Ok(()),

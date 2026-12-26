@@ -11,6 +11,8 @@ use std::time::SystemTime;
 /// Bytes of the arguments of a call, and of an error.
 const INPUT: usize = 400;
 const ERROR: usize = 400;
+/// Of what a tool returned from others.
+const OUTPUT: usize = 10_000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum What {
@@ -36,7 +38,7 @@ pub struct Part {
     pub what: What,
 }
 
-/// A notice with text by others, such as a message by someone who is not the user, or the output of a command.
+/// Text by others: a notice, such as a message by someone who is not the user, or what a tool returned from the web or a connector.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ByOthers {
     /// The number of the message in the store, as in a [`Part`].
@@ -44,6 +46,9 @@ pub struct ByOthers {
     pub at: SystemTime,
     /// What the harness or a plugin says about it. This is not by others.
     pub head: String,
+    /// The tool that returned it. None for a notice.
+    pub tool: Option<String>,
+    /// Of what a tool returned, the beginning.
     pub text: String,
 }
 
@@ -67,7 +72,7 @@ impl Talk {
         &self.parts
     }
 
-    /// The notices with text by others. They stand apart, so that nobody takes them for a part of what the user and the agent said.
+    /// The text by others. It stands apart, so that nobody takes it for a part of what the user and the agent said.
     pub fn by_others(&self) -> &[ByOthers] {
         &self.by_others
     }
@@ -94,7 +99,7 @@ impl Talk {
                 if let Some((_, theirs)) = of_notice(t) {
                     self.others = true;
                     let head = t[..t.len() - theirs.len()].lines().next().unwrap_or_default().into();
-                    self.by_others.push(ByOthers { id, at, head, text: theirs.trim().into() });
+                    self.by_others.push(ByOthers { id, at, head, tool: None, text: theirs.trim().into() });
                 }
             }
             Message::Assistant(r) => {
@@ -114,6 +119,9 @@ impl Talk {
                     let Some(Part { what: What::Call { tool, done, error, by_others, .. }, .. }) = part else { continue };
                     (*done, *by_others) = (true, of_result(Some(tool), &r.text).is_some());
                     *error = r.error.then(|| if *by_others { String::new() } else { shorten(&r.text, ERROR) });
+                    if *by_others && !r.error {
+                        self.by_others.push(ByOthers { id, at, head: String::new(), tool: Some(tool.clone()), text: shorten(&r.text, OUTPUT) });
+                    }
                 }
             }
         }

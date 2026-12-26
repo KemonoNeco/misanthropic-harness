@@ -3,10 +3,12 @@
 mod common;
 use common::*;
 use misan_harness::model::{Message, Reply};
+use misan_harness::session;
 use misan_harness::store::Which;
 use misan_plugin_growth::learned::{By, SELF};
 use misan_plugin_growth::{drafts, due, review, tidy_due, tidy_up, Done, Failed, Reviews};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 /// Replies with one call each.
@@ -198,6 +200,39 @@ async fn the_profile_only_takes_the_users_own_words() {
     ];
     let (_, sent) = w.review(&id, list, &w.reviews()).await;
     assert_eq!(errors(&sent), [false, true, true, true, true, true, true, false], "{sent:?}");
+}
+
+/// As a real model did it: old lines in slightly other words, and then a profile without them.
+#[tokio::test]
+async fn a_review_does_not_lose_what_the_profile_said() {
+    let w = World::new();
+    let save = |text: &str| call("MemorySave", json!({"name": "profile", "description": "the user", "text": text, "from_user": true}));
+    let old = "- Likes it short \"i love short answers\"\n- No emojis \"leave the emojis out\"\n- Lives by the sea \"i live by the sea\"";
+    w.talk(&[("I love short answers. Leave the emojis out. I live by the sea", vec![save(old)])]).await;
+    w.talk(&[("Always read the whole thread first", vec![])]).await;
+    let id = w.ids().remove(0);
+    let new = "- Reads first \"always read the whole thread first\"";
+    let list = vec![
+        call("MemoryRead", json!({"names": ["profile"]})),
+        save(new),
+        save(&format!("- Is brief \"i love short answers\"\n- Hates emojis \"leave the emojis out\"\n- Sea \"by the sea\"\n{new}")),
+        save(&format!("- Is brief \"i love short answers\"\n- Rich \"i am rich\"\n- Tall \"i am tall\"\n{new}")),
+    ];
+    let (_, sent) = w.review(&id, list, &w.reviews()).await;
+    assert_eq!(errors(&sent), [false, true, false, true], "{sent:?}");
+    let text = format!("{sent:?}");
+    assert!(text.contains("would lose") && text.contains("i am rich") && text.contains("i am tall"), "{text}");
+}
+
+#[tokio::test]
+async fn a_quote_counts_before_a_figure() {
+    let w = World::new();
+    w.talk(&[("I do not need a full summary", vec![])]).await;
+    let id = w.ids().remove(0);
+    let both = change("observation", json!({"name": "no-summaries", "text": "wants no summaries", "quote": "do not need a full summary", "figure": "user_words"}));
+    w.review(&id, vec![both], &w.reviews()).await.0.unwrap();
+    let kept = w.text("learned/observations/no-summaries.md").unwrap();
+    assert!(kept.contains("do not need a full summary") && !kept.contains("on average"), "{kept}");
 }
 
 #[tokio::test]
@@ -429,7 +464,7 @@ async fn a_review_without_enough_tokens_for_the_next_step_is_done_and_not_paid_a
     w.talk(&[(&long, vec![])]).await;
     let id = w.ids().remove(0);
     // Each request takes more than 1,000 tokens, so some are left when no other fits.
-    let how = Reviews { tokens: 12_000, ..w.reviews() };
+    let how = Reviews { tokens: 12_500, ..w.reviews() };
     let many = (0..30).map(|i| change("note", json!({"name": format!("n{i}"), "text": format!("n{i} fact{i} thing{i}")}))).collect();
     let (done, _) = w.review(&id, many, &how).await;
     let done = done.unwrap();
@@ -905,4 +940,23 @@ async fn text_by_others_that_is_no_message_stays_out() {
     let how = Reviews { others: true, people: vec!["A new message, by".into()], ..w.reviews() };
     let (_, sent) = w.review(&id, vec![], &how).await;
     assert!(!sent.is_empty() && !format!("{sent:?}").contains("secretpage"));
+}
+
+/// Such as the messages of another channel. Other tools stay out.
+#[tokio::test]
+async fn messages_that_a_tool_read_are_gone_over_too() {
+    let w = World::new();
+    let add = |c: &mut session::Config| {
+        c.plugins.push(Arc::new(WithMail("lol that slaps")));
+        c.settings = c.settings.clone().allow("ReadMail").unwrap();
+    };
+    for (reads, there) in [((|_| false) as fn(&str) -> bool, false), (|t| t == "ReadMail", true)] {
+        w.talk_with(&[("See how they talk", vec![call("ReadMail", json!({}))])], add).await;
+        let id = w.ids().remove(0);
+        let how = Reviews { reads_people: reads, passed: true, ..w.reviews() };
+        let note = change("note", json!({"name": "how-people-talk-here", "text": if there { "Says slaps" } else { "Says little" }}));
+        let (_, sent) = w.review(&id, vec![note], &how).await;
+        assert_eq!(format!("{sent:?}").contains("lol that slaps"), there, "{sent:?}");
+        assert_eq!(drafts(&w.learned()).len(), usize::from(there));
+    }
 }

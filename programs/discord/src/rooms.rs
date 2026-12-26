@@ -252,6 +252,12 @@ impl Known {
 
 type Knows = Arc<Mutex<Known>>;
 
+/// Whether a tool of an MCP server reads messages, by its name, such as `mcp__discord__read_messages`.
+fn reads_messages(tool: &str) -> bool {
+    let name = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(_, n)| n.to_lowercase()).unwrap_or_default();
+    ["message", "history", "chat"].iter().any(|w| name.contains(w)) && ["read", "get", "list", "search", "fetch", "history"].iter().any(|w| name.contains(w))
+}
+
 /// Keeps the calls for the judge.
 struct Calls(Knows);
 
@@ -551,7 +557,7 @@ impl Rooms {
                 let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone() });
                 // Each owner has their own, so that nobody gets to know what another one said.
                 let home = setup.data.join(format!("assistant-{}", setup.owner));
-                let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, people: vec![NEW.into(), EARLIER.into()], ..Reviews::default() })?;
+                let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, people: vec![NEW.into(), EARLIER.into()], reads_people: reads_messages, ..Reviews::default() })?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
             }
@@ -901,7 +907,7 @@ impl Rooms {
             scene.turn(said.message, said.extras, media)
         };
         if !said.earlier.is_empty() {
-            others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about."), &said.earlier);
+            others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about. Your owner's lines begin with [the owner], and nobody else's do."), &said.earlier);
         }
         progress.begin(said.show);
         self.desk.turn(thread);

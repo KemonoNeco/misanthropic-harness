@@ -28,7 +28,7 @@ use misan_plugin_handover::Handover;
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
-use misan_plugin_upkeep::{LocalModel, Now, ThisComputer, Upkeep};
+use misan_plugin_upkeep::{Limits, LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -618,6 +618,12 @@ impl Parts {
             used: Arc::default(),
             ..self.reviews.clone()
         }
+    }
+
+    /// A model on this computer costs nothing, and its jobs stop when the user writes. So a day has no limits for it, and only a single run
+    /// has, which could else go on for ever.
+    fn limits(&self, limits: Limits) -> Limits {
+        if self.choices.is_local() { Limits { runs: u32::MAX, tokens: u64::MAX, ..limits } } else { limits }
     }
 
     fn local_model(&self) -> Option<LocalModel> {
