@@ -36,7 +36,8 @@ project.
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
 | `asks` | A check of every call that can have the user asked first, whatever they allowed. `Look::leaves` says whether something may go to another computer |
-| `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant` |
+| `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant`. `settings().keys_below` looks for files with keys further down |
+| `settings().allow_now(rule)` | A rule that allows calls from now on, until the session ends. Only for one that the user agreed to in person, never for what an agent or a text says. What always asks still does |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
@@ -52,6 +53,9 @@ project.
 | `memory_kind` | A kind of memory with fields, and how it stands in the list at the start |
 | `events()` | A way to tell the program something, without the model's help |
 | `agent_folder()`, `session()`, `utc_offset()` | The folder of the agent, the id of the session, and the user's time zone |
+
+A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and
+`Question::heard_others` whether text by others was there before, which the call may come from. See [again.rs](../plugins/example/src/again.rs).
 
 A tool can also call other tools while it runs, with `Job::caller`.
 
