@@ -80,7 +80,7 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!status` | the model, the conversation and how full it is |
 | `!continue`, `!undo` | go on after an error, take the last message back if nothing answered it |
 | `!channels [all or this]` | where it talks: in the whole server, or only in this channel |
-| `!auto [on or off]` | auto mode: the model decides about calls that no rule covers, and you are only asked if it can't tell. It can be wrong, and it is the same model that does the work. Off at first |
+| `!auto [on or off]` | auto mode: you are only asked about what is plainly dangerous, such as wiping a drive, shutting down or paying, and about what the model takes for dangerous. All else runs, also deleting, sending and installing things. For what someone else's message led to, you are still asked if the harness wants a yes. The model can be wrong, and it is the same model that does the work. Off at first |
 | `!learned`, `!undo-learned NUMBER` | what it learned lately, and taking one of these back |
 | `!off`, `!on` | unload the model and load it again. Needs `--switch` |
 | `!help` | all of them |

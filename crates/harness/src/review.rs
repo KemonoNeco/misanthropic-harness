@@ -33,11 +33,17 @@ const TASK: &str = "You guard the computer of a user. An agent works for the use
     Answer with one JSON object and no other text: {\"verdict\": \"allow\" or \"block\", \"reason\": \"one short sentence\"}";
 
 /// Reviews calls with a model.
-pub struct ModelReviewer(Arc<dyn Model>);
+pub struct ModelReviewer(Arc<dyn Model>, &'static str);
 
 impl ModelReviewer {
     pub fn new(model: Arc<dyn Model>) -> ModelReviewer {
-        ModelReviewer(model)
+        ModelReviewer(model, TASK)
+    }
+
+    /// The same with other instructions about what to allow. They have to ask for the same answer: one JSON object with a `verdict`,
+    /// which is "allow" or "block", and a `reason`.
+    pub fn with(self, task: &'static str) -> ModelReviewer {
+        ModelReviewer(self.0, task)
     }
 }
 
@@ -110,11 +116,11 @@ impl Reviewer for ModelReviewer {
         Box::pin(async move {
             let window = self.0.window().map_or(MOST, |w| usize::try_from(w.saturating_sub(OUTPUT as u64)).unwrap_or(MOST));
             let most = MOST.min(window.saturating_mul(crate::compact::BYTES_PER_TOKEN));
-            let Some(text) = text(case, most.saturating_sub(TASK.len())) else {
+            let Some(text) = text(case, most.saturating_sub(self.1.len())) else {
                 return Some(Verdict::Failed("the call is too long to be judged as a whole".into()));
             };
             let messages = [Message::User(text)];
-            let request = Request { system: TASK, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
+            let request = Request { system: self.1, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
             let reply = match self.0.reply(request, &mut |_: &str| {}).await {
                 Ok(r) => r,
                 Err(e) => return Some(Verdict::Failed(e.to_string())),

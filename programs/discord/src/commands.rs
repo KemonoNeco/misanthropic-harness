@@ -26,7 +26,7 @@ pub const ALL: &[Command] = &[
     command("status", "", "the model, the conversation and how full it is", false),
     command("continue", "", "go on after an error or a limit", true),
     command("undo", "", "take the last message back, if nothing answered it yet", true),
-    command("auto", "[on or off]", "let the model decide about calls instead of asking you", false),
+    command("auto", "[on or off]", "only ask you about dangerous calls", false),
     command("learned", "", "what I learned lately from our conversations", false),
     command("undo-learned", "number", "take back something that I learned", false),
     command("channels", "[all or this]", "where I talk: in the whole server, or only in this channel", false),
