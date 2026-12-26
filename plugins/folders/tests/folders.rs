@@ -103,7 +103,7 @@ async fn keys_further_down_count_too_and_what_was_not_looked_at_is_told() {
     let (first, folders) = kit();
     let run = first.run([ask(&work), ask(&work.join("clean"))], [Answer::Yes]).await;
     assert!(run.asked.len() == 1 && run.results[0].error && run.results[0].text.contains("a/b/c/.env"), "{:?}", run.results);
-    let not_all = "Not all that is in it could be looked at";
+    let not_all = "not all could be looked at";
     assert!(!run.results[1].error && !run.asked[0].says.as_ref().unwrap().contains(not_all));
     // Too much to look at, so the user decides, and knows that.
     let few = folders.looks_at(2);
@@ -111,6 +111,14 @@ async fn keys_further_down_count_too_and_what_was_not_looked_at_is_told() {
     let run = kit.run([ask(&work), write(work.join("new.txt"))], [Answer::Yes]).await;
     assert!(tools(&run) == [TOOL] && run.asked[0].says.as_ref().unwrap().contains(not_all), "{:?}", run.results);
     assert!(work.join("new.txt").exists());
+    // The same for a folder that the user gave for good.
+    let gives = |looks_at: usize| {
+        let folders = Folders::new(vec![work.clone()]).looks_at(looks_at);
+        Kit::new(move || Arc::new(folders.clone()))
+    };
+    let run = gives(100).run([write(work.join("a.txt"))], []).await;
+    assert!(tools(&run) == ["Write"] && run.notes.iter().any(|n| n.contains("a/b/c/.env")), "{:?}", run.notes);
+    assert!(gives(2).run([write(work.join("b.txt"))], []).await.asked.is_empty());
 }
 
 /// Puts a file with keys into the folder while the user is asked.

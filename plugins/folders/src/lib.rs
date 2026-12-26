@@ -78,8 +78,14 @@ impl Plugin for Folders {
         let settings = to.settings().clone();
         for folder in self.kept.lock().unwrap_or_else(PoisonError::into_inner).iter() {
             // It may be gone, or on a drive that is not there today.
-            match settings.may_grant(folder) {
-                Ok(f) => settings.folders().add(f),
+            let looked = settings.may_grant(folder).and_then(|f| Ok((no_keys(&settings, &f, self.looks_at)?, f)));
+            match looked {
+                Ok((all, f)) => {
+                    if !all {
+                        to.events().tell(&format!("In {}, {NOT_ALL}.", display(&f)), json!({}));
+                    }
+                    settings.folders().add(f)
+                }
                 Err(why) => to.notices().send(format!("You can't work in {} this time, though the user granted it. {why}", display(folder))),
             }
         }
@@ -121,15 +127,22 @@ fn spec() -> Spec {
     Spec::new(NAME, text, schema)
 }
 
+const NOT_ALL: &str = "not all could be looked at, since there is too much or some of it can't be read, so there may be files with keys or passwords in it";
+
+/// Whether all of a folder was looked at. An error if it holds files with keys.
+fn no_keys(settings: &Settings, folder: &Path, looks_at: usize) -> Result<bool, String> {
+    match settings.keys_below(folder, looks_at) {
+        Below::Nothing => Ok(true),
+        Below::NotAll => Ok(false),
+        Below::Keys(file) => Err(format!("{} holds keys or passwords, in {}. Ask for the folder in it that you need.", display(folder), display(&file))),
+    }
+}
+
 /// The folder that a request is about, and what the user is asked.
 fn question(settings: &Settings, looks_at: usize, a: &Args) -> Result<(PathBuf, String), String> {
     let folder = settings.may_grant(Path::new(&a.folder))?;
     let shown = display(&folder);
-    let left = match settings.keys_below(&folder, looks_at) {
-        Below::Nothing => "",
-        Below::Keys(file) => return Err(format!("{shown} holds keys or passwords, in {}. Ask for the folder in it that you need.", display(&file))),
-        Below::NotAll => " Not all that is in it could be looked at, since there is too much or some of it can't be read, so there may be files with keys or passwords in it.",
-    };
+    let left = if no_keys(settings, &folder, looks_at)? { String::new() } else { format!(" In it, {NOT_ALL}.") };
     let text = format!(
         "Let the agent change files in {shown} and all folders in it, without asking each time, until this conversation ends?{left} It says why: {}",
         a.why.trim()
