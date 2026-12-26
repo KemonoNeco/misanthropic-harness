@@ -1,0 +1,53 @@
+crates/harness/src/guard.rs
+  s_40491804d8e47a::t_c4c0b6ac007fcb 667,670
+crates/harness/src/reads.rs
+  s_097e6c62d40087::t_9ce2f26f584ed7 6-18,23-43,47,49,51-53,61,63-64,70-75,77-78,80-172,189,194-195,207,210,216,224,231-232,234-240,242,255,259-266,279,285,288-289,312-334,338,342-351,353-362,368-375,391-392,394-413,416-424,426-428,430-469,473-484,486-511,515,517-521,523-526,528-605,607-616,618-621,623-629,631-714,716-733,736-737,740,743-839,842-844,849,853,864-869,879-884,891-894,898-920,924,926,928,931-932,940,949-954,956-957,960-963,967-969,971,978,981-984,988-1062,1068-1078,1084-1087,1095-1108
+crates/harness/src/settings.rs
+  s_097e6c62d40087::t_2045f6524b589a 5,357,359,362-366,369-371,373-376,379,381,386
+crates/harness/src/tools/mod.rs
+  s_40491804d8e47a::t_c8acf402383bcf 88-90,147
+plugins/example/src/lib.rs
+  s_40491804d8e47a::t_c406127e32081a 74-75
+plugins/folders/src/lib.rs
+  s_40491804d8e47a::t_4ff51bdd191410 135
+plugins/growth/src/drafts.rs
+  s_40491804d8e47a::t_17b1085426a61d 51-62
+plugins/growth/src/voice.rs
+  s_40491804d8e47a::t_de0a16a6dd527f 473-476
+plugins/growth/tests/review.rs
+  s_40491804d8e47a::t_7f12e07906e22f 560-561
+plugins/undo/src/lib.rs
+  s_40491804d8e47a::t_c80cddcbfbba8b 185-188,203,220,227
+plugins/undo/tests/undo.rs
+  s_40491804d8e47a::t_a86d25736a4f88 136
+programs/assistant/src/main.rs
+  s_40491804d8e47a::t_8bc769cb5e489f 152-153,159,203-209,213-215,263-269,373-376,521-538
+programs/assistant/src/train.rs
+  s_40491804d8e47a::t_7538bb583e2be0 499-502,531-533,535,537-538,976-979,988
+spec/COVERAGE.md
+  s_097e6c62d40087::t_d4c7697a9922d8 450,481
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "92f4e3cfcd2cdef51b6c668e7dd7bff634d8858c",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    },
+    "s_40491804d8e47a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "cc891c67-d76c-4907-953e-0b708313fad8",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
