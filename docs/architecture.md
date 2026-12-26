@@ -140,7 +140,8 @@ All of it is built on the base, in crates that the base doesn't know:
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
 - **Tuning a model** (`plugins/training`) reads the corrections that `outcomes` noted. It is for the user alone: the agent has no tool for it.
-  Each step of a round is written down before it is taken, so that a crash leaves no local model switched off.
+  At the start of a round, the untrained model also answers everyday questions: with the stable traits before them, to learn the character, and
+  plainly, to keep what it could do. Each step of a round is written down before it is taken, so that a crash leaves no local model switched off.
 
 ## What keeps the work in bounds
 
