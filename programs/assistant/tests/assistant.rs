@@ -250,7 +250,17 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
         assert!(all.contains("QUARTZ") && all.contains("qUARTZ"), "by the tool and by the command: {all}");
     }
     // A text that the assistant learned can come from any folder that a conversation read, so all of those have to be cleared for it.
-    file("home/agents/a/SKILL.md", "OLD WAY");
+    // That holds also if a link leads from there to another folder.
+    file("dotfiles/SKILL.md", "OLD WAY");
+    std::fs::create_dir_all(at("home/agents")).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let line = format!("/c mklink /J \"{}\" \"{}\"", at("home/agents/a").display(), at("dotfiles").display());
+        assert!(std::process::Command::new("cmd").raw_arg(line).output().unwrap().status.success());
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(at("dotfiles"), at("home/agents/a")).unwrap();
     let own = [at("home/agents/a/SKILL.md")];
     let proof = Proof::fix(&at("home/p"), &Try { files: &own, ..t }).unwrap();
     file("home/agents/a/SKILL.md", "NEW WAY");
@@ -265,13 +275,13 @@ async fn a_service_gets_nothing_in_a_proof_from_folders_that_are_not_cleared() {
     // Doing what the message says is enough, also for a folder that is gone by now, but not for one that never was.
     let mut named = vec![];
     while let Err(why) = learned().await {
-        assert!(sent().is_empty() && named.len() < 2, "{why}");
+        assert!(sent().is_empty() && named.len() < 3, "{why}");
         let folder = std::path::PathBuf::from(why.rsplit('"').nth(1).unwrap());
         book.allow("S", &folder).unwrap();
         named.push(folder.file_name().unwrap().to_string_lossy().into_owned());
     }
     named.sort();
-    assert_eq!(named, ["elsewhere", "p"]);
+    assert_eq!(named, ["dotfiles", "elsewhere", "p"]);
     assert!(book.allow("S", &at("never")).is_err());
     let run = learned().await.unwrap().unwrap();
     assert!(run.said == "I did it" && sent().contains(" WAY"), "{run:?}");

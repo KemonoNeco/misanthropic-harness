@@ -89,10 +89,10 @@ impl Limits {
     fn new(all: &Clearance, service: &str, proof: &Path) -> Result<Limits, String> {
         let said = |e: std::io::Error| e.to_string();
         let real = |f: &Path| f.canonicalize().unwrap_or_else(|_| f.into());
-        let mut needed: BTreeSet<_> = Proof::open(proof).map_err(said)?.sources().iter().map(|f| real(f)).collect();
-        let before = needed.len();
-        needed.retain(|f| !all.is_own(f));
-        if needed.len() < before {
+        let sources = Proof::open(proof).map_err(said)?.sources();
+        let mut needed: BTreeSet<_> = sources.iter().map(|f| real(f)).filter(|f| !all.is_own(f)).collect();
+        // What the assistant learned may lie elsewhere, with a link to it.
+        if sources.iter().any(|f| all.is_own(f) || all.is_own(&real(f))) {
             needed.extend(all.read().map_err(said)?);
         }
         // Also if the assistant keeps it, since the runs are in there.

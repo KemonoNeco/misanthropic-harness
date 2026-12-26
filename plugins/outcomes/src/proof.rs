@@ -341,10 +341,10 @@ impl Proof {
         self.fixed.files.iter().map(|f| bytes(f)).collect()
     }
 
-    /// The folders outside of the proof that the tested agent gets something from: that of the tasks, and those where the files really
-    /// are, also if a link leads there.
+    /// The folders outside of the proof that the tested agent gets something from: that of the tasks, and those of the files, both as
+    /// they were named and where they really are if a link leads there.
     pub fn sources(&self) -> Vec<PathBuf> {
-        let files = self.fixed.files.iter().map(|f| real(f)).filter_map(|f| f.parent().map(PathBuf::from));
+        let files = self.fixed.files.iter().flat_map(|f| [f.clone(), real(f)]).filter_map(|f| f.parent().map(PathBuf::from));
         files.chain([self.fixed.tasks.clone()]).collect()
     }
 
