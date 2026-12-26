@@ -1,0 +1,29 @@
+.claude/skills/evaluate-models/SKILL.md
+  s_097e6c62d40087::t_1c10a6d10f144d 61-62
+plugins/clearance/src/book.rs
+  s_097e6c62d40087::t_4a1e56def52e8a 47-48,71-72,74-77,121-122
+plugins/outcomes/src/proof.rs
+  s_097e6c62d40087::t_14c992c5fc9c2f 339-344
+programs/assistant/src/trial.rs
+  s_097e6c62d40087::t_c12c0a5a872d41 13,45-46,91-99
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_98856d53359a9f 180-184,194,218,221,224,227,229,232-237,241,247-260,262-265,267-272
+spec/COVERAGE.md
+  s_097e6c62d40087::t_e1bb417f192404 492
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "46b990b311bd7075ad0be54868534894afe27482",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
