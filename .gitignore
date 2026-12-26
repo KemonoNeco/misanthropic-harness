@@ -1,1 +1,3 @@
 target/
+__pycache__/
+eval/auto-mode/logs/

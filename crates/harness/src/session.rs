@@ -188,6 +188,9 @@ impl Model for Helper {
     fn name(&self) -> &str {
         self.name
     }
+    fn behind(&self) -> String {
+        self.model().behind()
+    }
     fn window(&self) -> Option<u64> {
         self.model().window()
     }

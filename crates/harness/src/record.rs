@@ -41,6 +41,45 @@ pub enum Entry {
     ModelError { model: String, error: String, took_ms: f64 },
     Tool { name: String, input: Value, output: String, error: bool, took_ms: f64 },
     Refusal { name: String, input: Value, why: String, message: String },
+    /// What the reviewer or the user decided about a call. What fixed rules decide is not here.
+    Decision {
+        by: By,
+        decided: Decided,
+        name: String,
+        input: Value,
+        /// The same for each try of the same call, so that a later decision can be found.
+        call: String,
+        /// Why the user was asked. Nothing for a reviewer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked: Option<String>,
+        /// The reason that was given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        said: Option<String>,
+        /// The model that reviewed, if the reviewer names one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        took_ms: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum By {
+    Reviewer,
+    User,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Decided {
+    Allowed,
+    Blocked,
+    /// The reviewer answered, but not with a clear verdict.
+    Unclear,
+    /// The reviewer could not answer.
+    Failed,
+    /// No user was there.
+    Nobody,
 }
 
 impl Entry {
@@ -79,6 +118,10 @@ impl Entry {
             }
             Entry::Refusal { name, input, why, message } => {
                 [name, why, message].into_iter().for_each(text);
+                hide_in(input, hide);
+            }
+            Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, took_ms: _ } => {
+                [Some(name), asked.as_mut(), said.as_mut(), model.as_mut()].into_iter().flatten().for_each(text);
                 hide_in(input, hide);
             }
         }
@@ -272,6 +315,8 @@ pub struct Summary {
     pub tools: BTreeMap<String, ToolSummary>,
     /// Tool calls that the harness did not run, by reason.
     pub refusals: BTreeMap<String, usize>,
+    /// What the reviewer decided, and how often.
+    pub reviews: BTreeMap<Decided, usize>,
     /// Lines that could not be read, such as one cut short by a power failure.
     pub unreadable: usize,
 }
@@ -316,6 +361,8 @@ impl Summary {
                         tools.entry(name).or_default().push(took_ms);
                     }
                     Entry::Refusal { why, .. } => *s.refusals.entry(why).or_default() += 1,
+                    Entry::Decision { by: By::Reviewer, decided, .. } => *s.reviews.entry(decided).or_default() += 1,
+                    Entry::Decision { by: By::User, .. } => {}
                 }
             }
         }

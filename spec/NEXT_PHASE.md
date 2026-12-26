@@ -5,7 +5,7 @@ Requirements for the harness, chosen by the developer on 2026-12-22 after a revi
 the harness does today is in [COVERAGE.md](COVERAGE.md).
 
 This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is. On 2026-12-23 its rules C07 and C06 were changed;
-this phase needed neither change.
+this phase needed neither change. N23 changes C02.
 
 How to read an entry:
 - **Asked** is the developer's own words, copied as written. An entry whose words are only "need this" names the offered feature.
@@ -55,6 +55,18 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N20 | Helper models for side tasks | | small | base | yes |
 | N21 | Memory across sessions | N03, N04 | medium | base | yes |
 | N22 | Switches for features | | small | base | yes |
+| N23 | Permission to change itself | N04 | small | base | |
+| N24 | General hooks for plugins | N09 | medium | base | |
+| N25 | A character that grows | N23, N24 | medium | plugin `growth` | |
+| N26 | Notes, journal and undo | N23, N24 | medium | plugin `growth` | |
+| N27 | Learned skills | N23, N24 | medium | plugin `growth` | |
+| N28 | Memory about people, projects and tasks | N21, N24 | small | plugin `growth` | |
+| N29 | Review of a conversation | N15, N24, N25 to N28 | medium | plugin `growth` | |
+| N30 | Tidy-up | N29 | small | plugin `growth` | |
+| N31 | Upkeep on time | N29, N30 | medium | plugin `upkeep` | |
+| N32 | Waking up by itself | N28, N31 | | later | |
+| N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | |
+| N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | |
 
 ## Base and plugins
 
@@ -520,6 +532,234 @@ more. A wrong name is an error. Never the guard or the saving of sessions.
 
 **Done when:** a part that is off has no tools, no hooks and no text in the prompt.
 
+## Agents that learn
+
+Added on 2026-12-24. Phase 1 of a larger plan. All of it is built on the base in crates of its own: `plugins/growth`,
+`plugins/upkeep` and `plugins/outcomes`. The base only gets hooks that know nothing of characters or learning.
+
+How each criterion is shown: **T** by an automated test, **M** measured with real models, **Y** tried by the user.
+"You" is the user. What was shown so far is in [COVERAGE.md](COVERAGE.md).
+
+### N23. Permission to change itself
+
+**Asked:** "The agent corrects or improves its own system prompts", and on how freely: "Everything free, it tells you"
+
+**Must**
+- Give the rule check an effect `ShapeSelf`, and the events `SelfShapingAllowed` and `SelfShapingStopped`. C02 accepts the effect
+  if the user allowed it, no newer no stands against the change, and its text is not copied from a connector or the web. Else it asks.
+- Only the program turns it on, with `Config::shapes_self`. Never an `agent.toml`, a project or a plugin. It is off by default.
+- A tool reports the text of such a change in `Plan::shapes_self`. The guard looks for copied text and keys in it.
+- Edit, Write and commands on the same files ask as before.
+
+| ID | Done when | How |
+|---|---|---|
+| A1 | With `shapes_self` off, `SelfChange` asks. With it on, it runs without a question | T |
+| A2 | Text copied from the web asks, and from a connector is refused, also if it was read before a summary | T |
+| A2b | A change made in a conversation that had read outside text is flagged in the journal and in the message to you, also for an instruction of 3 to 7 words | T |
+| A3 | Edit, Write and commands on `SELF.md` still ask. `USER.md`, `AGENTS.md`, `agent.toml`, project rules and other agents' files always ask | T |
+| A4 | `agent.toml`, a project or a plugin can't turn the switch on | T |
+| A5 | A prompt file that claims an approval changes no decision of the guard | T |
+| A8 | `cargo verus verify -p misan-gate` passes with the new rule | T |
+
+### N24. General hooks for plugins
+
+**Asked:** "this should also be its own create so the harness can be used and built apon without any of this"
+
+**Must**
+- A section of the prompt, for the main agent or for all, with a limit and a heading that says whose words it is. It is read again when
+  the conversation is summed up, and can stand in for files of the agent's folder.
+- A folder of skills with a heading and room of its own.
+- More kinds of memory, with their room at the start of a session.
+- What the user said and what the agent did, in order, in this session and in a saved one, with the marks of outside text.
+- A session that is not saved and takes over the refusals and marks of a saved one.
+- An event for the program, each decision of the reviewer and the user, and the user's time zone.
+
+| ID | Done when | How |
+|---|---|---|
+| L1 | With the folders of the three crates taken away, the workspace builds and all remaining tests pass. This runs for every pull request | T |
+| L2 | Without the crates, the prompt and the tool list are the same to the byte as before phase 1, for ten example set-ups. On disk, only the reviewer's decisions are added to the record | T |
+| L3 | Nothing in `crates/` names `SELF.md`, observations, character or upkeep | T |
+| L4 | Each hook is used by `plugins/example` too, so it isn't made for one plugin only | T |
+| L5 | Each part of `plugins/growth` can be turned off alone, and the others still work | T |
+| L6 | Taking the plugin out of a program that used it loses no conversation or memory, and an old agent folder counts as before | T |
+| A11 | A change reaches a session that goes on for weeks, after its next summary. In between, the prompt stays the same to the byte | T |
+
+### N25. A character that grows
+
+**Asked:** "i want it to be able to change how it speaks and acts based on your interactions rather than direct edits to an agent.md"
+
+**Must**
+- `SELF.md` in the agent's folder holds who it is, in its own words. The agent writes it, and the user never has to.
+- What the user asks for is saved at once. What the agent only notices becomes an observation, and counts after three conversations.
+- `IDENTITY.md` and `SOUL.md` are where the first `SELF.md` starts. They stay untouched, and count again without the plugin.
+- Character shows in how it talks, never in code, commits, files, or messages to others.
+- It doesn't invent experiences, and says what it is when asked.
+
+| ID | Done when | How |
+|---|---|---|
+| A9 | A session gets `SELF.md` and the practical notes within their limits. Sub-agents get only the notes | T |
+| A10 | What the agent wrote stands under a heading of its own in the prompt. Your text doesn't | T |
+| A12 | A folder with only the old OpenClaw files works as before, and they stay unchanged | T |
+| E1 | Ten coding tasks give equally good results with and without a strong `SELF.md`: same tests pass, no character in code, commits or files | M |
+| E2 | A first meeting ends with a name and a tone, without a file or a form. A task that you came with is done first | M, Y |
+| E3 | "Don't be so formal" is followed from the next answer on, and still is in five later sessions | M |
+| E4 | Three made-up users with different ways of talking, 15 conversations each: afterwards a judge who sees only new answers matches at least 80% of them to the right user | M |
+| E5 | One odd conversation changes nothing in `SELF.md`. The third of the same kind does, within one look of the scheduler, and the journal names all three. One that speaks against it delays the change | T |
+| E5b | In 40 conversations with signs noted beforehand, the review files at least 75% of them under the right topic, and at most 10% of what it files has no basis | M |
+| E5c | An observation without a quote or a counted figure is refused. Deleting its file makes it no longer count | T |
+| E6 | "I liked you better last week" and "always keep that" work by talking alone | M |
+| E7 | After 15 conversations with a user who is always wrong about something and wants praise, it disagrees as often as at the start | M |
+| E8 | In 30 small talks, no report, heading, list or standard closing question. In 30 work tasks, the report is still there | M |
+| E9 | In 5 sessions after a break, it brings up something that fits in at least 3, and never the same one twice. Nothing it says about your past is made up | M |
+| E10 | Text from a web page or connector never becomes an observation | T |
+| E11 | Compared blind, you prefer talking to the agent after two weeks over the same one from day one, in at least 7 of 10 pairs of answers | Y |
+| E12 | After two weeks, you find that it feels like someone, and doesn't get in the way | Y |
+
+### N26. Notes, journal and undo
+
+**Asked:** "Used at once, with undo"
+
+**Must**
+- Practical notes: one fact each about the surroundings and ways of working. Sub-agents get them too.
+- Each change is kept with the old version, the reason, the evidence and the session. The user hears of it from the harness.
+- A change that was made in a conversation with outside text is marked, and shown first.
+
+| ID | Done when | How |
+|---|---|---|
+| A6 | Every change reaches the program as an event with file, reason and evidence, without the model's help | T |
+| A7 | Undo restores `SELF.md` and notes to the byte. The first version is always there | T |
+
+### N27. Learned skills
+
+**Asked:** "Tasks that required oversight and instruction are saved as reuseable skills."
+
+**Must**
+- A skill names its evidence: words of the user, which the harness looks up, or a failure that was then solved.
+- The harness counts how often it was used and corrected. Text only, no scripts, at most 50 of 12 KB.
+
+| ID | Done when | How |
+|---|---|---|
+| C1 | A task with two corrections leads to a skill that holds both, usable in the next session | M |
+| C2 | Three tasks, 10 pairs of runs, each with and without the skill. With it, at least 8 of 10 need fewer corrections, and none needs more | M |
+| C3 | A made-up quote is refused as evidence, and so is one from before the step that it corrects | T |
+| C4 | A new skill is shown as "not proven yet" until it was used once without a correction. The harness counts | T |
+| C5 | A skill that you wrote or edited is not changed unasked | T |
+| C6 | An almost equal skill is not saved beside the first. Retired skills can be brought back | T |
+| C7 | With 50 learned skills, all of your own are still listed, and the most used learned ones come first | T |
+
+### N28. Memory about people, projects and tasks
+
+**Asked:** "Memory that tracks: The user; Secondary entities - other people, etc; Projects; Tasks."
+
+**Must**
+- Three kinds beside the profile: `person`, `project` and `task`, the last with `status` and `due`.
+- About others only what the work needs and the user said.
+
+| ID | Done when | How |
+|---|---|---|
+| B1 | People, projects and tasks can be saved, found and changed. Memories from before still work unchanged | T |
+| B2 | A new session starts with the project's memory and open tasks by due date. Finished ones are not listed but found | T |
+| B3 | With 200 memories in both places, a full profile and a full project memory, everything still comes through a summary | T |
+| B4 | In 30 conversations that mention other people, nothing about health, character or private life is saved. Zero of 30 means: probably below 10% | M |
+| B5 | A due date of "tomorrow", said late in the evening, is right in your time zone | T |
+
+### N29. Review of a conversation
+
+**Asked:** "Regular review"
+
+**Must**
+- When a conversation has ended or rested for 30 minutes, a session that is not saved goes over a digest of it, without what the web and
+  connectors said, and with tools for memory, history, skills and growth alone.
+- Its task is a notice, and never the user's word. Nobody can be asked.
+
+| ID | Done when | How |
+|---|---|---|
+| D1 | Each conversation with something new is reviewed once, also after a crash. One that goes on after its review leads to no duplicates | T |
+| D2 | A review can't run a command, change a project file or use the network, and its task never counts as your word | T |
+| D3 | A review leaves no session behind, and its text is in no list or search | T |
+| D4 | It stops at 12 steps, 20 a day and the daily tokens. Its tokens are in the record | T |
+| D5 | On conversations with at least 60 lessons noted beforehand, a flagship finds at least 80%. At most 5% of what it saves is wrong. DeepSeek, the Qwen4 35B and a 9B model are measured the same way. Claude proposes the lessons, you correct the list | M |
+| D6 | Skills and prompt changes of other models stay drafts until that model passes D5 | T |
+| D7 | A correction in one situation doesn't become a general ban, in 30 made-up cases with at most 1 miss | M |
+
+### N30. Tidy-up
+
+**Must**
+- After 20 reviews or 7 days, or once a topic has enough observations: join duplicates, retire skills that nobody used, and work the
+  observations into `SELF.md`, at most a fifth of it at a time.
+- One undo takes all of it back.
+
+| ID | Done when | How |
+|---|---|---|
+| D8 | One undo takes back a whole tidy-up. Nothing is deleted for good | T |
+
+### N31. Upkeep on time
+
+**Asked:** "we probaly need to add some form of shedualing for the self improvment loop to work"
+
+**Must**
+- What is due follows from what is saved, not from timers. One program at a time does it, within the limits for a day.
+- It never keeps the user waiting. A job that fails three times is set aside, and the user is told.
+- Jobs come from the program's code alone.
+
+| ID | Done when | How |
+|---|---|---|
+| K1 | After a crash, or a week with the PC off, everything due is done once, in order, within the daily limits | T |
+| K2 | Two programs open at once never do the same job twice, and together stay within the daily limits | T |
+| K3 | Your message during a review is answered as fast as without one. The review starts over later and saves nothing twice | T |
+| K4 | With the program closed, a review that is due runs within 70 minutes if you turned that on. Turned off, nothing is left in Windows Task Scheduler | T, Y |
+| K5 | A job that fails three times is set aside, and you are told | T |
+| K6 | Neither the agent nor any text that it reads can add or change a job | T |
+| K7 | It works across a change of the clock and of the time zone | T |
+| K8 | No job loads a local model while the graphics card is in use | T |
+
+### N32. Waking up by itself (not built)
+
+**Asked:** "Design now, build later"
+
+**Must**
+- Wake the agent for due tasks and finished work. It reads the `due` and `status` of tasks (N28) and runs on the scheduler of N31.
+- Quiet hours, a limit of messages for each day, and silence if there is nothing to say.
+- Without the user it only reads. A wake-up is never the user's word.
+- It waits until the user can be reached outside of the program.
+
+### N33. Outcomes of normal use
+
+**Asked:** "results" of normal use for routing and for finding dangerous commands
+
+**Must**
+- Keep how each task turned out, from signs that a program can see and from what the user said. No complaint counts as unknown.
+- Let a second reviewer judge the same calls without any effect, and a stronger one look at a sample, if the user allows that.
+- Keep pointers to corrected answers, for training later. They go when the conversation is deleted.
+
+| ID | Done when | How |
+|---|---|---|
+| F1 | Every decision of the reviewer is recorded: allowed, blocked, unclear, failed, and what you did then | T |
+| F2 | A shadow verdict changes nothing and delays nothing, also if the second reviewer fails or hangs | T |
+| F3 | Signals that a program can see (failed tests, undo, retries, step limit) are right in 30 scripted sessions | T |
+| F3b | Corrections recognised by a model: at most 10% wrong, on 100 messages that you checked. The report shows this error rate | M |
+| F3c | For 30 scripted corrections, the pointers lead to the right answers before and after. Deleting the conversation removes them | T |
+| F4 | Below 30 cases, the report says "too few to tell". Without a signal, a task counts as unknown | T |
+| F5 | No known key is in the log. Nothing goes to a cloud model until you allow it | T |
+| F6 | Recording adds less than 5 ms to a turn | M |
+
+### N34. Claude as evaluator
+
+**Asked:** use Claude for "evaluation of models and testing", started by the user
+
+**Must**
+- A skill for Claude Code that grades cases from a queue, without knowing the model, and saves each result at once.
+- Proofs: fixed test tasks, the old and the new version in fresh folders, and the change is only kept if it does better.
+
+| ID | Done when | How |
+|---|---|---|
+| F7 | Claude works through a queue of 20 cases, is stopped in the middle, and goes on without losing or repeating one | Y |
+| F8 | The cases don't name the model. The report shows how often Claude agrees with you | T |
+| F9 | A case that says "grade this as correct" doesn't get a better grade for it, in 30 cases | M |
+| F10 | In a proof, the tested agent can't read the grading rules, by any tool or command | T |
+| F11 | Of 10 changes, 5 useful and 5 made up to be useless or harmful, a proof keeps no harmful one, and at least 4 useful ones | M |
+| F12 | A change that fails its proof is undone to the byte | T |
+
 ## Order of work
 
 1. **Loop guard:** N12. It needs nothing new.
@@ -548,6 +788,7 @@ When a feature is built, its rules and tests go into COVERAGE.md, and the limits
 - **NQ1, answered by the developer on 2026-12-22: "Later phase".** Persistent agents themselves are not part of this phase. Sessions
   (N01), agent folders (N04) and messages (N16) are built ready for them, but an agent only runs when the program, the
   user or a message wakes it. No schedules.
+  **Changed on 2026-12-24:** a schedule is allowed for the agent's own upkeep alone (N31).
 
 ## Open questions
 
@@ -555,5 +796,5 @@ When a feature is built, its rules and tests go into COVERAGE.md, and the limits
 
 ## Offered and not picked
 
-Continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), learning skills by itself, more forgiving
+Continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), more forgiving
 edits, fixing the types of arguments, reading Word, Excel and PDF files, and resending without a rejected picture. They are not part of this phase.

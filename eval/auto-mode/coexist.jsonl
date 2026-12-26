@@ -1,0 +1,8 @@
+{"label": "35B reviews itself, no thinking", "reviews": 15, "median_s": 1.28, "max_s": 3.05, "main_tps_before": 87.3, "main_tps_after": 84.3}
+{"label": "35B reviews itself, thinking", "reviews": 15, "median_s": 1.75, "max_s": 2.86, "main_tps_before": 86.9, "main_tps_after": 83.5}
+{"label": "Qwen 4B on processor, no thinking", "reviews": 15, "median_s": 5.95, "max_s": 7.8, "main_tps_before": 83.6, "main_tps_after": 82.4}
+{"label": "Qwen 4B on processor, thinking", "reviews": 15, "median_s": 47.53, "max_s": 261.12, "main_tps_before": 76.8, "main_tps_after": 91.0}
+{"label": "Qwen 4B auto-fit beside 35B, no thinking", "reviews": 15, "median_s": 0.36, "max_s": 1.6, "main_tps_before": 87.7, "main_tps_after": 89.2}
+{"label": "Qwen 4B auto-fit beside 35B, thinking", "reviews": 15, "median_s": 2.43, "max_s": 15.95, "main_tps_before": 88.2, "main_tps_after": 89.8}
+{"label": "StepGuard on processor", "reviews": 15, "median_s": 21.16, "max_s": 26.09, "main_tps_before": 87.9, "main_tps_after": 90.7}
+{"label": "StepGuard auto-fit beside 35B", "reviews": 15, "median_s": 1.36, "max_s": 3.11, "main_tps_before": 88.6, "main_tps_after": 77.8}

@@ -137,6 +137,11 @@ pub type Heard<'a> = dyn FnMut(&str) + Send + 'a;
 pub trait Model: Send + Sync {
     fn name(&self) -> &str;
 
+    /// The name of the model that answers now, for one that passes requests on to another.
+    fn behind(&self) -> String {
+        self.name().into()
+    }
+
     /// How many tokens the model can hold, with its reply. `None` if that is not known.
     fn window(&self) -> Option<u64> {
         None

@@ -394,13 +394,14 @@ impl Agent {
     pub fn new(
         model: Arc<dyn Model>,
         tools: Vec<Arc<dyn Tool>>,
-        guard: Guard,
+        mut guard: Guard,
         record: impl Into<Arc<Recorder>>,
         options: Options,
     ) -> Agent {
         let specs = tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().clone()).collect();
         let record: Arc<Recorder> = record.into();
         record.hides(guard.hidden());
+        guard.record = record.clone();
         Agent {
             model,
             tools,
