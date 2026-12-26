@@ -3,9 +3,11 @@
 use crate::kinds::is_day;
 use crate::learned::Learned;
 use futures::future::BoxFuture;
+use misan_harness::layers::day;
 use misan_harness::plugin::{Hooks, Memories, Remembered, Then, Told};
 use std::collections::BTreeSet;
 use std::sync::{Mutex, PoisonError};
+use std::time::SystemTime;
 
 /// Which tasks the user was asked about is kept under this name: the file of each, with its day.
 const ASKED: &str = "asked";
@@ -15,13 +17,15 @@ const MOST: usize = 5;
 pub struct Overdue {
     learned: Learned,
     memories: Memories,
+    clock: fn() -> SystemTime,
+    utc_offset: i32,
     /// The day on which this conversation last looked.
     looked: Mutex<Option<String>>,
 }
 
 impl Overdue {
-    pub fn new(learned: Learned, memories: Memories) -> Overdue {
-        Overdue { learned, memories, looked: Mutex::default() }
+    pub fn new(learned: Learned, memories: Memories, clock: fn() -> SystemTime, utc_offset: i32) -> Overdue {
+        Overdue { learned, memories, clock, utc_offset, looked: Mutex::default() }
     }
 }
 
@@ -60,7 +64,7 @@ fn ask(learned: &Learned, memories: &Memories, today: &str) -> Option<String> {
 impl Hooks for Overdue {
     fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
         Box::pin(async move {
-            let today = self.learned.today();
+            let today = day((self.clock)(), self.utc_offset);
             // Also in a conversation that goes on for days.
             if self.looked.lock().unwrap_or_else(PoisonError::into_inner).replace(today.clone()).as_ref() == Some(&today) {
                 return Then::GoOn;

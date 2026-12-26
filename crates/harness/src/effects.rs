@@ -4,8 +4,11 @@
 //! spec/COVERAGE.md). It leans towards reporting too much, which only leads to a question that shows the exact command.
 //! `GitCommit` is different: without git-ai it is a refusal, so it is only reported where git would really commit.
 
+mod network;
+
 use crate::guard::{authority, is_here};
 use misan_gate::XEffect;
+pub(crate) use network::uses_network;
 use std::collections::{HashMap, HashSet};
 
 /// Everything in a command that may be a file on this computer, such as `.env` in `curl -F file=@.env`. Not the key that a

@@ -61,6 +61,8 @@ pub enum Event {
     KeptBack { plugin: String, why: String },
     /// A plugin has something to tell the user, such as a change that it made. The model does not hear it.
     Plugin { plugin: String, text: String, data: Value },
+    /// The same, but no news for the user: a plugin only wrote something down for later. A program may leave it out.
+    Noted { plugin: String, text: String, data: Value },
 }
 
 /// Gets the events of an agent. It is called while the agent works, so it has to be quick.

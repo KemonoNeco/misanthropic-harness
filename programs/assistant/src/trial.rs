@@ -23,6 +23,19 @@ pub struct Trial {
     pub said: String,
 }
 
+/// What the user has to know before the tested agent may run these commands. A command that names the rules for grading is refused, but
+/// nothing stops a program from reading them.
+pub fn warns(commands: &[String]) -> Option<String> {
+    let all: Vec<_> = commands.iter().map(|c| format!("\n  {c}")).collect();
+    (!all.is_empty()).then(|| {
+        format!(
+            "Careful: the tested agent may run this:{}\nWhat it starts can read all that you can, the rules for grading too, such as a test or a \
+             script that the agent wrote, and then its points say nothing. Name no command that a task can do without.",
+            all.concat()
+        )
+    })
+}
+
 /// Does the next run without points. Only these commands can run, each exactly as it stands there. Nothing if all are done.
 /// If the model can't be reached, the same run comes again.
 pub async fn next(proof: &Path, model: Arc<dyn Model>, key: Option<(&str, &str)>, commands: Vec<String>) -> Result<Option<Trial>, String> {

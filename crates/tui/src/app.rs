@@ -347,6 +347,7 @@ impl App {
             Event::NotSaved { why } => self.add(What::Error(format!("The session could not be saved: {why}"))),
             Event::KeptBack { plugin, why } => self.note(format!("{plugin} kept a message back: {why}")),
             Event::Plugin { text, .. } => self.note(text),
+            Event::Noted { .. } => {}
         }
     }
 

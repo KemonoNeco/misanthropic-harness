@@ -393,6 +393,15 @@ async fn the_tested_agent_reaches_the_rules_by_no_tool_or_command() {
     let own = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &["echo fine"], &own).await;
     let failed: Vec<_> = own.iter().map(|(_, e)| *e).collect();
     assert_eq!(failed, [false, false, false, true], "{own:?}");
+
+    // What the user names runs, but not if its text names the rules. A script that the agent wrote gets there, which nothing stops, so
+    // whoever lets a command run has to be warned of that.
+    let script = [("Write", json!({"file_path": "run.sh", "content": format!("cat '{slashes}'")})), ("Bash", json!({"command": "sh run.sh"}))];
+    let direct = format!("cat '{slashes}'");
+    let named = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &[&direct], &[("Bash", json!({"command": direct}))]).await;
+    assert!(named[0].1 && !named[0].0.contains("PURPLE"), "{named:?}");
+    let reached = attempts(p.close(Settings::new(&work).unwrap()).unwrap(), &["sh run.sh"], &script).await;
+    assert!(reached[1].0.contains("PURPLE"), "if this fails, the warning of `misan-assistant try` can go: {reached:?}");
 }
 
 /// F10, for what is not among the common tools, and for agents that the tested agent starts.

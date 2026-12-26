@@ -654,7 +654,7 @@ pub(crate) async fn hold_back(
 /// Whether something may go to another computer or service with this call.
 fn leaves(plan: &Plan) -> bool {
     match &plan.access {
-        Access::Shell(c) => effects::sends(c),
+        Access::Shell(c) => effects::uses_network(c),
         Access::Web(_) => true,
         _ => plan.sends.is_some(),
     }
@@ -1206,7 +1206,7 @@ impl Guard {
             ));
         }
         let sent = match &plan.access {
-            Access::Shell(c) if effects::sends(c) => Some(c.as_str()),
+            Access::Shell(c) if effects::uses_network(c) => Some(c.as_str()),
             Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),
             _ => plan.sends.as_deref(),
         };

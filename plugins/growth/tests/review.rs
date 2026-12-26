@@ -686,6 +686,51 @@ async fn a_tidy_up_can_not_write_a_skill_anew_by_joining_it_with_itself() {
     assert_eq!(w.text("learned/skills/mails/SKILL.md"), text);
 }
 
+/// A6. Each line of the journal reaches the program with its file, reason and evidence. Only what is no news comes as such.
+#[tokio::test]
+async fn every_change_reaches_the_program_with_its_file_reason_and_evidence() {
+    let w = World::new();
+    let take = |all: &std::sync::Mutex<Vec<(String, Value)>>| std::mem::take(&mut *all.lock().unwrap());
+    let said = "leave out the greeting";
+    let list = vec![
+        change("self", json!({"new": "I am brief.", "quote": said})),
+        change("note", json!({"name": "clang", "text": "The build needs clang", "quote": said})),
+        skill("mails", "mails to clients", json!({"quote": said, "corrects": "Answer to Begin"})),
+        change("observation", json!({"name": "short", "text": "likes short mails", "quote": said})),
+    ];
+    let t = w.talk(&[("Begin", vec![]), ("Leave out the greeting", list)]).await;
+    assert!(t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    let (news, noted) = (take(&w.events), take(&w.noted));
+    assert_eq!((news.len(), noted.len()), (3, 1), "{news:?} {noted:?}");
+    for (text, data) in news.iter().chain(&noted) {
+        assert!(data["reason"].as_str().is_some_and(|r| text.contains(r)), "{text} {data}");
+        assert!(data["evidence"].as_str().is_some_and(|e| e.contains(said) && text.contains(e)), "{text} {data}");
+    }
+    let files = |all: &[(String, Value)]| all.iter().map(|(_, d)| d["file"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    assert_eq!(files(&news), ["SELF.md", "learned/notes/clang.md", "learned/skills/mails/SKILL.md"]);
+    assert_eq!(files(&noted), ["learned/observations/short.md"]);
+
+    // What a review wrote down comes at the next start. The line on what was done rests on the whole conversation, so it has no evidence.
+    let id = w.ids().remove(0);
+    let list = vec![change("together", json!({"text": "We wrote a mail."})), change("observation", json!({"name": "calm", "text": "is calm", "quote": said}))];
+    w.review(&id, list, &w.reviews()).await.0.unwrap();
+    // Their own session may tell it already, if the program listens there too.
+    (take(&w.events), take(&w.noted));
+    let t = w.talk(&[("Hello", vec![])]).await;
+    let noted = take(&w.noted);
+    assert!(take(&w.events).is_empty() && !t.notes.iter().any(|n| n.contains("Since the last talk")), "{:?}", t.notes);
+    assert_eq!(files(&noted), ["learned/together.md", "learned/observations/calm.md"]);
+    assert!(noted[0].1["evidence"] == "" && noted[0].1["session"] == *id && noted[1].1["evidence"].as_str().unwrap().contains(said), "{noted:?}");
+    w.talk(&[("Hello", vec![])]).await;
+    assert!(take(&w.noted).is_empty(), "it is told once");
+
+    // Taking something back is told in the same way.
+    let last = w.journal().last().unwrap().id;
+    w.talk(&[("Take that back", vec![call("LearnedUndo", json!({"undo": last}))])]).await;
+    let noted = take(&w.noted);
+    assert!(take(&w.events).is_empty() && files(&noted) == ["learned/observations/calm.md"] && noted[0].1["undoes"] == last, "{noted:?}");
+}
+
 /// Makes all that is in the journal so many days older.
 fn age(w: &World, days: u64) {
     let path = w.ada().join("learned/journal.jsonl");

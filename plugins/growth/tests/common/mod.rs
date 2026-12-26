@@ -58,6 +58,8 @@ pub struct World {
     pub dir: tempfile::TempDir,
     pub user: Arc<User>,
     pub events: Arc<Mutex<Vec<(String, Value)>>>,
+    /// Those that are no news.
+    pub noted: Arc<Mutex<Vec<(String, Value)>>>,
     pub growth: Growth,
     pub model: Mutex<Arc<Scripted>>,
 }
@@ -77,7 +79,7 @@ impl World {
             std::fs::create_dir_all(dir.path().join(d)).unwrap();
         }
         let growth = Growth::default();
-        World { dir, user: Arc::default(), events: Arc::default(), growth, model: Mutex::default() }
+        World { dir, user: Arc::default(), events: Arc::default(), noted: Arc::default(), growth, model: Mutex::default() }
     }
     pub fn ada(&self) -> PathBuf {
         self.dir.path().join("agents/ada")
@@ -116,11 +118,11 @@ impl World {
         c.skills.clear();
         (c.agents, c.agent) = (Some(self.agents()), Some("ada".into()));
         (c.store, c.memory, c.shapes_self) = (Some(self.store()), Some(self.dir.path().join("memory")), true);
-        let events = self.events.clone();
-        c.options.events = Some(Listener::new(move |e| {
-            if let Event::Plugin { text, data, .. } = e {
-                events.lock().unwrap().push((text.clone(), data.clone()));
-            }
+        let (events, noted) = (self.events.clone(), self.noted.clone());
+        c.options.events = Some(Listener::new(move |e| match e {
+            Event::Plugin { text, data, .. } => events.lock().unwrap().push((text.clone(), data.clone())),
+            Event::Noted { text, data, .. } => noted.lock().unwrap().push((text.clone(), data.clone())),
+            _ => {}
         }));
         c
     }

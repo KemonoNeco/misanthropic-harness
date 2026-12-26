@@ -46,6 +46,11 @@ impl Hourly {
         self
     }
 
+    /// What the task would start: the program, and its arguments in one line as Windows gets them. An error says why it can't.
+    pub fn starts(&self) -> io::Result<(PathBuf, String)> {
+        line(&self.program, &self.arguments).map(|l| (self.program.clone(), l))
+    }
+
     /// Makes the task, or replaces the one of this name.
     pub fn turn_on(&self) -> io::Result<()> {
         let text = task(&self.program, &self.arguments)?;
@@ -109,6 +114,12 @@ fn schtasks(_: &[&str]) -> io::Result<Said> {
 
 /// The task as the Task Scheduler reads it. Without a user, it belongs to the one who makes it.
 fn task(program: &Path, arguments: &[String]) -> io::Result<String> {
+    let line = line(program, arguments)?;
+    Ok(TASK.replace("{program}", &escaped(&program.to_string_lossy())).replace("{arguments}", &escaped(&line)))
+}
+
+/// The arguments in one line, if the Task Scheduler can start this.
+fn line(program: &Path, arguments: &[String]) -> io::Result<String> {
     let path = program.to_str().ok_or_else(|| wrong("The path of the program holds signs that can't be written down.".into()))?;
     if !program.is_absolute() {
         return Err(wrong(format!("{path} is not the whole path of a program.")));
@@ -123,7 +134,7 @@ fn task(program: &Path, arguments: &[String]) -> io::Result<String> {
             return Err(wrong("The path of the program or an argument holds a sign that can't be shown.".into()));
         }
     }
-    Ok(TASK.replace("{program}", &escaped(path)).replace("{arguments}", &escaped(&line)))
+    Ok(line)
 }
 
 /// Runs each hour on the hour, and as soon as possible if the computer was off then. A second one never starts beside the first.
