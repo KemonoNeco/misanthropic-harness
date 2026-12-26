@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-# The base harness is in crates/. Features built on it are in plugins/, one crate each.
-members = ["crates/*", "plugins/*"]
+# The base harness is in crates/. Features built on it are in plugins/, one crate each, and programs/ puts them together.
+members = ["crates/*", "plugins/*", "programs/*"]
 
 [workspace.package]
 edition = "2021"

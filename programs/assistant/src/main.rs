@@ -1,0 +1,307 @@
+//! `misan-assistant`: the assistant in the terminal, and the work that it does by itself while the window is closed.
+
+use futures::future::BoxFuture;
+use misan_assistant::{Assistant, Choices, Part};
+use misan_harness::model::http::{Api, Http};
+use misan_harness::model::Model;
+use misan_harness::session::Config;
+use misan_harness::store::Which;
+use misan_plugin_growth::Reviews;
+use misan_plugin_outcomes::{log::Log, report::Report};
+use misan_plugin_upkeep::hourly::Hourly;
+use misan_tui::{Beside, Program};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+const HELP: &str = "\
+misan-assistant [options]          talk with your assistant
+misan-assistant upkeep --due       go over what is due, and end
+misan-assistant upkeep --retry     try again what failed too often
+misan-assistant upkeep --hourly on|off
+                                   let Windows do that once an hour while the assistant is closed
+misan-assistant report             how the models did so far
+
+It remembers these, so you give them once:
+  --model NAME      the model to use
+  --url URL         an OpenAI-style service, such as http://127.0.0.1:8080/v1. Without it, Claude through its own API
+  --claude          Claude again, after another service
+  --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
+  --window TOKENS   how much the model can hold
+  --clear DIR       a model that is not on this computer may later go over conversations in this folder.
+                    Without it, it learns nothing by itself from them. Can be repeated
+  --unclear DIR     takes that back
+  --trust-reviews   what the model learns when it goes over a conversation counts at once, not as a draft
+  --distrust-reviews  takes that back. So does another model
+  --off PART        character, skills, reviews or outcomes
+  --on PART         the same back on
+
+For this time:
+  --home DIR        where the assistant keeps everything (default: .misan-assistant in your own folder)
+  --project DIR     the folder to work in (default: one of its own)
+  --continue        go on with the newest conversation
+  -h, --help        this text";
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Default, PartialEq)]
+enum What {
+    #[default]
+    Talk,
+    Due,
+    Retry,
+    Hourly(bool),
+    Report,
+}
+
+#[derive(Debug, Default)]
+struct Args {
+    what: What,
+    home: Option<PathBuf>,
+    project: Option<PathBuf>,
+    newest: bool,
+    help: bool,
+}
+
+/// Reads the options. Those that are remembered go into `choices` at the end, which the home has to give first.
+fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>) -> Result<(Args, PathBuf, Choices), Failure> {
+    let mut args = Args::default();
+    let mut remembered: Vec<Box<dyn FnOnce(&mut Choices)>> = vec![];
+    let mut from = all.iter().cloned().peekable();
+    match from.peek().map(String::as_str) {
+        Some("upkeep") => {
+            from.next();
+            args.what = match (from.next().as_deref(), from.next_if(|v| v == "on" || v == "off").as_deref()) {
+                (Some("--due"), None) => What::Due,
+                (Some("--retry"), None) => What::Retry,
+                (Some("--hourly"), Some(on)) => What::Hourly(on == "on"),
+                _ => return Err("After upkeep comes --due, --retry, or --hourly with on or off.".into()),
+            };
+        }
+        Some("report") => {
+            from.next();
+            args.what = What::Report;
+        }
+        _ => {}
+    }
+    while let Some(name) = from.next() {
+        let mut value = || from.next().ok_or(format!("{name} needs a value."));
+        let part = |name: String| {
+            Part::ALL.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).ok_or(format!("There is no part {name} to switch."))
+        };
+        match name.as_str() {
+            "--model" => { let v = value()?; remembered.push(Box::new(|c| c.model = Some(v))) }
+            "--url" => { let v = value()?; remembered.push(Box::new(|c| c.url = Some(v))) }
+            "--claude" => remembered.push(Box::new(|c| c.url = None)),
+            "--key-env" => { let v = value()?; remembered.push(Box::new(|c| c.key_env = Some(v))) }
+            "--window" => {
+                let v = value()?.parse().map_err(|_| "--window needs a number of tokens.")?;
+                remembered.push(Box::new(move |c| c.window = Some(v)));
+            }
+            "--clear" => {
+                // The whole path, since the next start can be in another folder.
+                let v = value()?;
+                let v = std::fs::canonicalize(&v).map_err(|e| format!("{v}: {e}"))?;
+                remembered.push(Box::new(|c| if !c.cleared.contains(&v) { c.cleared.push(v) }));
+            }
+            "--unclear" => {
+                // Also if the folder is gone.
+                let v = std::path::absolute(value()?)?;
+                let whole = std::fs::canonicalize(&v).unwrap_or_else(|_| v.clone());
+                remembered.push(Box::new(move |c| c.cleared.retain(|f| *f != whole && !is_same(f, &v))));
+            }
+            "--distrust-reviews" => remembered.push(Box::new(|c| c.passed = false)),
+            "--trust-reviews" => remembered.push(Box::new(|c| c.passed = true)),
+            "--off" => { let p = part(value()?)?; remembered.push(Box::new(move |c| if !c.off.contains(&p) { c.off.push(p) })) }
+            "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
+            "--home" => args.home = Some(value()?.into()),
+            "--project" => args.project = Some(value()?.into()),
+            "--continue" => args.newest = true,
+            "-h" | "--help" => args.help = true,
+            _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
+        }
+    }
+    let home = match &args.home {
+        Some(h) => std::path::absolute(h)?,
+        None => std::env::home_dir().ok_or("Say with --home where the assistant should keep everything.")?.join(".misan-assistant"),
+    };
+    let mut chosen = if args.help { Choices::default() } else { choices(&home)? };
+    let before = chosen.clone();
+    remembered.into_iter().for_each(|set| set(&mut chosen));
+    // A model that was trusted is not the one that comes after it.
+    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !all.iter().any(|a| a == "--trust-reviews") {
+        chosen.passed = false;
+    }
+    // The key of one service is not for another.
+    if chosen.url != before.url && !all.iter().any(|a| a == "--key-env") {
+        chosen.key_env = None;
+    }
+    Ok((args, home, chosen))
+}
+
+/// Whether two paths are the same but for the way in which Windows writes whole ones.
+fn is_same(a: &Path, b: &Path) -> bool {
+    let flat = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").trim_end_matches(['/', '\\']).to_lowercase();
+    flat(a) == flat(b)
+}
+
+/// The commands of the window that need more than one conversation.
+struct Window(Assistant, Choices, Option<String>);
+
+impl Program for Window {
+    fn config(&self, resume: Option<&str>) -> Result<Config, String> {
+        self.0.conversation(resume)
+    }
+    fn model(&self, name: &str, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
+        self.1.model(Some(name), self.2.as_deref())
+    }
+    fn beside(&self) -> Arc<dyn Beside> {
+        self.0.beside()
+    }
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
+        Box::pin(async {
+            let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
+            let service = Http::new(Api::ChatCompletions, url, "");
+            let service = if let Some(key) = &self.2 { service.key(key) } else { service };
+            service.models().await.map_err(|e| e.to_string())
+        })
+    }
+}
+
+async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newest: bool) -> Result<(), Failure> {
+    let resume = match newest {
+        true => Some(assistant.store().list(&Which { most: 1, ..Which::default() })?.pop().ok_or("There is no conversation yet.")?.id),
+        false => None,
+    };
+    let config = assistant.conversation(resume.as_deref())?;
+    if assistant.upkeep().is_some() && !assistant.learns(resume.as_deref()) {
+        println!("The model is not on this computer, so the assistant won't go over what you say here. --clear DIR allows it for a folder.");
+    }
+    let upkeep = assistant.upkeep().cloned();
+    let works = tokio::spawn(async move {
+        if let Some(u) = upkeep {
+            u.keep_up().await;
+        }
+    });
+    let closed = misan_tui::run_with(config, Arc::new(Window(assistant, choices, key))).await;
+    works.abort();
+    closed?;
+    Ok(())
+}
+
+fn start() -> Result<(), Failure> {
+    let all: Vec<_> = std::env::args().skip(1).collect();
+    let (args, home, choices) = read(&all, Choices::read)?;
+    if args.help {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let before = Choices::read(&home)?;
+    choices.save(&home)?;
+    let is_new = (&before.model, &before.url, &before.key_env) != (&choices.model, &choices.url, &choices.key_env);
+    if before.is_local() && !choices.is_local() {
+        println!("The new model is not on this computer. What the assistant knows already goes along: its character, notes, skills and memory.");
+    }
+    match args.what {
+        What::Hourly(on) => {
+            let task = Hourly::new("Misanthropic assistant upkeep", &std::env::current_exe()?)?.argument("--home").argument(&home.to_string_lossy());
+            if on { task.turn_on()? } else { task.turn_off()? }
+            println!("{}", if on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
+            return Ok(());
+        }
+        What::Report => {
+            let store = misan_harness::store::Store::open(&home.join("sessions"))?;
+            let report = Report::read(&Log::open(&home.join("outcomes"))?, Some(&store), Some(&home.join("record")))?;
+            println!("{}", misan_tui::clean(&report.to_string()));
+            return Ok(());
+        }
+        _ => {}
+    }
+    // Before there are other threads. The commands of the agent must not get the key.
+    let key = match &choices.key_env {
+        Some(name) => {
+            let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
+            std::env::remove_var(name);
+            Some(key)
+        }
+        None => None,
+    };
+    let model = choices.model(None, key.as_deref())?;
+    let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
+    if is_new || args.what == What::Retry {
+        let n = assistant.retry()?;
+        if args.what == What::Retry {
+            println!("{n} of them will be tried again.");
+            return Ok(());
+        }
+    }
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(async {
+        if args.what == What::Talk {
+            return talk(assistant, choices, key, args.newest).await;
+        }
+        let Some(upkeep) = assistant.upkeep() else { return Ok(()) };
+        let looked = upkeep.run_due().await;
+        for item in &looked.done {
+            println!("Done: {} {}", item.job, item.key);
+        }
+        for (item, why) in &looked.failed {
+            println!("Failed: {} {}: {}", item.job, item.key, misan_tui::clean(why));
+        }
+        if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
+    })
+}
+
+fn main() -> ExitCode {
+    match start() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{}", misan_tui::clean(&e.to_string()));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn given(all: &[&str], before: Choices) -> Result<(Args, PathBuf, Choices), Failure> {
+        read(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>(), |_| Ok(before))
+    }
+
+    #[test]
+    fn choices_are_kept_and_trust_is_not_passed_on_to_another_model() {
+        let (_, _, c) = given(&["--model", "a", "--url", "http://x", "--trust-reviews", "--off", "skills"], Choices::default()).unwrap();
+        assert!(c.passed && c.off == [Part::Skills]);
+        let (args, _, same) = given(&["upkeep", "--due", "--home", "h"], c.clone()).unwrap();
+        assert!(args.what == What::Due && same == c);
+        let (_, _, other) = given(&["--model", "b", "--on", "skills"], c).unwrap();
+        assert!(!other.passed && other.off.is_empty() && other.url.as_deref() == Some("http://x"));
+    }
+
+    #[test]
+    fn a_key_goes_to_no_other_service_and_consent_can_be_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("notes");
+        std::fs::create_dir(&folder).unwrap();
+        let name = folder.to_str().unwrap();
+        let (_, _, c) = given(&["--url", "https://a/v1", "--key-env", "A_KEY", "--clear", name, "--trust-reviews"], Choices::default()).unwrap();
+        assert!(c.key_env.as_deref() == Some("A_KEY") && c.cleared.len() == 1);
+        assert_eq!(given(&["--url", "https://b/v1"], c.clone()).unwrap().2.key_env, None);
+        let claude = given(&["--claude"], c.clone()).unwrap().2;
+        assert!(claude.url.is_none() && claude.key_env.is_none() && !claude.passed);
+        assert_eq!(given(&["--model", "x"], c.clone()).unwrap().2.key_env.as_deref(), Some("A_KEY"));
+        assert!(!given(&["--distrust-reviews"], c.clone()).unwrap().2.passed);
+        assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
+        std::fs::remove_dir(&folder).unwrap();
+        assert!(given(&["--unclear", name], c).unwrap().2.cleared.is_empty(), "also once it is gone");
+    }
+
+    #[test]
+    fn options_that_make_no_sense_are_told() {
+        for bad in [&["--modle"][..], &["--model"], &["--off", "guard"], &["upkeep"], &["upkeep", "--hourly"], &["--window", "x"]] {
+            assert!(given(bad, Choices::default()).is_err(), "{bad:?}");
+        }
+        assert_eq!(given(&["upkeep", "--hourly", "off"], Choices::default()).unwrap().0.what, What::Hourly(false));
+    }
+}

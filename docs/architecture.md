@@ -65,7 +65,8 @@ which `crates/harness/tests/layers.rs` checks.
 | `settings` | The user's allow, ask and deny rules, and paths |
 | `model` | Connections to services, and the message format they translate |
 | `tools` | The tools, one file or folder each |
-| `plugin` | The interface for what is built on the base |
+| `plugin` | The interface for what is built on the base, with sections of the prompt, skills and kinds of memory that plugins add |
+| `talk` | What was said in a conversation and by whom, in this session or a saved one |
 | `record` | A local log for measuring, with each decision of the reviewer and the user. The same call has the same number, so a call that the reviewer blocked and the user later allowed can be found |
 
 ## The window
@@ -111,6 +112,31 @@ that holds the user's whole home folder makes no project of what lies in it.
 Saved sessions are too much to go through each time, so the words of their messages are in a full-text index of SQLite, in the same
 database. A search first looks for messages with all of the words, then for some of them. What it returns is marked as a record. If a
 connector or the web gave it back then, `origin` hears that again, so it can't get into the memory by this way.
+
+## Learning
+
+All of it is built on the base, in crates that the base doesn't know:
+
+```
+  programs/assistant    puts it together: which folders, which model, what is off
+       |        \            \
+  plugins/growth  plugins/upkeep  plugins/outcomes
+       |        what is due, once   how tasks turned out
+       v
+  crates/harness: section, skills, memory_kind, talk, Config::over, Plan::shapes_self
+```
+
+- **During a conversation**, the plugin `growth` gives the agent tools to change its character, notes and skills. The guard decides on
+  each such change by an effect of its own, `ShapeSelf`, which the proven rules only accept if the program allowed it, no newer "no" by the user
+  stands against it, and the text is not copied from others.
+- **What counts as evidence is looked up, not believed.** `talk` knows the user's words, so a quote that the model made up is refused.
+  How often a skill was used, or something was noticed, is counted by the harness.
+- **After a conversation**, `upkeep` works out from the saved sessions which were not reviewed yet. Nothing has to be running at the
+  right moment. A review is a session that is not saved. It gets a digest of the talk without what tools returned, has a few tools
+  and nobody to ask.
+- **The prompt stays the same to the byte** within a session, since the service's cache depends on it. Changes come in with the next
+  session or summary.
+- **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
 
 ## Base or plugin?
 
