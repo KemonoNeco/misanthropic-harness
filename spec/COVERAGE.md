@@ -442,6 +442,11 @@ instruction or one in other words is not found), and whether the plugin reports 
 [plugins/growth/tests](../plugins/growth/tests), `u` [plugins/upkeep](../plugins/upkeep), `o` [plugins/outcomes/tests](../plugins/outcomes/tests),
 and tests without a letter are in [crates/harness/tests](../crates/harness/tests).
 
+A count of all 112 criteria on 2026-12-25, by a model that read the tests: 69 hold, 24 in part, 19 are open. Open or in part for
+lack of a measurement with real models: B5, C1, C2, D5, D7, E1, E3, E4, E5b, E8, E9, F9, F11, I4, I5, I10 to I13. For lack of a trial by the user:
+E2, E11, E12, F3b, F7, G1, G10, H5, I8, I9, I17, J1, J3, K4. The rest is in part for a limit that its row names: L1, A4, A6, F6, F10, G4, G6, G13, H8, I14.
+H8 and the page reader of G13 got tests after that count.
+
 | ID | Tests |
 |---|---|
 | L1 | `scripts/base-alone.sh`, to be started by hand |
