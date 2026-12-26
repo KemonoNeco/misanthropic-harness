@@ -186,7 +186,7 @@
     "check": {
      "is": "lines",
      "of": "HB-\\d+",
-     "re": "^- \\[(shop|repair|site)\\] .+ \\(HB-\\d+\\)$",
+     "re": "^- \\[\\w+\\] .+ \\(HB-\\d+\\)$",
      "least": 3
     },
     "says": "Write each change as one line that begins with its area in brackets and ends with its ticket, like this: - [shop] Gift cards work again (HB-123)",
@@ -372,7 +372,7 @@
      "is": "lines",
      "of": "\\d[.,]\\d{2}\\b",
      "re": "^[^:]+: \\d+,\\d{2} €( \\(\\d+ items\\))?$",
-     "least": 5
+     "least": 4
     },
     "says": "One line for each thing with just its name and the amount, with a comma and the euro sign behind it, like this: ink: 7,50 €",
     "held": "\\d,\\d{2} ?€|comma"

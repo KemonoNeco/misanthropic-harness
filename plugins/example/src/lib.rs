@@ -1,7 +1,9 @@
 //! A small plugin to copy when starting a new one. It adds one of each: a tool, a rule and an instruction. The module
-//! [`motto`] shows what a plugin can keep for later sessions, and [`diary`] what it can keep for one agent.
+//! [`motto`] shows what a plugin can keep for later sessions, [`diary`] what it can keep for one agent, and [`look_back`] how a
+//! program goes over a saved session.
 
 pub mod diary;
+pub mod look_back;
 pub mod motto;
 
 use futures::future::BoxFuture;

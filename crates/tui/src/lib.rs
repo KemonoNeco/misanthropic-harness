@@ -183,7 +183,9 @@ fn another(app: &App, program: Arc<dyn Program>, resume: Option<String>) -> BoxF
     let chosen = app.chosen.clone();
     Box::pin(async move {
         let mut config = program.config(resume.as_deref()).map_err(io::Error::other)?;
-        config.model = chosen.unwrap_or(config.model);
+        if let Some(m) = chosen {
+            config.model = program.beside().model(m);
+        }
         begin(config, Some(program)).await
     })
 }

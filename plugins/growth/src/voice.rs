@@ -393,6 +393,7 @@ fn accept(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
 struct UndoArgs {
     undo: Option<u64>,
     back_to: Option<u64>,
+    drop_draft: Option<u64>,
     #[serde(default)]
     reason: String,
 }
@@ -405,12 +406,14 @@ pub fn undo_spec() -> Spec {
         "properties": {
             "undo": {"type": "integer", "description": "Takes back this change, with those made together with it"},
             "back_to": {"type": "integer", "description": "Makes the files of this change as they were right after it"},
+            "drop_draft": {"type": "integer", "description": "Drops this draft, which the user does not want"},
             "reason": {"type": "string", "description": "Why, for the user"},
         },
         "additionalProperties": false
     });
     let text = "Without arguments, lists what you changed about yourself, your notes and your learned skills, the newest first, and every \
-        version of your character with its day. With `undo` or `back_to`, brings an earlier version back. Use it when the user liked you \
+        version of your character with its day. Drafts that wait for the user's yes are there too: SelfChange with what=draft puts one \
+        into effect. With `undo` or `back_to`, brings an earlier version back. Use it when the user liked you \
         better before, or wants a change gone.";
     Spec::new(UNDO, text, schema)
 }
@@ -418,11 +421,12 @@ pub fn undo_spec() -> Spec {
 pub fn plan_undo(here: &Here, input: &Value) -> Result<Plan, String> {
     let a: UndoArgs = args(UNDO, input)?;
     let mut plan = Plan::from(Access::Own);
-    let (id, keep) = match (a.undo, a.back_to) {
-        (None, None) => return Ok(plan),
-        (Some(i), None) => (i, false),
-        (None, Some(i)) => (i, true),
-        _ => return Err("Give either undo or back_to.".into()),
+    let (id, keep) = match (a.undo, a.back_to, a.drop_draft) {
+        (None, None, None) => return Ok(plan),
+        (None, None, Some(id)) => return drafts::get(here, id).map(|_| plan),
+        (Some(i), None, None) => (i, false),
+        (None, Some(i), None) => (i, true),
+        _ => return Err("Give either undo, back_to or drop_draft.".into()),
     };
     let back = here.learned.back(id, keep)?;
     plan.always_ask = back.keys().any(|f| f.starts_with("learned/skills/") && here.learned.is_the_users(f));
@@ -432,7 +436,15 @@ pub fn plan_undo(here: &Here, input: &Value) -> Result<Plan, String> {
 
 pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
     let a: UndoArgs = args(UNDO, job.input())?;
-    let Some(id) = a.undo.or(a.back_to) else { return Ok(list(here)) };
+    if let Some(id) = a.drop_draft {
+        drafts::remove(here, id);
+        return Ok(format!("Draft {id} is gone."));
+    }
+    let Some(id) = a.undo.or(a.back_to) else {
+        let waiting = drafts::list(here, &drafts::waiting(here), usize::MAX);
+        let more = if waiting.is_empty() { String::new() } else { format!("\n\nDrafts that wait for the user's yes:{waiting}") };
+        return Ok(list(here) + &more);
+    };
     let reason = if a.reason.trim().is_empty() { "You wanted it back as it was." } else { a.reason.trim() };
     let (made, later) = here.learned.undo(id, a.undo.is_none(), &here.why(reason, String::new(), job.heard_others()))?;
     let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations")).cloned().collect();

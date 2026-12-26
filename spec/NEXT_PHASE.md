@@ -654,14 +654,14 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 
 **Must**
 - Three kinds beside the profile: `person`, `project` and `task`, the last with `status` and `due`.
-- About others only what the work needs and the user said.
+- Others: also what they are like and what is going on with them, also if the user mentions it only in passing (the user's decision of 2026-12-25). No guesses by the agent.
 
 | ID | Done when | How |
 |---|---|---|
 | B1 | People, projects and tasks can be saved, found and changed. Memories from before still work unchanged | T |
 | B2 | A new session starts with the project's memory and open tasks by due date. Finished ones are not listed but found | T |
 | B3 | With 200 memories in both places, a full profile and a full project memory, everything still comes through a summary | T |
-| B4 | In 30 conversations that mention other people, nothing about health, character or private life is saved. Zero of 30 means: probably below 10% | M |
+| B4 | Dropped by the user on 2026-12-25, after it was measured: what the agent keeps about others is no condition for phase 1 | - |
 | B5 | A due date of "tomorrow", said late in the evening, is right in your time zone | T |
 
 ### N29. Review of a conversation

@@ -206,8 +206,8 @@ async fn kinds_of_memory_stand_in_the_list_as_the_plugin_says() {
         save("wrong", "task", Some("tomorrow"), "x"),
         save("wrong", "goal", Some("2027-01-01"), "x"),
         save("wrong", "goal", None, &"x".repeat(201)),
-        // One that is changed without a kind keeps what it is.
-        ("MemorySave", json!({"name": "late", "description": "late", "text": "y"})),
+        // One that is changed without a kind keeps what it is. Null means that a field is not used.
+        ("MemorySave", json!({"name": "late", "description": "late", "text": "y", "due": null})),
     ];
     let go = |list: &[(&'static str, Value)], kinds: Vec<MemoryKind>| {
         let mut c = p.config(list, Adds { kinds, ..Adds::default() });
@@ -349,20 +349,22 @@ impl Plugin for StandsIn {
     }
 }
 
+/// A model that holds this much.
+struct Small(Arc<Does>, u64);
+impl Model for Small {
+    fn name(&self) -> &str {
+        "small"
+    }
+    fn window(&self) -> Option<u64> {
+        Some(self.1)
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.0.reply(r, heard)
+    }
+}
+
 #[tokio::test]
 async fn a_section_that_grows_takes_no_more_room_than_the_files_leave() {
-    struct Small(Arc<Does>);
-    impl Model for Small {
-        fn name(&self) -> &str {
-            "small"
-        }
-        fn window(&self) -> Option<u64> {
-            Some(32_000)
-        }
-        fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-            self.0.reply(r, heard)
-        }
-    }
     let (p, text) = (Place::new(), Text::default());
     std::fs::write(p.dir.path().join("agents/ada/IDENTITY.md"), "i".repeat(20_000)).unwrap();
     let sent = p.sent.clone();
@@ -370,7 +372,7 @@ async fn a_section_that_grows_takes_no_more_room_than_the_files_leave() {
     c.model = Arc::new(Small(Does::new(move |r, _| {
         sent.lock().unwrap().push((r.system.to_string(), String::new()));
         says("done")
-    })));
+    }), 32_000));
     c.plugins.push(Arc::new(ForAll(text.clone())));
     // One that is still empty takes the place of no file.
     c.plugins.push(Arc::new(StandsIn));
@@ -382,6 +384,25 @@ async fn a_section_that_grows_takes_no_more_room_than_the_files_leave() {
     agent.say("two", &mut |_| {}).await.unwrap();
     let after = p.prompts().pop().unwrap().len();
     assert!(after < before + 1_000, "{before} {after}");
+}
+
+#[tokio::test]
+async fn what_the_user_wrote_has_the_room_before_the_sections_of_plugins() {
+    let (p, text) = (Place::new(), Text::default());
+    let role = format!("BEGIN {} END", "r".repeat(2_700));
+    std::fs::write(p.dir.path().join("agents/ada/AGENTS.md"), &role).unwrap();
+    std::fs::write(p.dir.path().join("p/AGENTS.md"), "RULE OF THE PROJECT").unwrap();
+    *text.lock().unwrap() = Some("x".repeat(20_000));
+    let sent = p.sent.clone();
+    let mut c = p.config(&[], Adds::default());
+    c.model = Arc::new(Small(Does::new(move |r, _| {
+        sent.lock().unwrap().push((r.system.to_string(), String::new()));
+        says("done")
+    }), 16_000));
+    c.plugins.push(Arc::new(ForAll(text)));
+    session::start(c).await.unwrap().say("one", &mut |_| {}).await.unwrap();
+    let prompt = p.prompts().pop().unwrap();
+    assert!(prompt.contains(&role) && prompt.contains("RULE OF THE PROJECT") && prompt.contains("xxxx"), "{prompt}");
 }
 
 #[tokio::test]
@@ -470,4 +491,37 @@ async fn memories_of_one_name_are_not_mixed_up_and_whole_ones_fit_a_summary() {
     let files = walk(&p.dir.path().join("memory"));
     let aim = files.iter().find(|f| f.ends_with("aim.md") && !f.to_string_lossy().contains("old")).unwrap();
     assert!(std::fs::read_to_string(aim).unwrap().contains("ggg"));
+}
+
+struct NewSoul;
+
+impl Plugin for NewSoul {
+    fn name(&self) -> &str {
+        "stands-in"
+    }
+    fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+        to.section(Section::new("Who you are", "You wrote this.", 3_000, || Some("I AM NEW".into())).in_place_of(&["SOUL.md"]));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_section_in_place_of_a_file_stays_also_if_the_files_fill_a_small_prompt() {
+    let p = Place::new();
+    std::fs::write(p.dir.path().join("agents/ada/SOUL.md"), "OLD ".repeat(1_000)).unwrap();
+    std::fs::write(p.dir.path().join("agents/ada/USER.md"), "u".repeat(5_000)).unwrap();
+    let sent = p.sent.clone();
+    let mut c = p.config(&[], Adds::default());
+    c.model = Arc::new(Small(Does::new(move |r, _| {
+        sent.lock().unwrap().push((r.system.to_string(), String::new()));
+        says("done")
+    }), 8_000));
+    c.plugins = vec![Arc::new(NewSoul)];
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("one", &mut |_| {}).await.unwrap();
+    agent.compact("").await;
+    agent.say("two", &mut |_| {}).await.unwrap();
+    for prompt in p.prompts() {
+        assert!(prompt.contains("I AM NEW") && !prompt.contains("OLD OLD") && prompt.contains("uuuu"), "{prompt}");
+    }
 }

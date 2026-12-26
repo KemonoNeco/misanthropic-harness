@@ -64,8 +64,13 @@ impl Default for Reviews {
 impl Reviews {
     /// Whether the model may see what was said in this project folder.
     pub fn may_see(&self, project: &str) -> bool {
-        self.folders.as_ref().is_none_or(|all| all.iter().any(|f| is_in(project, f)))
+        may_see(&self.folders, project)
     }
+}
+
+/// Whether a project folder is in one of these. Without a list, all are.
+pub(crate) fn may_see(folders: &Option<Vec<PathBuf>>, project: &str) -> bool {
+    folders.as_ref().is_none_or(|all| all.iter().any(|f| is_in(project, f)))
 }
 
 /// Why a run did not get done. What it should do is still due.
@@ -251,7 +256,10 @@ pub(crate) async fn alone(mut c: Config, growth: Alone, how: &Reviews, name: &st
     c.mcp.clear();
     c.lsp.clear();
     c.hold_back.clear();
-    c.tools = Some(TOOLS.iter().map(|t| t.to_string()).collect());
+    // Earlier conversations can be from other folders of the same repository, which this model may not see, or one that reads
+    // its drafts later.
+    let is_open = how.folders.is_none() && how.passed;
+    c.tools = Some(TOOLS.iter().filter(|t| is_open || !t.starts_with("History")).map(|t| t.to_string()).collect());
     c.options.max_steps = how.steps;
     if let Some(folder) = &how.record {
         c.record = Recorder::to(&folder.join("review")).map_err(|e| format!("The record can't be written: {e}."))?;
@@ -295,10 +303,11 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
 
     let new: Vec<_> = parts.iter().filter(|p| p.id > from).cloned().collect();
     let profile = c.memory.as_ref().and_then(|m| std::fs::read_to_string(m.join("user/profile.md")).ok()).unwrap_or_default();
-    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile };
+    let mode = Mode::Review { from, drafts: !how.passed, talk: talk.clone(), profile, project: about.project.clone() };
     let mut done = Done::default();
     if new.iter().any(|p| matches!(p.what, What::User(_))) {
-        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset);
+        let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
+        let task = task(growth, &learned, &new, &digest::digest(parts, from, how.digest), offset, may_see);
         c.over = Some(session.into());
         let before = learned.journal().last().map_or(0, |c| c.id);
         done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", task).await?;
@@ -317,13 +326,13 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     Ok(done)
 }
 
-fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32) -> String {
+fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32, may_see: impl Fn(&str) -> bool) -> String {
     let mut text = prompts::review(growth);
     if growth.character {
         let f = signs::Figures::of(new, offset);
         let figures: Vec<_> = signs::Figures::NAMES.iter().filter_map(|n| Some(format!("- {n}: {}", f.named(n)?))).collect();
         text += &format!("\n\nWhat the harness counted, for `figure`:\n{}", figures.join("\n"));
-        let topics = topics::list(learned);
+        let topics = topics::list(learned, may_see);
         let topics = if topics.is_empty() { "none yet".into() } else { topics };
         text += &format!("\n\nYour topics so far:\n{topics}");
         if learned.read(SELF).is_none() {

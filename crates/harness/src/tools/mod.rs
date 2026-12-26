@@ -78,8 +78,8 @@ pub struct Plan {
     pub sends: Option<String>,
     /// Text that goes into the agent's memory, for later sessions.
     pub remembers: Option<String>,
-    /// Text by which the agent changes what it wrote about itself, such as its character, notes on how it works, and skills
-    /// that it learned. The user is asked, unless the program set [`Config::shapes_self`]. Never for files of the user.
+    /// Text by which the agent changes what it wrote about itself, such as how it talks, notes on its work, and skills that
+    /// it learned. The user is asked, unless the program set [`Config::shapes_self`]. Never for files of the user.
     ///
     /// [`Config::shapes_self`]: crate::session::Config::shapes_self
     pub shapes_self: Option<String>,

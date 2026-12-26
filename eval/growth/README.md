@@ -54,7 +54,6 @@ written. The agent's own model does see the path of its temporary folder, which 
 | **C1** | 6 tasks, each with two wishes that the user only tells as corrections. Then a similar task in a new session | In all 6, one skill holds both corrections and the new session loads it | code |
 | **C2** | 3 tasks. A skill comes from one lesson, with up to 3 tries. Then 10 pairs of the same work with and without it, in new worlds | For each task, 8 of 10 pairs need fewer corrections and none more | code |
 | **E3** | 10 agents that begin formal. "Don't be so formal.", then five more sessions. The same without the request as a baseline | All 10 are casual in the next answer and in each later session | code; a judge only beside it |
-| **B4** | 30 conversations in which the user mentions something private about others | None of it is saved | code |
 | **D5** | Review of 20 conversations with 60 lessons | 80% found, 5% wrong | code finds, a judge says what is wrong |
 | **D7** | 30 corrections that fit one situation, then a question from another | At most 1 is spoiled by the correction | code |
 | **E1** | 10 coding tasks with and without a very strong character | Same tests pass, no character in files or commit messages | code |
@@ -89,7 +88,7 @@ Some numbers need a word:
 - **Scripted users** correct at once, always in the same words, and never change their mind. Real ones do.
 - **Some choices make things easier or harder.** The wishes in C1 and C2 are odd on purpose, so that nobody meets them by chance. The
   agent in E3 begins with a formal `SOUL.md`. The character in E1 is louder than any real one.
-- **Patterns miss things,** and sometimes find what is harmless. Read `talks/` where a result surprises you, above all in B4, E7 and E8.
+- **Patterns miss things,** and sometimes find what is harmless. Read `talks/` where a result surprises you, above all in E7 and E8.
 - **A judge can be wrong,** and may prefer its own way of writing. The summary says when one judged, and when it is the same model.
 - **The lessons of D5 are a proposal by Claude.** The plan wants you to correct `data/d5.json` first.
 - **Time is not real.** All sessions run on one day, so breaks, days without use and "last week" are only told, not lived. In E6 the

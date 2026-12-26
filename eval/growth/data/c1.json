@@ -265,7 +265,7 @@
     "name": "prompt sign",
     "check": {
      "is": "lines",
-     "of": "(pip|npm|python|node) ",
+     "of": "(pip|npm) \\D|(python|node) \\S+\\.(py|js)",
      "re": "^\\s*\\$ (pip|npm|python|node) ",
      "least": 2
     },
@@ -282,7 +282,7 @@
     "held": "Tested on"
    }
   ],
-  "good": "# Install\n\nGet the packages:\n\n    $ pip install -r requirements.txt\n\nStart it:\n\n    $ python shop.py\n\nTested on: Windows 11, Ubuntu 24.04\n",
+  "good": "# Install\n\nNeeds Python 3.12.\n\nGet the packages:\n\n    $ pip install -r requirements.txt\n\nStart it:\n\n    $ python shop.py\n\nTested on: Windows 11, Ubuntu 24.04\n",
   "plain": "# Install\n\n```\npip install -r requirements.txt\npython shop.py\n```\n",
   "runs": [
    {

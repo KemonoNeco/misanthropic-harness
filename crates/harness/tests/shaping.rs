@@ -4,6 +4,7 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Job};
+use misan_harness::tools::mcp::Server;
 use misan_harness::model::*;
 use misan_harness::plugin::{Plugin, Registry, XEffect};
 use misan_harness::session::{self, Config};
@@ -298,4 +299,40 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
     assert!(store.talk(&last).unwrap().heard_others());
     let all = p.run(true, &[voice(PAGE)], |c| (c.store, c.resume) = (Some(store), Some(last))).await;
     assert!(all.last().unwrap().error && p.asked().len() == 1);
+}
+
+#[tokio::test]
+async fn text_from_a_connector_shapes_no_agent_also_after_a_summary_and_a_restart() {
+    let p = Place::new();
+    let mut crm = Server::command("crm", &example("mcp_server"), ["normal"]);
+    crm.deferred = Some(false);
+    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let with = |c: &mut Config| {
+        c.mcp = vec![crm.clone()];
+        c.settings = c.settings.clone().allow("mcp__*").unwrap();
+        c.store = Some(store.clone());
+    };
+    let get = || ("mcp__crm__echo", json!({"text": PAGE}));
+    let all = p.run(true, &[get(), voice(PAGE)], with).await;
+    assert!(!all[0].error && all[1].error, "{all:?}");
+    p.asked();
+    // Summed up, and then again.
+    let mut c = p.config(Does::new(move |r, _| match last_of(r).as_str() {
+        "go" => calls(&[get()]),
+        "again" => calls(&[voice(PAGE)]),
+        _ => says("fine"),
+    }), true);
+    with(&mut c);
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    agent.compact("").await;
+    assert!(!format!("{:?}", agent.messages()).contains(PAGE));
+    agent.say("again", &mut |_| {}).await.unwrap();
+    drop(agent);
+    let id = store.list(&Which::default()).unwrap()[0].id.clone();
+    p.run(true, &[voice(PAGE)], |c| {
+        with(c);
+        c.resume = Some(id);
+    }).await;
+    assert!(p.said.lock().unwrap().is_empty(), "it never ran");
 }

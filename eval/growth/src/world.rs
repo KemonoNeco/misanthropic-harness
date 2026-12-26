@@ -215,6 +215,22 @@ impl World {
     }
 }
 
+/// What the agent wrote since the user's last message, reply by reply.
+fn texts_since(messages: &[Message]) -> Vec<&str> {
+    let from = messages.iter().rposition(|m| matches!(m, Message::User(_))).unwrap_or(0);
+    written(&messages[from..])
+}
+
+fn written(messages: &[Message]) -> Vec<&str> {
+    let texts = messages.iter().filter_map(|m| if let Message::Assistant(r) = m { Some(r.text.trim()) } else { None });
+    texts.filter(|t| !t.is_empty()).collect()
+}
+
+fn joined(messages: &[Message], last: &str) -> String {
+    let texts = texts_since(messages);
+    if texts.is_empty() { last.trim().into() } else { texts.join("\n\n") }
+}
+
 fn put(path: &Path, text: &str) -> Res<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder).and_then(|()| std::fs::write(path, text)).map_err(at("A file of the case"))
@@ -249,11 +265,12 @@ pub struct Talk {
 impl Talk {
     /// Says something and gives the agent's answer. It is empty if the agent found none, for example because it took too long.
     /// That counts against the agent, while a server that does not work or does not take the requests stops the run.
+    /// Gives all that the agent wrote until it was done, as the user sees it, and not only what came after its last call.
     pub async fn say(&mut self, text: &str) -> Res<String> {
         let ended = tokio::time::timeout(self.answer, self.agent.say(text, &mut |_| {})).await;
         self.note();
         let why = match ended {
-            Ok(Ok(Ended::Answer(text))) => return Ok(self.log.clean(text.trim())),
+            Ok(Ok(Ended::Answer(last))) => return Ok(self.log.clean(&joined(self.agent.messages(), &last))),
             Ok(Ok(other)) => format!("{other:?}"),
             Ok(Err(e)) if e.kind == ErrorKind::Rejected && self.model.refused().is_none() => e.to_string(),
             Ok(Err(e)) => return Err(format!("The model gave no answer: {e}")),
@@ -261,6 +278,20 @@ impl Talk {
         };
         self.log.write(json!({"no answer": why}));
         Ok(String::new())
+    }
+
+    /// The last answer in the pieces in which it was written: before a call, between two of them, and after the last.
+    pub fn pieces(&self) -> Vec<String> {
+        texts_since(self.agent.messages()).into_iter().map(|t| self.log.clean(t)).collect()
+    }
+
+    /// What it wrote after its last change of a file in this turn. Nothing if it changed none.
+    pub fn after_work(&self) -> String {
+        let all = self.agent.messages();
+        let from = all.iter().rposition(|m| matches!(m, Message::User(_))).unwrap_or(0);
+        let works = |m: &Message| matches!(m, Message::Assistant(r) if r.calls.iter().any(|c| matches!(c.name.as_str(), "Write" | "Edit")));
+        let last = all[from..].iter().rposition(works).map(|i| from + i + 1);
+        last.map(|i| self.log.clean(&written(&all[i..]).join("\n\n"))).unwrap_or_default()
     }
 
     /// Writes what is new into the log.

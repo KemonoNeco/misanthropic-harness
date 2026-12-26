@@ -130,6 +130,15 @@ async fn a_review_has_few_tools_and_its_task_is_not_the_users_word() {
     tools.sort();
     assert_eq!(tools, ["HistoryRead", "HistorySearch", "MemoryRead", "MemorySave", "SelfChange", "Skill", "SkillSave"]);
     assert!(matches!(sent[0], Message::Note(_)));
+    // Earlier conversations can be from a folder that is not cleared, for this model or one that gets its drafts.
+    let cleared = Reviews { folders: Some(vec![w.dir.path().join("project")]), ..w.reviews() };
+    for how in [cleared, Reviews { passed: false, ..w.reviews() }] {
+        w.talk(&[("Hello there my friend", vec![])]).await;
+        let id = w.ids().remove(0);
+        w.review(&id, vec![], &how).await.0.unwrap();
+        let tools: Vec<_> = w.model.lock().unwrap().sent.lock().unwrap()[0].1.iter().map(|(n, _)| n.clone()).collect();
+        assert!(tools.contains(&"SkillSave".into()) && !tools.iter().any(|t| t.starts_with("History")), "{tools:?}");
+    }
 }
 
 #[tokio::test]
@@ -466,6 +475,21 @@ async fn topics_from_folders_that_are_not_cleared_stay_here_in_a_tidy_up() {
 }
 
 #[tokio::test]
+async fn a_review_hears_of_no_topic_from_a_folder_that_is_not_cleared() {
+    let w = World::new();
+    w.talk(&[("Hello there my friend", vec![])]).await;
+    let id = w.ids().remove(0);
+    w.put("learned/observations/here.md", &format!("About: Likes boats.\n- 2026-12-01 | {id} | talk | for | \"boats\"\n"));
+    // Already part of the character, but still from elsewhere.
+    w.put("learned/observations/merger.md", "About: Plans a merger.\n- 2026-12-01 | gone | talk | for | \"merger\"\n- 2026-12-02 | x | applied\n");
+    let cleared = Reviews { folders: Some(vec![w.dir.path().join("project")]), ..w.reviews() };
+    let sent = format!("{:?}", w.review(&id, vec![], &cleared).await.1);
+    assert!(sent.contains("Likes boats") && !sent.contains("merger"), "{sent}");
+    w.learned().keep("reviewed", |r: &mut Value| r["seen"] = json!({})).unwrap();
+    assert!(format!("{:?}", w.review(&id, vec![], &w.reviews()).await.1).contains("merger"));
+}
+
+#[tokio::test]
 async fn a_change_that_failed_can_be_done_over_and_the_warning_about_others_goes_on() {
     let w = World::new();
     w.put(SELF, "I am Ada.\n");
@@ -516,4 +540,109 @@ async fn a_review_is_only_told_of_what_it_can_do() {
             assert_eq!(sent.contains(word), on, "{word} {character} {skills}: {sent}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_user_hears_of_drafts_and_can_agree_or_drop_them() {
+    let w = World::new();
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting, and be brief", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![
+        change("self", json!({"new": "I am brief.", "quote": "be brief"})),
+        skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "answer to begin"})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    let agree = change("draft", json!({"draft": 1, "quote": "yes keep that"}));
+    let t = w.talk(&[("Hello", vec![call("LearnedUndo", json!({}))]), ("Yes, keep that", vec![agree]), ("Not the other", vec![call("LearnedUndo", json!({"drop_draft": 2}))])]).await;
+    let told = w.events();
+    assert_eq!(told.iter().filter(|e| e.contains("if you agree. Draft")).count(), 2, "{told:?}");
+    assert!(t.results[0].text.contains("wait for the user's yes:\n- Draft 1") && t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    assert!(w.text(SELF).as_deref() == Some("I am brief.\n") && drafts(&w.learned()).is_empty() && !w.ada().join("learned/skills").exists());
+    w.talk(&[("Hello", vec![])]).await;
+    assert!(!w.events().iter().any(|e| e.contains("Draft")), "it is told once");
+}
+
+#[tokio::test]
+async fn a_draft_of_a_tidy_up_is_seen_by_those_who_may_see_what_it_rests_on() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    ready(&w, "jokes").await;
+    let folders = |f: &str| Some(vec![w.dir.path().join(f)]);
+    let weak = Reviews { passed: false, folders: folders("project"), ..w.reviews() };
+    w.tidy(vec![change("self", json!({"new": "I joke.", "topics": ["jokes"]}))], &weak).await;
+    assert_eq!(drafts(&w.learned()).len(), 1);
+    let (_, sent) = w.tidy(vec![], &Reviews { folders: folders("other"), ..w.reviews() }).await;
+    assert!(!sent.contains("I joke."), "{sent}");
+    let accept = change("draft", json!({"draft": 1}));
+    w.tidy(vec![accept], &Reviews { folders: folders("project"), ..w.reviews() }).await;
+    assert!(w.text(SELF).unwrap().contains("I joke."));
+}
+
+#[tokio::test]
+async fn a_draft_from_a_folder_that_is_not_cleared_is_shown_to_the_user_alone() {
+    let mut w = World::new();
+    w.talk(&[("Begin", vec![]), ("Be brief about the merger", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![change("self", json!({"new": "I am brief.", "quote": "be brief about the merger"}))];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.events();
+    let look = || [("Hello", vec![call("LearnedUndo", json!({}))])];
+    w.growth.folders = Some(vec![w.dir.path().join("other")]);
+    let t = w.talk(&look()).await;
+    assert!(w.events().iter().any(|e| e.contains("merger")), "the user sees it");
+    let sent = format!("{:?} {:?} {}", t.results, t.notes, t.system);
+    assert!(sent.contains("Draft 1: from a folder that is not cleared") && !sent.contains("merger"), "{sent}");
+    w.growth.folders = Some(vec![w.dir.path().join("project")]);
+    assert!(w.talk(&look()).await.results[0].text.contains("merger"));
+}
+
+#[tokio::test]
+async fn a_note_of_a_tidy_up_counts_as_from_all_that_it_had_read() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    ready(&w, "jokes").await;
+    let folders = |f: &str| Some(vec![w.dir.path().join(f)]);
+    let weak = Reviews { passed: false, folders: folders("project"), ..w.reviews() };
+    // It names no topic, though its text is from one.
+    w.tidy(vec![change("note", json!({"name": "secret", "text": "The user said: joke more"}))], &weak).await;
+    assert_eq!(drafts(&w.learned()).len(), 1);
+    let (_, sent) = w.tidy(vec![], &Reviews { folders: folders("other"), ..w.reviews() }).await;
+    assert!(!sent.contains("The user said: joke more"), "{sent}");
+}
+
+#[tokio::test]
+async fn a_draft_for_a_part_that_is_off_waits_and_a_line_on_what_was_done_is_no_news() {
+    let mut w = World::new();
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![])]).await;
+    let id = w.ids().remove(0);
+    let list = vec![
+        skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "answer to begin"})),
+        change("together", json!({"text": "We wrote a mail."})),
+        change("self", json!({"new": "I am plain.", "quote": "leave out the greeting"})),
+    ];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    w.growth.skills = false;
+    let (_, sent) = w.tidy(vec![change("draft", json!({"draft": 1}))], &w.reviews()).await;
+    assert!(!sent.contains("Draft 1,") && !w.ada().join("learned/skills").exists(), "{sent}");
+    w.events();
+    w.talk(&[("Hello", vec![])]).await;
+    let told = w.events();
+    assert!(told.len() == 1 && told[0].contains("Draft 2"), "{told:?}");
+    assert_eq!(drafts(&w.learned()).len(), 2);
+    w.growth.skills = true;
+    w.talk(&[("Hello", vec![])]).await;
+    let told = w.events();
+    assert!(told.len() == 1 && told[0].contains("Draft 1"), "{told:?}");
+}
+
+#[tokio::test]
+async fn a_tidy_up_can_not_write_a_skill_anew_by_joining_it_with_itself() {
+    let w = World::new();
+    let s = skill("mails", "mails to clients", json!({"quote": "leave out the greeting", "corrects": "Answer to Begin"}));
+    let more = skill("owner", "owner lines of files", json!({"quote": "leave out the greeting", "corrects": "Answer to Begin"}));
+    w.talk(&[("Begin", vec![]), ("Leave out the greeting", vec![s, more])]).await;
+    let text = w.text("learned/skills/mails/SKILL.md");
+    w.tidy(vec![skill("mails", "something made up", json!({"joins": ["mails"]}))], &w.reviews()).await;
+    assert_eq!(w.text("learned/skills/mails/SKILL.md"), text);
 }

@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 const DAY: u64 = 24 * 60 * 60;
 
 /// Whether the model may see what was taken from this conversation. Of one that is gone, nobody knows where it was.
-fn may_see(how: &Reviews, store: Option<&Store>, session: &str) -> bool {
+pub(crate) fn may_see(how: &Reviews, store: Option<&Store>, session: &str) -> bool {
     how.folders.is_none() || store.and_then(|s| s.get(session).ok()).is_some_and(|s| how.may_see(&s.project))
 }
 
@@ -50,13 +50,18 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
     let learned = Learned::new(&agents.join(agent), c.utc_offset.unwrap_or(0));
     let now = SystemTime::now();
     let first = learned.journal().last().map_or(0, |c| c.id);
-    let mode = Mode::TidyUp { batch: format!("tidy-{}-{first}", seconds(now)), drafts: !how.passed };
     let store = c.store.clone();
     let topics = ready(&learned, growth, how, store.as_ref());
+    // Any of its changes can hold what it read in any of the topics.
+    let project = |s: &str| store.as_ref().and_then(|t| t.get(s).ok()).map_or(String::new(), |s| s.project);
+    let mut projects: Vec<_> = topics.iter().flat_map(|t| t.sessions()).map(project).collect();
+    projects.sort();
+    projects.dedup();
+    let mode = Mode::TidyUp { batch: format!("tidy-{}-{first}", seconds(now)), drafts: !how.passed, projects };
     put_away(&learned, growth, &mode, seconds(now))?;
 
     let mut done = Done::default();
-    let task = task(&learned, growth, how, store.as_ref(), &topics);
+    let task = task(&learned, growth, how, &topics);
     if let Some(task) = task {
         // Its own work, not a conversation about a project.
         (c.store, c.memory, c.over) = (None, None, None);
@@ -117,7 +122,7 @@ fn put_away(learned: &Learned, growth: &Growth, mode: &Mode, now: u64) -> Result
 }
 
 /// What the agent has to look at. Nothing if there is too little to tidy.
-fn task(learned: &Learned, growth: &Growth, how: &Reviews, store: Option<&Store>, ready: &[topics::Topic]) -> Option<String> {
+fn task(learned: &Learned, growth: &Growth, how: &Reviews, ready: &[topics::Topic]) -> Option<String> {
     let mut text = prompts::TIDY_UP.to_string();
     let mut any = !ready.is_empty();
     if growth.character {
@@ -141,7 +146,7 @@ fn task(learned: &Learned, growth: &Growth, how: &Reviews, store: Option<&Store>
         text += &format!("\n\nYour learned skills:\n{}", lines.join("\n"));
     }
     if how.passed {
-        let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| may_see(how, store, &d.session)).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();
+        let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| d.is_on(growth.character, growth.skills) && d.may_go_to(&how.folders)).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();
         if !waiting.is_empty() {
             any = true;
             text += "\n\nDrafts by a weaker model, whose quotes were checked. Put those into effect that are right and useful, with what=draft:\n";

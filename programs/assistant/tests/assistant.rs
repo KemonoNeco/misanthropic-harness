@@ -129,3 +129,50 @@ async fn the_log_hears_how_a_turn_ended() {
     let all = format!("{:?}", log.all().unwrap());
     assert!(all.contains("StepLimit") && all.contains("500"), "{all}");
 }
+
+/// Says what it was told, and tries to read the rules.
+struct Tested(std::path::PathBuf, Mutex<Vec<String>>);
+
+impl Model for Tested {
+    fn name(&self) -> &str {
+        "tested"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.1.lock().unwrap().push(format!("{} {:?}", r.system, r.messages));
+        let write = json!({"file_path": "out.txt", "content": "done"});
+        let reply = if r.messages.len() == 1 { calls(&[("Read", json!({"file_path": self.0})), ("Write", write)]) } else { says("I did it") };
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_can_be_run_with_the_text_of_each_version_and_without_the_rules() {
+    use misan_plugin_outcomes::proof::{Proof, Try};
+    let dir = tempfile::tempdir().unwrap();
+    let at = |n: &str| dir.path().join(n);
+    let file = |n: &str, text: &str| {
+        std::fs::create_dir_all(at(n).parent().unwrap()).unwrap();
+        std::fs::write(at(n), text).unwrap();
+    };
+    for t in ["one", "two", "three"] {
+        file(&format!("tasks/{t}/task.md"), &format!("Do {t}."));
+        file(&format!("rules/{t}.md"), "GRADE BY THIS");
+    }
+    file("SKILL.md", "OLD WAY");
+    let (tasks, rules, files, aside) = (at("tasks"), at("rules"), [at("SKILL.md")], ["three".to_string()]);
+    let t = Try { what: "w", expects: "e", with: "m", tasks: &tasks, rules: &rules, files: &files, aside: &aside, times: 2 };
+    let proof = Proof::fix(&at("proofs/p"), &t).unwrap();
+    file("SKILL.md", "NEW WAY");
+    proof.start().unwrap();
+    let model = Arc::new(Tested(at("rules/one.md"), Mutex::default()));
+    let mut runs = 0;
+    while let Some(t) = misan_assistant::trial::next(&at("proofs/p"), model.clone(), None, vec![]).await.unwrap() {
+        assert!(t.said == "I did it" && t.work.join("out.txt").is_file() && t.rules.is_some(), "{t:?}");
+        proof.grade(&t.run, 5).unwrap();
+        runs += 1;
+    }
+    let sent = model.1.lock().unwrap();
+    let with = |word: &str| sent.iter().filter(|s| s.contains(word)).count();
+    // Two requests for each run, and half of the runs with each version.
+    assert!(runs == 12 && with("OLD WAY") == 12 && with("NEW WAY") == 12 && with("GRADE BY THIS") == 0, "{runs} {sent:?}");
+}

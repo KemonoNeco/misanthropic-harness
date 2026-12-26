@@ -4,6 +4,7 @@
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
 
 mod jobs;
+pub mod trial;
 
 use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
@@ -82,6 +83,11 @@ impl Choices {
     /// Whether the model runs on this computer, so that nothing leaves it.
     pub fn is_local(&self) -> bool {
         self.url.as_deref().is_some_and(is_local)
+    }
+
+    /// The project folders that the model may see. Nothing if that is all of them.
+    pub fn folders(&self) -> Option<Vec<PathBuf>> {
+        (!self.is_local()).then(|| self.cleared.clone())
     }
 
     /// The model with this name, or the chosen one.
@@ -194,7 +200,7 @@ impl Assistant {
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
         let store = Store::open(&home.join("sessions"))?;
-        let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), ..Growth::default() };
+        let growth = Growth { character: choices.has(Part::Character), skills: choices.has(Part::Skills), folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
         let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews });
@@ -292,7 +298,7 @@ impl Parts {
     fn reviews(&self) -> Reviews {
         Reviews {
             passed: self.choices.passed,
-            folders: (!self.choices.is_local()).then(|| self.choices.cleared.clone()),
+            folders: self.choices.folders(),
             record: Some(self.home.join("record")),
             used: Arc::default(),
             ..self.reviews.clone()
