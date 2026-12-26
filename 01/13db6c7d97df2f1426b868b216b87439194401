@@ -1,0 +1,27 @@
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_b1256632d658b4 21
+programs/assistant/src/bounds.rs
+  s_097e6c62d40087::t_648e2e95145892 1-230
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_3f2413d05e4896 6,26,83-86,90,99-100,245-247,256,261,315,444-450,463-466,471-475,507,557
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_9cd2469497f131 4,14,35,66-68,94-95,141-147,226,302-307,422-432,458-460,472,494-497
+programs/assistant/tests/bounds.rs
+  s_097e6c62d40087::t_87d38fa3fac6ea 1-205
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0113db6c7d97df2f1426b868b216b87439194401",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
