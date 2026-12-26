@@ -557,7 +557,7 @@ impl Parts {
 
     fn local_model(&self) -> Option<LocalModel> {
         let c = &self.choices;
-        c.is_local().then(|| LocalModel { address: c.url.clone().unwrap_or_default(), model: c.model.clone() })
+        c.is_local().then(|| LocalModel { address: c.url.clone().unwrap_or_default(), model: c.model.clone(), key: self.key.clone() })
     }
 }
 

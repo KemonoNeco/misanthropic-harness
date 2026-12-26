@@ -278,6 +278,15 @@ async fn a_skill_is_not_proven_until_it_was_used_without_a_correction() {
     let t = w.talk(&[("Write a mail", load()), ("Thanks!", vec![])]).await;
     assert!(listed(&t).contains("mails (not proven yet)"));
     assert!(listed(&w.talk(&[("Hi", vec![])]).await).contains("\nmails: mails to clients"));
+
+    // What the new text showed says nothing about the old one, once that is back.
+    assert!(!learn(&w, "mails", "mails to everybody").await.results[0].error);
+    let id = w.journal().last().unwrap().id;
+    w.talk(&[("Write a mail", load()), ("Thanks!", vec![])]).await;
+    assert!(listed(&w.talk(&[("Hi", vec![])]).await).contains("\nmails: mails to everybody"));
+    let t = w.talk(&[("I want the old one", vec![call("LearnedUndo", json!({"undo": id}))])]).await;
+    assert!(!t.results[0].error, "{:?}", t.results);
+    assert!(listed(&w.talk(&[("Hi", vec![])]).await).contains("mails (not proven yet): mails to clients"));
 }
 
 #[tokio::test]

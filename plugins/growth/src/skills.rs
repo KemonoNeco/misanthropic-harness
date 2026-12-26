@@ -25,6 +25,11 @@ pub fn file(name: &str) -> String {
     format!("{FOLDER}/{name}/SKILL.md")
 }
 
+/// The skill that this file belongs to.
+pub fn of_file(file: &str) -> Option<&str> {
+    file.strip_prefix(FOLDER)?.strip_prefix('/')?.strip_suffix("/SKILL.md")
+}
+
 pub fn names(learned: &Learned) -> Vec<String> {
     learned.names(FOLDER, None).into_iter().filter(|n| learned.read(&file(n)).is_some()).collect()
 }
@@ -70,6 +75,11 @@ pub fn used(here: &Here, name: &str) {
 
 pub fn was_corrected(here: &Here, name: &str) {
     change(here, name, |u| u.since.iter_mut().filter(|(s, _)| *s == here.session).for_each(|(_, c)| *c = true));
+}
+
+/// Its text changed, so it has to prove itself anew.
+pub fn is_other_now(here: &Here, name: &str) {
+    change(here, name, |u| (u.since, u.proven, u.last) = (vec![], false, u.last.max(seconds(SystemTime::now()))));
 }
 
 pub fn uses_of(learned: &Learned) -> All {
@@ -328,7 +338,6 @@ pub fn apply(here: &Here, a: &Args, evidence: String, others: bool, draft: Optio
     let beside = names(&here.learned).iter().find(same_talk).filter(|_| is_new).map_or(String::new(), |n| {
         format!(" You also wrote the skill {n} in this conversation. If both are for the same kind of task, make one of them with `joins`.")
     });
-    // It has to prove itself anew.
-    change(here, &a.name, |u| (u.since, u.proven, u.last) = (vec![], false, u.last.max(seconds(SystemTime::now()))));
+    is_other_now(here, &a.name);
     Ok(format!("Saved. It is in the list of skills from the next session on.{beside}"))
 }

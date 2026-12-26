@@ -518,7 +518,11 @@ impl Training {
     fn tidy(&self, s: &mut State) -> Result<Vec<String>, String> {
         let mut says = vec![];
         let mut unfit = |id: &str| -> Result<bool, String> {
-            let a = self.about(id)?;
+            // Its folder may have been deleted. The local model has to run without it then.
+            let Ok(a) = self.about(id) else {
+                says.push(format!("The adapter {id} was switched off: its folder is gone or can't be read."));
+                return Ok(true);
+            };
             let why = if a.base == self.0.options.base { self.unfit(&a)? } else { None };
             says.extend(why.iter().map(|w| format!("The adapter {id} for {} was switched off: {w}.", a.purpose.name())));
             Ok(why.is_some())

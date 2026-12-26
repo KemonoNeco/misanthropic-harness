@@ -22,6 +22,13 @@ pub async fn works(python: &str) -> Res<()> {
     }
 }
 
+/// Whether unittest itself says that at least one test ran and all passed. The exit code alone does not tell, since a module can end
+/// Python with code 0 before any test.
+fn passed(said: &str) -> bool {
+    let ran = |l: &str| l.strip_prefix("Ran ").and_then(|r| r.split(' ').next()?.parse::<u32>().ok()).is_some_and(|n| n > 0);
+    said.lines().any(ran) && said.lines().any(|l| l == "OK" || l.starts_with("OK ("))
+}
+
 /// Whether the tests of this module pass, and what they said. The variables of this program, which can hold keys, are not
 /// handed on. That is no sandbox: the code can still read and write files.
 pub async fn tests(python: &str, folder: &Path, module: &str) -> Res<(bool, String)> {
@@ -33,8 +40,22 @@ pub async fn tests(python: &str, folder: &Path, module: &str) -> Res<(bool, Stri
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let child = c.spawn().map_err(at(format!("{python} does not start")))?;
     match tokio::time::timeout(LONGEST, child.wait_with_output()).await {
-        Ok(Ok(o)) => Ok((o.status.success(), String::from_utf8_lossy(&o.stderr).into_owned())),
+        Ok(Ok(o)) => {
+            let said = String::from_utf8_lossy(&o.stderr).into_owned();
+            Ok((o.status.success() && passed(&said), said))
+        }
         Ok(Err(e)) => Err(format!("{python}: {e}")),
         Err(_) => Ok((false, format!("The tests took longer than {} seconds.", LONGEST.as_secs()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::passed;
+
+    #[test]
+    fn an_end_without_any_test_does_not_pass() {
+        assert!(passed("..\n---\nRan 2 tests in 0.001s\n\nOK\n") && passed("Ran 1 test in 0.0s\r\n\r\nOK (skipped=1)\r\n"));
+        assert!(!passed("") && !passed("Ran 0 tests in 0.0s\n\nOK\n") && !passed("Ran 2 tests in 0.0s\n\nFAILED (failures=1)\n"));
     }
 }

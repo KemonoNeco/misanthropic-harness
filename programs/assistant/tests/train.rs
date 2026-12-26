@@ -365,6 +365,11 @@ async fn the_commands_lead_from_corrections_to_an_adapter_that_is_on_and_back() 
     a.store().delete(&session).unwrap();
     lab.train().await;
     assert_eq!(pairs().len(), before - 1);
+
+    // One that was cut short does not keep the program from starting, and what is left of the texts is gone.
+    std::fs::write(&file, "[{\"sess").unwrap();
+    lab.train().await;
+    assert!(!file.exists());
 }
 
 /// I10 and I12, for too few cases.

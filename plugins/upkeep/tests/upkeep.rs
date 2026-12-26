@@ -703,7 +703,7 @@ async fn a_job_with_a_local_model_waits_until_that_is_loaded_or_the_card_is_free
         p.folder.add("b", START + 1);
         let other = Folder::new(&p.dir.path().join("other"));
         other.add("c", START + 2);
-        let model = Some(LocalModel { address: address.into(), model: None });
+        let model = Some(LocalModel { address: address.into(), model: None, key: None });
         let job = Arc::new(Made { model, ..made(&p.folder, PLENTY, quick) });
         let cloud = Made { name: "cloud", ..made(&other, PLENTY, quick) };
         let jobs: Vec<Arc<dyn Job>> = vec![job.clone(), Arc::new(cloud)];

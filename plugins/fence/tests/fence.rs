@@ -344,3 +344,16 @@ async fn what_a_script_made_is_also_taken_away_if_the_program_was_cut_off() {
     assert!(back.left.is_empty() && place.join("work/old.txt").exists() && !place.join("work/made.txt").exists(), "{back:?}");
     assert_eq!(rights(&place.join("work")), before);
 }
+
+#[tokio::test]
+async fn a_script_that_never_started_leaves_no_step_behind() {
+    let rig = Rig::new();
+    let file = rig.kit.project().join("fixed.txt");
+    std::fs::write(&file, "x").unwrap();
+    // Not even its owner may change its rights now.
+    let out = std::process::Command::new("icacls").arg(native(&file)).args(["/deny", "*S-1-3-4:(WDAC)"]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let r = rig.call(json!({"language": "powershell", "script": "echo hi", "folder": "."}), []).await;
+    assert!(r.results[0].error && r.results[0].text.contains("fixed.txt"), "{}", r.results[0].text);
+    assert!(rig.undo.store().steps().unwrap().is_empty());
+}

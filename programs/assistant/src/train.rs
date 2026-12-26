@@ -286,7 +286,9 @@ impl Tests for Ask {
 
 fn write_pairs(file: &Path, all: &[Said]) -> Result<(), String> {
     let text = serde_json::to_vec_pretty(all).map_err(|e| e.to_string())?;
-    std::fs::write(file, text).map_err(|e| format!("{}: {e}", file.display()))
+    // Under another name first, so that it is there whole or not at all.
+    let new = file.with_extension("new");
+    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, file)).map_err(|e| format!("{}: {e}", file.display()))
 }
 
 fn read_pairs(file: &Path) -> Result<Option<Vec<Said>>, String> {
@@ -600,7 +602,18 @@ impl Train {
     fn forget_deleted(&self) -> Result<(), String> {
         for a in self.training.rounds()? {
             let file = self.pairs_of(&a.id);
-            let Some(mut all) = read_pairs(&file)? else { continue };
+            let mut all = match read_pairs(&file) {
+                Ok(Some(all)) => all,
+                Ok(None) => continue,
+                Err(_) => {
+                    // It must not keep the program from starting. If it was cut short, nobody can tell whose texts are in it, and they
+                    // may be of a deleted conversation. One that only can't be opened now stays for the next time.
+                    if std::fs::read(&file).is_ok() {
+                        std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                    }
+                    continue;
+                }
+            };
             let gone = all.iter().flat_map(|p| p.sessions.clone()).collect::<BTreeSet<_>>().into_iter().filter_map(|s| match self.store.get(&s) {
                 Ok(_) => None,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Some(Ok(s)),

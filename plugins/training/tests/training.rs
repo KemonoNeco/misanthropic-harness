@@ -421,6 +421,12 @@ async fn an_adapter_that_fails_a_test_or_changes_while_it_is_on_is_switched_off_
     let news = lab.open().await.1.unwrap();
     assert!(news.contains("adapter 0004 for talk was switched off"), "{news}");
     assert!(runs(&ids[0]) && lab.open().await.1.is_none());
+
+    // Its folder is gone. The local model runs without it after the next round.
+    std::fs::remove_dir_all(lab.at("training/rounds").join(&ids[0])).unwrap();
+    let says = round().await.unwrap_err();
+    assert!(says.contains("is done") && says.contains("adapter 0001 was switched off"), "{says}");
+    assert!(!runs(&ids[0]) && t.loaded().unwrap().is_empty() && lab.open().await.1.is_none());
 }
 
 /// I7 and I9: one step always leads back.

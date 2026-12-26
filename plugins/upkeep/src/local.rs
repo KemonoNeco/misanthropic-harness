@@ -6,12 +6,21 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// A model on a server of the user.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct LocalModel {
     /// Such as `http://localhost:1234/v1`.
     pub address: String,
     /// Its name, as the server lists it. Without one, any loaded model will do.
     pub model: Option<String>,
+    /// The key that the server wants, if any.
+    pub key: Option<String>,
+}
+
+/// Without the key.
+impl std::fmt::Debug for LocalModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.debug_struct("LocalModel").field("address", &self.address).field("model", &self.model).finish_non_exhaustive()
+    }
 }
 
 /// How much a graphics card has to do.
@@ -69,7 +78,11 @@ impl Computer for ThisComputer {
             let (Ok(client), Ok(address)) = (client, Url::parse(&model.address)) else { return false };
             for path in LISTS {
                 let Ok(url) = address.join(path) else { return false };
-                let answer = match client.get(url).send().await {
+                let mut ask = client.get(url);
+                if let Some(key) = &model.key {
+                    ask = ask.bearer_auth(key);
+                }
+                let answer = match ask.send().await {
                     Ok(answer) => answer,
                     // Nobody is there, or too busy to answer.
                     Err(_) => return false,
@@ -174,13 +187,16 @@ mod tests {
             for body in [r#"{"error":"Unexpected endpoint"}"#, r#"{"models":[{"name":"m"}]}"#] {
                 let (mut line, mut got) = (server.accept().await.unwrap().0, vec![0; 4096]);
                 let n = line.read(&mut got).await.unwrap();
-                asked.push(String::from_utf8_lossy(&got[..n]).lines().next().unwrap_or_default().to_string());
+                let got = String::from_utf8_lossy(&got[..n]).into_owned();
+                assert!(got.to_lowercase().contains("authorization: bearer k-1"), "{got}");
+                asked.push(got.lines().next().unwrap_or_default().to_string());
                 let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 line.write_all(head.as_bytes()).await.unwrap();
             }
             asked
         });
-        let model = LocalModel { address, model: Some("m".into()) };
+        let model = LocalModel { address, model: Some("m".into()), key: Some("k-1".into()) };
+        assert!(!format!("{model:?}").contains("k-1"));
         assert!(ThisComputer.loaded(&model).await);
         assert_eq!(served.await.unwrap(), ["GET /api/v0/models HTTP/1.1", "GET /api/ps HTTP/1.1"]);
         assert!(!ThisComputer.loaded(&model).await);

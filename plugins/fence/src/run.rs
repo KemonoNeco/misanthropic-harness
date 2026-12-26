@@ -405,18 +405,15 @@ impl Run {
         } else {
             Some(self.store.watch("A script", std::slice::from_ref(&self.folder), |p| self.stays(p))?)
         };
-        let step = watched.as_ref().map(|w| (w.id(), self.settings.project().to_path_buf()));
-        // It ends with the program, and before that when its time is up. A little more, since that is not looked at all the time.
-        let until = SystemTime::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0) + 60);
-        let inside = Inside::new(&self.own, &self.folder, watched.as_ref().map(Watched::place), step, Some(until))?;
-        if self.is_draft {
-            self.grant_drafts(&inside.container)?;
-        }
-        let held = watched.as_ref().map(|w| self.grant(&inside.container, w)).transpose()?.unwrap_or_default();
-        let place = tempfile_in(&self.own)?;
-        let given = place.0.join("given");
-        std::fs::create_dir(&given)?;
-        inside.container.grant(&given, Reach::All)?;
+        let (inside, held, place, given) = match self.ready(watched.as_ref()) {
+            Ok(ready) => ready,
+            Err(e) => {
+                // It never ran, so no step is to say that it changed something.
+                let _ = watched.map(Watched::done);
+                let _ = Open::over(&self.own);
+                return Err(e);
+            }
+        };
         let started = self.start(&inside, &place.0, &given, python.as_deref());
         let root = inside.letter.as_ref().map(Letter::root).unwrap_or_default();
         // Whatever happened, since its changes are there.
@@ -433,6 +430,23 @@ impl Run {
             End::With(code) => Output::error(format!("{text}\n\nIt ended with {code}.")),
             End::Stopped(why) => Output::error(format!("{text}\n\nIt was stopped, since {why}.")),
         })
+    }
+
+    /// Makes all that a script needs before it starts.
+    fn ready(&self, watched: Option<&Watched>) -> io::Result<(Inside, Vec<(PathBuf, File)>, Place, PathBuf)> {
+        let step = watched.map(|w| (w.id(), self.settings.project().to_path_buf()));
+        // It ends with the program, and before that when its time is up. A little more, since that is not looked at all the time.
+        let until = SystemTime::now() + Duration::from_secs(self.args.seconds.unwrap_or(SECONDS.0) + 60);
+        let inside = Inside::new(&self.own, &self.folder, watched.map(Watched::place), step, Some(until))?;
+        if self.is_draft {
+            self.grant_drafts(&inside.container)?;
+        }
+        let held = watched.map(|w| self.grant(&inside.container, w)).transpose()?.unwrap_or_default();
+        let place = tempfile_in(&self.own)?;
+        let given = place.0.join("given");
+        std::fs::create_dir(&given)?;
+        inside.container.grant(&given, Reach::All)?;
+        Ok((inside, held, place, given))
     }
 
     /// Takes the rights back and looks at what changed. Gives what is to be said about that.

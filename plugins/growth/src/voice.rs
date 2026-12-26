@@ -456,6 +456,7 @@ pub fn run_undo(here: &Here, job: &Job) -> Result<String, String> {
     let (made, later) = here.learned.undo(id, a.undo.is_none(), &here.why(reason, String::new(), job.heard_others()))?;
     let news: Vec<_> = made.iter().filter(|c| !c.file.starts_with("learned/observations")).cloned().collect();
     here.tell(&news, true);
+    made.iter().filter_map(|c| skills::of_file(&c.file)).for_each(|n| skills::is_other_now(here, n));
     // Else the next tidy-up would do again what the user did not want. Not if what comes back is itself the tidy-up.
     let was_undo = here.learned.journal().iter().any(|c| c.id == id && c.undoes.is_some());
     if made.iter().any(|c| c.file == SELF) && !was_undo {
