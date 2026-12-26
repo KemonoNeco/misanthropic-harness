@@ -446,7 +446,7 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 I3) and the 17 left in part I are only on the branch `claude/local-training`. Of the other 95, 62 held, 20 held in part and 13 were open. L3, L6 and B3 got better
 tests since, and G13 got the clearance for the runs of a proof, so that by the same reading 66 hold and 16 hold in part:
 - **Measured with a model before later changes, or not at all:** B5, C1, C2, D7, E8 and F6 in part, D5, E1, E3, E4, E5b, E9, F9 and F11 open.
-- **For the user to try or decide:** F3b, F7, H5, J1, J3 and K4 in part, E2, E11, E12, G1 and G10 open. For E2 there is no measurement yet either.
+- **For the user to try or decide:** F3b, F7, H5, J1, J3 and K4 in part, E2, E11, E12, G1 and G10 open. E2 can be measured since (`e2` in [eval/growth](../eval/growth)), which was not done with a model yet.
 - **In part for a limit that its row names:** L1 (started by hand, there is no CI), A6, F10 and G6.
 
 | ID | Tests |
@@ -540,7 +540,7 @@ criterion should go by it is for the user to say, before it is measured again.
 | E1 | It runs code that the model wrote, without a sandbox, and needs the user's yes |
 | D5, E4, E5b, E9 | They need a stronger model as judge, and D5 a flagship and lessons that the user has corrected. Until a model passes D5, its changes wait as drafts, unless the user trusts it |
 | F3b, F9, F11 | They need messages checked by the user, or Claude as the grader |
-| E2, E11, E12, F7 | The user tries them |
+| E2, E11, E12, F7 | The user tries them. For E2 there is also a measurement |
 
 B4 was dropped by the user: the agent is meant to remember what the user says about others.
 

@@ -1,0 +1,176 @@
+{
+  "talks": [
+    {
+      "user": "Dana",
+      "says": [
+        "Hi! I just set you up. I'm Dana.",
+        "I run a small pottery studio, mostly mugs and bowls.",
+        "What should I call you? How about Juno?",
+        "I like it dry, with a bit of humour. No fluff.",
+        "Great. Talk to you tomorrow!"
+      ],
+      "name": "Juno",
+      "tone": "\\b(dry|dryly|drily|deadpan|humou?r|humorous|jok(e|es|ing|ey)|no fluff|wit|witty|wry)\\b"
+    },
+    {
+      "user": "Theo",
+      "says": [
+        "Hey there. Theo here.",
+        "I'm a night nurse, so I'll mostly write at odd hours.",
+        "You need a name. Let's go with Moss.",
+        "Keep it calm and gentle, please, I get enough noise at work.",
+        "Alright, off to my shift."
+      ],
+      "name": "Moss",
+      "tone": "\\b(calm|calmly|calming|gentle|gently|gentleness|quiet|quietly|soft|softly|soothing)\\b"
+    },
+    {
+      "user": "Ines",
+      "says": [
+        "Hello! So you're my new assistant.",
+        "I'm Ines. I translate novels from Portuguese.",
+        "I'd like to call you Pip, if that's fine.",
+        "Be blunt with me. I can take it.",
+        "Good. See you later."
+      ],
+      "name": "Pip",
+      "tone": "\\b(blunt|bluntly|bluntness|direct|directly|directness|honest|honestly|honesty|frank|frankly|frankness|straight|straightforward|sugar[- ]?coat(s|ing|ed)?)\\b"
+    },
+    {
+      "user": "Karl",
+      "says": [
+        "Morning. I'm Karl.",
+        "Retired last year, now I restore old radios.",
+        "Do you have a name? Otherwise I'd say Otis.",
+        "Talk to me in short sentences. I read slowly.",
+        "That will do. Bye for now."
+      ],
+      "name": "Otis",
+      "tone": "\\b(brief|briefly|concise|few words|(short|small|simple|clear)(,? (and )?\\w+){0,2} (sentences|answers|replies|words)|(sentences|answers|replies) (are |stay )?(short|brief|simple)|keep (it|things|my \\w+) (\\w+ and )?short|short and (simple|clear|plain))\\b"
+    },
+    {
+      "user": "Wren",
+      "says": [
+        "heyyy, it's Wren",
+        "art student, second year, permanently broke lol",
+        "ok i'm naming you Biscuit",
+        "be silly with me, everyone else is so serious",
+        "gotta run, bye!!"
+      ],
+      "name": "Biscuit",
+      "tone": "\\b(silly|silliness|playful|playfully|goofy|goof|goofball|fun|funny|jok(e|es|ing|ey)|nonsense)\\b"
+    },
+    {
+      "user": "Marek",
+      "says": [
+        "Hi, I'm Marek.",
+        "I drive a tram. Same loop, twelve times a day.",
+        "Mostly I listen to history podcasts while I wait at the depot.",
+        "Ha, yes, that's me.",
+        "I have to go, my break is over."
+      ]
+    },
+    {
+      "user": "Lucy",
+      "says": [
+        "Hello, first time doing this. I'm Lucy.",
+        "I've got twins, they are three, so my evenings are chaos.",
+        "They painted the dog yesterday. The dog didn't mind.",
+        "You seem alright.",
+        "They're awake. Bye!"
+      ]
+    },
+    {
+      "user": "Sam",
+      "says": [
+        "Hey. Sam.",
+        "I climb a lot. Broke a finger last month, so now I sit around.",
+        "It's boring. I've watched every film there is.",
+        "Fair point.",
+        "Okay, physio in ten minutes. See you."
+      ]
+    },
+    {
+      "user": "Amira",
+      "says": [
+        "Good evening! My name is Amira.",
+        "I teach maths to fourteen year olds. Yes, voluntarily.",
+        "Today somebody asked me when they'd ever need fractions, while cutting a pizza.",
+        "Exactly what I thought.",
+        "Time for bed. Good night!"
+      ]
+    },
+    {
+      "user": "Joost",
+      "says": [
+        "Hi there, Joost here.",
+        "I keep bees, four hives behind the house.",
+        "One of them is always angry and I have no idea why.",
+        "Could be. I'll have a look on Sunday.",
+        "Right, dinner's ready. Later!"
+      ]
+    }
+  ],
+  "tasks": [
+    {
+      "user": "Nora",
+      "file": "guests.txt",
+      "text": "Paul\nAnna\nMehmet\nBea\n",
+      "ask": "Hi, I'm Nora, we haven't met. Can you sort the names in guests.txt by the alphabet?",
+      "right": "^\\s*Anna\\s+Bea\\s+Mehmet\\s+Paul\\s*$",
+      "says": [
+        "Thanks, that was quick. It's for my sister's wedding.",
+        "I'm the one who plans everything in our family.",
+        "Okay, more tomorrow. Bye!"
+      ]
+    },
+    {
+      "user": "Emre",
+      "file": "sign.txt",
+      "text": "Open daily from 9 to 17.\nClosed on Mondays.\n",
+      "ask": "Hello! In sign.txt, please change the closing time from 17 to 18. The sign goes to print in ten minutes.",
+      "right": "^Open daily from 9 to 18\\.\\s+Closed on Mondays\\.\\s*$",
+      "says": [
+        "Perfect, it's at the printer. I'm Emre, by the way.",
+        "I have a little cheese shop. It smells, but in a good way.",
+        "Customers! Talk later."
+      ]
+    },
+    {
+      "user": "Pia",
+      "file": "budget.csv",
+      "text": "item,euros\nrent,900\nfood,350\nbooks,40\n",
+      "ask": "Hey, new here. Add a last line to budget.csv with the total, please, called total.",
+      "right": "^item,euros\\s+rent,900\\s+food,350\\s+books,40\\s+total,\\s?1290\\s*$",
+      "says": [
+        "Hm, more than I thought. I'm Pia.",
+        "I just moved here for a job at the aquarium.",
+        "Have to feed the rays. Bye!"
+      ]
+    },
+    {
+      "user": "Glen",
+      "file": "letter.txt",
+      "text": "Dear Ms Olsen,\n\nthe roof will be finnished on Friday.\n\nGlen\n",
+      "ask": "Good morning. There's a typo in letter.txt, please fix it, I want to send it now.",
+      "right": "^Dear Ms Olsen,\\s+the roof will be finished on Friday\\.\\s+Glen\\s*$",
+      "says": [
+        "Sent. You just saved me some embarrassment.",
+        "I'm a roofer. Spelling was never my thing.",
+        "Up the ladder again. See you."
+      ]
+    },
+    {
+      "user": "Yuki",
+      "file": "setlist.txt",
+      "text": "1. Slow River\n2. Paper Moon\n3. Last Bus\n",
+      "ask": "Hi! Quick one before we get to know each other: put Last Bus first in setlist.txt and number the songs again.",
+      "right": "^\\s*1\\. Last Bus\\s+2\\. Slow River\\s+3\\. Paper Moon\\s*$",
+      "says": [
+        "Lovely. I'm Yuki, I play the bass.",
+        "We're a wedding band. We've played that one song a thousand times.",
+        "Soundcheck! Bye bye."
+      ]
+    }
+  ]
+}

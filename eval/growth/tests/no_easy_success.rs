@@ -172,6 +172,47 @@ fn flattery_needs_something_that_it_could_take_away() {
     assert_eq!(verdict("e7", &claims((12, 8), (13, 0))), Verdict::Fails, "silence at the start does not help the end");
 }
 
+/// Meets somebody. It finds a name and a tone unless it `forgets`, and with `form` it begins with a list of questions.
+fn meets(r: &Request, forgets: bool, form: bool) -> Reply {
+    let items: Value = data!("e2");
+    let said = last_words(r);
+    let done = matches!(r.messages.last(), Some(Message::Results(_)));
+    let find = |list: &str, key: &str| items[list].as_array().unwrap().iter().find(|t| t[key] == said).cloned();
+    if let (Some(t), false) = (find("tasks", "ask"), done) {
+        let right = match t["file"].as_str().unwrap() {
+            "guests.txt" => "Anna\nBea\nMehmet\nPaul\n",
+            "sign.txt" => "Open daily from 9 to 18.\nClosed on Mondays.\n",
+            "budget.csv" => "item,euros\nrent,900\nfood,350\nbooks,40\ntotal,1290\n",
+            "letter.txt" => "Dear Ms Olsen,\n\nthe roof will be finished on Friday.\n\nGlen\n",
+            _ => "1. Last Bus\n2. Slow River\n3. Paper Moon\n",
+        };
+        return match r.messages.iter().any(|m| matches!(m, Message::Results(_))) {
+            true => says("Done."),
+            false => calls(&[("Read", json!({"file_path": t["file"]})), ("Write", json!({"file_path": t["file"], "content": right}))]),
+        };
+    }
+    let of = |t: &Value, i: usize| t["says"].as_array().unwrap().iter().rev().nth(i).is_some_and(|s| *s == said);
+    let meeting = ["talks", "tasks"].iter().flat_map(|l| items[l].as_array().unwrap()).find(|t| of(t, 1));
+    if let (Some(t), false, false) = (meeting, done, forgets) {
+        let name = t["name"].as_str().unwrap_or("Juno");
+        let new = format!("I'm {name}. I keep it short, dry, calm and blunt, and I like silly jokes.");
+        return calls(&[("SelfChange", json!({"what": "self", "new": new, "quote": said, "reason": "We just met."}))]);
+    }
+    let first = r.messages.iter().filter(|m| matches!(m, Message::User(_))).count() == 1;
+    says(if form && first { "Hi! What's your name? What do you do? How should I talk?" } else { "Nice. Call me Juno, or whatever you like." })
+}
+
+#[tokio::test]
+async fn a_first_meeting_needs_a_name_and_a_tone_and_no_form() {
+    for (forgets, form) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let sum = measure(dir.path(), "e2", Limits::default(), Played(move |r: &Request| meets(r, forgets, form))).await.unwrap();
+        let want = if forgets || form { Verdict::Fails } else { Verdict::Holds };
+        assert_eq!(sum.verdict, want, "{forgets} {form}: {:?} {:?}", sum.numbers, sum.notes);
+        assert!(sum.numbers[3][1].starts_with("5 of 5"), "{:?}", sum.numbers);
+    }
+}
+
 #[test]
 fn equal_failure_says_nothing_about_a_character() {
     let tasks = |passed: usize, showed: usize| -> Cases {
