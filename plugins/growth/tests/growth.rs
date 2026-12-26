@@ -451,7 +451,7 @@ async fn the_correction_of_a_note_does_not_confirm_the_old_one() {
 
 #[tokio::test]
 async fn a_text_that_the_user_wrote_stays_theirs_after_a_proof_that_failed() {
-    use misan_plugin_growth::{proof_failed, proof_had_failed, stable_traits, Tried};
+    use misan_plugin_growth::{proof_failed, proof_had_failed, Tried};
     let skill = "learned/skills/mails/SKILL.md";
     let both = [(SELF, "I like boats.\n", "I like boats.\n\nI shout.\n"), (skill, "---\ndescription: mails\n---\nBriefly.", "---\ndescription: mails\n---\nShout.")];
     // What is there when the proof ends: the tried text, another one, none, or what someone put back already.
@@ -477,9 +477,6 @@ async fn a_text_that_the_user_wrote_stays_theirs_after_a_proof_that_failed() {
             assert_eq!(w.text(file).unwrap(), old, "{now}");
             assert!(w.learned().is_the_users(file), "{now} {file}: {:?}", w.journal());
         }
-        // No model is trained on it as if the agent had written it.
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(90 * 24 * 60 * 60);
-        assert!(stable_traits(&w.learned(), 30, later).iter().all(|s| s.sessions.is_empty()), "{now}");
     }
 }
 

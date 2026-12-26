@@ -58,11 +58,6 @@ impl Uses {
     fn is_proven(&self, text: &str) -> bool {
         self.proven_text == Some(stands_for(text))
     }
-
-    /// That, or it was used since its text last changed and the user never had to correct it.
-    pub fn held_up(&self, text: &str) -> bool {
-        self.is_proven(text) || (!self.since.is_empty() && self.since.iter().all(|(_, corrected)| !corrected))
-    }
 }
 
 type All = BTreeMap<String, Uses>;

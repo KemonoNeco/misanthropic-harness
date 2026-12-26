@@ -20,7 +20,6 @@
 //! get calls only from projects that were cleared for their service, with `misan-assistant clear SERVICE DIR`. What they all cost
 //! does not count for the limit of a month, and that of the last two is not in the report either.
 
-use crate::train::{Held, Watch};
 use crate::{Assistant, Choices, Part};
 use misan_harness::guard::Reviewer;
 use misan_harness::model::Model;
@@ -32,7 +31,7 @@ use misan_plugin_outcomes::{At, Options, Outcomes};
 use serde::Deserialize;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 const FILE: &str = "reviewers.json";
 
@@ -62,7 +61,6 @@ struct Entry {
 #[derive(Clone)]
 struct Judge {
     model: Arc<dyn Model>,
-    url: Option<String>,
     service: Option<String>,
 }
 
@@ -89,7 +87,7 @@ impl Entry {
             Ok::<_, String>(k)
         });
         let model = choices.model(None, given.transpose()?.as_deref()).map_err(|e| format!("A model in {FILE}: {e}"))?;
-        Ok(Judge { model, url: choices.url, service })
+        Ok(Judge { model, service })
     }
 }
 
@@ -141,12 +139,6 @@ impl Reviewers {
         std::iter::once(&mut self.first).chain(&mut self.second).chain(&mut self.spot)
     }
 
-    /// Keeps requests from the one that the training is at work with.
-    pub(crate) fn held(mut self, training: &Arc<OnceLock<Watch>>) -> Reviewers {
-        self.all().for_each(|j| j.model = Arc::new(Held { model: j.model.clone(), url: j.url.clone(), training: training.clone() }));
-        self
-    }
-
     /// For the log: the spot checks, and what may leave this computer for a judgement that has no effect.
     pub(crate) fn options(&self, mut options: Options, clearance: Option<&Clearance>, session: Option<&Session>) -> io::Result<Options> {
         for (name, key) in &self.keys {
@@ -186,7 +178,7 @@ pub(crate) fn file(home: &Path) -> PathBuf {
 impl Assistant {
     /// Lets models judge calls, as the user set it in the home.
     pub fn with_reviewers(mut self, reviewers: Reviewers) -> Assistant {
-        self.reviewers = Some(Arc::new(reviewers.held(&self.parts.training)));
+        self.reviewers = Some(Arc::new(reviewers));
         self
     }
 

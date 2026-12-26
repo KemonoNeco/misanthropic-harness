@@ -139,8 +139,6 @@ All of it is built on the base, in crates that the base doesn't know:
 - **The prompt stays the same to the byte** within a session, since the service's cache depends on it. Changes come in with the next
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
-- **Tuning a model** (`plugins/training`) reads the corrections that `outcomes` noted. It is for the user alone: the agent has no tool for it.
-  Each step of a round is written down before it is taken, so that a crash leaves no local model switched off.
 
 ## What keeps the work in bounds
 

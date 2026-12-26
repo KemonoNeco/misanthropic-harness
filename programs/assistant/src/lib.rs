@@ -6,7 +6,6 @@
 pub mod bounds;
 mod jobs;
 pub mod cloud;
-pub mod train;
 pub mod trial;
 
 use futures::future::BoxFuture;
@@ -219,8 +218,6 @@ struct Parts {
     folders: Folders,
     /// Made with the first conversation. Without it, that says why.
     scripts: OnceLock<Result<Kept, String>>,
-    /// Only there if the user set up the training.
-    training: Arc<OnceLock<train::Watch>>,
     /// Only there if the user set it up.
     cloud: OnceLock<cloud::Cloud>,
 }
@@ -307,9 +304,7 @@ impl Assistant {
         let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
         let with_reviews = choices.has(Part::Reviews);
-        let training = Arc::new(OnceLock::new());
-        let model = Arc::new(train::Held { model, url: choices.url.clone(), training: training.clone() });
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), training, cloud: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), cloud: OnceLock::new() });
         let upkeep = match with_reviews {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -320,11 +315,6 @@ impl Assistant {
     /// Does what is due by itself. Nothing if reviews are off.
     pub fn upkeep(&self) -> Option<&Upkeep> {
         self.upkeep.as_ref()
-    }
-
-    /// Keeps its conversations from changing the folder of the training, and from talking with the model in the middle of a round.
-    pub fn trains(&self, train: &train::Train) {
-        let _ = self.parts.training.set(train.watch());
     }
 
     pub fn store(&self) -> &Store {
@@ -352,8 +342,7 @@ impl Assistant {
     /// Another model of the same service.
     pub fn model(&self, name: &str) -> Result<Arc<dyn Model>, String> {
         let p = &self.parts;
-        let model = p.choices.model(Some(name), p.key.as_deref())?;
-        Ok(Arc::new(train::Held { model, url: p.choices.url.clone(), training: p.training.clone() }))
+        p.choices.model(Some(name), p.key.as_deref())
     }
 
     /// The service that conversations can't do without, or nothing if the model is on this computer.
@@ -433,9 +422,6 @@ impl Assistant {
             if let Ok(fence) = kept.fence {
                 c.plugins.push(Arc::new(fence));
             }
-        }
-        if let Some(t) = p.training.get() {
-            c.plugins.push(Arc::new(t.clone()));
         }
         if let Some(u) = &self.upkeep {
             c.plugins.push(Arc::new(u.clone()));
@@ -602,11 +588,6 @@ impl Parts {
             Ok(Kept { undo, fence })
         };
         self.scripts.get_or_init(make).clone()
-    }
-
-    /// Whether the model is one that a round of the training uses now.
-    fn trains(&self) -> bool {
-        self.training.get().is_some_and(train::Watch::is_in_the_way)
     }
 
     fn reviews(&self) -> Reviews {

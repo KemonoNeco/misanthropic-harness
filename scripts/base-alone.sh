@@ -7,7 +7,7 @@ root=$(git rev-parse --show-toplevel)
 copy=$(mktemp -d)
 trap 'rm -rf "$copy"' EXIT
 git -C "$root" archive HEAD | tar -x -m -C "$copy"
-rm -rf "$copy"/plugins/{growth,upkeep,outcomes,training} "$copy"/programs "$copy"/eval/growth
+rm -rf "$copy"/plugins/{growth,upkeep,outcomes} "$copy"/programs "$copy"/eval/growth
 cd "$copy"
 sed -i 's/, "programs\/\*"//' Cargo.toml
 CARGO_TARGET_DIR=${1:-$root/target/base-alone} cargo test --workspace --features claude

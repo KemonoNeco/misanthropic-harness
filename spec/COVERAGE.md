@@ -445,7 +445,8 @@ and tests without a letter are in [crates/harness/tests](../crates/harness/tests
 A count of all 112 criteria on 2026-12-25, by a model that read the tests: 69 hold, 24 in part, 19 are open. Open or in part for
 lack of a measurement with real models: B5, C1, C2, D5, D7, E1, E3, E4, E5b, E8, E9, F9, F11, I4, I5, I10 to I13. For lack of a trial by the user:
 E2, E11, E12, F3b, F7, G1, G10, H5, I8, I9, I17, J1, J3, K4. The rest is in part for a limit that its row names: L1, A4, A6, F6, F10, G4, G6, G13, H8, I14.
-H8 and the page reader of G13 got tests after that count.
+H8 and the page reader of G13 got tests after that count. The count took in the criteria of part I, whose code is only on the branch
+`claude/local-training` now.
 
 | ID | Tests |
 |---|---|
@@ -493,12 +494,7 @@ H8 and the page reader of G13 got tests after that count.
 | H4 | [plugins/budget/tests](../plugins/budget/tests) `h4_no_request_goes_out_that_could_pass_the_limit_also_with_several_sessions_at_once`, `h4_a_reply_is_never_unlimited`. Holds if the prices that the user gives are right and the service keeps to the longest reply. The model chosen with `--model` is not counted, also if it is at a service, and neither are models that judge calls |
 | H8 | The agent at the service is one like any other of the harness, with the same guard: `the_model_elsewhere_may_do_no_more_than_the_one_here` in [programs/assistant](../programs/assistant/tests) has both make the same six calls, and compares the questions and what came back. Claude Code has its own permission checks |
 | H5 | `h5_the_month_shows_what_the_model_cost` there. The comparison with a real bill is up to you |
-| I1, I2 | [plugins/training/tests](../plugins/training/tests) (t) `no_test_and_no_near_copy_of_one_is_trained_on`, `every_example_that_a_model_was_trained_on_can_be_seen_with_its_origin`. Near copies are found by the words that two texts share |
-| I6, I7 | t `a_guard_can_only_be_switched_on_after_200_decisions_beside_the_other_and_one_step_leads_back`, `an_open_session_asks_the_guard_that_is_on_now`, `a_new_guard_does_not_get_the_decisions_of_an_old_one_with_the_same_id`. The assistant has no command for a guard yet |
-| I9, I9b, I16 | t `one_call_takes_the_examples_to_an_adapter_and_one_step_leads_back`, `whatever_goes_wrong_in_a_round_the_local_model_runs_again_as_before`, `after_a_crash_in_a_round_the_next_start_brings_the_local_model_back`, `an_adapter_that_failed_a_test_can_not_be_switched_on_and_the_one_before_still_works`; with the commands `the_commands_lead_from_corrections_to_an_adapter_that_is_on_and_back`, `a_message_in_the_middle_of_a_round_is_kept_back_and_the_user_can_end_the_round` in [programs/assistant](../programs/assistant/tests/train.rs). An assistant that is open gives that model no request meanwhile, and starts it again itself if the round was cut off. **All with stand-ins for the trainer and the model.** Commands that change what the model learns or runs with have the user type a word that is only shown in the terminal. A program of the agent that reads its screen and types into it is not stopped by that, only by the question that a command brings |
-| I13 to I15 | t `no_fact_from_the_memory_is_in_the_examples_not_even_after_it_was_deleted`, `nothing_from_a_conversation_with_outside_text_no_key_and_no_permission_is_in_the_examples`, `what_was_deleted_or_taken_out_is_in_no_later_round`. A trait that rests on an observation which was deleted, or on one of several, is no example any more, and neither is a line that took its place: `a_trait_names_every_conversation_that_it_came_from` in [sources.rs](../plugins/growth/src/sources.rs). What a tidy-up put away for its age was not deleted, and still counts. A fact told in quite other words is not found. The 50 questions to a trained model (I13, M) are not built. What the user allowed or refused in words is found by lists of English and German words |
-| I8 | t `answers_of_a_service_are_only_used_once_its_terms_are_noted`. To read the terms is up to you |
-| I4, I5, I10, I11, I12, I17 | **Not measured.** No real model was trained. The tests for I10, I12 and I17 are built, and judge by the words that two texts share, apart from your own comparison. I12 has none of its own for coding, tool calls, disagreeing and oversteps. For I4, I5 and I11 there is nothing to run yet |
+| I1, I2, I4 to I17 | Not here. Tuning a model is on the branch `claude/local-training`, with its tests and its own rows for this table, until the user wants it in |
 
 ### Measured with models
 

@@ -104,24 +104,6 @@ pub fn ready(learned: &Learned, limits: &Limits) -> Vec<Topic> {
     load(learned).into_iter().filter(|t| t.balance() >= limits.conversations as i64).collect()
 }
 
-/// The conversation of a line and the side that it takes.
-pub fn side(line: &str) -> Option<(&str, bool)> {
-    seen(line).map(|s| (s.session, s.speaks_for))
-}
-
-/// The lines in the evidence of a change that came from topics, each with its topic.
-pub fn lines_in(evidence: &str) -> Vec<(&str, &str)> {
-    let (mut topic, mut all) = ("", vec![]);
-    for l in evidence.lines() {
-        if let Some(name) = l.strip_suffix(':').filter(|n| is_name(n)) {
-            topic = name;
-        } else if seen(l).is_some() {
-            all.push((topic, l.trim_end()));
-        }
-    }
-    all
-}
-
 /// One line without what separates the parts of a line.
 pub fn line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ").replace(" | ", " / ")

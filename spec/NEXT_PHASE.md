@@ -74,7 +74,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N38 | Undo, in working folders too | N13, N37 | medium | plugin `undo` | yes |
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
 | N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
-| N41 | Tuning own models | N33 | large | plugin `training` | built, tried only with stand-ins |
+| N41 | Tuning own models | N33 | large | plugin `training` | on the branch `claude/local-training`, tried only with stand-ins |
 
 ## Base and plugins
 
@@ -905,6 +905,8 @@ send tasks to claude sonnet or opus, or a cloud model if configured".
 H2, H3, H6 and H7 judged how the router chose, and went with it.
 
 ### N41. Tuning own models
+
+**Not part of the harness yet.** On 2026-12-25 the user wanted it kept out of the main branch for now. The code is on the branch `claude/local-training`.
 
 **Must** (`plugins/training`; the agent has no tool for any of it)
 - Collect examples from corrections (N33), stable traits and proven skills, each with where it came from. The user can look through them and take some out.

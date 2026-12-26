@@ -243,9 +243,6 @@ It remembers these options. `--help` shows the others.
     once you cleared the folders for that service. No more than $50 a month is spent, or what you set. `misan-assistant costs` shows the sum.
 - **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
   Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
-- **You can tune a model on this computer** on your corrections, once you set that up in `training.json` in its home, as
-  [train.rs](programs/assistant/src/train.rs) shows. You need a trainer of your own. `misan-assistant train` shows what it would learn from, and
-  `--help` the other steps. Those that change the model have you type a word, so that the agent can't take them. So far this was only tried with stand-ins for the trainer and the model.
 - **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
   `clearance`, `rules` or `git`.
 
@@ -263,7 +260,6 @@ The parts are crates of their own, for use in other programs:
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
-| [plugins/training](plugins/training) | Tunes a model on this computer on your corrections, with a trainer that you choose. None is included, and none was tried yet |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
 [COVERAGE.md](spec/COVERAGE.md#agents-that-learn).

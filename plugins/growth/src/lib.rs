@@ -16,7 +16,6 @@ mod prompts;
 mod review;
 pub mod signs;
 mod skills;
-mod sources;
 mod tidy;
 mod topics;
 mod voice;
@@ -25,7 +24,6 @@ pub use drafts::{of as drafts, Draft};
 pub use program::{proof_failed, proof_had_failed, proof_passed, recent, take_back, Recent, Tried};
 pub use review::{due, review, Done, Failed, Reviews};
 pub use skills::proven;
-pub use sources::{proven_skills, stable_traits, Source};
 pub use tidy::{tidy_due, tidy_up};
 
 use futures::future::BoxFuture;

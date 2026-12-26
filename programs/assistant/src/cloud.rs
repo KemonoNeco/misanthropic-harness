@@ -199,11 +199,6 @@ fn remove(path: &Path) -> io::Result<()> {
     std::fs::remove_file(path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
-/// The model and its service, if there is one.
-pub(crate) fn hosted(home: &Path) -> Result<Option<(String, String)>, String> {
-    File::read(home)?.map(|f| Ok((f.model.clone(), f.service()?))).transpose()
-}
-
 /// What it cost this month.
 pub fn costs(home: &Path, utc_offset: i32) -> Result<String, String> {
     let limit = File::read(home)?.ok_or(format!("There is no model that costs money. {FILE} in {} sets one.", home.display()))?.dollars_a_month;

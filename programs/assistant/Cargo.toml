@@ -22,7 +22,6 @@ misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-habits = { path = "../../plugins/habits" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
-misan-plugin-training = { path = "../../plugins/training" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }

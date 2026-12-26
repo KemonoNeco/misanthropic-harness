@@ -3,7 +3,6 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
-use misan_assistant::train::{self, Command, Train};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
@@ -36,18 +35,6 @@ misan-assistant try PROOF          do the next run of a proof with the model, fo
                                    --command COMMAND lets it run exactly this one. Can be repeated
 misan-assistant finish PROOF       decides a proof whose runs all have points: a change that did not help is taken back, and
                                    a learned skill that did better is listed as proven
-
-Tuning a model on this computer with your corrections, once training.json in its home says with which programs:
-misan-assistant train              what it would be trained on, and what is left out and why. Trains nothing
-misan-assistant train out ID       leaves an example out of all later rounds. in ID lets it be looked at again
-misan-assistant train terms SERVICE yes|no NOTE
-                                   whether the terms of a service allow training with what its models wrote, and where you
-                                   read that. Without a yes, none of it is used
-misan-assistant train round        trains and tests. The local model is stopped for that, and runs again as before afterwards
-misan-assistant train rounds       all rounds, with their results
-misan-assistant train compare ID   shows you 20 pairs of answers without saying which model gave which. You choose
-misan-assistant train on ID        lets the local model run with what came of a round, if it passed all tests
-misan-assistant train back         one step back, to what was on before. off goes back to the original model
 
 It remembers these, so you give them once:
   --model NAME      the model to use
@@ -97,7 +84,6 @@ enum What {
     Rules(Option<String>),
     Try(PathBuf),
     Finish(PathBuf),
-    Train(Command),
 }
 
 #[derive(Debug, Default)]
@@ -135,11 +121,6 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("finish") => {
             from.next();
             args.what = What::Finish(from.next().ok_or("After finish comes the folder of the proof.")?.into());
-        }
-        Some("train") => {
-            from.next();
-            let words = std::iter::from_fn(|| from.next_if(|w| !w.starts_with('-'))).collect::<Vec<_>>();
-            args.what = What::Train(Command::read(&words)?);
         }
         Some("report") => {
             from.next();
@@ -230,7 +211,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "train" | "report" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "costs" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -434,7 +415,6 @@ fn start() -> Result<(), Failure> {
             println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
             return Ok(());
         }
-        What::Train(command) => return Ok(train::run_in_terminal(&home, &choices, &command)?),
         _ => {}
     }
     match &args.what {
@@ -497,10 +477,6 @@ fn start() -> Result<(), Failure> {
     let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
     others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let train = runtime.block_on(Train::open(&home, &choices, key.as_deref()))?;
-    if let Some(news) = train.as_ref().and_then(|(_, news)| news.as_ref()) {
-        println!("{}", misan_tui::clean(news));
-    }
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
         match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands))? {
@@ -521,9 +497,6 @@ fn start() -> Result<(), Failure> {
         Some(r) => assistant.with_reviewers(r),
         None => assistant,
     };
-    if let Some((train, _)) = &train {
-        assistant.trains(train);
-    }
     if is_new || args.what == What::Retry {
         let n = assistant.retry()?;
         if args.what == What::Retry {
@@ -705,12 +678,6 @@ mod tests {
         for bad in [&["--modle"][..], &["--model"], &["--off", "guard"], &["upkeep"], &["upkeep", "--hourly"], &["--window", "x"]] {
             assert!(given(bad, Choices::default()).is_err(), "{bad:?}");
         }
-        for bad in [&["train", "all"][..], &["train", "out"], &["train", "on", "1", "2"], &["train", "terms", "X", "maybe", "n"], &["train", "terms", "X", "yes"]] {
-            assert!(given(bad, Choices::default()).is_err(), "{bad:?}");
-        }
-        let (args, home, _) = given(&["train", "terms", "X", "yes", "read", "it", "--home", "h"], Choices::default()).unwrap();
-        let note = Command::Terms { service: "X".into(), may_train: true, note: "read it".into() };
-        assert!(args.what == What::Train(note) && home.ends_with("h"));
         assert_eq!(given(&["upkeep", "--hourly", "off"], Choices::default()).unwrap().0.what, What::Hourly(false));
     }
 }
