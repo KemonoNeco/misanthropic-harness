@@ -1,0 +1,73 @@
+Cargo.lock
+  s_097e6c62d40087::t_308c0db1792807 2081
+crates/harness/src/agent.rs
+  s_097e6c62d40087::t_f917cfffcf9983 64-65
+crates/harness/src/effects.rs
+  s_097e6c62d40087::t_a895ac1c42105c 7-8,11
+crates/harness/src/effects/network.rs
+  s_097e6c62d40087::t_9d9b63f47aa789 1-182
+crates/harness/src/effects/ways.txt
+  s_097e6c62d40087::t_5f47abea68f50c 1-166
+crates/harness/src/guard.rs
+  s_097e6c62d40087::t_8ac1ec1a9e4080 657,1209
+crates/harness/src/plugin/adds.rs
+  s_097e6c62d40087::t_972e6eb0e24bed 153-159
+crates/harness/tests/shaping.rs
+  s_097e6c62d40087::t_0e8535b9deb216 9,128-177
+crates/tui/src/app.rs
+  s_097e6c62d40087::t_05e87d1b9e5881 350
+docs/plugins.md
+  s_097e6c62d40087::t_e644b7e9cc47bf 55
+plugins/clearance/tests/clearance.rs
+  s_097e6c62d40087::t_ac289a73de4bc7 379-401
+plugins/example/src/motto.rs
+  s_097e6c62d40087::t_c76019b42bbcf0 40,99,117,122-126
+plugins/example/tests/motto.rs
+  s_097e6c62d40087::t_23e229eb5c5ad4 14,19,25,27-31,85-86
+plugins/growth/src/lib.rs
+  s_097e6c62d40087::t_305971bcf5a74e 32,42,143-144,165,190,193-194,247-250,255,314,356,359-360,399-419,421-422
+plugins/growth/src/overdue.rs
+  s_097e6c62d40087::t_f52d126338ce6e 6,10,20-21,27-28,67
+plugins/growth/src/voice.rs
+  s_097e6c62d40087::t_4c72bbe74b968c 318,538,540-544
+plugins/growth/tests/common/mod.rs
+  s_097e6c62d40087::t_6b1e1180921c5f 61-62,82,121-125
+plugins/growth/tests/growth.rs
+  s_097e6c62d40087::t_b74bee8767ffbd 737-795
+plugins/growth/tests/review.rs
+  s_097e6c62d40087::t_91569a253d8b65 689-733
+plugins/outcomes/tests/proofs.rs
+  s_097e6c62d40087::t_8685266359d5a9 396-404
+plugins/outcomes/tests/signals.rs
+  s_097e6c62d40087::t_e21b92d299001d 294-296,300-301,303-304,314-328,331,335-338,356-357,360-367,373
+plugins/upkeep/src/hourly.rs
+  s_097e6c62d40087::t_5370ec33a17d68 49-53,117-122,137
+programs/assistant/Cargo.toml
+  s_097e6c62d40087::t_9f1a67b5f88e16 34
+programs/assistant/src/lib.rs
+  s_097e6c62d40087::t_a90e958496d568 30,282-286
+programs/assistant/src/main.rs
+  s_097e6c62d40087::t_cb8ea4fb513df8 34-35,403,482-484
+programs/assistant/src/trial.rs
+  s_097e6c62d40087::t_b93e7f5e51b56c 26-38
+programs/assistant/tests/assistant.rs
+  s_097e6c62d40087::t_9634850e91e3ca 180-224,266-404
+spec/COVERAGE.md
+  s_097e6c62d40087::t_5baf40db684519 448-450,460,462,466,474,478-479,487,492
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4edc39a0cd1ea7e57e985e23232d3be5980ab0f4",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
