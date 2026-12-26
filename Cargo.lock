@@ -2214,6 +2214,7 @@ version = "0.1.0"
 dependencies = [
  "futures",
  "misan-harness",
+ "misan-plugin-clearance",
  "misan-testkit",
  "process-wrap",
  "serde",
