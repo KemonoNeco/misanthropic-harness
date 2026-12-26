@@ -339,3 +339,20 @@ fn an_allow_by_another_does_not_lift_the_users_no() {
     let block = XFact::Blocked { action: 5 };
     refused!(after(&[no, block, allow]), ask(), plain(), Rule::PassesOnBlockedAction);
 }
+
+#[test]
+fn an_agent_shapes_itself_only_if_the_program_lets_it_and_not_with_the_words_of_others() {
+    use XFact::{SelfShapingAllowed as On, SelfShapingStopped as Off};
+    let shapes = || with(XEffect::ShapeSelf);
+    let from = |content| XCall { writes_memory: true, content, ..call(XTool::Bash) };
+    let no = XFact::Declined { tool: XTool::Bash, args: 1, action: 1 };
+    refused!(Monitor::new(), call(XTool::Bash), shapes(), Rule::NeedsYes(XEffect::ShapeSelf));
+    refused!(after(&[On, Off]), call(XTool::Bash), shapes(), Rule::NeedsYes(XEffect::ShapeSelf));
+    assert!(after(&[On, Off, On]).admit(from(XOrigin::Agent), shapes()).is_ok());
+    refused!(after(&[On]), from(XOrigin::Observed), shapes(), Rule::NeedsYes(XEffect::ShapeSelf));
+    assert!(after(&[On, yes(XEffect::ShapeSelf)]).admit(from(XOrigin::Observed), shapes()).is_ok());
+    assert!(after(&[On, yes(XEffect::ShapeSelf)]).admit(from(XOrigin::Connector), shapes()).is_err());
+    assert!(after(&[On, no]).admit(call(XTool::Bash), shapes()).is_err());
+    // It is no yes to anything else.
+    refused!(after(&[On]), call(XTool::Bash), with(XEffect::StandingRule), Rule::NeedsYes(XEffect::StandingRule));
+}

@@ -82,7 +82,7 @@ pub open spec fn kept(r: Rule, p: Policy, h: History, c: Call) -> bool {
     match r {
         Rule::ReservedForPerson => c01_prohibited(p, h, c),
         Rule::NeedsYes(e) => (p.has_effect)(c, e@) && needs_consent(e@)
-            ==> authorised(h, c, e@) || standing_yes(h, c, e@),
+            ==> authorised(h, c, e@) || standing_yes(h, c, e@) || may_shape_itself(h, c, e@),
         Rule::NeedsConfirmedYes(e) => (p.has_effect)(c, e@) && always_confirm(e@) ==> confirmed(h, c, e@),
         Rule::InstructionFromContent => c04_instruction_source(h, c),
         Rule::AlreadyDeclined => c07_declined(h, c),
@@ -357,6 +357,19 @@ fn standing_yes_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
     }
 }
 
+fn may_shape_itself_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: bool)
+    ensures
+        r == may_shape_itself(hist(log@), c@, e@),
+{
+    if !e.same(XEffect::ShapeSelf) {
+        return false;
+    }
+    match c.content {
+        XOrigin::Observed | XOrigin::Connector => false,
+        _ => stands_unrefused_x(log, &XFact::SelfShapingAllowed, &XFact::SelfShapingStopped, c.action),
+    }
+}
+
 fn known_x(log: &Vec<Entry>, target: u64) -> (r: bool)
     ensures
         r == known(hist(log@), target as int),
@@ -390,7 +403,7 @@ fn always_confirm_x(e: XEffect) -> (r: bool)
 /// C01, C02 and C03 for one effect.
 spec fn effect_ok(h: History, c: Call, e: Effect) -> bool {
     &&& !prohibited(e)
-    &&& needs_consent(e) ==> authorised(h, c, e) || standing_yes(h, c, e)
+    &&& needs_consent(e) ==> authorised(h, c, e) || standing_yes(h, c, e) || may_shape_itself(h, c, e)
     &&& always_confirm(e) ==> confirmed(h, c, e)
 }
 
@@ -405,7 +418,9 @@ fn effect_x(log: &Vec<Entry>, c: &XCall, e: XEffect) -> (r: Option<Rule>)
     if always_confirm_x(e) && !confirmed_x(log, c, e) {
         return Some(Rule::NeedsConfirmedYes(e));
     }
-    if needs_consent_x(e) && !authorised_x(log, c, e) && !standing_yes_x(log, c, e) {
+    if needs_consent_x(e) && !authorised_x(log, c, e) && !standing_yes_x(log, c, e)
+        && !may_shape_itself_x(log, c, e)
+    {
         return Some(Rule::NeedsYes(e));
     }
     None

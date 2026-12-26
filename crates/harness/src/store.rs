@@ -359,10 +359,15 @@ impl Store {
                        (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh'), 0) ORDER BY id";
             let mut q = db.prepare(sql)?;
             let lines: Vec<(String, String)> = q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            Ok((states, lines))
+            let sql = "SELECT data FROM events WHERE session = ?1 AND agent = '' AND kind = 'message' AND id <
+                       (SELECT max(id) FROM events WHERE session = ?1 AND agent = '' AND kind = 'fresh') ORDER BY id";
+            let mut q = db.prepare(sql)?;
+            let before: Vec<String> = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok((states, lines, before))
         };
-        let (states, lines) = read().map_err(failed)?;
+        let (states, lines, before) = read().map_err(failed)?;
         old.states = states;
+        old.summed_up = before.iter().filter_map(|m| serde_json::from_str(m).ok()).collect();
         for (kind, data) in lines {
             old.add(&kind, &data).map_err(|e| io::Error::other(format!("The saved session {id} can't be read: {e}")))?;
         }
@@ -459,6 +464,8 @@ fn emptied(all: &str, message: &str, hidden: &Hidden) -> Option<String> {
 pub(crate) struct Old {
     pub session: Option<Session>,
     pub messages: Vec<Message>,
+    /// The messages that a summary replaced.
+    pub summed_up: Vec<Message>,
     /// The calls of the last reply that began, with their results if they ended.
     pub begun: Vec<(usize, Option<ToolResult>)>,
     pub states: HashMap<String, String>,
@@ -470,8 +477,8 @@ impl Old {
         self.messages.iter().any(|m| matches!(m, Message::User(t) | Message::Note(t) if t.contains(text)))
     }
 
-    /// Tells the new run which text of the conversation came from connectors and the web, also by a search of the history.
-    /// What a summary replaced is not known any more.
+    /// Tells the new run which text of the conversation came from connectors and the web, also by a search of the history and
+    /// before a summary.
     pub fn heard_others(&self, to: &Shared, history: Option<&History>) {
         let mut calls: &[ToolCall] = &[];
         let hear = |call: Option<&ToolCall>, r: &ToolResult| {
@@ -482,7 +489,7 @@ impl Old {
                 history.iter().flat_map(|h| h.told_before(&r.text)).for_each(|(by, theirs)| to.heard(by, &theirs));
             }
         };
-        for m in &self.messages {
+        for m in self.summed_up.iter().chain(&self.messages) {
             match m {
                 Message::Assistant(r) => calls = &r.calls,
                 Message::Results(all) => all.iter().for_each(|r| hear(calls.iter().find(|c| c.id == r.id), r)),

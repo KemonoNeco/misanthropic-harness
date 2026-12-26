@@ -73,6 +73,10 @@ pub struct Config {
     /// The folder in which agents keep what later sessions should know: one part for this project, one for all. It must not
     /// lie in the project. Without one, or with [`Feature::Memory`] in `off`, there is no memory.
     pub memory: Option<PathBuf>,
+    /// Lets the main agent change what it wrote about itself without asking each time, with the tools of plugins that say so
+    /// in [`Plan::shapes_self`](crate::tools::Plan::shapes_self). Text that is copied from the web is still asked about, and so
+    /// are the files of the user. Only the program can set this, for its user. Default: false.
+    pub shapes_self: bool,
     /// Parts of the harness that this session does without.
     pub off: Vec<Feature>,
     /// The id of a saved session to go on with. Then the system prompt is the one that it had.
@@ -127,6 +131,7 @@ impl Config {
             loops: Some(Limits::default()),
             store: None,
             memory: None,
+            shapes_self: false,
             off: vec![],
             resume: None,
             search: None,
@@ -632,7 +637,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;
     tools.extend(plugins.main_tools);
-    let guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
+    let mut guard = Guard::with(settings, user, reviewer, shared.clone()).plugins(say);
+    if c.shapes_self {
+        guard.may_shape_itself();
+    }
     by_others.iter().for_each(|t| guard.saw(t));
     let is_there = |n: &&String| tools.iter().any(|t| n.eq_ignore_ascii_case(&t.spec().name)) || n.starts_with("mcp__");
     let may_lack = |n: &&String| RESERVED.iter().any(|r| r.eq_ignore_ascii_case(n));
