@@ -1,0 +1,29 @@
+eval/growth/README.md
+  s_097e6c62d40087::t_3017fb4593d3f7 60
+eval/growth/data/e2.json
+  s_097e6c62d40087::t_70281441ccae27 1-176
+eval/growth/src/measures/e2.rs
+  s_097e6c62d40087::t_e5268a64e716e5 1-223
+eval/growth/src/measures/mod.rs
+  s_097e6c62d40087::t_eccad69075b5f9 9,65,105-110,173,191
+eval/growth/tests/no_easy_success.rs
+  s_097e6c62d40087::t_5bb7b0dd8f62ba 175-215
+spec/COVERAGE.md
+  s_097e6c62d40087::t_f11d2a0a17c2d8 449,543
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "0361aa9d1ee4866f384ff2e7616e062425f109be",
+  "prompts": {},
+  "sessions": {
+    "s_097e6c62d40087": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "770432ba-bcd5-41c2-8c54-bab4fb3329a3",
+        "model": "unknown"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
