@@ -1,0 +1,21 @@
+[package]
+name = "misan-plugin-discord-server"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Tools with which an agent looks after Discord servers: moderation, messages, channels and roles, for the owner of a bot alone."
+
+[dependencies]
+futures = "0.3.34"
+jiff = "1.1"
+misan-harness = { path = "../../crates/harness" }
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+tokio = { version = "1.55.0", features = ["time"] }
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["rt", "macros"] }
+
+[lints.rust]
+unsafe_code = "forbid"

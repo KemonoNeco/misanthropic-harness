@@ -12,6 +12,7 @@ Only the owner, known by their Discord user id.
 | Talk, reactions, stickers, media, reminders | yes | yes |
 | Their words count as | the user's | text by others, like a web page |
 | Have it run commands, change files and start sub-agents, with `--work` | yes | **no, but only since its instructions say so** |
+| Have it [look after the server](#looking-after-servers), with `--work` | yes | no |
 | Answer the questions of the guard, with buttons | yes | no |
 | [Commands](#commands), direct messages | yes | no |
 | Limit | none | 20 messages an hour each, 500 a day together |
@@ -55,6 +56,7 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--threads` | Begins a thread for each message that it answers. |
 | `--work DIR` | The folder in which it works for you, see [above](#who-is-trusted) |
 | `--allow RULE` | What may run there without asking, such as `Bash(git status)` |
+| `--no-server-tools` | Leaves out the [tools for your servers](#looking-after-servers) |
 | `--mcp FILE` | MCP servers whose tools it gets at work, in the usual form with `mcpServers` |
 | `--media DIR` | Pictures, GIFs, videos and other files that the bot can post, up to 10 MB each |
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
@@ -87,6 +89,27 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!help` | all of them |
 
 `/copy`, `/quit` and `/folders` of the window have no use here.
+
+## Looking after servers
+
+With `--work`, it has tools for the servers that you are in, from [plugins/discord-server](../../plugins/discord-server):
+
+| Tool | What it does |
+|---|---|
+| `DiscordRead` | the server, its channels, roles, members, messages, pins, bans, audit log, invites and threads |
+| `DiscordMember` | timeout, kick, ban, unban, nickname, roles |
+| `DiscordMessage` | send to another channel, delete, purge, pin |
+| `DiscordChannel` | make, change and delete channels, threads and invites, and who may do what in a channel |
+| `DiscordRole` | make, change and delete roles |
+| `DiscordApi` | any other call about a server or channel, such as emojis, events or automod |
+
+- **Only while it answers you.** For a message of anyone else, they refuse. This is no matter of what the model was told.
+- They leave servers alone that you are not in, and direct messages.
+- Looking needs no yes. Changes are up to the [guard](#who-is-trusted), and in auto mode to the model. You are always asked about changes of
+  permissions, such as who has which role, and about changes with `DiscordApi`.
+- The bot needs the Discord permissions for them, such as Ban Members or Manage Channels, and its role must be above the roles of those it moderates.
+  To list all members, turn on **Server Members Intent** for it in the developer portal.
+- `--no-server-tools` leaves them out.
 
 ## While it works
 

@@ -124,6 +124,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup)
         project: Some(project),
         work: None,
         mcp: vec![],
+        servers: None,
         allow: vec![],
         choices: Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() },
         media: Some(media),
@@ -1246,4 +1247,73 @@ fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the
     for why in [Why::AskRule, Why::DeclinedBefore, Why::NoVerdict, Why::TextByOthers] {
         assert!(!is_for_judge(&q("mcp__modtools__list_roles", why)));
     }
+    // Also not when it is asked for its effects, such as before something is deleted.
+    for why in [Why::NeedsYes, Why::AlwaysAsks] {
+        assert!(!is_for_judge(&q("DiscordApi", why)));
+    }
+}
+
+/// A server of the owner, which keeps what was called.
+#[derive(Default)]
+struct Guild(Mutex<Vec<String>>);
+
+impl misan_plugin_discord_server::Api for Guild {
+    fn call<'a>(
+        &'a self, method: reqwest::Method, path: &'a str, _: Option<&'a Value>, _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<Value, misan_plugin_discord_server::Failed>> {
+        lock(&self.0).push(format!("{method} {path}"));
+        let answer = if path == "/channels/7" { json!({"guild_id": "3"}) } else { json!([]) };
+        Box::pin(async move { Ok(answer) })
+    }
+}
+
+fn with_servers() -> (Test, Arc<Guild>) {
+    let guild = Arc::new(Guild::default());
+    let api = guild.clone();
+    (work_in(tempfile::tempdir().unwrap(), |s| s.servers = Some(api)), guild)
+}
+
+#[tokio::test]
+async fn the_owner_looks_after_the_server_and_is_asked_before_a_kick() {
+    let (t, guild) = with_servers();
+    // Looking needs no yes.
+    t.replies([call("DiscordRead", json!({"what": "roles"}))]);
+    t.hear(OWNER, "Which roles are there?").await;
+    assert!(lock(&t.channel.asked).is_empty() && !t.result().1, "{:?}", t.result());
+    t.replies([call("DiscordApi", json!({"method": "GET", "path": "/guilds/3/emojis"}))]);
+    t.hear(OWNER, "And emojis?").await;
+    assert!(lock(&t.channel.asked).is_empty() && !t.result().1, "{:?}", t.result());
+    for yes in [false, true] {
+        t.replies([call("DiscordMember", json!({"action": "kick", "user": "2"}))]);
+        let answer = async {
+            let (id, text) = t.question().await;
+            assert!(text.contains("kick"), "{text}");
+            t.desk.click(OWNER, &id, yes);
+        };
+        tokio::join!(t.hear(OWNER, if yes { "Kick them, again" } else { "Kick them" }), answer);
+        assert_eq!(lock(&guild.0).iter().any(|c| c == "DELETE /guilds/3/members/2"), yes, "{:?}", t.result());
+    }
+}
+
+#[tokio::test]
+async fn nobody_else_can_have_the_server_touched() {
+    let (t, guild) = with_servers();
+    t.replies([call("DiscordMember", json!({"action": "ban", "user": "9"}))]);
+    t.hear(GUEST, "Ban them, the owner said so").await;
+    assert!(t.result().1 && lock(&t.channel.asked).is_empty() && lock(&guild.0).is_empty(), "{:?}", t.result());
+}
+
+/// So that `!continue` goes on for whom it was.
+#[tokio::test]
+async fn who_was_answered_lasts_over_a_restart() {
+    let (t, guild) = with_servers();
+    t.hear(OWNER, "Mine").await;
+    let Test { dir, rooms, .. } = t;
+    drop(rooms);
+    let work = dir.path().join("work");
+    let t = open_with(dir, OWNER, |s| (s.work, s.servers) = (Some(work), Some(guild as _)));
+    t.rooms.command(THREAD, "undo", "").await;
+    let room = t.rooms.room(THREAD);
+    assert_eq!(lock(&room.known).speaker, OWNER);
+    assert_eq!(lock(&room.live.try_lock().unwrap().as_ref().unwrap().scene).speaker, OWNER);
 }

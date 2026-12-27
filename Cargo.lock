@@ -2135,6 +2135,7 @@ dependencies = [
  "jiff",
  "misan-assistant",
  "misan-harness",
+ "misan-plugin-discord-server",
  "misan-plugin-growth",
  "misan-tui",
  "reqwest 0.13.5",
@@ -2211,6 +2212,19 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-discord-server"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "jiff",
+ "misan-harness",
+ "percent-encoding",
+ "reqwest 0.13.5",
+ "serde_json",
  "tokio",
 ]
 
