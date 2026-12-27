@@ -133,6 +133,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup)
         keys: vec![("DISCORD_TOKEN".into(), "a-token-that-nobody-sees".into())],
         thinks: None,
         efforts: vec![],
+        pause: Pause::default(),
     };
     change(&mut setup);
     let rooms = Rooms::open(setup, desk.clone()).unwrap();
@@ -816,15 +817,16 @@ fn a_question_hides_nothing() {
 #[tokio::test]
 async fn a_message_reaches_the_agent_while_it_works() {
     let t = at_work();
-    assert!(!t.rooms.steer(THREAD, "Too early"));
+    assert!(!t.rooms.steer(THREAD, "Too early", ""));
     t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"}))]);
     let answer = async {
         let (id, _) = t.question().await;
-        assert!(t.rooms.steer(THREAD, "And use tabs"));
+        assert!(t.rooms.steer(THREAD, "And use tabs", "Guest: no, spaces"));
         t.desk.click(OWNER, &id, true);
     };
     tokio::join!(t.hear(OWNER, "Write it"), answer);
     assert_eq!(users(&t.sent()), ["Write it", "And use tabs"]);
+    assert!(t.sent().iter().any(|m| matches!(m, Message::Note(n) if n.contains("Guest: no, spaces"))));
 }
 
 #[tokio::test]
@@ -1201,6 +1203,46 @@ async fn it_waits_for_a_model_that_loads_and_says_so() {
     let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
     assert_eq!(t.rooms.hear(THREAD, said).await, "done");
     assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
+}
+
+/// Is cut off when a game begins, and then is not there until its server started.
+struct GivesWay(Mutex<u32>, Pause, Arc<Scripted>, &'static str);
+
+impl Model for GivesWay {
+    fn name(&self) -> &str {
+        "gives way"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let mut asked = lock(&self.0);
+        *asked += 1;
+        assert!(!self.1.is_on(), "It was asked while the card was busy.");
+        if *asked == 1 {
+            heard(self.3);
+            self.1.set(Some("game.exe".into()));
+        }
+        if *asked < 4 {
+            return Box::pin(async { Err(ModelError::new(ErrorKind::Connection, "The reply broke off")) });
+        }
+        self.2.reply(r, heard)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn work_that_a_game_cut_off_goes_on_after_it() {
+    for text in ["", "The answer is"] {
+        let pause = Pause::default();
+        let model = Arc::new(GivesWay(Mutex::default(), pause.clone(), Arc::default(), text));
+        let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s| (s.model, s.pause) = (model.clone(), pause.clone()));
+        let said = Said { show: Show::Steps, ..said(OWNER, "what is it") };
+        let hours = async {
+            tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
+            assert_eq!(*lock(&model.0), 1);
+            assert!(lock(&t.channel.drafts).last().unwrap().contains("graphics card is busy"), "{:?}", lock(&t.channel.drafts));
+            assert!(!lock(&t.channel.drafts).iter().any(|d| d.contains("game.exe")));
+            pause.set(None);
+        };
+        assert_eq!(tokio::join!(t.rooms.hear(THREAD, said), hours).0, "done");
+    }
 }
 
 #[tokio::test]

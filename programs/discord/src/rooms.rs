@@ -23,6 +23,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
 use misan_plugin_discord_server as server;
+use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -127,12 +128,15 @@ pub struct Setup {
     pub thinks: Option<Thinks>,
     /// How much it can be told to think, the least first.
     pub efforts: Vec<String>,
+    /// While it is on, no request goes to the model. They wait, and go on after it.
+    pub pause: Pause,
 }
 
 /// Keeps the number of requests at the same time in bounds. A thread that waits for the owner holds none of them up.
 struct Shared {
     model: Arc<dyn Model>,
     free: Arc<Semaphore>,
+    pause: Pause,
 }
 
 impl Model for Shared {
@@ -147,14 +151,29 @@ impl Model for Shared {
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            let _one = self.free.acquire().await;
-            let began = Instant::now();
+            // The first error since the last pause. Time in line or at work does not count.
+            let (mut failing, mut paused) = (None::<Instant>, false);
             loop {
-                match self.model.reply(Request { ..r }, heard).await {
-                    // A server that just started says so. That takes longer than the harness goes on trying.
-                    Err(e) if e.message.contains("Loading model") && began.elapsed() < LOADING => tokio::time::sleep(Duration::from_secs(2)).await,
-                    done => return done,
+                if self.pause.wait().await {
+                    (failing, paused) = (None, true);
                 }
+                let one = self.free.acquire().await;
+                let mut some_text = false;
+                let done = self.model.reply(Request { ..r }, &mut |t: &str| {
+                    some_text |= !t.is_empty();
+                    heard(t);
+                }).await;
+                drop(one);
+                let Err(e) = &done else { return done };
+                // A server that just started says so. That takes longer than the harness goes on trying.
+                let loads = e.message.contains("Loading model");
+                // It was stopped for the pause, or is about to be started after it.
+                let is_gone = e.may_pass() && (paused || self.pause.is_on());
+                // With text, the harness has to know that it is void. It asks again by itself.
+                if some_text || !(loads || is_gone) || failing.get_or_insert_with(Instant::now).elapsed() >= LOADING {
+                    return done;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })
     }
@@ -484,7 +503,7 @@ struct Live {
 struct Room {
     live: tokio::sync::Mutex<Option<Live>>,
     /// Reaches the agent while it works.
-    steer: Mutex<Option<Steer>>,
+    steer: Mutex<Option<(Steer, Notices)>>,
     used: Mutex<Instant>,
     /// News is not told before this.
     quiet: Mutex<Option<Instant>>,
@@ -569,7 +588,7 @@ impl Rooms {
                 let mut choices = setup.choices.clone();
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
-                let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone() });
+                let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
                 // Each owner has their own, so that nobody gets to know what another one said.
                 let home = setup.data.join(format!("assistant-{}", setup.owner));
                 let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![NEW.into(), EARLIER.into()], reads_people: reads_messages, ..Reviews::default() })?;
@@ -700,8 +719,8 @@ impl Rooms {
         text.replace("/undo-learned", "`!undo-learned`").replace("/learned", "`!learned`")
     }
 
-    /// Hands a message by the owner to the agent while it works there. Not if it is idle.
-    pub fn steer(&self, thread: u64, text: &str) -> bool {
+    /// Hands a message by the owner to the agent while it works there, with what others said before it. Not if it is idle.
+    pub fn steer(&self, thread: u64, text: &str, earlier: &str) -> bool {
         let room = lock(&self.rooms).get(&thread).cloned().filter(|_| self.is_work(thread));
         let room = room.filter(|r| r.live.try_lock().is_err());
         let steer = room.as_ref().and_then(|r| lock(&r.steer).clone());
@@ -709,7 +728,8 @@ impl Rooms {
         if let (Some(r), Some(_)) = (&room, &steer) {
             lock(&r.known).say(text);
         }
-        let Some(steer) = steer else { return false };
+        let Some((steer, others)) = steer else { return false };
+        tell_earlier(&others, earlier);
         steer.say(When::Now, text);
         true
     }
@@ -758,7 +778,7 @@ impl Rooms {
     pub fn stop(&self, by: u64, thread: u64) -> bool {
         let room = lock(&self.rooms).get(&thread).cloned();
         let steer = room.filter(|r| by == self.setup.owner && r.live.try_lock().is_err()).and_then(|r| lock(&r.steer).clone());
-        steer.map(|s| s.stop()).is_some()
+        steer.map(|(s, _)| s.stop()).is_some()
     }
 
     /// Stops the work in all threads.
@@ -784,7 +804,7 @@ impl Rooms {
             (Some(level), Some(thinks)) => thinks(&level),
             _ => self.setup.model.clone(),
         };
-        Arc::new(Shared { model, free: self.free.clone() })
+        Arc::new(Shared { model, free: self.free.clone(), pause: self.setup.pause.clone() })
     }
 
     /// The whole harness, as the window in the terminal has it, for the owner.
@@ -892,7 +912,7 @@ impl Rooms {
         let tools = media::tools(thread, &scene, self.desk.channel(), folder);
         let of = scene.clone();
         let reminds = remind::tools(thread, work, Arc::new(move || lock(&of).speaker), &self.reminders);
-        let progress = Progress::default();
+        let progress = Progress::new(self.setup.pause.clone());
         let servers = self.setup.servers.as_ref().filter(|_| work).map(|api| {
             let (owner, by, at) = (self.setup.owner, scene.clone(), scene.clone());
             server::tools(server::Access {
@@ -938,9 +958,7 @@ impl Rooms {
             lock(&room.known).speaker = said.by;
             scene.turn(said.message, said.extras, media)
         };
-        if !said.earlier.is_empty() {
-            others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about. Your owner's lines begin with [the owner], and nobody else's do."), &said.earlier);
-        }
+        tell_earlier(others, &said.earlier);
         progress.begin(said.show);
         self.desk.turn(thread);
         let before = agent.messages().len();
@@ -995,7 +1013,7 @@ impl Rooms {
                 known.said.clear();
                 talk.parts().iter().for_each(|p| if let What::User(t) = &p.what { known.say(t) });
             }
-            *lock(&room.steer) = Some(new.agent.steer());
+            *lock(&room.steer) = Some((new.agent.steer(), new.others.clone()));
             *live = Some(new);
         }
         live.as_mut().ok_or_else(String::new)
@@ -1204,6 +1222,13 @@ impl Rooms {
             (None, _) => Err("There is no such conversation. `!resume` shows them.".into()),
             _ => Err("More than one begins like that. Give more of the id.".into()),
         })
+    }
+}
+
+/// Tells what was said in a channel before a message, if anything was.
+fn tell_earlier(others: &Notices, earlier: &str) {
+    if !earlier.is_empty() {
+        others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about. Your owner's lines begin with [the owner], and nobody else's do."), earlier);
     }
 }
 

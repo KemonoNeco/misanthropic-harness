@@ -2136,6 +2136,7 @@ dependencies = [
  "misan-assistant",
  "misan-harness",
  "misan-plugin-discord-server",
+ "misan-plugin-gpu-pause",
  "misan-plugin-growth",
  "misan-tui",
  "reqwest 0.13.5",
@@ -2265,6 +2266,14 @@ dependencies = [
  "misan-testkit",
  "serde",
  "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-gpu-pause"
+version = "0.1.0"
+dependencies = [
  "tempfile",
  "tokio",
 ]

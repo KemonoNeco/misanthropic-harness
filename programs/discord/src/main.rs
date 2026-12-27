@@ -11,6 +11,7 @@ use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_discord_server::Rest;
+use misan_plugin_gpu_pause::Pause;
 use serenity::all::{Client, GatewayError, HttpBuilder};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -50,6 +51,9 @@ misan-discord --owner ID --model NAME [options]
   --per-day N       messages of all others together in a day (default: 500)
   --switch FILE     lets you turn the model off and on with !off and !on. The file is there while it is off, and whatever runs
                     the model has to stop and start it by that
+  --gpu-pause FILE  the model waits while another program, such as a game, needs the graphics card, and goes on by itself. The file is there
+                    meanwhile, and whatever runs the model has to stop and start it by that. For a model on this computer, on Windows
+                    with an NVIDIA card
   --picked FILE     lets you change the model with !model. The file holds the name of the one in use, and whatever runs the
                     models has to follow it. All of them have to answer to the name in --model
   --choice NAME     a model for !model. Can be repeated
@@ -85,6 +89,7 @@ struct Args {
     per_hour: Option<usize>,
     per_day: Option<usize>,
     switch: Option<PathBuf>,
+    gpu_pause: Option<PathBuf>,
     picked: Option<PathBuf>,
     choices: Vec<String>,
     efforts: Vec<String>,
@@ -135,6 +140,7 @@ impl Args {
                 "--per-hour" => a.per_hour = Some(number(&name, value()?)?),
                 "--per-day" => a.per_day = Some(number(&name, value()?)?),
                 "--switch" => a.switch = Some(value()?.into()),
+                "--gpu-pause" => a.gpu_pause = Some(value()?.into()),
                 "--picked" => a.picked = Some(value()?.into()),
                 "--effort" => a.efforts.push(value()?),
                 "--choice" => a.choices.push(value()?),
@@ -152,7 +158,16 @@ impl Args {
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
         }
+        if a.gpu_pause.is_some() && a.port().is_none() {
+            return Err("--gpu-pause needs a --url with a port on this computer, such as http://127.0.0.1:8080/v1.".into());
+        }
         Ok(a)
+    }
+
+    /// Where a model on this computer answers.
+    fn port(&self) -> Option<u16> {
+        let url = reqwest::Url::parse(self.url.as_deref()?).ok()?;
+        url.host_str().filter(|h| ["127.0.0.1", "localhost", "[::1]"].contains(h)).and(url.port())
     }
 
     fn model(&self, key: Option<&str>, effort: Option<&str>) -> Result<Arc<dyn Model>, Failed> {
@@ -233,6 +248,7 @@ fn take(var: &str) -> Result<(String, String), String> {
 
 async fn run(args: Args, token: (String, String), key: Option<(String, String)>) -> Result<(), Failed> {
     let owner = args.owner.unwrap_or_default();
+    let port = args.port();
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
     let model = args.model(secret_key.as_deref(), None)?;
     // All levels are made once here, so that none can fail later.
@@ -264,13 +280,17 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => args.channels.into_iter().collect(),
     };
-    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
+    let pause = Pause::default();
+    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts, pause: pause.clone() }, desk.clone())?;
     let rooms = Arc::new(rooms);
-    let (clock, clock_off) = (rooms.clone(), args.switch.clone());
-    let (news, off) = (rooms.clone(), args.switch.clone());
-    let (upkeep, is_off) = (rooms.clone(), args.switch.clone());
+    let (clock, news, upkeep) = (rooms.clone(), rooms.clone(), rooms.clone());
+    let (off, paused) = (args.switch.clone(), pause.clone());
+    // Then nothing begins by itself.
+    let rests = || paused.is_on() || off.as_ref().is_some_and(|f| f.exists());
+    let card = args.gpu_pause.clone().zip(port);
+    let watched = pause.clone();
     let limits = Mutex::new(Limits::new(args.per_hour.unwrap_or(20), args.per_day.unwrap_or(500)));
-    let bot = Bot { owner, channels: Mutex::new(channels), channels_file, homes: Mutex::default(), newest: Mutex::default(), rooms, desk, posts, limits, switch: Switch { off: args.switch, picked: args.picked, models: args.choices }, threads: args.threads, only_mentions: args.only_mentions, heard: Mutex::default(), me: OnceLock::new(), loader: Loader::new()?, extras: Mutex::default() };
+    let bot = Bot { owner, channels: Mutex::new(channels), channels_file, homes: Mutex::default(), newest: Mutex::default(), rooms, desk, posts, limits, switch: Switch { off: args.switch, picked: args.picked, models: args.choices }, pause, threads: args.threads, only_mentions: args.only_mentions, heard: Mutex::default(), me: OnceLock::new(), loader: Loader::new()?, extras: Mutex::default() };
     let mut client = Client::builder(&secret, intents()).event_handler(bot).await?;
     tokio::select! {
         ended = client.start() => match ended {
@@ -282,8 +302,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         () = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(10)).await;
-                let is_off = clock_off.as_ref().is_some_and(|f| f.exists());
-                for task in clock.remind(jiff::Timestamp::now(), is_off).await {
+                for task in clock.remind(jiff::Timestamp::now(), rests()).await {
                     let rooms = clock.clone();
                     tokio::spawn(async move { rooms.work_on(task).await });
                 }
@@ -292,7 +311,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         () = async {
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
-                if !off.as_ref().is_some_and(|f| f.exists()) {
+                if !rests() {
                     news.news().await;
                 }
             }
@@ -301,9 +320,19 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
             loop {
                 // Someone who writes stops a review or holds it up. With longer waits, a lively server would hardly ever get to one.
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                if !is_off.as_ref().is_some_and(|f| f.exists()) {
-                    upkeep.upkeep().await;
+                if !rests() {
+                    // A review that only waits would run into its time limit. One that is dropped is done over later.
+                    tokio::select! {
+                        _ = upkeep.upkeep() => {}
+                        () = paused.begins() => {}
+                    }
                 }
+            }
+        } => Ok(()),
+        () = async {
+            match card {
+                Some((file, port)) => watched.watch(port, file).await,
+                None => std::future::pending().await,
             }
         } => Ok(()),
         // Each step is saved as it happens, so nothing has to be done here.
@@ -349,5 +378,12 @@ mod tests {
         let a = read("--owner 1 --channel 2 --channel 3 --model m").unwrap();
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
         assert!(read("--help").unwrap().help);
+    }
+
+    #[test]
+    fn only_a_model_on_this_computer_can_give_way_to_a_game() {
+        let with = |url: &str| read(&format!("--owner 1 --model m --gpu-pause busy {url}"));
+        assert_eq!(with("--url http://127.0.0.1:8080/v1").unwrap().port(), Some(8080));
+        assert!(["", "--url https://example.com/v1", "--url http://192.168.0.2:8080/v1"].iter().all(|u| with(u).is_err()));
     }
 }
