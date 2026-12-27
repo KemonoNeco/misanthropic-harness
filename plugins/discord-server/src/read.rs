@@ -17,8 +17,21 @@ pub fn check(input: &Value) -> Result<(), String> {
 }
 
 /// One line, so that nobody can make up further lines with a name.
+fn flat(text: &str, most: usize) -> String {
+    text.chars().take(most).map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 fn plain(v: &Value, most: usize) -> String {
-    v.as_str().unwrap_or_default().chars().take(most).map(|c| if c.is_control() { ' ' } else { c }).collect()
+    flat(v.as_str().unwrap_or_default(), most)
+}
+
+/// The texts of embeds, in which webhooks and other bots often say all they have to say.
+fn embeds(m: &Value) -> Vec<&str> {
+    let each = m["embeds"].as_array().into_iter().flatten().flat_map(|e| {
+        let fields = e["fields"].as_array().into_iter().flatten().flat_map(|f| [&f["name"], &f["value"]]);
+        [&e["author"]["name"], &e["title"], &e["description"]].into_iter().chain(fields).chain([&e["footer"]["text"]])
+    });
+    each.filter_map(Value::as_str).filter(|t| !t.is_empty()).collect()
 }
 
 fn user(u: &Value) -> String {
@@ -41,6 +54,10 @@ fn member(m: &Value) -> String {
 
 fn message(m: &Value) -> String {
     let mut said = plain(&m["content"], 600);
+    let embedded = embeds(m);
+    if !embedded.is_empty() {
+        said += &format!(" [embed: {}]", flat(&embedded.join(" | "), 600));
+    }
     for f in m["attachments"].as_array().into_iter().flatten() {
         said += &format!(" [file: {}]", plain(&f["filename"], 60));
     }
@@ -78,7 +95,7 @@ fn lines(all: &Value, most: usize, each: impl Fn(&Value) -> String) -> String {
 
 fn role_line(r: &Value) -> String {
     let bits: u64 = r["permissions"].as_str().and_then(|p| p.parse().ok()).unwrap_or(0);
-    let may: Vec<_> = PERMISSIONS.iter().enumerate().filter(|(n, _)| bits & (1 << n) != 0).map(|(_, p)| *p).collect();
+    let may: Vec<_> = PERMISSIONS.iter().enumerate().filter(|(n, p)| !p.is_empty() && bits & (1 << n) != 0).map(|(_, p)| *p).collect();
     format!("{} \"{}\", position {}; may: {}", plain(&r["id"], 20), plain(&r["name"], 100), r["position"], may.join(" "))
 }
 
@@ -93,7 +110,9 @@ async fn messages(access: &Access, input: &Value, at: &str, most: usize) -> Resu
         let fits = |m: &Value| {
             search.as_ref().is_none_or(|q| {
                 let author = &m["author"];
-                [&m["content"], &author["username"], &author["global_name"]].iter().any(|v| v.as_str().is_some_and(|v| v.to_lowercase().contains(q))) || author["id"].as_str() == Some(q)
+                [&m["content"], &author["username"], &author["global_name"]].iter().any(|v| v.as_str().is_some_and(|v| v.to_lowercase().contains(q)))
+                    || embeds(m).iter().any(|v| v.to_lowercase().contains(q))
+                    || author["id"].as_str() == Some(q)
             })
         };
         found.extend(page.iter().filter(|m| fits(m)).take(most - found.len()).map(message));
@@ -115,13 +134,14 @@ pub async fn run(access: &Access, input: &Value) -> Result<String, String> {
             let all = get("/users/@me/guilds?limit=200".into()).await?;
             let mut mine = vec![];
             for g in all.as_array().into_iter().flatten() {
-                if let Some(at) = g["id"].as_str() {
-                    if crate::owners(access, at.into()).await.is_ok() {
-                        mine.push(format!("{at} \"{}\"", plain(&g["name"], 100)));
-                    }
+                let Some(at) = g["id"].as_str() else { continue };
+                match access.api.call(Method::GET, &format!("/guilds/{at}/members/{}", access.owner), None, None).await {
+                    Ok(_) => mine.push(format!("{at} \"{}\"", plain(&g["name"], 100))),
+                    Err(e) if e.status == 404 => {}
+                    Err(e) => mine.push(format!("[{at} is left out: Discord did not say whether your owner is in it: {}]", e.why)),
                 }
             }
-            Ok(mine.join("\n"))
+            Ok(if mine.is_empty() { "There are none.".into() } else { mine.join("\n") })
         }
         "messages" => {
             let (at, _) = channel(access, input).await?;

@@ -34,8 +34,8 @@ pub struct Access {
     pub owner: u64,
     /// Whether the message that is being answered is by the owner.
     pub owner_asks: Arc<dyn Fn() -> bool + Send + Sync>,
-    /// The channel of that message, which is meant if a call names none.
-    pub here: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// The channel and id of that message. The channel is meant if a call names none. The id is 0 if there is no message.
+    pub here: Arc<dyn Fn() -> (u64, u64) + Send + Sync>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -54,14 +54,16 @@ pub struct ServerTool {
     access: Access,
 }
 
-/// The permissions of Discord, in the order of their bits.
-const PERMISSIONS: [&str; 41] = [
+/// The permissions of Discord, in the order of their bits. An empty name is a bit that stands for none.
+const PERMISSIONS: [&str; 53] = [
     "create_invite", "kick_members", "ban_members", "administrator", "manage_channels", "manage_server", "add_reactions",
     "view_audit_log", "priority_speaker", "stream", "view_channel", "send_messages", "send_tts", "manage_messages", "embed_links",
     "attach_files", "read_history", "mention_everyone", "external_emojis", "view_insights", "connect", "speak", "mute_members",
     "deafen_members", "move_members", "use_voice_activity", "change_nickname", "manage_nicknames", "manage_roles", "manage_webhooks",
     "manage_expressions", "use_commands", "request_to_speak", "manage_events", "manage_threads", "create_public_threads",
-    "create_private_threads", "external_stickers", "send_in_threads", "use_activities", "moderate_members",
+    "create_private_threads", "external_stickers", "send_in_threads", "use_activities", "moderate_members", "view_monetization_analytics",
+    "use_soundboard", "create_expressions", "create_events", "external_sounds", "send_voice_messages", "", "set_voice_channel_status",
+    "send_polls", "use_external_apps", "pin_messages", "bypass_slowmode",
 ];
 
 fn schema(properties: Value, required: &[&str]) -> Value {
@@ -77,7 +79,7 @@ fn one_of(all: &[&str]) -> Value {
 }
 
 fn names(about: &str) -> Value {
-    json!({"type": "array", "items": {"type": "string"}, "description": format!("{about}. Names: {}", PERMISSIONS.join(", "))})
+    json!({"type": "array", "items": {"type": "string"}, "description": format!("{about}. Names: {}", PERMISSIONS.iter().filter(|p| !p.is_empty()).copied().collect::<Vec<_>>().join(", "))})
 }
 
 const ID: &str = "string";
@@ -142,6 +144,7 @@ fn spec(kind: Kind) -> Spec {
             schema(
                 json!({
                     "action": one_of(&["create", "edit", "delete", "thread", "invite", "permissions"]),
+                    "text": of("string", "For thread in a forum: what its first post says"),
                     "channel": channel(),
                     "server": server(),
                     "name": of("string", "For create, edit and thread"),
@@ -154,8 +157,9 @@ fn spec(kind: Kind) -> Spec {
                     "locked": of("boolean", "For edit of a thread"),
                     "role": of(ID, "For permissions: the role id"),
                     "member": of(ID, "For permissions: the user id, if it is not for a role"),
-                    "allow": names("For permissions. Without allow and deny, what was set for them is removed"),
-                    "deny": names("For permissions"),
+                    "allow": names("For permissions: what they may then do there. What was set before stays. Without allow, deny and clear, all of it is removed"),
+                    "deny": names("For permissions: what they may then not do there"),
+                    "clear": names("For permissions: what is then set neither way"),
                     "hours": of("integer", "For invite: how long it lasts. Default: 24, 0 for ever"),
                     "uses": of("integer", "For invite: how often it can be used. Default: 0, without limit"),
                     "reason": reason(),
@@ -233,7 +237,7 @@ fn bits(input: &Value, name: &str) -> Result<u64, String> {
     };
     all.iter().try_fold(0, |bits, p| {
         let p = p.as_str().unwrap_or_default().trim().to_ascii_lowercase();
-        let at = PERMISSIONS.iter().position(|n| *n == p).ok_or_else(|| format!("There is no permission {p:?}."))?;
+        let at = PERMISSIONS.iter().position(|n| !p.is_empty() && *n == p).ok_or_else(|| format!("There is no permission {p:?}."))?;
         Ok(bits | 1 << at)
     })
 }
@@ -308,8 +312,9 @@ impl Tool for ServerTool {
             (Kind::Member, "kick") => vec![XEffect::IrreversibleClick],
             (Kind::Member, "ban") if input["delete_days"].as_u64().unwrap_or(0) > 0 => vec![XEffect::IrreversibleClick, XEffect::PermanentDelete],
             (Kind::Member, "ban") => vec![XEffect::IrreversibleClick],
-            (Kind::Message, "delete" | "purge") | (Kind::Channel, "delete") | (Kind::Role, "delete") => vec![XEffect::PermanentDelete],
-            (Kind::Channel, "permissions") => vec![XEffect::ModifySecuritySettings],
+            (Kind::Message, "delete" | "purge") | (Kind::Channel, "delete") => vec![XEffect::PermanentDelete],
+            (Kind::Role, "delete") => vec![XEffect::PermanentDelete, XEffect::ModifySecuritySettings],
+            (Kind::Member, "add_role" | "remove_role") | (Kind::Channel, "permissions") => vec![XEffect::ModifySecuritySettings],
             (Kind::Role, "create" | "edit") if !input["permissions"].is_null() => vec![XEffect::ModifySecuritySettings],
             _ => vec![],
         };
@@ -356,7 +361,7 @@ async fn owners(access: &Access, server: String) -> Result<String, String> {
 
 /// The channel that a call is about, with its server, which must be [one of the owner](owners).
 async fn channel(access: &Access, input: &Value) -> Result<(String, String), String> {
-    let at = id(input, "channel")?.unwrap_or_else(|| (access.here)().to_string());
+    let at = id(input, "channel")?.unwrap_or_else(|| (access.here)().0.to_string());
     let found = call(access, Method::GET, &format!("/channels/{at}"), None, None).await?;
     let server = found["guild_id"].as_str().ok_or("That is not a channel of a server.")?.to_string();
     owners(access, server.clone()).await?;

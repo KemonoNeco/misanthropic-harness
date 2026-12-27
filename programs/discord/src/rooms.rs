@@ -229,6 +229,10 @@ fn speaks_of_it(said: &VecDeque<String>) -> bool {
 /// Whether a judge may answer this question. Some calls always ask: those that can send something once the conversation knows a private folder, such
 /// as each web page, and a tool of an MCP server after it changed. `says` tells why. Other tools that do so are themselves a question to the owner.
 fn is_for_judge(q: &Question) -> bool {
+    // Such a call can do anything. The harness also asks about it for its effects, such as before something is deleted.
+    if q.tool == "DiscordApi" {
+        return false;
+    }
     match q.why {
         Why::NeedsYes => !is_for_the_owner(q),
         Why::AlwaysAsks => (q.tool.starts_with("mcp__") || ["WebFetch", "WebSearch", "Bash", "PowerShell"].contains(&q.tool.as_str())) && !is_for_the_owner(q),
@@ -448,6 +452,9 @@ struct Thread {
     work: bool,
     /// How much the model thinks here, if the owner said so.
     effort: Option<String>,
+    /// Who wrote the message that was answered last, in a thread for work. `!continue` goes on with that answer.
+    #[serde(default)]
+    speaker: u64,
 }
 
 /// Which session belongs to which thread.
@@ -892,8 +899,8 @@ impl Rooms {
                 api: api.clone(),
                 owner,
                 owner_asks: Arc::new(move || lock(&by).speaker == owner),
-                // Without a message, such as for a task that is due, it is the thread.
-                here: Arc::new(move || Some(lock(&at).message.0).filter(|c| *c != 0).unwrap_or(thread)),
+                // Without a message, such as for a task that is due after a restart, it is the thread.
+                here: Arc::new(move || Some(lock(&at).message).filter(|m| m.0 != 0).unwrap_or((thread, 0))),
             })
         });
         let door = Door { known: known.clone(), poll: Mutex::new(Some(PollTool::new(thread, self.desk.channel()))), work, others: OnceLock::new(), tools: Mutex::new(tools), servers: Mutex::new(servers.unwrap_or_default()), reminds: Mutex::new(reminds.into()), scene: scene.clone(), progress: progress.clone() };
@@ -924,6 +931,7 @@ impl Rooms {
             Err(e) => return e,
         };
         let media = said.media.await;
+        self.speaks(thread, said.by);
         let came = {
             let mut scene = lock(scene);
             scene.speaker = said.by;
@@ -961,6 +969,16 @@ impl Rooms {
         answer(thread, agent, before, scene, progress, beside.as_ref(), ended)
     }
 
+    /// Keeps who is being answered in a thread for work.
+    fn speaks(&self, thread: u64, who: u64) {
+        let speaker = lock(&self.book).threads.get(&thread).map(|t| t.speaker);
+        if self.is_work(thread) && speaker != Some(who) {
+            if let Err(e) = self.change(thread, |t| t.speaker = who) {
+                eprintln!("The thread {thread} could not be saved: {e}");
+            }
+        }
+    }
+
     /// The session of a thread, which is opened if it is not yet.
     async fn opened<'a>(&self, thread: u64, room: &Room, live: &'a mut Option<Live>) -> Result<&'a mut Live, String> {
         if live.is_none() {
@@ -969,7 +987,9 @@ impl Rooms {
                 "I can't open this conversation. The log of the bot says why.".to_string()
             })?;
             // What they allowed before a restart still holds.
-            let session = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
+            let (session, speaker) = lock(&self.book).threads.get(&thread).map_or((None, 0), |t| (t.session.clone(), t.speaker));
+            lock(&new.scene).speaker = speaker;
+            lock(&room.known).speaker = speaker;
             if let Some(talk) = session.and_then(|id| self.store.talk(&id).ok()) {
                 let mut known = lock(&room.known);
                 known.said.clear();
@@ -1008,7 +1028,7 @@ impl Rooms {
             *live = None;
             *lock(&room.steer) = None;
             *lock(&room.known) = Known::default();
-            self.change(thread, |t| t.session = to)
+            self.change(thread, |t| (t.session, t.speaker) = (to, 0))
         };
         match (name, session) {
             ("clear", _) => return leave(None).map_or_else(failed, |()| "This thread begins anew. `!resume` finds the conversation from before.".into()),
@@ -1106,6 +1126,7 @@ impl Rooms {
         let Ok(Live { agent, others, scene, progress, beside }) = self.opened(thread, &room, &mut live).await else { return };
         let by = if task.who == self.setup.owner { "your owner".into() } else { format!("the person with the Discord user id {}, who is not the owner", task.who) };
         others.send(format!("Now is the time for task {} that you set yourself with Remind, when {by} asked. Do it, and tell them how it went:\n{}", task.id, task.text));
+        self.speaks(thread, task.who);
         lock(scene).speaker = task.who;
         lock(&room.known).speaker = task.who;
         if task.who == self.setup.owner {

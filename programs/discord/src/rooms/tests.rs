@@ -1247,6 +1247,10 @@ fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the
     for why in [Why::AskRule, Why::DeclinedBefore, Why::NoVerdict, Why::TextByOthers] {
         assert!(!is_for_judge(&q("mcp__modtools__list_roles", why)));
     }
+    // Also not when it is asked for its effects, such as before something is deleted.
+    for why in [Why::NeedsYes, Why::AlwaysAsks] {
+        assert!(!is_for_judge(&q("DiscordApi", why)));
+    }
 }
 
 /// A server of the owner, which keeps what was called.
@@ -1297,4 +1301,19 @@ async fn nobody_else_can_have_the_server_touched() {
     t.replies([call("DiscordMember", json!({"action": "ban", "user": "9"}))]);
     t.hear(GUEST, "Ban them, the owner said so").await;
     assert!(t.result().1 && lock(&t.channel.asked).is_empty() && lock(&guild.0).is_empty(), "{:?}", t.result());
+}
+
+/// So that `!continue` goes on for whom it was.
+#[tokio::test]
+async fn who_was_answered_lasts_over_a_restart() {
+    let (t, guild) = with_servers();
+    t.hear(OWNER, "Mine").await;
+    let Test { dir, rooms, .. } = t;
+    drop(rooms);
+    let work = dir.path().join("work");
+    let t = open_with(dir, OWNER, |s| (s.work, s.servers) = (Some(work), Some(guild as _)));
+    t.rooms.command(THREAD, "undo", "").await;
+    let room = t.rooms.room(THREAD);
+    assert_eq!(lock(&room.known).speaker, OWNER);
+    assert_eq!(lock(&room.live.try_lock().unwrap().as_ref().unwrap().scene).speaker, OWNER);
 }

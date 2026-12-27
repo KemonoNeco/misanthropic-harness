@@ -106,7 +106,7 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 - **Only while it answers you.** For a message of anyone else, they refuse. This is no matter of what the model was told.
 - They leave servers alone that you are not in, and direct messages.
 - Looking needs no yes. Changes are up to the [guard](#who-is-trusted), and in auto mode to the model. You are always asked about changes of
-  permissions, and about changes with `DiscordApi`.
+  permissions, such as who has which role, and about changes with `DiscordApi`.
 - The bot needs the Discord permissions for them, such as Ban Members or Manage Channels, and its role must be above the roles of those it moderates.
   To list all members, turn on **Server Members Intent** for it in the developer portal.
 - `--no-server-tools` leaves them out.

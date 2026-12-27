@@ -53,7 +53,12 @@ pub fn check(kind: Kind, input: &Value) -> Result<(), String> {
             needed(input, "user")?;
             within(input, "delete_days", 0, 7).map(drop)
         }
-        (Kind::Member, "untimeout" | "kick" | "unban" | "nickname") => needed(input, "user").map(drop),
+        (Kind::Member, "untimeout" | "kick" | "unban") => needed(input, "user").map(drop),
+        (Kind::Member, "nickname") => {
+            needed(input, "user")?;
+            // Without it, one that was forgotten would take the nickname away.
+            input["name"].as_str().map(drop).ok_or_else(|| "This needs name. An empty one takes the nickname away.".into())
+        }
         (Kind::Member, "add_role" | "remove_role") => needed(input, "user").and(needed(input, "role")).map(drop),
         (Kind::Message, "send") => {
             required(input, "text")?;
@@ -72,13 +77,22 @@ pub fn check(kind: Kind, input: &Value) -> Result<(), String> {
         (Kind::Channel, "edit") => within(input, "slowmode", 0, 21_600).map(drop),
         // The channel that is meant by default is the one in which the owner talks, which is too easy to lose.
         (Kind::Channel, "delete") => needed(input, "channel").map(drop),
-        (Kind::Channel, "thread") => required(input, "name"),
+        (Kind::Channel, "thread") => {
+            required(input, "name")?;
+            if text(input, "text").is_some_and(|t| t.chars().count() > 2_000) {
+                return Err("Discord takes at most 2000 characters.".into());
+            }
+            Ok(())
+        }
         (Kind::Channel, "invite") => within(input, "hours", 0, 168).and(within(input, "uses", 0, 100)).map(drop),
         (Kind::Channel, "permissions") => {
             if id(input, "role")?.is_some() == id(input, "member")?.is_some() {
                 return Err("This needs role or member, and not both.".into());
             }
-            bits(input, "allow").and(bits(input, "deny")).map(drop)
+            if bits(input, "allow")? & bits(input, "deny")? != 0 {
+                return Err("A permission can't be both in allow and in deny.".into());
+            }
+            bits(input, "clear").map(drop)
         }
         (Kind::Role, "create" | "edit" | "delete") => {
             if action != "create" {
@@ -111,6 +125,13 @@ fn id_at(time: Timestamp) -> u64 {
 async fn purge(access: &Access, at: &str, input: &Value, reason: Option<&str>) -> Result<String, String> {
     let count = input["count"].as_u64().unwrap_or(0) as usize;
     let user = id(input, "user")?;
+    let (here, asked) = (access.here)();
+    // Where the owner asked, the newest are their request and what the bot said to it since, such as its question about this very call.
+    let asked = Some(asked).filter(|m| *m != 0 && at == here.to_string());
+    let bot = match asked {
+        Some(_) => call(access, Method::GET, "/users/@me", None, None).await?["id"].as_str().map(String::from),
+        None => None,
+    };
     let oldest = id_at(Timestamp::now() - SignedDuration::from_hours(BULK_DAYS * 24 - 1));
     let (mut before, mut all) = (None::<String>, vec![]);
     'pages: for _ in 0..10 {
@@ -119,8 +140,12 @@ async fn purge(access: &Access, at: &str, input: &Value, reason: Option<&str>) -
         let page = page.as_array().cloned().unwrap_or_default();
         for m in &page {
             let found = m["id"].as_str().unwrap_or_default();
-            if all.len() == count || found.parse::<u64>().is_ok_and(|n| n < oldest) {
+            let number = found.parse::<u64>().ok();
+            if all.len() == count || number.is_some_and(|n| n < oldest) {
                 break 'pages;
+            }
+            if asked.zip(number).is_some_and(|(asked, n)| n == asked || n > asked && bot.is_some() && m["author"]["id"].as_str() == bot.as_deref()) {
+                continue;
             }
             if user.as_deref().is_none_or(|u| m["author"]["id"].as_str() == Some(u)) && !found.is_empty() {
                 all.push(found.to_string());
@@ -223,7 +248,24 @@ pub async fn run(kind: Kind, access: &Access, input: &Value) -> Result<String, S
                 }
                 "delete" => drop(act(Method::DELETE, format!("/channels/{at}"), None).await?),
                 "thread" => {
-                    let made = act(Method::POST, format!("/channels/{at}/threads"), Some(json!({"name": text(input, "name"), "type": 11}))).await?;
+                    let mut at = at;
+                    let mut found = act(Method::GET, format!("/channels/{at}"), None).await?;
+                    // One is begun in a channel, and not in another thread.
+                    if matches!(found["type"].as_u64(), Some(10..=12)) {
+                        at = found["parent_id"].as_str().ok_or("That thread is in no channel.")?.to_string();
+                        found = act(Method::GET, format!("/channels/{at}"), None).await?;
+                    }
+                    let name = text(input, "name");
+                    let body = match found["type"].as_u64() {
+                        // A forum or media channel.
+                        Some(15 | 16) => {
+                            let first = text(input, "text").ok_or("A thread in a forum needs text, which its first post says.")?;
+                            json!({"name": name, "message": {"content": first, "allowed_mentions": {"parse": []}}})
+                        }
+                        Some(5) => json!({"name": name, "type": 10}),
+                        _ => json!({"name": name, "type": 11}),
+                    };
+                    let made = act(Method::POST, format!("/channels/{at}/threads"), Some(body)).await?;
                     return Ok(format!("Began thread {}.", made["id"].as_str().unwrap_or("?")));
                 }
                 "invite" => {
@@ -236,8 +278,15 @@ pub async fn run(kind: Kind, access: &Access, input: &Value) -> Result<String, S
                         Some(member) => (1, member),
                         None => (0, needed(input, "role")?),
                     };
-                    let (allow, deny) = (bits(input, "allow")?, bits(input, "deny")?);
+                    let (mut allow, mut deny, clear) = (bits(input, "allow")?, bits(input, "deny")?, bits(input, "clear")?);
                     let path = format!("/channels/{at}/permissions/{who}");
+                    if allow | deny | clear != 0 {
+                        // Discord replaces all of what is set for them, so what was set before is read and kept.
+                        let found = act(Method::GET, format!("/channels/{at}"), None).await?;
+                        let before = found["permission_overwrites"].as_array().into_iter().flatten().find(|o| o["id"].as_str() == Some(&who));
+                        let was = |name: &str| before.and_then(|o| o[name].as_str()).and_then(|b| b.parse::<u64>().ok()).unwrap_or(0);
+                        (allow, deny) = (was("allow") & !(deny | clear) | allow, was("deny") & !(allow | clear) | deny);
+                    }
                     if allow == 0 && deny == 0 {
                         act(Method::DELETE, path, None).await?;
                     } else {

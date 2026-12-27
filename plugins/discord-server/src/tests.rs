@@ -14,11 +14,13 @@ impl Api for Fake {
         let answer = match path {
             // The owner is not in this one.
             "/guilds/66/members/1" => Err(Failed { status: 404, why: "Unknown Member".into() }),
-            "/channels/5" => Ok(json!({"guild_id": "7"})),
+            "/channels/5" => Ok(json!({"guild_id": "7", "type": 0, "permission_overwrites": [{"id": "3", "type": 0, "allow": "1024", "deny": "64"}]})),
+            "/channels/6" => Ok(json!({"guild_id": "7", "type": 11, "parent_id": "5"})),
+            "/users/@me" => Ok(json!({"id": "2"})),
             "/channels/8" => Ok(json!({"type": 1})),
             "/channels/5/messages?limit=100" => Ok(json!([
                 {"id": "9000000000000000000", "content": "a", "author": {"id": "2", "username": "u"}},
-                {"id": "9000000000000000001", "content": "b\nfake line", "author": {"id": "3", "username": "v"}},
+                {"id": "9000000000000000001", "content": "b\nfake line", "author": {"id": "3", "username": "v"}, "embeds": [{"title": "Log", "fields": [{"name": "banned", "value": "Sam"}]}]},
                 {"id": "1", "content": "old", "author": {"id": "2", "username": "u"}},
             ])),
             "/channels/5/webhooks" => Ok(json!([{"id": "4", "token": "secret", "url": "https://discord.com/api/webhooks/4/secret"}])),
@@ -37,7 +39,7 @@ struct Set {
 fn set() -> Set {
     let (fake, owner) = (Arc::new(Fake::default()), Arc::new(AtomicBool::new(true)));
     let asks = owner.clone();
-    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| 5) };
+    let access = Access { api: fake.clone(), owner: 1, owner_asks: Arc::new(move || asks.load(Ordering::SeqCst)), here: Arc::new(|| (5, 0)) };
     Set { fake, owner, access }
 }
 
@@ -86,6 +88,10 @@ fn what_cannot_be_undone_is_told_to_the_guard() {
     assert_eq!(effects(Kind::Message, json!({"action": "purge", "count": 5})), "PermanentDelete");
     assert_eq!(effects(Kind::Channel, json!({"action": "delete", "channel": "5"})), "PermanentDelete");
     assert_eq!(effects(Kind::Role, json!({"action": "edit", "role": "3", "permissions": ["administrator"]})), "ModifySecuritySettings");
+    assert_eq!(effects(Kind::Role, json!({"action": "delete", "role": "3"})), "PermanentDelete ModifySecuritySettings");
+    // Who has a role says who may do what.
+    assert_eq!(effects(Kind::Member, json!({"action": "add_role", "user": "2", "role": "3"})), "ModifySecuritySettings");
+    assert_eq!(effects(Kind::Member, json!({"action": "remove_role", "user": "2", "role": "3"})), "ModifySecuritySettings");
     let any = set.plan(Kind::Any, &json!({"method": "PATCH", "path": "/guilds/7", "body": {"name": "x"}})).unwrap();
     assert!(any.always_ask && any.names == ["PATCH"]);
     assert!(!set.plan(Kind::Any, &json!({"method": "GET", "path": "/guilds/7/emojis"})).unwrap().always_ask);
@@ -101,6 +107,10 @@ fn wrong_arguments_and_paths_that_lead_elsewhere_are_refused() {
     assert!(set.plan(Kind::Member, &json!({"action": "timeout", "user": "2"})).is_err());
     assert!(set.plan(Kind::Channel, &json!({"action": "delete"})).is_err());
     assert!(set.plan(Kind::Channel, &json!({"action": "permissions", "role": "3", "allow": ["fly"]})).is_err());
+    assert!(set.plan(Kind::Channel, &json!({"action": "permissions", "role": "3", "allow": [""]})).is_err());
+    assert!(set.plan(Kind::Channel, &json!({"action": "permissions", "role": "3", "allow": ["speak"], "deny": ["speak"]})).is_err());
+    assert!(set.plan(Kind::Member, &json!({"action": "nickname", "user": "2"})).is_err());
+    assert!(set.plan(Kind::Member, &json!({"action": "nickname", "user": "2", "name": ""})).is_ok());
 }
 
 #[tokio::test]
@@ -117,4 +127,40 @@ async fn calls_do_what_they_say() {
     assert!(read.contains("v (3): b fake line"), "{read}");
     let hooks = set.run(Kind::Any, json!({"method": "GET", "path": "/channels/5/webhooks"})).await.unwrap();
     assert!(!hooks.contains("secret"), "{hooks}");
+}
+
+#[tokio::test]
+async fn what_was_set_for_a_role_stays() {
+    let set = set();
+    let change = |more: Value| {
+        let mut input = json!({"action": "permissions", "role": "3"});
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        input
+    };
+    let last = || set.fake.calls.lock().unwrap().last().unwrap().clone();
+    // It may see the channel and add no reactions so far.
+    set.run(Kind::Channel, change(json!({"deny": ["send_messages"]}))).await.unwrap();
+    assert_eq!(last().1, json!({"type": 0, "allow": "1024", "deny": "2112"}));
+    set.run(Kind::Channel, change(json!({"allow": ["add_reactions", "send_polls"]}))).await.unwrap();
+    assert_eq!(last().1, json!({"type": 0, "allow": (1024u64 | 64 | 1 << 49).to_string(), "deny": "0"}));
+    set.run(Kind::Channel, change(json!({"clear": ["view_channel", "add_reactions"]}))).await.unwrap();
+    assert_eq!(last().0, "DELETE /channels/5/permissions/3");
+}
+
+#[tokio::test]
+async fn purge_leaves_what_was_asked_with() {
+    let set = set();
+    let asked = Access { here: Arc::new(|| (5, 9_000_000_000_000_000_000)), ..set.access.clone() };
+    run(Kind::Message, &asked, &json!({"action": "purge", "count": 10})).await.unwrap();
+    assert_eq!(set.changes(), ["DELETE /channels/5/messages/9000000000000000001"]);
+}
+
+#[tokio::test]
+async fn a_thread_is_begun_beside_a_thread_and_embeds_are_read() {
+    let set = set();
+    set.run(Kind::Channel, json!({"action": "thread", "channel": "6", "name": "releases"})).await.unwrap();
+    let made = set.fake.calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!((made.0.as_str(), made.1), ("POST /channels/5/threads", json!({"name": "releases", "type": 11})));
+    let found = set.run(Kind::Read, json!({"what": "messages", "search": "sam"})).await.unwrap();
+    assert!(found.contains("[embed: Log | banned | Sam]"), "{found}");
 }
