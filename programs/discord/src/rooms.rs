@@ -23,6 +23,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
 use misan_plugin_discord_server as server;
+use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -127,12 +128,15 @@ pub struct Setup {
     pub thinks: Option<Thinks>,
     /// How much it can be told to think, the least first.
     pub efforts: Vec<String>,
+    /// While it is on, no request goes to the model. They wait, and go on after it.
+    pub pause: Pause,
 }
 
 /// Keeps the number of requests at the same time in bounds. A thread that waits for the owner holds none of them up.
 struct Shared {
     model: Arc<dyn Model>,
     free: Arc<Semaphore>,
+    pause: Pause,
 }
 
 impl Model for Shared {
@@ -147,14 +151,29 @@ impl Model for Shared {
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            let _one = self.free.acquire().await;
-            let began = Instant::now();
+            // The first error since the last pause. Time in line or at work does not count.
+            let (mut failing, mut paused) = (None::<Instant>, false);
             loop {
-                match self.model.reply(Request { ..r }, heard).await {
-                    // A server that just started says so. That takes longer than the harness goes on trying.
-                    Err(e) if e.message.contains("Loading model") && began.elapsed() < LOADING => tokio::time::sleep(Duration::from_secs(2)).await,
-                    done => return done,
+                if self.pause.wait().await {
+                    (failing, paused) = (None, true);
                 }
+                let one = self.free.acquire().await;
+                let mut some_text = false;
+                let done = self.model.reply(Request { ..r }, &mut |t: &str| {
+                    some_text |= !t.is_empty();
+                    heard(t);
+                }).await;
+                drop(one);
+                let Err(e) = &done else { return done };
+                // A server that just started says so. That takes longer than the harness goes on trying.
+                let loads = e.message.contains("Loading model");
+                // It was stopped for the pause, or is about to be started after it.
+                let is_gone = e.may_pass() && (paused || self.pause.is_on());
+                // With text, the harness has to know that it is void. It asks again by itself.
+                if some_text || !(loads || is_gone) || failing.get_or_insert_with(Instant::now).elapsed() >= LOADING {
+                    return done;
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         })
     }
@@ -603,7 +622,7 @@ impl Rooms {
                 let mut choices = setup.choices.clone();
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
-                let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone() });
+                let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
                 // Each owner has their own, so that nobody gets to know what another one said.
                 let home = setup.data.join(format!("assistant-{}", setup.owner));
                 let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![NEW.into(), EARLIER.into()], reads_people: reads_messages, ..Reviews::default() })?;
@@ -833,7 +852,7 @@ impl Rooms {
             (Some(level), Some(thinks)) => thinks(&level),
             _ => self.setup.model.clone(),
         };
-        Arc::new(Shared { model, free: self.free.clone() })
+        Arc::new(Shared { model, free: self.free.clone(), pause: self.setup.pause.clone() })
     }
 
     /// The same model, with which reviews see that someone waits. In threads for work, what goes along with the conversation does that.
@@ -950,7 +969,7 @@ impl Rooms {
             (by, lock(&said).said.back().filter(|_| by == owner).cloned())
         };
         let reminds = remind::tools(thread, work, owner, Arc::new(who), &self.reminders);
-        let progress = Progress::default();
+        let progress = Progress::new(self.setup.pause.clone());
         let servers = self.setup.servers.as_ref().filter(|_| work).map(|api| {
             let (owner, by, at) = (self.setup.owner, scene.clone(), scene.clone());
             server::tools(server::Access {
