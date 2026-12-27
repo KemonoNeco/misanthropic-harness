@@ -266,6 +266,24 @@ async fn a_model_that_has_not_passed_writes_drafts() {
 }
 
 #[tokio::test]
+async fn drafts_that_a_tidy_up_did_not_get_to_make_another_one_due() {
+    let w = World::new();
+    w.talk(&[("Leave out the greeting, and be brief", vec![])]).await;
+    let id = w.ids().remove(0);
+    let note = |n: &str, text: &str| change("note", json!({"name": n, "text": text}));
+    let list = vec![note("tea", "Ann drinks green tea"), note("bank", "The bank closes at four"), note("bus", "Bus nine goes to town")];
+    w.review(&id, list, &Reviews { passed: false, ..w.reviews() }).await.0.unwrap();
+    assert_eq!(drafts(&w.learned()).len(), 3);
+    let is_due = || tidy_due(&w.store(), &w.agents(), "ada", &w.growth, &w.reviews(), SystemTime::now()).is_some();
+    let accept = |d: u64| change("draft", json!({"draft": d}));
+    // Stopped after the first one, and then done.
+    w.tidy(vec![accept(1), accept(2)], &Reviews { steps: 1, ..w.reviews() }).await;
+    assert!(drafts(&w.learned()).len() == 2 && is_due());
+    w.tidy(vec![accept(2)], &w.reviews()).await;
+    assert!(drafts(&w.learned()).len() == 1 && !is_due(), "the third one was left out on purpose");
+}
+
+#[tokio::test]
 async fn a_model_that_has_not_passed_does_not_change_which_notes_come_first() {
     let w = World::new();
     let note = change("note", json!({"name": "clang", "text": "The build needs clang"}));

@@ -187,14 +187,17 @@ fn stickers<'a>(all: impl Iterator<Item = &'a Sticker>) -> Vec<(String, u64)> {
     all
 }
 
+/// How long it holds whether the owner is in a server. They can join later, or leave.
+const HOME: Duration = Duration::from_secs(5 * 60);
+
 pub struct Bot {
     pub owner: u64,
     /// Where it talks. If this is empty, that is in all channels of the servers that the owner is in, too.
     pub channels: Mutex<HashSet<u64>>,
     /// Keeps them once the owner changed them with a command.
     pub channels_file: PathBuf,
-    /// Whether the owner is in a server. Anyone could else add the bot to theirs, and have it talk there.
-    pub homes: Mutex<HashMap<GuildId, bool>>,
+    /// Whether the owner is in a server, and when that was asked. Anyone could else add the bot to theirs, and have it talk there.
+    pub homes: Mutex<HashMap<GuildId, (bool, Instant)>>,
     /// The newest message by someone in each channel.
     pub newest: Mutex<HashMap<u64, u64>>,
     pub rooms: Arc<Rooms>,
@@ -245,20 +248,23 @@ impl Bot {
             return is;
         }
         let known = self.homes.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).copied();
-        if let Some(is) = known {
+        if let Some((is, _)) = known.filter(|(_, at)| at.elapsed() < HOME) {
             return is;
         }
         let is = match ctx.http.get_member(guild, UserId::new(self.owner)).await {
             Ok(_) => true,
             Err(serenity::Error::Http(e)) if e.status_code().is_some_and(|c| c.as_u16() == 404) => false,
-            Err(_) => return false,
+            // Discord can't be asked right now.
+            Err(_) => return known.is_some_and(|(is, _)| is),
         };
-        self.homes.lock().unwrap_or_else(PoisonError::into_inner).insert(guild, is);
+        self.homes.lock().unwrap_or_else(PoisonError::into_inner).insert(guild, (is, Instant::now()));
         is
     }
 
     /// Shows or changes where the bot talks.
-    fn change_channels(&self, at: u64, rest: &str) -> String {
+    fn change_channels(&self, at: u64, is_direct: bool, rest: &str) -> String {
+        // Its own threads belong to the channel that they were begun in.
+        let at = self.rooms.channel_of(at).unwrap_or(at);
         let new = match rest.to_ascii_lowercase().as_str() {
             "" => {
                 let all: Vec<_> = self.channels().iter().map(|c| format!("<#{c}>")).collect();
@@ -266,6 +272,7 @@ impl Bot {
                 return format!("I talk here: {now}. `!channels all` or `!channels this` changes it.");
             }
             "all" => HashSet::new(),
+            "this" if is_direct => return "Write that in a channel. I always talk with you here.".into(),
             "this" => HashSet::from([at]),
             _ => return "Say `!channels all` or `!channels this`.".into(),
         };
@@ -275,7 +282,7 @@ impl Bot {
         }
         let all = new.is_empty();
         *self.channels() = new;
-        if all { "I now talk in all channels of the server that I can see.".into() } else { "I now only talk in this channel.".into() }
+        if all { "I now talk in all channels of the server that I can see.".into() } else { format!("I now only talk in <#{at}>.") }
     }
 
     /// Posts an answer in a channel. If others wrote meanwhile, it says which message it is for.
@@ -367,7 +374,7 @@ impl Bot {
             "auto" => self.rooms.auto(rest),
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
-            "channels" => self.change_channels(at, rest),
+            "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),
             "on" => self.switch.turn(true).map_or_else(failed, |()| "I'm turning on. That can take a minute or two.".into()),
@@ -554,10 +561,13 @@ impl Bot {
         let show = if open { Show::Steps } else { Show::All };
         let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
         // Typing also stops when it is dropped.
-        let answer = tokio::select! {
+        let (answer, is_none) = tokio::select! {
             answer = self.rooms.hear(thread, said) => answer,
             _ = types => unreachable!("it waits for ever"),
         };
+        if is_none && !is_for_me && by != self.owner {
+            return;
+        }
         if open {
             return self.answer(ctx, m, &answer).await;
         }

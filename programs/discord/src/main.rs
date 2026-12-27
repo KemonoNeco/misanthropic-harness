@@ -312,7 +312,11 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
             loop {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 if !rests() {
-                    news.news().await;
+                    // Each on its own, since one can wait long for the owner.
+                    for thread in news.at_work() {
+                        let rooms = news.clone();
+                        tokio::spawn(async move { rooms.news(thread).await });
+                    }
                 }
             }
         } => Ok(()),
