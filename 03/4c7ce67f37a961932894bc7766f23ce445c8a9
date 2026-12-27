@@ -1,0 +1,55 @@
+programs/discord/src/main.rs
+  s_b6bec6843b595a::t_45f4b02b09bd0c 14,54-56,92,143,161-163,167-172,251,283-284,286-291,293,305,314,323,332-337,382-387
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 324-328
+  s_b6bec6843b595a::t_98fabd0d136134 388
+plugins/gpu-pause/Cargo.toml
+  s_b6bec6843b595a::t_45f4b02b09bd0c 1-16
+plugins/gpu-pause/src/lib.rs
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 8,11,28-29,63-69,76,79-85,88-97,106,110,121-124,128-129,167,198
+  s_b6bec6843b595a::t_45f4b02b09bd0c 1-7,9-10,12-27,30-62,70-75,77-78,86-87,98-105,107-109,111-120,125-127,130-166,168-197,199-206
+programs/discord/src/bot.rs
+  s_b6bec6843b595a::t_45f4b02b09bd0c 11,205-206,357-364,371,397
+  s_b6bec6843b595a::t_f21e9d3b5cd164 335,445,471
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 490-494,512,539,544-549,556-558,560
+  s_b6bec6843b595a::t_e3cb80f579dcca 540-543,559
+programs/discord/src/rooms/tests.rs
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 820,824
+  s_b6bec6843b595a::t_c9349b30ccc0d2 829
+  s_b6bec6843b595a::t_45f4b02b09bd0c 136
+  s_b6bec6843b595a::t_f21e9d3b5cd164 1208-1247
+plugins/gpu-pause/src/card.rs
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 3,31-44,51,53,55-58,65,74-99,130,132,134-135,166-168,172-179,187-188
+  s_b6bec6843b595a::t_45f4b02b09bd0c 1-2,4-30,45-50,52,54,59-64,66-73,100-129,131,133,136-165,169-171,180-186,189-192
+programs/discord/src/live.rs
+  s_b6bec6843b595a::t_bec2e8e5a2ffd2 164-167
+  s_b6bec6843b595a::t_45f4b02b09bd0c 8,50,53-56,133-136,168-174,184
+programs/discord/README.md
+  s_b6bec6843b595a::t_45f4b02b09bd0c 65,94-99,103,105
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 100-102,104
+  s_b6bec6843b595a::t_9f60c9ffe935f7 106
+programs/discord/src/rooms.rs
+  s_b6bec6843b595a::t_45f4b02b09bd0c 26,131-132,139,157,160-172,174-176,591,807,915
+  s_b6bec6843b595a::t_60c5f1f0ccbe15 154-155,158,173,506,722-723,731-732,781,961,1016,1228-1234
+README.md
+  s_b6bec6843b595a::t_45f4b02b09bd0c 264
+programs/discord/Cargo.toml
+  s_b6bec6843b595a::t_45f4b02b09bd0c 19
+Cargo.lock
+  s_b6bec6843b595a::t_d8ab3eb0fe449a 2139,2273-2280
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "034c7ce67f37a961932894bc7766f23ce445c8a9",
+  "prompts": {},
+  "sessions": {
+    "s_b6bec6843b595a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "3101f4a6-314e-4c8b-97d7-7dc65c8004c3",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
