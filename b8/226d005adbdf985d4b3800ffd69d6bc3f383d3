@@ -1,0 +1,47 @@
+programs/discord/src/remind.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 37-39,79,86,94-95,98-100,180-181,185-188,196,207,229-232,238,240,247,250,273,288,300-306,308,310
+  s_2e8b371a6dd1e2::t_ea3998ee34d8c9 78
+plugins/growth/src/tidy.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 65,73-79,101
+programs/discord/src/rooms.rs
+  s_2e8b371a6dd1e2::t_ca8aa6d7ce9533 931
+  s_2e8b371a6dd1e2::t_31cd853f551162 16,258-264,281-296,374,384-387,389,407,425,512-513,518-519,555-556,626-627,644,652-656,743-744,752-753,758-782,787-791,810,839-843,864,878-880,934,941,946-952,964,979,982-984,988,990,1000,1026-1029,1058,1122,1140-1143,1165-1167,1169-1171,1178-1179,1190-1210,1214-1225,1302-1310,1336
+  s_2e8b371a6dd1e2::t_9bd1715929e9c2 783-786
+programs/discord/src/live.rs
+  s_2e8b371a6dd1e2::t_9bd1715929e9c2 99-101
+  s_2e8b371a6dd1e2::t_31cd853f551162 49-53,57,82,84-93,95-96,158-161
+  s_2e8b371a6dd1e2::t_42e4659297c2a7 97-98
+programs/discord/src/main.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 296-300
+programs/discord/src/rooms/tests.rs
+  s_2e8b371a6dd1e2::t_9bd1715929e9c2 153,820,824,829,1204,1322-1594
+  s_2e8b371a6dd1e2::t_ca8aa6d7ce9533 217
+plugins/growth/tests/review.rs
+  s_2e8b371a6dd1e2::t_ca8aa6d7ce9533 269-285
+  s_2e8b371a6dd1e2::t_292bae20169f3f 268
+programs/discord/src/bot.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 189-191,198-199,248,254-255,257,262-264,272,282,339,367,440,466,502,536,540-541
+  s_2e8b371a6dd1e2::t_9910abeb80eec5 542
+programs/discord/README.md
+  s_2e8b371a6dd1e2::t_9bd1715929e9c2 127-128
+programs/discord/src/poll.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 4,37,42,54,68-69
+programs/discord/src/media.rs
+  s_2e8b371a6dd1e2::t_31cd853f551162 79,116-122,124,227-228,231-232,244,280-281,288,346,356-360
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "b8226d005adbdf985d4b3800ffd69d6bc3f383d3",
+  "prompts": {},
+  "sessions": {
+    "s_2e8b371a6dd1e2": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "2c658013-0aa6-42b7-ae71-235b5092a7b1",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
