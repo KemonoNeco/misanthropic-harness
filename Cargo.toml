@@ -11,9 +11,11 @@ publish = false
 lto = "thin"
 codegen-units = 1
 
-# Full debug data makes the build folder several times larger.
+# Every build writes all of its test programs again. Without debug data and the incremental cache that is about a third as much,
+# which spares the SSD. .cargo/config.toml leaves out the PDB files. The README says how to get line numbers in backtraces.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
+incremental = false
 
 [profile.dev.package."*"]
 debug = false

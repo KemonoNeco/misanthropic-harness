@@ -1,0 +1,4 @@
+# Without this, MSVC writes a PDB file beside every program, even with debug = false. Each test file is a program of its own, so
+# these were half of what a build wrote. RUSTFLAGS replaces it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Clink-arg=/DEBUG:NONE"]

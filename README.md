@@ -287,6 +287,14 @@ Features of the `misan-harness` crate, both off by default:
 cargo test --workspace --features claude
 ```
 
+To write less to the SSD, builds have no debug data, no PDB files and no incremental cache. A panic still says its file and line,
+but a backtrace on Windows has no names or lines. To get them, or to use a debugger, build once with these set in PowerShell. Use a
+folder of its own, or everything is built again when you change back:
+
+```powershell
+$env:RUSTFLAGS = "-Clink-arg=/DEBUG"; $env:CARGO_PROFILE_DEV_DEBUG = "line-tables-only"; $env:CARGO_TARGET_DIR = "target/debugging"
+```
+
 One of the tests, `tests/layers.rs`, fails if the base ever depends on a plugin. There is no CI, so run the tests before
 merging, `scripts/base-alone.sh` to see that the base works without the crates for learning, and the proof below after a change to `crates/gate` or `spec/tool_rules.rs`.
 
