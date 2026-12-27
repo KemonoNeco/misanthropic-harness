@@ -1,0 +1,16 @@
+[package]
+name = "misan-plugin-gpu-pause"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Has a local model give way while something else, such as a game, needs the graphics card."
+
+[dependencies]
+tokio = { version = "1.55.0", features = ["process", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt", "macros", "test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"

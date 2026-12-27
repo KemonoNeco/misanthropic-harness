@@ -8,6 +8,7 @@ use crate::media::{Emoji, Extras, Loader, Media, EACH};
 use crate::poll::Poll;
 use crate::rooms::{Rooms, Said};
 use crate::switch::Switch;
+use misan_plugin_gpu_pause::Pause;
 use crate::text::{line, messages};
 use futures::future::BoxFuture;
 use serenity::all::{
@@ -201,6 +202,8 @@ pub struct Bot {
     pub posts: Arc<dyn Channel>,
     pub limits: Mutex<Limits>,
     pub switch: Switch,
+    /// On while the graphics card is needed by something else.
+    pub pause: Pause,
     /// Talks in threads that a message in a channel begins, and not in the channel itself.
     pub threads: bool,
     /// Leaves messages in a channel alone that do not mention the bot.
@@ -329,7 +332,7 @@ impl Bot {
     }
 
     /// Does a command of the owner. Gives what to post, if anything.
-    async fn command(&self, at: u64, in_thread: bool, c: &Command, rest: &str) -> String {
+    async fn command(&self, at: u64, in_private: bool, in_thread: bool, c: &Command, rest: &str) -> String {
         if !self.offers(c) {
             return format!("I was started without what `!{}` needs.", c.name);
         }
@@ -351,13 +354,21 @@ impl Bot {
             }
             "status" => {
                 let model = self.switch.model().unwrap_or(self.rooms.model_name());
-                let head = format!("Model: {model}{}", if was { "" } else { ", turned off" });
+                let how = match self.pause.program() {
+                    _ if !was => ", turned off".into(),
+                    // Only in private, since it says what its owner does.
+                    Some(program) if in_private => format!(", waits until the graphics card is free. {program} needs it"),
+                    Some(_) => ", waits until the graphics card is free".into(),
+                    None => String::new(),
+                };
+                let head = format!("Model: {model}{how}");
                 if in_thread { format!("{head}\n{}", self.rooms.status(at)) } else { head }
             }
             "auto" => self.rooms.auto(rest),
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
             "channels" => self.change_channels(at, rest),
+            "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),
             "on" => self.switch.turn(true).map_or_else(failed, |()| "I'm turning on. That can take a minute or two.".into()),
             "off" if !was => "I'm off already. `!on` turns me on again.".into(),
@@ -383,6 +394,7 @@ impl Bot {
             },
             // The model does the work of these.
             "compact" | "continue" if !was => "I'm turned off right now. `!on` turns me on.".into(),
+            "compact" | "continue" if self.pause.is_on() => "The graphics card is busy right now. Try again when it's free.".into(),
             name => self.rooms.command(at, name, rest).await,
         }
     }
@@ -430,7 +442,7 @@ impl Bot {
             return;
         }
         let rest = i.data.options.first().and_then(|o| if let CommandDataOptionValue::String(s) = &o.value { Some(s.trim()) } else { None });
-        let said = self.command(at, in_thread, c, rest.unwrap_or_default()).await;
+        let said = self.command(at, i.guild_id.is_none(), in_thread, c, rest.unwrap_or_default()).await;
         let said = if said.trim().is_empty() { "Done.".into() } else { said };
         for (n, part) in messages(&said).into_iter().enumerate() {
             let none = CreateAllowedMentions::new();
@@ -456,7 +468,7 @@ impl Bot {
         let in_thread = self.is_room(at, by, m.guild_id, open);
         if let Some((c, rest)) = command.filter(|(c, _)| in_thread || here || c.name == "channels") {
             self.settle(at, by, m.guild_id, open);
-            let answer = self.command(at, in_thread, c, rest).await;
+            let answer = self.command(at, m.guild_id.is_none(), in_thread, c, rest).await;
             return self.post(at, &answer).await;
         }
         let mentioned = m.mentions.iter().any(|u| u.id == *me);
@@ -473,6 +485,11 @@ impl Bot {
             if mentioned && here {
                 self.post(at, "Mention me together with your question.").await;
             }
+            return;
+        }
+        // What just goes on in a channel is not answered hours later, and counts for no limit. The next message that is heard brings the end of
+        // it along.
+        if self.pause.is_on() && !is_for_me && by != self.owner {
             return;
         }
         if by != self.owner {
@@ -492,7 +509,7 @@ impl Bot {
         }
         let earlier = if in_thread && !open { String::new() } else { self.earlier(ctx, m, at).await };
         // Heard at the next step, without waiting for the end.
-        if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text) {
+        if in_thread && by == self.owner && found.is_empty() && self.rooms.steer(at, &text, &earlier) {
             let _ = m.react(&ctx.http, ReactionType::Unicode("📨".into())).await;
             return;
         }
@@ -519,17 +536,28 @@ impl Bot {
             let _ = m.react(&ctx.http, seen.clone()).await;
         }
         // Nobody types and then says nothing, each time that someone else speaks.
-        let typing = (is_for_me || by == self.owner).then(|| ChannelId::new(thread).start_typing(&ctx.http));
+        let types = async {
+            if !is_for_me && by != self.owner {
+                std::future::pending::<()>().await;
+            }
+            loop {
+                self.pause.wait().await;
+                let typing = ChannelId::new(thread).start_typing(&ctx.http);
+                self.pause.begins().await;
+                typing.stop();
+            }
+        };
         let guild = m.guild_id.unwrap_or_default();
         let extras = self.extras.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).cloned().unwrap_or_default();
         // Loaded once it is this message's turn, so that the next one can't overtake it.
         let media = Box::pin(self.load(found));
         let show = if open { Show::Steps } else { Show::All };
         let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
-        let answer = self.rooms.hear(thread, said).await;
-        if let Some(t) = typing {
-            t.stop();
-        }
+        // Typing also stops when it is dropped.
+        let answer = tokio::select! {
+            answer = self.rooms.hear(thread, said) => answer,
+            _ = types => unreachable!("it waits for ever"),
+        };
         if open {
             return self.answer(ctx, m, &answer).await;
         }

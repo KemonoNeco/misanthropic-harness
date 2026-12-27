@@ -5,6 +5,7 @@ use crate::media::POSTING;
 use crate::rooms::QUIET;
 use crate::text::{exact, length, line};
 use misan_harness::plugin::{Hooks, Look};
+use misan_plugin_gpu_pause::Pause;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::future::Future;
@@ -46,9 +47,13 @@ struct Now {
 }
 
 #[derive(Clone, Default)]
-pub struct Progress(Arc<Mutex<Now>>);
+pub struct Progress(Arc<Mutex<Now>>, Pause);
 
 impl Progress {
+    pub fn new(pause: Pause) -> Progress {
+        Progress(Arc::default(), pause)
+    }
+
     fn now(&self) -> MutexGuard<'_, Now> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -125,7 +130,10 @@ impl Progress {
             text += &format!("\n{}{end} …", if skip > 0 { "… " } else { "" });
         }
         let text = text.trim();
-        if text.is_empty() && now.long {
+        // Not what needs it, since others read this.
+        if self.1.is_on() {
+            format!("{text}\n-# My computer's graphics card is busy right now. I go on when it's free …").trim().into()
+        } else if text.is_empty() && now.long {
             "-# One moment: the model is loading, or reads what was said before …".into()
         } else if text.is_empty() {
             "-# Thinking …".into()
@@ -153,8 +161,17 @@ impl Progress {
         };
         let long = async {
             tokio::time::sleep(LONG).await;
-            let mut now = self.now();
-            now.long = now.text.is_empty();
+            {
+                let mut now = self.now();
+                now.long = now.text.is_empty();
+            }
+            // The pause can begin later, too.
+            loop {
+                tokio::time::sleep(EACH).await;
+                if self.1.is_on() {
+                    self.now().long = true;
+                }
+            }
         };
         let post = async {
             loop {
@@ -164,7 +181,7 @@ impl Progress {
         };
         let done = tokio::select! {
             done = work => done,
-            ((), (), ()) = async { tokio::join!(async { show.await; std::future::pending().await }, long, post) } => unreachable!("it waits for ever"),
+            _ = async { tokio::join!(show, long, post) } => unreachable!("it waits for ever"),
         };
         self.post(thread, channel).await;
         done

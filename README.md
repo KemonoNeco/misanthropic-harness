@@ -261,6 +261,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
+| [plugins/gpu-pause](plugins/gpu-pause) | Has a local model give way while a game or the like needs the graphics card |
 | [plugins/discord-server](plugins/discord-server) | Tools for moderating and looking after Discord servers, which the Discord bot has for its owner |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in
