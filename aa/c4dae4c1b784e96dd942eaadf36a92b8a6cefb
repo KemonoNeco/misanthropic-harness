@@ -1,0 +1,45 @@
+programs/discord/Cargo.toml
+  s_ce0812d1b2680a::t_835d8360997bf8 18
+plugins/discord-server/src/tests.rs
+  s_ce0812d1b2680a::t_b3e3589bee98db 1-120
+programs/discord/src/rooms/tests.rs
+  s_ce0812d1b2680a::t_ac63d28e18d067 1251-1300
+  s_ce0812d1b2680a::t_15d63c307297ce 127
+plugins/discord-server/src/lib.rs
+  s_ce0812d1b2680a::t_3d638cf25df510 1-407
+plugins/discord-server/src/api.rs
+  s_ce0812d1b2680a::t_29288f05d95946 1-83
+plugins/discord-server/src/act.rs
+  s_ce0812d1b2680a::t_84e88da661ccd5 1-280
+plugins/discord-server/Cargo.toml
+  s_ce0812d1b2680a::t_a20f1ee9c84403 1-21
+plugins/discord-server/src/read.rs
+  s_ce0812d1b2680a::t_74a4aa301ee27b 1-169
+programs/discord/README.md
+  s_ce0812d1b2680a::t_574fe051fb2dfe 15,59,93-112
+  s_ce0812d1b2680a::t_f9cedea16f46f7 113
+programs/discord/src/main.rs
+  s_ce0812d1b2680a::t_835d8360997bf8 13,41,78,124,257-258,267
+README.md
+  s_ce0812d1b2680a::t_574fe051fb2dfe 264
+programs/discord/src/rooms.rs
+  s_ce0812d1b2680a::t_835d8360997bf8 25,114-115,260-262,371,389,789-790,804-807,889-899
+Cargo.lock
+  s_ce0812d1b2680a::t_a544b8b2adbebf 2138,2218-2230
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "aac4dae4c1b784e96dd942eaadf36a92b8a6cefb",
+  "prompts": {},
+  "sessions": {
+    "s_ce0812d1b2680a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8689dbeb-ae23-42ba-b3b3-e797d24a60d2",
+        "model": "claude-sonnet-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
