@@ -69,6 +69,7 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--about FILE` | Your instructions, such as what the channel is for and how the bot should talk |
 | `--project DIR` | A folder that it can read. **Everyone in the channel can have it read out.** Files that are known to hold keys are refused, and so is `.git` |
 | `--switch FILE` | Lets you write `!off` and `!on` in a channel or thread of the bot, to free the memory of a local model. The file is there while it is off: whatever runs the model has to look at it, and stop or start the model. The bot stays connected |
+| `--gpu-pause FILE` | The model gives way while another program, such as a game, needs the graphics card, see [below](#while-you-play). The file is there meanwhile: whatever runs the model has to look at it, and stop or start the model |
 | `--picked FILE`, `--choice NAME` | Lets you write `!model` to see the models that you named with `--choice`, and `!model NAME` to change. The file holds the name of the one in use. What runs the models has to follow it, and let each answer to the name in `--model` |
 | `--web` | Lets it load web pages. You are asked each time. At work it always can |
 
@@ -96,6 +97,19 @@ They have the names of the [window in the terminal](../../README.md#in-the-termi
 | `!help` | all of them |
 
 `/copy`, `/quit` and `/folders` of the window have no use here.
+
+## While you play
+
+With `--gpu-pause`, the bot looks every few seconds at what else uses the graphics card.
+
+- The card counts as busy when one other program holds 1.5 GB of its memory, or all others together have it work at 40 percent, for about ten seconds. The model is
+  then unloaded, and does not load until the card was free for about a minute.
+- Work stops where it is and goes on by itself afterwards. Messages wait too, and the bot says so. What others say in a
+  channel without meaning the bot is not answered later. If the bot or the computer is restarted meanwhile, what waited is dropped, also a task
+  that had begun: send it again, or use `!continue` for your last message. Reminders still come, but tasks, reviews and news of background work wait.
+- `!status` says that it waits. Which program needs the card it only says in your direct messages.
+- What the bot started itself does not count, such as a program that makes pictures.
+- It works on Windows with an NVIDIA card. If the use of the card can't be read, nothing waits.
 
 ## Looking after servers
 
@@ -131,7 +145,8 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 - It can ask the owner a question with buttons, and the owner can answer in their own words. A no can have a reason, too.
 - It can post polls.
 - It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. A reminder posts
-  its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Tasks wait while the model is off.
+  its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Only you can have it do that. Tasks
+  wait while the model is off. A reminder or task can be cancelled by whoever asked for it, and by you.
 
 ## Media
 

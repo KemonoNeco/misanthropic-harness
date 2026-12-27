@@ -34,6 +34,9 @@ pub struct Reminder {
     /// The agent gets the text as a task, and it is not posted.
     #[serde(default)]
     pub task: bool,
+    /// What the owner wrote when they asked for the task. The text above is by the agent.
+    #[serde(default)]
+    pub asked: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -72,7 +75,8 @@ impl Reminders {
         at.to_zoned_datetime(self.zone.clone()).strftime("%A %Y-%m-%d %H:%M").to_string()
     }
 
-    fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool) -> Result<String, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool, asked: Option<String>) -> Result<String, String> {
         let mut all = self.all();
         if all.open.iter().filter(|r| r.thread == thread).count() >= MOST {
             return Err(format!("There are {MOST} open reminders here already. Take one back first, with its number in `cancel`: {}.", all.open.iter().filter(|r| r.thread == thread).map(|r| r.id.to_string()).collect::<Vec<_>>().join(", ")));
@@ -82,7 +86,7 @@ impl Reminders {
         }
         all.last += 1;
         let id = all.last;
-        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task });
+        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked });
         if let Err(e) = self.save(&all) {
             all.open.pop();
             return Err(format!("It could not be saved: {e}"));
@@ -90,9 +94,13 @@ impl Reminders {
         Ok(format!("Reminder {id} is set for {}. It is {} now. Reminders with cancel={id} takes it back.", self.local(at), self.local(Timestamp::now())))
     }
 
-    fn cancel(&self, thread: u64, id: u64) -> Result<String, String> {
+    /// Only the person who asked for one can take it back, or the owner.
+    fn cancel(&self, thread: u64, id: u64, by: u64, owner: u64) -> Result<String, String> {
         let mut all = self.all();
         let at = all.open.iter().position(|r| r.id == id && r.thread == thread).ok_or("There is no such reminder in this thread.")?;
+        if by != owner && by != all.open[at].who {
+            return Err("Someone else asked for this one. Only they or your owner can have it cancelled.".into());
+        }
         let old = all.open.remove(at);
         if let Err(e) = self.save(&all) {
             all.open.insert(at, old);
@@ -172,12 +180,15 @@ pub struct RemindTool {
     /// Whether the agent has tools to do a task.
     works: bool,
     thread: u64,
-    /// Whose message is being answered.
-    who: Arc<dyn Fn() -> u64 + Send + Sync>,
+    owner: u64,
+    who: Who,
     all: Arc<Reminders>,
 }
 
-pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, all: &Arc<Reminders>) -> [RemindTool; 2] {
+/// Whose message is being answered, and what it says if it is by the owner.
+pub type Who = Arc<dyn Fn() -> (u64, Option<String>) + Send + Sync>;
+
+pub fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders>) -> [RemindTool; 2] {
     let set = json!({
         "type": "object",
         "properties": {
@@ -185,7 +196,7 @@ pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, 
             "in_minutes": {"type": "integer", "minimum": 1},
             "at": {"type": "string", "description": "Local time instead of in_minutes, such as 2026-01-31T09:00"},
             "every": {"type": "string", "enum": ["day", "week"], "description": "Repeats it"},
-            "task": {"type": "boolean", "description": "Nothing is posted. You get the text at that time, and work on it"},
+            "task": {"type": "boolean", "description": "Nothing is posted. You get the text at that time, and work on it. Only for your owner"},
             "cancel": {"type": "integer", "description": "Takes back the reminder with this number, and sets none. Then leave out all else"}
         },
         "additionalProperties": false
@@ -196,7 +207,7 @@ pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, 
         "additionalProperties": false
     });
     let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now. To take one back, give only its number in `cancel`. Reminders shows the numbers.";
-    let one = |sets, spec| RemindTool { spec, sets, works, thread, who: who.clone(), all: all.clone() };
+    let one = |sets, spec| RemindTool { spec, sets, works, thread, owner, who: who.clone(), all: all.clone() };
     [
         one(true, Spec::new("Remind", about, set)),
         one(false, Spec::new("Reminders", "Tells the time now, and shows the reminders of this thread. With `cancel`, takes one back, also a task or a daily one.", show)),
@@ -231,22 +242,28 @@ impl Tool for RemindTool {
         if input["task"] == true && cancels(input).is_none() && !self.works {
             return Err("You have no tools here to do a task. Leave out `task`.".into());
         }
+        // Each one is work for the model, which no limit for messages counts.
+        if input["task"] == true && (self.who)().0 != self.owner {
+            return Err("Only your owner can have you do tasks later. Leave out `task` to set a reminder.".into());
+        }
         Ok(Access::Own.into())
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let input = job.input();
+        let (who, asked) = (self.who)();
         // Models give it to either tool.
         let result = if let Some(id) = cancels(input) {
-            self.all.cancel(self.thread, id)
+            self.all.cancel(self.thread, id, who, self.owner)
         } else if self.sets {
+            let is_task = input["task"] == true;
             let every = match input["every"].as_str() {
                 Some("day") => Some(Every::Day),
                 Some("week") => Some(Every::Week),
                 _ => None,
             };
             let at = self.all.time(input, &ZonedDateTime::now().with_time_zone(self.all.zone.clone()));
-            at.and_then(|at| self.all.add(self.thread, (self.who)(), at, input["text"].as_str().unwrap_or_default().trim(), every, input["task"] == true))
+            at.and_then(|at| self.all.add(self.thread, who, at, input["text"].as_str().unwrap_or_default().trim(), every, is_task, asked.filter(|_| is_task)))
         } else {
             Ok(self.all.list(self.thread))
         };
@@ -269,7 +286,7 @@ mod tests {
     #[test]
     fn one_is_kept_over_a_restart_and_goes_once_it_was_posted() {
         let dir = tempfile::tempdir().unwrap();
-        open(&dir).add(1, 7, at("2026-01-10T08:00:00Z"), "tea", None, false).unwrap();
+        open(&dir).add(1, 7, at("2026-01-10T08:00:00Z"), "tea", None, false, None).unwrap();
         let r = open(&dir);
         assert!(r.due(at("2026-01-10T07:59:00Z")).is_empty());
         let now = at("2026-01-10T08:00:00Z");
@@ -284,7 +301,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let r = open(&dir);
         // 9:00 in Berlin, before the clocks change on 29 March 2026.
-        r.add(1, 7, at("2026-03-27T08:00:00Z"), "tea", Some(Every::Day), false).unwrap();
+        r.add(1, 7, at("2026-03-27T08:00:00Z"), "tea", Some(Every::Day), false, None).unwrap();
         // The computer was off for three days.
         let now = at("2026-03-30T10:00:00Z");
         r.done(1, now).unwrap();
@@ -296,18 +313,20 @@ mod tests {
     fn a_thread_only_reaches_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let r = open(&dir);
-        r.add(1, 7, at("2030-01-01T00:00:00Z"), "secret", None, false).unwrap();
-        assert!(r.cancel(2, 1).is_err() && !r.list(2).contains("secret") && r.list(1).contains("secret"));
-        r.cancel(1, 1).unwrap();
+        r.add(1, 7, at("2030-01-01T00:00:00Z"), "secret", None, false, None).unwrap();
+        assert!(r.cancel(2, 1, 1, 1).is_err() && !r.list(2).contains("secret") && r.list(1).contains("secret"));
+        // Not by someone else, but by whoever asked and by the owner.
+        assert!(r.cancel(1, 1, 8, 9).is_err());
+        r.cancel(1, 1, 7, 9).unwrap();
         for i in 0..MOST {
-            r.add(1, 7, at("2030-01-01T00:00:00Z"), &format!("x{i}"), None, false).unwrap();
+            r.add(1, 7, at("2030-01-01T00:00:00Z"), &format!("x{i}"), None, false, None).unwrap();
         }
-        let full = r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false).unwrap_err();
+        let full = r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap_err();
         assert!(full.contains("`cancel`: 2, 3, "), "{full}");
-        r.cancel(1, 2).unwrap();
-        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x1", None, false).unwrap_err().contains("already, as reminder 3"));
-        r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false).unwrap();
-        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false).is_err() && r.add(2, 7, at("2030-01-01T00:00:00Z"), "x", None, false).is_ok());
+        r.cancel(1, 2, 9, 9).unwrap();
+        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x1", None, false, None).unwrap_err().contains("already, as reminder 3"));
+        r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap();
+        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).is_err() && r.add(2, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).is_ok());
     }
 
     #[test]

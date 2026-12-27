@@ -218,8 +218,8 @@ It remembers these options. `--help` shows the others.
   while it is closed.
 - **It works on long tasks by itself**, one step about once an hour, but not from 23 to 8 o'clock (`--quiet FROM-TO`). You agree to the goal, to the
   one folder where it may change files, and to web pages. Nobody is asked while you are away, so whatever else needs your yes is refused. A task
-  with web pages gets no memory, so that no page can have it sent away. With a model on this computer, it also looks for something useful to do when
-  no task is due: it reads, changes files only in the project, and tells you of at most three such things a day.
+  with web pages gets no memory and can't read what the assistant keeps, so that no page can have it sent away. With a model on this computer, it also looks for something useful to do when
+  no task is due, and now and then between tasks: it reads, changes files only in the project, and tells you of at most three such things a day.
 - **The service of a model that is not on this computer** sees a folder only once you cleared it, by `--clear` or by a yes when it is needed.
   `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This
   holds for every way to a model, but a command that reads a folder without naming it is not noticed.
@@ -266,6 +266,7 @@ The parts are crates of their own, for use in other programs:
 | [plugins/habits](plugins/habits) | Offers once to make a rule of what you allowed several times |
 | [plugins/clearance](plugins/clearance) | Keeps what is in a folder from services that you have not cleared for it |
 | [plugins/budget](plugins/budget) | Keeps a limit on what a model costs in a month |
+| [plugins/gpu-pause](plugins/gpu-pause) | Has a local model give way while a game or the like needs the graphics card |
 | [plugins/discord-server](plugins/discord-server) | Tools for moderating and looking after Discord servers, which the Discord bot has for its owner |
 
 How well this works with real models is measured by [eval/growth](eval/growth). What was measured and what was not is in

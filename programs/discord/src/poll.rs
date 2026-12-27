@@ -1,6 +1,7 @@
 //! Polls that the agent posts.
 
 use crate::ask::Channel;
+use crate::media::{lock, Shared};
 use crate::text::length;
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
@@ -33,11 +34,12 @@ fn read(input: &Value) -> Result<Poll, String> {
 pub struct PollTool {
     spec: Spec,
     thread: u64,
+    scene: Shared,
     channel: Arc<dyn Channel>,
 }
 
 impl PollTool {
-    pub fn new(thread: u64, channel: &Arc<dyn Channel>) -> PollTool {
+    pub fn new(thread: u64, scene: &Shared, channel: &Arc<dyn Channel>) -> PollTool {
         let schema = json!({
             "type": "object",
             "properties": {
@@ -49,7 +51,7 @@ impl PollTool {
             "required": ["question", "answers"],
             "additionalProperties": false
         });
-        PollTool { spec: Spec::new("SendPoll", "Posts a poll here, in which everyone can vote.", schema), thread, channel: channel.clone() }
+        PollTool { spec: Spec::new("SendPoll", "Posts a poll here, in which everyone can vote.", schema), thread, scene: scene.clone(), channel: channel.clone() }
     }
 }
 
@@ -63,7 +65,8 @@ impl Tool for PollTool {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (poll, thread, channel) = (read(job.input()), self.thread, self.channel.clone());
+        let (thread, channel) = (self.thread, self.channel.clone());
+        let poll = read(job.input()).and_then(|p| lock(&self.scene).act().map(|()| p));
         Box::pin(async move {
             let done = match poll {
                 Ok(p) => channel.poll(thread, &p).await.map(|()| "Posted.".to_string()).map_err(|e| format!("Discord did not take it: {e}")),

@@ -62,7 +62,7 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
     let mode = Mode::TidyUp { batch: format!("tidy-{}-{first}", seconds(now)), drafts: !how.passed, projects };
     put_away(&learned, growth, &mode, seconds(now))?;
 
-    let newest = drafts::of(&learned).iter().map(|d| d.id).max().unwrap_or(0);
+    let had: Vec<u64> = drafts::of(&learned).iter().map(|d| d.id).collect();
     let mut done = Done::default();
     let task = task(&learned, growth, how, &topics);
     if let Some(task) = task {
@@ -70,6 +70,13 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
         (c.store, c.memory, c.over) = (None, None, None);
         done = alone(c, Alone { growth: growth.clone(), mode: mode.clone() }, how, "tidy-up", prompts::tidy_up(growth), task).await?;
     }
+    // Drafts that it put into effect are gone. If it was cut short, it looked at none after the last of them. Without any, all count as looked
+    // at, or it would try the same again and again.
+    let looked_at = {
+        let left: Vec<u64> = drafts::of(&learned).iter().map(|d| d.id).collect();
+        let dealt_with = had.iter().filter(|id| !left.contains(id)).max();
+        dealt_with.filter(|_| done.cut_short).or(had.iter().max()).copied().unwrap_or(0)
+    };
     // A topic that was left out, or waits in a draft, has to come up again before it counts.
     let drafts = drafts::of(&learned);
     let is_drafted = |t: &topics::Topic| {
@@ -91,7 +98,7 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
     learned.keep(STATE, |r: &mut Reviewed| {
         (r.since_tidy, r.last_tidy) = (0, seconds(now));
         if how.passed {
-            r.drafts = r.drafts.max(newest);
+            r.drafts = r.drafts.max(looked_at);
         }
     })?;
     done.changes = learned.journal().iter().filter(|c| c.id > first).map(|c| c.id).collect();

@@ -5,6 +5,7 @@ use crate::media::POSTING;
 use crate::rooms::QUIET;
 use crate::text::{exact, length, line};
 use misan_harness::plugin::{Hooks, Look};
+use misan_plugin_gpu_pause::Pause;
 use futures::future::BoxFuture;
 use serde_json::Value;
 use std::future::Future;
@@ -46,11 +47,20 @@ struct Now {
 }
 
 #[derive(Clone, Default)]
-pub struct Progress(Arc<Mutex<Now>>);
+pub struct Progress {
+    now: Arc<Mutex<Now>>,
+    /// Held while texts are on their way, so that they come in order.
+    posting: Arc<tokio::sync::Mutex<()>>,
+    pause: Pause,
+}
 
 impl Progress {
+    pub fn new(pause: Pause) -> Progress {
+        Progress { pause, ..Progress::default() }
+    }
+
     fn now(&self) -> MutexGuard<'_, Now> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn begin(&self, show: Show) {
@@ -75,15 +85,26 @@ impl Progress {
         self.now().posted
     }
 
-    /// Posts what was said next to calls.
+    /// Posts what was said next to calls, after what is on its way already.
     async fn post(&self, thread: u64, channel: &Arc<dyn Channel>) {
-        let said = std::mem::take(&mut self.now().said);
-        for text in said {
-            match channel.post(thread, &text).await {
-                Ok(()) => self.now().posted = true,
-                Err(e) => eprintln!("Could not post in {thread}: {e}"),
+        let (progress, channel) = (self.clone(), channel.clone());
+        // A task of its own, since the work can end while Discord still takes a text.
+        let post = tokio::spawn(async move {
+            let _one = progress.posting.lock().await;
+            let said = std::mem::take(&mut progress.now().said);
+            for text in said {
+                match channel.post(thread, &text).await {
+                    Ok(()) => progress.now().posted = true,
+                    Err(e) => eprintln!("Could not post in {thread}: {e}"),
+                }
             }
-        }
+        });
+        let _ = post.await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn say_next(&self, text: &str) {
+        self.now().said.push(text.into());
     }
 
     pub fn heard(&self, text: &str) {
@@ -125,7 +146,10 @@ impl Progress {
             text += &format!("\n{}{end} …", if skip > 0 { "… " } else { "" });
         }
         let text = text.trim();
-        if text.is_empty() && now.long {
+        // Not what needs it, since others read this.
+        if self.pause.is_on() {
+            format!("{text}\n-# My computer's graphics card is busy right now. I go on when it's free …").trim().into()
+        } else if text.is_empty() && now.long {
             "-# One moment: the model is loading, or reads what was said before …".into()
         } else if text.is_empty() {
             "-# Thinking …".into()
@@ -140,8 +164,10 @@ impl Progress {
                 tokio::time::sleep(EACH).await;
             }
             let mut last = self.shown();
-            let Ok(id) = channel.draft(thread, &last).await else { return };
-            let gone = Gone(channel.clone(), thread, id);
+            // A task of its own: if the work ends before the message has its id, it is taken away as soon as it has.
+            let (to, first) = (channel.clone(), last.clone());
+            let draft = tokio::spawn(async move { to.draft(thread, &first).await.ok().map(|id| Gone(to, thread, id)) });
+            let Ok(Some(gone)) = draft.await else { return };
             loop {
                 tokio::time::sleep(EACH).await;
                 let new = self.shown();
@@ -153,8 +179,17 @@ impl Progress {
         };
         let long = async {
             tokio::time::sleep(LONG).await;
-            let mut now = self.now();
-            now.long = now.text.is_empty();
+            {
+                let mut now = self.now();
+                now.long = now.text.is_empty();
+            }
+            // The pause can begin later, too.
+            loop {
+                tokio::time::sleep(EACH).await;
+                if self.pause.is_on() {
+                    self.now().long = true;
+                }
+            }
         };
         let post = async {
             loop {
@@ -164,7 +199,7 @@ impl Progress {
         };
         let done = tokio::select! {
             done = work => done,
-            ((), (), ()) = async { tokio::join!(async { show.await; std::future::pending().await }, long, post) } => unreachable!("it waits for ever"),
+            _ = async { tokio::join!(show, long, post) } => unreachable!("it waits for ever"),
         };
         self.post(thread, channel).await;
         done

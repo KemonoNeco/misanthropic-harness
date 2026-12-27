@@ -210,10 +210,11 @@ mod tests {
             if is_local {
                 c.url = Some("http://127.0.0.1:1/v1".into());
             }
-            let memory = home.path().join("memory/user/boats.md");
-            std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
-            std::fs::write(&memory, "likes sloops").unwrap();
-            let model = Arc::new(Reader(if own { memory } else { private.clone() }, Mutex::default()));
+            // Not a memory, since a round without the web is given those.
+        let kept = home.path().join("talks/diary.txt");
+            std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+            std::fs::write(&kept, "likes sloops").unwrap();
+            let model = Arc::new(Reader(if own { kept } else { private.clone() }, Mutex::default()));
             let a = Assistant::open(home.path(), c, None, model.clone(), None, Reviews::default()).unwrap();
             let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1, "web": web});
             std::fs::write(home.path().join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
