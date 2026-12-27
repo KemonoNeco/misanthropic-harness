@@ -10,6 +10,7 @@ use misan_discord::switch::Switch;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
+use misan_plugin_discord_server::Rest;
 use serenity::all::{Client, GatewayError, HttpBuilder};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,6 +38,7 @@ misan-discord --owner ID --model NAME [options]
   --work DIR        works in this folder, with all tools of the harness:
                     commands, files, web pages, sub-agents, memory. You are asked with buttons before anything that needs your yes,
                     unless !auto is on. The agent is told to do so for you alone, but others in a channel talk to the same agent
+  --no-server-tools  leaves out the tools with which it moderates and looks after your servers, which it has with --work
   --off PART        a part of the assistant for that folder that you don't want, such as character, skills or reviews. Can be repeated
   --trust-reviews   what it learns from going over a conversation counts at once, also from what others wrote there. Without this,
                     it waits until you agree
@@ -73,6 +75,7 @@ struct Args {
     threads: bool,
     work: Option<PathBuf>,
     mcp: Option<PathBuf>,
+    no_server_tools: bool,
     allow: Vec<String>,
     off: Vec<Part>,
     trust_reviews: bool,
@@ -118,6 +121,7 @@ impl Args {
                 "--threads" => a.threads = true,
                 "--work" => a.work = Some(value()?.into()),
                 "--mcp" => a.mcp = Some(value()?.into()),
+                "--no-server-tools" => a.no_server_tools = true,
                 "--off" => {
                     let part = value()?;
                     let names = || Part::ALL.map(|(n, _)| n).join(", ");
@@ -250,6 +254,8 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let posts: Arc<dyn Channel> = Arc::new(Posts(Arc::new(http)));
     let desk = Arc::new(Desk::new(owner, posts.clone()));
     let secret = token.1.clone();
+    let server_tools = (args.work.is_some() && !args.no_server_tools).then(|| Rest::new(&token.1)).transpose()?;
+    let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
     let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, ..Choices::default() };
@@ -258,7 +264,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Ok(b) => serde_json::from_slice(&b)?,
         Err(_) => args.channels.into_iter().collect(),
     };
-    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
+    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
     let rooms = Arc::new(rooms);
     let (clock, clock_off) = (rooms.clone(), args.switch.clone());
     let (news, off) = (rooms.clone(), args.switch.clone());

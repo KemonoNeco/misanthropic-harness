@@ -15,6 +15,7 @@ futures = "0.3.34"
 jiff = { version = "1.1", features = ["serde"] }
 misan-assistant = { path = "../assistant" }
 misan-harness = { path = "../../crates/harness" }
+misan-plugin-discord-server = { path = "../../plugins/discord-server" }
 misan-plugin-growth = { path = "../../plugins/growth" }
 misan-tui = { path = "../../crates/tui" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }

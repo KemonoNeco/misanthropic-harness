@@ -22,6 +22,7 @@ use misan_harness::talk::What;
 use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
+use misan_plugin_discord_server as server;
 use misan_plugin_growth::Reviews;
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -110,6 +111,8 @@ pub struct Setup {
     pub choices: Choices,
     /// MCP servers for the agent that works.
     pub mcp: Vec<Server>,
+    /// Discord's API, if the agent that works gets tools to look after servers, for the owner alone.
+    pub servers: Option<Arc<dyn server::Api>>,
     /// What may run there without asking, as rules of the harness.
     pub allow: Vec<String>,
     /// Lets the agent load web pages. The owner is asked each time.
@@ -254,6 +257,9 @@ type Knows = Arc<Mutex<Known>>;
 
 /// Whether a tool of an MCP server reads messages, by its name, such as `mcp__discord__read_messages`.
 fn reads_messages(tool: &str) -> bool {
+    if tool == "DiscordRead" {
+        return true;
+    }
     let name = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(_, n)| n.to_lowercase()).unwrap_or_default();
     ["message", "history", "chat"].iter().any(|w| name.contains(w)) && ["read", "get", "list", "search", "fetch", "history"].iter().any(|w| name.contains(w))
 }
@@ -362,6 +368,7 @@ struct Door {
     tools: Mutex<Vec<media::MediaTool>>,
     reminds: Mutex<Vec<remind::RemindTool>>,
     poll: Mutex<Option<PollTool>>,
+    servers: Mutex<Vec<server::ServerTool>>,
     scene: media::Shared,
     progress: Progress,
     work: bool,
@@ -379,6 +386,7 @@ impl Plugin for Door {
         lock(&self.tools).drain(..).for_each(|t| to.main_tool(t));
         lock(&self.reminds).drain(..).for_each(|t| to.main_tool(t));
         lock(&self.poll).take().into_iter().for_each(|t| to.main_tool(t));
+        lock(&self.servers).drain(..).for_each(|t| to.main_tool(t));
         to.hooks(self.progress.clone());
         to.hooks(Calls(self.known.clone()));
         if self.work {
@@ -778,7 +786,8 @@ impl Rooms {
         let mut c = all.conversation(resume)?;
         let beside = all.beside();
         drop(one);
-        for rule in self.setup.allow.iter().map(String::as_str).chain(POSTING) {
+        let looking = self.setup.servers.as_ref().map(|_| server::READING).into_iter().flatten();
+        for rule in self.setup.allow.iter().map(String::as_str).chain(POSTING).chain(looking) {
             c.settings = c.settings.allow(rule)?;
         }
         c.mcp = self.setup.mcp.clone();
@@ -792,6 +801,10 @@ impl Rooms {
         c.reviewer = Some(auto);
         c.options.system = system(WORK, self.setup.owner, &self.setup.about);
         c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia.", misan_harness::settings::display(&self.outbox()));
+        if self.setup.servers.is_some() {
+            c.options.system += "\n\nThe Discord tools, such as DiscordRead and DiscordMember, look after the servers that your owner is in: members, messages, channels and \
+                roles. They work only while you answer your owner. Look up ids with DiscordRead instead of asking for them.";
+        }
         if all.upkeep().is_some() {
             let counts = if self.setup.choices.passed { "count at once, and !undo-learned takes one back" } else { "wait as drafts until your owner agrees" };
             c.options.system += &format!("\n\nThe harness has you go over each conversation by yourself, once nobody wrote there for 30 minutes and you are not \
@@ -873,7 +886,17 @@ impl Rooms {
         let of = scene.clone();
         let reminds = remind::tools(thread, work, Arc::new(move || lock(&of).speaker), &self.reminders);
         let progress = Progress::default();
-        let door = Door { known: known.clone(), poll: Mutex::new(Some(PollTool::new(thread, self.desk.channel()))), work, others: OnceLock::new(), tools: Mutex::new(tools), reminds: Mutex::new(reminds.into()), scene: scene.clone(), progress: progress.clone() };
+        let servers = self.setup.servers.as_ref().filter(|_| work).map(|api| {
+            let (owner, by, at) = (self.setup.owner, scene.clone(), scene.clone());
+            server::tools(server::Access {
+                api: api.clone(),
+                owner,
+                owner_asks: Arc::new(move || lock(&by).speaker == owner),
+                // Without a message, such as for a task that is due, it is the thread.
+                here: Arc::new(move || Some(lock(&at).message.0).filter(|c| *c != 0).unwrap_or(thread)),
+            })
+        });
+        let door = Door { known: known.clone(), poll: Mutex::new(Some(PollTool::new(thread, self.desk.channel()))), work, others: OnceLock::new(), tools: Mutex::new(tools), servers: Mutex::new(servers.unwrap_or_default()), reminds: Mutex::new(reminds.into()), scene: scene.clone(), progress: progress.clone() };
         let door = Arc::new(door);
         let mut resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
         // One is only in the store once its first message is saved, which can fail after its id was kept here.
