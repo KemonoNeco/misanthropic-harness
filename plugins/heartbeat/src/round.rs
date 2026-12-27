@@ -16,7 +16,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const END: &str = "EndRound";
 /// After this many failures in a row, a task waits for the user.
@@ -62,8 +62,12 @@ pub struct How {
     pub tokens: u64,
     /// Adds up the tokens while they are spent, so that a round that is stopped halfway counts too.
     pub used: Arc<AtomicU64>,
-    /// For example those that keep the state of files, and run scripts in a fence.
+    /// For example those that keep the state of files, run scripts in a fence, or watch which folders are read.
     pub plugins: Vec<Arc<dyn Plugin>>,
+    /// Files and folders that a round with web pages can't read, such as those with memories and conversations.
+    pub closed: Vec<PathBuf>,
+    /// A round that takes longer has failed. Let this end it, and not the program: a round that is dropped stays due.
+    pub time: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -197,7 +201,7 @@ impl Heartbeat {
         let (state, tasks) = (self.files.state()?, self.tasks()?);
         let list = |all: Vec<String>| if all.is_empty() { "nothing yet".into() } else { all.join("\n") };
         let did = list(state.own.iter().map(|e: &Entry| format!("- {}: {}", date(e.at, utc_offset), cut(&e.text, 400))).collect());
-        let open = list(tasks.iter().filter(|t| t.is_open()).map(Task::line).collect());
+        let open = list(tasks.iter().filter(|t| t.is_open()).map(|t| t.line(!t.by_others())).collect());
         let left = self.left(&state.told, now, utc_offset);
         let left = if left == 0 { "Today's unasked messages are used up, so leave out `tell`.".into() } else { format!("Unasked messages left for today: {left}.") };
         let cut_off = if state.own_running { "\n\nThe last round was cut off, and its work may be half done." } else { "" };
@@ -213,7 +217,7 @@ impl Heartbeat {
         let (did, tell) = (cut(end.did.trim(), NOTE), end.tell.map(|t| cut(t.trim(), REPORT)).filter(|t| !t.is_empty()));
         if key == OWN {
             return self.files.change(|s| {
-                (s.last, s.own_running) = (now, false);
+                (s.last, s.last_own, s.own_running) = (now, now, false);
                 match tell {
                     Some(t) if self.left(&s.told, now, utc_offset) > 0 => {
                         let today = date(now, utc_offset);
@@ -250,7 +254,8 @@ impl Heartbeat {
             self.files.change_task(key, |t| {
                 t.note(now, &format!("The round failed: {why}"));
                 (t.running, t.failures, t.next_at) = (false, t.failures + 1, now + i64::from(t.every_hours.max(1)) * crate::HOUR);
-                gives_up = t.failures >= FAILURES;
+                // The user may have ended it meanwhile.
+                gives_up = t.failures >= FAILURES && t.status == Status::Open;
                 if gives_up {
                     t.status = Status::Waiting;
                 }
@@ -259,6 +264,10 @@ impl Heartbeat {
         }
         self.files.change(|s| {
             (s.last, s.own_running) = (now, false);
+            if key == OWN {
+                s.last_own = now;
+                s.did(now, &format!("The round failed: {why}"));
+            }
             if gives_up {
                 s.report(now, key, &format!("It failed {FAILURES} times in a row and waits for you now. The last time: {why}"));
             }
@@ -274,7 +283,14 @@ fn clock(now: i64, utc_offset: i32) -> String {
 /// Does what [`Heartbeat::due`] gave. The configuration is one as for a conversation in [`Heartbeat::place`]. If this is dropped before it
 /// ends, the round stays due, and the next one hears that the last was cut off.
 pub async fn round(c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), Failed> {
-    let done = work(c, of, key, how).await;
+    let limit = how.time;
+    let work = work(c, of, key, how);
+    let done = match limit {
+        Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
+            Err(fatal(format!("It took longer than {} minutes and was stopped, so its work may be half done. Take a smaller step.", limit.as_secs_f32() / 60.0)))
+        }),
+        None => work.await,
+    };
     match &done {
         Err(e) if !e.is_passing => of.failed(key, &e.why, seconds(SystemTime::now())).map_err(fatal)?,
         _ => {}
@@ -326,6 +342,13 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), 
         c.memory = None;
         c.off.push(Feature::Memory);
         c.settings = c.settings.allow("WebFetch").map_err(fatal)?;
+        for path in &how.closed {
+            // These would stand for other names in a rule.
+            let path = misan_harness::settings::display(path).replace('[', "[[]").replace('{', "[{]");
+            for rule in [format!("Read({path})"), format!("Read({path}/**)")] {
+                c.settings = c.settings.deny(&rule).map_err(fatal)?;
+            }
+        }
         tools.push("WebFetch");
     } else {
         tools.push("MemoryRead");
@@ -334,7 +357,8 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), 
     c.options.max_steps = how.steps;
     c.options.system = format!("{ROUND}{}", if is_own { FREE } else { TASK });
     let ends = Ends::default();
-    c.plugins = if writes { how.plugins } else { vec![] };
+    // What they add as tools is only there if it is among those above.
+    c.plugins = how.plugins;
     c.plugins.push(Arc::new(Ending { ends: ends.clone(), of_task: !is_own }));
 
     let mut agent = session::start(c).await.map_err(|e| fatal(format!("The round could not start: {e}.")))?.hears_first(text);

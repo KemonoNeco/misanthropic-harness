@@ -1218,7 +1218,7 @@ async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells(
     task["folder"] = json!(other.path().canonicalize().unwrap());
     std::fs::write(&file, task.to_string()).unwrap();
     let soon = Heartbeat::open(&home.path().join("heartbeat"), Rhythm { every: Duration::ZERO, quiet: (0, 0), ..Rhythm::default() }).unwrap();
-    assert!(soon.due(std::time::SystemTime::now(), 0).unwrap().is_some());
+    assert!(!soon.due(std::time::SystemTime::now(), 0).unwrap().is_empty());
     std::fs::remove_file(home.path().join("heartbeat/state.json")).unwrap();
     model.0.lock().unwrap().clear();
     let looked = a.upkeep().unwrap().run_due().await;

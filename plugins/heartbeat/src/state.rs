@@ -67,6 +67,8 @@ pub struct Task {
     pub failures: u32,
     /// A round began and did not end.
     pub running: bool,
+    /// Rounds could read web pages at some time, so the log and the next step can hold what a page said.
+    pub had_web: bool,
 }
 
 impl Task {
@@ -79,7 +81,13 @@ impl Task {
         self.log.drain(..self.log.len().saturating_sub(LOG));
     }
 
-    pub(crate) fn line(&self) -> String {
+    /// Whether the log and the next step can hold text by others.
+    pub fn by_others(&self) -> bool {
+        self.web || self.had_web
+    }
+
+    /// `next` says whether the next step stands there too.
+    pub(crate) fn line(&self, next: bool) -> String {
         let status = match self.status {
             Status::Open => "open",
             Status::Waiting => "waits for the user",
@@ -87,7 +95,8 @@ impl Task {
             Status::Stopped => "stopped",
         };
         let due = self.due.iter().map(|d| format!(", due {d}")).collect::<String>();
-        format!("- {} ({status}{due}): {} Next: {}", self.name, cut(&self.goal, 200), cut(&self.next, 200))
+        let next = if next { format!(" Next: {}", cut(&self.next, 200)) } else { String::new() };
+        format!("- {} ({status}{due}): {}{next}", self.name, cut(&self.goal, 200))
     }
 
     /// What the user agreed to, and where it stands, with the last steps of the log.
@@ -124,6 +133,8 @@ pub(crate) struct State {
     pub began: i64,
     /// When the last round ended.
     pub last: i64,
+    /// When the last one without a task ended.
+    pub last_own: i64,
     /// What it did without a task.
     pub own: Vec<Entry>,
     pub own_running: bool,
@@ -198,12 +209,30 @@ impl Files {
 
     pub fn state(&self) -> Result<State, String> {
         let _lock = self.lock()?;
-        Ok(Files::read(&self.0.join("state.json"))?.unwrap_or_default())
+        self.read_state()
+    }
+
+    /// Only a damaged disk or a hand breaks this file. The program has to start all the same, so it begins anew. Call this with the lock.
+    fn read_state(&self) -> Result<State, String> {
+        let path = self.0.join("state.json");
+        let cant = |e: io::Error| format!("{} can't be read: {e}.", display(&path));
+        let text = match std::fs::read(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::default()),
+            Err(e) => return Err(cant(e)),
+        };
+        match serde_json::from_slice(&text) {
+            Ok(state) => Ok(state),
+            Err(_) => {
+                std::fs::rename(&path, self.0.join("state.broken.json")).map_err(cant)?;
+                Ok(State { began: seconds(SystemTime::now()), ..State::default() })
+            }
+        }
     }
 
     pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, String> {
         let (_lock, path) = (self.lock()?, self.0.join("state.json"));
-        let mut state = Files::read(&path)?.unwrap_or_default();
+        let mut state = self.read_state()?;
         let done = change(&mut state);
         self.write(&path, &state)?;
         Ok(done)

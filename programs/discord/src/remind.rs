@@ -26,7 +26,7 @@ pub enum Every {
 pub struct Reminder {
     pub id: u64,
     pub thread: u64,
-    /// Who asked for it, and is pinged.
+    /// Who asked for it, and is pinged. It is 0 if the agent set it while nobody asked, and then it is for the owner.
     pub who: u64,
     pub at: Timestamp,
     pub text: String,
@@ -203,6 +203,11 @@ pub fn tools(thread: u64, works: bool, who: Arc<dyn Fn() -> u64 + Send + Sync>, 
     ]
 }
 
+/// The reminder to take back. None has the number 0.
+fn cancels(input: &Value) -> Option<u64> {
+    input["cancel"].as_u64().filter(|id| *id > 0)
+}
+
 impl Tool for RemindTool {
     fn spec(&self) -> &Spec {
         &self.spec
@@ -212,13 +217,18 @@ impl Tool for RemindTool {
         if !input["cancel"].is_null() && !input["cancel"].is_u64() {
             return Err("`cancel` is the number of one reminder. Reminders shows the numbers.".into());
         }
-        if self.sets && input["cancel"].is_null() {
+        // Models fill in fields that they don't need.
+        let has_text = ["text", "at"].iter().any(|f| input[*f].as_str().is_some_and(|t| !t.trim().is_empty()));
+        if self.sets && cancels(input).is_some() && (has_text || input["in_minutes"].as_u64().is_some_and(|m| m > 0)) {
+            return Err("One call either takes a reminder back or sets one, so nothing was done. To move one, take it back with `cancel` alone, and then set the new one without `cancel`.".into());
+        }
+        if self.sets && cancels(input).is_none() {
             let text = input["text"].as_str().unwrap_or_default().trim();
             if text.is_empty() || text.chars().count() > LONGEST {
                 return Err(format!("Remind needs a text of at most {LONGEST} characters."));
             }
         }
-        if input["task"] == true && input["cancel"].is_null() && !self.works {
+        if input["task"] == true && cancels(input).is_none() && !self.works {
             return Err("You have no tools here to do a task. Leave out `task`.".into());
         }
         Ok(Access::Own.into())
@@ -227,7 +237,7 @@ impl Tool for RemindTool {
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let input = job.input();
         // Models give it to either tool.
-        let result = if let Some(id) = input["cancel"].as_u64() {
+        let result = if let Some(id) = cancels(input) {
             self.all.cancel(self.thread, id)
         } else if self.sets {
             let every = match input["every"].as_str() {

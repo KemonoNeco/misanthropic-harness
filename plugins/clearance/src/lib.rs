@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct Session {
     clearance: Clearance,
     learned: bool,
+    /// See [`Session::may_send`].
+    may_send: bool,
     now: Arc<Mutex<Now>>,
 }
 
@@ -62,7 +64,7 @@ struct Saved {
 impl Clearance {
     /// For one session. `learned` says whether it gets what was learned in others, or a tool to look into those.
     pub fn session(&self, learned: bool) -> Session {
-        Session { clearance: self.clone(), learned, now: Arc::default() }
+        Session { clearance: self.clone(), learned, may_send: false, now: Arc::default() }
     }
 
     /// The folders that have to be cleared before a session in this project can use the service.
@@ -104,6 +106,13 @@ impl Session {
         c.models = c.models.into_iter().map(|(name, m)| (name, around(m))).collect();
         c.plugins.push(Arc::new(self.clone()));
         c
+    }
+
+    /// For a session in which the user agreed beforehand that what it reads can leave this computer, such as to web pages. It does not ask for
+    /// that then. Which folders the service of a model may see stays as it is.
+    pub fn may_send(mut self) -> Session {
+        self.may_send = true;
+        self
     }
 
     /// The model that talks to the user, with its service, or without one if it runs on this computer.
@@ -206,7 +215,7 @@ impl Session {
                 now.asked.push((call, new));
             }
         }
-        if look.leaves {
+        if look.leaves && !self.may_send {
             if self.learned && self.learn().is_err() {
                 why.push("This can send something to another computer, and it can't be told what the conversation knows.".into());
             }

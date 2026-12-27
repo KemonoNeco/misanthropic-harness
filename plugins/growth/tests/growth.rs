@@ -833,6 +833,14 @@ async fn a_message_brings_up_the_memory_that_it_is_about_once() {
     let read = call("MemoryRead", json!({"names": ["mara"]}));
     let t = w.talk(&[("Look it up", vec![read]), ("Write to Mara", vec![])]).await;
     assert!(up(&t).is_empty(), "{:?}", t.notes);
+    // Of a long one only a part comes up, and that is not enough to replace it.
+    let long = format!("{}the end", "The keel is sound. ".repeat(200));
+    w.talk(&[("Remember this", vec![save("keel", "The keel of the boat", &long)])]).await;
+    let t = w.talk(&[("How is the keel?", vec![save("keel", "The keel of the boat", "The keel is new.")])]).await;
+    assert!(up(&t)[0].contains("It goes on") && t.results.iter().any(|r| r.error && r.text.contains("the end")), "{:?}", t.results);
+    let read = call("MemoryRead", json!({"names": ["keel"]}));
+    let t = w.talk(&[("How is the keel?", vec![read, save("keel", "The keel of the boat", "The keel is new.")])]).await;
+    assert!(t.results.iter().all(|r| !r.error), "{:?}", t.results);
     let mut off = World::new();
     off.growth.memory = false;
     let t = off.talk(&[("Remember this", vec![save("boat-refit", "The boat gets a new mast", "x")])]).await;

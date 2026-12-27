@@ -728,7 +728,10 @@ impl Memory {
                 text += &format!("\n[It goes on. The whole file is {path}. Read the rest before you replace it.]");
             }
             let mut state = self.state();
-            state.seen.insert((n.scope, n.name.clone()), n.stamp);
+            // A part is not enough to replace it, unless MemoryRead can't show more either.
+            if part.len() == whole.len() || most >= READ_BYTES {
+                state.seen.insert((n.scope, n.name.clone()), n.stamp);
+            }
             state.in_sight.insert((n.scope, n.name.clone()), n.stamp);
         }
         if !left.is_empty() {

@@ -3,13 +3,15 @@
 use crate::{Part, Parts, AGENT};
 use futures::future::BoxFuture;
 use misan_harness::plugin::Plugin;
+use misan_harness::session::Config;
 use misan_plugin_growth::{due, review, tidy_due, tidy_up, Done, Failed, Reviews};
 use misan_plugin_heartbeat::round::{cannot, round, How};
+use misan_plugin_heartbeat::{Heartbeat, OWN};
 use misan_plugin_upkeep::{Due, Failure, Job, Limits, LocalModel, Meter};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub(crate) fn all(parts: &Arc<Parts>) -> Vec<Arc<dyn Job>> {
     let mut all: Vec<Arc<dyn Job>> = vec![];
@@ -25,6 +27,34 @@ pub(crate) fn all(parts: &Arc<Parts>) -> Vec<Arc<dyn Job>> {
 /// A round of work on a long task, or on something that it finds useful.
 struct Beat(Arc<Parts>);
 
+impl Beat {
+    /// What a round of this gets. `left` are the tokens of today.
+    fn made(&self, beat: &Heartbeat, key: &str, left: u64) -> Result<(Config, How), String> {
+        let p = &self.0;
+        let place = beat.place(key, &p.project)?;
+        let place = place.canonicalize().map_err(|e| format!("{}: {e}", place.display()))?;
+        if !p.may_see(&place) {
+            return Err(format!("The service of the model is not cleared for {}.", place.display()));
+        }
+        // One that keeps no state of files could not take back what it did there.
+        let mut plugins: Vec<Arc<dyn Plugin>> = vec![];
+        if p.choices.has(Part::Undo) {
+            let kept = p.kept()?;
+            plugins.push(Arc::new(kept.undo));
+            plugins.extend(kept.fence.ok().map(|f| Arc::new(f) as Arc<dyn Plugin>));
+        }
+        let has_web = key != OWN && beat.task(key)?.web;
+        // It refuses what the service may not see, and notes what was read. A round with web pages has nothing that was learned.
+        let session = p.clearance.as_ref().map(|c| if has_web { c.session(false).may_send() } else { c.session(true) });
+        let config = p.later_in(&place, session.as_ref())?;
+        plugins.extend(session.map(|s| Arc::new(s) as Arc<dyn Plugin>));
+        let closed = if has_web { p.own_files(&place).map_err(|e| format!("{}: {e}", p.home.display()))? } else { vec![] };
+        // Before the time limit of the job, so that the heartbeat knows of it.
+        let time = Some(Duration::from_secs(25 * 60));
+        Ok((config, How { steps: 40, tokens: left.min(self.limits().for_a_run), used: Arc::default(), plugins, closed, time }))
+    }
+}
+
 impl Job for Beat {
     fn name(&self) -> &str {
         "heartbeat"
@@ -37,24 +67,9 @@ impl Job for Beat {
 
     fn run<'a>(&'a self, key: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            let p = &self.0;
-            let Some(beat) = &p.heartbeat else { return Ok(()) };
-            let made = beat.place(key, &p.project).and_then(|place| {
-                let place = place.canonicalize().map_err(|e| format!("{}: {e}", place.display()))?;
-                // One that keeps no state of files could not take back what it did there.
-                let plugins = match p.choices.has(Part::Undo) {
-                    true => p.kept().map(|k| [Some(Arc::new(k.undo) as Arc<dyn Plugin>), k.fence.ok().map(|f| Arc::new(f) as _)].into_iter().flatten().collect())?,
-                    false => vec![],
-                };
-                if !p.may_see(&place) {
-                    return Err(format!("The service of the model is not cleared for {}.", place.display()));
-                }
-                Ok((p.later(&place)?, plugins))
-            });
-            let (config, plugins) = made.map_err(|why| Failure::Failed(cannot(beat, key, why).why))?;
-            let used = Arc::new(AtomicU64::new(0));
-            let _spent = Spent(meter, used.clone());
-            let how = How { steps: 40, tokens: meter.left(), used, plugins };
+            let Some(beat) = &self.0.heartbeat else { return Ok(()) };
+            let (config, how) = self.made(beat, key, meter.left()).map_err(|why| Failure::Failed(cannot(beat, key, why).why))?;
+            let _spent = Spent(meter, how.used.clone());
             round(config, beat, key, how).await.map_err(|e| if e.is_passing { Failure::NotNow(e.why) } else { Failure::Failed(e.why) })
         })
     }
@@ -153,5 +168,61 @@ impl Job for TidyUp {
 
     fn local_model(&self) -> Option<LocalModel> {
         self.0.local_model()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Assistant, Choices};
+    use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
+    use misan_testkit::calls;
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// Reads this file in a round, and keeps all that it was sent.
+    struct Reader(std::path::PathBuf, Mutex<Vec<String>>);
+
+    impl Model for Reader {
+        fn name(&self) -> &str {
+            "reader"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            self.1.lock().unwrap().push(format!("{:?}", r.messages));
+            let first = r.messages.len() < 3;
+            Box::pin(async move { Ok(if first { calls(&[("Read", json!({"file_path": self.0}))]) } else { calls(&[("EndRound", json!({"did": "Looked.", "next": "Go on."}))]) }) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_round_reads_only_what_its_service_may_see_and_with_the_web_no_memories() {
+        let there = tempfile::tempdir().unwrap();
+        let private = there.path().join("diary.txt");
+        std::fs::write(&private, "likes sloops").unwrap();
+        // The model, the file, whether the round has the web, and whether it can read that.
+        for (is_local, own, web, reads) in [(false, false, false, false), (true, false, false, true), (true, true, false, true), (true, true, true, false), (false, true, true, false)] {
+            let home = tempfile::tempdir().unwrap();
+            let mut c = Choices { quiet: Some((0, 0)), ..{
+                std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+                let own = home.path().join("workspace").canonicalize().unwrap();
+                Choices { url: Some("https://models.example/v1".into()), model: Some("m".into()), cleared: vec![own], ..Choices::default() }
+            } };
+            if is_local {
+                c.url = Some("http://127.0.0.1:1/v1".into());
+            }
+            let memory = home.path().join("memory/user/boats.md");
+            std::fs::create_dir_all(memory.parent().unwrap()).unwrap();
+            std::fs::write(&memory, "likes sloops").unwrap();
+            let model = Arc::new(Reader(if own { memory } else { private.clone() }, Mutex::default()));
+            let a = Assistant::open(home.path(), c, None, model.clone(), None, Reviews::default()).unwrap();
+            let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1, "web": web});
+            std::fs::write(home.path().join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
+            let beat = Beat(a.parts.clone());
+            let (config, how) = beat.made(a.heartbeat().unwrap(), "masts", u64::MAX).unwrap();
+            assert_eq!(how.tokens, if is_local { 1_000_000 } else { 100_000 });
+            round(config, a.heartbeat().unwrap(), "masts", how).await.unwrap();
+            let sent = model.1.lock().unwrap().join("\n");
+            assert!(sent.contains("Know masts.") && sent.contains("sloops") == reads, "{is_local} {own} {web}: {sent}");
+        }
     }
 }

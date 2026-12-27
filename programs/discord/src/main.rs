@@ -261,8 +261,8 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Ok(Err(e)) => return Err(format!("Discord can't be reached: {e}").into()),
         Err(_) => return Err("Discord can't be reached: it did not answer in 20 seconds.".into()),
     }
-    let direct = tokio::time::timeout(Duration::from_secs(20), serenity::all::UserId::new(owner).create_dm_channel(&http)).await;
-    let posts: Arc<dyn Channel> = Arc::new(Posts(Arc::new(http)));
+    let http = Arc::new(http);
+    let posts: Arc<dyn Channel> = Arc::new(Posts(http.clone()));
     let desk = Arc::new(Desk::new(owner, posts.clone()));
     let secret = token.1.clone();
     let server_tools = (args.work.is_some() && !args.no_server_tools).then(|| Rest::new(&token.1)).transpose()?;
@@ -277,10 +277,6 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     };
     let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
     let rooms = Arc::new(rooms);
-    match direct {
-        Ok(Ok(c)) => rooms.set_direct(c.id.get()),
-        _ => eprintln!("The direct messages of the owner could not be opened, so what the agent does by itself is not told until the next start."),
-    }
     let (clock, clock_off) = (rooms.clone(), args.switch.clone());
     let (news, off) = (rooms.clone(), args.switch.clone());
     let (upkeep, is_off) = (rooms.clone(), args.switch.clone());
@@ -318,6 +314,14 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 if !is_off.as_ref().is_some_and(|f| f.exists()) {
                     upkeep.upkeep().await;
+                    // Again until it works, since what the agent does by itself is told nowhere else.
+                    if upkeep.wants_direct() {
+                        match tokio::time::timeout(Duration::from_secs(20), serenity::all::UserId::new(owner).create_dm_channel(&http)).await {
+                            Ok(Ok(c)) => upkeep.set_direct(c.id.get()),
+                            Ok(Err(e)) => eprintln!("The direct messages of the owner could not be opened: {e}"),
+                            Err(_) => eprintln!("The direct messages of the owner could not be opened in 20 seconds."),
+                        }
+                    }
                     upkeep.report().await;
                 }
             }

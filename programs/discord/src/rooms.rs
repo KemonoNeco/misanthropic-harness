@@ -24,7 +24,7 @@ use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
 use misan_plugin_discord_server as server;
 use misan_plugin_growth::Reviews;
-use misan_plugin_heartbeat::{as_notice, Heartbeat};
+use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -490,6 +490,25 @@ struct Room {
     /// News is not told before this.
     quiet: Mutex<Option<Instant>>,
     known: Knows,
+    /// Only there while the agent tells of its own work and nobody has written yet. Then no message is being answered.
+    alone: Mutex<Option<media::Shared>>,
+}
+
+/// A report that is written, but did not arrive yet or is not noted as told.
+struct Unsent {
+    ids: Vec<u64>,
+    /// Nothing once it was posted.
+    text: Option<String>,
+    tries: u32,
+    next: Instant,
+}
+
+impl Unsent {
+    /// Up to a few hours, since the owner may have to change something first.
+    fn wait(&mut self) {
+        self.next = Instant::now() + Duration::from_secs(60 << self.tries.min(8));
+        self.tries += 1;
+    }
 }
 
 /// A message, with its sender as Discord names them.
@@ -518,6 +537,7 @@ pub struct Rooms {
     assistant: Option<Assistant>,
     /// The direct messages of the owner, once the program knows them.
     direct: OnceLock<u64>,
+    unsent: tokio::sync::Mutex<Option<Unsent>>,
     /// It only knows what belongs to the conversation that it made last.
     making: Mutex<()>,
     auto: Arc<AtomicBool>,
@@ -611,7 +631,7 @@ impl Rooms {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Rooms { direct: OnceLock::new(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Rooms { direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -714,41 +734,77 @@ impl Rooms {
         }
     }
 
+    /// Whether there is something to tell in the direct messages, and nobody said yet where they are.
+    pub fn wants_direct(&self) -> bool {
+        self.direct.get().is_none() && self.heartbeat().is_some_and(|h| h.reports().is_ok_and(|r| !r.is_empty()))
+    }
+
     /// Has the agent tell the owner what came of its work alone, in their direct messages.
     pub async fn report(&self) {
         let (Some(h), Some(&at)) = (self.heartbeat(), self.direct.get()) else { return };
-        let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
-        if all.is_empty() {
-            return;
+        // One after the other, and what is written already goes first.
+        let mut unsent = self.unsent.lock().await;
+        if unsent.is_none() {
+            let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
+            if all.is_empty() {
+                return;
+            }
+            if let Err(e) = self.keep_direct(at) {
+                return eprintln!("Reports: {e}");
+            }
+            let text = self.report_text(at, &all).await;
+            *unsent = Some(Unsent { ids: all.iter().map(|r| r.id).collect(), text: Some(text), tries: 0, next: Instant::now() });
         }
-        if let Err(e) = self.keep_direct(at) {
-            return eprintln!("Reports: {e}");
+        let Some(u) = unsent.as_mut().filter(|u| u.next <= Instant::now()) else { return };
+        if let Some(text) = &u.text {
+            if let Err(e) = self.desk.channel().post(at, text).await {
+                eprintln!("Could not post in {at}: {e}");
+                u.wait();
+                return;
+            }
+            u.text = None;
         }
+        // If this fails, only this is done again.
+        match h.told(&u.ids) {
+            Ok(()) => *unsent = None,
+            Err(e) => {
+                eprintln!("Reports: {e}");
+                u.wait();
+            }
+        }
+    }
+
+    /// What to post about these reports: the words of the agent, or the reports as they are if it has none.
+    async fn report_text(&self, at: u64, all: &[Report]) -> String {
         let room = self.room(at);
         let mut live = room.live.lock().await;
-        let (head, text) = as_notice(&all);
+        let (head, text) = as_notice(all);
         let said = match self.opened(at, &room, &mut live).await {
             Ok(Live { agent, others, scene, progress, beside }) => {
                 others.send_by_others(&head, &text);
                 // Nobody wrote, so auto mode has no word of the owner to go by, and no tool works that is only for a message of theirs.
-                lock(scene).speaker = 0;
+                // If the owner writes meanwhile, it is theirs again.
+                let before_it = std::mem::take(&mut lock(scene).speaker);
                 lock(&room.known).speaker = 0;
+                *lock(&room.alone) = Some(scene.clone());
                 let before = agent.messages().len();
                 progress.begin(Show::Steps);
                 self.desk.turn(at);
                 let mut heard = |t: &str| progress.heard(t);
                 let ended = progress.during(at, self.desk.channel(), agent.go_on(&mut heard)).await;
                 *lock(&room.used) = Instant::now();
+                if lock(&room.alone).take().is_some() {
+                    lock(scene).speaker = before_it;
+                    lock(&room.known).speaker = before_it;
+                } else {
+                    self.speaks(at, self.setup.owner);
+                }
                 ended.is_ok().then(|| answer(at, agent, before, scene, progress, beside.as_ref(), ended))
             }
             Err(_) => None,
         };
         // Without the model, the owner gets it as it is.
-        let said = said.filter(|s| !s.trim().is_empty()).unwrap_or(text);
-        match self.desk.channel().post(at, &said).await {
-            Ok(()) => h.told(&all.iter().map(|r| r.id).collect::<Vec<_>>()).unwrap_or_else(|e| eprintln!("Reports: {e}")),
-            Err(e) => eprintln!("Could not post in {at}: {e}"),
-        }
+        said.filter(|s| !s.trim().is_empty()).unwrap_or(text)
     }
 
     pub fn learns(&self) -> bool {
@@ -775,6 +831,11 @@ impl Rooms {
             lock(&r.known).say(text);
         }
         let Some(steer) = steer else { return false };
+        // From here on, the owner is the one who is answered.
+        if let Some(scene) = room.as_ref().and_then(|r| lock(&r.alone).take()) {
+            lock(&scene).speaker = self.setup.owner;
+            room.iter().for_each(|r| lock(&r.known).speaker = self.setup.owner);
+        }
         steer.say(When::Now, text);
         true
     }
@@ -838,7 +899,7 @@ impl Rooms {
         let mut rooms = lock(&self.rooms);
         // One that someone else holds is in use, or about to be.
         rooms.retain(|at, r| Arc::strong_count(r) > 1 || lock(&r.used).elapsed() < if self.is_work(*at) { WORK_IDLE } else { IDLE });
-        let new = || Arc::new(Room { live: Default::default(), steer: Mutex::default(), used: Mutex::new(Instant::now()), quiet: Mutex::default(), known: Knows::default() });
+        let new = || Arc::new(Room { live: Default::default(), steer: Mutex::default(), used: Mutex::new(Instant::now()), quiet: Mutex::default(), known: Knows::default(), alone: Mutex::default() });
         rooms.entry(thread).or_insert_with(new).clone()
     }
 
@@ -1167,7 +1228,7 @@ impl Rooms {
                 if off {
                     continue;
                 }
-            } else if let Err(e) = self.desk.channel().remind(r.thread, r.who, &r.text).await {
+            } else if let Err(e) = self.desk.channel().remind(r.thread, if r.who == 0 { self.setup.owner } else { r.who }, &r.text).await {
                 eprintln!("Reminder {} could not be posted: {e}", r.id);
                 // It is tried again for a day, such as while there is no network.
                 if now.duration_since(r.at).as_hours() < 24 {
@@ -1189,7 +1250,7 @@ impl Rooms {
         let room = self.room(thread);
         let mut live = room.live.lock().await;
         let Ok(Live { agent, others, scene, progress, beside }) = self.opened(thread, &room, &mut live).await else { return };
-        let by = if task.who == self.setup.owner { "your owner".into() } else { format!("the person with the Discord user id {}, who is not the owner", task.who) };
+        let by = if task.who == self.setup.owner { "your owner".into() } else if task.who == 0 { "nobody".into() } else { format!("the person with the Discord user id {}, who is not the owner", task.who) };
         others.send(format!("Now is the time for task {} that you set yourself with Remind, when {by} asked. Do it, and tell them how it went:\n{}", task.id, task.text));
         self.speaks(thread, task.who);
         lock(scene).speaker = task.who;

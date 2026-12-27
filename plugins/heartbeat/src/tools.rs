@@ -5,6 +5,7 @@ use crate::Heartbeat;
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::plugin::Registry;
+use misan_harness::tools::jobs::Notices;
 use misan_harness::settings::{display, Below, Settings};
 use misan_harness::tools::{args, blocking, Access, Output, Paths, Plan, Spec, Tool};
 use serde::Deserialize;
@@ -52,7 +53,7 @@ pub(crate) fn all(of: &Heartbeat, to: &mut Registry) {
     });
     let about = "Sets up a task that you work on by yourself while nobody is there, one step in a round, until it is done. The user is asked first.";
     let settings = to.settings().clone();
-    let one = |which, spec| LongTasks { which, spec, of: of.clone(), settings: settings.clone(), utc_offset: to.utc_offset() };
+    let one = |which, spec| LongTasks { which, spec, of: of.clone(), settings: settings.clone(), utc_offset: to.utc_offset(), others: to.notices() };
     let tools = [
         one(Which::Start, Spec::new("LongTask", about, start)),
         one(Which::Update, Spec::new("LongTaskUpdate", "Changes where a long task stands.", update)),
@@ -74,6 +75,8 @@ struct LongTasks {
     of: Heartbeat,
     settings: Arc<Settings>,
     utc_offset: i32,
+    /// For what can hold text by others.
+    others: Notices,
 }
 
 #[derive(Deserialize)]
@@ -174,6 +177,7 @@ impl LongTasks {
             due: a.due.clone(),
             next: a.next.trim().into(),
             log: old.map(|t| t.log.clone()).unwrap_or_default(),
+            had_web: a.web || old.is_some_and(Task::by_others),
             next_at: seconds(SystemTime::now()),
             ..Task::default()
         };
@@ -195,7 +199,7 @@ impl LongTasks {
             }
             a.next.iter().for_each(|n| t.next = n.trim().into());
             a.note.iter().for_each(|n| t.note(now, n));
-            Ok(format!("Saved.\n{}", t.line()))
+            Ok(format!("Saved.\n{}", t.line(!t.by_others())))
         })
     }
 
@@ -212,8 +216,20 @@ impl LongTasks {
             }
             Which::Update => self.update(args("LongTaskUpdate", input)?),
             Which::Read => match args::<Read>("LongTaskRead", input)?.name {
-                Some(name) => Ok(self.of.task(&name)?.whole(50, self.utc_offset)),
-                None => Ok(self.of.shown()),
+                Some(name) => {
+                    let t = self.of.task(&name)?;
+                    let whole = t.whole(50, self.utc_offset);
+                    if !t.by_others() {
+                        return Ok(whole);
+                    }
+                    // Not as the result, which would count as the harness's own words.
+                    self.others.send_by_others(&format!("The long task {name}. Its rounds read web pages, so the log and the next step can hold what a page said."), &whole);
+                    Ok("It comes in the next message.".into())
+                }
+                None => {
+                    let all: Vec<_> = self.of.tasks()?.iter().map(|t| t.line(!t.by_others())).collect();
+                    Ok(if all.is_empty() { "There are no long tasks.".into() } else { all.join("\n") })
+                }
             },
         }
     }
@@ -236,7 +252,7 @@ impl Tool for LongTasks {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let me = LongTasks { which: self.which, spec: self.spec.clone(), of: self.of.clone(), settings: self.settings.clone(), utc_offset: self.utc_offset };
+        let me = LongTasks { which: self.which, spec: self.spec.clone(), of: self.of.clone(), settings: self.settings.clone(), utc_offset: self.utc_offset, others: self.others.clone() };
         blocking(move || me.call(job.input(), job.says().map(|s| s.to_string()).as_ref()).into())
     }
 }

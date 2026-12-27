@@ -616,9 +616,14 @@ impl Parts {
 
     /// For what goes over conversations later. It gets all that was learned.
     fn later(&self, project: &Path) -> Result<Config, String> {
+        self.later_in(project, self.clearance.as_ref().map(|c| c.session(true)).as_ref())
+    }
+
+    /// The same with this session of the clearance, which has to be among the plugins if the work can read other folders.
+    fn later_in(&self, project: &Path, session: Option<&Session>) -> Result<Config, String> {
         let mut c = self.config(project)?;
-        if let Some(clearance) = &self.clearance {
-            c.model = clearance.session(true).main_model(c.model, self.choices.service().as_deref());
+        if let Some(session) = session {
+            c.model = session.main_model(c.model, self.choices.service().as_deref());
         }
         if self.cloud.get().is_some() {
             // The agent with it is there, but starting agents is no part of this. So it needs no way out.
@@ -631,6 +636,16 @@ impl Parts {
     fn may_see(&self, folder: &Path) -> bool {
         let (Some(c), Some(service)) = (&self.clearance, self.choices.service()) else { return true };
         c.missing(&service, folder, true).is_ok_and(|m| m.is_empty()) && c.withheld(&service).is_ok_and(|w| w.is_empty())
+    }
+
+    /// All that the assistant keeps, such as memories and conversations, but for where this folder lies.
+    fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let home = self.home.canonicalize()?;
+        if !but.starts_with(&home) {
+            return Ok(vec![home]);
+        }
+        let all = std::fs::read_dir(&home)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
+        Ok(all.into_iter().filter(|p| !but.starts_with(p)).collect())
     }
 
     fn kept(&self) -> Result<Kept, String> {
