@@ -1303,6 +1303,59 @@ async fn nobody_else_can_have_the_server_touched() {
     assert!(t.result().1 && lock(&t.channel.asked).is_empty() && lock(&guild.0).is_empty(), "{:?}", t.result());
 }
 
+#[tokio::test]
+async fn what_it_did_alone_is_told_in_direct_messages_only() {
+    use misan_plugin_heartbeat::{Heartbeat, Rhythm, OWN};
+    const DIRECT: u64 = 77;
+    let (t, guild) = with_servers();
+    // As another program with the same home would leave it.
+    let beat = Heartbeat::open(&t.dir.path().join(format!("data/assistant-{OWNER}/heartbeat")), Rhythm::default()).unwrap();
+    let model: Arc<dyn Model> = t.model.clone();
+    let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
+    done.text = String::new();
+    t.replies([done]);
+    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true }));
+    let how = misan_plugin_heartbeat::round::How { steps: 5, tokens: 100_000, ..Default::default() };
+    misan_plugin_heartbeat::round::round(config, &beat, OWN, how).await.unwrap();
+
+    // Nothing in a channel, neither by itself nor when someone writes there.
+    t.rooms.report().await;
+    t.hear(OWNER, "hello").await;
+    assert!(lock(&t.channel.posted).is_empty() && !notes(&t.sent()).iter().any(|n| n.contains("all.md")));
+
+    t.rooms.set_direct(DIRECT);
+    t.replies([call("DiscordRead", json!({"what": "roles"})), Reply { text: "Your notes are sorted!".into(), ..Reply::default() }]);
+    t.rooms.report().await;
+    assert_eq!(lock(&t.channel.posted).last().unwrap(), "Your notes are sorted!");
+    assert!(lock(&guild.0).is_empty(), "nobody asked for it");
+    let told = lock(&t.channel.posted).len();
+    let note = notes(&t.sent()).into_iter().find(|n| n.contains("all.md")).unwrap();
+    assert!(note.contains("text from outside"), "{note}");
+    t.rooms.report().await;
+    assert_eq!(lock(&t.channel.posted).len(), told, "it is told once");
+    assert_eq!(t.rooms.tasks(""), "There are no long tasks.");
+    assert!(t.rooms.tasks("stop x").contains("no long task x"));
+}
+
+#[tokio::test]
+async fn either_tool_for_reminders_takes_one_back() {
+    let t = test();
+    let set = || call("Remind", json!({"text": "Tea!", "in_minutes": 60}));
+    t.replies([set(), Reply { text: "ok".into(), ..Reply::default() }, set(), Reply { text: "ok".into(), ..Reply::default() }]);
+    t.hear(OWNER, "two").await;
+    t.hear(OWNER, "of them").await;
+    let open = || t.rooms.reminders.due("2100-01-01T00:00:00Z".parse().unwrap()).len();
+    for (tool, id) in [("Remind", 1), ("Reminders", 2)] {
+        let before = open();
+        t.replies([call(tool, json!({"cancel": id}))]);
+        t.hear(OWNER, "take it back").await;
+        assert!(!t.result().1 && open() == before - 1, "{tool}: {:?}", t.result());
+    }
+    t.replies([call("Remind", json!({"cancel": "all"}))]);
+    t.hear(OWNER, "all").await;
+    assert!(t.result().1 && open() == 0);
+}
+
 /// So that `!continue` goes on for whom it was.
 #[tokio::test]
 async fn who_was_answered_lasts_over_a_restart() {

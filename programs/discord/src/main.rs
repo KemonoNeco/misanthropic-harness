@@ -42,6 +42,8 @@ misan-discord --owner ID --model NAME [options]
   --off PART        a part of the assistant for that folder that you don't want, such as character, skills or reviews. Can be repeated
   --trust-reviews   what it learns from going over a conversation counts at once, also from what others wrote there. Without this,
                     it waits until you agree
+  --quiet FROM-TO   the hours in which it does not work by itself on long tasks and what it finds useful (default: 23-8).
+                    --off tasks or --off initiative ends either
   --allow RULE      what may run there without asking, such as \"Bash(git status)\". Can be repeated
   --media DIR       a folder with pictures, GIFs, videos and other files that the agent can post
   --web             lets the agent load web pages. You are asked each time
@@ -79,6 +81,7 @@ struct Args {
     allow: Vec<String>,
     off: Vec<Part>,
     trust_reviews: bool,
+    quiet: Option<(u8, u8)>,
     media: Option<PathBuf>,
     web: bool,
     about: Option<PathBuf>,
@@ -94,6 +97,12 @@ struct Args {
 
 fn number<T: std::str::FromStr>(name: &str, value: String) -> Result<T, String> {
     value.parse().map_err(|_| format!("{name} needs a number, not {value:?}."))
+}
+
+/// Two hours of the day, such as 23-8.
+fn hours(text: &str) -> Result<(u8, u8), String> {
+    let hour = |t: &str| t.trim().parse().ok().filter(|h| *h < 24);
+    text.split_once('-').and_then(|(a, b)| Some((hour(a)?, hour(b)?))).ok_or(format!("--quiet needs two hours such as 23-8, not {text:?}."))
 }
 
 /// Zero is no id, and the library for Discord does not take it.
@@ -128,6 +137,7 @@ impl Args {
                     a.off.push(Part::ALL.iter().find(|(n, _)| *n == part).ok_or_else(|| format!("There is no part {part}, only: {}.", names()))?.1);
                 }
                 "--trust-reviews" => a.trust_reviews = true,
+                "--quiet" => a.quiet = Some(hours(&value()?)?),
                 "--allow" => a.allow.push(value()?),
                 "--media" => a.media = Some(value()?.into()),
                 "--web" => a.web = true,
@@ -251,6 +261,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Ok(Err(e)) => return Err(format!("Discord can't be reached: {e}").into()),
         Err(_) => return Err("Discord can't be reached: it did not answer in 20 seconds.".into()),
     }
+    let direct = tokio::time::timeout(Duration::from_secs(20), serenity::all::UserId::new(owner).create_dm_channel(&http)).await;
     let posts: Arc<dyn Channel> = Arc::new(Posts(Arc::new(http)));
     let desk = Arc::new(Desk::new(owner, posts.clone()));
     let secret = token.1.clone();
@@ -258,7 +269,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, ..Choices::default() };
+    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -266,6 +277,10 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     };
     let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts }, desk.clone())?;
     let rooms = Arc::new(rooms);
+    match direct {
+        Ok(Ok(c)) => rooms.set_direct(c.id.get()),
+        _ => eprintln!("The direct messages of the owner could not be opened, so what the agent does by itself is not told until the next start."),
+    }
     let (clock, clock_off) = (rooms.clone(), args.switch.clone());
     let (news, off) = (rooms.clone(), args.switch.clone());
     let (upkeep, is_off) = (rooms.clone(), args.switch.clone());
@@ -303,6 +318,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 if !is_off.as_ref().is_some_and(|f| f.exists()) {
                     upkeep.upkeep().await;
+                    upkeep.report().await;
                 }
             }
         } => Ok(()),

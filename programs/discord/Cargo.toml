@@ -17,6 +17,7 @@ misan-assistant = { path = "../assistant" }
 misan-harness = { path = "../../crates/harness" }
 misan-plugin-discord-server = { path = "../../plugins/discord-server" }
 misan-plugin-growth = { path = "../../plugins/growth" }
+misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
 misan-tui = { path = "../../crates/tui" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 serde = { version = "1.0.230", features = ["derive"] }

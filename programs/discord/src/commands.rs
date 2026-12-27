@@ -29,6 +29,7 @@ pub const ALL: &[Command] = &[
     command("auto", "[on or off]", "only ask you about dangerous calls", false),
     command("learned", "", "what I learned lately from our conversations", false),
     command("undo-learned", "number", "take back something that I learned", false),
+    command("tasks", "[stop name]", "the long tasks that I work on by myself, or end one", false),
     command("channels", "[all or this]", "where I talk: in the whole server, or only in this channel", false),
     command("off", "", "unload the model, to free the memory of the computer", false),
     command("on", "", "load the model again", false),

@@ -324,6 +324,7 @@ impl Bot {
             "effort" => self.rooms.efforts(),
             "auto" => self.rooms.works(),
             "learned" | "undo-learned" => self.rooms.learns(),
+            "tasks" => self.rooms.has_tasks(),
             _ => true,
         }
     }
@@ -357,6 +358,7 @@ impl Bot {
             "auto" => self.rooms.auto(rest),
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
+            "tasks" => self.rooms.tasks(rest),
             "channels" => self.change_channels(at, rest),
             "on" if was => "I'm on already.".into(),
             "on" => self.switch.turn(true).map_or_else(failed, |()| "I'm turning on. That can take a minute or two.".into()),

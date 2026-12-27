@@ -1,8 +1,10 @@
-//! What the assistant does by itself: it goes over conversations that ended, and tidies up what it keeps.
+//! What the assistant does by itself: it goes over conversations that ended, tidies up what it keeps, and works on long tasks.
 
-use crate::{Parts, AGENT};
+use crate::{Part, Parts, AGENT};
 use futures::future::BoxFuture;
+use misan_harness::plugin::Plugin;
 use misan_plugin_growth::{due, review, tidy_due, tidy_up, Done, Failed, Reviews};
+use misan_plugin_heartbeat::round::{cannot, round, How};
 use misan_plugin_upkeep::{Due, Failure, Job, Limits, LocalModel, Meter};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,7 +12,62 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 pub(crate) fn all(parts: &Arc<Parts>) -> Vec<Arc<dyn Job>> {
-    vec![Arc::new(Review(parts.clone())), Arc::new(TidyUp(parts.clone()))]
+    let mut all: Vec<Arc<dyn Job>> = vec![];
+    if parts.choices.has(Part::Reviews) {
+        all.extend([Arc::new(Review(parts.clone())) as Arc<dyn Job>, Arc::new(TidyUp(parts.clone()))]);
+    }
+    if parts.heartbeat.is_some() {
+        all.push(Arc::new(Beat(parts.clone())));
+    }
+    all
+}
+
+/// A round of work on a long task, or on something that it finds useful.
+struct Beat(Arc<Parts>);
+
+impl Job for Beat {
+    fn name(&self) -> &str {
+        "heartbeat"
+    }
+
+    fn due(&self, now: SystemTime) -> Result<Vec<Due>, String> {
+        let Some(beat) = &self.0.heartbeat else { return Ok(vec![]) };
+        Ok(beat.due(now, crate::now().utc_offset)?.into_iter().map(|(key, since)| Due { key, since }).collect())
+    }
+
+    fn run<'a>(&'a self, key: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
+        Box::pin(async move {
+            let p = &self.0;
+            let Some(beat) = &p.heartbeat else { return Ok(()) };
+            let made = beat.place(key, &p.project).and_then(|place| {
+                let place = place.canonicalize().map_err(|e| format!("{}: {e}", place.display()))?;
+                // One that keeps no state of files could not take back what it did there.
+                let plugins = match p.choices.has(Part::Undo) {
+                    true => p.kept().map(|k| [Some(Arc::new(k.undo) as Arc<dyn Plugin>), k.fence.ok().map(|f| Arc::new(f) as _)].into_iter().flatten().collect())?,
+                    false => vec![],
+                };
+                if !p.may_see(&place) {
+                    return Err(format!("The service of the model is not cleared for {}.", place.display()));
+                }
+                Ok((p.later(&place)?, plugins))
+            });
+            let (config, plugins) = made.map_err(|why| Failure::Failed(cannot(beat, key, why).why))?;
+            let used = Arc::new(AtomicU64::new(0));
+            let _spent = Spent(meter, used.clone());
+            let how = How { steps: 40, tokens: meter.left(), used, plugins };
+            round(config, beat, key, how).await.map_err(|e| if e.is_passing { Failure::NotNow(e.why) } else { Failure::Failed(e.why) })
+        })
+    }
+
+    fn limits(&self) -> Limits {
+        let (all, local) = (Limits { runs: 8, tokens: 400_000, for_a_run: 100_000 }, self.0.choices.is_local());
+        // A single run needs an end, but a small model on this computer may take its time.
+        self.0.limits(if local { Limits { for_a_run: 1_000_000, ..all } } else { all })
+    }
+
+    fn local_model(&self) -> Option<LocalModel> {
+        self.0.local_model()
+    }
 }
 
 /// Reports what a run spent, also if it is stopped halfway.

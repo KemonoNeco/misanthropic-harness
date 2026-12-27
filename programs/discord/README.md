@@ -34,6 +34,13 @@ once it rested for half an hour. That holds for all conversations. A review read
 that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
 you agree, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
+## It works by itself
+
+Tell it about something that takes days, and it offers to make a long task of it. You agree with a button to the goal, the folder and web pages, also in auto mode. About once
+an hour, but not from 23 to 8 o'clock (`--quiet FROM-TO`), it does one step of a task. If none is due and its model is on this computer, it looks for something useful to
+do for you, and changes files only in the folder for work. Security audits wait until you ask for them. What comes of it is told in your direct messages alone. A message to the bot goes first: the round stops,
+and is done again later. `!tasks` lists the tasks, `!tasks stop NAME` ends one, and `--off tasks` or `--off initiative` leaves that out.
+
 ## Set it up
 
 1. In the [developer portal](https://discord.com/developers/applications), make an application. Under **Bot**, copy the token and turn on

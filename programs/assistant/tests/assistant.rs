@@ -973,6 +973,17 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         Part::Clearance => open(Some(private.path())).missing(None).unwrap().0.is_some(),
         Part::Rules => offered,
         Part::Git => home.path().join("workspace/made/.git").is_dir(),
+        Part::Tasks => has("LongTask"),
+        // Only a model that costs nothing does that.
+        Part::Initiative => {
+            let of = |url: &str| {
+                let c = Choices { url: Some(url.into()), ..c.clone() };
+                let a = Assistant::open(private.path(), c, None, model.clone(), None, how()).unwrap();
+                a.heartbeat().is_some_and(|h| h.rhythm().initiative)
+            };
+            assert!(!of("https://models.example/v1"));
+            of("http://127.0.0.1:1/v1")
+        }
     };
     Part::ALL.iter().map(|(_, p)| *p).filter(works).collect()
 }
@@ -984,8 +995,8 @@ async fn each_part_can_be_off_alone_and_all_others_still_work() {
     let all: Vec<_> = Part::ALL.iter().map(|(_, p)| *p).filter(|p| cfg!(windows) || *p != Part::Scripts).collect();
     assert_eq!(on, all);
     for off in &all {
-        // Scripts and Git need what keeps the files.
-        let gone = |p: &Part| p == off || (*off == Part::Undo && matches!(p, Part::Scripts | Part::Git));
+        // Scripts and Git need what keeps the files, and there is no initiative without the heartbeat.
+        let gone = |p: &Part| p == off || (*off == Part::Undo && matches!(p, Part::Scripts | Part::Git)) || (*off == Part::Tasks && *p == Part::Initiative);
         let want: Vec<_> = all.iter().copied().filter(|p| !gone(p)).collect();
         assert_eq!(working(vec![*off]).await, want, "without {off:?}");
     }
@@ -1162,4 +1173,54 @@ impl Model for Lists {
         *self.0.lock().unwrap() = r.tools.iter().map(|t| t.description.as_str()).collect();
         Box::pin(async { Ok(says("ok")) })
     }
+}
+
+/// Ends a round at once, and greets otherwise.
+#[derive(Default)]
+struct Worker(Mutex<Vec<String>>);
+
+impl Model for Worker {
+    fn name(&self) -> &str {
+        "worker"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.0.lock().unwrap().push(r.system.into());
+        let ends = r.tools.iter().any(|t| t.name == "EndRound") && r.messages.len() < 3;
+        Box::pin(async move { Ok(if ends { calls(&[("EndRound", json!({"did": "Looked.", "next": "Write.", "status": "done"}))]) } else { says("hi") }) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells() {
+    use misan_plugin_heartbeat::{Heartbeat, Rhythm, Status};
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Worker::default()));
+    let c = Choices { quiet: Some((0, 0)), ..choices(home.path()) };
+    let a = Assistant::open(home.path(), c.clone(), None, model.clone(), None, Reviews::default()).unwrap();
+    assert!(a.upkeep().unwrap().run_due().await.done.is_empty(), "with no task, a model that costs something does nothing");
+    // The user agreed to it.
+    let file = home.path().join("heartbeat/tasks/masts.json");
+    let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1});
+    std::fs::write(&file, task.to_string()).unwrap();
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert!(looked.done.len() == 1 && looked.failed.is_empty() && looked.problems.is_empty(), "{looked:?}");
+    let beat = a.heartbeat().unwrap();
+    assert!(beat.task("masts").unwrap().status == Status::Done && beat.reports().unwrap().len() == 1);
+    assert!(a.upkeep().unwrap().run_due().await.done.is_empty());
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    agent.say("hello", &mut |_| {}).await.unwrap();
+    assert!(format!("{:?}", agent.messages()).contains("Looked.") && beat.reports().unwrap().is_empty());
+
+    // An open conversation counts as busy for a minute after its last answer.
+    drop(agent);
+    // A folder that the service was not cleared for fails, and nothing is sent.
+    let other = tempfile::tempdir().unwrap();
+    let mut task = task;
+    task["folder"] = json!(other.path().canonicalize().unwrap());
+    std::fs::write(&file, task.to_string()).unwrap();
+    let soon = Heartbeat::open(&home.path().join("heartbeat"), Rhythm { every: Duration::ZERO, quiet: (0, 0), ..Rhythm::default() }).unwrap();
+    assert!(soon.due(std::time::SystemTime::now(), 0).unwrap().is_some());
+    std::fs::remove_file(home.path().join("heartbeat/state.json")).unwrap();
+    model.0.lock().unwrap().clear();
+    let looked = a.upkeep().unwrap().run_due().await;
+    assert!(looked.failed.len() == 1 && looked.failed[0].1.contains("not cleared") && model.0.lock().unwrap().is_empty(), "{looked:?}");
 }

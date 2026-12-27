@@ -24,6 +24,7 @@ use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
 use misan_plugin_discord_server as server;
 use misan_plugin_growth::Reviews;
+use misan_plugin_heartbeat::{as_notice, Heartbeat};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -515,6 +516,8 @@ pub struct Rooms {
     store: Store,
     /// Has the owner's conversations, and learns from all of them. Only there if there is a folder for work.
     assistant: Option<Assistant>,
+    /// The direct messages of the owner, once the program knows them.
+    direct: OnceLock<u64>,
     /// It only knows what belongs to the conversation that it made last.
     making: Mutex<()>,
     auto: Arc<AtomicBool>,
@@ -606,7 +609,9 @@ impl Rooms {
             book.threads.values_mut().filter(|t| t.work).for_each(|t| t.session = None);
             book.work = at_work;
         }
-        Ok(Rooms { auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
+        assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
+        Ok(Rooms { direct: OnceLock::new(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -683,6 +688,66 @@ impl Rooms {
             "Auto mode is on. When you give me work, I only ask you about what the model takes for dangerous and you did not allow, and always about money and weakening protection. All else runs, also deleting, sending and installing things. The model can be wrong, and it is the same one that does the work. `!auto off` ends that.".into()
         } else {
             "Auto mode is off. I ask you again.".into()
+        }
+    }
+
+    /// Says where the direct messages of the owner are.
+    pub fn set_direct(&self, at: u64) {
+        let _ = self.direct.set(at);
+    }
+
+    fn heartbeat(&self) -> Option<&Heartbeat> {
+        self.assistant.as_ref().and_then(|a| a.heartbeat())
+    }
+
+    pub fn has_tasks(&self) -> bool {
+        self.heartbeat().is_some()
+    }
+
+    /// Shows the long tasks, or ends one.
+    pub fn tasks(&self, rest: &str) -> String {
+        let Some(h) = self.heartbeat() else { return "I have no long tasks here.".into() };
+        match rest.split_once(' ') {
+            Some(("stop", name)) => h.stop(name.trim()).unwrap_or_else(|e| e),
+            None if rest.is_empty() => h.shown(),
+            _ => "Say `!tasks`, or `!tasks stop NAME`.".into(),
+        }
+    }
+
+    /// Has the agent tell the owner what came of its work alone, in their direct messages.
+    pub async fn report(&self) {
+        let (Some(h), Some(&at)) = (self.heartbeat(), self.direct.get()) else { return };
+        let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
+        if all.is_empty() {
+            return;
+        }
+        if let Err(e) = self.keep_direct(at) {
+            return eprintln!("Reports: {e}");
+        }
+        let room = self.room(at);
+        let mut live = room.live.lock().await;
+        let (head, text) = as_notice(&all);
+        let said = match self.opened(at, &room, &mut live).await {
+            Ok(Live { agent, others, scene, progress, beside }) => {
+                others.send_by_others(&head, &text);
+                // Nobody wrote, so auto mode has no word of the owner to go by, and no tool works that is only for a message of theirs.
+                lock(scene).speaker = 0;
+                lock(&room.known).speaker = 0;
+                let before = agent.messages().len();
+                progress.begin(Show::Steps);
+                self.desk.turn(at);
+                let mut heard = |t: &str| progress.heard(t);
+                let ended = progress.during(at, self.desk.channel(), agent.go_on(&mut heard)).await;
+                *lock(&room.used) = Instant::now();
+                ended.is_ok().then(|| answer(at, agent, before, scene, progress, beside.as_ref(), ended))
+            }
+            Err(_) => None,
+        };
+        // Without the model, the owner gets it as it is.
+        let said = said.filter(|s| !s.trim().is_empty()).unwrap_or(text);
+        match self.desk.channel().post(at, &said).await {
+            Ok(()) => h.told(&all.iter().map(|r| r.id).collect::<Vec<_>>()).unwrap_or_else(|e| eprintln!("Reports: {e}")),
+            Err(e) => eprintln!("Could not post in {at}: {e}"),
         }
     }
 
@@ -812,7 +877,7 @@ impl Rooms {
             c.options.system += "\n\nThe Discord tools, such as DiscordRead and DiscordMember, look after the servers that your owner is in: members, messages, channels and \
                 roles. They work only while you answer your owner. Look up ids with DiscordRead instead of asking for them.";
         }
-        if all.upkeep().is_some() {
+        if all.reviews() {
             let counts = if self.setup.choices.passed { "count at once, and !undo-learned takes one back" } else { "wait as drafts until your owner agrees" };
             c.options.system += &format!("\n\nThe harness has you go over each conversation by yourself, once nobody wrote there for 30 minutes and you are not \
                 needed elsewhere. You then look at all of it, also at what others wrote, and keep what helps you later. Changes of your character and skills \

@@ -2,7 +2,7 @@
 
 Requirements for the harness, chosen by the developer on 2026-12-22 after a review of PenguinHarness and Hermes Agent.
 **All that goes into the base was built on 2026-12-23**, and is marked so in the overview. N23 to N31, N33 and N34 followed on 2026-12-24. The
-other plugins, N19 and N32 are not built yet. What
+other plugins and N19 are not built yet. N32 followed on 2026-12-26. What
 the harness does today is in [COVERAGE.md](COVERAGE.md).
 
 This file is not the proven Spec; [tool_rules.rs](tool_rules.rs) is. On 2026-12-23 its rules C07 and C06 were changed;
@@ -65,7 +65,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N29 | Review of a conversation | N15, N24, N25 to N28 | medium | plugin `growth` | yes |
 | N30 | Tidy-up | N29 | small | plugin `growth` | yes |
 | N31 | Upkeep on time | N29, N30 | medium | plugin `upkeep` | yes |
-| N32 | Waking up by itself | N28, N31 | | later | |
+| N32 | Waking up by itself | N28, N31 | medium | plugin `heartbeat` | yes |
 | N33 | Outcomes of normal use | N20, N24 | medium | plugin `outcomes` | yes |
 | N34 | Claude as evaluator | N33 | medium | plugin `outcomes` and a skill | yes |
 | N35 | Handing work to Claude Code | | small | plugin `handover` | yes |
@@ -721,15 +721,18 @@ How each criterion is shown: **T** by an automated test, **M** measured with rea
 | K7 | It works across a change of the clock and of the time zone | T |
 | K8 | No job loads a local model while the graphics card is in use | T |
 
-### N32. Waking up by itself (not built)
+### N32. Waking up by itself
 
-**Asked:** "Design now, build later"
+**Asked:** "Design now, build later". On 2026-12-26: "adding a system for task tracking for medium and long term tasks", with a heartbeat that "may also
+change files in folders you pick", and "i want the agent to be proactive and try to be useful without being asked as the local model is free to run"
 
-**Must**
-- Wake the agent for due tasks and finished work. It reads the `due` and `status` of tasks (N28) and runs on the scheduler of N31.
-- Quiet hours, a limit of messages for each day, and silence if there is nothing to say.
-- Without the user it only reads. A wake-up is never the user's word.
-- It waits until the user can be reached outside of the program.
+**Must** (`plugins/heartbeat`, on the scheduler of N31)
+- One file for each long task: goal, when it is done, next step and log. One heartbeat does one step of one task, and no task has a timer of its own.
+- The user agrees to the goal, the folder and the web, and no round can change these. A stopped task needs a new yes.
+- In a round nobody is asked, so what needs a yes is refused. Files change only in the folder of the task. With web pages there is no memory.
+- With no task due, and only with a model on this computer, it does something useful by itself in its usual folder.
+- Quiet hours, three unasked messages a day at most, and silence if there is nothing to say. In Discord, only the user's direct messages get them.
+- After three failures in a row, a task waits for the user. A message by the user stops a round, and the next one knows that it was cut off.
 
 ### N33. Outcomes of normal use
 
