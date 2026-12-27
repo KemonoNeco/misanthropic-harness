@@ -2114,6 +2114,7 @@ dependencies = [
  "misan-plugin-growth",
  "misan-plugin-habits",
  "misan-plugin-handover",
+ "misan-plugin-heartbeat",
  "misan-plugin-outcomes",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
@@ -2138,6 +2139,7 @@ dependencies = [
  "misan-plugin-discord-server",
  "misan-plugin-gpu-pause",
  "misan-plugin-growth",
+ "misan-plugin-heartbeat",
  "misan-tui",
  "reqwest 0.13.5",
  "serde",
@@ -2313,6 +2315,19 @@ dependencies = [
  "misan-plugin-clearance",
  "misan-testkit",
  "process-wrap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-heartbeat"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
  "serde",
  "serde_json",
  "tempfile",

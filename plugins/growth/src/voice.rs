@@ -1,6 +1,6 @@
 //! `SelfChange` and `LearnedUndo`: how the agent changes who it is and what it noted, and how that is taken back.
 
-use crate::learned::{is_name, Change, Learned, Why, SELF};
+use crate::learned::{is_name, By, Change, Learned, Why, SELF};
 use crate::signs::{alike, changed_sentences, changed_words, says_little, units, Figures};
 use crate::{drafts, skills, topics, Here, Limits, Mode};
 use misan_harness::guard::Job;
@@ -128,7 +128,8 @@ pub fn spec(here: &Here) -> Spec {
     if here.character {
         kinds.extend(["self", "keep", "observation"]);
         text += "\nself: replaces the passage `old` of your character (SELF.md) with `new`, or adds `new` if `old` is empty. Write in the \
-            first person, how you talk, what you like and think, how you two get along. No facts about the user or the work, those belong \
+            first person, how you talk, what you like and think, how you two get along. Say what you do and when, also if the user said what they don't \
+            want: \"I answer in a sentence or two\" and not \"I don't ramble\". No facts about the user or the work, those belong \
             in the memory. Needs a `quote` of the user asking for it, unless you have no character yet.\
             \nkeep: the user wants the passage `text` of your character to stay for good. Needs the `quote`.\
             \nobservation: something about how you two talk that the user did not ask for. What they asked for is self, with their words. `name` is the topic, `text` says what it is about, \
@@ -226,6 +227,20 @@ pub fn quoted(here: &Here, parts: &[Part], at: Option<usize>, quote: &str) -> Re
     Ok((at, format!("\"{}\"", cut(&topics::line(quote), 300))))
 }
 
+/// Whether more than half of the clauses forbid something. Only for English.
+fn mostly_bans(text: &str) -> bool {
+    let bans = ["no", "not", "never", "nor", "avoid", "stop", "without", "cut", "drop"];
+    let is_ban = |w: &str| {
+        let w = w.to_lowercase();
+        bans.contains(&w.as_str()) || w.ends_with("n't") || w.ends_with("n’t")
+    };
+    let clauses = text.split(['.', '!', '?', '\n', ',', ':', ';']).filter(|s| s.chars().any(char::is_alphanumeric));
+    let (all, forbid) = clauses.fold((0, 0), |(all, forbid), c| {
+        (all + 1, forbid + usize::from(c.split(|c: char| !c.is_alphanumeric() && !"'’".contains(c)).any(is_ban)))
+    });
+    forbid * 2 > all
+}
+
 fn quote(here: &Here, job: &Job, a: &Args) -> Result<String, String> {
     let talk = job.talk();
     quoted(here, talk.parts(), talk.user_said(&a.quote), &a.quote).map(|(_, e)| e)
@@ -264,9 +279,11 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
         _ => quote(here, job, &a)?,
     };
     if a.what == What::Myself && matches!(here.mode, Mode::Review { .. }) {
-        let same = |c: &Change| c.file == SELF && c.session == here.session && c.evidence == evidence;
+        // What the agent wrote during the talk can be put better. Only added to, it would stand there twice.
+        let is_done = |c: &Change| c.by != By::Talk || a.old.is_empty();
+        let same = |c: &Change| c.file == SELF && c.session == here.session && c.evidence == evidence && is_done(c);
         if here.learned.journal().iter().any(same) {
-            return Err("You changed yourself for these words already.".into());
+            return Err("The card was changed for these words already. If that passage can be put better, give it in `old`.".into());
         }
         if here.shaped.load(Ordering::SeqCst) > 0 {
             return Err("One change of yourself in a review is enough. Make the rest observations.".into());
@@ -283,6 +300,11 @@ pub fn run(here: &Here, job: &Job) -> Result<String, String> {
             }
             return Err(format!("The note {n} says almost the same.{counted} If something is different now, change that one."));
         }
+    }
+    // Models write bans although they are told not to. Said once, most turn them around, and a real limit goes through the second time.
+    if a.what == What::Myself && mostly_bans(&a.new) && !here.turned.swap(true, Ordering::SeqCst) {
+        return Err("Nothing was saved yet: most of this says what you don't do, and that works badly in a prompt. Write the whole passage anew, also what stood \
+            there before: what you do in its place, and when, such as \"I answer in one or two plain sentences\". Only for a limit that the user set for good, send it again as it is.".into());
     }
     // What a topic rests on can come from a conversation with text by others.
     let topics: Vec<_> = a.topics.iter().map(|t| topics::file(t)).collect();
@@ -589,4 +611,19 @@ fn list(here: &Here) -> String {
         text += &format!("\n\nVersions of your character, for back_to, oldest first:\n{}", versions.join("\n"));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mostly_bans;
+
+    #[test]
+    fn a_text_of_bans_is_known() {
+        for bans in ["I don't ramble.", "Cut the filler: no lists, no headings. Write short. One idea each.", "Never joke at work"] {
+            assert!(mostly_bans(bans), "{bans}");
+        }
+        for fine in ["I answer in one line.", "I joke now and then, but never about what makes them sad.", "I joke now and then. At work I am plain, not chatty.", "", "Knots are nothing to me."] {
+            assert!(!mostly_bans(fine), "{fine}");
+        }
+    }
 }

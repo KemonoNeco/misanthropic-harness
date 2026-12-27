@@ -270,8 +270,8 @@ impl Model for Counted {
 
 const TOOLS: [&str; 7] = ["MemoryRead", "MemorySave", "HistorySearch", "HistoryRead", "Skill", "SelfChange", "SkillSave"];
 
-/// Runs a session that nobody sees with this task.
-pub(crate) async fn alone(mut c: Config, growth: Alone, how: &Reviews, name: &str, task: String) -> Result<Done, Failed> {
+/// Runs a session that nobody sees with this task. `system` stands in for the prompt of the agent that talks.
+pub(crate) async fn alone(mut c: Config, growth: Alone, how: &Reviews, name: &str, system: String, task: String) -> Result<Done, Failed> {
     let model = Arc::new(Counted { model: c.model, most: how.tokens, used: AtomicU64::new(0), all: how.used.clone(), refused: false.into() });
     c.model = model.clone();
     c.approver = Arc::new(Nobody);
@@ -285,6 +285,7 @@ pub(crate) async fn alone(mut c: Config, growth: Alone, how: &Reviews, name: &st
     let is_open = how.folders.is_none() && how.passed;
     c.tools = Some(TOOLS.iter().filter(|t| is_open || !t.starts_with("History")).map(|t| t.to_string()).collect());
     c.options.max_steps = how.steps;
+    (c.layered, c.options.system) = (false, system);
     if let Some(folder) = &how.record {
         c.record = Recorder::to(&folder.join("review")).map_err(|e| format!("The record can't be written: {e}."))?;
     }
@@ -340,14 +341,15 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     let mut done = Done::default();
     if new.iter().any(|p| how.counts(&p.what)) {
         let may_see = |s: &str| crate::tidy::may_see(how, Some(&store), s);
-        let task = task(growth, &learned, &new, (&digest::digest(parts, &others, from, how.digest), !others.is_empty()), offset, may_see);
+        let task = task(growth, &learned, &new, &digest::digest(parts, &others, from, how.digest), offset, may_see);
+        let system = prompts::review(growth, !others.is_empty());
         c.over = Some(session.into());
         if !has_user {
             // It counts at once, and nobody whose word counts was there.
             c.memory = None;
         }
         let before = learned.journal().last().map_or(0, |c| c.id);
-        done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", task).await?;
+        done = alone(c, Alone { growth: growth.clone(), mode }, how, "review", system, task).await?;
         done.changes = learned.journal().iter().filter(|c| c.id > before).map(|c| c.id).collect();
     }
     let updated = seconds(about.updated);
@@ -363,17 +365,17 @@ pub async fn review(mut c: Config, growth: &Growth, session: &str, how: &Reviews
     Ok(done)
 }
 
-fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], (digest, others): (&str, bool), offset: i32, may_see: impl Fn(&str) -> bool) -> String {
-    let mut text = prompts::review(growth, others);
+fn task(growth: &Growth, learned: &Learned, new: &[misan_harness::talk::Part], digest: &str, offset: i32, may_see: impl Fn(&str) -> bool) -> String {
+    let mut text = prompts::REVIEW.to_string();
     if growth.character {
         let f = signs::Figures::of(new, offset);
         let figures: Vec<_> = signs::Figures::NAMES.iter().filter_map(|n| Some(format!("- {n}: {}", f.named(n)?))).collect();
         text += &format!("\n\nWhat the harness counted, for `figure`:\n{}", figures.join("\n"));
         let topics = topics::list(learned, may_see);
         let topics = if topics.is_empty() { "none yet".into() } else { topics };
-        text += &format!("\n\nYour topics so far:\n{topics}");
+        text += &format!("\n\nTopics so far:\n{topics}");
         if learned.read(SELF).is_none() {
-            text += "\n\nYou have no character of your own yet. If the user asked for one or for a change, begin it from what you were told.";
+            text += "\n\nThe agent has no character card yet. If the user asked for a character or for a change of it, begin the card from the files of the user on the agent, if there are any.";
         }
     }
     format!("{text}\n\nThe conversation, from {}:\n{digest}\n[End of the conversation]", learned.today())

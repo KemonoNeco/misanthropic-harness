@@ -68,7 +68,7 @@ pub async fn tidy_up(mut c: Config, growth: &Growth, how: &Reviews) -> Result<Do
     if let Some(task) = task {
         // Its own work, not a conversation about a project.
         (c.store, c.memory, c.over) = (None, None, None);
-        done = alone(c, Alone { growth: growth.clone(), mode: mode.clone() }, how, "tidy-up", task).await?;
+        done = alone(c, Alone { growth: growth.clone(), mode: mode.clone() }, how, "tidy-up", prompts::tidy_up(growth), task).await?;
     }
     // Drafts that it put into effect are gone. If it was cut short, it looked at none after the last of them. Without any, all count as looked
     // at, or it would try the same again and again.
@@ -141,7 +141,7 @@ fn task(learned: &Learned, growth: &Growth, how: &Reviews, ready: &[topics::Topi
     let mut text = prompts::TIDY_UP.to_string();
     let mut any = !ready.is_empty();
     if growth.character {
-        text += &format!("\n\nYour character as it is now:\n{}", learned.read(SELF).unwrap_or_else(|| "none yet".into()));
+        text += &format!("\n\nThe character card as it is now:\n{}", learned.read(SELF).unwrap_or_else(|| "none yet".into()));
         if let Some(k) = learned.read(voice::KEEP) {
             text += &format!("\nThe user wants this to stay as it is:\n{k}");
         }
@@ -152,13 +152,13 @@ fn task(learned: &Learned, growth: &Growth, how: &Reviews, ready: &[topics::Topi
         let notes = learned.names("learned/notes", Some(".md"));
         any |= notes.len() > 1;
         let notes: Vec<_> = notes.iter().filter_map(|n| Some(format!("- {n}: {}", learned.read(&voice::note_file(n))?.trim()))).collect();
-        text += &format!("\n\nYour notes:\n{}", notes.join("\n"));
+        text += &format!("\n\nThe notes:\n{}", notes.join("\n"));
         let uses = skills::uses_of(learned);
         let names = skills::names(learned);
         any |= names.len() > 1;
         let count = |n: &String| uses.get(n).map_or((0, 0), |u| (u.count, u.since.iter().filter(|(_, c)| *c).count()));
         let lines: Vec<_> = names.iter().map(|n| (n, count(n))).map(|(n, (u, c))| format!("- {n}: used {u} times, corrected {c} times")).collect();
-        text += &format!("\n\nYour learned skills:\n{}", lines.join("\n"));
+        text += &format!("\n\nThe learned skills:\n{}", lines.join("\n"));
     }
     if how.passed {
         let waiting: Vec<_> = drafts::of(learned).iter().filter(|d| d.is_on(growth.character, growth.skills) && d.may_go_to(&how.folders)).map(|d| format!("Draft {}, because of {}:\n{}", d.id, d.evidence, d.words())).collect();

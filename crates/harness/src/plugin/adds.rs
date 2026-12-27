@@ -134,6 +134,22 @@ impl Memories {
     pub fn of_kind(&self, kind: &str) -> Vec<Remembered> {
         self.0.iter().flat_map(|m| m.of_kind(kind)).collect()
     }
+
+    /// Whether the session has a memory.
+    pub fn are_there(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// All but the profile that the conversation does not hold as they are now, each with its text. It holds one that the model read or saved
+    /// since the last summary.
+    pub fn out_of_sight(&self) -> Vec<(Remembered, String)> {
+        self.0.iter().flat_map(|m| m.out_of_sight()).collect()
+    }
+
+    /// The text of these memories for the model, in at most about `most` bytes. They count as read from then on, so pass it on.
+    pub fn bring_up(&self, files: &[PathBuf], most: usize) -> String {
+        self.0.iter().map(|m| m.bring_up(files, most)).collect()
+    }
 }
 
 /// Tells the program something, for its user. The model does not hear it.

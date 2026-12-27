@@ -53,8 +53,10 @@ It remembers these, so you give them once:
   --distrust-reviews  takes that back. So does another model
   --off PART        character, skills, kinds (memory of its own about people, projects and tasks), reviews, outcomes,
                     folders (asking for more), undo, scripts (in a fence), clearance (keeping folders from services),
-                    rules (offering one for what you allowed several times) or git (for folders that it makes itself,
-                    with undo)
+                    rules (offering one for what you allowed several times), git (for folders that it makes itself,
+                    with undo), tasks (long ones that it works on by itself) or initiative (looking for something useful
+                    to do by itself, only with a model on this computer)
+  --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
@@ -191,6 +193,13 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--distrust-reviews" => remembered.push(Box::new(|c| c.passed = false)),
             "--trust-reviews" => remembered.push(Box::new(|c| c.passed = true)),
             "--off" => { let p = part(value()?)?; remembered.push(Box::new(move |c| if !c.off.contains(&p) { c.off.push(p) })) }
+            "--quiet" => {
+                let text = value()?;
+                let hour = |t: &str| t.trim().parse().ok().filter(|h: &u8| *h < 24);
+                let hours = text.split_once('-').and_then(|(a, b)| Some((hour(a)?, hour(b)?)));
+                let hours = hours.ok_or(format!("--quiet needs two hours such as 23-8, not {text:?}."))?;
+                remembered.push(Box::new(move |c| c.quiet = Some(hours)));
+            }
             "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
             "--handover" => {
                 let claude = match value()?.as_str() {

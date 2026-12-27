@@ -13,6 +13,7 @@ pub mod learned;
 mod overdue;
 mod program;
 mod prompts;
+mod recall;
 mod review;
 pub mod signs;
 mod skills;
@@ -37,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::SystemTime;
 
@@ -181,6 +182,8 @@ pub(crate) struct Here {
     pub events: misan_harness::plugin::Events,
     /// Changes of `SELF.md` in this session.
     pub shaped: AtomicUsize,
+    /// A change of the character came back since it only said what not to do.
+    pub turned: AtomicBool,
 }
 
 impl Here {
@@ -252,6 +255,10 @@ impl Growth {
         }
         if self.memory {
             kinds::all().into_iter().for_each(|k| to.memory_kind(k));
+            if matches!(mode, Mode::Talk) && to.memories().are_there() {
+                to.section(Section::new("How to use your memory", "This comes with the program.", 2_000, || Some(prompts::MEMORY.into())));
+                to.hooks(recall::Recall(to.memories()));
+            }
             // Without a folder, there is no place to note what the user was asked.
             if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
                 to.hooks(overdue::Overdue::new(Learned::new(folder, offset), to.memories(), self.clock, offset));
@@ -263,6 +270,12 @@ impl Growth {
         }
         if let (Mode::Talk, Some(folder)) = (mode, to.agent_folder()) {
             review::begin(&Learned::new(folder, to.utc_offset()));
+        }
+        if let (Mode::Review { .. } | Mode::TidyUp { .. }, Some(folder)) = (mode, to.agent_folder()) {
+            // Its prompt has none of the files of the agent.
+            let learned = Learned::new(folder, offset);
+            let from = "These files are the user's, and stay as they are. The agent has them in its prompt too, so don't repeat what they say.";
+            to.section(Section::new("What the user wrote for the agent", from, GIVEN, move || given(&learned)));
         }
         if !self.character && !self.skills {
             return Ok(());
@@ -282,11 +295,20 @@ impl Growth {
             utc_offset: to.utc_offset(),
             events: to.events(),
             shaped: AtomicUsize::new(0),
+            turned: AtomicBool::new(false),
         });
         // Only the tools here change this unasked.
         to.guard(&folder.join(learned::SELF));
         to.guard(&folder.join("learned"));
-        if self.character {
+        let talks = matches!(mode, Mode::Talk);
+        // A tidy-up has the card and all notes in its task.
+        let reviews = matches!(mode, Mode::Review { .. });
+        if self.character && reviews {
+            let h = here.clone();
+            let from = "This is the text that what=self changes, as it is now. It says how the agent talks with its user, and not how you work here.";
+            to.section(Section::new("The character card (SELF.md)", from, self.limits.self_chars, move || h.learned.read(learned::SELF)));
+        }
+        if self.character && talks {
             let (h, l) = (here.clone(), &self.limits);
             let from = "You wrote this yourself, from your conversations with the user. This is your character and how you talk.";
             let read = move || h.learned.read(learned::SELF);
@@ -300,7 +322,9 @@ impl Growth {
         if self.skills {
             let h = here.clone();
             let from = "You wrote these notes in earlier work. They can be out of date.";
-            to.section(Section::new("What works here", from, self.limits.notes_chars, move || voice::notes(&h)).for_all());
+            if talks || reviews {
+                to.section(Section::new("What works here", from, self.limits.notes_chars, move || voice::notes(&h)).for_all());
+            }
             let h = here.clone();
             let rank = move |name: &str| skills::rank(&h, name);
             to.skills(Skills::new(folder.join("learned/skills"), skills::HEADING, self.limits.skill_list, rank));
@@ -317,6 +341,18 @@ impl Growth {
         }
         Ok(())
     }
+}
+
+/// The most characters of the files that the user wrote for the agent, for those that go over its conversations.
+const GIVEN: usize = 12_000;
+
+/// The files in which the user says who the agent is and how it works. Its card stands in for the first two.
+fn given(learned: &Learned) -> Option<String> {
+    let has_card = learned.read(learned::SELF).is_some_and(|t| !t.trim().is_empty());
+    let files = ["IDENTITY.md", "SOUL.md", "AGENTS.md", "USER.md"];
+    let read = |f: &&str| Some(format!("## {f}\n{}", learned.read(f).filter(|t| !t.trim().is_empty())?.trim()));
+    let all: Vec<_> = files[if has_card { 2 } else { 0 }..].iter().filter_map(read).collect();
+    Some(all.join("\n\n")).filter(|t| !t.is_empty())
 }
 
 /// What changed while the user was not there. The program hears of it too.

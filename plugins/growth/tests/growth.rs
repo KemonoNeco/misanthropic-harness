@@ -818,3 +818,31 @@ async fn two_skills_from_one_conversation_are_pointed_out_and_can_be_joined() {
     assert_eq!(said, [(false, false), (false, true), (false, false)], "{:?}", t.results);
     assert!(w.text("learned/skills/greetings/SKILL.md").is_none() && w.text("learned/skills/mails/SKILL.md").is_some());
 }
+
+#[tokio::test]
+async fn a_message_brings_up_the_memory_that_it_is_about_once() {
+    let w = World::new();
+    let save = |name: &str, about: &str, text: &str| call("MemorySave", json!({"name": name, "description": about, "text": text}));
+    w.talk(&[("Remember these", vec![save("boat-refit", "The boat gets a new mast", "The yard in Kiel does it."), save("mara", "Mara runs the yard", "Short mails.")])]).await;
+    let up = |t: &Talked| t.notes.iter().filter(|n| n.contains("since the message seems to touch on it")).cloned().collect::<Vec<_>>();
+    let t = w.talk(&[("ok thanks", vec![]), ("How is the boat doing?", vec![]), ("And the boat now?", vec![])]).await;
+    let notes = up(&t);
+    assert!(notes.len() == 1 && notes[0].contains("The yard in Kiel does it.") && !notes[0].contains("Short mails."), "{notes:?}");
+    assert!(t.system.contains("# How to use your memory"));
+    // What the model read by itself needs no other look.
+    let read = call("MemoryRead", json!({"names": ["mara"]}));
+    let t = w.talk(&[("Look it up", vec![read]), ("Write to Mara", vec![])]).await;
+    assert!(up(&t).is_empty(), "{:?}", t.notes);
+    // Of a long one only a part comes up, and that is not enough to replace it.
+    let long = format!("{}the end", "The keel is sound. ".repeat(200));
+    w.talk(&[("Remember this", vec![save("keel", "The keel of the boat", &long)])]).await;
+    let t = w.talk(&[("How is the keel?", vec![save("keel", "The keel of the boat", "The keel is new.")])]).await;
+    assert!(up(&t)[0].contains("It goes on") && t.results.iter().any(|r| r.error && r.text.contains("the end")), "{:?}", t.results);
+    let read = call("MemoryRead", json!({"names": ["keel"]}));
+    let t = w.talk(&[("How is the keel?", vec![read, save("keel", "The keel of the boat", "The keel is new.")])]).await;
+    assert!(t.results.iter().all(|r| !r.error), "{:?}", t.results);
+    let mut off = World::new();
+    off.growth.memory = false;
+    let t = off.talk(&[("Remember this", vec![save("boat-refit", "The boat gets a new mast", "x")])]).await;
+    assert!(!t.system.contains("How to use your memory"));
+}

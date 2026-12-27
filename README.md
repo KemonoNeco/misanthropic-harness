@@ -216,6 +216,10 @@ It remembers these options. `--help` shows the others.
 - **After a conversation** it goes over it once, half an hour after the last message, and tidies up now and then. That costs at most
   400,000 tokens a day, and without a limit a day for a model on this computer. It happens while the window is open. `misan-assistant upkeep --hourly on` lets Windows do it once an hour
   while it is closed.
+- **It works on long tasks by itself**, one step about once an hour, but not from 23 to 8 o'clock (`--quiet FROM-TO`). You agree to the goal, to the
+  one folder where it may change files, and to web pages. Nobody is asked while you are away, so whatever else needs your yes is refused. A task
+  with web pages gets no memory and can't read what the assistant keeps, so that no page can have it sent away. With a model on this computer, it also looks for something useful to do when
+  no task is due, and now and then between tasks: it reads, changes files only in the project, and tells you of at most three such things a day.
 - **The service of a model that is not on this computer** sees a folder only once you cleared it, by `--clear` or by a yes when it is needed.
   `--unclear` takes that back. What was learned in other folders counts too: clear those, or the conversation goes without it. This
   holds for every way to a model, but a command that reads a folder without naming it is not noticed.
@@ -245,7 +249,7 @@ It remembers these options. `--help` shows the others.
 - **Its check for keys and private folders is a safety net.** It goes by what a command says. A program that opens such a file by itself, such as a
   Python script outside the fence, is not noticed, so what it read could later go to Claude or a service.
 - **Each part can be off:** `--off character`, `skills`, `kinds` (of memory: people, projects and tasks), `reviews`, `outcomes`, `folders`, `undo`, `scripts`,
-  `clearance`, `rules` or `git`.
+  `clearance`, `rules`, `git`, `tasks` (long ones) or `initiative`.
 
 The parts are crates of their own, for use in other programs:
 
@@ -253,6 +257,7 @@ The parts are crates of their own, for use in other programs:
 |---|---|
 | [plugins/growth](plugins/growth) | Character, notes, learned skills, kinds of memory, undo, and the review of a conversation |
 | [plugins/upkeep](plugins/upkeep) | Does such work on time, once, and within limits, also with several programs open |
+| [plugins/heartbeat](plugins/heartbeat) | Works on long tasks while nobody is there, one step at a time, and looks for something useful to do |
 | [plugins/outcomes](plugins/outcomes) | Keeps how tasks turned out, compares reviewers without any effect, and gives Claude Code [cases to grade](.claude/skills/evaluate-models) |
 | [plugins/handover](plugins/handover) | Hands a task to the installed Claude Code, in a copy of the project |
 | [plugins/folders](plugins/folders) | Lets the agent ask for more folders to work in |

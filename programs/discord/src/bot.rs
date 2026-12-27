@@ -334,6 +334,7 @@ impl Bot {
             "effort" => self.rooms.efforts(),
             "auto" => self.rooms.works(),
             "learned" | "undo-learned" => self.rooms.learns(),
+            "tasks" => self.rooms.has_tasks(),
             _ => true,
         }
     }
@@ -374,6 +375,7 @@ impl Bot {
             "auto" => self.rooms.auto(rest),
             "learned" => self.rooms.learned(None),
             "undo-learned" => self.rooms.learned(Some(rest)),
+            "tasks" => self.rooms.tasks(rest),
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),

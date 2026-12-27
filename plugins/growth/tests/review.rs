@@ -25,6 +25,12 @@ impl World {
         let sent = model.sent.lock().unwrap().last().map(|(_, _, m)| m.clone()).unwrap_or_default();
         (done, sent)
     }
+    /// The system prompt of the last run.
+    fn prompt(&self) -> String {
+        let model = self.model.lock().unwrap().clone();
+        let sent = model.sent.lock().unwrap();
+        sent[0].0.clone()
+    }
     async fn tidy(&self, list: Vec<Value>, how: &Reviews) -> (Done, String) {
         let c = self.config(each(list));
         let done = tidy_up(c, &self.growth, how).await.unwrap();
@@ -626,12 +632,63 @@ async fn a_review_is_only_told_of_what_it_can_do() {
         (w.growth.character, w.growth.skills) = (character, skills);
         w.talk(&[("Hello there my friend", vec![])]).await;
         let id = w.ids().remove(0);
-        let (_, sent) = w.review(&id, vec![], &w.reviews()).await;
-        let sent = format!("{sent:?}");
-        for (word, on) in [("what=together", character), ("what=observation", character), ("SkillSave", skills), ("what=note", skills)] {
+        w.review(&id, vec![], &w.reviews()).await.0.unwrap();
+        let sent = w.prompt();
+        for (word, on) in [("what=together", character), ("what=observation", character), ("MBTI", character), ("SkillSave", skills), ("what=note", skills)] {
             assert_eq!(sent.contains(word), on, "{word} {character} {skills}: {sent}");
         }
     }
+}
+
+#[tokio::test]
+async fn those_who_go_over_conversations_have_a_prompt_of_their_own() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    w.put("SOUL.md", "Be calm.\n");
+    w.put("AGENTS.md", "Work on boats.\n");
+    w.put("learned/notes/build.md", "The build needs clang\n");
+    let talk = w.talk(&[("Hello there my friend", vec![])]).await.system;
+    let id = w.ids().remove(0);
+    let (_, sent) = w.review(&id, vec![], &w.reviews()).await;
+    let review = w.prompt();
+    ready(&w, "jokes").await;
+    w.tidy(vec![], &w.reviews()).await;
+    let tidy = w.prompt();
+    for p in [&review, &tidy] {
+        assert!(p.starts_with("You are the reflection step") && p.contains("# How to write for the agent") && p.contains("well-known abbreviations") && p.contains("Work on boats."), "{p}");
+        // The rules of the one who talks, and what its card stands in for.
+        assert!(!p.contains("# How to talk") && !p.contains("does work for a user through tools") && !p.contains("Be calm."), "{p}");
+    }
+    assert!(review.contains("# The character card (SELF.md)") && review.contains("I am Ada.") && review.contains("needs clang"), "{review}");
+    assert!(!tidy.contains("I am Ada."), "it is in the task: {tidy}");
+    assert!(!talk.contains("reflection step") && talk.contains("# How to talk"));
+    // The conversation is no part of the prompt.
+    assert!(!review.contains("Hello there my friend") && format!("{sent:?}").contains("Hello there my friend"));
+}
+
+#[tokio::test]
+async fn without_a_card_a_review_sees_what_the_user_wrote_of_the_agent() {
+    let mut w = World::new();
+    w.put("SOUL.md", "Be calm.\n");
+    for on in [true, false] {
+        (w.growth.character, w.growth.skills) = (on, on);
+        w.talk(&[(&format!("Hello there {on}"), vec![])]).await;
+        w.review(&w.ids().remove(0), vec![], &w.reviews()).await.0.unwrap();
+        assert!(w.prompt().contains("## SOUL.md\nBe calm."), "{}", w.prompt());
+    }
+}
+
+#[tokio::test]
+async fn a_review_can_put_better_what_was_changed_in_the_talk_but_not_add_it_again() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    let words = "stop asking me questions";
+    w.talk(&[("Please stop asking me questions", vec![change("self", json!({"new": "I ask few questions.", "quote": words}))])]).await;
+    let id = w.ids().remove(0);
+    let better = |old: &str| change("self", json!({"old": old, "new": "When the next step is clear, I take it.", "quote": words}));
+    let (_, sent) = w.review(&id, vec![better(""), better("I ask few questions.")], &w.reviews()).await;
+    assert_eq!(errors(&sent), [true, false], "{sent:?}");
+    assert_eq!(w.text(SELF).unwrap(), "I am Ada.\n\nWhen the next step is clear, I take it.\n");
 }
 
 #[tokio::test]
@@ -902,8 +959,8 @@ async fn a_review_names_only_kinds_of_memory_that_there_are() {
     for on in [true, false] {
         w.growth.memory = on;
         w.talk(&[(&format!("Hi {on}"), vec![])]).await;
-        let (_, sent) = w.review(&w.ids().remove(0), vec![], &w.reviews()).await;
-        named.push(format!("{sent:?}").contains("memories of these kinds"));
+        w.review(&w.ids().remove(0), vec![], &w.reviews()).await.0.unwrap();
+        named.push(w.prompt().contains("memories of these kinds"));
     }
     assert_eq!(named, [true, false]);
 }
@@ -1007,4 +1064,16 @@ async fn messages_that_a_tool_read_are_gone_over_too() {
         assert_eq!(format!("{sent:?}").contains("lol that slaps"), there, "{sent:?}");
         assert_eq!(drafts(&w.learned()).len(), usize::from(there));
     }
+}
+
+#[tokio::test]
+async fn a_change_that_only_forbids_comes_back_once() {
+    let w = World::new();
+    w.put(SELF, "I am Ada.\n");
+    w.talk(&[("Please stop with the em dashes", vec![])]).await;
+    let id = w.ids().remove(0);
+    let new = |t: &str| change("self", json!({"new": t, "quote": "stop with the em dashes"}));
+    let (_, sent) = w.review(&id, vec![new("No em dashes, no lectures."), new("I join sentences with commas.")], &w.reviews()).await;
+    assert!(errors(&sent) == [true, false] && format!("{sent:?}").contains("what you do in its place"), "{sent:?}");
+    assert_eq!(w.text(SELF).unwrap(), "I am Ada.\n\nI join sentences with commas.\n");
 }

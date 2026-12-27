@@ -26,7 +26,7 @@ pub enum Every {
 pub struct Reminder {
     pub id: u64,
     pub thread: u64,
-    /// Who asked for it, and is pinged.
+    /// Who asked for it, and is pinged. It is 0 if the agent set it while nobody asked, and then it is for the owner.
     pub who: u64,
     pub at: Timestamp,
     pub text: String,
@@ -79,7 +79,10 @@ impl Reminders {
     fn add(&self, thread: u64, who: u64, at: Timestamp, text: &str, every: Option<Every>, task: bool, asked: Option<String>) -> Result<String, String> {
         let mut all = self.all();
         if all.open.iter().filter(|r| r.thread == thread).count() >= MOST {
-            return Err(format!("There are {MOST} open reminders here already. Cancel one first: call Reminders with its number in `cancel`."));
+            return Err(format!("There are {MOST} open reminders here already. Take one back first, with its number in `cancel`: {}.", all.open.iter().filter(|r| r.thread == thread).map(|r| r.id.to_string()).collect::<Vec<_>>().join(", ")));
+        }
+        if let Some(same) = all.open.iter().find(|r| (r.thread, r.at, &r.every, r.task, r.text.as_str()) == (thread, at, &every, task, text)) {
+            return Err(format!("This is set already, as reminder {}. To take it back, give its number in `cancel`.", same.id));
         }
         all.last += 1;
         let id = all.last;
@@ -193,9 +196,9 @@ pub fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders
             "in_minutes": {"type": "integer", "minimum": 1},
             "at": {"type": "string", "description": "Local time instead of in_minutes, such as 2026-01-31T09:00"},
             "every": {"type": "string", "enum": ["day", "week"], "description": "Repeats it"},
-            "task": {"type": "boolean", "description": "Nothing is posted. You get the text at that time, and work on it. Only for your owner"}
+            "task": {"type": "boolean", "description": "Nothing is posted. You get the text at that time, and work on it. Only for your owner"},
+            "cancel": {"type": "integer", "description": "Takes back the reminder with this number, and sets none. Then leave out all else"}
         },
-        "required": ["text"],
         "additionalProperties": false
     });
     let show = json!({
@@ -203,12 +206,17 @@ pub fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders
         "properties": {"cancel": {"type": "integer", "description": "The number of one to cancel"}},
         "additionalProperties": false
     });
-    let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now. This only sets new ones. To cancel one, call Reminders with its number in `cancel`.";
+    let about = "Posts a message here at a later time, and pings the person who asked, or gives you a task then. For a date, call Reminders first: it tells the time now. To take one back, give only its number in `cancel`. Reminders shows the numbers.";
     let one = |sets, spec| RemindTool { spec, sets, works, thread, owner, who: who.clone(), all: all.clone() };
     [
         one(true, Spec::new("Remind", about, set)),
         one(false, Spec::new("Reminders", "Tells the time now, and shows the reminders of this thread. With `cancel`, takes one back, also a task or a daily one.", show)),
     ]
+}
+
+/// The reminder to take back. None has the number 0.
+fn cancels(input: &Value) -> Option<u64> {
+    input["cancel"].as_u64().filter(|id| *id > 0)
 }
 
 impl Tool for RemindTool {
@@ -217,13 +225,21 @@ impl Tool for RemindTool {
     }
 
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        if self.sets {
+        if !input["cancel"].is_null() && !input["cancel"].is_u64() {
+            return Err("`cancel` is the number of one reminder. Reminders shows the numbers.".into());
+        }
+        // Models fill in fields that they don't need.
+        let has_text = ["text", "at"].iter().any(|f| input[*f].as_str().is_some_and(|t| !t.trim().is_empty()));
+        if self.sets && cancels(input).is_some() && (has_text || input["in_minutes"].as_u64().is_some_and(|m| m > 0)) {
+            return Err("One call either takes a reminder back or sets one, so nothing was done. To move one, take it back with `cancel` alone, and then set the new one without `cancel`.".into());
+        }
+        if self.sets && cancels(input).is_none() {
             let text = input["text"].as_str().unwrap_or_default().trim();
             if text.is_empty() || text.chars().count() > LONGEST {
                 return Err(format!("Remind needs a text of at most {LONGEST} characters."));
             }
         }
-        if input["task"] == true && !self.works {
+        if input["task"] == true && cancels(input).is_none() && !self.works {
             return Err("You have no tools here to do a task. Leave out `task`.".into());
         }
         // Each one is work for the model, which no limit for messages counts.
@@ -236,7 +252,10 @@ impl Tool for RemindTool {
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let input = job.input();
         let (who, asked) = (self.who)();
-        let result = if self.sets {
+        // Models give it to either tool.
+        let result = if let Some(id) = cancels(input) {
+            self.all.cancel(self.thread, id, who, self.owner)
+        } else if self.sets {
             let is_task = input["task"] == true;
             let every = match input["every"].as_str() {
                 Some("day") => Some(Every::Day),
@@ -246,10 +265,7 @@ impl Tool for RemindTool {
             let at = self.all.time(input, &ZonedDateTime::now().with_time_zone(self.all.zone.clone()));
             at.and_then(|at| self.all.add(self.thread, who, at, input["text"].as_str().unwrap_or_default().trim(), every, is_task, asked.filter(|_| is_task)))
         } else {
-            match input["cancel"].as_u64() {
-                Some(id) => self.all.cancel(self.thread, id, who, self.owner),
-                None => Ok(self.all.list(self.thread)),
-            }
+            Ok(self.all.list(self.thread))
         };
         Box::pin(async move { result.into() })
     }
@@ -302,11 +318,14 @@ mod tests {
         // Not by someone else, but by whoever asked and by the owner.
         assert!(r.cancel(1, 1, 8, 9).is_err());
         r.cancel(1, 1, 7, 9).unwrap();
-        r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap();
-        r.cancel(1, 2, 9, 9).unwrap();
-        for _ in 0..MOST {
-            r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap();
+        for i in 0..MOST {
+            r.add(1, 7, at("2030-01-01T00:00:00Z"), &format!("x{i}"), None, false, None).unwrap();
         }
+        let full = r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap_err();
+        assert!(full.contains("`cancel`: 2, 3, "), "{full}");
+        r.cancel(1, 2, 9, 9).unwrap();
+        assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x1", None, false, None).unwrap_err().contains("already, as reminder 3"));
+        r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).unwrap();
         assert!(r.add(1, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).is_err() && r.add(2, 7, at("2030-01-01T00:00:00Z"), "x", None, false, None).is_ok());
     }
 

@@ -25,6 +25,7 @@ use misan_plugin_growth::learned::Learned;
 use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
+use misan_plugin_heartbeat::{Heartbeat, Rhythm};
 use misan_plugin_outcomes::{Options, Outcomes};
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
@@ -63,6 +64,8 @@ pub struct Choices {
     pub off: Vec<Part>,
     /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
     pub handover: Option<PathBuf>,
+    /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
+    pub quiet: Option<(u8, u8)>,
 }
 
 /// What can be switched off.
@@ -87,10 +90,14 @@ pub enum Part {
     Rules,
     /// Git for folders that the agent makes itself.
     Git,
+    /// Long tasks that it works on by itself, once an hour.
+    Tasks,
+    /// Looking for something useful to do when no long task is due. Only with a model on this computer, since that costs nothing.
+    Initiative,
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 11] = [
+    pub const ALL: [(&'static str, Part); 13] = [
         ("character", Part::Character),
         ("skills", Part::Skills),
         ("kinds", Part::Kinds),
@@ -102,6 +109,8 @@ impl Part {
         ("clearance", Part::Clearance),
         ("rules", Part::Rules),
         ("git", Part::Git),
+        ("tasks", Part::Tasks),
+        ("initiative", Part::Initiative),
     ];
 }
 
@@ -230,6 +239,10 @@ struct Parts {
     reviews: Reviews,
     clearance: Option<Clearance>,
     folders: Folders,
+    /// Nothing if that is switched off.
+    heartbeat: Option<Heartbeat>,
+    /// Where it works without a folder of its own.
+    project: PathBuf,
     /// Made with the first conversation. Without it, that says why.
     scripts: OnceLock<Result<Kept, String>>,
     /// Only there if the user set it up.
@@ -318,16 +331,34 @@ impl Assistant {
         let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
         let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };
         let project = project.map_or_else(|| home.join("workspace"), Path::to_path_buf);
-        let with_reviews = choices.has(Part::Reviews);
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, scripts: OnceLock::new(), cloud: OnceLock::new() });
-        let upkeep = match with_reviews {
+        let heartbeat = match choices.has(Part::Tasks) {
+            true => {
+                let usual = Rhythm::default();
+                let rhythm = Rhythm { quiet: choices.quiet.unwrap_or(usual.quiet), initiative: choices.has(Part::Initiative) && choices.is_local(), ..usual };
+                Some(Heartbeat::open(&home.join("heartbeat"), rhythm)?)
+            }
+            false => None,
+        };
+        let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new() });
+        let upkeep = match has_jobs {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
         Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
     }
 
-    /// Does what is due by itself. Nothing if reviews are off.
+    /// The long tasks. Nothing if they are off.
+    pub fn heartbeat(&self) -> Option<&Heartbeat> {
+        self.parts.heartbeat.as_ref()
+    }
+
+    /// Whether it goes over conversations later.
+    pub fn reviews(&self) -> bool {
+        self.parts.choices.has(Part::Reviews)
+    }
+
+    /// Does what is due by itself. Nothing if reviews and long tasks are off.
     pub fn upkeep(&self) -> Option<&Upkeep> {
         self.upkeep.as_ref()
     }
@@ -428,6 +459,10 @@ impl Assistant {
         } else {
             c.plugins.push(Arc::new(p.growth.clone()));
         }
+        // They hold what other conversations were about.
+        if let Some(h) = p.heartbeat.as_ref().filter(|_| !self.apart) {
+            c.plugins.push(Arc::new(h.clone()));
+        }
         if p.choices.has(Part::Folders) {
             c.plugins.push(Arc::new(p.folders.clone()));
         }
@@ -518,7 +553,7 @@ impl Assistant {
             Some(id) => self.store().get(id).map(|s| s.project).unwrap_or_default(),
             None => std::fs::canonicalize(&self.project).unwrap_or_else(|_| self.project.clone()).to_string_lossy().into_owned(),
         };
-        self.upkeep.is_some() && self.parts.reviews().may_see(&project)
+        self.reviews() && self.parts.reviews().may_see(&project)
     }
 
     /// Whether it changes something about itself that can be taken back.
@@ -581,15 +616,36 @@ impl Parts {
 
     /// For what goes over conversations later. It gets all that was learned.
     fn later(&self, project: &Path) -> Result<Config, String> {
+        self.later_in(project, self.clearance.as_ref().map(|c| c.session(true)).as_ref())
+    }
+
+    /// The same with this session of the clearance, which has to be among the plugins if the work can read other folders.
+    fn later_in(&self, project: &Path, session: Option<&Session>) -> Result<Config, String> {
         let mut c = self.config(project)?;
-        if let Some(clearance) = &self.clearance {
-            c.model = clearance.session(true).main_model(c.model, self.choices.service().as_deref());
+        if let Some(session) = session {
+            c.model = session.main_model(c.model, self.choices.service().as_deref());
         }
         if self.cloud.get().is_some() {
             // The agent with it is there, but starting agents is no part of this. So it needs no way out.
             c.models.insert(cloud::NAME.into(), c.model.clone());
         }
         Ok(c)
+    }
+
+    /// Whether the service of the model may see this folder, and what was learned in all others.
+    fn may_see(&self, folder: &Path) -> bool {
+        let (Some(c), Some(service)) = (&self.clearance, self.choices.service()) else { return true };
+        c.missing(&service, folder, true).is_ok_and(|m| m.is_empty()) && c.withheld(&service).is_ok_and(|w| w.is_empty())
+    }
+
+    /// All that the assistant keeps, such as memories and conversations, but for where this folder lies.
+    fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
+        let home = self.home.canonicalize()?;
+        if !but.starts_with(&home) {
+            return Ok(vec![home]);
+        }
+        let all = std::fs::read_dir(&home)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
+        Ok(all.into_iter().filter(|p| !but.starts_with(p)).collect())
     }
 
     fn kept(&self) -> Result<Kept, String> {
@@ -613,6 +669,8 @@ impl Parts {
         };
         Reviews {
             passed: self.choices.passed,
+            // A long conversation takes more than usual, which costs nothing here.
+            tokens: if self.choices.is_local() { self.reviews.tokens.saturating_mul(2) } else { self.reviews.tokens },
             folders: if withheld { Some(vec![]) } else { self.choices.folders() },
             record: Some(self.home.join("record")),
             used: Arc::default(),
