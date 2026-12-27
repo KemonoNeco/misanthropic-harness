@@ -178,6 +178,8 @@ pub(crate) struct Memory {
 struct State {
     /// What the model saw of each memory last.
     seen: HashMap<(Scope, String), u64>,
+    /// The same, but only since the last summary, which leaves out what was read before it.
+    in_sight: HashMap<(Scope, String), u64>,
     /// The list as it was when the memory was last used, since a summary can't wait for the disk.
     index: String,
     /// The memories of which the list holds all, with their stamps.
@@ -556,14 +558,38 @@ impl Memory {
 
     /// The memories of a kind, for plugins.
     pub fn of_kind(&self, kind: &str) -> Vec<Remembered> {
-        let of_it = self.load().notes.into_iter().filter(|n| n.kind == kind);
-        of_it.map(|n| Remembered { file: self.place(n.scope).join(format!("{}.md", n.name)), name: n.name, about: n.about, fields: n.fields }).collect()
+        self.load().notes.into_iter().filter(|n| n.kind == kind).map(|n| self.remembered(n).0).collect()
+    }
+
+    fn remembered(&self, n: Note) -> (Remembered, String) {
+        (Remembered { file: self.path(&n), name: n.name, about: n.about, fields: n.fields }, n.text)
+    }
+
+    fn path(&self, n: &Note) -> PathBuf {
+        self.place(n.scope).join(format!("{}.md", n.name))
+    }
+
+    /// The memories, with their texts, that the conversation does not hold as they are now, for plugins. The profile is none of them.
+    pub fn out_of_sight(&self) -> Vec<(Remembered, String)> {
+        let mut notes = self.load().notes;
+        let state = self.state();
+        notes.retain(|n| !n.is_profile() && state.in_sight.get(&(n.scope, n.name.clone())) != Some(&n.stamp));
+        drop(state);
+        notes.into_iter().map(|n| self.remembered(n)).collect()
+    }
+
+    /// Gives these for the conversation, which holds them from then on.
+    pub fn bring_up(&self, files: &[PathBuf], most: usize) -> String {
+        let all = self.load();
+        let these: Vec<_> = files.iter().filter_map(|f| all.notes.iter().find(|n| self.path(n) == *f)).collect();
+        self.show(&these, most)
     }
 
     /// What the model gets to know of its memory without asking. Empty if there is nothing.
     pub fn index(&self) -> String {
         let mut state = self.state();
         let whole = state.whole.clone();
+        state.in_sight.extend(whole.iter().cloned());
         state.seen.extend(whole);
         state.index.clone()
     }
@@ -701,7 +727,9 @@ impl Memory {
                 let path = display(&self.place(n.scope).join(format!("{}.md", n.name)));
                 text += &format!("\n[It goes on. The whole file is {path}. Read the rest before you replace it.]");
             }
-            self.state().seen.insert((n.scope, n.name.clone()), n.stamp);
+            let mut state = self.state();
+            state.seen.insert((n.scope, n.name.clone()), n.stamp);
+            state.in_sight.insert((n.scope, n.name.clone()), n.stamp);
         }
         if !left.is_empty() {
             text += &format!("\n\n[Not shown, since it was too much: {}. Ask for them by name.]", cut(&left.join(", "), 2_000));
@@ -865,6 +893,7 @@ impl Memory {
             state.seen.remove(&(n.scope, name.clone()));
         }
         state.seen.insert((scope, name.clone()), stamp(file.as_bytes()));
+        state.in_sight.insert((scope, name.clone()), stamp(file.as_bytes()));
         drop(state);
         let mut said = format!("Saved {name} for {}.", scope.says());
         if !before.is_empty() {
@@ -984,7 +1013,10 @@ pub(crate) struct Carries(pub Arc<Memory>);
 
 impl Hooks for Carries {
     fn carries(&self, agent: &Who) -> Option<String> {
-        agent.name.is_none().then(|| self.0.index())
+        agent.name.is_none().then(|| {
+            self.0.state().in_sight.clear();
+            self.0.index()
+        })
     }
 }
 
