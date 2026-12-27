@@ -1,0 +1,20 @@
+programs/discord/src/remind.rs
+  s_279230931bc412::t_071c4ea6cd0a70 78-81,188-189,198,215,221,229-232,241
+  s_279230931bc412::t_7110c75dc94f94 212-214,292-293,295-299
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "a63975227e51e2599097df4f1e887a74c0e08406",
+  "prompts": {},
+  "sessions": {
+    "s_279230931bc412": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e8b861ad-a4e9-4f5f-96a0-31e8e2bd76c6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}

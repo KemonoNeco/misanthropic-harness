@@ -1,0 +1,82 @@
+programs/assistant/src/main.rs
+  s_279230931bc412::t_21fcfee3522b15 56-59,196-202
+spec/NEXT_PHASE.md
+  s_279230931bc412::t_6cc504aa991e39 5,68,724,726-727,729-735
+programs/discord/README.md
+  s_63037c30a2077a::t_578ea0a37154b6 41
+  s_279230931bc412::t_6cc504aa991e39 37-40,42-43
+programs/assistant/src/jobs.rs
+  s_279230931bc412::t_753fe238d2a051 7
+  s_279230931bc412::t_36cbd2dcdec391 1,3,5,15-70
+programs/discord/Cargo.toml
+  s_279230931bc412::t_21fcfee3522b15 20
+programs/assistant/Cargo.toml
+  s_279230931bc412::t_36cbd2dcdec391 24
+programs/discord/src/rooms.rs
+  s_279230931bc412::t_753fe238d2a051 612-614,694-753,880
+  s_279230931bc412::t_21fcfee3522b15 27,519-520
+programs/assistant/src/lib.rs
+  s_279230931bc412::t_753fe238d2a051 28,67-68,93-96,100,112-113,242-245,334-344,351-361,462-465,556,630-634
+  s_279230931bc412::t_c6166f497e6735 657-658
+  s_63037c30a2077a::t_19e5d28ac56c34 635
+plugins/heartbeat/src/round.rs
+  s_63037c30a2077a::t_527c221ac40904 49-50
+  s_279230931bc412::t_224f243242e710 1-48,51-195,197-298,300-354
+  s_279230931bc412::t_d30b5342707cbd 196,299
+programs/discord/src/rooms/tests.rs
+  s_279230931bc412::t_6cc504aa991e39 1305-1309,1311-1326,1328,1332-1334,1336-1338
+  s_279230931bc412::t_7110c75dc94f94 1339-1357
+plugins/heartbeat/Cargo.toml
+  s_279230931bc412::t_6e59e16d48f179 18
+  s_279230931bc412::t_2272943abbbb3c 1-17,19-21
+plugins/heartbeat/src/state.rs
+  s_279230931bc412::t_2272943abbbb3c 1-238
+README.md
+  s_279230931bc412::t_6cc504aa991e39 219-222,252,260
+plugins/heartbeat/src/lib.rs
+  s_279230931bc412::t_c0233ee952c104 72-75
+  s_279230931bc412::t_2272943abbbb3c 1-19,22-71,76-188
+  s_279230931bc412::t_1ef41dd2dc0aa1 20-21
+programs/discord/src/commands.rs
+  s_279230931bc412::t_753fe238d2a051 32
+programs/assistant/tests/assistant.rs
+  s_279230931bc412::t_6cc504aa991e39 1177-1212,1215-1226
+  s_279230931bc412::t_498c4f6985917b 1213-1214
+  s_279230931bc412::t_c0233ee952c104 976-986,998-999
+programs/discord/src/main.rs
+  s_279230931bc412::t_753fe238d2a051 45-46,84,102-107,140,264,272,280-283,321
+plugins/heartbeat/tests/heartbeat.rs
+  s_279230931bc412::t_224f243242e710 1-157,159,161-162,165-186,188-194,197-221,223-256
+  s_279230931bc412::t_d30b5342707cbd 158,160,222
+  s_279230931bc412::t_6e59e16d48f179 163-164,187,195-196
+programs/discord/src/bot.rs
+  s_279230931bc412::t_753fe238d2a051 327,361
+plugins/heartbeat/src/tools.rs
+  s_279230931bc412::t_2272943abbbb3c 1-242
+Cargo.lock
+  s_63037c30a2077a::t_6cb8fd56c1f808 2117,2141,2315-2327
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "3a99c366c516eb0a697679d36f796db05c47849d",
+  "prompts": {},
+  "sessions": {
+    "s_279230931bc412": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e8b861ad-a4e9-4f5f-96a0-31e8e2bd76c6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    },
+    "s_63037c30a2077a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8ee2717e-08ca-4156-a5fc-f92c8a5a8510",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}

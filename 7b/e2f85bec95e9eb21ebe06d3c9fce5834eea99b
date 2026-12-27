@@ -1,0 +1,66 @@
+plugins/growth/src/lib.rs
+  s_279230931bc412::t_2c007bd65c3bb4 274-279,303-311,325-327,346-355
+  s_279230931bc412::t_c6166f497e6735 185
+  s_279230931bc412::t_a0a542a28d933f 41,186,298
+  s_279230931bc412::t_fba54fdec8a673 16,259-261
+  s_279230931bc412::t_ae75f11c7d7c9b 258
+  s_63037c30a2077a::t_f02b1b4f4d061e 356-357
+crates/harness/src/plugin/adds.rs
+  s_279230931bc412::t_fba54fdec8a673 137,143-152
+  s_279230931bc412::t_ae75f11c7d7c9b 138-142
+plugins/growth/tests/review.rs
+  s_279230931bc412::t_dc9f6f89c24aec 28-33,617-618,625-639,641-667,669-670,672-675,944-945
+  s_279230931bc412::t_cb7270dca15a6b 1054-1060
+  s_279230931bc412::t_a0a542a28d933f 1050-1053,1061
+  s_279230931bc412::t_8814d82e9c0144 619
+  s_279230931bc412::t_1a388d60e9815d 640
+  s_63037c30a2077a::t_706891827022ff 668,671
+plugins/growth/src/review.rs
+  s_279230931bc412::t_2c007bd65c3bb4 273-274,288,344-345,352,368-369,376,378
+crates/harness/src/memory.rs
+  s_279230931bc412::t_fba54fdec8a673 181-182,561-585,592,730-732,896,1016-1019
+plugins/growth/src/voice.rs
+  s_279230931bc412::t_dc9f6f89c24aec 3,282-284,286
+  s_63037c30a2077a::t_10553db017600c 622
+  s_279230931bc412::t_c6166f497e6735 231-232,242-243,304-308,615-621,623-624,626-629
+  s_63037c30a2077a::t_706891827022ff 230,233-241,625
+  s_279230931bc412::t_2c007bd65c3bb4 131-132
+plugins/growth/src/recall.rs
+  s_279230931bc412::t_fba54fdec8a673 1-101
+plugins/growth/tests/growth.rs
+  s_279230931bc412::t_ae75f11c7d7c9b 821-840
+plugins/growth/src/prompts.rs
+  s_279230931bc412::t_071c4ea6cd0a70 112-114
+  s_279230931bc412::t_1a388d60e9815d 85-86
+  s_279230931bc412::t_dc9f6f89c24aec 58-60,62-64,71-73
+  s_279230931bc412::t_2c007bd65c3bb4 43-57,61,65-70,74-84,87-89,97,99,122-125,127-129,131-133,139-140,146,152,160,164-171,175-176,179-181
+  s_279230931bc412::t_8814d82e9c0144 90-96,147-150,156,161,177-178
+  s_279230931bc412::t_fba54fdec8a673 103-111,115,159
+plugins/growth/src/tidy.rs
+  s_279230931bc412::t_8814d82e9c0144 71
+  s_279230931bc412::t_2c007bd65c3bb4 137,148,154
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "7be2f85bec95e9eb21ebe06d3c9fce5834eea99b",
+  "prompts": {},
+  "sessions": {
+    "s_279230931bc412": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "e8b861ad-a4e9-4f5f-96a0-31e8e2bd76c6",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    },
+    "s_63037c30a2077a": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "8ee2717e-08ca-4156-a5fc-f92c8a5a8510",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
