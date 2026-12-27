@@ -76,7 +76,7 @@ pub struct Scene {
 
 pub type Shared = Arc<Mutex<Scene>>;
 
-fn lock(s: &Shared) -> MutexGuard<'_, Scene> {
+pub(crate) fn lock(s: &Shared) -> MutexGuard<'_, Scene> {
     s.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -113,9 +113,15 @@ impl Scene {
         self.acts > 0
     }
 
-    fn act(&mut self) -> Result<(), String> {
+    /// Turns to a task that comes without a message.
+    pub fn task(&mut self) {
+        self.acts = 0;
+    }
+
+    /// Counts something that is posted, if there is room for one more.
+    pub(crate) fn act(&mut self) -> Result<(), String> {
         if self.acts == ACTS {
-            return Err(format!("Only {ACTS} reactions, stickers and files are possible for each message."));
+            return Err(format!("Only {ACTS} reactions, stickers, files and polls are possible for each message."));
         }
         self.acts += 1;
         Ok(())
@@ -218,10 +224,12 @@ pub struct MediaTool {
     scene: Shared,
     channel: Arc<dyn Channel>,
     folder: Option<PathBuf>,
+    /// Files go from the folder once they are posted.
+    once: bool,
 }
 
-/// The tools for one thread. Files can only be sent from `folder`.
-pub fn tools(thread: u64, scene: &Shared, channel: &Arc<dyn Channel>, folder: Option<&Path>) -> Vec<MediaTool> {
+/// The tools for one thread. Files can only be sent from `folder`, and with `once` they are deleted there after that.
+pub fn tools(thread: u64, scene: &Shared, channel: &Arc<dyn Channel>, folder: Option<&Path>, once: bool) -> Vec<MediaTool> {
     let one = |kind, name, takes: &'static str, of: &str, what: &str, text: &str| {
         let schema = match takes {
             "" => json!({"type": "object", "properties": {}, "additionalProperties": false}),
@@ -233,7 +241,7 @@ pub fn tools(thread: u64, scene: &Shared, channel: &Arc<dyn Channel>, folder: Op
             }),
         };
         let (scene, channel, folder) = (scene.clone(), channel.clone(), folder.map(Into::into));
-        MediaTool { kind, takes, spec: Spec::new(name, text, schema), thread, scene, channel, folder }
+        MediaTool { kind, takes, spec: Spec::new(name, text, schema), thread, scene, channel, folder, once }
     };
     let mut all = vec![
         one(Kind::View, "ViewMedia", "number", "integer", "The number of the media, as the message gives it",
@@ -269,15 +277,15 @@ impl Tool for MediaTool {
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let input = &job.input()[self.takes];
         let (number, name) = (input.as_u64(), input.as_str().unwrap_or_default().to_string());
-        let (kind, thread, scene, channel, folder) =
-            (self.kind, self.thread, self.scene.clone(), self.channel.clone(), self.folder.clone());
+        let (kind, thread, scene, channel, folder, once) =
+            (self.kind, self.thread, self.scene.clone(), self.channel.clone(), self.folder.clone(), self.once);
         Box::pin(async move {
             match kind {
                 Kind::View => view(&lock(&scene), number),
                 Kind::List => Output::ok(list(&lock(&scene).extras, folder.as_deref())),
                 Kind::React => react(&scene, channel.as_ref(), &name).await.into(),
                 Kind::Sticker => sticker(&scene, channel.as_ref(), thread, &name).await.into(),
-                Kind::File => file(&scene, channel.as_ref(), thread, folder, &name).await.into(),
+                Kind::File => file(&scene, channel.as_ref(), thread, folder, once, &name).await.into(),
             }
         })
     }
@@ -335,7 +343,7 @@ async fn sticker(scene: &Shared, channel: &dyn Channel, thread: u64, name: &str)
     Ok("Posted.".into())
 }
 
-async fn file(scene: &Shared, channel: &dyn Channel, thread: u64, folder: Option<PathBuf>, name: &str) -> Result<String, String> {
+async fn file(scene: &Shared, channel: &dyn Channel, thread: u64, folder: Option<PathBuf>, once: bool, name: &str) -> Result<String, String> {
     // Looked up among those that are there, so a name can't lead anywhere else.
     let found = folder.and_then(|f| files(&f).into_iter().find(|(n, _)| n == name));
     let (name, path) = found.ok_or("There is no file of that name to send. ListMedia shows them.")?;
@@ -345,6 +353,11 @@ async fn file(scene: &Shared, channel: &dyn Channel, thread: u64, folder: Option
     lock(scene).act()?;
     let bytes = tokio::fs::read(&path).await.map_err(|e| format!("The file can't be read: {e}"))?;
     channel.file(thread, &name, bytes).await.map_err(refused)?;
+    if once {
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            eprintln!("A file that was posted could not be deleted: {e}");
+        }
+    }
     Ok("Posted.".into())
 }
 

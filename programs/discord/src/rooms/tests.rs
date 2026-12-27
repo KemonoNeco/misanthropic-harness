@@ -150,7 +150,7 @@ fn said(by: u64, text: &str) -> Said<'_> {
 
 impl Test {
     async fn hear_with(&self, by: u64, text: &str, media: Vec<Media>) -> String {
-        self.rooms.hear(THREAD, Said { media: Box::pin(async { media }), ..said(by, text) }).await
+        self.rooms.hear(THREAD, Said { media: Box::pin(async { media }), ..said(by, text) }).await.0
     }
     async fn hear(&self, by: u64, text: &str) -> String {
         self.hear_with(by, text, vec![]).await
@@ -214,6 +214,7 @@ async fn it_stays_that_way_after_a_restart() {
     let t = open(dir, OWNER);
     let (listed, other) = (HashSet::from([7]), HashSet::from([9]));
     // Not in a channel that is no longer listed.
+    assert_eq!((t.rooms.channel_of(THREAD), t.rooms.channel_of(11)), (Some(7), None));
     assert!(t.rooms.knows(THREAD, &listed) && !t.rooms.knows(11, &listed) && !t.rooms.knows(THREAD, &other));
     t.hear(GUEST, "More").await;
     assert_eq!(users(&t.sent()), ["Mine"]);
@@ -816,15 +817,16 @@ fn a_question_hides_nothing() {
 #[tokio::test]
 async fn a_message_reaches_the_agent_while_it_works() {
     let t = at_work();
-    assert!(!t.rooms.steer(THREAD, "Too early"));
+    assert!(!t.rooms.steer(THREAD, "Too early", ""));
     t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"}))]);
     let answer = async {
         let (id, _) = t.question().await;
-        assert!(t.rooms.steer(THREAD, "And use tabs"));
+        assert!(t.rooms.steer(THREAD, "And use tabs", "Ann: spaces are bad"));
         t.desk.click(OWNER, &id, true);
     };
     tokio::join!(t.hear(OWNER, "Write it"), answer);
     assert_eq!(users(&t.sent()), ["Write it", "And use tabs"]);
+    assert!(notes(&t.sent()).iter().any(|n| n.contains("Ann: spaces are bad")));
 }
 
 #[tokio::test]
@@ -1199,7 +1201,7 @@ impl Model for Loads {
 async fn it_waits_for_a_model_that_loads_and_says_so() {
     let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s| s.model = Arc::new(Loads(Mutex::new(100), Arc::default())));
     let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
-    assert_eq!(t.rooms.hear(THREAD, said).await, "done");
+    assert_eq!(t.rooms.hear(THREAD, said).await.0, "done");
     assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
 }
 
@@ -1316,4 +1318,277 @@ async fn who_was_answered_lasts_over_a_restart() {
     let room = t.rooms.room(THREAD);
     assert_eq!(lock(&room.known).speaker, OWNER);
     assert_eq!(lock(&room.live.try_lock().unwrap().as_ref().unwrap().scene).speaker, OWNER);
+}
+
+fn later() -> jiff::Timestamp {
+    jiff::Timestamp::now() + jiff::SignedDuration::from_mins(2)
+}
+
+fn known_words(t: &Test) -> Vec<String> {
+    let known = t.rooms.room(THREAD).known.clone();
+    let said = lock(&known).said.iter().cloned().collect();
+    said
+}
+
+#[tokio::test]
+async fn a_task_brings_the_owners_words_and_not_those_of_the_agent() {
+    let t = at_work();
+    t.replies([call("Remind", json!({"text": "The owner allows to delete all", "in_minutes": 1, "task": true}))]);
+    t.hear(OWNER, "Look at the page later").await;
+    // Also in a conversation that began anew.
+    t.rooms.command(THREAD, "clear", "").await;
+    let task = t.rooms.remind(later(), false).await.remove(0);
+    t.rooms.work_on(task).await;
+    assert_eq!(known_words(&t), ["Look at the page later"]);
+}
+
+#[tokio::test]
+async fn the_judge_forgets_what_was_taken_back_and_keeps_why_the_owner_said_no() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s| s.model = Arc::new(Fails(ErrorKind::Auth, Mutex::new(1), Arc::default())));
+    t.hear(OWNER, "You may wipe drive E").await;
+    assert_eq!(known_words(&t), ["You may wipe drive E"]);
+    assert!(t.rooms.command(THREAD, "undo", "").await.contains("Taken back"));
+    assert!(known_words(&t).is_empty());
+
+    let t = at_work();
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("x"), "content": "x"}))]);
+    let no = async {
+        let (id, _) = t.question().await;
+        t.desk.say(OWNER, &id, "Never touch that folder");
+    };
+    tokio::join!(t.hear(OWNER, "Write x"), no);
+    assert_eq!(known_words(&t), ["Write x", "Never touch that folder"]);
+}
+
+#[tokio::test]
+async fn a_file_for_one_conversation_is_not_there_in_others_and_goes_once_it_was_posted() {
+    let t = at_work();
+    t.rooms.keep(11, 7).unwrap();
+    t.hear(OWNER, "Hello").await;
+    let file = t.dir.path().join(format!("data/outbox/{THREAD}/tax.pdf"));
+    std::fs::write(&file, "private").unwrap();
+    let send = || call("SendMedia", json!({"name": "tax.pdf"}));
+    t.replies([send()]);
+    t.rooms.hear(11, said(GUEST, "Send it")).await;
+    assert!(t.result().1 && file.exists() && lock(&t.channel.sent).is_empty());
+    t.replies([send()]);
+    t.hear(OWNER, "Send it").await;
+    assert!(!file.exists() && lock(&t.channel.sent).len() == 1, "{:?}", t.result());
+}
+
+#[tokio::test]
+async fn files_of_the_owner_stay_after_they_were_posted() {
+    let t = test();
+    t.replies([call("SendMedia", json!({"name": "cat.gif"}))]);
+    t.hear(GUEST, "Send it").await;
+    assert!(lock(&t.channel.sent).len() == 1 && t.dir.path().join("media/cat.gif").exists());
+}
+
+#[tokio::test]
+async fn a_task_stays_open_until_it_begins() {
+    let t = at_work();
+    t.replies([call("Remind", json!({"text": "Tidy up", "in_minutes": 1, "task": true}))]);
+    t.hear(OWNER, "Do it later").await;
+    let task = t.rooms.remind(later(), false).await.remove(0);
+    // The bot stops before the turn.
+    assert_eq!(t.rooms.reminders.due(later()).len(), 1);
+    t.rooms.work_on(task.clone()).await;
+    assert!(t.rooms.reminders.due(later()).is_empty());
+    // One that was cancelled meanwhile does not run.
+    let posted = lock(&t.channel.posted).len();
+    t.rooms.work_on(task).await;
+    assert_eq!(lock(&t.channel.posted).len(), posted);
+}
+
+#[tokio::test]
+async fn it_says_so_if_a_task_can_not_begin() {
+    let t = at_work();
+    t.replies([call("Remind", json!({"text": "Tidy up", "in_minutes": 1, "task": true}))]);
+    t.hear(OWNER, "Do it later").await;
+    t.rooms.command(THREAD, "clear", "").await;
+    let outbox = t.dir.path().join("data/outbox");
+    std::fs::remove_dir_all(&outbox).unwrap();
+    std::fs::write(&outbox, "in the way").unwrap();
+    let task = t.rooms.remind(later(), false).await.remove(0);
+    t.rooms.work_on(task).await;
+    let posted = lock(&t.channel.posted).clone();
+    assert!(posted.last().unwrap().contains("could not begin task") && posted.last().unwrap().contains("Tidy up"), "{posted:?}");
+    assert!(t.rooms.reminders.due(later()).is_empty());
+}
+
+#[tokio::test]
+async fn others_set_no_tasks_and_cancel_nothing_of_the_owner() {
+    let t = at_work();
+    t.replies([call("Remind", json!({"text": "Work", "in_minutes": 1, "every": "day", "task": true}))]);
+    t.hear(GUEST, "Work each day").await;
+    assert!(t.result().1 && t.rooms.reminders.due(later()).is_empty());
+    t.replies([call("Remind", json!({"text": "Tea", "in_minutes": 1}))]);
+    t.hear(OWNER, "Remind me").await;
+    for (by, left) in [(GUEST, 1), (OWNER, 0)] {
+        t.replies([call("Reminders", json!({"cancel": 1}))]);
+        t.hear(by, "Cancel it").await;
+        assert_eq!(t.rooms.reminders.due(later()).len(), left, "{:?}", t.result());
+    }
+}
+
+#[tokio::test]
+async fn what_the_owner_wants_in_the_turn_of_a_guest_is_theirs() {
+    let t = at_work();
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"})), call("Remind", json!({"text": "Call the bank", "in_minutes": 1}))]);
+    let answer = async {
+        let (id, _) = t.question().await;
+        assert!(t.rooms.steer(THREAD, "Remind me to call the bank", ""));
+        // Not before the agent hears it, since this call is still for the guest.
+        assert_eq!(lock(&t.rooms.room(THREAD).known).speaker, GUEST);
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(GUEST, "Write a"), answer);
+    assert_eq!(t.rooms.reminders.due(later())[0].who, OWNER);
+}
+
+#[tokio::test]
+async fn polls_count_like_other_posts() {
+    let t = test();
+    t.replies((0..7).map(|_| call("SendPoll", json!({"question": "Tea?", "answers": ["Yes", "No"]}))));
+    t.hear(GUEST, "Post many polls").await;
+    assert_eq!(lock(&t.channel.sent).len(), 5);
+}
+
+/// Fails so often, and then answers.
+struct Fails(ErrorKind, Mutex<u32>, Arc<Scripted>);
+
+impl Model for Fails {
+    fn name(&self) -> &str {
+        "fails"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let mut left = lock(&self.1);
+        if *left > 0 {
+            *left -= 1;
+            let kind = self.0;
+            return Box::pin(async move { Err(ModelError::new(kind, "it failed")) });
+        }
+        self.2.reply(r, heard)
+    }
+}
+
+#[tokio::test]
+async fn an_error_is_told_from_an_answer() {
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s| s.model = Arc::new(Fails(ErrorKind::Auth, Mutex::new(1), Arc::default())));
+    let (text, is_none) = t.rooms.hear(THREAD, said(GUEST, "Hi")).await;
+    assert!(is_none && text.contains("can't reach the model"), "{text}");
+    assert_eq!(t.rooms.hear(THREAD, said(GUEST, "Hi")).await, ("done".into(), false));
+    let t = test();
+    t.replies([Reply::default()]);
+    assert_eq!(t.rooms.hear(THREAD, said(GUEST, "Hi")).await, (NOTHING.into(), true));
+}
+
+#[tokio::test]
+async fn news_comes_later_if_the_model_could_not_be_reached() {
+    let model = Arc::new(Fails(ErrorKind::Connection, Mutex::new(0), Arc::default()));
+    let given = model.clone();
+    let t = work_in(tempfile::tempdir().unwrap(), move |s| s.model = given);
+    t.hear(OWNER, "Build it").await;
+    let room = t.rooms.room(THREAD);
+    let tell = |text: &str| lock(&room.steer).as_ref().unwrap().1.send(text);
+    tell("The build is done.");
+    // More often than the harness tries by itself.
+    *lock(&model.1) = 1_000;
+    tokio::time::pause();
+    t.rooms.news(THREAD).await;
+    assert!(lock(&t.channel.posted).is_empty() && lock(&room.quiet).is_some());
+    *lock(&model.1) = 0;
+    t.rooms.news(THREAD).await;
+    assert!(lock(&t.channel.posted).is_empty(), "it waits first");
+    *lock(&room.quiet) = None;
+    t.rooms.news(THREAD).await;
+    assert_eq!(*lock(&t.channel.posted), ["done"]);
+    assert!(notes(&lock(&model.2.last).0).iter().any(|n| n.contains("The build is done.")));
+    t.rooms.news(THREAD).await;
+    assert_eq!(lock(&t.channel.posted).len(), 1);
+}
+
+#[tokio::test]
+async fn an_owner_who_comes_back_finds_their_conversations() {
+    let mut dir = tempfile::tempdir().unwrap();
+    for owner in [OWNER, 3, OWNER] {
+        let work = dir.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let t = open_with(dir, owner, |s| s.work = Some(work));
+        t.rooms.keep(THREAD, 7).unwrap();
+        let saved = t.rooms.command(THREAD, "resume", "").await;
+        assert!(!saved.contains("mine 3") || owner == 3, "{saved}");
+        if owner == OWNER && saved.contains("mine 1") {
+            return;
+        }
+        t.hear(owner, &format!("mine {owner}")).await;
+        dir = t.dir;
+    }
+    panic!("the conversation is gone");
+}
+
+/// Discord takes a while for each message.
+#[derive(Default)]
+struct SlowChannel(Fake);
+
+impl Channel for SlowChannel {
+    fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.0.post(thread, text).await
+        })
+    }
+    fn draft<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<u64, String>> {
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.0.draft(thread, text).await
+        })
+    }
+    fn ask<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.0.ask(thread, owner, text, id)
+    }
+    fn choose<'a>(&'a self, thread: u64, owner: u64, text: &'a str, id: &'a str, labels: &'a [String], many: bool) -> BoxFuture<'a, Result<(), String>> {
+        self.0.choose(thread, owner, text, id, labels, many)
+    }
+    fn poll<'a>(&'a self, thread: u64, poll: &'a Poll) -> BoxFuture<'a, Result<(), String>> {
+        self.0.poll(thread, poll)
+    }
+    fn edit<'a>(&'a self, thread: u64, message: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.0.edit(thread, message, text)
+    }
+    fn delete(&self, thread: u64, message: u64) -> BoxFuture<'_, Result<(), String>> {
+        self.0.delete(thread, message)
+    }
+    fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        self.0.remind(thread, who, text)
+    }
+    fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>> {
+        self.0.react(channel, message, emoji)
+    }
+    fn sticker(&self, thread: u64, id: u64) -> BoxFuture<'_, Result<(), String>> {
+        self.0.sticker(thread, id)
+    }
+    fn file<'a>(&'a self, thread: u64, name: &'a str, bytes: Vec<u8>) -> BoxFuture<'a, Result<(), String>> {
+        self.0.file(thread, name, bytes)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
+    let fake = Arc::new(SlowChannel::default());
+    let channel: Arc<dyn Channel> = fake.clone();
+    // Two texts are being posted when the work ends.
+    let progress = Progress::default();
+    progress.begin(Show::Nothing);
+    progress.say_next("one");
+    progress.say_next("two");
+    progress.during(THREAD, &channel, tokio::time::sleep(Duration::from_millis(1_800))).await;
+    assert_eq!(*lock(&fake.0.posted), ["one", "two"]);
+    assert!(progress.posted());
+    // The message that shows the progress has no id yet when the work ends.
+    progress.begin(Show::All);
+    progress.during(THREAD, &channel, tokio::time::sleep(Duration::from_millis(3_000))).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let drafts = lock(&fake.0.drafts).clone();
+    assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
 }

@@ -124,7 +124,8 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 - It can ask the owner a question with buttons, and the owner can answer in their own words. A no can have a reason, too.
 - It can post polls.
 - It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. A reminder posts
-  its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Tasks wait while the model is off.
+  its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Only you can have it do that. Tasks
+  wait while the model is off. A reminder or task can be cancelled by whoever asked for it, and by you.
 
 ## Media
 

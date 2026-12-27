@@ -46,11 +46,15 @@ struct Now {
 }
 
 #[derive(Clone, Default)]
-pub struct Progress(Arc<Mutex<Now>>);
+pub struct Progress {
+    now: Arc<Mutex<Now>>,
+    /// Held while texts are on their way, so that they come in order.
+    posting: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl Progress {
     fn now(&self) -> MutexGuard<'_, Now> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub fn begin(&self, show: Show) {
@@ -75,15 +79,26 @@ impl Progress {
         self.now().posted
     }
 
-    /// Posts what was said next to calls.
+    /// Posts what was said next to calls, after what is on its way already.
     async fn post(&self, thread: u64, channel: &Arc<dyn Channel>) {
-        let said = std::mem::take(&mut self.now().said);
-        for text in said {
-            match channel.post(thread, &text).await {
-                Ok(()) => self.now().posted = true,
-                Err(e) => eprintln!("Could not post in {thread}: {e}"),
+        let (progress, channel) = (self.clone(), channel.clone());
+        // A task of its own, since the work can end while Discord still takes a text.
+        let post = tokio::spawn(async move {
+            let _one = progress.posting.lock().await;
+            let said = std::mem::take(&mut progress.now().said);
+            for text in said {
+                match channel.post(thread, &text).await {
+                    Ok(()) => progress.now().posted = true,
+                    Err(e) => eprintln!("Could not post in {thread}: {e}"),
+                }
             }
-        }
+        });
+        let _ = post.await;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn say_next(&self, text: &str) {
+        self.now().said.push(text.into());
     }
 
     pub fn heard(&self, text: &str) {
@@ -140,8 +155,10 @@ impl Progress {
                 tokio::time::sleep(EACH).await;
             }
             let mut last = self.shown();
-            let Ok(id) = channel.draft(thread, &last).await else { return };
-            let gone = Gone(channel.clone(), thread, id);
+            // A task of its own: if the work ends before the message has its id, it is taken away as soon as it has.
+            let (to, first) = (channel.clone(), last.clone());
+            let draft = tokio::spawn(async move { to.draft(thread, &first).await.ok().map(|id| Gone(to, thread, id)) });
+            let Ok(Some(gone)) = draft.await else { return };
             loop {
                 tokio::time::sleep(EACH).await;
                 let new = self.shown();

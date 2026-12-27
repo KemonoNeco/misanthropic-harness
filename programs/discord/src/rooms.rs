@@ -13,7 +13,7 @@ use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
 use misan_harness::review::ModelReviewer;
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Then, Told};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::steer::{Steer, When};
@@ -255,6 +255,13 @@ impl Known {
         self.said.push_back(text.into());
         self.said.drain(..self.said.len().saturating_sub(KNOWN));
     }
+
+    /// The owner took their last message with this text back.
+    fn take_back(&mut self, text: &str) {
+        if let Some(at) = self.said.iter().rposition(|t| t == text) {
+            self.said.remove(at);
+        }
+    }
 }
 
 type Knows = Arc<Mutex<Known>>;
@@ -270,6 +277,22 @@ fn reads_messages(tool: &str) -> bool {
 
 /// Keeps the calls for the judge.
 struct Calls(Knows);
+
+/// A user's message is always by the owner. From when the agent hears it, they are the one who is answered, also in the middle of a turn for
+/// someone else.
+struct Hears {
+    owner: u64,
+    scene: media::Shared,
+    known: Knows,
+}
+
+impl Hooks for Hears {
+    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        lock(&self.scene).speaker = self.owner;
+        lock(&self.known).speaker = self.owner;
+        Box::pin(async { Then::GoOn })
+    }
+}
 
 impl Hooks for Calls {
     fn after_call<'a>(&'a self, c: &'a Called<'a>) -> BoxFuture<'a, Then> {
@@ -348,7 +371,7 @@ impl Approver for Judged {
                 Some(case) => self.auto.verdict(if plainly_dangerous(q) { &self.auto.allowed } else { &self.auto.judge }, case).await,
                 None => None,
             };
-            match verdict {
+            let answer = match verdict {
                 Some(Verdict::Allow) => {
                     eprintln!("Auto mode said yes to {} with {:?}.", q.tool, q.effects);
                     Answer::Yes
@@ -358,7 +381,12 @@ impl Approver for Judged {
                     self.owner.ask(&Question { says: Some(says.trim_start().into()), ..q.clone() }).await
                 }
                 _ => self.owner.ask(q).await,
+            };
+            // So that the next calls are judged by it, too.
+            if let Answer::NoBecause(why) = &answer {
+                lock(&self.auto.known).say(why);
             }
+            answer
         })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
@@ -376,6 +404,7 @@ struct Door {
     scene: media::Shared,
     progress: Progress,
     work: bool,
+    owner: u64,
     known: Knows,
 }
 
@@ -393,6 +422,7 @@ impl Plugin for Door {
         lock(&self.servers).drain(..).for_each(|t| to.main_tool(t));
         to.hooks(self.progress.clone());
         to.hooks(Calls(self.known.clone()));
+        to.hooks(Hears { owner: self.owner, scene: self.scene.clone(), known: self.known.clone() });
         if self.work {
             // The questions to the owner decide, as in the terminal.
             return Ok(());
@@ -479,12 +509,14 @@ struct Live {
     scene: media::Shared,
     progress: Progress,
     beside: Option<Arc<dyn Beside>>,
+    /// The model could not be reached when there was news. This is how many messages there were, so that it is told again if nothing came since.
+    owed: Option<usize>,
 }
 
 struct Room {
     live: tokio::sync::Mutex<Option<Live>>,
-    /// Reaches the agent while it works.
-    steer: Mutex<Option<Steer>>,
+    /// Reach the agent while it works: for the owner's words, and for all else.
+    steer: Mutex<Option<(Steer, Notices)>>,
     used: Mutex<Instant>,
     /// News is not told before this.
     quiet: Mutex<Option<Instant>>,
@@ -520,6 +552,8 @@ pub struct Rooms {
     auto: Arc<AtomicBool>,
     work: Option<PathBuf>,
     reminders: Arc<Reminders>,
+    /// Tasks that are due and wait for their turn.
+    waiting: Mutex<HashSet<u64>>,
     project: PathBuf,
     book: Mutex<Book>,
     rooms: Mutex<HashMap<u64, Arc<Room>>>,
@@ -589,7 +623,8 @@ impl Rooms {
         };
         let (folder, system) = (project.to_string_lossy().into_owned(), format!("{}\n\n{WORK}", system(SYSTEM, setup.owner, &setup.about)));
         let at_work = work.as_ref().map(|w| w.to_string_lossy().into_owned()).unwrap_or_default();
-        if book.owner != 0 && book.owner != setup.owner {
+        // With a folder for work, each owner has a store of their own.
+        if book.owner != 0 && book.owner != setup.owner && assistant.is_none() {
             // Nor can the new owner go on with one of them later.
             for old in store.list(&Which { ..Which::default() })? {
                 store.archive(&old.id, true)?;
@@ -606,12 +641,17 @@ impl Rooms {
             book.threads.values_mut().filter(|t| t.work).for_each(|t| t.session = None);
             book.work = at_work;
         }
-        Ok(Rooms { auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Rooms { auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, desk, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
     pub fn knows(&self, thread: u64, channels: &HashSet<u64>) -> bool {
         lock(&self.book).threads.get(&thread).is_some_and(|t| t.channel != 0 && (channels.is_empty() || channels.contains(&t.channel)))
+    }
+
+    /// The channel that this thread was begun in, if it is one of the bot's.
+    pub fn channel_of(&self, thread: u64) -> Option<u64> {
+        lock(&self.book).threads.get(&thread).map(|t| t.channel).filter(|c| *c != 0)
     }
 
     /// Keeps a new thread of this channel. It has all tools, if there is a folder to work in.
@@ -700,8 +740,8 @@ impl Rooms {
         text.replace("/undo-learned", "`!undo-learned`").replace("/learned", "`!learned`")
     }
 
-    /// Hands a message by the owner to the agent while it works there. Not if it is idle.
-    pub fn steer(&self, thread: u64, text: &str) -> bool {
+    /// Hands a message by the owner to the agent while it works there, with what others said before it. Not if it is idle.
+    pub fn steer(&self, thread: u64, text: &str, earlier: &str) -> bool {
         let room = lock(&self.rooms).get(&thread).cloned().filter(|_| self.is_work(thread));
         let room = room.filter(|r| r.live.try_lock().is_err());
         let steer = room.as_ref().and_then(|r| lock(&r.steer).clone());
@@ -709,37 +749,46 @@ impl Rooms {
         if let (Some(r), Some(_)) = (&room, &steer) {
             lock(&r.known).say(text);
         }
-        let Some(steer) = steer else { return false };
+        let Some((steer, others)) = steer else { return false };
+        tell_earlier(&others, earlier);
         steer.say(When::Now, text);
         true
     }
 
-    /// Lets agents at work go on that have news, such as that a background task ended, and posts what they say.
-    pub async fn news(&self) {
-        let all: Vec<_> = lock(&self.rooms).iter().map(|(at, r)| (*at, r.clone())).collect();
-        let each = all.into_iter().filter(|(at, _)| self.is_work(*at)).map(|(thread, room)| async move {
-            if lock(&room.quiet).is_some_and(|until| Instant::now() < until) {
-                return;
-            }
-            let Ok(mut live) = room.live.try_lock() else { return };
-            let Some(Live { agent, scene, progress, beside, .. }) = live.as_mut() else { return };
-            if agent.notice().now_or_never().is_none() {
-                return;
-            }
-            let before = agent.messages().len();
-            progress.begin(Show::Steps);
-            let mut heard = |t: &str| progress.heard(t);
-            let ended = progress.during(thread, self.desk.channel(), agent.go_on(&mut heard)).await;
-            *lock(&room.used) = Instant::now();
-            // Else it would try again and again, and say so each time.
-            *lock(&room.quiet) = ended.is_err().then(|| Instant::now() + LATER);
-            if ended.is_ok() {
-                if let Err(e) = self.desk.channel().post(thread, &answer(thread, agent, before, scene, progress, beside.as_ref(), ended)).await {
-                    eprintln!("Could not post in {thread}: {e}");
-                }
-            }
-        });
-        futures::future::join_all(each).await;
+    /// The threads with an agent at work that is open, and may have [`Rooms::news`].
+    pub fn at_work(&self) -> Vec<u64> {
+        let all: Vec<u64> = lock(&self.rooms).keys().copied().collect();
+        all.into_iter().filter(|at| self.is_work(*at)).collect()
+    }
+
+    /// Lets the agent of a thread go on if it has news, such as that a background task ended, and posts what it says. That can take long, since
+    /// it may ask the owner.
+    pub async fn news(&self, thread: u64) {
+        let Some(room) = lock(&self.rooms).get(&thread).cloned() else { return };
+        if lock(&room.quiet).is_some_and(|until| Instant::now() < until) {
+            return;
+        }
+        let Ok(mut live) = room.live.try_lock() else { return };
+        let Some(Live { agent, scene, progress, beside, owed, .. }) = live.as_mut() else { return };
+        let is_owed = owed.take().is_some_and(|n| n == agent.messages().len());
+        if !is_owed && agent.notice().now_or_never().is_none() {
+            return;
+        }
+        let before = agent.messages().len();
+        progress.begin(Show::Steps);
+        let mut heard = |t: &str| progress.heard(t);
+        let ended = progress.during(thread, self.desk.channel(), agent.go_on(&mut heard)).await;
+        *lock(&room.used) = Instant::now();
+        *lock(&room.quiet) = ended.is_err().then(|| Instant::now() + LATER);
+        if let Some(e) = ended.as_ref().err().filter(|e| e.may_pass()) {
+            eprintln!("Thread {thread}: there is news, but no model to tell. It is tried again later: {e}");
+            *owed = Some(agent.messages().len());
+            return;
+        }
+        let text = answer(thread, agent, before, scene, progress, beside.as_ref(), ended);
+        if let Err(e) = self.desk.channel().post(thread, &text).await {
+            eprintln!("Could not post in {thread}: {e}");
+        }
     }
 
     fn change(&self, thread: u64, change: impl FnOnce(&mut Thread)) -> io::Result<()> {
@@ -758,7 +807,7 @@ impl Rooms {
     pub fn stop(&self, by: u64, thread: u64) -> bool {
         let room = lock(&self.rooms).get(&thread).cloned();
         let steer = room.filter(|r| by == self.setup.owner && r.live.try_lock().is_err()).and_then(|r| lock(&r.steer).clone());
-        steer.map(|s| s.stop()).is_some()
+        steer.map(|(s, _)| s.stop()).is_some()
     }
 
     /// Stops the work in all threads.
@@ -787,6 +836,11 @@ impl Rooms {
         Arc::new(Shared { model, free: self.free.clone() })
     }
 
+    /// The same model, with which reviews see that someone waits. In threads for work, what goes along with the conversation does that.
+    fn watched(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        self.assistant.iter().filter_map(|a| a.upkeep()).fold(model, |m, u| u.watches(m))
+    }
+
     /// The whole harness, as the window in the terminal has it, for the owner.
     fn work_config(&self, thread: u64, known: Knows, all: &Assistant, resume: Option<&str>) -> Result<(Config, Arc<dyn Beside>), String> {
         let one = lock(&self.making);
@@ -807,7 +861,7 @@ impl Rooms {
         c.approver = Arc::new(Judged { auto: auto.clone(), owner, project: c.settings.project().into() });
         c.reviewer = Some(auto);
         c.options.system = system(WORK, self.setup.owner, &self.setup.about);
-        c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia.", misan_harness::settings::display(&self.outbox()));
+        c.options.system += &format!("\n\nTo send the owner a file, copy it to {} and post it with SendMedia, which deletes that copy.", misan_harness::settings::display(&self.outbox(thread)));
         if self.setup.servers.is_some() {
             c.options.system += "\n\nThe Discord tools, such as DiscordRead and DiscordMember, look after the servers that your owner is in: members, messages, channels and \
                 roles. They work only while you answer your owner. Look up ids with DiscordRead instead of asking for them.";
@@ -821,9 +875,9 @@ impl Rooms {
         Ok((c, beside))
     }
 
-    /// Files that can be posted in threads for work, and in no others.
-    fn outbox(&self) -> PathBuf {
-        self.setup.data.join("outbox")
+    /// Files that can be posted in this thread for work, and in no other.
+    fn outbox(&self, thread: u64) -> PathBuf {
+        self.setup.data.join("outbox").join(thread.to_string())
     }
 
     fn config(&self, thread: u64, known: Knows, progress: &Progress, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
@@ -874,24 +928,28 @@ impl Rooms {
         c.options.system = system(SYSTEM, self.setup.owner, &self.setup.about);
         c.options.max_steps = STEPS;
         c.store = Some(self.store.clone());
-        if let Some(a) = &self.assistant {
+        if self.assistant.is_some() {
             // It learns from this conversation, too. None of what it knows is in here, since others hear it.
             (c.agents, c.agent) = (Some(self.setup.data.join(format!("assistant-{}", self.setup.owner)).join("agents")), Some(AGENT.into()));
-            c.model = a.upkeep().iter().fold(c.model, |m, u| u.watches(m));
+            c.model = self.watched(c.model);
         }
         Ok(c)
     }
 
     async fn start(&self, thread: u64, known: Knows) -> Result<Live, String> {
         let scene: media::Shared = Arc::new(Mutex::new(Scene::default()));
-        let (work, outbox) = (self.is_work(thread), self.outbox());
+        let (work, outbox) = (self.is_work(thread), self.outbox(thread));
         if work {
             std::fs::create_dir_all(&outbox).map_err(|e| e.to_string())?;
         }
         let folder = if work { Some(outbox.as_path()) } else { self.setup.media.as_deref() };
-        let tools = media::tools(thread, &scene, self.desk.channel(), folder);
-        let of = scene.clone();
-        let reminds = remind::tools(thread, work, Arc::new(move || lock(&of).speaker), &self.reminders);
+        let tools = media::tools(thread, &scene, self.desk.channel(), folder, work);
+        let (of, said, owner) = (scene.clone(), known.clone(), self.setup.owner);
+        let who = move || {
+            let by = lock(&of).speaker;
+            (by, lock(&said).said.back().filter(|_| by == owner).cloned())
+        };
+        let reminds = remind::tools(thread, work, owner, Arc::new(who), &self.reminders);
         let progress = Progress::default();
         let servers = self.setup.servers.as_ref().filter(|_| work).map(|api| {
             let (owner, by, at) = (self.setup.owner, scene.clone(), scene.clone());
@@ -903,7 +961,7 @@ impl Rooms {
                 here: Arc::new(move || Some(lock(&at).message).filter(|m| m.0 != 0).unwrap_or((thread, 0))),
             })
         });
-        let door = Door { known: known.clone(), poll: Mutex::new(Some(PollTool::new(thread, self.desk.channel()))), work, others: OnceLock::new(), tools: Mutex::new(tools), servers: Mutex::new(servers.unwrap_or_default()), reminds: Mutex::new(reminds.into()), scene: scene.clone(), progress: progress.clone() };
+        let door = Door { known: known.clone(), poll: Mutex::new(Some(PollTool::new(thread, &scene, self.desk.channel()))), work, owner, others: OnceLock::new(), tools: Mutex::new(tools), servers: Mutex::new(servers.unwrap_or_default()), reminds: Mutex::new(reminds.into()), scene: scene.clone(), progress: progress.clone() };
         let door = Arc::new(door);
         let mut resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
         // One is only in the store once its first message is saved, which can fail after its id was kept here.
@@ -918,17 +976,18 @@ impl Rooms {
             self.change(thread, |t| t.session = Some(agent.address().session().into())).map_err(|e| e.to_string())?;
         }
         let others = door.others.get().cloned().ok_or("The session has no way in for others.")?;
-        Ok(Live { agent, others, scene, progress, beside })
+        Ok(Live { agent, others, scene, progress, beside, owed: None })
     }
 
-    /// Takes a message in a thread, and gives the answer to post there. It is empty if a reaction or the like was enough.
-    pub async fn hear(&self, thread: u64, said: Said<'_>) -> String {
+    /// Takes a message in a thread, and gives the answer to post there. It is empty if a reaction or the like was enough. Also
+    /// says whether that is no answer, but only tells that there is none, such as while the model can't be reached.
+    pub async fn hear(&self, thread: u64, said: Said<'_>) -> (String, bool) {
         let room = self.room(thread);
         // One after the other, in the order in which they came.
         let mut live = room.live.lock().await;
-        let Live { agent, others, scene, progress, beside } = match self.opened(thread, &room, &mut live).await {
+        let Live { agent, others, scene, progress, beside, .. } = match self.opened(thread, &room, &mut live).await {
             Ok(live) => live,
-            Err(e) => return e,
+            Err(e) => return (e, true),
         };
         let media = said.media.await;
         self.speaks(thread, said.by);
@@ -938,9 +997,7 @@ impl Rooms {
             lock(&room.known).speaker = said.by;
             scene.turn(said.message, said.extras, media)
         };
-        if !said.earlier.is_empty() {
-            others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about. Your owner's lines begin with [the owner], and nobody else's do."), &said.earlier);
-        }
+        tell_earlier(others, &said.earlier);
         progress.begin(said.show);
         self.desk.turn(thread);
         let before = agent.messages().len();
@@ -966,7 +1023,10 @@ impl Rooms {
             progress.during(thread, self.desk.channel(), agent.go_on(&mut heard)).await
         };
         *lock(&room.used) = Instant::now();
-        answer(thread, agent, before, scene, progress, beside.as_ref(), ended)
+        let failed = ended.is_err();
+        let text = answer(thread, agent, before, scene, progress, beside.as_ref(), ended);
+        let is_none = failed || text.starts_with(NOTHING);
+        (text, is_none)
     }
 
     /// Keeps who is being answered in a thread for work.
@@ -995,7 +1055,7 @@ impl Rooms {
                 known.said.clear();
                 talk.parts().iter().for_each(|p| if let What::User(t) = &p.what { known.say(t) });
             }
-            *lock(&room.steer) = Some(new.agent.steer());
+            *lock(&room.steer) = Some((new.agent.steer(), new.others.clone()));
             *live = Some(new);
         }
         live.as_mut().ok_or_else(String::new)
@@ -1059,7 +1119,7 @@ impl Rooms {
                 }
                 if let Some(live) = live.as_mut() {
                     let model = self.model(thread);
-                    live.agent.set_model(if let Some(b) = &live.beside { b.model(model) } else { model });
+                    live.agent.set_model(if let Some(b) = &live.beside { b.model(model) } else { self.watched(model) });
                 }
                 return format!("From here on, the model thinks: {level}.");
             }
@@ -1077,7 +1137,10 @@ impl Rooms {
                 Compacting::Stopped => "Stopped. The conversation stays as it was.".into(),
             },
             "undo" => match agent.take_back() {
-                Some(text) => format!("Taken back: {}", line(&text, 200)),
+                Some(text) => {
+                    lock(&room.known).take_back(&text);
+                    format!("Taken back: {}", line(&text, 200))
+                }
                 None => "There is nothing to take back: the last message has an answer.".into(),
             },
             "continue" => {
@@ -1099,20 +1162,21 @@ impl Rooms {
         let mut tasks = vec![];
         for r in self.reminders.due(now) {
             if r.task {
-                if off {
-                    continue;
+                // It stays open until its turn begins, so that it is not lost if the bot stops before.
+                if !off && lock(&self.waiting).insert(r.id) {
+                    tasks.push(r);
                 }
-            } else if let Err(e) = self.desk.channel().remind(r.thread, r.who, &r.text).await {
+                continue;
+            }
+            if let Err(e) = self.desk.channel().remind(r.thread, r.who, &r.text).await {
                 eprintln!("Reminder {} could not be posted: {e}", r.id);
                 // It is tried again for a day, such as while there is no network.
                 if now.duration_since(r.at).as_hours() < 24 {
                     continue;
                 }
             }
-            match self.reminders.done(r.id, now) {
-                Ok(()) if r.task => tasks.push(r),
-                Ok(()) => {}
-                Err(e) => eprintln!("The reminders could not be saved: {e}"),
+            if let Err(e) = self.reminders.done(r.id, now) {
+                eprintln!("The reminders could not be saved: {e}");
             }
         }
         tasks
@@ -1123,14 +1187,42 @@ impl Rooms {
         let thread = task.thread;
         let room = self.room(thread);
         let mut live = room.live.lock().await;
-        let Ok(Live { agent, others, scene, progress, beside }) = self.opened(thread, &room, &mut live).await else { return };
+        let now = jiff::Timestamp::now().max(task.at);
+        // It can have been cancelled while others were before it.
+        if !self.reminders.due(now).iter().any(|r| r.id == task.id) {
+            lock(&self.waiting).remove(&task.id);
+            return;
+        }
+        let opened = self.opened(thread, &room, &mut live).await;
+        if let Err(e) = self.reminders.done(task.id, now) {
+            eprintln!("The reminders could not be saved: {e}");
+        }
+        lock(&self.waiting).remove(&task.id);
+        let Live { agent, others, scene, progress, beside, .. } = match opened {
+            Ok(live) => live,
+            Err(why) => {
+                let text = format!("I could not begin task {}: {}\n{why}", task.id, line(&task.text, 200));
+                if let Err(e) = self.desk.channel().post(thread, &text).await {
+                    eprintln!("Could not post in {thread}: {e}");
+                }
+                return;
+            }
+        };
         let by = if task.who == self.setup.owner { "your owner".into() } else { format!("the person with the Discord user id {}, who is not the owner", task.who) };
         others.send(format!("Now is the time for task {} that you set yourself with Remind, when {by} asked. Do it, and tell them how it went:\n{}", task.id, task.text));
         self.speaks(thread, task.who);
-        lock(scene).speaker = task.who;
-        lock(&room.known).speaker = task.who;
-        if task.who == self.setup.owner {
-            lock(&room.known).say(&task.text);
+        {
+            let mut scene = lock(scene);
+            scene.speaker = task.who;
+            scene.task();
+        }
+        {
+            let mut known = lock(&room.known);
+            known.speaker = task.who;
+            // The owner's own words, and not the text of the agent. What they said since then counts more, so they come first.
+            if let Some(asked) = task.asked.filter(|a| task.who == self.setup.owner && !known.said.contains(a)) {
+                known.said.push_front(asked);
+            }
         }
         let before = agent.messages().len();
         progress.begin(Show::Steps);
@@ -1207,6 +1299,15 @@ impl Rooms {
     }
 }
 
+/// Tells what was said in a channel before a message, if anything was.
+fn tell_earlier(others: &Notices, earlier: &str) {
+    if !earlier.is_empty() {
+        others.send_by_others(&format!("{EARLIER}, the oldest first. It is only there so that you know what it is about. Your owner's lines begin with [the owner], and nobody else's do."), earlier);
+    }
+}
+
+const NOTHING: &str = "I have nothing to say to that.";
+
 /// What to post after a turn.
 fn answer(
     thread: u64, agent: &Agent, before: usize, scene: &media::Shared, progress: &Progress, beside: Option<&Arc<dyn Beside>>,
@@ -1232,7 +1333,7 @@ fn said_after(thread: u64, agent: &Agent, before: usize, scene: &media::Shared, 
             let new = agent.messages().get(before..).unwrap_or_default();
             let texts = new.iter().filter_map(|m| if let Message::Assistant(r) = m { Some(r.text.trim()) } else { None });
             match texts.filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n") {
-                none if none.is_empty() && !lock(scene).acted() => "I have nothing to say to that.".into(),
+                none if none.is_empty() && !lock(scene).acted() => NOTHING.into(),
                 said => said,
             }
         }
