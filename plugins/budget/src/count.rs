@@ -71,7 +71,8 @@ impl fmt::Display for Month {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}: {} of {}", self.month, self.spent(), self.limit)?;
         for (name, u) in &self.models {
-            let (cached, new) = (u.usage.cached.min(u.usage.input), u.usage.input.saturating_sub(u.usage.cached));
+            let cached = u.usage.cached.unwrap_or(0).min(u.usage.input);
+            let new = u.usage.input - cached;
             write!(f, "\n- {name} ({}): {} for {} requests", u.at, u.cost, u.requests)?;
             write!(f, ", {new} tokens in, {cached} from the cache, {} out", u.usage.output)?;
             if u.unknown > 0 {
@@ -240,7 +241,8 @@ impl Budget {
 fn add(used: &mut Used, usage: Usage, cost: Money) {
     used.requests += 1;
     used.usage.input = used.usage.input.saturating_add(usage.input);
-    used.usage.cached = used.usage.cached.saturating_add(usage.cached);
+    // What is known to come from the cache. The rest was charged as new.
+    used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(usage.cached.unwrap_or(0)));
     used.usage.output = used.usage.output.saturating_add(usage.output);
     used.cost = used.cost.plus(cost);
 }

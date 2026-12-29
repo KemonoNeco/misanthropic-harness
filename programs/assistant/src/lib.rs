@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::model::http::{Api, Http};
+use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
 use misan_harness::session::Config;
@@ -68,6 +68,9 @@ pub struct Choices {
     pub handover: Option<PathBuf>,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
     pub quiet: Option<(u8, u8)>,
+    /// What the service says that its models can hold. It is asked again at each start.
+    #[serde(skip)]
+    pub sizes: Sizes,
 }
 
 /// What can be switched off.
@@ -190,10 +193,18 @@ impl Choices {
         if let Some(key) = key {
             model = model.key(key);
         }
-        if let Some(tokens) = self.window {
+        if let Some(tokens) = self.window.or_else(|| self.sizes.of(name)) {
             model = model.window(tokens);
         }
         Ok(Arc::new(model))
+    }
+
+    /// Asks the service how much the model can hold, unless the user said so.
+    pub async fn find_size(&self, key: Option<&str>) {
+        if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
+            let service = Http::new(Api::ChatCompletions, url, name);
+            self.sizes.find(&if let Some(key) = key { service.key(key) } else { service }).await;
+        }
     }
 }
 

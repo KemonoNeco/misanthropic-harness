@@ -8,7 +8,7 @@ use misan_discord::front::{Discord, Rooms};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
 use misan_discord::switch::Switch;
-use misan_harness::model::http::{Api, Http};
+use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_discord_server::Rest;
@@ -30,7 +30,7 @@ misan-discord --owner ID --model NAME [options]
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
   --api KIND        responses or chat, whichever the service has (default: responses)
   --key-env NAME    the environment variable that holds the key for the service
-  --window TOKENS   how much the model can hold
+  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
   --claude          Claude through its own API, if built with the feature `claude`
 
   --project DIR     a folder that the agent can read. Everyone in the channel can have it read out
@@ -76,6 +76,8 @@ struct Args {
     api: Option<String>,
     key_env: Option<String>,
     window: Option<u64>,
+    /// What the service says that its model can hold.
+    sizes: Sizes,
     claude: bool,
     project: Option<PathBuf>,
     only_mentions: bool,
@@ -186,6 +188,14 @@ impl Args {
         if self.claude {
             return claude(name, self.window, effort);
         }
+        let mut model = self.service(name, key)?;
+        if let Some(level) = effort {
+            model = model.effort(level);
+        }
+        Ok(Arc::new(model))
+    }
+
+    fn service(&self, name: &str, key: Option<&str>) -> Result<Http, Failed> {
         let api = match self.api.as_deref() {
             None | Some("responses") => Api::Responses,
             Some("chat") => Api::ChatCompletions,
@@ -195,13 +205,10 @@ impl Args {
         if let Some(key) = key {
             model = model.key(key);
         }
-        if let Some(tokens) = self.window {
+        if let Some(tokens) = self.window.or_else(|| self.sizes.of(name)) {
             model = model.window(tokens);
         }
-        if let Some(level) = effort {
-            model = model.effort(level);
-        }
-        Ok(Arc::new(model))
+        Ok(model)
     }
 }
 
@@ -261,6 +268,10 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let owner = args.owner.unwrap_or_default();
     let port = args.port();
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
+    // Not if another model can take its place at the same service, since the size would then be that of the first.
+    if let (Some(name), None, false, None) = (&args.model, args.window, args.claude, &args.picked) {
+        args.sizes.find(&args.service(name, secret_key.as_deref())?).await;
+    }
     let model = args.model(secret_key.as_deref(), None)?;
     // All levels are made once here, so that none can fail later.
     let levels: Vec<_> = args.efforts.iter().map(|l| Ok((l.clone(), args.model(secret_key.as_deref(), Some(l))?))).collect::<Result<_, Failed>>()?;
@@ -286,7 +297,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..Choices::default() };
+    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,

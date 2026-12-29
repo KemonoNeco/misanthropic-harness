@@ -323,10 +323,10 @@ impl Model for Claude {
             };
             let full = matches!(m.stop_reason, Some(StopReason::ModelContextWindowExceeded));
             let count = |n: Option<i64>| n.unwrap_or(0).max(0) as u64;
-            let cached = count(m.usage.cache_read_input_tokens);
             let usage = Usage {
-                input: count(Some(m.usage.input_tokens)) + count(m.usage.cache_creation_input_tokens) + cached,
-                cached,
+                input: count(Some(m.usage.input_tokens)) + count(m.usage.cache_creation_input_tokens)
+                    + count(m.usage.cache_read_input_tokens),
+                cached: m.usage.cache_read_input_tokens.map(|n| count(Some(n))),
                 output: count(Some(m.usage.output_tokens)),
             };
             let text = m.text();
@@ -337,7 +337,7 @@ impl Model for Claude {
             }
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
-            Ok(Reply { text, calls, stop, usage, first, native, full })
+            Ok(Reply { text, calls, stop, usage, speed: None, first, native, full })
         })
     }
 }

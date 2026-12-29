@@ -5,7 +5,7 @@ use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
-use crate::record::{ms, Entry, Recorder};
+use crate::record::{self, ms, Entry, Recorder};
 use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
@@ -1302,8 +1302,10 @@ impl Agent {
             let system = with_wish(compact::HELPER);
             let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
+            let mut attempt = 0;
             let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
-                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), r, took));
+                attempt += 1;
+                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), record::About::Summary, attempt, r, took));
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
             let reply = retry::ask(by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
@@ -1378,8 +1380,11 @@ impl Agent {
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
         let events = self.options.events.clone().filter(|_| !side);
+        let purpose = if side { record::About::Summary } else { record::About::Talk };
+        let mut attempt = 0;
         let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
-            record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
+            attempt += 1;
+            record.write_for(name.as_ref(), || Entry::reply(model.name(), purpose, attempt, r, took));
             if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
                 l.hear(&Event::Restarted { why: e.to_string(), wait });
             }

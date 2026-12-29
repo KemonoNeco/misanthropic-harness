@@ -6,6 +6,7 @@ use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
+use misan_harness::record::Summary;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_plugin_clearance::Clearance;
@@ -24,6 +25,7 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
+misan-assistant stats              how fast the models were, and how much came from their cache
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs
 misan-assistant clear [SERVICE DIR]
@@ -41,7 +43,7 @@ It remembers these, so you give them once:
   --url URL         an OpenAI-style service, such as http://127.0.0.1:8080/v1. Without it, Claude through its own API
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
-  --window TOKENS   how much the model can hold
+  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -79,6 +81,7 @@ enum What {
     Retry,
     Hourly(bool),
     Report,
+    Stats,
     Costs,
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
@@ -127,6 +130,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some("report") => {
             from.next();
             args.what = What::Report;
+        }
+        Some("stats") => {
+            from.next();
+            args.what = What::Stats;
         }
         Some("rules") => {
             from.next();
@@ -220,7 +227,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -322,7 +329,7 @@ impl Program for Window {
             let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
             let service = Http::new(Api::ChatCompletions, url, "");
             let service = if let Some(key) = &self.2 { service.key(key) } else { service };
-            service.models().await.map_err(|e| e.to_string())
+            self.1.sizes.models(&service).await.map_err(|e| e.to_string())
         })
     }
 }
@@ -420,6 +427,12 @@ fn start() -> Result<(), Failure> {
             println!("{}", misan_tui::clean(&report.to_string()));
             return Ok(());
         }
+        What::Stats => {
+            let folder = home.join("record");
+            let figures = if folder.is_dir() { Summary::read(&folder)? } else { Summary::default() };
+            println!("{}", misan_tui::clean(&figures.to_string()));
+            return Ok(());
+        }
         What::Finish(proof) => {
             println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
             return Ok(());
@@ -486,6 +499,12 @@ fn start() -> Result<(), Failure> {
     let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
     others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let model = if choices.url.is_some() {
+        runtime.block_on(choices.find_size(key.as_deref()));
+        choices.model(None, key.as_deref())?
+    } else {
+        model
+    };
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
         if let Some(text) = misan_assistant::trial::warns(&args.commands) {
@@ -623,6 +642,32 @@ mod tests {
         assert!(given(&["--unclear", name], c.clone()).unwrap().2.cleared.is_empty());
         std::fs::remove_dir(&folder).unwrap();
         assert!(given(&["--unclear", name], c).unwrap().2.cleared.is_empty(), "also once it is gone");
+    }
+
+    /// A size that was found must not look like one that the user gave, since the next model may hold less.
+    #[tokio::test]
+    async fn what_the_service_says_of_its_model_is_used_and_not_remembered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.read(&mut [0; 4096]).await.unwrap();
+            s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"data\":[{\"id\":\"a\",\"meta\":{\"n_ctx\":8192}}]}").await.unwrap();
+        });
+        let (_, _, c) = given(&["--model", "a", "--url", &url], Choices::default()).unwrap();
+        c.find_size(None).await;
+        assert_eq!(c.model(None, None).unwrap().window(), Some(8192));
+        let home = tempfile::tempdir().unwrap();
+        c.save(home.path()).unwrap();
+        let again = Choices::read(home.path()).unwrap();
+        assert_eq!((again.window, again.model(None, None).unwrap().window()), (None, None));
+    }
+
+    #[test]
+    fn the_figures_are_shown_by_a_word_of_their_own() {
+        assert!(given(&["stats", "--home", "h"], Choices::default()).unwrap().0.what == What::Stats);
+        assert!(given(&["--home", "h", "stats"], Choices::default()).is_err());
     }
 
     #[test]

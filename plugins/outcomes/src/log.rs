@@ -77,7 +77,8 @@ pub struct Task {
     pub calls: u32,
     pub files: u32,
     pub input: u64,
-    pub cached: u64,
+    /// `None` if the service of one of the replies did not say.
+    pub cached: Option<u64>,
     pub output: u64,
     /// How long the agent worked. The time in which it waited for the user is not in it if the program uses
     /// [`Outcomes::waits`](crate::Outcomes::waits).

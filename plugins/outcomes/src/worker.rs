@@ -323,9 +323,12 @@ impl Worker {
         let model = self.a.clean.text(&model);
         let last = self.model.clone();
         let Some(t) = self.task() else { return };
+        t.cached = match t.replies {
+            0 => usage.cached,
+            _ => t.cached.zip(usage.cached).map(|(a, b)| a + b),
+        };
         t.replies += 1;
         t.input += usage.input;
-        t.cached += usage.cached;
         t.output += usage.output;
         if !main {
             return;

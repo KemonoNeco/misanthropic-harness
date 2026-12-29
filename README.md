@@ -96,7 +96,8 @@ A few things that a program can set in its `Config`:
 | `utc_offset` | The user's time zone in minutes, so that "today" and "tomorrow" are right |
 | `options.events` | Hears when a reply starts over, a conversation was summed up, or saving failed |
 
-For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. While a turn runs, `Agent::steer()`
+For a service with an OpenAI-style API, say with `Http::window` how much the model can hold. llama.cpp says it itself: `Sizes`
+asks for it. While a turn runs, `Agent::steer()`
 hands the agent a message before its next step, keeps one for later, or stops it.
 
 The tools of small MCP servers are there from the start. Those of large ones are loaded when the agent searches for them, which can
@@ -148,6 +149,18 @@ In the window, `/` shows the commands and Tab completes them:
 
 Sessions are only saved with `--sessions DIR`. An app gets `/clear`, `/resume`, `/branch`, `/model` and `/effort` if it calls
 `misan_tui::run_with` with its own `misan_tui::Program`, which says how it makes sessions and models.
+
+`--record DIR` keeps a record of what was said and done, in a folder outside the project. Known keys are left out, but it holds
+prompts and files, so treat it like the project itself. `--stats DIR` shows from it how fast each model read and wrote, how much
+came from its cache, and what side tasks such as reviews and summaries used:
+
+```bash
+cargo run -p misan-tui -- --model your-model --record ../misan-record
+cargo run -p misan-tui -- --stats ../misan-record
+```
+
+The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
+as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
 
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.

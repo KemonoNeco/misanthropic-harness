@@ -269,6 +269,9 @@ async fn a_model_reviews_calls_while_another_does_the_work() {
     assert_eq!(by_user, want, "{log}");
     let sum = misan_harness::record::Summary::read(&record).unwrap();
     assert_eq!(sum.reviews.values().copied().collect::<Vec<_>>(), [1, 1, 1, 1]);
+    // What the reviewer costs stands by itself.
+    let at: Vec<_> = sum.work.iter().map(|((_, at), w)| (at.as_str(), w.replies)).collect();
+    assert_eq!(at, [("reviewer", 3), ("talk", 2)], "{sum}");
 }
 
 /// The entries about decisions in a record.

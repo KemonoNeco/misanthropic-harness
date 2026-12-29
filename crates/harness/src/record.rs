@@ -6,10 +6,11 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{ModelError, Reply, Stop};
+use crate::model::{ModelError, Reply, Speed, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -33,10 +34,18 @@ pub enum Entry {
         stop: String,
         refused: bool,
         input: u64,
-        cached: u64,
+        /// `None` if the service did not say.
+        cached: Option<u64>,
         output: u64,
         first_ms: Option<f64>,
         took_ms: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speed: Option<Speed>,
+        /// What the request was for, and which try it was, from 1. Older records have neither.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        about: Option<About>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
     },
     ModelError { model: String, error: String, took_ms: f64 },
     Tool { name: String, input: Value, output: String, error: bool, took_ms: f64 },
@@ -62,6 +71,18 @@ pub enum Entry {
     },
 }
 
+/// What a request to a model was for.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum About {
+    /// The conversation itself.
+    Talk,
+    /// Summing it up to make room.
+    Summary,
+    /// A side task, such as a review. The entry has its name in the place of an agent's.
+    Helper,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum By {
@@ -83,8 +104,8 @@ pub enum Decided {
 }
 
 impl Entry {
-    /// What came of one request to a model.
-    pub fn reply(model: &str, result: &Result<Reply, ModelError>, took: Duration) -> Entry {
+    /// What came of one request to a model. `attempt` counts the tries of the same request, from 1.
+    pub fn reply(model: &str, about: About, attempt: u32, result: &Result<Reply, ModelError>, took: Duration) -> Entry {
         let (model, took_ms) = (model.into(), ms(took));
         match result {
             Ok(r) => Entry::Reply {
@@ -98,6 +119,9 @@ impl Entry {
                 output: r.usage.output,
                 first_ms: r.first.map(ms),
                 took_ms,
+                speed: r.speed,
+                about: Some(about),
+                attempt: Some(attempt),
             },
             Err(e) => Entry::ModelError { model, error: e.to_string(), took_ms },
         }
@@ -110,6 +134,7 @@ impl Entry {
             Entry::Prompt { text: t } | Entry::Notice { text: t } | Entry::Compacted { summary: t } => text(t),
             Entry::Reply {
                 model, text: said, stop, calls: _, refused: _, input: _, cached: _, output: _, first_ms: _, took_ms: _,
+                speed: _, about: _, attempt: _,
             } => [model, said, stop].into_iter().for_each(text),
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
@@ -299,6 +324,79 @@ pub struct ToolSummary {
     pub errors: usize,
 }
 
+/// How one model did at one kind of work.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Work {
+    pub replies: usize,
+    /// Replies that came only after another try.
+    pub retried: usize,
+    /// Replies whose service said how much came from its cache, their input, and what of that came from there.
+    pub cache_told: usize,
+    pub input: u64,
+    pub cached: u64,
+    /// Replies whose server said how fast it was, and all of their tokens and times together.
+    pub speed_told: usize,
+    pub speed: Speed,
+}
+
+impl Work {
+    fn add(&mut self, input: u64, cached: Option<u64>, speed: Option<Speed>, again: bool) {
+        self.replies += 1;
+        self.retried += again as usize;
+        // No request is without input, so a service that names none has not counted.
+        if let Some(cached) = cached.filter(|_| input > 0) {
+            self.cache_told += 1;
+            self.input += input;
+            self.cached += cached.min(input);
+        }
+        if let Some(s) = speed {
+            let sum = |a: Option<u64>, b: Option<u64>| a.map_or(b, |a| Some(a + b.unwrap_or(0)));
+            let all = &mut self.speed;
+            self.speed_told += 1;
+            *all = Speed {
+                read: all.read + s.read,
+                read_ms: all.read_ms + s.read_ms,
+                wrote: all.wrote + s.wrote,
+                wrote_ms: all.wrote_ms + s.wrote_ms,
+                drafted: sum(all.drafted, s.drafted),
+                accepted: sum(all.accepted, s.accepted),
+            };
+        }
+    }
+}
+
+/// `part` of `all` in percent.
+fn share(part: u64, all: u64) -> Option<f64> {
+    (all > 0).then(|| part as f64 * 100.0 / all as f64)
+}
+
+impl fmt::Display for Work {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let told = |n: usize| match n {
+            n if n == self.replies => String::new(),
+            n => format!(" (told for {n} of {})", self.replies),
+        };
+        write!(f, "{} {}", self.replies, if self.replies == 1 { "reply" } else { "replies" })?;
+        if self.retried > 0 {
+            write!(f, ", {} after another try", self.retried)?;
+        }
+        if self.speed_told == 0 {
+            write!(f, "; speed not known")?;
+        } else {
+            let rate = |r: Option<f64>| r.map_or("nothing".into(), |r| format!("{r:.1} tokens/s"));
+            write!(f, "; reads {}, writes {}{}", rate(self.speed.reads()), rate(self.speed.writes()), told(self.speed_told))?;
+        }
+        match share(self.cached, self.input) {
+            Some(s) => write!(f, "; {s:.0}% of the input from the cache{}", told(self.cache_told))?,
+            None => write!(f, "; cache not known")?,
+        }
+        if let Some(s) = share(self.speed.accepted.unwrap_or(0), self.speed.drafted.unwrap_or(0)) {
+            write!(f, "; {s:.0}% of the guessed tokens were right")?;
+        }
+        Ok(())
+    }
+}
+
 /// Figures over all sessions in a folder.
 #[derive(Clone, Debug, Default)]
 pub struct Summary {
@@ -307,6 +405,8 @@ pub struct Summary {
     pub input_tokens: u64,
     pub cached_tokens: u64,
     pub output_tokens: u64,
+    /// By model, and by what it worked at: `talk`, `summaries`, `sub-agents` or the name of a side task.
+    pub work: BTreeMap<(String, String), Work>,
     pub model_errors: usize,
     /// How often a conversation was summed up to make room.
     pub compactions: usize,
@@ -347,11 +447,21 @@ impl Summary {
                 match line.entry {
                     Entry::Prompt { .. } | Entry::Notice { .. } => {}
                     Entry::Compacted { .. } => s.compactions += 1,
-                    Entry::Reply { refused, input, cached, output, first_ms, took_ms, .. } => {
+                    Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
+                        // Before there were attempts, 0 was also written when the service did not say.
+                        let cached = cached.filter(|n| *n > 0 || attempt.is_some());
+                        let at = match (about, line.agent) {
+                            (Some(About::Summary), _) => "summaries".into(),
+                            (Some(About::Helper), Some(name)) => name.to_string(),
+                            (_, None) => "talk".into(),
+                            (Some(About::Talk), Some(_)) => "sub-agents".into(),
+                            (None, Some(_)) => "sub-agents and side tasks".into(),
+                        };
+                        s.work.entry((model, at)).or_default().add(input, cached, speed, attempt.is_some_and(|n| n > 1));
                         replies.push(took_ms);
                         first.extend(first_ms);
                         s.input_tokens += input;
-                        s.cached_tokens += cached;
+                        s.cached_tokens += cached.unwrap_or(0);
                         s.output_tokens += output;
                         s.model_refusals += refused as usize;
                     }
@@ -371,5 +481,32 @@ impl Summary {
         }
         (s.replies, s.first) = (Times::of(replies), Times::of(first));
         Ok(s)
+    }
+}
+
+/// How fast the models were and what came from the cache.
+impl fmt::Display for Summary {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if self.work.is_empty() {
+            write!(f, "There are no replies in the record.")?;
+        }
+        let mut last = None;
+        for ((model, at), work) in &self.work {
+            if last != Some(model) {
+                write!(f, "{}{model}", if last.is_some() { "\n" } else { "" })?;
+                last = Some(model);
+            }
+            write!(f, "\n  {at}: {work}")?;
+        }
+        if self.model_errors > 0 {
+            write!(f, "\nRequests that failed: {}", self.model_errors)?;
+        }
+        if self.compactions > 0 {
+            write!(f, "\nConversations summed up: {}", self.compactions)?;
+        }
+        if self.unreadable > 0 {
+            write!(f, "\nLines that can't be read: {}", self.unreadable)?;
+        }
+        Ok(())
     }
 }

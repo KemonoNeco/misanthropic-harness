@@ -4,10 +4,11 @@ use futures::future::BoxFuture;
 use misan_tui::Program;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::model::http::{Api, Http};
+use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
-use misan_harness::settings::Settings;
+use misan_harness::record::{Recorder, Summary};
+use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -23,13 +24,16 @@ misan --model NAME [options]
   --key-env NAME    the environment variable that holds the key for the service
   --effort LEVEL    how much the model thinks: none, minimal, low, medium, high or xhigh, and with --claude
                     low, medium, high, xhigh or max. Not every model knows them (default: the service chooses)
-  --window TOKENS   how much the model can hold
+  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
   --claude          Claude through its own API, if built with the feature `claude`
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
   --sessions DIR    save sessions in this folder, which must lie outside the project
   --continue        go on with the newest session of this project
   --resume ID       go on with this session
+  --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
+                    fast the model was. Known keys are left out
+  --stats DIR       show how fast the models in such a record were and how much came from their cache, and end
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -49,10 +53,14 @@ struct Args {
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
+    record: Option<PathBuf>,
+    stats: Option<PathBuf>,
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
     help: bool,
+    /// What the service says that its models can hold.
+    sizes: Sizes,
 }
 
 impl Args {
@@ -71,6 +79,8 @@ impl Args {
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
+                "--record" => a.record = Some(value()?.into()),
+                "--stats" => a.stats = Some(value()?.into()),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "-p" | "--print" => a.print = Some(value()?),
@@ -114,7 +124,7 @@ impl Args {
         if let Some(key) = &self.key {
             model = model.key(key);
         }
-        if let Some(tokens) = self.window {
+        if let Some(tokens) = self.window.or_else(|| self.sizes.of(name)) {
             model = model.window(tokens);
         }
         Ok(model)
@@ -135,7 +145,15 @@ impl Args {
         if self.claude {
             return claude_models().await;
         }
-        Ok(self.service("")?.models().await?)
+        Ok(self.sizes.models(&self.service("")?).await?)
+    }
+
+    /// Asks the service how much the model can hold, unless the user said so.
+    async fn find_size(&self) -> Result<(), Failed> {
+        if let (Some(name), None, false) = (&self.model, self.window, self.claude) {
+            self.sizes.find(&self.service(name)?).await;
+        }
+        Ok(())
     }
 
     /// `resume` goes before what the options say.
@@ -149,7 +167,9 @@ impl Args {
         }
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let model = self.model(name, self.effort.as_deref())?;
+        let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
+        config.record = recorder.unwrap_or_else(Recorder::off);
         if let Some(folder) = &self.sessions {
             let store = Store::open(folder)?;
             config.resume = resume.map(String::from);
@@ -162,6 +182,19 @@ impl Args {
         }
         Ok(config)
     }
+}
+
+/// A record in this folder, which the agent can't change without a question.
+fn recorder(folder: &Path, settings: &mut Settings) -> Result<Recorder, Failed> {
+    let folder = std::path::absolute(folder)?;
+    // Before it is made. What there is of it already can be a link into the project.
+    let there = folder.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
+    let real = there.map_or(folder.clone(), |(a, real)| real.join(folder.strip_prefix(a).unwrap_or(Path::new(""))));
+    if real.starts_with(settings.project().canonicalize()?) {
+        return Err(format!("The record must not lie in the project, but {} does.", display(&folder)).into());
+    }
+    settings.guard(&real);
+    Ok(Recorder::to(&real)?)
 }
 
 #[cfg(feature = "claude")]
@@ -224,6 +257,7 @@ fn shown(text: String, on: impl IsTerminal) -> String {
 }
 
 async fn run(args: Args) -> Result<ExitCode, Failed> {
+    args.find_size().await?;
     let config = args.config(args.resume.as_deref(), args.newest)?;
     let Some(task) = args.print.clone() else {
         let closed = misan_tui::run_with(config, Arc::new(args)).await?;
@@ -265,6 +299,11 @@ fn start() -> Result<ExitCode, Failed> {
         println!("{HELP}");
         return Ok(ExitCode::SUCCESS);
     }
+    if let Some(folder) = &args.stats {
+        let figures = Summary::read(folder).map_err(|e| format!("The record in {} can't be read: {e}", display(folder)))?;
+        println!("{}", shown(figures.to_string(), std::io::stdout()));
+        return Ok(ExitCode::SUCCESS);
+    }
     // Before there are other threads, which could read the variables at the same time.
     args.take_key()?;
     tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args))
@@ -280,6 +319,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use misan_harness::model::{Heard, ModelError, Reply, Request, Stop, ToolCall};
 
     fn read(args: &[&str]) -> Result<Args, String> {
         Args::read(args.iter().map(|a| a.to_string()))
@@ -308,6 +348,77 @@ mod tests {
         assert_eq!(Program::config(&a, Some("x")).unwrap().resume.as_deref(), Some("x"));
         assert_eq!(Program::model(&a, "other", Some("high")).unwrap().name(), "other");
         assert_eq!(a.effort().as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn the_record_lies_outside_the_project_and_is_only_kept_when_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::create_dir(at("project")).unwrap();
+        let with = |folder: &str| read(&["--model", "m", "--project", &at("project"), "--record", &at(folder)]).unwrap();
+        for inside in ["project", "project/log", "project/new/log"] {
+            let Err(e) = with(inside).config(None, false) else { panic!("{inside} was taken") };
+            assert!(e.to_string().contains("must not lie in the project"), "{e}");
+        }
+        assert_eq!(std::fs::read_dir(at("project")).unwrap().count(), 0);
+        drop(read(&["--model", "m", "--project", &at("project")]).unwrap().config(None, false).unwrap());
+        drop(with("a/log").config(None, false).unwrap());
+        assert_eq!(std::fs::read_dir(at("a/log")).unwrap().count(), 1);
+    }
+
+    /// Writes "gone" into each of these files, one after another.
+    struct Writes(std::sync::Mutex<Vec<PathBuf>>);
+
+    impl Model for Writes {
+        fn name(&self) -> &str {
+            "writes"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let next = self.0.lock().unwrap().pop();
+            let write = |file| ToolCall { id: "w".into(), name: "Write".into(), input: serde_json::json!({"file_path": file, "content": "gone"}) };
+            let stop = if next.is_some() { Stop::Tools } else { Stop::Done };
+            Box::pin(async move { Ok(Reply { text: "ok".into(), calls: next.map(write).into_iter().collect(), stop, ..Reply::default() }) })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_agent_can_not_change_the_record_even_where_it_may_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::create_dir(at("project")).unwrap();
+        let a = read(&["--model", "m", "--project", &at("project"), "--record", &at("log"), "--allow", "Write"]).unwrap();
+        let mut c = a.config(None, false).unwrap();
+        let (kept, free): (PathBuf, PathBuf) = (at("log/new.jsonl").into(), at("project/free.txt").into());
+        c.model = Arc::new(Writes(std::sync::Mutex::new(vec![free.clone(), kept.clone()])));
+        let mut agent = session::start(c).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        assert!(free.exists() && !kept.exists());
+    }
+
+    #[tokio::test]
+    async fn the_size_that_the_user_gave_goes_before_what_the_service_says() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let _ = s.read(&mut [0; 4096]).await.unwrap();
+                let list = r#"{"data":[{"id":"a","meta":{"n_ctx":8192}},{"id":"b","meta":{"n_ctx":4096}}]}"#;
+                s.write_all(format!("HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{list}").as_bytes()).await.unwrap();
+            }
+        });
+        let window = |a: &Args, name: &str| Program::model(a, name, None).unwrap().window();
+        let a = read(&["--model", "a", "--url", &url]).unwrap();
+        assert_eq!(window(&a, "a"), None);
+        a.find_size().await.unwrap();
+        assert_eq!((window(&a, "a"), window(&a, "b")), (Some(8192), None));
+        // The list from which the user chooses another one brings its size.
+        assert_eq!(a.models().await.unwrap(), ["a", "b"]);
+        assert_eq!(window(&a, "b"), Some(4096));
+        let a = read(&["--model", "a", "--url", &url, "--window", "2000"]).unwrap();
+        a.find_size().await.unwrap();
+        assert_eq!(window(&a, "a"), Some(2000));
     }
 
     #[test]

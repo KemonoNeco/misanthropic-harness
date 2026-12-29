@@ -32,7 +32,7 @@ impl Model for Scripted {
         let tools = r.tools.iter().map(|t| (t.name.clone(), t.description.clone())).collect();
         self.sent.lock().unwrap().push((r.system.into(), tools, r.messages.to_vec()));
         let mut next = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| says("done"));
-        next.usage = Usage { input: 1_000, cached: 0, output: 100 };
+        next.usage = Usage { input: 1_000, cached: Some(0), output: 100 };
         Box::pin(async move { Ok(next) })
     }
 }

@@ -4,6 +4,7 @@ use misan_harness::agent::*;
 use misan_harness::guard::{Answer, Case, Guard, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::record::{Recorder, Summary};
+use misan_harness::retry::Retries;
 use misan_harness::settings::Settings;
 use misan_harness::tools;
 use serde_json::{json, Value};
@@ -285,7 +286,7 @@ async fn a_model_whose_call_was_cut_off_hears_that_it_did_not_run() {
 #[tokio::test]
 async fn the_record_holds_the_session_and_never_reaches_the_model() {
     let mut reply = calls(&[("Read", json!({"file_path": "a.txt"})), ("Bash", json!({"command": "echo"}))]).unwrap();
-    reply.usage = Usage { input: 100, cached: 80, output: 7 };
+    reply.usage = Usage { input: 100, cached: Some(80), output: 7 };
     let mut s = set(vec![Ok(reply), says("done")]);
     put(s.dir.path(), "a.txt", "file words");
     s.agent.say("my prompt", &mut |_| {}).await.unwrap();
@@ -856,4 +857,61 @@ async fn far_too_much_news_is_cut_to_the_newest_and_says_so() {
     let sent = s.model.sent.lock().unwrap().last().unwrap().clone();
     let Some(Message::Note(n)) = sent.last() else { panic!() };
     assert!(n.len() < 101_000 && n.contains("FIRST") && n.contains("LAST") && n.contains("left out"));
+}
+
+// What the record says about the models
+
+/// The figures of what is in the record of this agent.
+fn figures(s: Set) -> Summary {
+    let dir = s.dir.path().join("log");
+    drop(s.agent);
+    Summary::read(&dir).unwrap()
+}
+
+#[tokio::test]
+async fn the_figures_tell_a_summary_and_another_try_from_the_conversation() {
+    let speed = |read, wrote| Some(Speed { read, read_ms: 100.0, wrote, wrote_ms: 1000.0, ..Speed::default() });
+    let mut big = says("one").unwrap();
+    big.usage = Usage { input: 9000, cached: Some(0), output: 5 };
+    big.speed = speed(100, 50);
+    let mut sum = says("a summary").unwrap();
+    sum.usage = Usage { input: 1000, cached: Some(900), output: 5 };
+    let mut two = says("two").unwrap();
+    two.usage = Usage { input: 1000, cached: None, output: 5 };
+    two.speed = speed(300, 150);
+    let gone = Err(ModelError::new(ErrorKind::Connection, "gone"));
+    let mut s = set(vec![Ok(big), Ok(sum), gone, Ok(two)]);
+    s.agent.options.retries = Retries { waits: vec![std::time::Duration::ZERO], in_turn: 1 };
+    s.agent.options.compact_at = Some(5000);
+    s.agent.say("a", &mut |_| {}).await.unwrap();
+    s.agent.say("b", &mut |_| {}).await.unwrap();
+    let all = figures(s);
+    let of = |at: &str| all.work.iter().find(|((_, what), _)| what == at).unwrap_or_else(|| panic!("no {at}: {all}")).1.clone();
+    let talk = of("talk");
+    assert_eq!((talk.replies, talk.retried, talk.speed_told), (2, 1, 2), "{all}");
+    // A service that says 0 is not one that says nothing.
+    assert_eq!((talk.cache_told, talk.input, talk.cached), (1, 9000, 0), "{all}");
+    assert_eq!((talk.speed.reads(), talk.speed.writes()), (Some(2000.0), Some(100.0)));
+    let sums = of("summaries");
+    assert_eq!((sums.replies, sums.retried, sums.cache_told, sums.cached, sums.speed_told), (1, 0, 1, 900, 0), "{all}");
+    let text = all.to_string();
+    assert!(text.contains("talk: 2 replies, 1 after another try; reads 2000.0 tokens/s, writes 100.0 tokens/s; 0% of the input from the cache (told for 1 of 2)"), "{text}");
+    assert!(text.contains("summaries: 1 reply; speed not known; 90% of the input from the cache"), "{text}");
+    assert!(text.contains("Requests that failed: 1"), "{text}");
+}
+
+#[test]
+fn an_older_record_still_counts_and_its_zero_is_not_taken_for_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let line = |cached: u64, more: &str| {
+        format!("{{\"at\":1,\"kind\":\"reply\",\"model\":\"m\",\"text\":\"\",\"calls\":0,\"stop\":\"Done\",\"refused\":false,\"input\":100,\"cached\":{cached},\"output\":5,\"first_ms\":null,\"took_ms\":3.0{more}}}\n")
+    };
+    let all = line(0, "") + &line(40, "") + &line(40, ",\"agent\":\"reviewer\"");
+    std::fs::write(dir.path().join("a.jsonl"), all).unwrap();
+    let sum = Summary::read(dir.path()).unwrap();
+    assert_eq!((sum.unreadable, sum.replies.count, sum.cached_tokens), (0, 3, 80));
+    let talk = &sum.work[&("m".to_string(), "talk".to_string())];
+    assert_eq!((talk.replies, talk.cache_told, talk.cached, talk.retried), (2, 1, 40, 0));
+    assert_eq!(sum.work.len(), 2);
+    assert_eq!(Summary::default().to_string(), "There are no replies in the record.");
 }
