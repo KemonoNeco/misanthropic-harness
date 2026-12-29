@@ -1,4 +1,4 @@
-//! The tables of goals. Each entry is a step that was once in use, so changes come as new ones.
+//! The tables of goals. Each entry is a step that was once in use, so from the first release on, changes come as new ones.
 //!
 //! The database itself refuses what no program may do, whatever goes wrong in one:
 //! - a state that a kind of node doesn't have,
@@ -25,7 +25,11 @@ pub(crate) const STEPS: &[&str] = &["
         budget_rounds BIGINT NOT NULL CHECK (budget_rounds > 0), budget_tokens BIGINT NOT NULL CHECK (budget_tokens > 0),
         budget_seconds BIGINT NOT NULL CHECK (budget_seconds > 0),
         rounds BIGINT NOT NULL DEFAULT 0, tokens BIGINT NOT NULL DEFAULT 0, seconds BIGINT NOT NULL DEFAULT 0,
-        wrapped BOOLEAN NOT NULL DEFAULT FALSE, reads BIGINT[] NOT NULL DEFAULT '{}',
+        wrapped BOOLEAN NOT NULL DEFAULT FALSE,
+        -- How often something ran that may have changed a file. What proves a goal has to have the number of now.
+        -- `by_checks` of them were by checks of the harness, so nobody did something about a failure with them.
+        changes BIGINT NOT NULL DEFAULT 0, by_checks BIGINT NOT NULL DEFAULT 0,
+        reads BIGINT[] NOT NULL DEFAULT '{}',
         frozen TEXT[] NOT NULL DEFAULT '{}',
         todo TEXT NOT NULL DEFAULT '', todo_from_others BOOLEAN NOT NULL DEFAULT FALSE, todo_folders TEXT[] NOT NULL DEFAULT '{}',
         made TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), began TIMESTAMPTZ, ended TIMESTAMPTZ
@@ -68,16 +72,20 @@ pub(crate) const STEPS: &[&str] = &["
             ELSE TRUE END)
     );
 
-    -- What the harness saw of tool calls. `by_harness` is a check that it ran itself.
+    -- What the harness saw of tool calls. `by_harness` is a check that it ran itself, and `changes` the number of the task when it
+    -- began. `part_hash` and the lines say which part of a file, with which checksum, a call showed. `hash` is only there once the
+    -- session has seen all of it.
     CREATE TABLE goal_calls(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), node BIGINT, session TEXT NOT NULL, tool TEXT NOT NULL,
         input TEXT NOT NULL, output TEXT NOT NULL, error BOOLEAN NOT NULL DEFAULT FALSE, ran BOOLEAN NOT NULL DEFAULT FALSE,
         inner_call BOOLEAN NOT NULL DEFAULT FALSE, by_harness BOOLEAN NOT NULL DEFAULT FALSE,
         from_others BOOLEAN NOT NULL DEFAULT FALSE, folders TEXT[] NOT NULL DEFAULT '{}', path TEXT, hash TEXT,
+        changes BIGINT, part_hash TEXT, from_line BIGINT, to_line BIGINT, to_end BOOLEAN,
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, by), UNIQUE(task, id),
         FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE
     );
+    CREATE INDEX goal_calls_by_task ON goal_calls(task, session, id);
     -- The calls that a fact rests on.
     CREATE TABLE goal_evidence(
         task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, node BIGINT NOT NULL, call BIGINT NOT NULL,
@@ -85,11 +93,12 @@ pub(crate) const STEPS: &[&str] = &["
         FOREIGN KEY(task, node) REFERENCES goal_nodes(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
     );
+    -- `changes` is the number of the task when the look began, and `done` the same without those by checks.
     CREATE TABLE goal_results(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), proof BIGINT NOT NULL, call BIGINT,
-        passed BOOLEAN NOT NULL, said TEXT NOT NULL DEFAULT '', at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
-        UNIQUE(task, by),
+        passed BOOLEAN NOT NULL, said TEXT NOT NULL DEFAULT '', changes BIGINT, done BIGINT,
+        at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), UNIQUE(task, by),
         FOREIGN KEY(task, proof) REFERENCES goal_proofs(task, id) ON DELETE CASCADE,
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
     );
@@ -115,11 +124,20 @@ pub(crate) const STEPS: &[&str] = &["
     );
     -- A path can be longer than an index takes.
     CREATE INDEX goal_frozen_by_task ON goal_frozen(task);
+    -- What nobody may change. `path` is from the project folder if it lies in there, and `looked` says that its files are in the next table.
     CREATE TABLE goal_limits(
         id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE,
         by TEXT NOT NULL CHECK (octet_length(by) BETWEEN 1 AND 200), words TEXT NOT NULL, rule TEXT NOT NULL,
-        state TEXT NOT NULL CHECK (state IN ('suggested', 'on', 'dropped')), UNIQUE(task, by)
+        state TEXT NOT NULL CHECK (state IN ('suggested', 'on', 'dropped')), path TEXT NOT NULL DEFAULT '',
+        from_others BOOLEAN NOT NULL DEFAULT FALSE, folders TEXT[] NOT NULL DEFAULT '{}', looked BOOLEAN NOT NULL DEFAULT FALSE,
+        UNIQUE(task, by), UNIQUE(task, id)
     );
+    -- The files below a limit as they were when someone last looked, since a command could change them all the same.
+    CREATE TABLE goal_limit_files(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, of BIGINT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
+        FOREIGN KEY(task, of) REFERENCES goal_limits(task, id) ON DELETE CASCADE
+    );
+    CREATE INDEX goal_limit_files_of ON goal_limit_files(of);
 
     -- `id` is of the last claim, `holder` the worker while they have the item, and `ended` how they left it. The session and
     -- the tries stay for whoever takes the item over.
@@ -186,7 +204,7 @@ pub(crate) const STEPS: &[&str] = &["
         c TEXT;
     BEGIN
         FOREACH t IN ARRAY ARRAY['nodes', 'links', 'proofs', 'calls', 'evidence', 'results', 'things', 'about', 'frozen', 'limits',
-                                 'claims', 'events'] LOOP
+                                 'limit_files', 'claims', 'events'] LOOP
             EXECUTE format('CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_%s
                             FOR EACH ROW EXECUTE FUNCTION goal_graph_stays()', t);
             EXECUTE format('CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_%s
@@ -197,30 +215,4 @@ pub(crate) const STEPS: &[&str] = &["
             EXECUTE format('ALTER TABLE %I ALTER %I SET STATISTICS 0', t, c);
         END LOOP;
     END $$;
-", "
-    -- What is behind a limit. `path` is from the project folder if it lies in there, and `looked` says that its files are in the next table.
-    ALTER TABLE goal_limits ADD path TEXT NOT NULL DEFAULT '', ADD from_others BOOLEAN NOT NULL DEFAULT FALSE,
-        ADD folders TEXT[] NOT NULL DEFAULT '{}', ADD looked BOOLEAN NOT NULL DEFAULT FALSE, ADD UNIQUE(task, id);
-    -- The files below a limit as they were when someone last looked, since a command could change them all the same.
-    CREATE TABLE goal_limit_files(
-        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, of BIGINT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
-        FOREIGN KEY(task, of) REFERENCES goal_limits(task, id) ON DELETE CASCADE
-    );
-    -- A path can be longer than an index takes.
-    CREATE INDEX goal_limit_files_of ON goal_limit_files(of);
-    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_limit_files FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
-    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_limit_files FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
-    ALTER TABLE goal_limits ALTER path SET STATISTICS 0, ALTER folders SET STATISTICS 0;
-    ALTER TABLE goal_limit_files ALTER path SET STATISTICS 0, ALTER hash SET STATISTICS 0;
-", "
-    -- How often something ran that may have changed a file. What proves a goal has to have the number of now.
-    -- `by_checks` of them were by checks of the harness, so nobody did something about a failure with them.
-    ALTER TABLE goal_tasks ADD changes BIGINT NOT NULL DEFAULT 0, ADD by_checks BIGINT NOT NULL DEFAULT 0;
-    -- `changes` is the number when a check of the harness began. The others say which lines of a file, with which checksum, a call showed.
-    -- `hash` is only there once the session has seen all of it.
-    ALTER TABLE goal_calls ADD changes BIGINT, ADD part_hash TEXT, ADD from_line BIGINT, ADD to_line BIGINT, ADD to_end BOOLEAN;
-    -- `done` is the number without those of checks.
-    ALTER TABLE goal_results ADD changes BIGINT, ADD done BIGINT;
-    CREATE INDEX goal_calls_by_task ON goal_calls(task, session, id);
-    ALTER TABLE goal_calls ALTER part_hash SET STATISTICS 0;
 "];
