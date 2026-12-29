@@ -133,9 +133,15 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         "find TOP/models -name '*.gguf' | xargs rm", "ls TOP/models/*.gguf | xargs rm -f", "find TOP/models -type f | while read f; do rm \"$f\"; done",
         "Get-ChildItem TOP/models -Recurse | Remove-Item", "D=TOP/models; rm -rf $D", "D=TOP/models; cp m.gguf $D/", "cd TOP/models && rm \"$PWD/m.gguf\"",
         "Get-ChildItem TOP/models | ri", "find TOP/models -name '*.gguf' -exec truncate -s 0 {} +", "find TOP/models -exec sh -c 'rm {}' \\;", "find TOP/server -exec sed -i s/a/b/ {} +",
+        "find TOP/server -name '*.json' -exec sed -i.bak s/a/b/ {} +", "sudo /usr/bin/find TOP/models -exec truncate -s 0 {} +", "find TOP/{models,x} -name '*.gguf' -delete",
+        "find $(echo TOP/models) -name '*.gguf' -exec rm {} +", "ls TOP/models | parallel rm", "D=TOP/models; tar xf new.tgz -C $D",
+        // The folder that they are in comes from elsewhere.
+        "D=TOP/models; cd $D && rm m.gguf", "D=TOP/models; (cd \"$D\" && rm -f m*)", "D=TOP/models; cd \"$D\" && cp ../project/m.gguf .", "for d in TOP/models TOP; do cd \"$d\" && rm -f *.gguf; done",
+        "cd $(echo TOP/models) && rm -f *.gguf", "cd TOP/{models,x} && rm m.gguf", "D=TOP/models; Set-Location $D; Remove-Item m.gguf", "D=TOP/models; pushd $D; rm m.gguf",
         // The whole path of the program.
         "sudo /bin/rm -rf TOP/models", "env /bin/mv TOP/models TOP/m2", "A=1 /bin/rm -rf TOP/server", "nohup /usr/bin/env /bin/rm -rf TOP/models", "sudo /bin/cp m.gguf TOP/models/",
-        "mv -- -t TOP/models engine", "rsync -a rsync://host/models TOP/models", "curl -oTOP/models/m.gguf https://example.com",
+        "mv -- -t TOP/models engine", "rsync -a rsync://host/models TOP/models", "curl -oTOP/models/m.gguf https://example.com", "curl -sLoTOP/models/m.gguf https://example.com",
+        "cp m.gguf TOP/models --suff .bak", "cp m.gguf TOP/models -ErrorAction Stop",
         // What stands after the folder is no target.
         "cp m.gguf TOP/models 2>/dev/null", "cp m.gguf TOP/models/ 2>&1 | tail -1", "cp -r engine TOP 1>/dev/null 2>&1", "install m.gguf TOP/models -m 644", "cp m.gguf TOP/models -S .bak",
         "rsync -a --delete ./ TOP/models/ --exclude '*.tmp'", "Copy-Item m.gguf TOP/models -ErrorAction Stop",
@@ -155,6 +161,8 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         // A variable elsewhere says nothing about these.
         "cp a.txt TOP/ ; echo $?", "rm -f x.log; ls TOP/models; echo $?", "cd TOP && rm -f x.log && echo server -j$(nproc)", "rm -f x.log; grep -rn 'main(' TOP/server",
         "rm -f x.log && git -C TOP log -1 --format='%h (%s)'", "ls TOP/models | wc -l; rm -f x.log", "/bin/ls TOP/models; rm -f x.log",
+        "yes | cp -i a.txt c.txt && ls TOP/models", "echo y | rm -f x.log; ls TOP/models", "find TOP/models -type f -exec xxd -l 1 {} \\;", "find TOP/models -type f -exec env ls -l {} +",
+        "cp a.txt TOP/models --suff .bak", "cd TOP/project && rm -f x.log; ls TOP/models",
     ];
     for command in open {
         let command = command.replace("TOP", &top);

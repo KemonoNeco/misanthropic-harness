@@ -187,6 +187,8 @@ pub(crate) fn changes(text: &str) -> Changes {
         let outside = outside(&text, escape).filter(|o| is_clear(o));
         let passes_on = outside.as_ref().is_some_and(|o| o.replace("||", "").contains(['|', '(', '`', '$']));
         let (mut from_code, mut codes, mut others_read) = (Vec::new(), 0, true);
+        // Whether a `cd` before went to a folder that is not known, and whether the last command only answers a question of the next.
+        let (mut lost, mut answers) = (false, false);
         for words in tokens(&text, escape) {
             let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
             let at = starts(&plain).max(1) - 1;
@@ -228,7 +230,8 @@ pub(crate) fn changes(text: &str) -> Changes {
             let mut replaces = too_many;
             let cut = words.last().is_some_and(|t| t.cut);
             // Whether a variable or another command gives it some of its names, and whether they all stand there as they are.
-            let hides = cut || given.iter().any(|w| w.contains(['$', '`']) || (w.contains(' ') && w.contains(['(', '{'])));
+            let hides = lost || cut || given.iter().any(|w| w.contains(['$', '`']) || (w.contains(' ') && w.contains(['(', '{'])));
+            lost |= hides && matches!(name, "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location");
             let is_plain = !cut && !given.iter().any(|w| w.contains(['$', '`', '(', ')', '{', '}', '[', '%']));
             all.extend(given.iter().flat_map(|w| parts(w)));
             for &at in &places {
@@ -242,7 +245,7 @@ pub(crate) fn changes(text: &str) -> Changes {
                     || (name == "find" && (any(&|w| w == "-delete")
                         || plain.windows(2).any(|w| (w[0].starts_with("-exec") || w[0].starts_with("-ok")) && moves(&w[1]))));
                 // What it gets can come from a list that another program makes.
-                let piped = words[0].piped || plain[..at].iter().any(|w| matches!(program(w), "xargs" | "parallel"));
+                let piped = (words[0].piped && !answers) || plain[..at].iter().any(|w| matches!(program(w), "xargs" | "parallel"));
                 // These add no names of their own.
                 let alone = plain[..at].iter().all(|w| matches!(program(w), "sudo" | "env" | "nohup" | "time" | "nice" | "command"));
                 anywhere |= takes && (hides || piped);
@@ -264,8 +267,14 @@ pub(crate) fn changes(text: &str) -> Changes {
                     moved.insert(file);
                 }
             }
-            let mut all_places = std::iter::once(at).chain(others).take(MOST_PLACES).filter(|i| *i < args.len());
-            if all_places.any(|i| unpacks(program(&plain[i]), &args[i + 1..])) || (name == "find" && lets_change(&plain)) {
+            answers = name == "yes" || (name == "echo" && matches!(next, "y" | "n" | "yes" | "no"));
+            let all_places: Vec<_> = std::iter::once(at).chain(others).take(MOST_PLACES).filter(|i| *i < args.len()).collect();
+            let takes_out = all_places.iter().any(|i| unpacks(program(&plain[*i]), &args[i + 1..]));
+            let finds = all_places.iter().any(|i| program(&plain[*i]) == "find");
+            // Where a list in braces cuts find off from what it does, that stands later in the text.
+            anywhere |= hides && (takes_out || (finds && ["-delete", "-exec", "-ok"].iter().any(|o| text.contains(o)) && (cut || lets_change(&plain))));
+            anywhere |= name == "parallel" && any(&moves);
+            if takes_out || (finds && lets_change(&plain)) {
                 // The folder may stand right after its option, as in `-C/a` and `--directory=/a`.
                 let value = |w: &str| match w.split_once(['=', ':']).filter(|_| w.starts_with('-')) {
                     Some((_, value)) => value.to_string(),
@@ -274,8 +283,9 @@ pub(crate) fn changes(text: &str) -> Changes {
                 doubt.extend(given.iter().map(|w| value(w)).filter(|w| !w.is_empty()));
             }
             if matches!(name, "curl" | "wget") {
-                // As in `-o/a/b`.
-                let files: Vec<_> = given.iter().filter_map(|w| w.strip_prefix("-o").or(w.strip_prefix("-O"))).flat_map(parts).collect();
+                // As in `-o/a/b` and `-sLo/a/b`.
+                let after = |w: &String| w.strip_prefix('-').filter(|w| !w.starts_with('-'))?.split_once(['o', 'O']).map(|(_, file)| file.to_string());
+                let files: Vec<_> = given.iter().filter_map(after).filter(|f| !f.is_empty()).flat_map(|f| parts(&f).collect::<Vec<_>>()).collect();
                 wild.extend(files.iter().cloned());
                 found.extend(files);
             }
@@ -333,11 +343,14 @@ pub(crate) fn changes(text: &str) -> Changes {
 fn lets_change(words: &[String]) -> bool {
     const READ: &[&str] = &[
         "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "diff", "cmp", "wc", "ls", "stat", "file", "test", "echo", "printf", "du", "basename", "dirname", "realpath",
-        "readlink", "md5sum", "sha1sum", "sha256sum", "shasum", "strings", "nm", "ldd",
+        "readlink", "md5sum", "sha1sum", "sha256sum", "shasum", "b3sum", "strings", "nm", "ldd", "xxd", "od", "hexdump", "awk", "sort",
     ];
-    let edits = words.iter().any(|w| (w.starts_with('-') && !w.starts_with("--") && w.contains('i') && w.len() < 5) || w.starts_with("--in-place"));
+    let edits = words.iter().any(|w| w.starts_with("-i") || (w.starts_with('-') && !w.starts_with("--") && w.contains('i') && w.len() < 5) || w.starts_with("--in-place"));
     let runs = words.windows(2).filter(|w| w[0].starts_with("-exec") || w[0].starts_with("-ok"));
-    runs.map(|w| program(&w[1])).any(|name| !READ.contains(&name) && (name != "sed" || edits))
+    let runs = runs.map(|w| if matches!(w[1].as_str(), "sudo" | "env" | "nice") { "" } else { program(&w[1]) });
+    // Behind these, the program is the next word.
+    let behind = words.windows(3).filter(|w| w[0].starts_with("-exec") && matches!(w[1].as_str(), "sudo" | "env" | "nice")).map(|w| program(&w[2]));
+    runs.filter(|name| !name.is_empty()).chain(behind).any(|name| !READ.contains(&name) && (name != "sed" || edits))
 }
 
 /// Whether a program with these arguments takes files out of an archive, which can have any names.
@@ -518,12 +531,19 @@ fn operands<'a>(name: &str, args: &[&'a str]) -> Vec<&'a str> {
         "--exclude", "--include", "--exclude-from", "--include-from", "--files-from", "--filter", "--rsh", "--rsync-path", "--bwlimit", "--max-size", "--min-size", "--timeout",
         "--contimeout", "--port", "--log-file", "--compare-dest", "--copy-dest", "--link-dest", "--backup-dir", "--suffix", "--partial-dir", "--temp-dir", "--chmod", "--chown",
         "--out-format", "--compress-level", "--password-file", "--block-size", "--modify-window", "--max-delete",
+        "--info", "--debug", "--iconv", "--usermap", "--groupmap", "--remote-option", "--log-file-format", "--write-batch", "--only-write-batch", "--read-batch",
+        "--compress-choice", "--checksum-choice", "--checksum-seed", "--skip-compress", "--stop-after", "--stop-at", "--address", "--sockopts", "--outbuf", "--protocol",
+        "--max-alloc", "--copy-as", "--early-input",
     ];
     // The options of PowerShell that are only switched on, as far as they have to be written. All others take a value.
     const SWITCHES: &[&str] = &["-r", "-fo", "-verb", "-vb", "-pas", "-wh", "-wi", "-conf", "-cf", "-cont", "-db", "-deb", "-us"];
+    // Their names may be cut short.
+    let long = |w: &str, all: &[&str]| w.len() > 3 && all.iter().any(|o| o.starts_with(w));
     let takes = |w: &str| match name {
-        "cp" | "mv" | "ln" => w == "--suffix" || group(w, &['S', 't']),
-        "install" => matches!(w, "--suffix" | "--mode" | "--owner" | "--group") || group(w, &['S', 'm', 'o', 'g', 't']),
+        // In PowerShell, some of these are its own commands.
+        _ if ["-erroraction", "-ea"].contains(&w.to_lowercase().as_str()) => true,
+        "cp" | "mv" | "ln" => long(w, &["--suffix"]) || (name == "cp" && w.starts_with("--no-p") && long(w, &["--no-preserve"])) || group(w, &['S', 't']),
+        "install" => long(w, &["--suffix", "--mode", "--owner", "--group"]) || group(w, &['S', 'm', 'o', 'g', 't']),
         "rsync" => RSYNC.contains(&w) || group(w, &['e', 'f', 'B', 'T', 'M']),
         "copy-item" | "cpi" | "move-item" | "mi" => w.starts_with('-') && !w.contains(':') && !SWITCHES.iter().any(|o| w.to_lowercase().starts_with(o)),
         _ => false,
