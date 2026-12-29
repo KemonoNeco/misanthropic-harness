@@ -30,10 +30,10 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::future::Future;
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Something the user has to decide. `input` is exactly what would run.
@@ -133,30 +133,87 @@ pub trait Approver: Send + Sync {
 pub struct OneAtATime {
     to: Arc<dyn Approver>,
     busy: Arc<tokio::sync::Mutex<()>>,
+    /// How many wait for their turn, and a call when one more does. An offer gives way to them.
+    waiting: AtomicUsize,
+    came: tokio::sync::Notify,
+}
+
+/// Something more important than the offer came, or the session ended, so the user did not decide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PutOff;
+
+/// Offers the user something that no work waits for. See [`Registry::offers`](crate::plugin::Registry::offers).
+#[derive(Clone)]
+pub struct Offers(Weak<OneAtATime>);
+
+impl Offers {
+    pub(crate) fn of(user: &Arc<OneAtATime>) -> Offers {
+        Offers(Arc::downgrade(user))
+    }
+
+    /// Asks once no other question is open. Gives what [`Approver::choose`] gives. As soon as anything else has to ask, or clicks on the
+    /// screen, the offer is taken away again.
+    pub async fn make(&self, offer: Choice) -> Result<Option<Vec<String>>, PutOff> {
+        match self.0.upgrade() {
+            Some(user) => user.offer(offer).await,
+            None => Err(PutOff),
+        }
+    }
+}
+
+struct Waiting<'a>(&'a AtomicUsize);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl OneAtATime {
     pub fn new(to: Arc<dyn Approver>) -> OneAtATime {
-        OneAtATime { to, busy: Arc::default() }
+        OneAtATime { to, busy: Arc::default(), waiting: AtomicUsize::new(0), came: tokio::sync::Notify::new() }
+    }
+
+    async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let _waiting = Waiting(&self.waiting);
+        self.came.notify_waiters();
+        self.busy.clone().lock_owned().await
+    }
+
+    async fn offer(&self, offer: Choice) -> Result<Option<Vec<String>>, PutOff> {
+        let _turn = self.busy.lock().await;
+        let mut came = std::pin::pin!(self.came.notified());
+        // From here on, none is missed.
+        came.as_mut().enable();
+        if self.waiting.load(Ordering::SeqCst) > 0 {
+            return Err(PutOff);
+        }
+        let all = [offer];
+        tokio::select! {
+            biased;
+            answer = self.to.choose(&all) => Ok(answer),
+            () = came => Err(PutOff),
+        }
     }
 
     /// Waits until no question is open, and keeps new ones back for as long as the result lives. Whatever can click on the
     /// screen needs this, or it could answer the questions itself.
     pub async fn quiet(&self) -> tokio::sync::OwnedMutexGuard<()> {
-        self.busy.clone().lock_owned().await
+        self.turn().await
     }
 }
 
 impl Approver for OneAtATime {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
-            let _turn = self.busy.lock().await;
+            let _turn = self.turn().await;
             self.to.ask(q).await
         })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
-            let _turn = self.busy.lock().await;
+            let _turn = self.turn().await;
             self.to.choose(questions).await
         })
     }

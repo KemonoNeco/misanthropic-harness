@@ -2956,3 +2956,48 @@ async fn the_mark_for_a_key_that_was_not_saved_is_not_written_over_the_key() {
     assert_eq!(e.kind, "hidden key");
     assert!(r.text("a.txt").contains("something"));
 }
+
+/// An offer never holds up a question or the computer tool, and does not get lost without a word.
+#[tokio::test]
+async fn an_offer_gives_way_to_whatever_else_has_to_ask() {
+    struct Offered(Mutex<Option<Offers>>);
+    impl misan_harness::plugin::Plugin for Offered {
+        fn name(&self) -> &str {
+            "offered"
+        }
+        fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+            *self.0.lock().unwrap() = Some(to.offers());
+            Ok(())
+        }
+    }
+    /// Answers questions, but leaves an offer open.
+    struct Slow(Mutex<usize>);
+    impl Approver for Slow {
+        fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async { Answer::Yes })
+        }
+        fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+            *self.0.lock().unwrap() += 1;
+            Box::pin(std::future::pending())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (plugin, user) = (Arc::new(Offered(Mutex::default())), Arc::new(Slow(Mutex::default())));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[("Bash", json!({"command": "echo 1"}))]), says("ok")]), ..Fake::default() });
+    let mut c = misan_harness::session::Config::new(model, Settings::new(dir.path()).unwrap(), user.clone());
+    c.plugins.push(plugin.clone());
+    let mut agent = misan_harness::session::start(c).await.unwrap();
+    let offers = plugin.0.lock().unwrap().clone().unwrap();
+    let pick = |label: &str| Pick { label: label.into(), description: String::new(), preview: None };
+    let offer = Choice { question: "A rule?".into(), options: vec![pick("No"), pick("Yes")], multi_select: false, header: None, may_skip: true };
+    let (to, again) = (offers.clone(), offer.clone());
+    let open = tokio::spawn(async move { to.make(again).await });
+    while *user.0.lock().unwrap() == 0 {
+        tokio::task::yield_now().await;
+    }
+    let turn = tokio::time::timeout(std::time::Duration::from_secs(60), async { agent.say("go", &mut |_| {}).await.map(drop) });
+    turn.await.expect("the question waited for the offer").unwrap();
+    assert_eq!(open.await.unwrap(), Err(PutOff));
+    drop(agent);
+    assert_eq!(offers.make(offer).await, Err(PutOff), "the session is over");
+}

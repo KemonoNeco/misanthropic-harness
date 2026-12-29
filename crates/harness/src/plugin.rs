@@ -20,6 +20,7 @@ pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::agent::Listener;
 use crate::local::LocalOnly;
 use crate::memory::Memory;
+use crate::guard::Offers;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -184,6 +185,7 @@ pub(crate) struct Base {
     pub session: String,
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
+    pub offers: Offers,
 }
 
 impl Say {
@@ -386,6 +388,12 @@ impl Registry {
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
+    }
+
+    /// The way to offer the user something, such as a rule. It takes turns with the questions of the session, so make an offer in a task
+    /// of its own: one that is awaited in a hook or an [`Approver`](crate::guard::Approver) holds up the work, or waits for itself.
+    pub fn offers(&self) -> Offers {
+        self.base.offers.clone()
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent

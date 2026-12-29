@@ -2,7 +2,7 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
+use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Reviewer, Shared, Verdict};
 use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
@@ -573,6 +573,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
+        offers: Offers::of(&questions),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
