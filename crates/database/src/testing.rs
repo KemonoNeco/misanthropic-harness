@@ -236,7 +236,7 @@ pub fn place(folder: &Path) -> Place {
         let _ = run(&client, &format!("COMMENT ON DATABASE {name} IS '{}'", folder.to_string_lossy().replace('\'', "''")));
         made.insert(folder.into(), name.clone());
     }
-    Place { server: Some(server), named: None, database: name }
+    Place { server: Some(server), named: None, database: name, mark: Arc::default() }
 }
 
 fn aside(place: &Place) -> Client {

@@ -4,7 +4,7 @@
 //! So the two only mean something together: memories lie in files, and the database knows from which folders they come. With another
 //! database, or an old copy of the right one, they would go to a service without a question, and the limit of the month could be spent
 //! once more. So both have the same id, which is another one after each start. If they differ, nothing starts until the user said that
-//! it goes on with this database: [`Base::accept`].
+//! it goes on with this database: [`Base::accept`]. If another one takes its place while a program runs, that program does nothing with it.
 
 use crate::Choices;
 use misan_database::{real, Database, Error, Place};
@@ -183,6 +183,8 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     }
     // Nobody took it meanwhile, since they come one by one.
     used.lock_shared()?;
+    // It is given anew only while no program uses the home.
+    db.place().stays(ID, &shared.read()?);
     Ok(used)
 }
 

@@ -328,6 +328,41 @@ fn an_old_copy_of_the_database_is_not_taken_for_the_right_one() {
     run(home, &["clear"]);
 }
 
+/// The user puts a backup in its place without closing the window, whose next line would go there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_open_does_not_go_on_with_an_old_copy_that_takes_the_place_of_the_database() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    let (name, copy) = (home.to_str().unwrap(), home.join("copy"));
+    run(home, &["clear", "far.example", name, "--model", "m", "--url", "https://far.example/v1"]);
+    assert!(Command::new("cp").arg("-a").args([&at, &copy]).status().unwrap().success());
+    let model = Arc::new(Reads(Mutex::default(), Mutex::default()));
+    let base = Base::start(home, None, &[], &|_| ()).unwrap();
+    let c = Choices::read(home).unwrap();
+    let a = Assistant::open(&base, c, None, model.clone(), None, Reviews::default()).unwrap();
+    let budget = misan_plugin_budget::Budget::open(base.shared(), &home.join("budget"), misan_plugin_budget::Budget::DEFAULT, 0).unwrap();
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    agent.say("one", &mut |_| {}).await.unwrap();
+    assert!(!std::mem::take(&mut *model.0.lock().unwrap()).is_empty() && budget.this_month().is_ok());
+
+    testing::kill(pid(home).unwrap());
+    std::fs::rename(&at, home.join("right")).unwrap();
+    std::fs::rename(&copy, &at).unwrap();
+    // The process that has our line still answers for a moment, from the right one.
+    let start = std::time::Instant::now();
+    while base.shared().is_there().is_ok() {
+        assert!(start.elapsed().as_secs() < 20, "it goes on with the copy");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let why = base.shared().is_there().unwrap_err().to_string();
+    assert!(why.contains("another one than when this program started"), "{why}");
+    assert!(agent.say("two", &mut |_| {}).await.is_err() && a.conversation(None).is_err() && model.0.lock().unwrap().is_empty());
+    assert!(budget.this_month().is_err() && base.store().list(&Default::default()).is_err());
+    drop((agent, a, budget, base));
+    assert!(pid(home).is_none() && fails(home, &["clear"]).contains("an old copy of it"));
+}
+
 /// Something to go over, and a task whose time has come.
 async fn with_work(home: &Path, url: String) -> String {
     let c = Choices { url: Some(url), model: Some("m".into()), quiet: Some((0, 0)), ..Choices::default() };
