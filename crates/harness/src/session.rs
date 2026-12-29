@@ -545,15 +545,17 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         m.knows(std::mem::take(&mut plugins.kinds));
     }
     let say = plugins.take_say();
-    if [plugins.guarded.len(), plugins.closed.len(), plugins.denied.len()] != [0; 3] {
+    if [plugins.guarded.len(), plugins.closed.len(), plugins.locked_away.len(), plugins.denied.len()] != [0; 4] {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
         plugins.closed.iter().for_each(|p| guarded.close(p));
+        plugins.locked_away.iter().try_for_each(|p| guarded.lock_away(p)).map_err(wrong)?;
         for rule in &plugins.denied {
             guarded = guarded.deny(rule).map_err(wrong)?;
         }
         settings = Arc::new(guarded);
         settings.folders().never(&plugins.guarded);
+        settings.folders().never(&plugins.locked_away);
     }
 
     // What every agent of the session can use.
