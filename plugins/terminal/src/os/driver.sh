@@ -10,12 +10,13 @@ if [[ -v MISAN_TERMINAL_WAY ]]; then
   set +H
   PS1= PS2=
 fi
+# With `builtin`, since a command can make a function with one of these names.
 while :; do
-  printf 'idle %s %s\0' "$__misan_status" "$PWD" >&8
+  builtin printf 'idle %s %s\0' "$__misan_status" "$PWD" >&8
   # Else `cd -` and `popd` lead to where only this shell knows.
   unset OLDPWD
   dirs -c
-  IFS= read -r -d '' -u 9 __misan_command || exit
-  eval "$__misan_command" 8>&- 9<&-
+  IFS= builtin read -r -d '' -u 9 __misan_command || exit
+  builtin eval "$__misan_command" 8>&- 9<&-
   __misan_status=$?
 done

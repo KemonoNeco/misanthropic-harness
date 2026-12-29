@@ -30,6 +30,7 @@ use terminal::{Terminal, Then};
 /// Open at once.
 const MOST: usize = 8;
 const WAIT_MS: u64 = 10_000;
+const LONGEST_MS: u64 = 600_000;
 /// Bytes of output that the model gets from the start and from the end.
 const KEEP: usize = 15_000;
 
@@ -144,6 +145,14 @@ impl SendArgs {
     }
 }
 
+/// How long to wait at most.
+fn wait(ms: Option<u64>) -> Result<u64, String> {
+    match ms.unwrap_or(WAIT_MS) {
+        ms if ms > LONGEST_MS => Err(format!("wait_ms must be 0 to {LONGEST_MS}.")),
+        ms => Ok(ms),
+    }
+}
+
 impl What {
     fn spec(self) -> Spec {
         let shell = if cfg!(windows) { "PowerShell" } else { "Bash" };
@@ -224,7 +233,7 @@ impl Tool for TerminalTool {
             What::Read => {
                 let a: ReadArgs = args(name, input)?;
                 self.open.get(a.terminal)?;
-                Ok(Plan { timeout_ms: a.wait_ms, ..own() })
+                Ok(Plan { timeout_ms: Some(wait(a.wait_ms)?), ..own() })
             }
             What::Password => {
                 let a: SecretArgs = args(name, input)?;
@@ -236,7 +245,7 @@ impl Tool for TerminalTool {
             What::Send => {
                 let a: SendArgs = args(name, input)?;
                 let terminal = self.open.get(a.terminal)?;
-                let new = a.lines()?;
+                let (new, ms) = (a.lines()?, wait(a.wait_ms)?);
                 if a.key == Some(Key::CtrlC) {
                     return Ok(own());
                 }
@@ -245,7 +254,7 @@ impl Tool for TerminalTool {
                 let (c, says) = terminal.check(&new, project, &input.to_string())?;
                 let says = if ends { says.replacen("(only Enter)", "(the end of its input)", 1) } else { says };
                 let typed = Some(Typed { shell: os::KIND, line: c.line, also: c.also });
-                Ok(Plan { typed, says: Some(says), timeout_ms: Some(a.wait_ms.unwrap_or(WAIT_MS)), ..Access::Shell(c.whole).into() })
+                Ok(Plan { typed, says: Some(says), timeout_ms: Some(ms), ..Access::Shell(c.whole).into() })
             }
         }
     }
@@ -276,7 +285,7 @@ async fn run(what: What, open: Open, name: &str, job: Job) -> Result<Output, Str
         What::Read => {
             let a: ReadArgs = args(name, &input)?;
             let terminal = open.get(a.terminal)?;
-            let until = Instant::now() + Duration::from_millis(a.wait_ms.unwrap_or(WAIT_MS));
+            let until = Instant::now() + Duration::from_millis(wait(a.wait_ms)?);
             if !terminal.has_news() || a.wait_ms.is_some() {
                 terminal.settles(until, false).await;
             }
@@ -304,7 +313,7 @@ async fn run(what: What, open: Open, name: &str, job: Job) -> Result<Output, Str
         What::Send => {
             let a: SendArgs = args(name, &input)?;
             let terminal = open.get(a.terminal)?;
-            let until = Instant::now() + Duration::from_millis(a.wait_ms.unwrap_or(WAIT_MS));
+            let until = Instant::now() + Duration::from_millis(wait(a.wait_ms)?);
             let lines = a.lines()?;
             let mut left: Option<(usize, String)> = None;
             match a.key {

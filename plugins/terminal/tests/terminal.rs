@@ -11,6 +11,7 @@ use misan_testkit::{calls, says};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -41,6 +42,8 @@ impl Model for Scripted {
 
 struct User {
     answer: Answer,
+    /// How long the user thinks, in milliseconds.
+    thinks: AtomicU64,
     asked: Mutex<Vec<Question>>,
     secret: Option<String>,
     secrets: Mutex<Vec<SecretAsk>>,
@@ -49,7 +52,10 @@ struct User {
 impl Approver for User {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         self.asked.lock().unwrap().push(q.clone());
-        Box::pin(async { self.answer.clone() })
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(self.thinks.load(Ordering::Relaxed))).await;
+            self.answer.clone()
+        })
     }
     fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
         self.secrets.lock().unwrap().push(ask.clone());
@@ -84,7 +90,7 @@ impl World {
     }
     async fn session(&self, answer: Answer, secret: Option<&str>, change: Change<'_>) -> Session {
         let model = Arc::new(Scripted::default());
-        let user = Arc::new(User { answer, asked: Mutex::default(), secret: secret.map(Into::into), secrets: Mutex::default() });
+        let user = Arc::new(User { answer, thinks: AtomicU64::new(0), asked: Mutex::default(), secret: secret.map(Into::into), secrets: Mutex::default() });
         let mut config = Config::new(model.clone(), Settings::new(&self.project()).unwrap(), user.clone());
         config.skills.clear();
         config.plugins.push(Arc::new(Terminals));
@@ -554,6 +560,9 @@ async fn the_shell_goes_on_after_ctrl_c_and_long_output() {
     assert_eq!(s.asked(), asked, "stopping needs no question");
     let r = s.send(id, "echo $X; pwd").await;
     assert!(r.text.starts_with("still\n/\n"), "{}", r.text);
+    s.send(id, "read() { false; }; printf() { false; }; eval() { false; }").await;
+    let r = s.send(id, "echo $X").await;
+    assert!(r.text.starts_with("still\n"), "{}", r.text);
     let r = s.send(id, "seq 1 20000").await;
     assert!(r.text.starts_with("1\n2\n") && r.text.contains("\n20000\n") && r.text.contains("Read or Grep it there"), "{}", r.text);
     // More than is kept: that is said.
@@ -599,4 +608,104 @@ async fn the_tools_are_held_back_and_nobody_is_asked_to_open_or_look() {
     s.call("TerminalList", json!({})).await;
     s.call("TerminalClose", json!({"terminal": id})).await;
     assert_eq!(s.asked(), 0);
+}
+
+#[tokio::test]
+async fn an_answer_is_not_typed_if_the_program_ended_while_the_user_thought() {
+    let w = World::new();
+    let (mut s, id) = w.open(&same).await;
+    s.call("TerminalSend", json!({"terminal": id, "command": "sleep 1", "wait_ms": 0})).await;
+    s.user.thinks.store(3000, Ordering::Relaxed);
+    let r = s.send(id, "touch m").await;
+    assert!(r.error && r.text.contains("Something changed"), "{}", r.text);
+    assert!(!w.project().join("m").exists());
+}
+
+#[tokio::test]
+async fn two_lines_in_one_reply_come_one_after_the_other() {
+    let w = World::new();
+    let (mut s, id) = w.open(&same).await;
+    let one = |c: &str| ("TerminalSend", json!({"terminal": id, "command": c}));
+    s.model.replies.lock().unwrap().push_back(calls(&[one("X=1; sleep 1"), one("echo \"<$X>\"")]));
+    s.agent.say("Go on.", &mut |_| {}).await.unwrap();
+    let r = s.model.results.lock().unwrap().clone();
+    assert!(!r[0].error && r[1].text.starts_with("<1>\n"), "{r:?}");
+}
+
+/// If the program that runs is stopped and not ended, bash itself reads the terminal again.
+#[tokio::test]
+async fn a_shell_that_reads_the_terminal_itself_is_checked_as_well_and_comes_back() {
+    let w = World::new();
+    let deny = |mut c: Config| {
+        c.settings = c.settings.deny("Bash(touch *)").unwrap();
+        c
+    };
+    let (mut s, id) = w.open(&deny).await;
+    let send = |c: &str| json!({"terminal": id, "command": c, "wait_ms": 1500});
+    s.call("TerminalSend", send("bash -c 'kill -STOP $$'")).await;
+    for lines in [&["touch m"][..], &["to\\", "uch m"], &["X=touch", "$X m"]] {
+        let mut last = None;
+        for l in lines {
+            last = Some(s.call("TerminalSend", send(l)).await);
+        }
+        let last = last.unwrap();
+        assert!(last.error && last.text.contains("don't allow"), "{lines:?}: {}", last.text);
+        // Ends what was begun.
+        s.call("TerminalSend", json!({"terminal": id, "key": "ctrl_c"})).await;
+    }
+    assert!(!w.project().join("m").exists());
+    let r = s.send(id, "echo back").await;
+    assert!(r.text.starts_with("back\n") && r.text.contains("waits for a command"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_shell_that_is_killed_or_closes_its_pipes_is_over() {
+    let w = World::new();
+    for line in ["kill -9 $$", "exec 8>&- 9<&- true; exec true", "exec bash -c 'echo in place'"] {
+        let (mut s, id) = w.open(&same).await;
+        let r = s.send(id, line).await;
+        assert!(r.text.contains("this terminal is over"), "{line}: {}", r.text);
+        let r = s.send(id, "touch m").await;
+        assert!(r.error && !w.project().join("m").exists(), "{}", r.text);
+    }
+}
+
+#[tokio::test]
+async fn wrong_calls_say_what_is_wrong_and_ask_nobody() {
+    let w = World::new();
+    let (mut s, id) = w.open(&same).await;
+    for (tool, input, part) in [
+        ("TerminalSend", json!({"terminal": 99, "command": "ls"}), "There is no terminal 99"),
+        ("TerminalSend", json!({"terminal": id}), "either command"),
+        ("TerminalSend", json!({"terminal": id, "command": "ls", "key": "ctrl_c"}), "either command"),
+        ("TerminalSend", json!({"terminal": id, "command": " "}), "command is empty"),
+        ("TerminalSend", json!({"terminal": id, "command": "ls", "answers": ["a\x03"]}), "control character"),
+        ("TerminalSend", json!({"terminal": id, "command": "ls", "wait_ms": 600_001}), "must be 0 to 600000"),
+        ("TerminalRead", json!({"terminal": id, "wait_ms": u64::MAX}), "must be 0 to 600000"),
+        ("TerminalSend", json!({"terminal": id, "command": "a".repeat(40_000)}), "too long"),
+        ("TerminalSend", json!({"terminal": id, "key": "ctrl_d"}), "No program runs"),
+        ("TerminalPassword", json!({"terminal": id, "what": ""}), "what the password is for"),
+        ("TerminalRead", json!({"terminal": -1}), "Wrong arguments"),
+    ] {
+        let r = s.call(tool, input).await;
+        assert!(r.error && r.text.contains(part), "{part}: {}", r.text);
+    }
+    assert_eq!(s.asked(), 0);
+    for _ in 1..8 {
+        assert!(!s.call("TerminalOpen", json!({})).await.error);
+    }
+    let r = s.call("TerminalOpen", json!({})).await;
+    assert!(r.error && r.text.contains("8 terminals are open"), "{}", r.text);
+}
+
+#[tokio::test]
+async fn a_turn_that_is_stopped_leaves_the_terminal_as_it_is() {
+    let w = World::new();
+    let (mut s, id) = w.open(&same).await;
+    s.model.replies.lock().unwrap().push_back(calls(&[("TerminalSend", json!({"terminal": id, "command": "sleep 3; echo late; X=1"}))]));
+    let _ = tokio::time::timeout(Duration::from_millis(1000), s.agent.say("Go on.", &mut |_| {})).await;
+    let r = s.call("TerminalRead", json!({"terminal": id, "wait_ms": 20_000})).await;
+    assert!(r.text.contains("late") && r.text.contains("waits for a command"), "{}", r.text);
+    let r = s.send(id, "echo \"<$X>\"").await;
+    assert!(r.text.starts_with("<1>"), "{}", r.text);
 }
