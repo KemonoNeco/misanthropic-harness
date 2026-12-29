@@ -25,6 +25,8 @@ const STEP: Duration = Duration::from_secs(10);
 const MOST_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Free memory changes by so much while nothing happens.
 const SLACK_MB: u64 = 512;
+/// What the end of a server and the looks at memory may take beside the measuring. A lab takes it off the time that a start has.
+pub const ASIDE: Duration = Duration::from_secs(20);
 
 /// Speeds from one pass through the test requests. More is better in all.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -134,7 +136,8 @@ pub trait Lab: Send {
     fn look(&mut self) -> BoxFuture<'_, Look>;
     /// Returns false if the user stopped it meanwhile.
     fn wait(&mut self, time: Duration) -> BoxFuture<'_, bool>;
-    /// Starts the server with these settings, sends the test requests and ends it. Takes no longer than `most`.
+    /// Starts the server with these settings, sends the test requests and ends it. Takes no longer than `most`, and can keep
+    /// `ASIDE` of that for all but the measuring.
     fn measure<'a>(&'a mut self, options: &'a Options, most: Duration) -> BoxFuture<'a, Result<Measured, Broke>>;
     /// Hears how it goes on.
     fn tell(&mut self, _: &str) {}
@@ -191,7 +194,7 @@ pub struct Report {
     pub compared: Vec<Compared>,
     /// What was not tried, with the reason.
     pub not_tried: Vec<String>,
-    /// With the settings from the start, and with the recommended ones.
+    /// With the settings from the start, and with the recommended ones. After a gain, each sample is one round of the last check.
     pub before: Option<Measured>,
     pub after: Option<Measured>,
     /// Without the time it waited, which stands beside it.
@@ -208,16 +211,23 @@ enum End {
     Enough(String),
 }
 
+/// Old and new speeds, for each round.
+type Pairs = Vec<(Speeds, Speeds)>;
+
 struct Tuning<'a> {
     lab: &'a mut dyn Lab,
     effort: Effort,
     started: Duration,
     waited: Duration,
+    /// The longest start that gave a result, with the look before it.
     longest: Duration,
+    /// Time that no start may use, since what won so far has to be checked once more.
+    keep: Duration,
     /// How much a start needs, as far as that is known.
     need_mb: Option<u64>,
-    /// What was free before the first start.
+    /// What was free before the first start, in all and on the cards.
     had_mb: Option<u64>,
+    had_card_mb: Option<u64>,
     /// All samples so far, to know the noise of this computer: sums of squares and what they are worth, for each speed.
     noise: [(f64, f64); 3],
     last_old: Option<Measured>,
@@ -230,7 +240,24 @@ fn minutes(time: Duration) -> String {
     if seconds < 90 { format!("{seconds} seconds") } else { format!("{} minutes", (seconds + 30) / 60) }
 }
 
-impl Tuning<'_> {
+impl<'a> Tuning<'a> {
+    fn new(lab: &'a mut dyn Lab, effort: Effort, need_mb: Option<u64>) -> Tuning<'a> {
+        let started = lab.now();
+        Tuning {
+            lab,
+            effort,
+            started,
+            waited: Duration::ZERO,
+            longest: Duration::ZERO,
+            keep: Duration::ZERO,
+            need_mb,
+            had_mb: None,
+            had_card_mb: None,
+            noise: Default::default(),
+            last_old: None,
+        }
+    }
+
     fn spent(&self) -> Duration {
         self.lab.now().saturating_sub(self.started).saturating_sub(self.waited)
     }
@@ -239,41 +266,48 @@ impl Tuning<'_> {
         self.effort.limit.saturating_sub(self.spent())
     }
 
-    /// Waits until nothing else works and there is enough memory. This time does not count.
+    /// What is missing of the memory that a start needs.
+    fn short(&self, look: &Look) -> Option<String> {
+        let lacks = |had: Option<u64>, free: Option<u64>, what: &str| {
+            // It fit once with what was free then, so no more is needed than that.
+            let need = self.need_mb.into_iter().chain(had.map(|h| h.saturating_sub(SLACK_MB))).min()?;
+            free.filter(|free| *free < need).map(|free| format!("{need} MB of {what} are needed and only {free} MB are free"))
+        };
+        // Other memory can't make up for a full card, since the server would only get slower. How much of the server goes on the
+        // cards is not known before the first start.
+        let card = self.had_card_mb.and_then(|had| lacks(Some(had), look.card_free_mb, "memory on the graphics card"));
+        card.or_else(|| lacks(self.had_mb, look.free_mb, "memory"))
+    }
+
+    /// Waits until nothing else works and there is enough memory. The time does not count from the look on that found it busy.
     async fn quiet(&mut self) -> Result<(), End> {
-        let began = self.lab.now();
-        let result = self.quiet_now().await;
-        self.waited += self.lab.now().saturating_sub(began);
+        let mut since = None;
+        let result = self.quiet_now(&mut since).await;
+        self.waited += since.map_or(Duration::ZERO, |since| self.lab.now().saturating_sub(since));
         result
     }
 
-    async fn quiet_now(&mut self) -> Result<(), End> {
-        let until = self.lab.now() + MOST_WAIT;
-        let mut told = false;
+    /// `since` is when it began to wait, if it has to.
+    async fn quiet_now(&mut self, since: &mut Option<Duration>) -> Result<(), End> {
         loop {
             let look = self.lab.look().await;
-            // It fit once with what was free then, so no more is needed than that.
-            let need = match (self.need_mb, self.had_mb) {
-                (Some(need), Some(had)) => Some(need.min(had.saturating_sub(SLACK_MB))),
-                (need, had) => need.or(had.map(|h| h.saturating_sub(SLACK_MB))),
-            };
-            let short = match (need, look.free_mb) {
-                (_, None) => return Err(End::Outcome(Outcome::Failed("How much memory is free could not be found out, so nothing was started.".into()))),
-                (Some(need), Some(free)) if free < need => Some(format!("{need} MB of memory are needed and only {free} MB are free")),
-                _ => None,
-            };
-            let Some(why) = look.busy.clone().or(short.clone()) else {
+            if look.free_mb.is_none() {
+                return Err(End::Outcome(Outcome::Failed("How much memory is free could not be found out, so nothing was started.".into())));
+            }
+            let Some(why) = look.busy.clone().or_else(|| self.short(&look)) else {
                 self.had_mb = self.had_mb.or(look.free_mb);
+                self.had_card_mb = self.had_card_mb.or(look.card_free_mb);
                 return Ok(());
             };
-            if self.lab.now() >= until {
+            let now = self.lab.now();
+            if since.is_none() {
+                self.lab.tell(&format!("Waiting: {why}."));
+            }
+            if now >= *since.get_or_insert(now) + MOST_WAIT {
                 return Err(match look.busy {
                     Some(why) => End::Outcome(Outcome::TooBusy(why)),
                     None => End::Skip(format!("{why}.")),
                 });
-            }
-            if !std::mem::replace(&mut told, true) {
-                self.lab.tell(&format!("Waiting: {why}."));
             }
             if !self.lab.wait(STEP).await {
                 return Err(End::Outcome(Outcome::Stopped));
@@ -282,11 +316,14 @@ impl Tuning<'_> {
     }
 
     async fn measure(&mut self, options: &Options) -> Result<Measured, End> {
+        let began = self.spent();
+        // Even the look before it could take longer than that.
+        if self.left().saturating_sub(self.keep) <= ASIDE {
+            return Err(End::Enough("There was no time left.".into()));
+        }
         self.quiet().await?;
-        let (began, most) = (self.lab.now(), self.left());
-        let measured = self.lab.measure(options, most).await;
-        self.longest = self.longest.max(self.lab.now().saturating_sub(began));
-        let m = match measured {
+        let most = self.left().saturating_sub(self.keep);
+        let m = match self.lab.measure(options, most).await {
             Ok(m) => m,
             Err(Broke::NoMemory(why)) => return Err(End::Enough(format!("The server ran out of memory, so nothing more was tried. {why}"))),
             Err(Broke::Failed(why)) => return Err(End::Skip(why)),
@@ -296,6 +333,7 @@ impl Tuning<'_> {
         if m.samples.is_empty() || !m.samples.iter().all(Speeds::sound) {
             return Err(End::Skip("The server did not say how fast it was.".into()));
         }
+        self.longest = self.longest.max(self.spent().saturating_sub(began));
         for (aim, all) in SPEEDS.into_iter().zip(&mut self.noise) {
             let (variance, worth) = m.spread(aim);
             *all = (all.0 + variance * worth, all.1 + worth);
@@ -313,37 +351,33 @@ impl Tuning<'_> {
     ///
     /// `pairs` holds rounds that compared the same settings before. They count for what other speeds lose, which is a small
     /// difference that a few rounds can miss or make up. This adds its own to them.
-    async fn compare(&mut self, old: &Options, new: &Options, try_: &Try, pairs: &mut Vec<(Speeds, Speeds)>) -> Result<(Compared, Measured), End> {
+    ///
+    /// Also returns what the old and the new settings gave in each round.
+    async fn compare(&mut self, old: &Options, new: &Options, try_: &Try, pairs: &mut Pairs) -> Result<(Compared, [Vec<Measured>; 2]), End> {
         let aim = try_.aim;
-        let (mut olds, mut news): (Vec<Speeds>, Vec<Speeds>) = (vec![], vec![]);
-        let mut last_new = None;
+        let (mut olds, mut news): (Vec<Measured>, Vec<Measured>) = (vec![], vec![]);
         let mut result = Compared { option: try_.option.clone(), value: try_.value.clone(), rounds: vec![], needed: GAIN, won: false, why: String::new() };
         for round in 0..self.effort.rounds {
             if round % 2 == 0 {
                 if self.last_old.is_none() {
                     self.last_old = Some(self.measure(old).await?);
                 }
-                olds.push(self.last_old.as_ref().map(Measured::speeds).unwrap_or_default());
-                let m = self.measure(new).await?;
-                news.push(m.speeds());
-                last_new = Some(m);
+                olds.extend(self.last_old.clone());
+                news.push(self.measure(new).await?);
             } else {
-                let m = self.measure(new).await?;
-                news.push(m.speeds());
-                last_new = Some(m);
+                news.push(self.measure(new).await?);
                 // It has to be known even if the next start fails.
                 self.last_old = None;
-                let m = self.measure(old).await?;
-                olds.push(m.speeds());
-                self.last_old = Some(m);
+                self.last_old = Some(self.measure(old).await?);
+                olds.extend(self.last_old.clone());
             }
-            let room = |m: &Option<Measured>| m.as_ref().and_then(|m| m.context);
-            if room(&self.last_old) != room(&last_new) {
+            let (o, n) = (&olds[round], &news[round]);
+            if o.context != n.context {
                 let shown = |n: Option<u64>| n.map_or("a number of tokens that is not known".into(), |n| format!("{n} tokens"));
-                let (old, new) = (shown(room(&self.last_old)), shown(room(&last_new)));
+                let (old, new) = (shown(o.context), shown(n.context));
                 return Err(End::Skip(format!("A conversation can have {new} with it and {old} without, so the two can't be compared.")));
             }
-            let (o, n) = (olds[olds.len() - 1], news[news.len() - 1]);
+            let (o, n) = (o.speeds(), n.speeds());
             pairs.push((o, n));
             result.rounds.push(n.of(aim) / o.of(aim));
             let lost = result.rounds.iter().filter(|r| **r <= 1.0).count();
@@ -353,7 +387,7 @@ impl Tuning<'_> {
         }
         // The old settings did not change, so what they gained or lost is the computer's.
         let drift = match (olds.first(), olds.last()) {
-            (Some(a), Some(b)) => (b.of(aim) / a.of(aim) - 1.0).abs(),
+            (Some(a), Some(b)) => (b.speeds().of(aim) / a.speeds().of(aim) - 1.0).abs(),
             _ => 0.0,
         };
         result.needed = GAIN.max(2.0 * self.noise(aim)).max(2.0 * drift);
@@ -371,7 +405,19 @@ impl Tuning<'_> {
             result.won = true;
             format!("It gained {} in {wins} of {} rounds.", percent(gain), self.effort.rounds)
         };
-        Ok((result, last_new.unwrap_or_default()))
+        Ok((result, [olds, news]))
+    }
+}
+
+/// What the rounds of a comparison gave with the same settings, as one result. The last start alone could have been a slow one.
+fn together(rounds: &[Measured]) -> Measured {
+    let middle = |of: fn(&Measured) -> Option<f64>| Some(median(rounds.iter().filter_map(of))).filter(|m| !m.is_nan());
+    Measured {
+        samples: rounds.iter().map(Measured::speeds).collect(),
+        memory_mb: middle(|m| m.memory_mb.map(|mb| mb as f64)).map(|mb| mb as u64),
+        context: rounds.last().and_then(|m| m.context),
+        cached: middle(|m| m.cached),
+        cached_after: middle(|m| m.cached_after),
     }
 }
 
@@ -389,18 +435,7 @@ pub async fn tune(lab: &mut dyn Lab, effort: Effort, now: &Options, tries: &Trie
         seconds: 0,
         waited: 0,
     };
-    let started = lab.now();
-    let mut t = Tuning {
-        lab,
-        effort,
-        started,
-        waited: Duration::ZERO,
-        longest: Duration::ZERO,
-        need_mb,
-        had_mb: None,
-        noise: Default::default(),
-        last_old: None,
-    };
+    let mut t = Tuning::new(lab, effort, need_mb);
     let outcome = search(&mut t, now, tries, &mut report).await;
     report.seconds = t.spent().as_secs();
     report.waited = t.waited.as_secs();
@@ -425,31 +460,35 @@ async fn search(t: &mut Tuning<'_>, start: &Options, tries: &Tries, report: &mut
     };
     report.before = Some(first.clone());
     t.last_old = Some(first);
-    let (mut best, mut changed) = (start.clone(), Options::new());
-    // The one setting that won, with its rounds, as long as there is only one.
-    let mut only: Option<(Aim, Vec<(Speeds, Speeds)>)> = None;
+    let mut best = start.clone();
+    // Of all that won, and the rounds of the first. They compared the same as the last check only if nothing else won.
+    let (mut aims, mut rounds) = (vec![], Pairs::new());
     for (i, try_) in tries.all.iter().enumerate() {
         let name = crate::plan::shown(&try_.option, &try_.value);
-        // A start more or less can take a little longer than all before it.
-        let needed = (t.longest + t.longest / 4) * (2 * t.effort.starts());
-        if t.left() < needed {
+        // For one comparison. A start more or less can take a little longer than all before it.
+        let needed = (t.longest + t.longest / 4) * t.effort.starts() + ASIDE;
+        if t.left() < 2 * needed {
             let rest = tries.all[i..].iter().map(|r| format!("{}: There was no time left for it.", crate::plan::shown(&r.option, &r.value)));
             report.not_tried.extend(rest);
             break;
         }
+        t.keep = needed;
         t.lab.tell(&format!("Trying {name} ({} of {}).", i + 1, tries.all.len()));
         let mut new = best.clone();
+        for (name, value) in &try_.with {
+            new.entry(name.clone()).or_insert_with(|| value.clone());
+        }
         new.insert(try_.option.clone(), try_.value.clone());
         let mut pairs = vec![];
         match t.compare(&best, &new, try_, &mut pairs).await {
-            Ok((compared, measured)) => {
+            Ok((compared, [_, mut news])) => {
                 t.lab.tell(&compared.why);
                 if compared.won {
                     best = new;
-                    changed.insert(try_.option.clone(), try_.value.clone());
-                    t.last_old = Some(measured);
+                    t.last_old = news.pop();
                     // A second value of the same setting was compared with the first, not with yours.
-                    only = only.is_none().then_some((try_.aim, pairs)).filter(|_| changed.len() == 1);
+                    rounds = if aims.is_empty() { pairs } else { vec![] };
+                    aims.push(try_.aim);
                 }
                 report.compared.push(compared);
             }
@@ -466,25 +505,26 @@ async fn search(t: &mut Tuning<'_>, start: &Options, tries: &Tries, report: &mut
             }
         }
     }
-    if changed.is_empty() {
+    let Some(&first) = aims.first() else {
         return if report.compared.is_empty() { Outcome::Failed("No setting could be compared.".into()) } else { Outcome::AlreadyFastest };
-    }
+    };
     // All together once more against the settings from the start. Gains don't always add up, and one of many can win by luck.
     t.lab.tell("Checking what won against your settings once more.");
-    t.last_old = None;
-    let (aim, mut pairs) = only.unwrap_or((Aim::Turn, vec![]));
+    (t.last_old, t.keep) = (None, Duration::ZERO);
+    // A round of an agent is mostly writing, so it shows little of what several settings gained in reading.
+    let aim = if aims.iter().all(|a| *a == first) { first } else { Aim::Turn };
     let all = Try { option: "all changes together".into(), value: String::new(), aim, with: Options::new() };
-    match t.compare(start, &best, &all, &mut pairs).await {
-        Ok((compared, after)) => {
-            let before = t.last_old.clone().unwrap_or_default();
+    match t.compare(start, &best, &all, &mut rounds).await {
+        Ok((compared, both)) => {
             t.lab.tell(&compared.why);
             let won = compared.won;
             report.compared.push(compared);
             if !won {
                 return Outcome::AlreadyFastest;
             }
+            let [before, after] = both.map(|rounds| together(&rounds));
             report.gain = Some(after.speeds().turn / before.speeds().turn - 1.0);
-            report.changes = changed;
+            report.changes = best.into_iter().filter(|(name, value)| start.get(name) != Some(value)).collect();
             report.before = Some(before);
             report.after = Some(after);
             Outcome::Faster
@@ -498,9 +538,10 @@ async fn search(t: &mut Tuning<'_>, start: &Options, tries: &Tries, report: &mut
 #[derive(Clone, Debug, PartialEq)]
 pub enum Recheck {
     Keep,
-    /// A new tune is worth it. It is not started.
+    /// They got worse or don't work any more, so a new tune is worth it. It is not started.
     TuneAgain(String),
     TooBusy(String),
+    /// They could not be measured, which says nothing about them.
     Failed(String),
     Stopped,
 }
@@ -508,18 +549,7 @@ pub enum Recheck {
 /// Measures the settings again, and compares that with what was saved. Asks twice before it says that something got worse, since
 /// one slow start proves nothing.
 pub async fn recheck(lab: &mut dyn Lab, options: &Options, saved: &Measured, need_mb: Option<u64>) -> (Recheck, Option<Measured>) {
-    let started = lab.now();
-    let mut t = Tuning {
-        lab,
-        effort: Effort::QUICK,
-        started,
-        waited: Duration::ZERO,
-        longest: Duration::ZERO,
-        need_mb,
-        had_mb: None,
-        noise: Default::default(),
-        last_old: None,
-    };
+    let mut t = Tuning::new(lab, Effort::QUICK, need_mb);
     let mut last = None;
     let mut verdict = Recheck::Keep;
     for _ in 0..2 {
@@ -529,7 +559,9 @@ pub async fn recheck(lab: &mut dyn Lab, options: &Options, saved: &Measured, nee
             Err(End::Outcome(Outcome::TooBusy(why))) => return (Recheck::TooBusy(why), last),
             Err(End::Outcome(Outcome::Failed(why))) => return (Recheck::Failed(why), last),
             Err(End::Outcome(_)) => return (Recheck::Failed("It ended for no known reason.".into()), last),
-            Err(End::Skip(why) | End::Enough(why)) => return (Recheck::TuneAgain(format!("The settings could not be measured any more: {why}")), last),
+            // A tune would end in the same way.
+            Err(End::Skip(why)) => return (Recheck::Failed(format!("The settings could not be measured: {why}")), last),
+            Err(End::Enough(why)) => return (Recheck::TuneAgain(format!("The settings could not be measured any more: {why}")), last),
         };
         let worse = worse(saved, &m);
         last = Some(m);

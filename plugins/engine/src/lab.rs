@@ -24,7 +24,7 @@ const PRINTED: usize = 256 * 1024;
 /// How long the memory of a card may take to be free again after a server ended.
 const SETTLE: Duration = Duration::from_secs(10);
 /// What an end and the look at memory take beside the measuring.
-const ASIDE: Duration = Duration::from_secs(20);
+const ASIDE: Duration = crate::tune::ASIDE;
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq)]

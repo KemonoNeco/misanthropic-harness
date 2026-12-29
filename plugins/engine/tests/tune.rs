@@ -35,10 +35,18 @@ struct Pc {
     /// How much faster it gets in an hour.
     drift: f64,
     takes: Duration,
+    /// How much longer each start takes than the one before, as a factor, and how long a start with some settings takes besides.
+    slows: f64,
+    longer: BTreeMap<String, Duration>,
+    /// What a look costs, and the end of a server.
+    look_takes: Duration,
+    end_takes: Duration,
     /// Until when it is busy, and what is free.
     busy_until: Duration,
     free: u64,
-    /// Settings that end in this way.
+    /// What is free from some time on, in all and on the cards.
+    free_from: Vec<(Duration, u64, Option<u64>)>,
+    /// Settings that end in this way. One that takes too long uses all the time that it gets.
     breaks: BTreeMap<String, Broke>,
     /// All that was started, and when.
     log: Vec<(Options, Duration)>,
@@ -46,6 +54,11 @@ struct Pc {
     stop_after: usize,
     /// How fast each start writes, over and over. Empty if the settings say it.
     script: Vec<f64>,
+    /// How much memory each start takes, over and over.
+    takes_mb: Vec<u64>,
+    /// How many tokens an agent's round reads and writes.
+    round: (f64, f64),
+    told: Vec<String>,
 }
 
 impl Pc {
@@ -58,17 +71,29 @@ impl Pc {
             start_noise: 0.0,
             drift: 0.0,
             takes: Duration::from_secs(30),
+            slows: 1.0,
+            longer: BTreeMap::new(),
+            look_takes: Duration::ZERO,
+            end_takes: Duration::ZERO,
             busy_until: Duration::ZERO,
             free: 30_000,
+            free_from: vec![],
             breaks: BTreeMap::new(),
             log: vec![],
             looked_free: false,
             stop_after: usize::MAX,
             script: vec![],
+            takes_mb: vec![20_000],
+            round: (3000.0, 500.0),
+            told: vec![],
         }
     }
     fn faster(mut self, setting: &str, read: f64, write: f64) -> Pc {
         self.factors.insert(setting.into(), (read, write));
+        self
+    }
+    fn breaking(mut self, setting: &str, how: Broke) -> Pc {
+        self.breaks.insert(setting.into(), how);
         self
     }
 }
@@ -82,10 +107,11 @@ impl Lab for Pc {
         self.now
     }
     fn look(&mut self) -> BoxFuture<'_, Look> {
+        self.now += self.look_takes;
         let busy = (self.now < self.busy_until).then(|| "a game runs".into());
         self.looked_free = busy.is_none();
-        let free_mb = Some(self.free);
-        Box::pin(async move { Look { busy, free_mb, card_free_mb: None } })
+        let (_, free, card_free_mb) = self.free_from.iter().rfind(|(from, ..)| *from <= self.now).copied().unwrap_or((self.now, self.free, None));
+        Box::pin(async move { Look { busy, free_mb: Some(free), card_free_mb } })
     }
     fn wait(&mut self, time: Duration) -> BoxFuture<'_, bool> {
         self.now += time;
@@ -98,13 +124,17 @@ impl Lab for Pc {
             if self.log.len() > self.stop_after {
                 return Err(Broke::Stopped);
             }
-            if self.takes > most {
+            let breaks = names(options).iter().find_map(|n| self.breaks.get(n)).cloned();
+            let longer: Duration = names(options).iter().filter_map(|n| self.longer.get(n)).sum();
+            let takes = self.takes.mul_f64(self.slows.powi(self.log.len() as i32 - 1)) + longer;
+            // The real lab keeps this for itself, too.
+            if breaks == Some(Broke::TooLong) || takes > most.saturating_sub(ASIDE) {
                 self.now += most;
                 return Err(Broke::TooLong);
             }
-            self.now += self.takes;
-            if let Some(b) = names(options).iter().find_map(|n| self.breaks.get(n)) {
-                return Err(b.clone());
+            self.now += takes + self.end_takes;
+            if let Some(b) = breaks {
+                return Err(b);
             }
             let (mut read, mut write) = (1000.0, 50.0);
             for (r, w) in names(options).iter().filter_map(|n| self.factors.get(n)) {
@@ -117,11 +147,15 @@ impl Lab for Pc {
             let mut sample = || {
                 let mut one = |x: f64| x * all * (1.0 + self.noise * self.dice.bell());
                 let (read, write) = (one(read), one(write));
-                Speeds { read, write, turn: 3600.0 / (3000.0 / read + 500.0 / write) }
+                Speeds { read, write, turn: 3600.0 / (self.round.0 / read + self.round.1 / write) }
             };
-            Ok(Measured { samples: vec![sample(), sample(), sample()], memory_mb: Some(20_000), ..Measured::default() })
+            let samples = vec![sample(), sample(), sample()];
+            Ok(Measured { samples, memory_mb: Some(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()]), ..Measured::default() })
         })();
         Box::pin(async move { result })
+    }
+    fn tell(&mut self, text: &str) {
+        self.told.push(text.into());
     }
 }
 
@@ -194,6 +228,73 @@ fn a_winner_gains_enough_beyond_noise_and_drift_and_costs_little_elsewhere() {
     assert_eq!((Effort::QUICK.limit.as_secs(), Effort::THOROUGH.limit.as_secs()), (1200, 7200));
 }
 
+/// Q7, for the check of all that won.
+#[test]
+fn winners_are_checked_by_the_speed_that_all_of_them_were_meant_to_raise() {
+    // A round of an agent is mostly writing here, so reading twice as fast hardly shows in it.
+    let pc = || {
+        let mut pc = Pc::new(1).faster("a=1", 1.5, 1.0).faster("a=2", 2.0, 1.0).faster("b=1", 1.0, 1.2);
+        pc.round = (200.0, 2000.0);
+        pc
+    };
+    let (small, large, other) = (("a", "1", Aim::Read), ("a", "2", Aim::Read), ("b", "1", Aim::Write));
+    for effort in [Effort::QUICK, Effort::THOROUGH] {
+        let r = run(&mut pc(), effort, &Options::new(), &tries(&[small, large]));
+        assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &options(&[("a", "2")])), "{r}");
+        assert!((r.compared[2].rounds[0] - 2.0).abs() < 0.001, "{r}");
+        // Settings for different speeds have to make the whole round faster.
+        let r = run(&mut pc(), effort, &Options::new(), &tries(&[small, large, other]));
+        assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &options(&[("a", "2"), ("b", "1")])), "{r}");
+        assert!((r.compared[3].rounds[0] - 1.2).abs() < 0.01, "{r}");
+    }
+    // Three values in turn, each of which costs 1% of the reading. All of it counts, and not what the last one cost.
+    let mut pc = Pc::new(1).faster("a=1", 0.99, 1.1).faster("a=2", 0.98, 1.21).faster("a=3", 0.97, 1.331);
+    let r = run(&mut pc, Effort::QUICK, &Options::new(), &tries(&[("a", "1", Aim::Write), ("a", "2", Aim::Write), ("a", "3", Aim::Write)]));
+    assert!(r.outcome == Outcome::AlreadyFastest && r.compared[2].won && r.compared[3].why.contains("another speed lost 3.0%"), "{r}");
+}
+
+/// Q6, for settings that need another one along with them.
+#[test]
+fn what_has_to_be_set_along_is_set_unless_you_set_it() {
+    let with = |all: &[(&str, &str)], mut t: Try| {
+        t.with = options(all);
+        t
+    };
+    let mut t = tries(&[("a", "1", Aim::Write), ("a", "2", Aim::Write), ("b", "1", Aim::Write)]);
+    t.all = t.all.into_iter().map(|one| with(&[("x", "4"), ("y", "5")], one)).collect();
+    // `b` loses, so it leaves no trace.
+    t.all[2].with.insert("z".into(), "6".into());
+    let mut pc = Pc::new(1).faster("a=1", 1.0, 1.2).faster("a=2", 1.0, 1.5);
+    let r = run(&mut pc, Effort::QUICK, &options(&[("y", "9")]), &t);
+    assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &options(&[("a", "2"), ("x", "4")])), "{r}");
+    let tried: Vec<_> = pc.log.iter().filter(|(o, _)| o.contains_key("a")).collect();
+    assert!(tried.iter().all(|(o, _)| o["x"] == "4") && pc.log.iter().all(|(o, _)| o["y"] == "9"));
+    assert!(pc.log.iter().any(|(o, _)| names(o) == ["a=2", "b=1", "x=4", "y=9", "z=6"]));
+    // What won before stays as well.
+    let mut first = Pc::new(1).faster("x=8", 1.0, 1.2).faster("a=1", 1.0, 1.2);
+    let mut t = tries(&[("x", "8", Aim::Write), ("a", "1", Aim::Write)]);
+    t.all[1].with = options(&[("x", "4")]);
+    assert_eq!(run(&mut first, Effort::QUICK, &Options::new(), &t).changes, options(&[("a", "1"), ("x", "8")]));
+}
+
+/// Q7 and Q23: what a tune says about the speed is later compared with a recheck.
+#[test]
+fn the_speeds_before_and_after_come_from_all_rounds_of_the_last_check() {
+    let mut pc = Pc::new(1);
+    // Old, new, new, old, new, new, old, new, for the setting and once more for the check. The last start is a slow one.
+    pc.script = vec![50.0, 60.0, 60.0, 50.0, 60.0, 60.0, 50.0, 30.0];
+    pc.takes_mb = vec![18_000, 20_000, 20_000, 18_000, 20_000, 20_000, 18_000, 29_000];
+    let r = run(&mut pc, Effort::THOROUGH, &Options::new(), &tries(&[("a", "1", Aim::Write)]));
+    let (before, after) = (r.before.clone().unwrap(), r.after.clone().unwrap());
+    let all = (r.outcome.clone(), before.speeds().write.round(), after.speeds().write.round(), before.memory_mb, after.memory_mb);
+    assert_eq!(all, (Outcome::Faster, 50.0, 60.0, Some(18_000), Some(20_000)), "{r}");
+    assert!(r.gain.is_some_and(|g| (g - (after.speeds().turn / before.speeds().turn - 1.0)).abs() < 0.001 && g > 0.1), "{:?}", r.gain);
+    let mut slow = Pc::new(1);
+    slow.script = vec![35.0];
+    let verdict = futures::executor::block_on(recheck(&mut slow, &Options::new(), &after, None)).0;
+    assert!(matches!(&verdict, Recheck::TuneAgain(why) if why.contains("writes at 58%")), "{verdict:?}");
+}
+
 /// Q8, and that it is no use of a tuner that finds nothing.
 #[test]
 fn identical_settings_seldom_win_and_faster_ones_mostly_do() {
@@ -205,18 +306,23 @@ fn identical_settings_seldom_win_and_faster_ones_mostly_do() {
         (Effort::THOROUGH, 0.03, 0.03, 600),
         (Effort::THOROUGH, 0.01, 0.0, 990),
     ] {
-        let (mut lucky, mut found) = (0, 0);
+        // Alike in what they are for, so that a check of several winners is judged by that.
+        let alike = FIVE.map(|(option, value, _)| (option, value, Aim::Read));
+        let (mut lucky, mut lucky_alike, mut found) = (0, 0, 0);
         for seed in 0..1000 {
             let mut pc = Pc::new(seed);
             (pc.noise, pc.start_noise) = (noise, start_noise);
             lucky += (run(&mut pc, effort, &Options::new(), &tries(&FIVE)).outcome == Outcome::Faster) as u32;
+            let mut pc = Pc::new(seed + 9000);
+            (pc.noise, pc.start_noise) = (noise, start_noise);
+            lucky_alike += (run(&mut pc, effort, &Options::new(), &tries(&alike)).outcome == Outcome::Faster) as u32;
             let mut pc = Pc::new(seed + 5000).faster("a=1", 1.0, 1.25);
             (pc.noise, pc.start_noise) = (noise, start_noise);
             let r = run(&mut pc, effort, &Options::new(), &tries(&FIVE[..1]));
             found += (r.changes == options(&[("a", "1")])) as u32;
         }
-        println!("{effort:?} {noise} {start_noise}: {lucky} of 1000 by luck, {found} of 1000 found");
-        assert!(lucky <= 50 && found >= least, "{lucky} of 1000 won by luck, {found} of 1000 were found");
+        println!("{effort:?} {noise} {start_noise}: {lucky} and {lucky_alike} of 1000 by luck, {found} of 1000 found");
+        assert!(lucky <= 50 && lucky_alike <= 50 && found >= least, "{lucky} and {lucky_alike} of 1000 won by luck, {found} of 1000 were found");
     }
 }
 
@@ -276,6 +382,47 @@ fn it_waits_for_memory_and_a_quiet_computer_and_ends_at_the_first_crash_for_lack
     assert!(r.not_tried[0].contains("out of memory") && r.not_tried.len() == 4, "{:?}", r.not_tried);
 }
 
+/// Q11, when another program takes memory while it tunes.
+#[test]
+fn it_waits_when_memory_is_taken_between_two_starts() {
+    let went = |need, all: &[(u64, u64, Option<u64>)]| {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        pc.free_from = all.iter().map(|(at, free, card)| (Duration::from_secs(1000 + at), *free, *card)).collect();
+        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), need));
+        (r, pc)
+    };
+    // There is always enough beside the card.
+    let card = [(0, 90_000, Some(23_000)), (50, 67_100, Some(100)), (400, 90_000, Some(23_000))];
+    let all = [(0, 30_000, None), (50, 12_000, None), (400, 30_000, None)];
+    for (need, memory, why) in [
+        (Some(20_000), card, "20000 MB of memory on the graphics card are needed and only 100 MB are free"),
+        (None, card, "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
+        // More than the card holds was never on it.
+        (Some(60_000), card, "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
+        (Some(20_000), all, "20000 MB of memory are needed and only 12000 MB are free"),
+        (None, all, "29488 MB of memory are needed and only 12000 MB are free"),
+    ] {
+        let (r, pc) = went(need, &memory);
+        assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 340), "{r}");
+        assert!(pc.log.len() > 5 && pc.log.iter().all(|(_, at)| !(1050..1400).contains(&at.as_secs())));
+        assert!(pc.told.contains(&format!("Waiting: {why}.")), "{:?}", pc.told);
+    }
+    // What does not come back is said.
+    let (r, pc) = went(Some(20_000), &card[..2]);
+    assert!(matches!(r.outcome, Outcome::Failed(_)) && r.not_tried[0].contains("on the graphics card are needed"), "{r}");
+    assert!(pc.log.len() == 2 && r.waited == 600);
+    // A little less, or still enough for all of it, or a card that was too small from the start, is no reason to wait.
+    for (need, memory) in [
+        (None, [(0, 90_000, Some(23_000)), (50, 89_600, Some(22_600))]),
+        (Some(20_000), [(0, 90_000, Some(23_000)), (50, 88_000, Some(21_000))]),
+        (Some(20_000), [(0, 90_000, Some(8_000)), (50, 89_600, Some(7_600))]),
+        (Some(20_000), [(0, 90_000, Some(23_000)), (50, 90_000, None)]),
+    ] {
+        let (r, _) = went(need, &memory);
+        assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 0), "{r}");
+    }
+}
+
 /// Q12, for the part that needs no real models.
 #[test]
 fn it_stays_within_its_time_however_long_a_start_takes() {
@@ -296,6 +443,53 @@ fn it_stays_within_its_time_however_long_a_start_takes() {
             }
         }
     }
+}
+
+/// Q12, and that what won so far still counts.
+#[test]
+fn a_start_that_never_ends_costs_nothing_that_won_before() {
+    for effort in [Effort::QUICK, Effort::THOROUGH] {
+        for (seconds, look) in [(1, 0), (1, 3), (30, 0), (30, 15), (60, 1)] {
+            let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5).breaking("b=1", Broke::TooLong);
+            (pc.takes, pc.look_takes) = (Duration::from_secs(seconds), Duration::from_secs(look));
+            let began = pc.now;
+            let r = run(&mut pc, effort, &Options::new(), &tries(&FIVE));
+            assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &options(&[("a", "1")])), "{seconds} {look}: {r}");
+            assert!(r.not_tried[0].contains("b 1: There was no time left") && r.not_tried.len() == 4, "{r}");
+            assert!(pc.now - began <= effort.limit, "{seconds} {look}: {r}");
+        }
+    }
+    // One that fails late says nothing about how long the others take.
+    let mut pc = Pc::new(1).faster("c=1", 1.0, 1.5).breaking("b=1", Broke::Failed("It does not know this value.".into()));
+    pc.longer.insert("b=1".into(), Duration::from_secs(300));
+    assert_eq!(run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE)).changes, options(&[("c", "1")]));
+}
+
+/// Q12: only waiting is left out of the limit, and not what a look costs.
+#[test]
+fn slow_looks_count_and_are_not_called_waiting() {
+    for effort in [Effort::QUICK, Effort::THOROUGH] {
+        let all = [(1, 2, 1.0), (30, 2, 1.0), (30, 10, 1.2), (60, 15, 1.15), (100, 5, 1.1), (290, 15, 1.0), (340, 15, 1.3), (590, 15, 1.0)];
+        for (seconds, look, slows) in all {
+            let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+            (pc.takes, pc.look_takes, pc.slows) = (Duration::from_secs(seconds), Duration::from_secs(look), slows);
+            let began = pc.now;
+            let r = run(&mut pc, effort, &Options::new(), &tries(&FIVE));
+            assert!(pc.now - began <= effort.limit && r.waited == 0, "{seconds} {look} {slows}: took {:?}, {r}", pc.now - began);
+            assert_eq!(r.seconds, (pc.now - began).as_secs());
+        }
+    }
+    // While it waits, a look is a part of that. The first is not, since it did not wait before.
+    let mut pc = Pc::new(1);
+    (pc.look_takes, pc.busy_until) = (Duration::from_secs(2), pc.now + Duration::from_secs(100));
+    let r = run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]));
+    assert_eq!(r.waited, 108);
+    // Nobody looks again if there is no time for it.
+    let mut pc = Pc::new(1);
+    (pc.takes, pc.look_takes, pc.end_takes) = (Duration::from_secs(1160), Duration::from_secs(15), ASIDE);
+    let faster = Measured { samples: vec![Speeds { read: 1000.0, write: 90.0, turn: 100.0 }], ..Measured::default() };
+    let (began, verdict) = (pc.now, futures::executor::block_on(recheck(&mut pc, &Options::new(), &faster, None)).0);
+    assert!(matches!(verdict, Recheck::TuneAgain(_)) && pc.now - began <= Effort::QUICK.limit, "{:?}", pc.now - began);
 }
 
 /// Q23, for the part that needs no real models.
@@ -327,4 +521,32 @@ fn a_recheck_wants_most_of_the_speed_and_never_starts_a_tune() {
     let mut busy = Pc::new(1);
     busy.busy_until = Duration::MAX;
     assert_eq!(check(busy, &before), (Recheck::TooBusy("a game runs".into()), 0));
+}
+
+/// Q23: a new tune is only worth it if the settings got worse. What kept them from being measured would keep a tune from it, too.
+#[test]
+fn a_recheck_that_could_not_measure_does_not_blame_the_settings() {
+    let yours = options(&[("a", "1")]);
+    let saved = |write| Measured { samples: vec![Speeds { read: 1000.0, write, turn: 100.0 }], memory_mb: Some(20_000), ..Measured::default() };
+    let check = |mut pc: Pc, write| {
+        let r = futures::executor::block_on(recheck(&mut pc, &yours, &saved(write), Some(20_000)));
+        (r.0, r.1.is_some(), pc.log.len())
+    };
+    let mut full = Pc::new(1);
+    full.free = 5_000;
+    let (verdict, _, starts) = check(full, 50.0);
+    assert!(matches!(&verdict, Recheck::Failed(why) if why.contains("only 5000 MB are free")) && starts == 0, "{verdict:?}");
+    let port = "Something answers at port 8080 already.";
+    let (verdict, ..) = check(Pc::new(1).breaking("a=1", Broke::Failed(port.into())), 50.0);
+    assert!(matches!(&verdict, Recheck::Failed(why) if why.contains(port)), "{verdict:?}");
+    // Also if one start was slow, and the second could not be done.
+    let mut taken = Pc::new(1);
+    taken.free_from = vec![(Duration::ZERO, 30_000, Some(23_000)), (Duration::from_secs(1010), 10_000, Some(3_000))];
+    let (verdict, measured, starts) = check(taken, 90.0);
+    assert!(matches!(&verdict, Recheck::Failed(why) if why.contains("only 3000 MB are free")) && measured && starts == 1, "{verdict:?}");
+    // These are about the settings.
+    let (verdict, ..) = check(Pc::new(1).breaking("a=1", Broke::NoMemory("CUDA error: out of memory".into())), 50.0);
+    assert!(matches!(&verdict, Recheck::TuneAgain(why) if why.contains("CUDA error")), "{verdict:?}");
+    let (verdict, ..) = check(Pc::new(1).breaking("a=1", Broke::TooLong), 50.0);
+    assert!(matches!(&verdict, Recheck::TuneAgain(why) if why.contains("no time left")), "{verdict:?}");
 }
