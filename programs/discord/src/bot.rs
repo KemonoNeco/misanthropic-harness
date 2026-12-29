@@ -43,7 +43,7 @@ fn may_pass(e: &serenity::Error) -> bool {
 }
 
 /// Sends a message, also if that takes some tries.
-async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), String> {
+async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), serenity::Error> {
     static LAST: AtomicU64 = AtomicU64::new(0);
     // By this number, Discord knows one that it took although no reply came back.
     let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
@@ -56,7 +56,7 @@ async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), 
                 eprintln!("Could not post in {at}, so it is tried again: {e}");
                 tokio::time::sleep(*wait).await;
             }
-            None => return Err(e.to_string()),
+            None => return Err(e),
         }
     }
 }
@@ -67,9 +67,24 @@ pub struct Posts(pub Arc<Http>);
 impl Channel for Posts {
     fn post<'a>(&'a self, thread: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
-            for part in messages(text) {
-                let message = CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new());
-                send(&self.0, ChannelId::new(thread), message).await?;
+            let (at, new) = (ChannelId::new(thread), |part: &str| CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new()));
+            let parts = messages(text);
+            let mut refused = vec![];
+            for part in &parts {
+                match send(&self.0, at, new(part)).await {
+                    Ok(()) => {}
+                    // The rest would not get through now either.
+                    Err(e) if may_pass(&e) => return Err(e.to_string()),
+                    Err(e) => refused.push(e.to_string()),
+                }
+            }
+            if refused.len() == parts.len() && !parts.is_empty() {
+                return Err(refused.remove(0));
+            }
+            // Done all the same, since whoever tries it again would post the other parts twice.
+            if !refused.is_empty() {
+                eprintln!("Could not post a part in {at}: {}", refused.join(", "));
+                let _ = send(&self.0, at, new("-# Discord did not take a part of this.")).await;
             }
             Ok(())
         })
@@ -190,7 +205,7 @@ fn media_of(m: &Message) -> Vec<Found> {
         let still = e.thumbnail.as_ref().and_then(|t| t.proxy_url.clone()).or(e.image.as_ref().and_then(|i| i.proxy_url.clone()))?;
         Some(Found::new((format!("preview of the link {}", line(e.url.as_deref().unwrap_or("in the message"), 200)), Some(still))))
     });
-    texts.chain(files).chain(stickers).chain(links).take(EACH).collect()
+    texts.chain(files.chain(stickers).chain(links).take(EACH)).collect()
 }
 
 /// Discord has GIF stickers on its other server alone, which the library does not know.
@@ -588,11 +603,13 @@ impl Bot {
             }
         };
         if !in_thread {
+            // From here on, what else comes in the channel is another conversation. In the new one, this message is the first.
+            if turn.is_some() {
+                turn = Some(self.rooms.in_order(thread).await);
+            }
             if let Err(e) = self.rooms.keep(thread, at) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
-            // From here on, what else comes in the channel is another conversation.
-            turn = None;
         }
         // Shows that the message was seen, also while others are before it. In a channel, typing says enough.
         let seen = ReactionType::Unicode("👀".into());
@@ -802,8 +819,13 @@ mod tests {
     #[test]
     fn the_text_of_a_message_that_was_passed_on_is_kept_apart() {
         let of = json!({"message": {"content": "Meet at 8", "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "mentions": [], "attachments": [], "embeds": [], "type": 0, "flags": 0}});
-        let all = media_of(&message(json!({"message_snapshots": [of]})));
+        let all = media_of(&message(json!({"message_snapshots": [of.clone()]})));
         assert!(all.len() == 1 && all[0].what.contains("passed on") && all[0].says.as_deref() == Some("Meet at 8"));
+        // It takes the place of no picture.
+        let files: Vec<_> = (0..5).map(|n| json!({"id": "5", "filename": format!("{n}.png"), "size": 1, "content_type": "image/png", "url": "u", "proxy_url": "u"})).collect();
+        let mut of = of;
+        of["message"]["attachments"] = json!(files);
+        assert_eq!(media_of(&message(json!({"message_snapshots": [of]}))).iter().filter(|f| f.picture.is_some()).count(), EACH);
     }
 
     /// Answers with these states, one for each request, and gives the requests back.
@@ -840,6 +862,15 @@ mod tests {
         let (http, answers) = discord(&[403]);
         assert!(Posts(Arc::new(http)).post(4, "hello").await.is_err());
         answers.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_part_that_discord_refuses_does_not_take_the_others_along() {
+        let long = format!("{}{}{}", "one ".repeat(475), "two ".repeat(475), "end");
+        let (http, answers) = discord(&[200, 403, 200, 200]);
+        assert_eq!(Posts(Arc::new(http)).post(4, &long).await, Ok(()));
+        let sent = answers.join().unwrap();
+        assert!(sent[1].contains("two") && sent[2].contains("\"end\"") && sent[3].contains("did not take a part"), "{sent:?}");
     }
 
     #[test]

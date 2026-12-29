@@ -30,9 +30,11 @@ struct Now {
     text: String,
     /// Said next to a call, and not posted yet.
     said: Vec<String>,
-    /// How many of those there were when Discord took none. They are tried again with the next one or at the end.
-    refused: usize,
-    /// Whether any of that was posted.
+    /// What Discord did not take of that. It is tried once more at the end of the work.
+    failed: Vec<String>,
+    /// How many of those did not get through then either, for the answer to say so.
+    lost: usize,
+    /// Whether any of that was posted, or given up.
     posted: bool,
     /// Whether it takes long without a word.
     long: bool,
@@ -58,8 +60,8 @@ impl Progress {
     pub fn begin(&self, show: Show) {
         let mut now = self.now();
         // What was told or said while nothing was posted is still to come.
-        let (told, said) = (std::mem::take(&mut now.told), std::mem::take(&mut now.said));
-        *now = Now { show, told, said, ..Now::default() };
+        let old = std::mem::take(&mut *now);
+        *now = Now { show, told: old.told, said: old.said, failed: old.failed, lost: old.lost, ..Now::default() };
     }
 
     pub fn tell(&self, text: &str) {
@@ -70,9 +72,9 @@ impl Progress {
         std::mem::take(&mut self.now().told)
     }
 
-    /// What Discord took none of the times, for the answer.
-    pub fn left(&self) -> Vec<String> {
-        std::mem::take(&mut self.now().said)
+    /// How many texts Discord did not take.
+    pub fn lost(&self) -> usize {
+        std::mem::take(&mut self.now().lost)
     }
 
     fn is_shown(&self) -> bool {
@@ -85,27 +87,39 @@ impl Progress {
         self.now().posted
     }
 
-    /// Posts what was said next to calls, after what is on its way already.
-    async fn post(&self, thread: u64, channel: &Arc<dyn Channel>) {
+    /// Posts what was said next to calls, after what is on its way already. Each text on its own, so that one that Discord does not take holds up
+    /// no other. `last` says that the work is done.
+    async fn post(&self, thread: u64, channel: &Arc<dyn Channel>, last: bool) {
         let (progress, channel) = (self.clone(), channel.clone());
         // A task of its own, since the work can end while Discord still takes a text.
         let post = tokio::spawn(async move {
             let _one = progress.posting.lock().await;
-            let said = progress.now().said.clone();
-            for text in said {
-                if let Err(e) = channel.post(thread, &text).await {
-                    eprintln!("Could not post in {thread}: {e}");
-                    let mut now = progress.now();
-                    now.refused = now.said.len();
-                    return;
+            let (failed, said) = {
+                let mut now = progress.now();
+                (if last { std::mem::take(&mut now.failed) } else { vec![] }, std::mem::take(&mut now.said))
+            };
+            // Those that failed before have one try left.
+            let all = failed.into_iter().map(|t| (t, 1)).chain(said.into_iter().map(|t| (t, if last { 2 } else { 1 })));
+            for (text, tries) in all {
+                let mut is_posted = false;
+                for _ in 0..tries {
+                    match channel.post(thread, &text).await {
+                        Ok(()) => {
+                            is_posted = true;
+                            break;
+                        }
+                        Err(e) => eprintln!("Could not post in {thread}: {e}"),
+                    }
                 }
                 let mut now = progress.now();
-                now.posted = true;
-                if now.said.first() == Some(&text) {
-                    now.said.remove(0);
+                now.posted |= is_posted || last;
+                if !is_posted && last {
+                    eprintln!("Given up in {thread}: {text}");
+                    now.lost += 1;
+                } else if !is_posted {
+                    now.failed.push(text);
                 }
             }
-            progress.now().refused = 0;
         });
         let _ = post.await;
     }
@@ -203,12 +217,9 @@ impl Progress {
         let post = async {
             loop {
                 tokio::time::sleep(EACH).await;
-                let is_new = {
-                    let now = self.now();
-                    now.said.len() > now.refused
-                };
+                let is_new = !self.now().said.is_empty();
                 if is_new {
-                    self.post(thread, channel).await;
+                    self.post(thread, channel, false).await;
                 }
             }
         };
@@ -216,7 +227,7 @@ impl Progress {
             done = work => done,
             _ = async { tokio::join!(show, long, post) } => unreachable!("it waits for ever"),
         };
-        self.post(thread, channel).await;
+        self.post(thread, channel, true).await;
         done
     }
 }

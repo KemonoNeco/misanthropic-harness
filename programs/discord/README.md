@@ -139,7 +139,7 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 
 - In a channel, it shows its steps only when it works for you with tools. If it takes longer than ten seconds without a word, it says so there too. If others wrote meanwhile, its answer says which message it is for. In threads and direct
   messages, it puts 👀 on a message until that is answered, and shows the text so far.
-- What it says between its steps is posted right away. If a message does not get through, it is sent again for about eight minutes.
+- What it says between its steps is posted right away. If a message does not get through, it is sent again for about eight minutes. If Discord refuses one for good, the answer says so.
 - While the model still loads, it waits for up to ten minutes instead of giving up.
 - A message that you write while it works for you reaches it at its next step (📨). One with files waits for the end of the work, and what you write after it
   waits with it. `!stop` does not wait.

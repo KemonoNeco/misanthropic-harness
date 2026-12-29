@@ -67,6 +67,10 @@ impl Channel for Fake {
             *refuses -= 1;
             return Box::pin(async { Err("no".into()) });
         }
+        // As for what Discord takes at no time.
+        if text.contains("BLOCKED") {
+            return Box::pin(async { Err("403".into()) });
+        }
         lock(&self.posted).push(text.into());
         Box::pin(async { Ok(()) })
     }
@@ -487,16 +491,34 @@ async fn news_can_come_with_a_poll_too() {
 #[tokio::test]
 async fn what_discord_refuses_next_to_a_call_comes_later() {
     let speaks = || Reply { text: "It's 4!".into(), ..call("React", json!({"emoji": "👍"})) };
-    // At the end of the work, or with the answer. Alone, or before what else there is to say.
-    for (refuses, last, answer, posted) in [(0, "Sure.", "Sure.", 1), (1, "Sure.", "It's 4!\n\nSure.", 0), (1, "", "It's 4!", 0)] {
+    for (refuses, last) in [(0, "Sure."), (1, "Sure."), (1, "")] {
         let t = test();
         *lock(&t.channel.refuses) = refuses;
         t.replies([speaks(), Reply { text: last.into(), ..Reply::default() }]);
-        assert_eq!(t.hear(GUEST, "2+2?").await, answer);
-        assert_eq!(lock(&t.channel.posted).len(), posted);
+        assert_eq!(t.hear(GUEST, "2+2?").await, last);
+        assert_eq!(*lock(&t.channel.posted), ["It's 4!"]);
         // Only once.
         assert_eq!(t.hear(GUEST, "Thanks").await, "done");
+        assert_eq!(lock(&t.channel.posted).len(), 1);
     }
+}
+
+#[tokio::test]
+async fn what_discord_never_takes_holds_nothing_else_up() {
+    let says = |text: &str| Reply { text: text.into(), ..call("React", json!({"emoji": "👍"})) };
+    let note = "-# Discord did not take something that I said before this.";
+    for (last, answer) in [("The real answer.", format!("The real answer.\n{note}")), ("", note.into())] {
+        let t = test();
+        t.replies([says("BLOCKED link"), says("Second, fine"), Reply { text: last.into(), ..Reply::default() }]);
+        assert_eq!(t.hear(GUEST, "Hi").await, answer);
+        assert_eq!(*lock(&t.channel.posted), ["Second, fine"]);
+        // It is told once, and not tried for ever.
+        assert_eq!(t.hear(GUEST, "Thanks").await, "done");
+    }
+    // Nor is it given as the answer, which would be refused with all that stands below it.
+    let t = test();
+    t.replies([says("BLOCKED link"), Reply::default()]);
+    assert_eq!(t.hear(GUEST, "Hi").await, note);
 }
 
 #[tokio::test]
@@ -1103,4 +1125,21 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     tokio::time::sleep(Duration::from_secs(5)).await;
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
+    let fake = Arc::new(Fake::default());
+    let channel: Arc<dyn Channel> = fake.clone();
+    let progress = Progress::default();
+    progress.begin(Show::Nothing);
+    progress.say_next("one");
+    progress.say_next("two");
+    *lock(&fake.refuses) = 1;
+    let looks = async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(*lock(&fake.posted), ["two"]);
+    };
+    progress.during(THREAD, &channel, looks).await;
+    assert_eq!((lock(&fake.posted).clone(), progress.lost()), (vec!["two".to_string(), "one".into()], 0));
 }
