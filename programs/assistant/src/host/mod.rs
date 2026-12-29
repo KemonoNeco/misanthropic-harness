@@ -25,6 +25,7 @@ use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::features::Feature;
 use misan_harness::model::{ErrorKind, Message, Model, ModelError};
 use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::steer::{Steer, When};
@@ -229,6 +230,8 @@ pub struct Host<F: Front> {
     unsent: tokio::sync::Mutex<Option<Unsent>>,
     /// It only knows what belongs to the conversation that it made last.
     making: Mutex<()>,
+    /// What it last said of trouble with keeping requests to models.
+    told: Mutex<Option<String>>,
     auto: Arc<AtomicBool>,
     work: Option<PathBuf>,
     reminders: Arc<Reminders>,
@@ -314,7 +317,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), told: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -352,6 +355,16 @@ impl<F: Front> Host<F> {
     fn which(&self, thread: u64) -> Which {
         let folder = self.work.as_ref().filter(|_| self.is_work(thread)).unwrap_or(&self.project);
         Which { project: Some(folder.clone()), ..Which::default() }
+    }
+
+    /// Says once what went wrong with keeping requests to models, and again when there is more of it.
+    pub(super) fn tell_of_requests(&self) {
+        let trouble = self.assistant.as_ref().and_then(|a| a.requests()).and_then(Requests::trouble);
+        let mut told = lock(&self.told);
+        if *told != trouble {
+            trouble.iter().for_each(|t| eprintln!("{t}"));
+            *told = trouble;
+        }
     }
 
     /// Goes over conversations that ended, to learn from them, and tidies up. Returns at once if nothing is due or the owner waits. Says
@@ -664,6 +677,8 @@ impl<F: Front> Host<F> {
             None => (self.talk_config(thread)?, None),
         };
         c.resume = resume;
+        // Also those of threads with others, once the owner turned it on.
+        c.requests = self.assistant.as_ref().and_then(|a| a.requests()).cloned();
         let work = beside.is_some();
         self.setup.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
         let stage = stage.clone();

@@ -8,6 +8,7 @@ pub mod bounds;
 pub mod cloud;
 pub mod host;
 mod jobs;
+pub mod requests;
 pub mod search;
 pub mod trial;
 
@@ -18,6 +19,7 @@ use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
+use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::store::Store;
@@ -254,6 +256,8 @@ struct Parts {
     reviews: Reviews,
     clearance: Option<Clearance>,
     folders: Folders,
+    /// Where requests to models are kept, if the user turned that on, or were before.
+    requests: Option<Requests>,
     /// Nothing if that is switched off.
     heartbeat: Option<Heartbeat>,
     /// Where it works without a folder of its own.
@@ -365,8 +369,9 @@ impl Assistant {
             }
             false => None,
         };
+        let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -387,6 +392,11 @@ impl Assistant {
     /// Does what is due by itself. Nothing if reviews and long tasks are off.
     pub fn upkeep(&self) -> Option<&Upkeep> {
         self.upkeep.as_ref()
+    }
+
+    /// Where requests to models are kept, if they are or were before.
+    pub fn requests(&self) -> Option<&Requests> {
+        self.parts.requests.as_ref()
     }
 
     pub fn store(&self) -> &Store {
@@ -652,7 +662,9 @@ impl Parts {
         if let Some(folder) = misan_plugin_engine::home::usual() {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
         }
+        settings = requests::keeps_from(settings, &self.home)?;
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
+        c.requests = self.requests.clone();
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));

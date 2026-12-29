@@ -18,7 +18,8 @@
 //!
 //! One that is on another computer needs `"allowed": true`, so that nobody gets there by a typing mistake. `second` and `spot` then
 //! get calls only from projects that were cleared for their service, with `misan-assistant clear SERVICE DIR`. What they all cost
-//! does not count for the limit of a month, and that of the last two is not in the report either.
+//! does not count for the limit of a month. The report shows their tokens, apart from those of the last two that are only told after the end
+//! of a conversation.
 
 use crate::{Assistant, Choices, Part};
 use misan_harness::guard::Reviewer;

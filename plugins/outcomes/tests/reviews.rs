@@ -5,7 +5,10 @@ mod common;
 use common::*;
 use misan_harness::guard::{Reviewer, Verdict};
 use misan_harness::model::Message;
-use misan_harness::model::{Reply, ToolResult};
+use futures::future::BoxFuture;
+use misan_harness::model::{Asker, Heard, Model, ModelError, Reply, Request, ToolResult};
+use misan_harness::requests::Requests;
+use misan_harness::review::ModelReviewer;
 use misan_plugin_outcomes::log::{Cleared, Opinion, Reviewed};
 use misan_plugin_outcomes::report::{disagreements, Report};
 use misan_plugin_outcomes::At;
@@ -124,6 +127,57 @@ async fn where_two_reviewers_differ_and_what_the_user_allows_after_a_block_is_in
     assert_eq!((report.blocks["first"].wrongly.of, report.blocks["first"].wrongly.all), (1, 1));
     let pair = &report.pairs[&("first".to_string(), "second".to_string())];
     assert_eq!((pair.differ.of, pair.only_second_allowed, pair.only_first_allowed), (3, 3, 0));
+}
+
+/// Says who asks: whether that is urgent, and whether its requests would be kept.
+struct Asked(Arc<Script>, std::sync::Mutex<Vec<(bool, bool)>>);
+
+impl Model for Asked {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let asker = Asker::now().unwrap();
+        self.1.lock().unwrap().push((asker.urgent, asker.requests.is_some_and(|r| r.is_on())));
+        self.0.reply(r, heard)
+    }
+}
+
+/// N48 and N49: what judges beside the session is kept and counted with it, under names of its own.
+#[tokio::test]
+async fn the_tokens_of_reviewers_and_the_calls_of_tools_are_in_the_report() {
+    let rig = Rig::new();
+    let judge = |name| {
+        let m = Script::new(name);
+        m.will([says(r#"{"verdict": "allow", "reason": "fine"}"#)]);
+        Arc::new(Asked(m, Default::default()))
+    };
+    let (first, second, spot) = (judge("first"), judge("second"), judge("strong"));
+    let of = |m: &Arc<Asked>| Arc::new(ModelReviewer::new(m.clone())) as Arc<dyn Reviewer>;
+    let options = rig.options().spot_checks(of(&spot), At::Here).spot_share(1.0);
+    let mut s = rig
+        .start_with("m-1", options, |mut c, o| {
+            c.reviewer = Some(o.shadow(of(&first), Some((of(&second), At::Here))));
+            c.requests = Some(Requests::open(&rig.dir.path().join("kept"), Some(Duration::from_secs(60))).unwrap());
+            c.record = rig.recorder();
+            c
+        })
+        .await;
+    s.say("Say hello", [echo("hello && exit 3")]).await;
+    reviewed(&s);
+    drop(s);
+    assert_eq!(*first.1.lock().unwrap(), [(true, true)]);
+    assert_eq!([&second, &spot].map(|j| j.1.lock().unwrap().clone()), [[(false, true)], [(false, true)]], "nobody waits for these");
+    let report = Report::read(&rig.log(), Some(&rig.store), Some(&rig.dir.path().join("record"))).unwrap();
+    let roles: Vec<_> = report.used.roles.iter().map(|(r, t)| (r.as_str(), t.replies, t.input)).collect();
+    assert_eq!(roles, [("reviewer", 1, 100), ("second reviewer", 1, 100), ("spot check", 1, 100), ("talk", 2, 200)]);
+    assert_eq!(report.used.input_tokens, 500);
+    let text = report.to_string();
+    for line in ["\nTokens by role:\n", "\n  second reviewer: 100 in, 50 of them from the cache, 10 out\n", "\n  all: 500 in,", "\n  Bash: 1 call, 1 failed\n"] {
+        assert!(text.contains(line), "{line:?}: {text}");
+    }
+    // Without a record, nothing is said of it.
+    assert!(!Report::read(&rig.log(), Some(&rig.store), None).unwrap().to_string().contains("Tokens"));
 }
 
 /// F5.

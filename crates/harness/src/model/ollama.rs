@@ -7,6 +7,7 @@
 
 use super::http::{on_this_computer, push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
+use crate::requests::Note;
 use reqwest::Url;
 use serde_json::{json, Map};
 use std::collections::{HashMap, VecDeque};
@@ -364,16 +365,16 @@ impl Model for Ollama {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        Box::pin(async move {
+        Box::pin(Note::keeps(&self.model, async move |note| {
             let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
             // Only now, since the size may have been found meanwhile.
             let (body, most, mut parts) = (self.body(&r), self.most_of(&r), State::default());
-            let (first, _) = self.service.stream(&body, self.silence(most), &mut parts, heard).await?;
+            let (first, _) = self.service.stream(&body, self.silence(most), &mut parts, heard, note).await?;
             match parts.finish(&self.model, most) {
                 Some(reply) => Ok(Reply { first, ..reply }),
                 None => self.service.fail(ErrorKind::Connection, "The reply ended before it was complete."),
             }
-        })
+        }))
     }
 }
 
@@ -521,7 +522,7 @@ impl Ollama {
         let tools = [Spec::new("connection_test", "Shows that calling a tool works.", schema)];
         let messages = [Message::User(text)];
         let ask = |tools| Request { system: "", tools, messages: &messages, max_output: None };
-        let asker = Asker { session: None, urgent: true };
+        let asker = Asker { urgent: true, ..Asker::default() };
         let reply = asker.asks(async {
             match self.reply(ask(&tools), &mut |_| {}).await {
                 // Its template has no place for them. The rest can still be found out.

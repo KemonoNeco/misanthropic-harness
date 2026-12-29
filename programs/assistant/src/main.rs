@@ -3,10 +3,11 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
-use misan_assistant::{search, Assistant, Choices, Part};
+use misan_assistant::{requests, search, Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::record::Summary;
+use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_plugin_clearance::Clearance;
@@ -25,7 +26,11 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
-misan-assistant stats              how fast the models were, and how much came from their cache
+misan-assistant stats              how fast the models were, how much came from their cache, the tokens of each role, and how often
+                                   each tool ran and failed
+misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
+                                   turns that on for so many days (default: 7), and off turns it off, both from the next
+                                   start. Keys are left out, but all else is in there. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
                                    service to search the web with: see programs/assistant/src/search.rs
@@ -84,6 +89,8 @@ enum What {
     Report,
     Stats,
     Costs,
+    /// To turn it on for so many days, or off. Nothing only shows it.
+    Requests(Option<Option<u16>>),
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     /// The one to forget, or nothing to see them all.
@@ -141,6 +148,18 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             args.what = What::Rules(match from.next_if(|w| w == "forget") {
                 Some(_) => Some(from.next_if(|r| !r.starts_with('-')).ok_or("After rules forget comes the rule, in quotes.")?),
                 None => None,
+            });
+        }
+        Some("requests") => {
+            from.next();
+            args.what = What::Requests(match from.next_if(|w| !w.starts_with('-')).as_deref() {
+                None => None,
+                Some("off") => Some(None),
+                Some("on") => Some(Some(match from.next_if(|w| !w.starts_with('-')) {
+                    Some(days) => misan_tui::requests::days(&days)?,
+                    None => requests::DAYS,
+                })),
+                Some(_) => return Err("After requests comes on, with a number of days, or off.".into()),
             });
         }
         Some("costs") => {
@@ -228,7 +247,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -434,6 +453,13 @@ fn start() -> Result<(), Failure> {
             println!("{}", misan_tui::clean(&figures.to_string()));
             return Ok(());
         }
+        What::Requests(to) => {
+            if let Some(days) = to {
+                requests::set(&home, days)?;
+            }
+            println!("{}", misan_tui::clean(&requests::status(&home)?));
+            return Ok(());
+        }
         What::Finish(proof) => {
             println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
             return Ok(());
@@ -517,7 +543,11 @@ fn start() -> Result<(), Failure> {
         }
         let (clearance, service) = (choices.clearance(&home)?, choices.service());
         let cleared = clearance.as_ref().zip(service.as_deref());
-        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands, cleared))? {
+        let kept = requests::open(&home)?;
+        let next = Asker { requests: kept.clone(), ..Asker::default() }.asks(misan_assistant::trial::next(proof, model, key, args.commands, cleared));
+        let next = runtime.block_on(next);
+        tell(kept);
+        match next? {
             None => println!("All runs are done."),
             Some(t) => {
                 let rules = t.rules.map_or("none".into(), |r| r.display().to_string());
@@ -546,7 +576,8 @@ fn start() -> Result<(), Failure> {
             return Ok(());
         }
     }
-    runtime.block_on(async {
+    let kept = assistant.requests().cloned();
+    let done = runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
         }
@@ -562,7 +593,16 @@ fn start() -> Result<(), Failure> {
             println!("Failed: {} {}: {}", item.job, item.key, misan_tui::clean(why));
         }
         if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
-    })
+    });
+    tell(kept);
+    done
+}
+
+/// Says what went wrong with keeping requests to models, once all is written.
+fn tell(kept: Option<Requests>) {
+    if let Some(what) = kept.and_then(|k| k.trouble()) {
+        eprintln!("{}", misan_tui::clean(&what));
+    }
 }
 
 /// Minutes east of UTC.
