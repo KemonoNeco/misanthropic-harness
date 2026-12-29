@@ -1485,6 +1485,22 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
+    #[test]
+    fn the_list_no_longer_shows_a_first_message_that_was_taken_back_though_other_sessions_have_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = empty(dir.path());
+        let [other, one] = ["the pear stays", "walnut"].map(|text| {
+            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+            saver.write(&[line(text)], |_| vec![]).unwrap();
+            saver
+        });
+        let mut taken_back = vec![];
+        forget(&mut taken_back, &Message::User("walnut".into()));
+        one.write(&taken_back, |_| vec![]).unwrap();
+        assert_eq!(store.get(one.session()).unwrap().first, None);
+        assert_eq!(store.get(other.session()).unwrap().first.as_deref(), Some("the pear stays"));
+    }
+
     /// The line to the database can break off after a step was saved and before anybody hears of it.
     #[test]
     fn a_step_that_was_saved_unheard_is_not_saved_twice() {
@@ -1617,6 +1633,9 @@ mod tests {
             saver.sub_agent(&format!("{long_name}{end}")).write(&[line("by a sub-agent")], |_| vec![]).unwrap();
         }
         assert_eq!(count(&store, "SELECT count(DISTINCT agent) FROM events WHERE agent <> ''"), 2);
+        // A copy has all of it too, also what comes late in a long text.
+        store.branch(saver.session()).unwrap();
+        assert_eq!(store.search("1909993", 10).unwrap().len(), 2);
     }
 
     /// Long texts lie in files of their own.
