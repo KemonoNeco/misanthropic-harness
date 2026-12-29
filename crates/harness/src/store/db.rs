@@ -269,6 +269,8 @@ impl Step<'_, '_> {
         if queries.is_empty() {
             return Ok(vec![]);
         }
+        // PostgreSQL would read a part with few texts from start to end, since it doesn't count that the long ones lie elsewhere.
+        w.batch("SET LOCAL enable_seqscan = off")?;
         // Rare words say more than common ones.
         let sql = "SELECT (SELECT count(*) FROM words WHERE found @@ q::tsquery)::float8,
                           (SELECT greatest(sum(greatest(reltuples, 0)), 1)::float8 FROM pg_class

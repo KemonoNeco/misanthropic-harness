@@ -84,7 +84,7 @@ const STEPS: &[&str] = &["
     CREATE TABLE words(
         session TEXT, event BIGINT, part BIGINT, text TEXT, found TSVECTOR NOT NULL, PRIMARY KEY(event, part, session)
     ) PARTITION BY HASH(session);
-    CREATE INDEX words_found ON words USING gin(found);
+    CREATE INDEX words_found ON words USING gin(found) WITH (gin_pending_list_limit = 256);
     DO $$ BEGIN
         FOR n IN 0..15 LOOP
             EXECUTE format('CREATE TABLE events_%1$s PARTITION OF events FOR VALUES WITH (MODULUS 16, REMAINDER %1$s)', n);
@@ -1434,6 +1434,33 @@ mod tests {
                        WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p') AND attstattarget IS DISTINCT FROM 0
                        AND attname IN ('data', 'text', 'found', 'first', 'name') AND relname <> 'holders' AND relname <> 'claims'";
         assert_eq!(misan_database::testing::ask(&place, sampled), Vec::<String>::new());
+    }
+
+    /// A search reads neither all texts, nor long lists of what is new. PostgreSQL has such a list for each of the 16 parts.
+    #[test]
+    fn a_search_reads_only_what_it_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = misan_database::testing::place(&dir.path().join("postgres"));
+        let store = Store::in_database(&dir.path().join("postgres"), place.clone()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&["the walnut", "a pear", "the plum"].map(line), |_| vec![]).unwrap();
+        assert_eq!(store.search("walnut", 10).unwrap().len(), 1);
+        let limits = "SELECT DISTINCT count(*) || ' ' || coalesce(array_to_string(reloptions, ','), '') FROM pg_class
+                      WHERE relkind = 'i' AND relam = (SELECT oid FROM pg_am WHERE amname = 'gin') AND relnamespace = 'misan'::regnamespace
+                      GROUP BY reloptions";
+        assert_eq!(misan_database::testing::ask(&place, limits), ["16 gin_pending_list_limit=256"]);
+        // The server counts what was read when the line ends.
+        drop((saver, store));
+        let read = |what: &str| {
+            let sql = format!("SELECT coalesce(sum({what}), 0)::text FROM pg_stat_user_tables WHERE relname LIKE 'words\\_%'");
+            misan_database::testing::ask(&place, &sql)[0].clone()
+        };
+        let until = Instant::now() + Duration::from_secs(30);
+        while read("n_tup_ins") == "0" || read("idx_scan") == "0" {
+            assert!(Instant::now() < until, "nothing was counted");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(read("seq_tup_read"), "0", "texts were read from start to end");
     }
 
     /// Nothing says any more that it was there, so it has to go with that of the original.
