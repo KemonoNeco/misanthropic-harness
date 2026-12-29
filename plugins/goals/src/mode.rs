@@ -1,5 +1,5 @@
-//! What a session gets when it is for a task. Its parts are not built yet: it refuses to start, since a session that seems to work on
-//! a goal without its checks and its budget would be worse than none.
+//! What a session gets when it is for a task. Its parts are not built yet: it refuses to start, since a session that seems to
+//! work on a goal without its checks and its budget would be worse than none.
 
 use crate::{Goals, Role, TaskId};
 use misan_harness::plugin::{Plugin, Registry};

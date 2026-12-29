@@ -87,7 +87,10 @@ fn check(new: &NewTask) -> Result<(), Error> {
 /// The proof as it is kept.
 fn in_seconds(proof: &Proof) -> Proof {
     match proof.clone() {
-        Proof::Check { tool, command, time } => Proof::Check { tool, command, time: Duration::from_secs(seconds(time).unsigned_abs()) },
+        Proof::Check { tool, command, time } => {
+            let time = Duration::from_secs(seconds(time).unsigned_abs());
+            Proof::Check { tool, command, time }
+        }
         other => other,
     }
 }
@@ -248,7 +251,8 @@ impl View {
             let sql = "SELECT from_id, what, to_id FROM goal_links WHERE task = $1 ORDER BY from_id, to_id, what";
             let link = |r: &Row| Ok(Link { from: NodeId(r.get(0)), what: What::of(r.get(1))?, to: NodeId(r.get(2)) });
             let links = w.rows(sql, &[&self.id.0])?.iter().map(link).collect::<Result<_, Error>>()?;
-            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id
+            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash
+                       FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id
                        WHERE t.task = $1 ORDER BY t.id, a.node";
             let (mut things, mut last): (Vec<Thing>, _) = (vec![], None);
             for r in w.rows(sql, &[&self.id.0])? {
@@ -399,8 +403,8 @@ impl Task {
         })
     }
 
-    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version. Whoever writes a node of their own
-    /// names its things there ([`NewNode::things`]), since the names of these count as coming from where the node does.
+    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version. Whoever writes a node of their
+    /// own names its things there ([`NewNode::things`]), since the names of these count as coming from where the node does.
     pub fn about(&self, node: NodeId, things: &[Pointer]) -> Result<(), Error> {
         check_things(things)?;
         self.db().work(|w| {
@@ -466,7 +470,8 @@ impl Task {
         }
         lock_graph(w, self.id())?;
         if state == TaskState::Done {
-            let sql = "SELECT id, state FROM goal_nodes WHERE task = $1 AND kind = 'goal' AND state <> 'dropped' ORDER BY state, id LIMIT 1";
+            let sql = "SELECT id, state FROM goal_nodes WHERE task = $1 AND kind = 'goal' AND state <> 'dropped'
+                       ORDER BY state, id LIMIT 1";
             match w.rows(sql, &[&self.id().0])?.first() {
                 None => return wrong("All goals were dropped, so nothing was reached. The task can be stopped."),
                 Some(r) if r.get::<_, &str>(1) != State::Proven.name() => {

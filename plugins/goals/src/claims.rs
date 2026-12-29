@@ -61,7 +61,8 @@ fn free_run_out(w: &mut Work, task: &Task) -> Result<(), Error> {
 
 /// Somebody else gave the item another state. Opened again on purpose, it has all its tries again.
 pub(crate) fn take_away(w: &mut Work, item: NodeId, state: State) -> Result<(), Error> {
-    let sql = "UPDATE goal_claims SET holder = NULL, until = NULL, ended = NULL, tries = CASE WHEN $2 THEN 0 ELSE tries END WHERE item = $1";
+    let sql = "UPDATE goal_claims SET holder = NULL, until = NULL, ended = NULL, tries = CASE WHEN $2 THEN 0 ELSE tries END
+               WHERE item = $1";
     w.run(sql, &[&item.0, &(state == State::Open)]).map(|_| ())
 }
 
@@ -92,7 +93,8 @@ impl Worker {
             let Some(item) = w.rows(sql, &[&task.id().0])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
             let sql = "INSERT INTO goal_claims(item, task, id, holder, until)
                        VALUES($1, $2, $3, $4, clock_timestamp() + $5 * INTERVAL '1 second')
-                       ON CONFLICT (item) DO UPDATE SET id = excluded.id, holder = excluded.holder, until = excluded.until, ended = NULL
+                       ON CONFLICT (item) DO UPDATE
+                       SET id = excluded.id, holder = excluded.holder, until = excluded.until, ended = NULL
                        RETURNING session";
             let session = w.rows(sql, &[&item, &task.id().0, &new, &self.mark, &time.as_secs_f64()])?[0].get(0);
             // No word of it to others, since nothing changed for the planner.
@@ -155,7 +157,8 @@ impl Claim {
         })
     }
 
-    /// The worker is done with the item, in one way or another. The reason mostly is a text of the worker, so say what they had read.
+    /// The worker is done with the item, in one way or another. The reason mostly is a text of the worker, so say with it what they
+    /// had read.
     pub fn end(&self, how: Left, why: impl Into<Words>) -> Result<(), Error> {
         let why = Said::new(why.into())?;
         let state = match how {
