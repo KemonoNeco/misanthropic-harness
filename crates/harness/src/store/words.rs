@@ -9,10 +9,13 @@ use unicode_normalization::UnicodeNormalization;
 /// PostgreSQL counts places in a text only so far, and notes only so many of one word. A longer text gets several parts.
 const PLACES: usize = 16_000;
 const OF_ONE: usize = 250;
-/// Bytes of one part. PostgreSQL takes 1 MB.
+/// Bytes of one part, as PostgreSQL counts them. It takes 1 MB, so a piece without a space ends at the second number.
 const PART: usize = 700_000;
+const MOST: usize = 900_000;
 /// Bytes of a word that count. Longer ones are data.
 const WORD: usize = 400;
+/// Words of one piece that are looked for. PostgreSQL takes a few thousand, and what begins with so many is the right one.
+const PIECE: usize = 1_000;
 
 /// The words of a text, each with its place.
 fn split(text: &str) -> Vec<(Range<usize>, String)> {
@@ -48,16 +51,16 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
     };
     let mut end = 0;
     for (range, word) in split(text) {
-        // Only at a space, since what stands between spaces is looked for as a whole.
+        // At a space if there is one, since what stands between spaces is looked for as a whole.
         let full = places >= PLACES || bytes >= PART || part.get(&word).is_some_and(|at| at.len() >= OF_ONE);
-        if full && text[end..range.start].contains(char::is_whitespace) {
+        if bytes >= MOST || (full && text[end..range.start].contains(char::is_whitespace)) {
             parts.push(written(&part));
             part.clear();
             (places, bytes) = (0, 0);
         }
         end = range.end;
         places += 1;
-        bytes += word.len() + 4;
+        bytes += word.len() + 5;
         let at = part.entry(word).or_default();
         // One piece without a space that goes on and on. The words count, but no longer their order.
         if places < 16_383 && at.len() < 255 {
@@ -93,8 +96,8 @@ impl Term {
 
     /// For PostgreSQL. Nothing if there is no word in it.
     pub(super) fn query(&self) -> Option<String> {
-        let all = self.words.iter().map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" <-> ");
-        (!self.words.is_empty()).then(|| format!("({all}{})", if self.begins { ":*" } else { "" }))
+        let all = self.words.iter().take(PIECE).map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" <-> ");
+        (!self.words.is_empty()).then(|| format!("({all}{})", if self.begins && self.words.len() <= PIECE { ":*" } else { "" }))
     }
 
     /// How many words of the text are this, from the first of these on.

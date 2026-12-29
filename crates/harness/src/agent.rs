@@ -10,7 +10,7 @@ use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, Line, Old, Saved, Saver, States};
+use crate::store::{self, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Spec, Tool};
@@ -54,7 +54,9 @@ pub enum Event {
     /// The conversation was summed up to make room. Without a summary, no model could make one, and the agent goes on
     /// with a note about its newest steps.
     Compacted { summary: bool },
-    /// The session could not be saved. It goes on, and what is missing is saved once that works again.
+    /// The session could not be saved, and why. It comes again when the reason becomes another one. What is missing is saved once
+    /// that works again. As long as the database can't be reached or is busy, the turn waits. If another program took the
+    /// session over, the turn ends with an error, and so does each later one.
     NotSaved { why: String },
     /// A plugin kept back a message that waited when [`Agent::say`] was called. The model never gets it and it is not saved.
     /// `say` goes on with the rest, so this is the only way to hear of it. Elsewhere the turn ends with [`Ended::EndedBy`].
@@ -367,8 +369,8 @@ pub struct Agent {
     /// Where the agent is saved, and what of it is not yet.
     keep: Option<Keep>,
     unsaved: Vec<Line>,
-    /// Saving failed the last time.
-    behind: bool,
+    /// Why saving failed the last time, if it did.
+    behind: Option<Trouble>,
     pub options: Options,
 }
 
@@ -456,7 +458,7 @@ impl Agent {
             skipped: false,
             keep: None,
             unsaved: vec![],
-            behind: false,
+            behind: None,
             options,
         }
     }
@@ -543,7 +545,7 @@ impl Agent {
 
     /// Whether everything so far is saved. `None` if the session has no store.
     pub fn is_saved(&self) -> Option<bool> {
-        self.keep.as_ref().map(|_| !self.behind && self.unheard.is_none())
+        self.keep.as_ref().map(|_| self.behind.is_none() && self.unheard.is_none())
     }
 
     /// Saves the agent from here on.
@@ -587,6 +589,10 @@ impl Agent {
     /// Saves what is new. If that fails, the program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
+        // Each try would block for a while.
+        if self.behind == Some(Trouble::Busy) && keep.saver.could_save().is_err() {
+            return;
+        }
         let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
         let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
         let rest = Rest {
@@ -615,33 +621,33 @@ impl Agent {
         // What can't be saved now waits for the next time.
         match keep.saver.write(&self.unsaved, states) {
             Ok(()) => {
-                self.behind = false;
+                self.behind = None;
                 self.unsaved.clear();
             }
-            Err(why) => {
-                if !std::mem::replace(&mut self.behind, true) {
-                    self.tell(Event::NotSaved { why });
+            Err(e) => {
+                if self.behind.replace(e.trouble) != Some(e.trouble) {
+                    keep.saver.tell(e);
                 }
             }
         }
     }
 
-    /// As long as the database can't be reached, no model is asked and no call runs, since what comes of it could be lost.
-    async fn wait_for_store(&mut self) {
-        let (mut pause, mut was_there) = (Duration::from_millis(250), false);
-        while let Some(store) = self.keep.as_ref().filter(|_| self.behind).map(|k| k.saver.store().clone()) {
-            // It may start the database again.
-            if tokio::task::spawn_blocking(move || store.is_there()).await.unwrap_or(true) {
-                self.save();
-                // It is there and says no, which waiting doesn't change.
-                if std::mem::replace(&mut was_there, true) {
-                    return;
-                }
-                continue;
+    /// If something is not saved yet, that comes first: until then no model is asked and no call runs, since what comes of it
+    /// could be lost. An error if another program has the session now, which waiting doesn't change.
+    async fn wait_for_store(&mut self) -> Result<(), ModelError> {
+        let mut pause = PAUSE;
+        while let Some(saver) = self.keep.as_ref().filter(|_| self.behind.is_some()).map(|k| k.saver.clone()) {
+            saver.ready().await?;
+            self.save();
+            match self.behind {
+                Some(Trouble::Away | Trouble::Busy) => tokio::time::sleep(pause).await,
+                Some(Trouble::Taken) => {}
+                // It is there and says no, which waiting doesn't change either. The user knows.
+                Some(Trouble::Refused) | None => return Ok(()),
             }
-            tokio::time::sleep(pause).await;
-            pause = (pause * 2).min(Duration::from_secs(10));
+            pause = (pause * 2).min(LONGEST_PAUSE);
         }
+        Ok(())
     }
 
     /// Tells the program that the text of the reply so far is void, since it is asked for again at once.
@@ -945,7 +951,7 @@ impl Agent {
             self.save();
             let stopped = self.steer.clone();
             let step = async {
-                self.wait_for_store().await;
+                self.wait_for_store().await?;
                 self.step(heard).await
             };
             match stopped.unless_stopped(step).await {
@@ -1073,7 +1079,7 @@ impl Agent {
         // Before anything runs, so that it is known that it may have.
         self.open = calls.iter().map(|_| Open::Waits).collect();
         self.save();
-        self.wait_for_store().await;
+        self.wait_for_store().await?;
         self.run(calls).await;
         self.close_open_calls();
         if let Some((plugin, why)) = self.ended_by.take() {
@@ -1187,7 +1193,7 @@ impl Agent {
         let before = (std::mem::take(&mut self.no_summary), self.next_try);
         let steer = self.steer.clone();
         let shorter = async {
-            self.wait_for_store().await;
+            self.wait_for_store().await.ok()?;
             self.summed_up(None, keep).await
         };
         let shorter = steer.unless_stopped(shorter).await;
@@ -1333,7 +1339,8 @@ impl Agent {
                 record.write_for(name.as_ref(), || Entry::reply(by.model.name(), r, took));
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
-            let reply = retry::ask(by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
+            let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
+            let reply = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
             let summary = reply.ok().and_then(useful);
             if summary.is_some() || !by.fall_back {
                 return summary;
@@ -1390,6 +1397,7 @@ impl Agent {
         about: About<'_>,
         heard: &mut (dyn FnMut(&str) + Send),
     ) -> Result<Reply, ModelError> {
+        self.wait_for_store().await?;
         let side = matches!(about, About::Summary(_));
         let plan = if side { self.few_tries() } else { self.options.retries.clone() };
         let messages = match about {
@@ -1413,7 +1421,8 @@ impl Agent {
         };
         let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
-        let result = retry::ask(model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
+        let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
+        let result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
         if let (About::Talk, Ok(r)) = (about, &result) {
@@ -1488,6 +1497,10 @@ impl Agent {
                 self.skipped = true;
                 break;
             }
+            // The guard may ask a reviewer.
+            if self.wait_for_store().await.is_err() {
+                return;
+            }
             let tool = self.tool(&call.name).map(|(t, _)| t);
             match clear(&mut self.guard, tool, &self.specs, &call, self.replies).await {
                 Ok(c) => ready.push((i, call, c)),
@@ -1515,15 +1528,18 @@ impl Agent {
             self.skipped = true;
             ready.clear();
         }
-        for (i, call, cleared) in ready.drain(..) {
-            self.open[i] = Open::Started;
-            if self.keep.is_some() {
-                self.unsaved.push(Line::started(i));
-            }
-            at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
+        if self.keep.is_some() {
+            self.unsaved.extend(ready.iter().map(|(i, ..)| Line::started(*i)));
         }
         self.save();
-        self.wait_for_store().await;
+        // Until this is saved, they have not started. The turn can end meanwhile.
+        if self.wait_for_store().await.is_err() {
+            ready.clear();
+        }
+        for (i, call, cleared) in ready.drain(..) {
+            self.open[i] = Open::Started;
+            at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
+        }
         // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         loop {
@@ -1538,6 +1554,10 @@ impl Agent {
                 }
                 let call = ToolCall { id: "inner".into(), name: ask.tool, input: ask.input };
                 let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
+                if let Err(e) = self.wait_for_store().await {
+                    let _ = to.send(Answered { text: e.message, error: true, images: vec![], ran: false });
+                    continue;
+                }
                 // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
                 let cleared = {
                     let clearing = clear(&mut self.guard, tool, &self.specs, &call, self.replies);

@@ -1,7 +1,7 @@
 //! Sessions as they move from one store to another, with all that is saved of them.
 
 use super::db::{values, Row, Step, Wrong};
-use super::{failed, kept, session, set, Session, Store, COLUMNS};
+use super::{agent_name, failed, kept, session, set, Session, Store, COLUMNS};
 use crate::store::json;
 use std::collections::BTreeMap;
 use std::io;
@@ -31,7 +31,7 @@ pub struct Part {
 }
 
 impl Whole {
-    /// As it is saved: PostgreSQL has no place for the character 0 in a text.
+    /// As it is saved: PostgreSQL has no place for the character 0 in a text, nor for a very long name in an index.
     fn plain(mut self) -> Whole {
         let plain = |t: &mut String| {
             if t.contains('\0') {
@@ -43,6 +43,7 @@ impl Whole {
         [&mut s.parent, &mut s.agent, &mut s.name, &mut s.first].into_iter().flatten().for_each(plain);
         for e in &mut self.events {
             [&mut e.agent, &mut e.kind, &mut e.data].into_iter().chain(&mut e.words).for_each(plain);
+            e.agent = agent_name(&e.agent);
         }
         self.states.values_mut().for_each(plain);
         self
@@ -80,14 +81,20 @@ impl Store {
         self.db().work(leave).map_err(failed)
     }
 
-    /// Saves a session that another store had, unless it is here already. It is compared with what arrived, and then all of it is
-    /// here, or nothing.
+    /// Saves a session that another store had, once: not if it is here already, nor if it was deleted here since. It is compared
+    /// with what arrived, and then all of it is here, or nothing. If it can't be saved because of what is in it, the kind of the
+    /// error is [`io::ErrorKind::InvalidData`].
     pub fn take_in(&self, whole: &Whole) -> io::Result<()> {
         let whole = whole.clone().plain();
         let (s, ms) = (&whole.session, super::millis);
         let add = |t: &mut Step| {
             // Two programs can take over the same.
             t.alone(&format!("take in {}", s.id))?;
+            let mark = format!("taken in {}", s.id);
+            if t.row("SELECT 1 FROM state WHERE session = '' AND key = $1", values![&mark], |_| Ok(()))?.is_some() {
+                return Ok(());
+            }
+            set(t, "", &mark, "true")?;
             if t.row("SELECT 1 FROM sessions WHERE id = $1", values![&s.id], |_| Ok(()))?.is_some() {
                 return Ok(());
             }

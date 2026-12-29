@@ -8,10 +8,11 @@ pub(crate) mod db;
 mod whole;
 mod words;
 
+use crate::agent::{Event, Listener};
 use crate::env::Hidden;
 use crate::guard::Shared;
 use crate::layers::is_name;
-use crate::model::{Message, ToolCall, ToolResult};
+use crate::model::{ErrorKind, Message, ModelError, ToolCall, ToolResult};
 use crate::history::{self, History};
 use crate::origin::{of_notice, of_result};
 use crate::record::hide_in;
@@ -20,11 +21,11 @@ use crate::talk::Talk;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
 use db::{values, Db, Row, Step, Wrong};
-use misan_database::{Database, Held, Place};
+use misan_database::{Database, Held, Place, Work};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::hash::{BuildHasher, RandomState};
 use std::io;
@@ -40,6 +41,9 @@ const VERSION: i64 = 1;
 const FIRST: usize = 200;
 /// How long to wait while another process writes.
 const BUSY: Duration = Duration::from_secs(5);
+/// How long to wait before looking again whether something can be saved, at first and at most.
+pub(crate) const PAUSE: Duration = Duration::from_millis(250);
+pub(crate) const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
 const TABLES: &str = "
     CREATE TABLE sessions(
@@ -84,6 +88,8 @@ const STEPS: &[&str] = &["
 "];
 /// The tables that hold text.
 const TEXTS: &[&str] = &["sessions", "events", "state", "words"];
+/// Asks whether these tables can be written to. One that is written anew just now lets nobody in.
+const FREE: &str = "SET LOCAL lock_timeout = '1s'; LOCK TABLE sessions, events, state, words, steps IN ROW EXCLUSIVE MODE";
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
 const COLUMNS: &str = "id, parent, agent, project, name, created, updated, archived, messages, first";
@@ -142,6 +148,8 @@ fn failed(e: impl Into<Wrong>) -> io::Error {
     let e = e.into();
     let kind = match &e {
         Wrong::Postgres(misan_database::Error::Away(_)) => io::ErrorKind::NotConnected,
+        Wrong::Postgres(misan_database::Error::Busy(_)) => io::ErrorKind::ResourceBusy,
+        e if e.is_of_data() => io::ErrorKind::InvalidData,
         _ => io::ErrorKind::Other,
     };
     io::Error::new(kind, format!("The saved sessions: {e}"))
@@ -224,14 +232,6 @@ impl Store {
 
     pub(crate) fn db(&self) -> &Db {
         &self.0.db
-    }
-
-    /// Whether the database can be reached. One that is a file always can.
-    pub(crate) fn is_there(&self) -> bool {
-        match self.db() {
-            Db::Postgres(db) => db.is_there().is_ok(),
-            Db::Lite(_) => true,
-        }
     }
 
     /// The sessions, those that were used last first.
@@ -401,7 +401,8 @@ impl Store {
         let lock = Arc::new(open);
         let open = Arc::downgrade(&lock);
         let (store, saved, tried) = (self.clone(), Arc::default(), Arc::default());
-        Saver { store, session: id, agent: String::new(), hidden, saved, tried, open, _held: Some(lock) }
+        let (told, events) = (Arc::default(), None);
+        Saver { store, session: id, agent: String::new(), hidden, saved, tried, open, told, events, _held: Some(lock) }
     }
 
     /// What was said and done in a session, also before it was summed up. It may be open meanwhile. Why the user declined a call
@@ -440,7 +441,7 @@ impl Store {
         })?;
         let saver = self.saver(id.into(), Open { lock, new: Mutex::new(None) }, hidden);
         let old = self.read(session)?;
-        *saver.saved() = old.states.clone();
+        saver.known().last = old.states.clone();
         Ok((saver, old))
     }
 
@@ -477,6 +478,12 @@ fn kept(t: &mut Step, key: &str) -> Result<BTreeMap<String, String>, Wrong> {
 fn set(t: &mut Step, session: &str, key: &str, data: &str) -> Result<(), Wrong> {
     let sql = "INSERT INTO state(session, key, data) VALUES($1, $2, $3) ON CONFLICT(session, key) DO UPDATE SET data = excluded.data";
     t.run(sql, values![session, key, data]).map(|_| ())
+}
+
+/// The name of a sub-agent as the tables have it. Models make up names of any length, and PostgreSQL's indexes take 2,700 bytes.
+fn agent_name(name: &str) -> String {
+    const MOST: usize = 1_000;
+    if name.len() <= MOST { name.into() } else { format!("{} {:016x}", cut(name, MOST), crate::guard::stamp(name.as_bytes())) }
 }
 
 /// Notes that text was deleted, for [`Store::clean_up`].
@@ -685,6 +692,51 @@ pub(crate) type States = Vec<(String, String)>;
 /// The states as they were last saved.
 pub(crate) type Saved = HashMap<String, String>;
 
+#[derive(Default)]
+struct Known {
+    last: Saved,
+    /// The keys of those that may have been saved since, while the line broke off. They are saved again in any case.
+    unsure: HashSet<String>,
+}
+
+/// What keeps something from being saved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Trouble {
+    /// The database can't be reached, or a table is just being written anew. That passes.
+    Away,
+    Busy,
+    /// Another program has the session now, for good.
+    Taken,
+    /// The store said no.
+    Refused,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Unsaved {
+    pub trouble: Trouble,
+    why: String,
+}
+
+impl From<Wrong> for Unsaved {
+    fn from(e: Wrong) -> Self {
+        use misan_database::Error;
+        let (trouble, then) = match &e {
+            Wrong::Postgres(Error::Away(_)) => (Trouble::Away, " The work goes on once it is back."),
+            Wrong::Postgres(Error::Busy(_)) => (Trouble::Busy, " The work goes on once that is over."),
+            Wrong::Postgres(Error::Taken(_)) => (Trouble::Taken, " Here it can't go on. What isn't saved yet is lost at the end."),
+            _ => (Trouble::Refused, ""),
+        };
+        let dot = if then.is_empty() || e.to_string().ends_with('.') { "" } else { "." };
+        Unsaved { trouble, why: format!("{e}{dot}{then}") }
+    }
+}
+
+impl From<misan_database::Error> for Unsaved {
+    fn from(e: misan_database::Error) -> Self {
+        Wrong::from(e).into()
+    }
+}
+
 /// Writes for one agent of a session. The session stays locked as long as that of its main agent is there.
 #[derive(Clone)]
 pub(crate) struct Saver {
@@ -693,9 +745,12 @@ pub(crate) struct Saver {
     /// Empty for the main agent.
     agent: String,
     hidden: Hidden,
-    saved: Arc<Mutex<Saved>>,
+    saved: Arc<Mutex<Known>>,
     tried: Arc<Mutex<Vec<Tried>>>,
     open: Weak<Open>,
+    /// What the user was told last, by whichever agent or helper noticed it first.
+    told: Arc<Mutex<Option<Trouble>>>,
+    events: Option<Listener>,
     /// Keeps the session open. Only the main agent's does, since a sub-agent's task can outlive it for a moment.
     _held: Option<Arc<Open>>,
 }
@@ -769,7 +824,12 @@ fn without_keys(json: &str, hidden: &Hidden) -> String {
 }
 
 impl Saver {
-    fn saved(&self) -> MutexGuard<'_, Saved> {
+    /// Tells this listener when nothing can be saved.
+    pub fn telling(self, events: Option<Listener>) -> Saver {
+        Saver { events, ..self }
+    }
+
+    fn known(&self) -> MutexGuard<'_, Known> {
         self.saved.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -788,11 +848,65 @@ impl Saver {
 
     /// The same for a sub-agent. Its conversation is kept, but no one goes on with it.
     pub fn sub_agent(&self, name: &str) -> Saver {
-        Saver { agent: name.into(), _held: None, tried: Arc::default(), ..self.clone() }
+        Saver { agent: agent_name(name), _held: None, tried: Arc::default(), ..self.clone() }
     }
 
     pub fn is_main(&self) -> bool {
         self.agent.is_empty()
+    }
+
+    fn told(&self) -> MutexGuard<'_, Option<Trouble>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the user, once for all who meet the same outage. A refusal can be of one agent alone.
+    pub fn tell(&self, e: Unsaved) {
+        let is_new = self.told().replace(e.trouble) != Some(e.trouble);
+        if let Some(l) = self.events.as_ref().filter(|_| is_new || e.trouble == Trouble::Refused) {
+            l.hear(&Event::NotSaved { why: e.why });
+        }
+    }
+
+    /// Whether something could be saved just now. A file always can be written to, or says so when it is.
+    pub fn could_save(&self) -> Result<(), Unsaved> {
+        let (Some(open), Db::Postgres(db)) = (self.open.upgrade(), self.store.db()) else { return Ok(()) };
+        let look = |w: &mut Work| {
+            if let Lock::Held(held) = &open.lock {
+                held.check(w)?;
+            }
+            w.batch(FREE)
+        };
+        db.look(look).map_err(|e: misan_database::Error| e.into())
+    }
+
+    /// Waits until what comes next could be saved, however long that takes, and tells the user of it. An error if it never will.
+    pub async fn ready(&self) -> Result<(), ModelError> {
+        if let Db::Lite(_) = self.store.db() {
+            return Ok(());
+        }
+        let mut pause = PAUSE;
+        loop {
+            // It may start the database again, which takes a while.
+            let saver = Saver { _held: None, ..self.clone() };
+            let Err(e) = tokio::task::spawn_blocking(move || saver.could_save()).await.unwrap_or(Ok(())) else {
+                *self.told() = None;
+                return Ok(());
+            };
+            let trouble = e.trouble;
+            match trouble {
+                // Whoever saves something hears why.
+                Trouble::Refused => return Ok(()),
+                Trouble::Taken => {
+                    // Not a kind of error for which it would be asked again or with less.
+                    let error = ModelError::new(ErrorKind::Auth, &e.why);
+                    self.tell(e);
+                    return Err(error);
+                }
+                Trouble::Away | Trouble::Busy => self.tell(e),
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(LONGEST_PAUSE);
+        }
     }
 
     /// Empties the newest saved event of this message, also where a summary holds it, and takes it out of the search.
@@ -829,12 +943,13 @@ impl Saver {
     /// once it is this one's turn, else an older one could be written over a newer one. Locks are taken in this order:
     /// `saved`; then, to collect, the locks of what is collected, one at a time; then `open.new`; then the database.
     /// So nothing may be locked by whoever calls this.
-    pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), String> {
+    pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), Unsaved> {
         let Some(open) = self.open.upgrade() else { return Ok(()) };
-        let mut saved = self.saved();
-        let states = states(&saved);
+        let mut known = self.known();
+        let states = states(&known.last);
         let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
-        let states: Vec<_> = states.into_iter().filter(|(k, t)| saved.get(k) != Some(t)).collect();
+        let is_new = |k: &String, t: &String| known.unsure.contains(k) || known.last.get(k) != Some(t);
+        let states: Vec<_> = states.into_iter().filter(|(k, t)| is_new(k, t)).collect();
         if lines.is_empty() && states.is_empty() {
             return Ok(());
         }
@@ -849,6 +964,8 @@ impl Saver {
         let write = |t: &mut Step| {
             if let (Step::Postgres(w), Lock::Held(held)) = (&mut *t, &open.lock) {
                 held.check(w)?;
+                // This blocks whoever saves. Waiting longer than that goes better without.
+                w.batch(&format!("SET LOCAL lock_timeout = '{}s'", BUSY.as_secs()))?;
             }
             // This runs again if the line broke off, perhaps only after all of it was saved. An earlier try may have been too.
             runs += 1;
@@ -906,7 +1023,11 @@ impl Saver {
         match self.store.db().work(write) {
             Ok(()) => {
                 *new = None;
-                saved.extend(states);
+                *self.told() = None;
+                for (k, t) in states {
+                    known.unsure.remove(&k);
+                    known.last.insert(k, t);
+                }
                 if !lines.is_empty() {
                     tried.clear();
                 }
@@ -915,13 +1036,17 @@ impl Saver {
                 }
                 Ok(())
             }
-            Err(e @ Wrong::Postgres(misan_database::Error::Away(_))) => {
-                if !lines.is_empty() {
-                    tried.push(Tried { step, lines: lines.to_vec() });
+            Err(e) => {
+                let e = Unsaved::from(e);
+                // The line broke off, at the only try or before the last one.
+                if e.trouble == Trouble::Away || runs > 1 {
+                    known.unsure.extend(states.into_iter().map(|(k, _)| k));
+                    if !lines.is_empty() {
+                        tried.push(Tried { step, lines: lines.to_vec() });
+                    }
                 }
-                Err(format!("{e} The work goes on once it is back."))
+                Err(e)
             }
-            Err(e) => Err(e.to_string()),
         }
     }
 }
@@ -929,6 +1054,7 @@ impl Saver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
 
     #[test]
     fn a_new_store_opens_while_another_holds_the_database() {
@@ -1100,6 +1226,110 @@ mod tests {
         let (_, old) = store.resume(&id, Hidden::default()).unwrap();
         let text = |m: &Message| if let Message::User(t) | Message::Note(t) = m { t.clone() } else { String::new() };
         assert_eq!(old.messages.iter().map(text).collect::<Vec<_>>(), ["walnut one", "n", "", "walnut three"]);
+    }
+
+    /// A line to the server that breaks off once it has passed on the end of a step, before the answer.
+    struct Deaf {
+        port: u16,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+        dead: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Deaf {
+        fn to(server: u16) -> Deaf {
+            use std::io::{Read, Write};
+            use std::net::{Shutdown, TcpListener, TcpStream};
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let (port, armed, dead) = (listener.local_addr().unwrap().port(), Arc::default(), Arc::default());
+            let line = Deaf { port, armed, dead };
+            let (armed, dead) = (line.armed.clone(), line.dead.clone());
+            std::thread::spawn(move || {
+                for near in listener.incoming().map_while(Result::ok).filter(|_| !dead.load(SeqCst)) {
+                    let far = TcpStream::connect(("127.0.0.1", server)).unwrap();
+                    for (from, to, theirs) in [(&near, &far, false), (&far, &near, true)] {
+                        let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                        let (armed, dead) = (armed.clone(), dead.clone());
+                        std::thread::spawn(move || {
+                            let mut bytes = [0; 8192];
+                            while let Ok(n @ 1..) = from.read(&mut bytes) {
+                                if !theirs && armed.load(SeqCst) && bytes[..n].windows(7).any(|w| w == b"COMMIT\0") {
+                                    dead.store(true, SeqCst);
+                                }
+                                if theirs && dead.load(SeqCst) || to.write_all(&bytes[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                            let _ = (from.shutdown(Shutdown::Both), to.shutdown(Shutdown::Both));
+                        });
+                    }
+                }
+            });
+            line
+        }
+    }
+
+    #[test]
+    fn a_state_that_was_saved_unheard_and_then_changed_back_is_saved_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = misan_database::testing::Own::new("unheard");
+        let wire = Deaf::to(own.port());
+        let place = Place::named(&own.address(wire.port)).unwrap();
+        let store = Store::in_database(&dir.path().join("s"), place).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let state = |k: &str, v: &str| (k.to_string(), v.to_string());
+        saver.write(&[line("one")], |_| vec![state("k", "1"), state("jobs", "[7]")]).unwrap();
+        wire.armed.store(true, SeqCst);
+        assert!(saver.write(&[], |_| vec![state("k", "2")]).is_err());
+        wire.armed.store(false, SeqCst);
+        wire.dead.store(false, SeqCst);
+        let there = |k: &str| {
+            let sql = format!("SELECT data FROM misan.state WHERE key = '{k}'");
+            misan_database::testing::ask(&own.place(), &sql).remove(0)
+        };
+        assert_eq!(there("k"), "2", "it was saved, but nobody heard of it");
+        // Another part is saved first, by an agent that still knows the rest.
+        saver.sub_agent("bob").write(&[], |saved| {
+            assert_eq!(saved.get("jobs").map(String::as_str), Some("[7]"));
+            vec![state("other", "1")]
+        }).unwrap();
+        saver.write(&[], |_| vec![state("k", "1")]).unwrap();
+        assert_eq!(there("k"), "1");
+    }
+
+    /// What PostgreSQL has a limit for and SQLite hasn't.
+    #[test]
+    fn what_is_long_is_saved_and_found_in_both() {
+        let dir = tempfile::tempdir().unwrap();
+        // No spaces, and nothing twice: numbers, data as text, and as many short words as there are.
+        let numbers = (0..130_000).map(|n| (1_000_000 + n * 7).to_string()).collect::<Vec<_>>().join(",");
+        let random = |n: u64| RandomState::new().hash_one(n).to_be_bytes();
+        let data = (0..250_000).flat_map(random).collect::<Vec<_>>();
+        let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
+        let letters = ('\0'..=char::MAX).filter(|c| c.is_alphanumeric()).map(|c| format!("{c}.{c}a.")).collect::<String>();
+        let long_name = "b\u{f6}b ".repeat(2_000) + &(0..500).map(|n| new_id() + &n.to_string()).collect::<String>();
+        for store in both(dir.path()) {
+            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+            for text in [&numbers, &data, &letters] {
+                saver.write(&[line(text)], |_| vec![]).unwrap();
+            }
+            saver.write(&[line("the walnut after it")], |_| vec![]).unwrap();
+            for words in ["walnut", "1000007", "1909993", "1000007,1000014", "\u{4e00}a"] {
+                assert_eq!(store.search(words, 10).unwrap().len(), 1, "{words}");
+            }
+            // Someone looks for a long piece of it.
+            for n in [100, 20_000] {
+                let piece = numbers.split(',').take(n).collect::<Vec<_>>().join(",");
+                assert_eq!(store.search(&piece, 10).map_err(|e| e.to_string()).map(|f| f.len()), Ok(1), "{n} words");
+            }
+            let word = "x".repeat(3_000);
+            saver.write(&[line(&word)], |_| vec![]).unwrap();
+            assert_eq!(store.search(&word, 10).unwrap().len(), 1);
+            // A model gives the names, of any length.
+            for end in ["", "!"] {
+                saver.sub_agent(&format!("{long_name}{end}")).write(&[line("by a sub-agent")], |_| vec![]).unwrap();
+            }
+            assert_eq!(count(&store, "SELECT count(DISTINCT agent) FROM events WHERE agent <> ''"), 2);
+        }
     }
 
     /// Long texts lie in files of their own.
