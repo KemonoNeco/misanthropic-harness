@@ -20,7 +20,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::Sender;
 #[cfg(unix)]
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio_postgres::{Client, Config, Notification};
 
 const USER: &str = "misan";
@@ -101,6 +101,7 @@ impl Server {
                 real.display()
             )));
         }
+        no_link(&real)?;
         #[cfg(unix)]
         if let Some((user, group)) = instead_of_root(&real) {
             can_enter(&real, user, group)?;
@@ -132,6 +133,7 @@ impl Server {
 
     /// Makes sure that it runs, since it can have crashed or been stopped, perhaps by the user.
     pub(crate) fn revive(&self) -> Result<(), Error> {
+        no_link(&self.folder)?;
         let _alone = alone(&self.folder)?;
         self.run()
     }
@@ -250,35 +252,52 @@ impl Server {
         if self.is_of(&client)? { Ok(client) } else { Err(Fault::Elsewhere) }
     }
 
-    /// Whether this server works on our folder: does it see a file that we make there just now? Its name for the folder would say
-    /// less. It can be another one in a container, or after the folder was moved, and on Windows it can come in letters that
-    /// nobody can read.
+    /// Whether this server works on our folder: does it see a time that we give to a file there just now? What the files hold
+    /// says nothing, since a copy holds the same. A new file would say it too, but a full disk may have no room for one. The name
+    /// that the server has for the folder can be another one in a container, or after the folder was moved, and on Windows it
+    /// can come in letters that nobody can read.
     fn is_of(&self, client: &Client) -> Result<bool, Fault> {
-        let wrong = |e: String| Fault::Other(format!("The folder of the database can't be compared: {e}"));
-        let name = format!("misan-{:016x}", getrandom::u64().map_err(|e| wrong(e.to_string()))?);
-        let file = self.data().join(&name);
-        // As root, not by ourselves, since the folder can be a link by now.
-        let made = if self.is_with_other_rights() {
-            let done = self.as_server("sh").args(["-c", "umask 077 && : > \"$1\"", "sh"]).arg(&file).stdin(Stdio::null()).output();
-            done.and_then(|o| if o.status.success() { Ok(()) } else { Err(io::Error::other(String::from_utf8_lossy(&o.stderr).trim())) })
-        } else {
-            new(&file).map(drop)
+        // Each start makes this file anew, so not even a copy by hard links shares it for long.
+        let path = self.data().join("postmaster.pid");
+        let unclear = |e: String| Fault::Unclear(format!("The folder of the database can't be compared by {}: {e}", path.display()));
+        let file = match OpenOptions::new().read(true).write(true).open(&path) {
+            // The server ended in this moment.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Fault::Other(e.to_string())),
+            done => done.and_then(|f| self.of_server(f)).map_err(|e| unclear(e.to_string()))?,
         };
-        made.map_err(|e| wrong(e.to_string()))?;
-        let there = wait(client.query_one("SELECT (pg_stat_file($1, true)).size IS NOT NULL", &[&name]), GONE);
-        let _ = std::fs::remove_file(&file);
-        match there {
-            Some(Ok(row)) => Ok(row.get(0)),
-            Some(Err(e)) => Err(wrong(link::text(&e))),
-            None => Err(wrong("no answer".into())),
+        let start = Instant::now();
+        while start.elapsed() < GONE {
+            // Any time between 1987 and 2021. An even second, since some disks keep no others.
+            let random = getrandom::u64().map_err(|e| unclear(e.to_string()))?;
+            let time = UNIX_EPOCH + Duration::from_secs((1 << 29) + (random >> 35) * 2);
+            file.set_modified(time).map_err(|e| unclear(e.to_string()))?;
+            let sql = "SELECT extract(epoch FROM (pg_stat_file('postmaster.pid', true)).modification)::bigint";
+            let seen: Option<i64> = match wait(client.query_one(sql, &[]), GONE) {
+                Some(Ok(row)) => row.get(0),
+                Some(Err(e)) => return Err(Fault::Other(link::text(&e))),
+                None => return Err(Fault::Other("The server doesn't answer.".into())),
+            };
+            if seen.and_then(|s| u64::try_from(s).ok()).map(|s| UNIX_EPOCH + Duration::from_secs(s)) == Some(time) {
+                return Ok(true);
+            }
+            // Only if it is still ours. Another program can have given it a time of its own in between.
+            if file.metadata().and_then(|m| m.modified()).map_err(|e| unclear(e.to_string()))? == time {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(random % 8));
         }
+        Err(unclear("its time doesn't stay as it is set".into()))
     }
 
-    fn is_with_other_rights(&self) -> bool {
+    /// Only a file of the server's user, if this program runs as root: the folder is that user's, who could have put a link there
+    /// to one that is nobody else's business.
+    fn of_server(&self, file: File) -> io::Result<File> {
+        let of = file.metadata()?;
         #[cfg(unix)]
-        return instead_of_root(&self.folder).is_some();
-        #[cfg(not(unix))]
-        false
+        if instead_of_root(&self.folder).is_some_and(|(user, _)| of.uid() != user) {
+            return Err(io::Error::other("it belongs to another user than the server"));
+        }
+        if of.is_file() { Ok(file) } else { Err(io::Error::other("it is no file")) }
     }
 
     /// Does it answer to this password? Nothing says so but that: a number of a process can belong to another one by now.
@@ -290,13 +309,8 @@ impl Server {
     /// of its processes, so it is free once the last of them is gone, however that ended. Nothing if it isn't.
     #[cfg(unix)]
     fn lock_data(&self) -> Result<Option<File>, Error> {
-        let wrong = |e: io::Error| other("The lock of the server", e);
-        let file = to_lock(&self.folder.join("runs")).map_err(wrong)?;
-        // As root, it could be a link to a file that isn't meant for the server.
-        let of = file.metadata().map_err(wrong)?;
-        if instead_of_root(&self.folder).is_some_and(|(user, _)| of.uid() != user) || !of.is_file() {
-            return Err(Error::Other(format!("The file runs in {} is not that of the server.", self.folder.display())));
-        }
+        let wrong = |e: io::Error| other(&format!("The lock of the server, {}", self.folder.join("runs").display()), e);
+        let file = to_lock(&self.folder.join("runs")).and_then(|f| self.of_server(f)).map_err(wrong)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(file)),
             Err(TryLockError::WouldBlock) => Ok(None),
@@ -362,6 +376,17 @@ impl Server {
                     // It has the port, so ours is gone, and the number is that of the other one too.
                     theirs = true;
                     e.why()
+                }
+                Err(Fault::Unclear(why)) => {
+                    // As below: elsewhere, `leave` ends it.
+                    if started && cfg!(windows) {
+                        let _ = self.stop();
+                    }
+                    return Err(Error::Other(format!(
+                        "A server with the password of the database in {} runs, but whether it works on this folder can't be found \
+                         out. {why}",
+                        self.folder.display()
+                    )));
                 }
                 Err(Fault::Busy(why) | Fault::Other(why)) => why,
             };
@@ -476,7 +501,7 @@ impl Server {
         }
         // If it was killed, its number can be that of another program by now, which would be ended instead. One that is there but
         // refuses our password has nobody else to end it.
-        let is_away = matches!(self.answers(), Err(Fault::Refused(_) | Fault::Other(_) | Fault::Elsewhere));
+        let is_away = matches!(self.answers(), Err(Fault::Refused(_) | Fault::Unclear(_) | Fault::Other(_) | Fault::Elsewhere));
         if is_away && !self.process().is_some_and(|(a, _)| self.is_ours(&a)) {
             return Ok(());
         }
@@ -566,6 +591,22 @@ fn real(folder: &Path) -> io::Result<PathBuf> {
         }
     }
     Err(io::ErrorKind::NotFound.into())
+}
+
+/// Refuses data behind a link. What keeps two servers apart lies beside the data, so another folder with such a link, as a copy has
+/// one, would start a second server on them. With the disk behind the link away, a new database would even take its place.
+fn no_link(folder: &Path) -> Result<(), Error> {
+    let data = folder.join("data");
+    if !data.is_symlink() {
+        return Ok(());
+    }
+    Err(Error::Other(format!(
+        "The database can't be used, since {} is a link: two servers could then work on the same data and destroy them. Put the \
+         data themselves there. If they are to lie elsewhere, move the whole folder {} and name the new one, or leave a link to \
+         that.",
+        data.display(),
+        folder.display()
+    )))
 }
 
 /// The first character of this path that a shell replaces even between double quotes. PostgreSQL puts the path between those,

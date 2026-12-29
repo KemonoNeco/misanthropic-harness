@@ -600,6 +600,173 @@ mod unix {
         own.start();
     }
 
+    fn a_link(own: &Own, name: &str) -> PathBuf {
+        let away = own.folder.with_extension(name);
+        let _ = std::fs::remove_dir_all(&away);
+        std::fs::rename(own.folder.join("data"), &away).unwrap();
+        symlink(&away, own.folder.join("data")).unwrap();
+        away
+    }
+
+    /// The locks lie beside the link, so two folders with such a link would each start a server on the same data.
+    #[test]
+    fn data_that_lie_elsewhere_behind_a_link_are_refused() {
+        let mut own = Own::new("linked");
+        own.stop();
+        let away = a_link(&own, "away");
+        let started = std::fs::read_to_string(own.folder.join("started-on")).unwrap();
+        let (own, e) = failure(own, &testing::folder());
+        assert!(e.contains("is a link") && e.contains("the whole folder"), "{e}");
+        assert_eq!(std::fs::read_to_string(own.folder.join("started-on")).unwrap(), started);
+        // With the disk behind it away, no new and empty database takes its place.
+        std::fs::rename(&away, away.with_extension("gone")).unwrap();
+        let (own, e) = failure(own, &testing::folder());
+        assert!(e.contains("is a link"), "{e}");
+        assert!(own.folder.join("data").is_symlink());
+        // The whole folder can lie behind one.
+        std::fs::remove_file(own.folder.join("data")).unwrap();
+        std::fs::rename(away.with_extension("gone"), own.folder.join("data")).unwrap();
+        let link = own.folder.with_extension("link");
+        let _ = std::fs::remove_file(&link);
+        symlink(&own.folder, &link).unwrap();
+        let first = testing::start_in(&link, &testing::folder()).unwrap();
+        let (runs, second) = (own.pid(), own.another());
+        assert_eq!(own.pid(), runs);
+        drop((first, second));
+        std::fs::remove_file(link).unwrap();
+    }
+
+    /// A program that runs on starts the server again after a crash, and the link can have been made since.
+    #[test]
+    fn a_program_that_runs_on_starts_no_server_on_data_behind_a_link() {
+        let own = Own::new("linked-later");
+        let db = Database::open(own.place()).unwrap();
+        own.kill();
+        let away = a_link(&own, "away");
+        let e = db.is_there().unwrap_err().to_string();
+        assert!(e.contains("is a link"), "{e}");
+        drop(db);
+        drop(own);
+        std::fs::remove_dir_all(away).unwrap();
+    }
+
+    /// As on a disk with no room for one more file: nobody can make one among the data.
+    #[test]
+    fn a_server_can_be_used_though_no_file_can_be_made_beside_its_data() {
+        let own = Own::new("no-new-file");
+        let data = own.folder.join("data");
+        let copy = own.copy("no-new-file-copy");
+        for (folder, mode) in [(&data, 0o500), (&copy.folder.join("data"), 0o500)] {
+            std::fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+        }
+        let (runs, start) = (own.pid(), Instant::now());
+        Database::open(Place::own(own.another())).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+        assert_eq!(own.pid(), runs);
+        // A copy is still told from it. It can't start, since PostgreSQL needs such a file.
+        let (copy, _) = failure(copy, &testing::folder());
+        Database::open(own.place()).unwrap();
+        for folder in [data, copy.folder.join("data")] {
+            std::fs::set_permissions(folder, PermissionsExt::from_mode(0o700)).unwrap();
+        }
+    }
+
+    /// Waiting doesn't help then, and no other container is to blame.
+    #[test]
+    fn a_folder_that_can_not_be_compared_ends_the_start_at_once_with_the_reason() {
+        let own = Own::new("not-compared");
+        let file = own.folder.join("data/postmaster.pid");
+        let of = std::fs::metadata(&file).unwrap();
+        // Nothing but its server's user may write it, so as root, somebody else has to own it.
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o400)).unwrap();
+        if is_root() {
+            chown(&file, Some(0), Some(0)).unwrap();
+        }
+        let (runs, start) = (own.pid(), Instant::now());
+        let (own, e) = failure(own, &testing::folder());
+        assert!(start.elapsed() < Duration::from_secs(8), "{:?}: {e}", start.elapsed());
+        assert!(e.contains("can't be compared") && e.contains("postmaster.pid") && !e.contains("container"), "{e}");
+        assert_eq!(own.pid(), runs);
+        if is_root() {
+            chown(&file, Some(of.uid()), Some(of.gid())).unwrap();
+        }
+        std::fs::set_permissions(&file, PermissionsExt::from_mode(0o600)).unwrap();
+        Database::open(own.place()).unwrap();
+    }
+
+    /// Many programs can look at the same moment. None may take the server for that of a copy.
+    #[test]
+    fn programs_that_compare_the_folder_at_the_same_time_all_find_the_server() {
+        let own = Own::new("at-once");
+        let runs = own.pid();
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| (0..25).for_each(|_| Database::open(own.place()).unwrap().is_there().unwrap()));
+            }
+        });
+        assert_eq!(own.pid(), runs);
+    }
+
+    /// The number of a server in another container belongs to somebody else here, also if its port can be reached.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_end_sends_no_signal_to_the_number_of_a_server_in_another_container() {
+        let mut own = Own::new("other-space");
+        let (runs, mut other) = (own.pid().unwrap(), sleeper(&own));
+        set_line(&own, 0, &other.id().to_string());
+        started_at(&own, [None, None, Some("pid:[1]"), None, None, None]);
+        own.stop();
+        let lived = lives(&mut other);
+        // Before the folder goes, else nobody could stop it any more.
+        testing::kill(runs);
+        assert!(lived, "it was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    /// The server of the original answers to the copy, but the number can be that of anybody.
+    #[test]
+    fn the_end_of_a_copy_sends_no_signal_while_the_server_of_the_original_answers() {
+        let own = Own::new("original-answers");
+        let mut copy = own.copy("copy-ends");
+        copy.start();
+        let mut other = sleeper(&copy);
+        copy.kill();
+        set_line(&copy, 0, &other.id().to_string());
+        set_line(&copy, 3, &own.port().to_string());
+        copy.stop();
+        assert!(lives(&mut other), "it was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        Database::open(own.place()).unwrap();
+    }
+
+    /// Without it, a server that still runs in another container would no longer be found, nor kept apart from a second one.
+    #[test]
+    fn a_full_disk_leaves_the_file_with_the_number_as_it_was() {
+        let mut own = Own::new("full-disk");
+        let mut other = sleeper(&own);
+        own.kill();
+        own.stop();
+        set_line(&own, 0, &other.id().to_string());
+        let file = own.folder.join("data/postmaster.pid");
+        let text = std::fs::read_to_string(&file).unwrap();
+        // With this limit, each byte that is written to a file fails.
+        let mut c = Command::new("sh");
+        c.args(["-c", "trap '' XFSZ && ulimit -f 0 && exec \"$@\"", "sh"]).arg(std::env::current_exe().unwrap());
+        c.args(["--exact", "unix::starts_the_folder_of_another_test"]).env(FOLDER, &own.folder).env(PROGRAMS, testing::folder());
+        let done = c.output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+        // With room again, it starts.
+        own.start();
+        Database::open(own.place()).unwrap();
+        assert!(lives(&mut other), "it was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
     /// A full disk or a power cut can leave it so.
     #[test]
     fn a_server_starts_again_though_the_file_with_its_number_is_empty() {
