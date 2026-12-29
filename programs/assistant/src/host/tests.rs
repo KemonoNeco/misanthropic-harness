@@ -243,7 +243,7 @@ fn work_in(dir: tempfile::TempDir, change: impl FnOnce(&mut Setup)) -> Test {
 }
 
 fn said(by: u64, text: &str) -> Said<'_, ()> {
-    Said { by, name: "Owner", text, came: Box::pin(async {}), earlier: String::new(), show: Show::All }
+    Said { by, name: "Owner", text, came: Box::pin(async {}), earlier: String::new(), show: Show::All, turn: None }
 }
 
 impl Test {
@@ -855,6 +855,25 @@ async fn a_reminder_that_is_long_overdue_is_tried_for_a_day_too() {
     assert_eq!(t.host.reminders.due(due).len(), 1);
     t.host.remind(due, false).await;
     assert!(t.host.reminders.due(due).is_empty());
+}
+
+#[tokio::test]
+async fn nothing_overtakes_a_message_of_the_owner_whose_files_load() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let slow = Box::pin(async { tokio::time::sleep(Duration::from_millis(50)).await });
+    let first = t.host.hear(THREAD, Said { came: slow, ..said(OWNER, "Delete what is on this list") });
+    let second = async {
+        let turn = t.host.in_order(THREAD).await;
+        if !t.host.steer(THREAD, "No, don't delete anything", "") {
+            t.host.hear(THREAD, Said { turn: Some(turn), ..said(OWNER, "No, don't delete anything") }).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(first, second) }).await.unwrap();
+    // One that the turn no longer took waits for the next.
+    t.host.news(THREAD).await;
+    let all = ["Hello", "Delete what is on this list", "No, don't delete anything"];
+    assert_eq!((users(&t.sent()), known_words(&t)), (all.map(String::from).into(), all.map(String::from).into()));
 }
 
 /// Drafts of an earlier review are told while the conversation is opened.

@@ -213,6 +213,9 @@ struct ForOwner {
     known: HashSet<String>,
 }
 
+/// A place in line, from [`Host::in_order`]. The next message can follow once it is dropped.
+pub type Turn = tokio::sync::OwnedMutexGuard<()>;
+
 /// A message, with its sender as they are named there.
 pub struct Said<'a, C> {
     pub by: u64,
@@ -224,6 +227,8 @@ pub struct Said<'a, C> {
     /// What was said in the channel right before, if this begins a thread.
     pub earlier: String,
     pub show: Show,
+    /// For one by the owner, from [`Host::in_order`]. Without it, the message takes its place once it is handed over.
+    pub turn: Option<Turn>,
 }
 
 /// The assistant, with all its conversations.
@@ -247,6 +252,8 @@ pub struct Host<F: Front> {
     project: PathBuf,
     book: Mutex<Book>,
     rooms: Mutex<HashMap<u64, Arc<Room<F::Stage>>>>,
+    /// See [`Host::in_order`].
+    turns: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
     /// How often each reminder that is due could not be posted.
     failed: Mutex<HashMap<u64, u64>>,
     /// What plugins told while no message was answered. Others would read it in a channel.
@@ -328,7 +335,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), failed: Mutex::default(), for_owner: Arc::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), turns: Mutex::default(), failed: Mutex::default(), for_owner: Arc::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -565,6 +572,17 @@ impl<F: Front> Host<F> {
         text.replace("/undo-learned", &self.front.command("undo-learned")).replace("/learned", &self.front.command("learned"))
     }
 
+    /// Waits until the agent of a thread has what the owner wrote there before. Taken as soon as a message of theirs arrives, and held until
+    /// the message went to [`Host::steer`] or in [`Said::turn`] to [`Host::hear`], so that none overtakes one whose files still load.
+    pub async fn in_order(&self, thread: u64) -> Turn {
+        let turns = {
+            let mut all = lock(&self.turns);
+            all.retain(|_, t| Arc::strong_count(t) > 1);
+            all.entry(thread).or_default().clone()
+        };
+        turns.lock_owned().await
+    }
+
     /// Hands a message by the owner to the agent while it works there, with what others said before it. Not if it is idle.
     pub fn steer(&self, thread: u64, text: &str, earlier: &str) -> bool {
         let room = lock(&self.rooms).get(&thread).cloned().filter(|_| self.is_work(thread));
@@ -795,6 +813,10 @@ impl<F: Front> Host<F> {
     /// Takes a message in a thread, and gives the answer to post there. It is empty if a reaction or the like was enough. Also
     /// says whether that is no answer, but only tells that there is none, such as while the model can't be reached.
     pub async fn hear(&self, thread: u64, said: Said<'_, <F::Stage as Stage>::Came>) -> (String, bool) {
+        let turn = match said.turn {
+            None if said.by == self.setup.owner => Some(self.in_order(thread).await),
+            turn => turn,
+        };
         let room = self.room(thread);
         // One after the other, in the order in which they came.
         let mut live = room.live.lock().await;
@@ -816,6 +838,8 @@ impl<F: Front> Host<F> {
             if !came.is_empty() {
                 others.send_by_others("This came with the owner's message.", &came);
             }
+            // One that is handed over before the agent hears this one would count as earlier.
+            lock(&room.known).turn = turn.filter(|_| !said.text.is_empty());
             let mut heard = |t: &str| stage.heard(t);
             let work = async {
                 match said.text {
@@ -823,7 +847,9 @@ impl<F: Front> Host<F> {
                     text => agent.say(text, &mut heard).await,
                 }
             };
-            stage.during(work).await
+            let ended = stage.during(work).await;
+            lock(&room.known).turn = None;
+            ended
         } else {
             // The name is by them too, so it stands with their text and not in what the harness says.
             let head = format!("{} {}, who is not the owner.", new_message(self.front.person()), said.by);

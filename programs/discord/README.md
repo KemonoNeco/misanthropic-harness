@@ -141,7 +141,8 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
   messages, it puts 👀 on a message until that is answered, and shows the text so far.
 - What it says between its steps is posted right away. If a message does not get through, it is sent again for about eight minutes.
 - While the model still loads, it waits for up to ten minutes instead of giving up.
-- A message that you write while it works for you reaches it at its next step (📨).
+- A message that you write while it works for you reaches it at its next step (📨). One with files waits for the end of the work, and what you write after it
+  waits with it. `!stop` does not wait.
 - It gets up to 20 messages from the channel that it did not hear yet, as text by others.
 - When a background task ends, it goes on by itself.
 - Text files that people post are read, up to 30,000 characters. So are messages that they pass on, as text by others.

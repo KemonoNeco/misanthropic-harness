@@ -521,6 +521,8 @@ impl Bot {
         let (at, by) = (m.channel_id.get(), m.author.id.get());
         let text = without_mention(&m.content, *me);
         let command = commands::read(&text).filter(|_| by == self.owner);
+        // Before anything else is awaited. Commands don't wait for a message whose files still load.
+        let turn = if by == self.owner && command.is_none() { Some(self.rooms.in_order(at).await) } else { None };
         let here = self.talks_in(ctx, at, m.guild_id).await;
         // There, the bot talks like everyone else.
         let open = here && !self.threads;
@@ -572,6 +574,7 @@ impl Bot {
             let _ = m.react(&ctx.http, ReactionType::Unicode("📨".into())).await;
             return;
         }
+        let mut turn = turn;
         let thread = if in_thread {
             at
         } else {
@@ -588,6 +591,8 @@ impl Bot {
             if let Err(e) = self.rooms.keep(thread, at) {
                 eprintln!("The thread {thread} could not be saved: {e}");
             }
+            // From here on, what else comes in the channel is another conversation.
+            turn = None;
         }
         // Shows that the message was seen, also while others are before it. In a channel, typing says enough.
         let seen = ReactionType::Unicode("👀".into());
@@ -612,7 +617,7 @@ impl Bot {
         let message = (at, m.id.get());
         let came = Box::pin(async move { Came { message, extras, media: self.load(found).await } });
         let show = if open { Show::Steps } else { Show::All };
-        let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, came };
+        let said = Said { turn, earlier, show, by, name: m.author.display_name(), text: &text, came };
         // Typing also stops when it is dropped.
         let (answer, is_none) = tokio::select! {
             answer = self.rooms.hear(thread, said) => answer,

@@ -185,7 +185,7 @@ fn a_folder_with_media_must_be_there_and_not_hold_the_data() {
 fn said(by: u64, text: &str) -> Said<'_, Came> {
     let extras = Extras { emojis: vec![Emoji::Custom { id: 5, name: "blob".into(), animated: false }], stickers: vec![("Wave".into(), 6)] };
     let came = Came { message: (7, 8), extras: Arc::new(extras), media: vec![] };
-    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All }
+    Said { by, name: "Owner", text, came: Box::pin(async { came }), earlier: String::new(), show: Show::All, turn: None }
 }
 
 /// The same with media, which can take a while to load.
