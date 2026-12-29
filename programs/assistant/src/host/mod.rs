@@ -698,9 +698,9 @@ impl<F: Front> Host<F> {
         // It says whose word counts where.
         c.settings.guard(&book_in(&self.setup.data));
         c.model = beside.model(self.model(thread));
-        let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known));
+        let auto = Arc::new(Auto::new(self.auto.clone(), c.model.clone(), self.setup.owner, known.clone()));
         // Around the rest, which learns from what the owner answers.
-        let owner = beside.user(self.front.owner(thread, true));
+        let owner = beside.user(self.front.owner(thread, true, speaker(&known)));
         c.approver = Arc::new(Judged { auto: auto.clone(), owner, project: c.settings.project().into(), up_to_owner: self.front.up_to_owner() });
         c.reviewer = Some(auto);
         let mut c = self.front.shape(thread, true, c)?;
@@ -720,8 +720,8 @@ impl<F: Front> Host<F> {
     /// `open` is set once the session is.
     fn config(&self, thread: u64, known: Knows, stage: &Arc<F::Stage>, open: &Arc<AtomicBool>, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
         let (mut c, beside) = match self.assistant.as_ref().filter(|_| self.is_work(thread)) {
-            Some(all) => self.work_config(thread, known, all, resume.as_deref()).map(|(c, b)| (c, Some(b)))?,
-            None => (self.talk_config(thread)?, None),
+            Some(all) => self.work_config(thread, known.clone(), all, resume.as_deref()).map(|(c, b)| (c, Some(b)))?,
+            None => (self.talk_config(thread, &known)?, None),
         };
         c.resume = resume;
         let work = beside.is_some();
@@ -744,7 +744,7 @@ impl<F: Front> Host<F> {
     }
 
     /// Only talk, for whoever is there. Nothing that is known elsewhere is in here.
-    fn talk_config(&self, thread: u64) -> Result<Config, String> {
+    fn talk_config(&self, thread: u64, known: &Knows) -> Result<Config, String> {
         let mut settings = Settings::new(&self.project).map_err(|e| e.to_string())?.refuse_keys(&[]);
         // Even if a rule allows it one day.
         for tool in ["Bash", "PowerShell", "Write", "Edit", "NotebookEdit"] {
@@ -753,7 +753,7 @@ impl<F: Front> Host<F> {
         for tool in self.front.posting() {
             settings = settings.allow(tool)?;
         }
-        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false));
+        let mut c = Config::new(self.model(thread), settings, self.front.owner(thread, false, speaker(known)));
         let mut tools = vec!["AskUserQuestion", "Remind", "Reminders"];
         if self.setup.project.is_some() {
             tools.extend(["Read", "Glob", "Grep"]);
@@ -782,8 +782,7 @@ impl<F: Front> Host<F> {
 
     async fn start(&self, thread: u64, known: Knows) -> Result<Live<F::Stage>, String> {
         let (work, owner) = (self.is_work(thread), self.setup.owner);
-        let of = known.clone();
-        let stage = Arc::new(self.front.stage(thread, work, Arc::new(move || lock(&of).speaker))?);
+        let stage = Arc::new(self.front.stage(thread, work, speaker(&known))?);
         let of = known.clone();
         let who = move || {
             let known = lock(&of);
@@ -1137,6 +1136,12 @@ impl<F: Front> Host<F> {
             _ => Err("More than one begins like that. Give more of the id.".into()),
         })
     }
+}
+
+/// Tells whose message is being answered.
+fn speaker(known: &Knows) -> Speaker {
+    let known = known.clone();
+    Arc::new(move || lock(&known).speaker)
 }
 
 /// Tells what was said in a channel before a message, if anything was.

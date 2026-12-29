@@ -129,8 +129,8 @@ impl Front for Discord {
         self.desk.channel().direct(self.owner)
     }
 
-    fn owner(&self, thread: u64, work: bool) -> Arc<dyn Approver> {
-        Arc::new(Owner { desk: self.desk.clone(), thread, work })
+    fn owner(&self, thread: u64, work: bool, speaker: Speaker) -> Arc<dyn Approver> {
+        Arc::new(Owner { desk: self.desk.clone(), thread, work, speaker })
     }
 
     fn turn(&self, thread: u64) {

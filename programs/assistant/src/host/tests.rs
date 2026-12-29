@@ -110,7 +110,7 @@ impl Front for Place {
         let at = *lock(&self.0.direct);
         Box::pin(async move { at.ok_or("no".into()) })
     }
-    fn owner(&self, _: u64, _: bool) -> Arc<dyn Approver> {
+    fn owner(&self, _: u64, _: bool, _: Speaker) -> Arc<dyn Approver> {
         Arc::new(Asks(self.0.clone()))
     }
     fn stage(&self, _: u64, _: bool, _: Speaker) -> Result<Bare, String> {

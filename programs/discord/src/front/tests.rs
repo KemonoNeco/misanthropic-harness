@@ -427,6 +427,24 @@ async fn one_message_can_not_have_the_owner_asked_again_and_again() {
     }
 }
 
+#[tokio::test]
+async fn nor_can_a_guest_where_the_owner_works() {
+    let t = at_work();
+    let asks = || (0..5).map(|n| call("AskUserQuestion", json!({"questions": [{"question": format!("Tea {n}?"), "options": [{"label": "Green"}, {"label": "Black"}]}]})));
+    for (by, most) in [(GUEST, 3), (OWNER, 5)] {
+        t.replies(asks());
+        let answers = async {
+            for _ in 0..most {
+                let (id, _) = t.question().await;
+                t.desk.pick(OWNER, &id, vec![0]);
+            }
+        };
+        let both = async { futures::join!(t.hear(by, "Ask them"), answers) };
+        assert_eq!(tokio::time::timeout(Duration::from_secs(20), both).await.unwrap().0, "done");
+        assert!(lock(&t.channel.asked).is_empty());
+    }
+}
+
 /// With a task that was due before the bot began, so no message is there.
 fn with_task() -> Test {
     let dir = tempfile::tempdir().unwrap();
@@ -963,7 +981,7 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
     done.text = String::new();
     t.replies([done]);
-    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true }));
+    let config = Config::new(model, Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Owner { desk: t.desk.clone(), thread: THREAD, work: true, speaker: Arc::new(|| OWNER) }));
     let how = misan_plugin_heartbeat::round::How { steps: 5, tokens: 100_000, ..Default::default() };
     misan_plugin_heartbeat::round::round(config, &beat, OWN, how).await.unwrap();
 

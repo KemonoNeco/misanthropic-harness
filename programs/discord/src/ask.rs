@@ -4,6 +4,7 @@ use crate::media::Emoji;
 use crate::poll::Poll;
 use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
+use misan_assistant::host::Speaker;
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,9 +132,9 @@ impl Desk {
         &self.channel
     }
 
-    /// `work` says that only the owner is heard in this thread, so nobody else can have them called again and again.
-    async fn ask(&self, thread: u64, q: &Question, work: bool) -> Answer {
-        if !work && !self.may_ask(thread) {
+    /// `free` says that it is for the owner's own work, so nobody else can have them called again and again.
+    async fn ask(&self, thread: u64, q: &Question, work: bool, free: bool) -> Answer {
+        if !free && !self.may_ask(thread) {
             return Answer::Nobody;
         }
         let text = match work.then(|| plain(q)).flatten().or_else(|| shown(q)) {
@@ -184,8 +185,8 @@ impl Desk {
     }
 
     /// Has the owner choose. Gives the labels that they picked.
-    async fn choose(&self, thread: u64, c: &Choice, work: bool) -> Option<String> {
-        if !work && !self.may_ask(thread) {
+    async fn choose(&self, thread: u64, c: &Choice, work: bool, free: bool) -> Option<String> {
+        if !free && !self.may_ask(thread) {
             return None;
         }
         let mut text = c.question.trim().to_string();
@@ -258,17 +259,25 @@ pub struct Owner {
     pub thread: u64,
     /// Whether this is work of the owner, see [`Setup::work`](misan_assistant::host::Setup::work).
     pub work: bool,
+    pub speaker: Speaker,
+}
+
+impl Owner {
+    /// Others are heard in a thread for work, too.
+    fn is_free(&self) -> bool {
+        self.work && (self.speaker)() == self.desk.owner
+    }
 }
 
 impl Approver for Owner {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.desk.ask(self.thread, q, self.work))
+        Box::pin(self.desk.ask(self.thread, q, self.work, self.is_free()))
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
             let mut all = vec![];
             for q in questions {
-                all.push(self.desk.choose(self.thread, q, self.work).await?);
+                all.push(self.desk.choose(self.thread, q, self.work, self.is_free()).await?);
             }
             Some(all)
         })

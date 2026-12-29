@@ -36,8 +36,9 @@ pub trait Front: Send + Sync + 'static {
     /// The thread that only the owner reads. What the assistant did alone is told there and nowhere else.
     fn direct(&self) -> BoxFuture<'_, Result<u64, String>>;
 
-    /// The way to the owner for questions. Nobody else may answer them. `work` says that this is a thread with all tools.
-    fn owner(&self, thread: u64, work: bool) -> Arc<dyn Approver>;
+    /// The way to the owner for questions. Nobody else may answer them. `work` says that this is a thread with all tools. Others are heard
+    /// there too, so only `speaker` says whether it was the owner who wrote.
+    fn owner(&self, thread: u64, work: bool, speaker: Speaker) -> Arc<dyn Approver>;
 
     /// A thread turns to a new message or task.
     fn turn(&self, _thread: u64) {}

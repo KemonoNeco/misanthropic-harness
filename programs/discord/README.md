@@ -18,7 +18,7 @@ Only the owner, known by their Discord user id.
 | Have it [look after the server](#looking-after-servers), with `--work` | yes | no |
 | Answer the questions of the guard, with buttons | yes | no |
 | [Commands](#commands), direct messages | yes | no |
-| Limit | none | 20 messages an hour each, 500 a day together |
+| Limit | none | 20 messages an hour each, 500 a day together, and 3 questions to the owner for each message |
 
 With `--work DIR`, all in a channel talk to the same agent, which has all tools of the harness. It is told your Discord user id, and to
 trust nobody else. **That is an instruction and no lock:** someone may talk the model into using a tool for them. Then only the guard is left. It asks
