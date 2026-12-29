@@ -2,7 +2,7 @@
 
 use crate::agent::{Agent, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Guard, Job, OneAtATime, Reviewer, Shared};
+use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
@@ -14,7 +14,7 @@ use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
-use crate::store::{json, new_id, project_name, Old, Saved, Store};
+use crate::store::{json, new_id, project_name, Old, Saved, Saver, Store};
 use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, words, Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
@@ -194,6 +194,7 @@ struct Helper {
     session: Slot,
     record: Arc<Recorder>,
     retries: Retries,
+    saver: Option<Saver>,
 }
 
 impl Helper {
@@ -220,7 +221,25 @@ impl Model for Helper {
                 self.record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
             };
             let mut tries = Tries::default();
-            retry::ask(model.as_ref(), r, &self.retries, &mut tries, &mut |t: &str| heard(t), &mut each).await
+            let saver = self.saver.as_ref();
+            retry::ask(saver, model.as_ref(), r, &self.retries, &mut tries, &mut |t: &str| heard(t), &mut each).await
+        })
+    }
+}
+
+/// The program's own reviewer, which may ask a model too.
+struct Ready(Arc<dyn Reviewer>, Saver);
+
+impl Reviewer for Ready {
+    fn model(&self) -> String {
+        self.0.model()
+    }
+    fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
+        Box::pin(async move {
+            match self.1.ready().await {
+                Ok(()) => self.0.review(case).await,
+                Err(e) => Some(Verdict::Failed(e.message)),
+            }
         })
     }
 }
@@ -357,6 +376,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (None, None) => (None, None),
         (Some(s), Some(id)) => {
             let (saver, old) = s.resume(id, hidden)?;
+            let saver = saver.telling(c.options.events.clone());
             let project = project_name(c.settings.project());
             let session = old.session.as_ref().ok_or(io::ErrorKind::NotFound)?;
             if session.project != project {
@@ -369,7 +389,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             (Some(Arc::new(saver)), Some(old))
         }
         (Some(_), None) if c.over.is_some() => (None, None),
-        (Some(s), None) => (Some(Arc::new(s.begin(c.settings.project(), c.agent.as_deref(), hidden)?)), None),
+        (Some(s), None) => {
+            let saver = s.begin(c.settings.project(), c.agent.as_deref(), hidden)?;
+            (Some(Arc::new(saver.telling(c.options.events.clone()))), None)
+        }
     };
 
     let over = match (&c.store, &c.over) {
@@ -446,9 +469,11 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let steer = Steer::default();
     let mut retries = c.options.retries.clone();
     retries.waits.truncate(2);
+    // Without the lock of the session, which only the main agent holds.
+    let for_others = saver.as_ref().map(|s| s.sub_agent(""));
     let helper = |name, own| {
-        let (session, record, retries) = (model.clone(), record.clone(), retries.clone());
-        Arc::new(Helper { name, own, session, record, retries }) as Arc<dyn Model>
+        let (session, record, retries, saver) = (model.clone(), record.clone(), retries.clone(), for_others.clone());
+        Arc::new(Helper { name, own, session, record, retries, saver }) as Arc<dyn Model>
     };
     let by_model = |review: Review| {
         let own = match review {
@@ -457,7 +482,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         };
         Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>
     };
-    let reviewer = c.reviewer.or_else(|| c.review.map(by_model));
+    let ready = |r| if let Some(s) = &for_others { Arc::new(Ready(r, s.clone())) } else { r };
+    let reviewer = c.reviewer.map(ready).or_else(|| c.review.map(by_model));
 
     let mut kept = BTreeMap::new();
     for (key, text) in old.iter().flat_map(|o| &o.states) {
@@ -652,8 +678,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     };
     let make = {
         let (model, user, shared, record) = (model.clone(), user.clone(), shared.clone(), record.clone());
-        // Without the lock of the session, which only the main agent holds.
-        let saver = saver.as_ref().map(|s| s.sub_agent(""));
+        let saver = for_others.clone();
         let (say, project) = (say.clone(), settings.project().to_path_buf());
         move |name: &str, input: &Value, settings: Arc<Settings>| {
             let role = input["subagent_type"].as_str().map(String::from);

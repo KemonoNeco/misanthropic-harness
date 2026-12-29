@@ -129,6 +129,96 @@ fn an_old_store_is_taken_over() {
     assert!(new.whole(&branch).unwrap().events[0].id > 300);
 }
 
+fn heard(told: &Mutex<Vec<String>>) -> String {
+    std::mem::take(&mut *told.lock().unwrap()).join("\n")
+}
+
+/// What was damaged is missing, and said so. All else arrives, and what the user deletes meanwhile does not come back.
+#[test]
+fn what_can_not_be_read_or_saved_holds_up_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("s");
+    let db = old(&folder);
+    // 910 KB without a space, with 130,000 different words.
+    let numbers = (0..130_000).map(|n| (1_000_000 + n).to_string()).collect::<Vec<_>>().join(",");
+    db.execute("UPDATE words SET text = ?1 WHERE rowid = 41", [&numbers]).unwrap();
+    // A name of any length, which a model gave.
+    let name: String = (0..400).map(|n| format!("{:x?}", Sha256::digest([n as u8, 7]).as_slice())).collect();
+    db.execute("UPDATE events SET agent = ?1 WHERE id = 54", [&name]).unwrap();
+    // Text that is none, in an event, in a session itself, and in what is kept for all.
+    let no_text = "CAST(x'7b22ff22' AS TEXT)";
+    db.execute_batch(&format!(
+        "UPDATE events SET data = {no_text} WHERE id = 105;
+         UPDATE sessions SET first = {no_text} WHERE id = 's12';
+         INSERT INTO state VALUES('', 'broken', {no_text})"
+    )).unwrap();
+    let (own, told) = (testing::Own::new("holds-up-nothing"), Mutex::new(vec![]));
+    let new = Store::in_database(&folder, own.place()).unwrap();
+    let tell = |t: &str| told.lock().unwrap().push(t.to_string());
+    let taken = take_over(&folder, &new, &tell).unwrap().unwrap();
+    assert_eq!((taken.sessions, taken.events), (28, 280));
+    let text = heard(&told);
+    for wanted in ["s10 ", "s12 ", "invalid utf-8", "28 sessions", "2 are missing"] {
+        assert!(text.contains(wanted), "{wanted}: {text}");
+    }
+    assert!(new.get("s10").is_err() && new.get("s12").is_err());
+    assert_eq!(new.search("1129999", 10).unwrap()[0].session, "s04");
+    assert_eq!(new.kept_for_all().unwrap()["mcp"]["b"], "old");
+    // It isn't tried again at each start.
+    assert_eq!(take_over(&folder, &new, &tell).unwrap(), None);
+    let noted = format!("{:?}", new.kept_for_all().unwrap()["taken over"]);
+    assert!(noted.contains("s10") && noted.contains("s12"), "{noted}");
+}
+
+#[test]
+fn a_database_that_goes_away_ends_it_and_the_next_start_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("s");
+    let db = old(&folder);
+    db.execute_batch("UPDATE events SET data = CAST(x'7b22ff22' AS TEXT) WHERE id = 105").unwrap();
+    let mut own = testing::Own::new("goes-away");
+    let new = Store::in_database(&folder, misan_database::Place::named(&own.address(own.port())).unwrap()).unwrap();
+    let told = Mutex::new(vec![]);
+    let kill = |t: &str| {
+        told.lock().unwrap().push(t.to_string());
+        if t.contains("s10") {
+            own.kill();
+        }
+    };
+    let e = take_over(&folder, &new, &kill).unwrap_err();
+    assert!(e.kind() == io::ErrorKind::NotConnected && !heard(&told).contains("s11"), "{e}");
+    own.stop();
+    own.start();
+    let new = Store::in_database(&folder, own.place()).unwrap();
+    let count = |archived| new.list(&Which { archived, ..Which::default() }).unwrap().len();
+    assert_eq!(count(true) + count(false), 10);
+    new.delete("s03").unwrap();
+    take_over(&folder, &new, &|t| told.lock().unwrap().push(t.to_string())).unwrap().unwrap();
+    assert!(new.get("s03").is_err(), "what the user deleted does not come back");
+    assert!(new.get("s29").is_ok() && new.get("s11").is_ok());
+    assert!(heard(&told).contains("s10 "));
+}
+
+#[test]
+fn all_files_that_still_hold_the_old_text_are_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let (folder, crashed) = (dir.path().join("s"), dir.path().join("crashed"));
+    let db = old(&folder);
+    std::fs::create_dir(&crashed).unwrap();
+    for (file, bytes) in bytes(&folder) {
+        std::fs::write(crashed.join(file.file_name().unwrap()), bytes).unwrap();
+    }
+    drop(db);
+    let (new, told) = (store(&crashed), Mutex::new(vec![]));
+    take_over(&crashed, &new, &|t| told.lock().unwrap().push(t.to_string())).unwrap().unwrap();
+    let text = heard(&told);
+    let files = std::fs::read_dir(&crashed).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect::<Vec<_>>();
+    assert!(files.len() >= 2 && files.contains(&crashed.join(format!("{FILE}-wal"))), "{files:?}");
+    // With what follows, since each is the beginning of the next.
+    let named = |f: &PathBuf| [",", "\n"].iter().any(|end| (text.clone() + "\n").contains(&format!("{}{end}", f.display())));
+    assert!(files.iter().all(named), "{text}");
+}
+
 /// As long as the harness can still make one.
 #[test]
 fn the_tables_here_are_those_of_the_old_version() {

@@ -1,6 +1,7 @@
 //! Takes over the sessions that earlier versions of the harness saved with SQLite, in `sessions.db`.
 //!
-//! The old file is only read, and stays for the user to delete. It still holds what is deleted in the new store later.
+//! The old file is only read, and stays for the user to delete, with those that SQLite puts beside it. They still hold what is
+//! deleted in the new store later.
 
 use misan_harness::store::{Part, Session, Store, Whole};
 use rusqlite::{Connection, OpenFlags, Row};
@@ -30,8 +31,9 @@ fn failed(e: rusqlite::Error) -> io::Error {
 }
 
 /// Takes over all sessions in the old file of this folder, once. Nothing if there is no such file, or if that was done before.
-/// Each session arrives whole or not at all, so if this breaks off, the next time goes on with the rest. Do this before
-/// anything else uses the new store, and `tell` the user what it says.
+/// Each session arrives whole or not at all, and one that is damaged holds up no other. If this breaks off, for example since
+/// the database can't be reached, the next time goes on with the rest. Do this before anything else uses the new store, and
+/// `tell` the user what it says: also which sessions are missing.
 pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Result<Option<Taken>> {
     let file = folder.join(FILE);
     if !file.is_file() {
@@ -46,19 +48,25 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     // All of it as it is at one moment.
     db.execute_batch("BEGIN").map_err(failed)?;
-    let mut taken = Taken::default();
+    let (mut taken, mut missing) = (Taken::default(), vec![]);
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
         // Nothing was ever saved.
         0 => {}
-        VERSION => taken = sessions(&db, store, tell)?,
+        VERSION => (taken, missing) = sessions(&db, store, tell)?,
         v => return Err(io::Error::other(format!("The old sessions in {name} are of another version, {v}."))),
     }
-    store.keep_for_all(TAKEN, BTreeMap::from([(name.clone(), format!("{taken:?}"))]))?;
-    if taken.sessions > 0 {
-        tell(&format!(
-            "{} sessions were taken over. The old file isn't used any more. It keeps its text until you delete it: {name}",
-            taken.sessions
-        ));
+    // Also with some missing, else they would be tried again at each start.
+    store.keep_for_all(TAKEN, BTreeMap::from([(name.clone(), format!("{taken:?}, missing: {missing:?}"))]))?;
+    drop(db);
+    if taken.sessions + missing.len() > 0 {
+        let mut text = format!("{} sessions were taken over.", taken.sessions);
+        if !missing.is_empty() {
+            text += &format!(" {} are missing, and are only in the old file: {}.", missing.len(), missing.join(", "));
+        }
+        // SQLite may have left text beside the file, and does put files there when it is read.
+        let files = ["", "-wal", "-shm"].map(|end| format!("{name}{end}")).into_iter().filter(|f| Path::new(f).is_file());
+        let files = files.collect::<Vec<_>>().join(", ");
+        tell(&format!("{text} The old store isn't used any more. It keeps its text until you delete all of its files: {files}"));
     }
     Ok(Some(taken))
 }
@@ -76,7 +84,8 @@ fn in_use(locks: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<Taken> {
+/// Also gives the ids of those that could not be taken over.
+fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(Taken, Vec<String>)> {
     let time = |ms: i64| UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
     let session = |r: &Row| {
         Ok(Session {
@@ -92,29 +101,46 @@ fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<T
             first: r.get(9)?,
         })
     };
-    let sql = "SELECT id, parent, agent, project, name, created, updated, archived, messages, first FROM sessions ORDER BY created, id";
-    let all = |sql: &str| -> rusqlite::Result<Vec<Session>> { db.prepare(sql)?.query_map([], session)?.collect() };
-    let all = all(sql).map_err(failed)?;
+    let ids = |sql: &str| -> rusqlite::Result<Vec<String>> { db.prepare(sql)?.query_map([], |r| r.get(0))?.collect() };
+    let all = ids("SELECT id FROM sessions ORDER BY created, id").map_err(failed)?;
     if !all.is_empty() {
         tell(&format!("Taking over {} sessions of an earlier version", all.len()));
     }
     let highest = db.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).map_err(failed)?;
     store.leave_room(highest)?;
-    let mut taken = Taken::default();
-    for session in all {
-        let whole = Whole { events: events(db, &session.id).map_err(failed)?, states: states(db, &session.id).map_err(failed)?, session };
-        store.take_in(&whole)?;
-        taken.sessions += 1;
-        taken.events += whole.events.len();
-        taken.states += whole.states.len();
+    let whole = |id: &str| -> rusqlite::Result<Whole> {
+        let sql = "SELECT id, parent, agent, project, name, created, updated, archived, messages, first FROM sessions
+                   WHERE id = ?1";
+        let session = db.prepare_cached(sql)?.query_row([id], session)?;
+        Ok(Whole { session, events: events(db, id)?, states: states(db, id)?.into_iter().collect::<Result<_, _>>()? })
+    };
+    let (mut taken, mut missing) = (Taken::default(), vec![]);
+    for id in all {
+        let done = whole(&id).map_err(|e| e.to_string()).and_then(|whole| match store.take_in(&whole) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
+            done => Ok(done.map(|()| whole)),
+        });
+        match done {
+            Ok(whole) => {
+                // The database itself failed, which says nothing about this session.
+                let whole = whole?;
+                taken.sessions += 1;
+                taken.events += whole.events.len();
+                taken.states += whole.states.len();
+            }
+            Err(why) => {
+                tell(&format!("The session {id} could not be taken over: {why}"));
+                missing.push(id);
+            }
+        }
     }
-    for (key, text) in states(db, "").map_err(failed)? {
-        // What can't be read was as good as gone before.
+    // What can't be read here was as good as gone before.
+    for (key, text) in states(db, "").map_err(failed)?.into_iter().flatten() {
         let Ok(all) = serde_json::from_str(&text) else { continue };
         store.keep_for_all(&key, all)?;
         taken.states += 1;
     }
-    Ok(taken)
+    Ok((taken, missing))
 }
 
 fn events(db: &Connection, session: &str) -> rusqlite::Result<Vec<Part>> {
@@ -126,7 +152,10 @@ fn events(db: &Connection, session: &str) -> rusqlite::Result<Vec<Part>> {
     db.prepare_cached(sql)?.query_map([session], part)?.collect()
 }
 
-fn states(db: &Connection, session: &str) -> rusqlite::Result<BTreeMap<String, String>> {
+/// Each by itself, since one that is damaged says nothing about the others.
+fn states(db: &Connection, session: &str) -> rusqlite::Result<Vec<rusqlite::Result<(String, String)>>> {
     let sql = "SELECT key, data FROM state WHERE session = ?1 ORDER BY key";
-    db.prepare_cached(sql)?.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    let mut q = db.prepare_cached(sql)?;
+    let all = q.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
+    Ok(all)
 }

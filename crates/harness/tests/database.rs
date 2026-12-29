@@ -5,10 +5,11 @@ use common::*;
 use futures::future::BoxFuture;
 use misan_database::testing::{self, Own};
 use misan_database::Place;
-use misan_harness::agent::{Ended, Event, Listener};
-use misan_harness::guard::Job;
+use misan_harness::agent::{Compacting, Ended, Event, Listener, Summaries};
+use misan_harness::guard::{Answer, Approver, Case, Job, Question, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::store::{Store, Which};
@@ -17,6 +18,7 @@ use serde_json::{json, Value};
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -188,8 +190,65 @@ impl Wire {
             let _ = s.shutdown(Shutdown::Both);
         }
     }
+    fn is_cut(&self) -> bool {
+        !self.state.lock().unwrap().0
+    }
     fn mend(&self) {
         self.state.lock().unwrap().0 = true;
+    }
+}
+
+/// Cuts the line once, either while its tool runs or after that was saved.
+#[derive(Clone)]
+struct CutsAtCall(Arc<Wire>, bool);
+
+impl Hooks for CutsAtCall {
+    fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        if !self.1 && call.tool == "Cut" {
+            self.0.cut();
+        }
+        Box::pin(async { Then::GoOn })
+    }
+}
+
+struct Cut(Spec, CutsAtCall);
+
+impl Tool for Cut {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
+        Ok(Access::Own.into())
+    }
+    fn run(&self, _: Job) -> BoxFuture<'static, Output> {
+        let CutsAtCall(wire, in_tool) = self.1.clone();
+        Box::pin(async move {
+            if in_tool {
+                wire.cut();
+            }
+            Output::ok("cut")
+        })
+    }
+}
+
+impl Plugin for CutsAtCall {
+    fn name(&self) -> &str {
+        "cuts"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(self.clone());
+        to.tool(Cut(Spec::new("Cut", "Cuts.", json!({"type": "object"})), self.clone()));
+        Ok(())
+    }
+}
+
+/// A reviewer of the program's own, which costs money too.
+struct Paid(Arc<AtomicUsize>);
+
+impl Reviewer for Paid {
+    fn review<'a>(&'a self, _: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Some(Verdict::Allow) })
     }
 }
 
@@ -220,7 +279,7 @@ async fn no_paid_request_without_the_database() {
     let wire = Arc::new(Wire::to(own.port()));
     let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
     let write = ("Write", json!({"file_path": root.join("a"), "content": "x"}));
-    let replies = vec![says("1"), says("2"), calls(&[write]), says("3")];
+    let replies = vec![says("1"), says("2"), calls(&[write]), says("3"), says("in short")];
     let model = Arc::new(Fake { replies: Mutex::new(replies), ..Fake::default() });
     let events = Arc::new(Mutex::new(vec![]));
     let to = events.clone();
@@ -258,11 +317,217 @@ async fn no_paid_request_without_the_database() {
     assert_eq!((was, ended.unwrap()), ((3, false), Ended::Answer("3".into())), "no call runs while the line is cut");
     assert!(root.join("a").exists() && a.is_saved() == Some(true));
     told(2);
+
+    // Cut while everything is saved and nobody talks. Then a summary is wanted.
+    wire.cut();
+    let (done, was) = tokio::join!(a.compact(""), late(1_500));
+    assert_eq!((was.0, done, sent()), (4, Compacting::Done, 5), "no summary while the line is cut");
+    assert_eq!(a.is_saved(), Some(true));
+    told(3);
     let now = format!("{:?}", a.messages());
     drop(a);
     let id = store.list(&Which::default()).unwrap().remove(0).id;
     let resumed = session::start(config(&root, store, Arc::new(Fake::default()), Some(&id))).await.unwrap();
     assert_eq!(format!("{:?}", resumed.messages()), now);
+}
+
+/// The same for the models beside that of the session: those that review calls and sum up.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_paid_reviewer_or_helper_without_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("no-line-for-helpers");
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let yes = || Ok(Reply { text: "{\"verdict\": \"allow\"}".into(), ..Reply::default() });
+    for (i, (own_reviewer, in_tool)) in [(false, true), (true, true), (false, false), (true, false)].into_iter().enumerate() {
+        let file = dir.path().join(format!("outside{i}"));
+        let write = ("Write", json!({"file_path": file, "content": "x"}));
+        let model = Fake { replies: Mutex::new(vec![calls(&[("Cut", json!({})), write]), says("done")]), ..Fake::default() };
+        let mut c = config(&root, store.clone(), Arc::new(model), None);
+        c.settings = Settings::new(&root).unwrap();
+        c.plugins.push(Arc::new(CutsAtCall(wire.clone(), in_tool)));
+        let by = Arc::new(Fake { replies: Mutex::new(vec![yes()]), ..Fake::default() });
+        asked.store(0, Ordering::SeqCst);
+        if own_reviewer {
+            c.reviewer = Some(Arc::new(Paid(asked.clone())));
+        } else {
+            c.review = Some(Review::By(by.clone()));
+        }
+        let mut a = session::start(c).await.unwrap();
+        let count = || if own_reviewer { asked.load(Ordering::SeqCst) } else { by.sent.lock().unwrap().len() };
+        let late = async {
+            while !wire.is_cut() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            let was = count();
+            wire.mend();
+            was
+        };
+        let mut hear = |_: &str| {};
+        let (ended, was) = tokio::join!(a.say("write it", &mut hear), late);
+        assert_eq!((was, ended.unwrap(), count()), (0, Ended::Answer("done".into()), 1), "{own_reviewer} {in_tool}");
+        assert!(file.exists());
+    }
+
+    let sums = Arc::new(Fake { replies: Mutex::new(vec![says("in short")]), ..Fake::default() });
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1")]), ..Fake::default() });
+    let mut c = config(&root, store, model, None);
+    c.summaries = Some(Summaries { model: sums.clone(), fall_back: false });
+    let mut a = session::start(c).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    wire.cut();
+    let late = async {
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        let was = sums.sent.lock().unwrap().len();
+        wire.mend();
+        was
+    };
+    assert_eq!(tokio::join!(a.compact(""), late), (Compacting::Done, 0));
+}
+
+fn not_saved(events: &Mutex<Vec<Event>>) -> Vec<String> {
+    let events = events.lock().unwrap();
+    events.iter().filter_map(|e| if let Event::NotSaved { why } = e { Some(why.clone()) } else { None }).collect()
+}
+
+/// During an outage, another program opens the session and closes it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_was_taken_over_says_so_and_asks_no_model_any_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let own = Own::new("taken-over");
+    let direct = Store::in_database(&folder, own.place()).unwrap();
+    // While the user says something, and while everything is saved and a summary is wanted.
+    for idle in [false, true] {
+        let wire = Wire::to(own.port());
+        let store = Store::in_database(&folder, Place::named(&own.address(wire.port)).unwrap()).unwrap();
+        let model = Arc::new(Fake { replies: Mutex::new((0..9).map(|_| says("ok")).collect()), ..Fake::default() });
+        let events = Arc::new(Mutex::new(vec![]));
+        let to = events.clone();
+        let mut c = config(&root, store, model.clone(), None);
+        c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+        let mut a = session::start(c).await.unwrap();
+        a.say("one", &mut |_| {}).await.unwrap();
+        let id = direct.list(&Which::default()).unwrap().remove(0).id;
+        wire.cut();
+        let other = async {
+            // The server frees the lock once it sees that the line is gone.
+            while let Err(e) = session::start(config(&root, direct.clone(), Arc::new(Fake::default()), Some(&id))).await {
+                assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            wire.mend();
+        };
+        let sent = || model.sent.lock().unwrap().len();
+        if idle {
+            assert_eq!(tokio::join!(a.compact(""), other).0, Compacting::Failed);
+        } else {
+            let mut hear = |_: &str| {};
+            let e = tokio::join!(a.say("two", &mut hear), other).0.unwrap_err();
+            assert!(e.message.contains("took over") && !e.may_pass(), "{e}");
+        }
+        assert!(a.say("three", &mut |_| {}).await.is_err());
+        assert_eq!((sent(), a.is_saved()), (1, Some(false)));
+        let told = not_saved(&events);
+        assert!(told.len() == 2 && told[0].contains("can't be reached") && told[1].contains("took over"), "{told:?}");
+        assert_eq!(direct.get(&id).unwrap().messages, 2);
+    }
+}
+
+/// As it is while deleted text is taken out of the files.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_is_written_anew_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let store = shared(&folder);
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1"), says("2"), says("3")]), ..Fake::default() });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store.clone(), model.clone(), None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let mut a = session::start(c).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let sent = || model.sent.lock().unwrap().len();
+    let lock = |seconds: u32| {
+        let place = testing::place(&folder);
+        let sql = format!("BEGIN; LOCK TABLE misan.words IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep({seconds}); COMMIT");
+        let thread = std::thread::spawn(move || testing::beside(&place, &sql));
+        let there = "SELECT mode FROM pg_locks WHERE relation = 'misan.words'::regclass AND granted AND mode LIKE 'AccessEx%'";
+        while testing::ask(&testing::place(&folder), there).is_empty() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        thread
+    };
+    // The user need not wait for it.
+    let held = lock(LOCKED);
+    let steer = a.steer();
+    let start = Instant::now();
+    // Beside the turn, since saving blocks its task for a while.
+    let stop = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(u64::from(LOCKED) - 6)).await;
+        steer.stop();
+    });
+    let mut hear = |_: &str| {};
+    assert_eq!(a.say("two", &mut hear).await.unwrap(), Ended::Stopped);
+    stop.await.unwrap();
+    assert!(!held.is_finished() && a.is_saved() == Some(false), "{:?}", start.elapsed());
+    assert_eq!(sent(), 1);
+    // Else it goes on by itself.
+    assert_eq!(a.go_on(&mut hear).await.unwrap(), Ended::Answer("2".into()));
+    assert!(held.is_finished() && a.is_saved() == Some(true));
+    held.join().unwrap();
+    let told = not_saved(&events);
+    assert!(told.len() == 1 && told[0].contains("busy"), "{told:?}");
+    assert_eq!(store.get(&store.list(&Which::default()).unwrap()[0].id).unwrap().messages, 4);
+
+    // No summary either, though nothing waits to be saved.
+    let held = lock(3);
+    assert_eq!(a.compact("").await, Compacting::Done);
+    assert!(held.is_finished());
+    held.join().unwrap();
+}
+
+/// How long, in seconds. Longer than a save waits for a table.
+const LOCKED: u32 = 14;
+
+/// Cuts the line and says yes.
+struct SaysYes(Arc<Wire>);
+
+impl Approver for SaysYes {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        self.0.cut();
+        Box::pin(async { Answer::Yes })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_waited_for_the_database_and_was_stopped_did_not_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("not-started");
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let file = dir.path().join("outside");
+    let write = ("Write", json!({"file_path": file, "content": "x"}));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[write])]), ..Fake::default() });
+    let mut c = config(&root, store, model, None);
+    c.settings = Settings::new(&root).unwrap();
+    c.approver = Arc::new(SaysYes(wire.clone()));
+    let mut a = session::start(c).await.unwrap();
+    let steer = a.steer();
+    let stop = async {
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        steer.stop();
+    };
+    let mut hear = |_: &str| {};
+    assert_eq!(tokio::join!(a.say("write", &mut hear), stop).0.unwrap(), Ended::Stopped);
+    assert!(!file.exists());
+    let last = format!("{:?}", a.messages().last().unwrap());
+    assert!(last.contains("did not start"), "{last}");
 }
 
 /// The store of a folder that a test and the programs it starts share.

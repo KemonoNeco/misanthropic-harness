@@ -1,6 +1,7 @@
 //! Asks a model again when a reply breaks off or the service is busy.
 
 use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::store::Saver;
 use futures::future::BoxFuture;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -57,8 +58,10 @@ impl Tries {
 /// Told of each try: what came of it, how long it took, and how long the wait is until the next one, if there is one.
 pub(crate) type Each<'a> = dyn FnMut(&Result<Reply, ModelError>, Duration, Option<Duration>) + Send + 'a;
 
-/// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once.
+/// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once. All requests of a session
+/// come through here, and each first waits until what comes of it could be saved.
 pub(crate) async fn ask(
+    saver: Option<&Saver>,
     model: &dyn Model,
     r: Request<'_>,
     plan: &Retries,
@@ -67,6 +70,9 @@ pub(crate) async fn ask(
     each: &mut Each<'_>,
 ) -> Result<Reply, ModelError> {
     loop {
+        if let Some(s) = saver {
+            s.ready().await?;
+        }
         let (start, mut some_text) = (Instant::now(), false);
         let mut hear = |t: &str| {
             some_text |= !t.is_empty();
@@ -108,7 +114,7 @@ impl Model for Patient {
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let mut tries = Tries::default();
-            ask(self.model.as_ref(), r, &self.plan, &mut tries, &mut |t: &str| heard(t), &mut |_, _, _| {}).await
+            ask(None, self.model.as_ref(), r, &self.plan, &mut tries, &mut |t: &str| heard(t), &mut |_, _, _| {}).await
         })
     }
 }

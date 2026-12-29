@@ -32,6 +32,21 @@ impl std::fmt::Display for Wrong {
     }
 }
 
+impl Wrong {
+    /// Whether it is about what was to be saved, so that all else still can be: not a full disk, for example.
+    pub fn is_of_data(&self) -> bool {
+        match self {
+            Wrong::Damaged(_) => true,
+            // At the end stands the code: bad data, against a rule of the table, or too much of something.
+            Wrong::Postgres(misan_database::Error::Refused(why)) => {
+                let code = why.rsplit_once('(').map_or("", |(_, code)| code);
+                ["22", "23", "54"].iter().any(|c| code.starts_with(c)) && code.len() == 6
+            }
+            _ => false,
+        }
+    }
+}
+
 impl From<rusqlite::Error> for Wrong {
     fn from(e: rusqlite::Error) -> Self {
         Wrong::Lite(e)
