@@ -53,6 +53,17 @@ async fn a_long_command_is_checked_against_guarded_files_in_no_time() {
     }).await;
 }
 
+#[tokio::test]
+async fn many_names_for_the_home_folder_far_into_a_command_are_read_in_no_time() {
+    quick(|| async {
+        let mut r = Rig::with(|s| s.deny("Read(secret/**)").unwrap());
+        let command = format!("exit; cat a.exe {} {}", "y".repeat(40_000), "%HOME%/a/b/c/d ".repeat(5_000));
+        let start = Instant::now();
+        question(&mut r, "Bash", &command).await;
+        start.elapsed()
+    }).await;
+}
+
 /// 60 times `cd` and 5000 words. Nothing of it runs, since looking for so many files takes Bash a second on Windows.
 fn many_folders(word: impl Fn(usize) -> String) -> String {
     let go: String = (0..60).map(|i| format!("cd d{i}; ")).collect();

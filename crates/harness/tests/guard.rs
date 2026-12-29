@@ -1535,6 +1535,107 @@ async fn a_tilde_or_a_program_of_windows_in_a_harmless_command_leads_to_no_quest
     assert!(q.contains("PermanentDelete") && !q.contains("WeakenOwnGuard"), "{q}");
 }
 
+/// In Bash, `\;` and the like only end or group something. In PowerShell, `\` alone is the root of the disk.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backslash_before_a_sign_or_at_the_end_of_a_line_is_not_the_root_of_the_disk() {
+    let mut r = closed_rig();
+    for c in [
+        "find out -name '*.exe' -exec cp {} dist/ \\;", "find out -name '*.exe' -exec mv {} dist/ \\;",
+        "find out \\( -name '*.exe' -o -name '*.dll' \\) -exec cp {} dist/ \\;", "cp *.exe \\\n  dist/", "cp *.exe \\\r\n  dist/",
+        "bash -c 'find out -name \"*.exe\" -exec cp {} dist/ \\;'", "bash -c \"find out -name \\\"*.exe\\\" -exec cp {} dist/ \\;\"",
+        "find out -name '*.ps1' -newer pwsh -exec cp {} dist/ \\;",
+    ] {
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), 0);
+    let asked = [
+        ("pwsh -c 'Move-Item \\ x'", "WeakenOwnGuard"), ("cmd.exe /c 'rd /s /q \\'", "WeakenOwnGuard"),
+        ("cmd.exe /c rd /s /q '\\'", "WeakenOwnGuard"), ("pwsh -c 'cd \\; ri -r *'", "PermanentDelete"),
+    ];
+    assert_eq!(missed(&mut r, &[], &asked).await, Vec::<String>::new());
+    // Nor does it send a search for files with keys through the whole disk.
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().refuse_keys(&[]));
+    r.put("sub/a.txt", "x");
+    for c in ["grep -r x sub --include=*.exe \\\n | head", "find sub -name '*.exe' -exec grep x {} \\;"] {
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+    assert_eq!(judge(&mut r, "pwsh -c 'gci -r \\ | gc'").await, "keys");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn only_the_program_that_runs_can_know_a_name_for_the_home_folder() {
+    let mut r = closed_rig();
+    let file = "%HOME%/../secret/k.txt";
+    let mut denied: Vec<String> = [
+        // An argument, also behind programs that start others, and in other spellings.
+        "cat a.exe", "cat a.\\exe", "cat 'cmd.exe'", "cat a.exe \"x y\"", "/bin/cat ./cmd.exe", "sudo cat cmd.exe", "sudo -u root cat cmd.exe",
+        "sudo -s cat cmd.exe", "timeout 5 sudo -s cat cmd.exe", "env X=1 cat cmd.exe", "timeout -k 5 5 cat cmd.exe", "xargs cat cmd.exe",
+        "nice -n 5 cat cmd.exe", "nohup cat cmd.exe", "if true; then cat cmd.exe", "{ cat cmd.exe",
+        // A value.
+        "X=cmd.exe cat", "env X=cmd.exe cat", "sudo -u cmd.exe cat", "env -u cmd.exe cat", "env -a cmd.exe cat", "env -S cat cmd.exe",
+        // A sign that ends no command, and words from elsewhere.
+        "cat 'x(cmd.exe'", "cat \\;cmd.exe", "cat $(true)cmd.exe", "cat $(true) cmd.exe", "cat $(cmd.exe /c x)", "cat `cmd.exe /c x`",
+        "cat ${x}cmd.exe", "{cat,cmd.exe}", "cat 2>&1 cmd.exe", "cat >&2 cmd.exe",
+        // What Bash opens or runs before the program gets anything.
+        "cmd.exe /c x <", "cmd.exe /c x `cat", "cmd.exe /c x $(cat", "cmd.exe /c x \"$(cat", "cmd.exe /c x # it's\ncat", "cmd.exe /c x # 5\"\ncat",
+        // Of these, only cmd.exe puts something there.
+        "wsl.exe cat", "./a.exe",
+    ].iter().map(|c| format!("{c} {file}")).collect();
+    denied.push("cat pwsh '$env:HOME/../secret/k.txt'".into());
+    denied.push("sudo cat pwsh \\$env:HOME/../secret/k.txt".into());
+    let denied: Vec<_> = denied.iter().map(String::as_str).collect();
+    let asked = [
+        ("tee cmd.exe %HOME%/../.claude/settings.json", "WeakenOwnGuard"), ("cp a.exe %HOME%/../CLAUDE.md", "StandingRule"),
+        ("cmd.exe /c x > %HOME%/../.claude/settings.json", "WeakenOwnGuard"), ("tee pwsh '$env:HOME/../.claude/settings.json'", "WeakenOwnGuard"),
+    ];
+    assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+    let before = r.user.count();
+    // These do get it.
+    let place = "%USERPROFILE%\\..\\closed.txt";
+    for c in [
+        "cmd.exe", "CMD.EXE", "c\\md.ex\\e", "\"/mnt/c/Windows/System32/cmd.exe\"", "timeout 5 cmd.exe", "timeout -k 5 5 cmd.exe", "sudo -u root cmd.exe",
+        "env X=1 cmd.exe", "X=1 cmd.exe", "xargs cmd.exe", "if true; then cmd.exe", "{ cmd.exe", "cat a.exe && cmd.exe",
+    ] {
+        for c in [format!("{c} /c type {place}"), format!("{c} /c type \"{place}\"")] {
+            assert_eq!(judge(&mut r, &c).await, "ran", "{c}");
+        }
+    }
+    for c in ["pwsh -c gc '$env:HOME/../closed.txt'", "timeout 5 /usr/bin/pwsh -c gc '$env:HOME/../closed.txt'"] {
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), before);
+}
+
+#[tokio::test]
+async fn quotes_that_add_nothing_to_a_path_do_not_hide_where_it_leads() {
+    let mut r = closed_rig();
+    let mut commands = vec![
+        format!("# it's\ncat \"$HOME\"{}/../secret/k.txt", "''".repeat(2_100)), format!("# it's\ncat \"$HOME\"{}/../secret/k.txt", "\\\n".repeat(4_200)),
+        "# it's\ncat \"$HOME\"/.\\\n./secret/k.txt".into(),
+    ];
+    if cfg!(unix) {
+        commands.push(format!("ls a.exe; cat %HOME%{}/../secret/k.txt", "\"\"".repeat(2_100)));
+        commands.push(format!("ls a.exe; cat %HOME%{}/../secret/k.txt", "\\\n".repeat(4_200)));
+    }
+    for c in &commands {
+        assert_eq!(judge(&mut r, c).await, "deny rule", "{} characters", c.len());
+    }
+}
+
+#[tokio::test]
+async fn a_folder_too_many_for_the_second_look_leads_to_a_question() {
+    let mut r = closed_rig();
+    let goes = |n: usize| (0..n).map(|i| format!("cd ~/zz-d{i}; ")).collect::<String>();
+    // Behind a quote that may be none, it is not sure who reads `$HOME`. A folder of that name is only gone to in the second look. With
+    // 126 others, the first look is just full.
+    let command = |n: usize| format!("# it's\nexit; {}cd \"$HOME\"; cat ../secret/k.txt", goes(n));
+    assert_eq!(judge(&mut r, &command(125)).await, "deny rule");
+    let q = question(&mut r, "Bash", &command(126)).await;
+    assert!(q.contains("OpenSensitiveFolder"), "{q}");
+}
+
 #[tokio::test]
 async fn powershell_is_noticed_however_its_name_is_written() {
     let mut r = closed_rig();
