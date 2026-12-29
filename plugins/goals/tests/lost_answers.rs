@@ -143,3 +143,15 @@ fn an_item_that_took_the_place_of_another_and_a_dropped_limit_are_not_touched_ag
     b.lose(|| ours.drop_limit(limit).unwrap(), || theirs.hold_limit(limit).unwrap());
     assert_eq!(theirs.view().limits().unwrap()[0].state, LimitState::On);
 }
+
+#[test]
+fn a_budget_that_the_user_set_since_is_not_replaced_by_the_one_before() {
+    let b = Broken::new("goals-lost-budget");
+    let (_run, ours, theirs) = b.task("a");
+    let of = |rounds| Budget { rounds, ..Budget::default() };
+    b.lose(|| ours.set_budget(&of(5)), || theirs.set_budget(&of(9)).unwrap()).0.unwrap();
+    assert_eq!(theirs.view().info().unwrap().budget.rounds, 9);
+    theirs.stop().unwrap();
+    b.lose(|| ours.go_on_with(&of(5)), || theirs.stop().unwrap()).0.unwrap();
+    assert_eq!((now(&theirs), theirs.view().info().unwrap().budget.rounds), (TaskState::Stopped, 5));
+}

@@ -172,6 +172,41 @@ pub struct Budget {
     pub time: Duration,
 }
 
+/// What a goal gets if the user says nothing else. A program shows it whenever a goal is set, see
+/// [`View::report`](crate::View::report).
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget { rounds: 30, tokens: 2_000_000, time: Duration::from_secs(2 * 60 * 60) }
+    }
+}
+
+impl Display for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let s = if self.rounds == 1 { "" } else { "s" };
+        write!(f, "{} round{s}, {} tokens, {}", self.rounds, in_threes(self.tokens), in_words(self.time))
+    }
+}
+
+/// Such as 2,000,000.
+pub(crate) fn in_threes(n: u64) -> String {
+    let (digits, mut out) = (n.to_string(), String::new());
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Such as `1 h 5 min`. What is left out of a second counts as a whole one.
+pub(crate) fn in_words(time: Duration) -> String {
+    let s = time.as_secs().saturating_add(u64::from(time.subsec_nanos() > 0));
+    let parts = [(s / 3600, "h"), (s % 3600 / 60, "min"), (s % 60, "s")];
+    let some: Vec<_> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n} {unit}")).collect();
+    if some.is_empty() { "0 s".into() } else { some.join(" ") }
+}
+
 /// A text of an agent, with where it comes from. One of the program or the user is made from a plain text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Words {
@@ -249,8 +284,8 @@ pub struct NewNode {
     pub session: Option<String>,
     /// From this node to others of the same task.
     pub links: Vec<(What, NodeId)>,
-    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it adds
-    /// what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
+    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it
+    /// adds what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
     pub things: Vec<Pointer>,
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
@@ -341,8 +376,8 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since doesn't
-    /// count, nor what was looked at in another version.
+    /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
+    /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
         let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
         let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
@@ -357,7 +392,8 @@ pub struct Change {
     /// Who did it, by the name that they opened the task with.
     pub who: String,
     /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About limits: `limit` and `changed`, if there is a
-    /// change where none may be. `suggested` is a proof that an agent has in mind.
+    /// change where none may be. `suggested` is a proof that an agent has in mind. About the work of one agent: `session`, with the number
+    /// of the one that works on it, `said`, with its last words, and `budget`, if the user set another one.
     pub what: String,
     pub node: Option<NodeId>,
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].

@@ -37,7 +37,10 @@ pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
+pub use meter::{wrap_up_most, wrap_up_tokens};
+pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
+pub use report::Report;
 pub use tools::Tools;
 pub use types::*;
 
