@@ -587,3 +587,36 @@ async fn the_agent_can_not_clear_a_folder_itself() {
     assert!(!results(&agent).contains(secret.trim()) && !list.exists(), "{}", results(&agent));
     assert_eq!(w.asked().len(), 1);
 }
+
+/// Issue 160: a model that an `agent.toml` names is held to what it does there, the reviewer and the one that talks.
+#[tokio::test]
+async fn a_model_that_an_agent_names_counts_as_what_it_is_there() {
+    let w = World::new();
+    let agents = w.at("store").join("agents");
+    let agent = |name: &str, toml: &str| {
+        std::fs::create_dir_all(agents.join(name)).unwrap();
+        std::fs::write(agents.join(name).join("agent.toml"), toml).unwrap();
+    };
+    agent("judged", "reviewer = \"far\"\n");
+    agent("talks", "model = \"far\"\n");
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    let config = |main: &Arc<Scripted>, far: &Arc<Scripted>, name: &str| {
+        let mut c = w.config(main);
+        (c.agents, c.agent) = (Some(agents.clone()), Some(name.into()));
+        c.models.insert("far".into(), far.clone());
+        c
+    };
+    let allow = || says("{\"verdict\": \"allow\"}");
+    let far = model("cloud-reviewer", vec![allow(), allow(), allow()]);
+    let local = model("local", vec![run("echo first"), run(&look), run("echo later")]);
+    say(&mut w.start(config(&local, &far, "judged"), false).await, "go").await.unwrap();
+    let sent = far.sent();
+    assert!(sent.contains("echo first") && !sent.contains("private/a.txt") && !sent.contains("echo later"), "{sent}");
+    w.asked();
+    // The one that talks: the user is asked whether its service may see the folder.
+    let far = model("cloud-main", vec![w.read()]);
+    let mut talks = w.start(config(&model("local", vec![]), &far, "talks"), false).await;
+    say(&mut talks, "go").await.unwrap();
+    assert!(w.asked().iter().any(|q| q.contains("May cloud see")) && !far.sent().contains(SECRET), "{}", results(&talks));
+}

@@ -18,7 +18,7 @@ pub use book::Clearance;
 use book::Book;
 use futures::future::BoxFuture;
 use misan_harness::agent::Summaries;
-use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Part, Reply, Request};
 use misan_harness::plugin::{Hooks, Look, Plugin, Registry, State};
 use misan_harness::review::Review;
 use misan_harness::session::Config;
@@ -425,6 +425,13 @@ impl Model for Through {
     }
     fn address(&self) -> Option<String> {
         self.model.address()
+    }
+    fn taking(&self, part: Part) -> Option<Arc<dyn Model>> {
+        let is = match part {
+            Part::Talks => Is::Main,
+            Part::Reviews => Is::Reviewer,
+        };
+        Some(Arc::new(Through { model: self.model.clone(), service: self.service.clone(), is, session: self.session.clone() }))
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
