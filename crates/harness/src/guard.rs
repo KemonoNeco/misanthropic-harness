@@ -772,6 +772,9 @@ impl Cleared {
         let marked = by_file.or((reaches_out && by_name.is_none()).then_some(XOrigin::Observed));
         let mut by = by_name.or(marked);
         let mut output = self.tool.run(self.job).await;
+        // Only the tool knows it of what the harness keeps itself.
+        let marked = marked.or((output.by_others && by.is_none()).then_some(XOrigin::Observed));
+        by = by.or(marked);
         if let Some(by) = marked {
             output.text = format!("{}\n{}", origin::mark(by), output.text);
         }

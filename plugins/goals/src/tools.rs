@@ -1,1 +1,800 @@
-//! The tools by which a model reads and changes the graph. Not built yet.
+//! The tools with which models work on a task. Each hands something in, and the graph and the program decide what comes of it.
+//!
+//! - **None of them** can change a goal of the user, a proof, a budget or the state of the task, or lift a limit. None closes a goal: that
+//!   is up to its proof. They only reach their own task, and to read the earlier ones that the user named.
+//! - **Every text** is kept with the folders that the session had read from, and whether it had heard others ([`Seen`]). A session only gets
+//!   what it may see of that, and what it gets counts as read by it.
+//! - They change nothing outside of the harness, so they don't ask. What they say to others passes the guard as a text for another agent, so a
+//!   call that was declined can't be handed on.
+
+use crate::forbids::{is_quote, place, Held};
+use crate::overview::{self, Sight};
+use crate::{lock_graph, mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
+use crate::{Task, TaskId, View, What, Words};
+use futures::future::BoxFuture;
+use misan_harness::guard::Job;
+use misan_harness::model::Model;
+use misan_harness::plugin::{self, Hooks, Look, Plugin, Registry};
+
+use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+/// The most bytes of a text. A longer one is refused as a whole, so nothing of it is lost unseen.
+const TEXT: usize = 10_000;
+/// How many calls are named to a model that gave none, or a wrong one.
+const CALLS: i64 = 5;
+
+/// The tools of one session for a task, as a plugin. It also keeps the session to the limits of the user. Copies are the same.
+#[derive(Clone)]
+pub struct Tools {
+    task: Task,
+    who: Role,
+    claim: Option<Arc<Claim>>,
+    seen: Seen,
+    held: Held,
+    claimed: Arc<Mutex<Option<Claimed>>>,
+}
+
+impl Goals {
+    /// The tools for a session with this role and this model. How much the model can hold decides how long an overview is, and one that isn't
+    /// on this computer only gets texts from folders that the session had to do with already, unless [`Tools::shows`] says
+    /// otherwise. A session that can change to a model elsewhere needs that too.
+    pub fn tools(&self, task: TaskId, who: Role, model: Arc<dyn Model>) -> Result<Tools, Error> {
+        let name = match who {
+            Role::Alone => "agent",
+            Role::Planner => "planner",
+            Role::Worker(_) => "worker",
+            Role::Checks => "checker",
+        };
+        let Some(task) = self.task(task, name)? else { return crate::wrong(format!("There is no task {task}.")) };
+        let held = Held::new(task.view());
+        // A session for the task works there, so it may see that folder.
+        let project = PathBuf::from(task.view().info()?.project);
+        let read = project.canonicalize().into_iter().collect();
+        let now = Arc::new(Mutex::new(Known { read, state: None }));
+        Ok(Tools { task, who, claim: None, seen: Seen { model, shows: None, now }, held, claimed: Arc::default() })
+    }
+}
+
+impl Tools {
+    /// The claim of a worker. All that they write goes through it, so one that lost the item writes nothing.
+    pub fn holds(mut self, claim: Arc<Claim>) -> Tools {
+        self.claim = Some(claim);
+        self
+    }
+
+    /// Who decides which folders the session may hear of. A session on this computer needs that too if one of its helper models is elsewhere,
+    /// since those see the conversation.
+    pub fn shows(mut self, shows: Shows) -> Tools {
+        self.seen.shows = Some(shows);
+        self
+    }
+
+    /// The session knows what is in these folders, such as through the text that it begins with or from its memory. Its own reading is seen here.
+    pub fn knows(&self, folders: &[PathBuf]) {
+        self.seen.count(folders);
+    }
+
+    /// The overview that a session of this role would get now. Hand it on only as a text of others, and note its folders before.
+    pub fn overview(&self) -> Result<Words, Error> {
+        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&|f| self.seen.may(f)))
+    }
+
+    /// Takes what the agent said last about a goal that it believes to be reached. The proof has to show it.
+    pub fn claimed(&self) -> Option<Claimed> {
+        self.claimed.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl Plugin for Tools {
+    fn name(&self) -> &str {
+        "goals"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        if let Role::Worker(item) = self.who {
+            if self.claim.as_ref().is_none_or(|c| c.item() != item) {
+                let why = format!("A worker needs the claim of their item {item}.");
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+            }
+        }
+        self.seen.register(to);
+        self.held.register(to)?;
+        to.hooks(Watch { seen: self.seen.clone(), held: self.held.clone(), session: to.session().into() });
+        for which in Which::ALL {
+            if which.is_for(self.who) {
+                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone() });
+                if !matches!(which, Which::Look | Which::Suggest) {
+                    to.saves(which.name());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Which folders a session had to do with, and which it may hear of.
+#[derive(Clone)]
+struct Seen {
+    model: Arc<dyn Model>,
+    shows: Option<Shows>,
+    now: Arc<Mutex<Known>>,
+}
+
+struct Known {
+    read: BTreeSet<PathBuf>,
+    /// Goes on with the session.
+    state: Option<plugin::State>,
+}
+
+/// The name of the folders in what is saved with the session, beside what else this plugin keeps there.
+const READ: &str = "read";
+
+impl Known {
+    fn has(&self, folder: &Path) -> bool {
+        self.read.iter().any(|k| folder.starts_with(k))
+    }
+
+    /// Notes these. True if one is new.
+    fn add(&mut self, folders: &[PathBuf]) -> bool {
+        let before = self.read.len();
+        for f in folders {
+            if !self.has(f) {
+                self.read.insert(f.clone());
+            }
+        }
+        self.read.len() > before
+    }
+
+    fn save(&self) {
+        let Some(state) = &self.state else { return };
+        let mut all = state.get().filter(Value::is_object).unwrap_or_else(|| json!({}));
+        // A path that is no text can't be read by a tool either.
+        all[READ] = json!(self.read.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
+        state.set(all);
+    }
+}
+
+impl Seen {
+    fn now(&self) -> MutexGuard<'_, Known> {
+        self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn register(&self, to: &Registry) {
+        let state = to.state();
+        let saved = state.get().and_then(|v| v.get(READ).cloned()).and_then(|v| serde_json::from_value::<Vec<PathBuf>>(v).ok());
+        let mut now = self.now();
+        now.state = Some(state);
+        now.add(&saved.unwrap_or_default());
+        now.add(&[to.settings().project().to_path_buf()]);
+        now.save();
+    }
+
+    /// Notes that the session had to do with these. Saved before it gets to know anything from there.
+    fn count(&self, folders: &[PathBuf]) {
+        let mut now = self.now();
+        if now.add(folders) {
+            now.save();
+        }
+    }
+
+    fn all(&self) -> Vec<PathBuf> {
+        self.now().read.iter().cloned().collect()
+    }
+
+    /// Whether the session may get a text from these folders. If so, it counts as having read there.
+    fn may(&self, folders: &[PathBuf]) -> Result<(), String> {
+        let new: Vec<PathBuf> = {
+            let now = self.now();
+            folders.iter().filter(|f| !now.has(f)).cloned().collect()
+        };
+        if new.is_empty() {
+            return Ok(());
+        }
+        match &self.shows {
+            Some(shows) => shows(&new)?,
+            None if self.model.is_local() => {}
+            None => return Err("This model is not on this computer, and has not seen these folders.".into()),
+        }
+        self.count(&new);
+        Ok(())
+    }
+}
+
+fn folder_of(path: &Path) -> PathBuf {
+    if path.is_dir() { path.into() } else { path.parent().unwrap_or(path).into() }
+}
+
+/// The folders that a command names. Only a guess, since a program can read what doesn't stand there.
+fn named(command: &str, project: &Path) -> Vec<PathBuf> {
+    let home = std::env::home_dir().unwrap_or_default();
+    let mut found = vec![];
+    for word in command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=@".contains(c)).filter(|w| !w.is_empty()) {
+        let word = word.replace('\\', "/");
+        // An option can have a path right behind it, and an address of a file one after its name.
+        let starts = [Some(0), word.find('/'), word.find('~'), word.find(".."), word.find(':').map(|i| i + 1)];
+        for part in starts.into_iter().flatten().map(|i| &word[i..]) {
+            let is_drive = part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && part.get(1..3) == Some(":/");
+            let path = if let Some(rest) = part.strip_prefix('~') {
+                home.join(rest.trim_start_matches('/'))
+            } else if part.contains('/') && part.starts_with(['$', '%']) {
+                // Most variables with paths lead there.
+                home.clone()
+            } else if part.starts_with('/') || part.contains("..") || is_drive {
+                project.join(part)
+            } else {
+                continue;
+            };
+            // What isn't there yet can't be read, but the folder that it will be in can.
+            let there = path.ancestors().find_map(|p| Some((p == path, p.canonicalize().ok()?)));
+            let Some((is_it, real)) = there else { continue };
+            let folder = folder_of(&real);
+            if is_it || folder.parent().is_some() {
+                found.push(folder);
+            }
+        }
+    }
+    found
+}
+
+/// Sees what the session reads, and keeps it from what the user forbids.
+struct Watch {
+    seen: Seen,
+    held: Held,
+    session: String,
+}
+
+impl Hooks for Watch {
+    fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        let folders: Vec<PathBuf> = match call.access {
+            Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().map(|p| folder_of(p)).collect(),
+            Access::Shell(c) => named(c, call.project),
+            _ => vec![],
+        };
+        // What the harness keeps of this session was in it already.
+        let is_own = |f: &PathBuf| f.iter().any(|n| n == self.session.as_str());
+        self.seen.count(&folders.into_iter().filter(|f| !is_own(f)).collect::<Vec<_>>());
+        let (Access::Change(files) | Access::Within(files)) = call.access else { return Box::pin(async { Ok(()) }) };
+        let (held, files, project) = (self.held.clone(), files.real().to_vec(), call.project.to_path_buf());
+        Box::pin(async move {
+            let look = move || {
+                held.load().map_err(|e| format!("What the user forbids for this task can't be looked up: {e}"))?;
+                held.hits(&files, &project).map_or(Ok(()), Err)
+            };
+            tokio::task::spawn_blocking(look).await.map_err(|_| "What the user forbids for this task can't be looked up.")?
+        })
+    }
+
+    /// Else a change could run against a limit that nobody could look up.
+    fn required(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    Plan,
+    Note,
+    Done,
+    Suggest,
+    Look,
+    Withdraw,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Item,
+    Hint,
+    Change,
+    Drop,
+    Again,
+    Todo,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanArgs {
+    action: Action,
+    #[serde(default)]
+    text: String,
+    id: Option<i64>,
+    goal: Option<i64>,
+    #[serde(default)]
+    why: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoteArgs {
+    text: String,
+    #[serde(default)]
+    calls: Vec<i64>,
+    goal: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoneArgs {
+    text: String,
+    #[serde(default)]
+    calls: Vec<i64>,
+    id: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Wish {
+    Proof,
+    Limit,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SuggestArgs {
+    kind: Wish,
+    text: String,
+    path: Option<String>,
+    goal: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LookArgs {
+    id: Option<i64>,
+    task: Option<i64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WithdrawArgs {
+    id: i64,
+    why: String,
+}
+
+enum Ask {
+    Plan(PlanArgs),
+    Note(NoteArgs),
+    Done(DoneArgs),
+    Suggest(SuggestArgs),
+    Look(LookArgs),
+    Withdraw(WithdrawArgs),
+}
+
+fn has(name: &str, text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err(format!("Nothing was saved, since `{name}` is empty."));
+    }
+    if text.len() > TEXT {
+        let long = text.len();
+        return Err(format!(
+            "Nothing was saved, since `{name}` has {long} bytes, and the most is {TEXT}. Say it shorter, or put it in a file and name that."
+        ));
+    }
+    Ok(())
+}
+
+impl Which {
+    const ALL: [Which; 6] = [Which::Plan, Which::Note, Which::Done, Which::Suggest, Which::Look, Which::Withdraw];
+
+    fn name(self) -> &'static str {
+        match self {
+            Which::Plan => "GoalPlan",
+            Which::Note => "GoalNote",
+            Which::Done => "GoalDone",
+            Which::Suggest => "GoalSuggest",
+            Which::Look => "GoalLook",
+            Which::Withdraw => "GoalWithdraw",
+        }
+    }
+
+    fn is_for(self, who: Role) -> bool {
+        match self {
+            Which::Plan | Which::Withdraw => matches!(who, Role::Planner | Role::Alone),
+            Which::Done => matches!(who, Role::Alone | Role::Worker(_)),
+            Which::Note | Which::Suggest | Which::Look => true,
+        }
+    }
+
+    fn spec(self, who: Role) -> Spec {
+        let text = |about: &str| json!({"type": "string", "description": about});
+        let number = |about: &str| json!({"type": "integer", "description": about});
+        let calls = json!({"type": "array", "items": {"type": "integer"}, "description":
+            "Numbers of the saved calls that show it. A wrong number gets you a list of the right ones"});
+        let (about, fields, required) = match self {
+            Which::Plan => (
+                "Changes the plan of the task, one thing at a time. A goal is up to the user, and only its proof closes it.",
+                json!({
+                    "action": {"type": "string", "enum": ["item", "hint", "change", "drop", "again", "todo"], "description":
+                        "item: add a piece of work for one worker. hint: add something to keep in mind. change: put a new text in \
+                         the place of an item or hint. drop: take one out. again: open an item again that stopped or is done. todo: replace your to-do list"},
+                    "text": text("For item, hint, change and todo. A worker only knows what stands in the item, so say what to do and when \
+                                  it is done"),
+                    "id": number("For change, drop and again: the item or hint"),
+                    "goal": number("For item: the goal or item that it is a part of, if there are several goals"),
+                    "why": text("For change, drop and again: the reason")
+                }),
+                json!(["action"]),
+            ),
+            Which::Note => (
+                "Records a fact that you found, for all who work on the task. It has to rest on calls that you made.",
+                json!({"text": text("The fact, in a few sentences"), "calls": calls, "goal": number("The goal or item that it helps with")}),
+                json!(["text", "calls"]),
+            ),
+            Which::Done if matches!(who, Role::Worker(_)) => (
+                "Hands in your item, with what came out. After that, end your turn. If you can't do the item, don't call this: \
+                 end your turn and say why.",
+                json!({"text": text("What you did and found, and what is open"), "calls": calls}),
+                json!(["text"]),
+            ),
+            Which::Done => (
+                "Says that an item is done or a goal is reached. This closes no goal: the harness looks for its proof when you end your turn.",
+                json!({"text": text("What was done, and what is open"), "calls": calls, "id": number("The item or goal. Default: the open goal")}),
+                json!(["text"]),
+            ),
+            Which::Suggest => (
+                "Tells the user of a limit or a proof that the task should have. A limit in the user's own words, such as \"Don't touch src/api\", \
+                 holds from then on. A proof is only a suggestion.",
+                json!({
+                    "kind": {"type": "string", "enum": ["limit", "proof"]},
+                    "text": text("limit: the words of the user, exactly. proof: the command or number that would show that the goal is reached"),
+                    "path": text("For limit: the file or folder that nobody may change"),
+                    "goal": number("For proof: the goal")
+                }),
+                json!(["kind", "text"]),
+            ),
+            Which::Look => (
+                "Shows the task in short, or one part of it whole.",
+                json!({
+                    "id": number("The goal, item, fact or hint to show whole"),
+                    "task": number("An earlier task that the user named, instead of this one")
+                }),
+                json!([]),
+            ),
+            Which::Withdraw => (
+                "Withdraws a fact that turned out wrong. It can still be looked up, and what rested on it is open again.",
+                json!({"id": number("The fact"), "why": text("The reason")}),
+                json!(["id", "why"]),
+            ),
+        };
+        let schema = json!({"type": "object", "properties": fields, "required": required, "additionalProperties": false});
+        Spec::new(self.name(), about, schema)
+    }
+
+    /// Reads the arguments, and says what is wrong with them.
+    fn ask(self, input: &Value) -> Result<Ask, String> {
+        let name = self.name();
+        Ok(match self {
+            Which::Plan => {
+                let a: PlanArgs = args(name, input)?;
+                if matches!(a.action, Action::Item | Action::Hint | Action::Change) {
+                    has("text", &a.text)?;
+                }
+                if matches!(a.action, Action::Change | Action::Drop | Action::Again) {
+                    has("why", &a.why)?;
+                    a.id.ok_or("Say in `id` which one.")?;
+                }
+                if a.action == Action::Todo && a.text.len() > TEXT {
+                    has("text", &a.text)?;
+                }
+                Ask::Plan(a)
+            }
+            Which::Note => {
+                let a: NoteArgs = args(name, input)?;
+                has("text", &a.text)?;
+                Ask::Note(a)
+            }
+            Which::Done => {
+                let a: DoneArgs = args(name, input)?;
+                has("text", &a.text)?;
+                Ask::Done(a)
+            }
+            Which::Suggest => {
+                let a: SuggestArgs = args(name, input)?;
+                has("text", &a.text)?;
+                Ask::Suggest(a)
+            }
+            Which::Look => Ask::Look(args(name, input)?),
+            Which::Withdraw => {
+                let a: WithdrawArgs = args(name, input)?;
+                has("why", &a.why)?;
+                Ask::Withdraw(a)
+            }
+        })
+    }
+}
+
+struct GoalTool {
+    which: Which,
+    spec: Spec,
+    with: Tools,
+}
+
+impl Tool for GoalTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+        let hands_over = match self.which.ask(input)? {
+            // Another agent does what stands in the plan, so it must not hold what this one may not do.
+            Ask::Plan(a) if a.action == Action::Again => Some(a.why),
+            Ask::Plan(a) if a.action != Action::Drop && !a.text.trim().is_empty() => Some(a.text),
+            _ => None,
+        };
+        Ok(Plan { hands_over, ..Access::Own.into() })
+    }
+
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        let (ask, with) = (self.which.ask(job.input()), self.with.clone());
+        blocking(move || {
+            let done = ask.and_then(|ask| match ask {
+                Ask::Plan(a) => with.plan(a, &job).map(Output::ok),
+                Ask::Note(a) => with.note(a, &job).map(Output::ok),
+                Ask::Done(a) => with.done(a, &job).map(Output::ok),
+                Ask::Suggest(a) => with.suggest(a, &job).map(Output::ok),
+                Ask::Look(a) => with.look(a, &job),
+                Ask::Withdraw(a) => with.withdraw(a, &job).map(Output::ok),
+            });
+            done.unwrap_or_else(Output::error)
+        })
+    }
+}
+
+/// What went wrong, for the model.
+fn say(e: Error) -> String {
+    match e {
+        Error::Taken(_) => {
+            "This item is not yours any more: you handed it in, or another worker has it now. Nothing was saved. End your turn.".into()
+        }
+        Error::Away(why) => format!("The database is away, so perhaps nothing was saved: {why}. Look with GoalLook before you say it again."),
+        Error::Busy(why) => format!("The database is busy, and nothing was saved: {why}. Try it again later."),
+        e => format!("Nothing was saved: {e}"),
+    }
+}
+
+impl Tools {
+    fn view(&self) -> &View {
+        self.task.view()
+    }
+
+    /// A text of this session, with where it is from.
+    fn words(&self, text: &str, job: &Job) -> Words {
+        Words { text: job.settings().for_saving(text.trim()), from_others: job.heard_others(), folders: self.seen.all() }
+    }
+
+    fn node(&self, kind: Kind, text: &str, job: &Job) -> Result<NewNode, String> {
+        let Words { text, from_others, folders } = self.words(text, job);
+        let session = Some(job.sender().session);
+        Ok(NewNode { from_others, folders, session, ..NewNode::new(&mark().map_err(say)?, kind, &text) })
+    }
+
+    /// The item or hint of this number, or why it can't be this one.
+    fn find(&self, id: NodeId, kinds: &[Kind]) -> Result<crate::Node, String> {
+        let none = || format!("There is nothing with the number {id} in this task. GoalLook shows what there is.");
+        let node = self.view().node(id).map_err(say)?.ok_or_else(none)?;
+        if kinds.contains(&node.kind) {
+            return Ok(node);
+        }
+        let wanted = kinds.iter().map(|k| k.name()).collect::<Vec<_>>().join(" or ");
+        Err(match node.kind {
+            Kind::Goal => format!("#{id} is a goal of the user, and this needs {wanted}. Only its proof closes it, and only the user changes it."),
+            other => format!("#{id} is a {other}, and this needs {wanted}."),
+        })
+    }
+
+    /// The only open goal, or else none.
+    fn only_goal(&self) -> Result<Result<NodeId, String>, String> {
+        let mut goals = self.view().graph().map_err(say)?.nodes;
+        goals.retain(|n| n.kind == Kind::Goal && n.state == State::Open);
+        Ok(match goals.as_slice() {
+            [one] => Ok(one.id),
+            [] => Err("No goal is open.".into()),
+            all => {
+                // The user's own words, which every session of the task may see.
+                let names = all.iter().map(|n| format!("#{} {}", n.id, cut(n.text.trim(), 60).replace(['\n', '\r'], " ")));
+                Err(format!("Several goals are open. Say which: {}", names.collect::<Vec<_>>().join("; ")))
+            }
+        })
+    }
+
+    fn plan(&self, a: PlanArgs, job: &Job) -> Result<String, String> {
+        let id = a.id.map(NodeId);
+        match a.action {
+            Action::Item => {
+                let of = match a.goal {
+                    Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Item])?,
+                    None => self.find(self.only_goal()??, &[Kind::Goal])?,
+                };
+                if matches!(of.state, State::Proven | State::Dropped | State::Done) {
+                    return Err(format!("#{} is {}, so nothing more is to do for it.", of.id, of.state));
+                }
+                let new = NewNode { links: vec![(What::PartOf, of.id)], ..self.node(Kind::Item, &a.text, job)? };
+                let id = self.task.add(&new).map_err(say)?;
+                Ok(format!("Added item #{id} for #{}.", of.id))
+            }
+            Action::Hint => {
+                let links = match a.goal {
+                    Some(n) => vec![(What::About, self.find(NodeId(n), &[Kind::Goal, Kind::Item])?.id)],
+                    None => vec![],
+                };
+                let id = self.task.add(&NewNode { links, ..self.node(Kind::Hint, &a.text, job)? }).map_err(say)?;
+                Ok(format!("Added hint #{id}."))
+            }
+            Action::Todo => {
+                self.task.set_todo(&self.words(&a.text, job)).map_err(say)?;
+                Ok("Your to-do list is saved.".into())
+            }
+            Action::Change => {
+                let old = self.find(id.ok_or("Say in `id` which one.")?, &[Kind::Item, Kind::Hint])?;
+                let new = self.node(old.kind, &a.text, job)?;
+                let id = self.task.replace(old.id, &new, self.words(&a.why, job)).map_err(say)?;
+                Ok(format!("The {} #{id} is in the place of #{}.", old.kind, old.id))
+            }
+            Action::Drop => {
+                let old = self.find(id.ok_or("Say in `id` which one.")?, &[Kind::Item, Kind::Hint])?;
+                let gone = if old.kind == Kind::Item { State::Dropped } else { State::Withdrawn };
+                self.task.set(old.id, gone, self.words(&a.why, job)).map_err(say)?;
+                Ok(format!("The {} #{} is {gone}.", old.kind, old.id))
+            }
+            Action::Again => {
+                let old = self.find(id.ok_or("Say in `id` which one.")?, &[Kind::Item])?;
+                if matches!(old.state, State::Open | State::Claimed | State::Reported) {
+                    return Err(format!("#{} is {} already. To give it another text, use change.", old.id, old.state));
+                }
+                self.task.set(old.id, State::Open, self.words(&a.why, job)).map_err(say)?;
+                Ok(format!("The item #{} is open again.", old.id))
+            }
+        }
+    }
+
+    /// The numbers that a fact can rest on, for a model that had none or a wrong one.
+    fn with_calls(&self, why: String, job: &Job) -> String {
+        let last = self.task.last_calls(&job.sender().session, CALLS).unwrap_or_default();
+        if last.is_empty() {
+            return format!("{why} No call of yours was saved so far, so look at something first.");
+        }
+        let line = |(id, tool, input): &(i64, String, String)| format!("{id}: {tool} {}", input.replace(['\n', '\r'], " "));
+        format!("{why} Your last calls are:\n{}", last.iter().map(line).collect::<Vec<_>>().join("\n"))
+    }
+
+    /// Records a fact. A worker does it by the right of their claim.
+    fn fact(&self, text: &str, calls: &[i64], of: Option<NodeId>, job: &Job) -> Result<NodeId, String> {
+        if calls.is_empty() {
+            return Err(self.with_calls("Nothing was saved, since a fact needs the numbers of the calls that show it, in `calls`.".into(), job));
+        }
+        let links = of.map(|of| (What::Supports, of)).into_iter().collect();
+        let new = NewNode { links, calls: calls.to_vec(), ..self.node(Kind::Fact, text, job)? };
+        let added = match &self.claim {
+            Some(claim) => claim.add(&new),
+            None => self.task.add(&new),
+        };
+        added.map_err(|e| match e {
+            Error::Other(why) if why.starts_with("Call ") => self.with_calls(format!("Nothing was saved. {why}"), job),
+            e => say(e),
+        })
+    }
+
+    fn note(&self, a: NoteArgs, job: &Job) -> Result<String, String> {
+        let of = match (a.goal, self.who) {
+            (Some(n), _) => Some(self.find(NodeId(n), &[Kind::Goal, Kind::Item])?.id),
+            (None, Role::Worker(item)) => Some(item),
+            (None, _) => self.only_goal()?.ok(),
+        };
+        let id = self.fact(&a.text, &a.calls, of, job)?;
+        Ok(format!("Recorded as fact #{id}{}.", of.map(|of| format!(" for #{of}")).unwrap_or_default()))
+    }
+
+    fn done(&self, a: DoneArgs, job: &Job) -> Result<String, String> {
+        if let (Role::Worker(item), Some(claim)) = (self.who, &self.claim) {
+            if a.id.is_some_and(|n| n != item.0) {
+                return Err(format!("You can only hand in your own item, which is #{item}."));
+            }
+            // Handed in twice, the second text would be lost.
+            if self.find(item, &[Kind::Item])?.state != State::Claimed {
+                return Err(say(Error::Taken(item.to_string())));
+            }
+            if !a.calls.is_empty() {
+                self.fact(&a.text, &a.calls, Some(item), job)?;
+            }
+            // Whoever looks at it, or the program, decides whether it is done.
+            claim.end(Left::Reported, self.words(&a.text, job)).map_err(say)?;
+            return Ok(format!("Item #{item} is handed in. End your turn now."));
+        }
+        let of = match a.id {
+            Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Item])?,
+            None => self.find(self.only_goal()??, &[Kind::Goal])?,
+        };
+        let stopped = matches!(of.state, State::Blocked | State::Stopped | State::OutOfSteps);
+        if of.state != State::Open && !(of.kind == Kind::Item && stopped) {
+            return Err(format!("#{} is {}, so it can't be handed in.", of.id, of.state));
+        }
+        if !a.calls.is_empty() {
+            self.fact(&a.text, &a.calls, Some(of.id), job)?;
+        }
+        let words = self.words(&a.text, job);
+        if of.kind == Kind::Item {
+            self.task.set(of.id, State::Done, words).map_err(say)?;
+            return Ok(format!("Item #{} is done.", of.id));
+        }
+        // Whether the task still takes something, since the claim itself is not saved.
+        if self.view().info().map_err(say)?.state.has_ended() {
+            return Err("The task has ended, so nothing in it can change.".into());
+        }
+        *self.claimed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Claimed { goal: of.id, words });
+        let how = of.proof.as_ref().map(overview::proof).unwrap_or_default();
+        Ok(format!("Noted for goal #{}. It stays open until its proof shows it: {how}.", of.id))
+    }
+
+    fn suggest(&self, a: SuggestArgs, job: &Job) -> Result<String, String> {
+        let words = self.words(&a.text, job);
+        if let Wish::Proof = a.kind {
+            let of = match a.goal {
+                Some(n) => self.find(NodeId(n), &[Kind::Goal])?.id,
+                None => self.only_goal()??,
+            };
+            let text = format!("For the goal #{of}: {}", words.text);
+            // A change without a node is for the user only.
+            let step = |w: &mut misan_database::Work| {
+                lock_graph(w, self.task.id())?;
+                note(w, self.task.id(), self.task.who(), "suggested", None, &text.replace('\0', "\u{fffd}"))
+            };
+            self.task.once(step).map_err(say)?;
+            return Ok(format!("The user can see your suggestion. The proof of #{of} stays as it is until they change it."));
+        }
+        let project = job.settings().project();
+        let (path, rule) = place(project, a.path.as_deref().unwrap_or_default())?;
+        let (info, graph) = (self.view().info().map_err(say)?, self.view().graph().map_err(say)?);
+        let goals = graph.nodes.iter().filter(|n| n.kind == Kind::Goal).map(|n| n.text.as_str());
+        let is_users = is_quote(&a.text, goals.chain([info.title.as_str()])) || job.talk().user_said(&a.text).is_some();
+        let limit = self.task.add_limit(words, is_users, &path, &rule).map_err(say)?;
+        match limit.state {
+            LimitState::Suggested => Ok(format!(
+                "These are not the user's words, so this is only a suggestion to them, and nothing keeps anyone from changing {path}. If the user \
+                 said it, give their words exactly."
+            )),
+            LimitState::Dropped => Err(format!("The user dropped the limit for {path}, so it stays dropped.")),
+            LimitState::On => {
+                self.held.load().map_err(say)?;
+                // How it is now, so that a command that changes it is noticed. It is told where that is looked at.
+                let kept = self.task.first_look(project);
+                let but = kept.err().map(|e| format!(" But how it is now could not be kept: {e}")).unwrap_or_default();
+                Ok(format!("From now on nobody may change {} in this task. The user sees it, and only they can drop it.{but}", limit.path))
+            }
+        }
+    }
+
+    fn look(&self, a: LookArgs, job: &Job) -> Result<Output, String> {
+        let view = match a.task.map(TaskId).filter(|t| *t != self.task.id()) {
+            None => self.view().clone(),
+            Some(t) => self.task.earlier(t).map_err(say)?.ok_or_else(|| format!("Task {t} is none that the user named for this one."))?,
+        };
+        let most = overview::room(self.seen.model.window());
+        let may = |f: &[PathBuf]| self.seen.may(f);
+        let mut sight = Sight::new(&may);
+        let words = match a.id {
+            Some(n) => overview::one(&view, NodeId(n), &mut sight).map_err(say)??,
+            None => overview::overview(&view, most, &mut sight).map_err(say)?,
+        };
+        let mut text = words.text;
+        if text.len() > most.max(TEXT) {
+            let rest = job.keeper().keep(&text, words.from_others);
+            text = format!("{}...\n[{rest}]", cut(&text, most));
+        }
+        Ok(Output { by_others: words.from_others, ..Output::ok(text) })
+    }
+
+    fn withdraw(&self, a: WithdrawArgs, job: &Job) -> Result<String, String> {
+        let old = self.find(NodeId(a.id), &[Kind::Fact])?;
+        if matches!(old.state, State::Withdrawn | State::TurnedDown) {
+            return Err(format!("#{} is {} already.", old.id, old.state));
+        }
+        self.task.set(old.id, State::Withdrawn, self.words(&a.why, job)).map_err(say)?;
+        Ok(format!("The fact #{} is withdrawn. It can still be looked up.", old.id))
+    }
+}
