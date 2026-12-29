@@ -258,6 +258,44 @@ async fn the_judge_gets_no_key() {
     assert!(!sent.contains("Zq9-") && !sent.contains("ghp_"), "{sent}");
 }
 
+/// It is asked in a thread beside the session, which knows nothing of the switch by itself. This one does not say where it is.
+#[tokio::test]
+async fn the_judge_is_held_to_local_models_only() {
+    use misan_harness::local::{LocalOnly, Reach};
+    for (reach, times) in [(Some(Reach::LocalOnly(LocalOnly::default())), 0), (None, 1)] {
+        let rig = Rig::new();
+        let judge = Script::new("away");
+        let options = rig.options().judge(judge.clone(), At::Here);
+        let mut s = rig
+            .start_with("m-1", options, |mut c, _| {
+                (c.model, c.reach) = (Arc::new(Near(c.model)), reach);
+                c
+            })
+            .await;
+        s.say("Write a poem", [says("a poem")]).await;
+        s.say("In my family we prefer rhymes", [says("another")]).await;
+        s.kept();
+        assert_eq!(judge.asked.lock().unwrap().len(), times);
+    }
+}
+
+/// The same model, as one on this computer.
+struct Near(Arc<dyn misan_harness::model::Model>);
+
+impl misan_harness::model::Model for Near {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(
+        &'a self, r: misan_harness::model::Request<'a>, heard: &'a mut misan_harness::model::Heard<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<Reply, misan_harness::model::ModelError>> {
+        self.0.reply(r, heard)
+    }
+}
+
 /// Its name is asked for as well, and that can go wrong like the rest.
 struct Nameless;
 

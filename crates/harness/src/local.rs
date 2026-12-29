@@ -8,7 +8,8 @@
 //! It is saved with the session, and only the user lifts it, through [`Config::reach`](crate::session::Config::reach).
 //!
 //! What it can't see: programs that run on this computer, such as commands or an MCP server that is started as a program, and a model
-//! server here that passes requests on to somewhere else. Of Ollama it is known how that shows, so its models in the cloud are refused.
+//! server here that passes requests on to somewhere else. Of Ollama it is known how that shows, so its models in the cloud are refused,
+//! by whichever interface it is asked, unless something in between keeps its own interface from us.
 //! WebFetch loads pages as before, since it asks no service: only the model that reads them has to be here.
 
 use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
@@ -17,6 +18,7 @@ use futures::future::BoxFuture;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect, Client, ClientBuilder, Url};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -156,14 +158,18 @@ impl LocalOnly {
     }
 
     /// What holds under both.
-    pub(crate) fn and(&self, other: &LocalOnly) -> LocalOnly {
+    pub fn and(&self, other: &LocalOnly) -> LocalOnly {
         let mut all: Vec<Host> = vec![];
         for (a, b) in self.also.iter().flat_map(|a| other.also.iter().map(move |b| (a, b))).filter(|(a, b)| a.name == b.name) {
             let both = match (a.port, b.port) {
                 (Some(a), Some(b)) if a != b => continue,
                 (a, b) => a.or(b),
             };
-            all.push(Host { name: a.name.clone(), port: both });
+            let host = Host { name: a.name.clone(), port: both };
+            // Else a list with a computer both with and without a port would grow each time that it meets itself.
+            if !all.contains(&host) {
+                all.push(host);
+            }
         }
         LocalOnly { also: all.into() }
     }
@@ -222,9 +228,20 @@ pub(crate) fn passed_on(model: &str, place: &str) -> Result<(), ModelError> {
 }
 
 /// The same for one whose name says it, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. It holds whatever interface it is asked by.
-pub(crate) fn cloud_by_name(model: &str) -> Result<(), ModelError> {
+/// Gives whether it is such a one, which the user then allows.
+pub(crate) fn cloud_by_name(model: &str) -> Result<bool, ModelError> {
     let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.to_lowercase());
-    if tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud")) { passed_on(model, OLLAMA) } else { Ok(()) }
+    let is_one = tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud"));
+    if is_one { passed_on(model, OLLAMA).map(|()| true) } else { Ok(false) }
+}
+
+/// The same by what `/api/show` of Ollama says about the model, whatever the user called it. Gives whether the server runs it itself.
+pub(crate) fn runs_itself(model: &str, about: &Value) -> Result<bool, ModelError> {
+    let said = |field: &str| about[field].as_str().filter(|t| !t.is_empty());
+    match (said("remote_host"), said("remote_model")) {
+        (None, None) => Ok(true),
+        (at, _) => passed_on(model, at.unwrap_or(OLLAMA)).map(|()| false),
+    }
 }
 
 /// Asks the model, unless a switch that this runs under says no.
@@ -392,23 +409,25 @@ mod tests {
         let new = |all: &[&str]| LocalOnly::new(all).unwrap();
         let (a, b) = (new(&["x", "y:1", "z:2"]), new(&["x:5", "y:1", "z:3", "w"]));
         assert_eq!(a.and(&b).also(), ["x:5", "y:1"]);
+        // A list within itself stays as it is, however often.
+        let c = new(&["box", "box:80"]);
+        assert_eq!(c.hold(c.hold(c.hold(async { LocalOnly::now() }))).await, Some(c.clone()));
         assert_eq!(LocalOnly::now(), None);
         let inside = a.hold(b.hold(async { Asker::default().asks(async { LocalOnly::now() }).await })).await;
         assert_eq!(inside, Some(a.and(&b)));
     }
 
     /// An address of this computer that is not one of its own names, as another computer would have.
-    fn elsewhere() -> Option<IpAddr> {
-        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    fn elsewhere() -> IpAddr {
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         // Sends nothing.
-        s.connect("192.0.2.1:9").ok()?;
-        Some(s.local_addr().ok()?.ip()).filter(|ip| !ip.is_loopback() && !ip.is_unspecified())
+        let ip = s.connect("192.0.2.1:9").and_then(|()| s.local_addr()).map(|a| a.ip()).ok();
+        ip.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).expect("this test needs a computer with a network")
     }
 
     #[tokio::test]
     async fn a_name_of_this_computer_that_leads_elsewhere_is_not_followed() {
-        let Some(ip) = elsewhere() else { return eprintln!("There is no network here, so this was not tried.") };
-        let l = tokio::net::TcpListener::bind((ip, 0)).await.unwrap();
+        let l = tokio::net::TcpListener::bind((elsewhere(), 0)).await.unwrap();
         let (port, count) = (l.local_addr().unwrap().port(), Arc::new(AtomicUsize::new(0)));
         let counts = count.clone();
         tokio::spawn(async move {
@@ -418,7 +437,7 @@ mod tests {
         });
         fn wrong(name: &str) -> io::Result<Vec<SocketAddr>> {
             assert!(name == "localhost" || name == "box");
-            Ok(vec![SocketAddr::new(elsewhere().unwrap(), 0)])
+            Ok(vec![SocketAddr::new(elsewhere(), 0)])
         }
         let get = |local: LocalOnly, host: &str| {
             let made = local.client(Client::builder()).timeout(std::time::Duration::from_secs(1));

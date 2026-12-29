@@ -42,7 +42,7 @@ misan --model NAME [options]
   --stats DIR       show how fast the models in such a record were and how much came from their cache, and end
   --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
                     is the same, with these other computers that you trust as much. It is saved with the session, and
-                    only off lifts it
+                    only off lifts it, or another list widens it, for the session that the program begins with
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -307,8 +307,13 @@ async fn claude_models() -> Result<Vec<String>, Failed> {
 impl Program for Args {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
         let mut config = self.config(resume, false).map_err(|e| e.to_string())?;
-        // The user lifted it for the session that the program began with, and not for others that they open from there.
+        // What the user said is about the session that the program began with, and new ones. So it does not lift the switch for another
+        // one that they open from there, nor does it widen its list.
         config.reach.take_if(|r| *r == Reach::Anywhere);
+        if let (Some(Reach::LocalOnly(said)), Some(id), Some(store)) = (&config.reach, &config.resume, &config.store) {
+            let own = LocalOnly::of(store, id).map_err(|e| e.to_string())?;
+            config.reach = Some(Reach::LocalOnly(own.map_or(said.clone(), |own| own.and(said))));
+        }
         Ok(config)
     }
     fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
@@ -511,6 +516,44 @@ mod tests {
         for wrong in ["", "yes please", "http://box", "*"] {
             assert!(args(&["--local-only", wrong]).is_err(), "{wrong:?}");
         }
+    }
+
+    /// What the user said at the start is about that session and new ones. A saved one that they open from there keeps what it was
+    /// saved with.
+    #[tokio::test]
+    async fn a_saved_session_opened_from_another_one_keeps_its_stricter_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, sessions) = (dir.path().join("p"), dir.path().join("s"));
+        std::fs::create_dir(&project).unwrap();
+        let args = |more: &[&str]| {
+            let usual = ["--model", "m", "--url", "http://127.0.0.1:1/v1", "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap()];
+            read(&[&usual, more].concat()).unwrap()
+        };
+        let store = Store::open(&sessions).unwrap();
+        // Nobody answers there, but only one in which something was said is kept.
+        let begun = |local: &str| {
+            let mut config = args(&["--local-only", local]).config(None, false).unwrap();
+            config.options.retries = misan_harness::retry::Retries::none();
+            async {
+                let mut agent = session::start(config).await.unwrap();
+                assert!(agent.say("hi", &mut |_| {}).await.is_err());
+                agent.address().session().to_string()
+            }
+        };
+        for (saved, said, then) in [
+            ("on", "box:80", Some(vec![])), ("box:80,x", "box,y", Some(vec!["box:80"])), ("box", "on", Some(vec![])), ("off", "box:80", Some(vec!["box:80"])),
+            ("on", "off", Some(vec![])), ("off", "off", None),
+        ] {
+            let id = begun(saved).await;
+            let config = Program::config(&args(&["--local-only", said]), Some(&id)).unwrap();
+            drop(session::start(config).await.unwrap());
+            let now = LocalOnly::of(&store, &id).unwrap().map(|l| l.also());
+            assert_eq!(now, then.map(|t| t.into_iter().map(String::from).collect()), "{saved}, then {said}");
+        }
+        // The one that the program begins with gets what the user says now.
+        let id = begun("on").await;
+        drop(session::start(args(&["--local-only", "box:80"]).config(Some(&id), false).unwrap()).await.unwrap());
+        assert_eq!(LocalOnly::of(&store, &id).unwrap().unwrap().also(), ["box:80"]);
     }
 
     /// Says yes to everything.

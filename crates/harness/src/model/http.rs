@@ -3,13 +3,14 @@
 //! its [own interface](super::ollama), which shares how a service is reached and how its stream is read.
 
 use super::*;
-use crate::local::{self, on_this_computer, Clients};
+use crate::local::{self, on_this_computer, Clients, LocalOnly};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
 use reqwest::header::HeaderName;
 use reqwest::{StatusCode, Url};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -33,6 +34,10 @@ pub struct Http {
     window: Option<u64>,
     /// What the service said, for when nobody set a window.
     sizes: Sizes,
+    /// Where Ollama says whether it passes the model on.
+    show: String,
+    /// It does not pass the model on, or it is another service. Only asked under the switch for local models only.
+    runs_it: AtomicBool,
 }
 
 /// How a service is reached, whatever it speaks.
@@ -156,8 +161,10 @@ impl Http {
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
-        let service = Service::new(url);
-        Http { service, stall: STALL, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
+        let show = format!("{}/api/show", super::ollama::root(base));
+        let (service, runs_it) = (Service::new(url), AtomicBool::new(false));
+        let (extra, sizes) = (Default::default(), Sizes::default());
+        Http { service, stall: STALL, api, list, model: model.into(), extra, window: None, sizes, show, runs_it }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -233,6 +240,32 @@ impl Http {
         };
         let late = |_| to.fail(ErrorKind::Connection, "The service did not list its models in time.");
         tokio::time::timeout(LISTS, ask).await.unwrap_or_else(late)
+    }
+
+    /// Under the switch for local models only, this asks first whether Ollama is there and passes the model on, since nothing in this
+    /// interface tells. Any other service does not know the question, which is as good as a no.
+    async fn runs_it(&self) -> Result<(), ModelError> {
+        if local::cloud_by_name(&self.model)? || LocalOnly::now().is_none() || self.runs_it.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let to = &self.service;
+        let ask = async {
+            match to.checked(to.client()?.post(&self.show).json(&json!({"model": self.model}))).await {
+                Ok(r) => Ok(serde_json::from_slice(&to.whole(r).await?).unwrap_or(Value::Null)),
+                Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::Auth) => Ok(Value::Null),
+                Err(e) if e.kind == ErrorKind::NotAllowed => Err(e),
+                // It may be Ollama and could not say it now.
+                Err(e) => {
+                    let message = format!("The service did not say whether it passes {} on to elsewhere, so nothing was sent. {}", self.model, e.message);
+                    Err(ModelError { message, ..e })
+                }
+            }
+        };
+        // As long as for a reply, since a small server may first finish another one.
+        let most = START.max(self.stall);
+        let about = tokio::time::timeout(most, ask).await.unwrap_or_else(|_| to.never_began(most))?;
+        self.runs_it.store(local::runs_itself(&self.model, &about)?, Ordering::Relaxed);
+        Ok(())
     }
 
     fn body(&self, r: &Request) -> Value {
@@ -524,7 +557,7 @@ impl Model for Http {
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            local::cloud_by_name(&self.model)?;
+            self.runs_it().await?;
             let (body, silence) = (self.body(&r), Silence { before: START.max(self.stall), between: self.stall });
             let ((first, speed), reply) = match self.api {
                 Api::Responses => {

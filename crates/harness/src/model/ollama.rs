@@ -52,8 +52,7 @@ pub struct Ollama {
 impl Ollama {
     /// `base` is the address of the server, such as `http://127.0.0.1:11434`. The one of its OpenAI-style interface does too.
     pub fn new(base: &str, model: &str) -> Ollama {
-        let base = base.trim_end_matches('/');
-        let base = ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/');
+        let base = root(base);
         Ollama {
             service: Service::new(format!("{base}/api/chat")),
             line: Line::to(base),
@@ -176,11 +175,7 @@ impl Ollama {
             return Ok(());
         }
         let about = self.about(LISTS).await?;
-        let said = |field: &str| about[field].as_str().filter(|t| !t.is_empty());
-        match (said("remote_host"), said("remote_model")) {
-            (None, None) => self.runs_it.store(true, Ordering::Relaxed),
-            (at, _) => local::passed_on(&self.model, at.unwrap_or(local::OLLAMA))?,
-        }
+        self.runs_it.store(local::runs_itself(&self.model, &about)?, Ordering::Relaxed);
         Ok(())
     }
 
@@ -243,6 +238,12 @@ impl Ollama {
         }
         body
     }
+}
+
+/// The address of a server, given the one of either of its interfaces.
+pub(super) fn root(base: &str) -> &str {
+    let base = base.trim_end_matches('/');
+    ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/')
 }
 
 /// For Ollama, a number is seconds, and one below zero means for good.

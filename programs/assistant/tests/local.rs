@@ -174,6 +174,64 @@ async fn nothing_leaves_when_only_local_models_may_be_used() {
     }
 }
 
+/// The second reviewer and the spot check judge in threads beside the session, which know nothing of its switch by themselves.
+#[tokio::test(flavor = "multi_thread")]
+async fn judges_beside_the_session_are_held_to_it_too() {
+    use misan_plugin_outcomes::log::{Log, Opinion};
+    /// A model on this computer that allows all calls.
+    struct Allows;
+    impl Model for Allows {
+        fn name(&self) -> &str {
+            "allows"
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async { Ok(says(r#"{"verdict": "allow", "reason": "fine"}"#)) })
+        }
+    }
+    for reach in [Some(Reach::LocalOnly(LocalOnly::default())), None] {
+        let ((second, asked), (spot, checked)) = (far(), far());
+        let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (home, project) = (home.path().canonicalize().unwrap(), project.path().canonicalize().unwrap());
+        let entry = |name: &str, url: &str| json!({"model": name, "url": format!("{url}/v1"), "allowed": true});
+        let file = json!({"first": entry("first", "http://127.0.0.1:1"), "second": entry("second", &second), "spot": entry("spot", &spot), "spot_share": 1.0});
+        std::fs::write(home.join("reviewers.json"), file.to_string()).unwrap();
+        let clearance = misan_plugin_clearance::Clearance::open(&home.join("clearance"), &[]).unwrap();
+        for url in [&second, &spot] {
+            let service = Choices { url: Some(url.clone()), ..Choices::default() }.service().unwrap();
+            clearance.allow(&service, &project).unwrap();
+        }
+        let of = |name: &str| match name {
+            "first" => Arc::new(Allows) as Arc<dyn Model>,
+            name => {
+                let url = if name == "second" { &second } else { &spot };
+                Choices { url: Some(format!("{url}/v1")), model: Some(name.into()), ..Choices::default() }.model(None, None).unwrap()
+            }
+        };
+        let held = reach.is_some();
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), off: vec![Part::Reviews], reach, ..Choices::default() };
+        let here = Arc::new(Here(Mutex::new(Some(calls(&[("Bash", json!({"command": "touch made.txt"}))]))), Mutex::default()));
+        let a = Assistant::open(&home, c, None, here.clone(), Some(&project), Reviews::default()).unwrap();
+        let a = a.with_reviewers(Reviewers::read(&home, |_| unreachable!()).unwrap().unwrap().with(of));
+        let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+        agent.say("go", &mut |_| {}).await.unwrap();
+        assert!(project.join("made.txt").exists(), "{}", here.1.lock().unwrap());
+        // They are done when the log has what each of them said.
+        let log = Log::open(&home.join("outcomes")).unwrap();
+        let (mut said, start) = (vec![], std::time::Instant::now());
+        while said.len() < 2 || said.contains(&Opinion::Asked) {
+            assert!(start.elapsed() < Duration::from_secs(60), "{said:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let all = log.all().unwrap().into_iter().flat_map(|s| s.reviewed.into_values());
+            said = all.flat_map(|r| [r.second, r.spot]).flatten().map(|v| v.opinion).collect();
+        }
+        let count = [asked, checked].map(|n| n.load(Ordering::SeqCst));
+        assert!(if held { count == [0, 0] } else { count.iter().all(|n| *n > 0) }, "{count:?} {held}: {said:?}");
+    }
+}
+
 /// The file says what may be used, so the agent can't lift the switch in it without a word.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_agent_can_not_lift_the_switch_in_silence() {

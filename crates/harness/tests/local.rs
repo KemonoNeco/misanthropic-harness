@@ -323,13 +323,14 @@ async fn with_a_proxy() {
     assert_eq!(list.model(model.clone()).reply(r, &mut |_| {}).await.unwrap().text, "far");
     let finds = Finds::at(&here);
     held.hold(finds.search("x", &[], &[])).await.unwrap();
-    assert_eq!(asked.load(Ordering::SeqCst), 3);
+    // One of them is the question whether the model is passed on.
+    assert_eq!(asked.load(Ordering::SeqCst), 4);
     // An MCP server on this computer is asked directly, too.
     let p = Place::new();
     let mut c = p.config(Arc::new(Here(Does::new(|_, _| says("done")))), on());
     c.mcp = vec![Server::url("here", &format!("{here}/mcp"))];
     session::start(c).await.unwrap();
-    assert!(asked.load(Ordering::SeqCst) > 3);
+    assert!(asked.load(Ordering::SeqCst) > 4);
 }
 
 #[tokio::test]
@@ -460,6 +461,71 @@ async fn a_model_that_ollama_passes_on_does_not_count_as_local() {
     let (url, asked) = server([127, 0, 0, 1].into(), (500, String::new(), "{}")).await;
     assert!(off.hold(Ollama::new(&url, "mine").reply(r, &mut |_| {})).await.is_err());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
+}
+
+/// Answers with this if it is asked about a model, and else as a model with little to say. Keeps what it was asked.
+async fn tells(status: u16, about: &'static str) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (url, all) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(std::sync::Mutex::new(vec![])));
+    let keeps = all.clone();
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let (mut got, mut part) = (String::new(), [0; 65536]);
+            // The head and the body can come apart.
+            while !got.contains("\r\n\r\n{") {
+                match s.read(&mut part).await {
+                    Ok(n) if n > 0 => got += &String::from_utf8_lossy(&part[..n]),
+                    _ => break,
+                }
+            }
+            let (status, body) = if got.starts_with("POST /api/show ") { (status, about) } else { (200, REPLY) };
+            keeps.lock().unwrap().push(got);
+            let _ = s.write_all(format!("HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    (url, all)
+}
+
+/// The interface that all services share does not say whether Ollama is behind it, so that is asked first.
+#[tokio::test]
+async fn a_renamed_cloud_model_does_not_get_around_it_by_the_other_interface() {
+    let messages = [Message::User("PRIVATE".into())];
+    let r = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    let (off, maker) = (LocalOnly::default(), LocalOnly::new(["ollama.com"]).unwrap());
+    let sent = |all: &Arc<std::sync::Mutex<Vec<String>>>| {
+        let all = std::mem::take(&mut *all.lock().unwrap());
+        (all.len(), all.iter().filter(|t| t.contains("PRIVATE")).count())
+    };
+    for about in [r#"{"remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443"}"#, r#"{"remote_model":"gpt-oss:120b"}"#] {
+        let (url, all) = tells(200, about).await;
+        let model = Http::new(Api::ChatCompletions, &format!("{url}/v1/"), "mine");
+        let e = off.hold(model.reply(r, &mut |_| {})).await.unwrap_err();
+        assert!(e.kind == ErrorKind::NotAllowed && e.message.contains("ollama.com"), "{e}");
+        assert!(all.lock().unwrap()[0].contains(r#"{"model":"mine"}"#), "{all:?}");
+        assert_eq!(sent(&all), (1, 0), "{about}");
+        // The user trusts that place, or there is no switch, which also asks nothing.
+        maker.hold(model.reply(r, &mut |_| {})).await.unwrap();
+        assert_eq!(sent(&all), (2, 1), "{about}");
+        model.reply(r, &mut |_| {}).await.unwrap();
+        assert_eq!(sent(&all), (1, 1), "{about}");
+    }
+    // Ollama runs this one itself, and the others are no Ollama. It is asked once.
+    for (status, about) in [(200, r#"{"remote_host":"","model_info":{}}"#), (200, "<html>"), (200, r#"{"error":"Unexpected endpoint"}"#), (404, "no"), (405, "no")] {
+        let (url, all) = tells(status, about).await;
+        let model = Http::new(Api::ChatCompletions, &format!("{url}/v1"), "mine");
+        for _ in 0..2 {
+            off.hold(model.reply(r, &mut |_| {})).await.unwrap();
+        }
+        assert_eq!(sent(&all), (3, 2), "{status} {about}");
+    }
+    // One that fails says nothing about it yet, so it gets nothing, and is asked again.
+    let (url, all) = tells(503, "loading").await;
+    let model = Http::new(Api::ChatCompletions, &format!("{url}/v1"), "mine");
+    for _ in 0..2 {
+        let e = off.hold(model.reply(r, &mut |_| {})).await.unwrap_err();
+        assert!(e.kind == ErrorKind::Service && e.message.contains("loading"), "{e}");
+        assert_eq!(sent(&all), (1, 0));
+    }
 }
 
 /// Its library connects by itself, so nothing here could hold it to the switch, not even with a list.
