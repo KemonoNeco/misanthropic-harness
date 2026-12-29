@@ -56,10 +56,17 @@ struct Fake {
     drafts: Mutex<Vec<String>>,
     /// The direct messages of the owner, once they can be opened.
     direct: Mutex<Option<u64>>,
+    /// So many more texts are refused.
+    refuses: Mutex<usize>,
 }
 
 impl Channel for Fake {
     fn post<'a>(&'a self, _: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        let mut refuses = lock(&self.refuses);
+        if *refuses > 0 {
+            *refuses -= 1;
+            return Box::pin(async { Err("no".into()) });
+        }
         lock(&self.posted).push(text.into());
         Box::pin(async { Ok(()) })
     }
@@ -69,6 +76,7 @@ impl Channel for Fake {
         Box::pin(async { Ok(()) })
     }
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>> {
+        assert!(channel != 0 && message != 0, "Discord's library ends the program for this");
         lock(&self.sent).push(format!("{channel}/{message} {emoji:?}"));
         Box::pin(async { Ok(()) })
     }
@@ -417,6 +425,81 @@ async fn one_message_can_not_have_the_owner_asked_again_and_again() {
         assert_eq!(tokio::time::timeout(Duration::from_secs(20), both).await.unwrap().0, "done");
         assert!(lock(&t.channel.asked).is_empty());
     }
+}
+
+/// With a task that was due before the bot began, so no message is there.
+fn with_task() -> Test {
+    let dir = tempfile::tempdir().unwrap();
+    let task = json!({"id": 1, "thread": THREAD, "who": OWNER, "at": "2026-01-01T00:00:00Z", "text": "Tidy up", "every": null, "task": true});
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/reminders.json"), json!({"last": 1, "open": [task]}).to_string()).unwrap();
+    work_in(dir, |s, _| s.allow = vec!["Bash".into()])
+}
+
+#[tokio::test]
+async fn without_a_message_there_is_nothing_to_react_to() {
+    let t = with_task();
+    t.replies([call("React", json!({"emoji": "👍"}))]);
+    let task = t.rooms.remind(jiff::Timestamp::now(), false).await.remove(0);
+    t.rooms.work_on(task).await;
+    assert!(t.result().1 && t.result().0.contains("no message"), "{:?}", t.result());
+    assert!(lock(&t.channel.sent).is_empty() && *lock(&t.channel.posted) == ["done"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn news_can_come_with_a_poll_too() {
+    let t = with_task();
+    let polls = || (0..5).map(|n| call("SendPoll", json!({"question": format!("Tea {n}?"), "answers": ["Yes", "No"]})));
+    t.replies(polls());
+    t.replies([call("Bash", json!({"command": "true", "description": "Work", "run_in_background": true}))]);
+    t.hear(OWNER, "Go").await;
+    assert_eq!(lock(&t.channel.sent).len(), 5, "{:?}", t.result());
+    t.replies(polls().take(1));
+    for _ in 0..1_000 {
+        t.rooms.news(THREAD).await;
+        if !lock(&t.channel.posted).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(lock(&t.channel.sent).len(), 6, "{:?}", t.result());
+}
+
+#[tokio::test]
+async fn what_discord_refuses_next_to_a_call_comes_later() {
+    let speaks = || Reply { text: "It's 4!".into(), ..call("React", json!({"emoji": "👍"})) };
+    // At the end of the work, or with the answer. Alone, or before what else there is to say.
+    for (refuses, last, answer, posted) in [(0, "Sure.", "Sure.", 1), (1, "Sure.", "It's 4!\n\nSure.", 0), (1, "", "It's 4!", 0)] {
+        let t = test();
+        *lock(&t.channel.refuses) = refuses;
+        t.replies([speaks(), Reply { text: last.into(), ..Reply::default() }]);
+        assert_eq!(t.hear(GUEST, "2+2?").await, answer);
+        assert_eq!(lock(&t.channel.posted).len(), posted);
+        // Only once.
+        assert_eq!(t.hear(GUEST, "Thanks").await, "done");
+    }
+}
+
+#[tokio::test]
+async fn a_background_agent_does_not_cut_the_answer_in_two() {
+    use misan_harness::plugin::{Hooks, Look, Who};
+    let fake = Arc::new(Fake::default());
+    let channel: Arc<dyn Channel> = fake.clone();
+    let progress = Progress::default();
+    let calls = async |name: Option<&str>| {
+        let agent = Who { id: 1, name: name.map(Arc::from) };
+        let access = misan_harness::tools::Access::Own;
+        let look = Look { agent: &agent, tool: "Glob", input: &json!({}), access: &access, effects: &[], project: Path::new("/"), leaves: false };
+        progress.before_run(&look).await.unwrap();
+    };
+    progress.begin(Show::All);
+    progress.heard("The first half");
+    progress.during(THREAD, &channel, calls(Some("helper"))).await;
+    assert!(lock(&fake.posted).is_empty());
+    progress.heard(" and the second");
+    progress.during(THREAD, &channel, calls(None)).await;
+    assert_eq!(*lock(&fake.posted), ["The first half and the second"]);
 }
 
 #[tokio::test]

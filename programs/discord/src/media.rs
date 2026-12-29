@@ -62,7 +62,7 @@ pub struct Media {
 /// What the tools of a thread work on.
 #[derive(Default)]
 pub struct Scene {
-    /// The channel and id of the message that is being answered.
+    /// The channel and id of the message that is being answered. Both are 0 if there was none yet.
     pub message: (u64, u64),
     pub extras: Arc<Extras>,
     media: VecDeque<(u64, Media)>,
@@ -111,7 +111,7 @@ impl Scene {
         self.acts > 0
     }
 
-    /// Turns to a task that comes without a message.
+    /// Turns to work that comes without a message, such as a task or news.
     pub fn task(&mut self) {
         self.acts = 0;
     }
@@ -321,6 +321,9 @@ fn list(extras: &Extras, folder: Option<&Path>) -> String {
 async fn react(scene: &Shared, channel: &dyn Channel, name: &str) -> Result<String, String> {
     let (emoji, (at, message)) = {
         let mut s = lock(scene);
+        if s.message.1 == 0 {
+            return Err("There is no message here to react to, since nobody wrote one.".into());
+        }
         let emoji = emoji(name, &s.extras)?;
         s.act()?;
         (emoji, s.message)

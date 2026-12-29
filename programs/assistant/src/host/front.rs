@@ -91,7 +91,7 @@ pub trait Stage: Send + Sync + 'static {
     /// Turns to a message, and describes to the agent what came with it.
     fn arrives(&self, came: Self::Came) -> String;
 
-    /// Turns to a task that comes without a message.
+    /// Turns to work that comes without a message, such as a task or news.
     fn task(&self);
 
     /// The agent begins to work.

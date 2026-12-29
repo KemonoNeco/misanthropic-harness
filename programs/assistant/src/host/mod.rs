@@ -487,6 +487,7 @@ impl<F: Front> Host<F> {
                 // If the owner writes meanwhile, it is theirs again, see `Hears`.
                 let before_it = std::mem::take(&mut lock(&room.known).speaker);
                 let before = agent.messages().len();
+                stage.task();
                 stage.begins(Show::Steps);
                 self.front.turn(at);
                 let mut heard = |t: &str| stage.heard(t);
@@ -560,6 +561,7 @@ impl<F: Front> Host<F> {
             return;
         }
         let before = agent.messages().len();
+        stage.task();
         stage.begins(Show::Steps);
         let mut heard = |t: &str| stage.heard(t);
         let ended = stage.during(agent.go_on(&mut heard)).await;
@@ -903,6 +905,7 @@ impl<F: Front> Host<F> {
             "continue" => {
                 self.front.turn(thread);
                 let before = agent.messages().len();
+                stage.task();
                 stage.begins(Show::All);
                 let mut heard = |t: &str| stage.heard(t);
                 let ended = stage.during(agent.go_on(&mut heard)).await;

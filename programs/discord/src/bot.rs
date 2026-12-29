@@ -15,18 +15,50 @@ use serenity::all::{
     Attachment, ActionRowComponent, AutoArchiveDuration, ButtonStyle, CreateInputText, CreateModal, CreatePoll, CreatePollAnswer, InputTextStyle, ModalInteraction, ComponentInteractionDataKind, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GetMessages, MessageFlags, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
     CommandDataOptionValue, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption, CreateInteractionResponse,
     CreateInteractionResponseFollowup, CreateInteractionResponseMessage, CreateMessage, EditInteractionResponse, CreateThread, EmojiId, EventHandler, GatewayIntents, Guild, GuildId, Http,
-    Interaction, Message, MessageType, ReactionType, Ready, Sticker, StickerFormatType, StickerId, StickerItem, UserId,
+    HttpError, Interaction, Message, MessageReference, MessageReferenceKind, MessageType, Nonce, ReactionType, Ready, Sticker, StickerFormatType, StickerId, StickerItem, UserId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Messages from right before a mention that the agent gets to see.
 const EARLIER: u8 = 20;
 
 pub fn intents() -> GatewayIntents {
     GatewayIntents::GUILDS | GatewayIntents::GUILD_EMOJIS_AND_STICKERS | GatewayIntents::GUILD_MESSAGES | GatewayIntents::DIRECT_MESSAGES | GatewayIntents::MESSAGE_CONTENT
+}
+
+/// How long to wait each time before a message is sent again that did not get through, such as while there is no network.
+const AGAIN: [Duration; 5] = [Duration::from_secs(2), Duration::from_secs(10), Duration::from_secs(30), Duration::from_secs(120), Duration::from_secs(300)];
+
+/// Whether the same message can still get through. What Discord refused, it refuses again.
+fn may_pass(e: &serenity::Error) -> bool {
+    match e {
+        serenity::Error::Http(HttpError::UnsuccessfulRequest(r)) => r.status_code.is_server_error() || r.status_code.as_u16() == 429,
+        serenity::Error::Http(HttpError::Request(_)) => true,
+        _ => false,
+    }
+}
+
+/// Sends a message, also if that takes some tries.
+async fn send(http: &Http, at: ChannelId, message: CreateMessage) -> Result<(), String> {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    // By this number, Discord knows one that it took although no reply came back.
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let message = message.nonce(Nonce::String(format!("{since:x}-{:x}", LAST.fetch_add(1, Ordering::Relaxed)))).enforce_nonce(true);
+    let mut waits = AGAIN.iter();
+    loop {
+        let Err(e) = at.send_message(http, message.clone()).await else { return Ok(()) };
+        match waits.next().filter(|_| may_pass(&e)) {
+            Some(wait) => {
+                eprintln!("Could not post in {at}, so it is tried again: {e}");
+                tokio::time::sleep(*wait).await;
+            }
+            None => return Err(e.to_string()),
+        }
+    }
 }
 
 /// Posts through the API of Discord. Nothing that the bot posts pings anyone, but for a question to the owner.
@@ -37,7 +69,7 @@ impl Channel for Posts {
         Box::pin(async move {
             for part in messages(text) {
                 let message = CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new());
-                ChannelId::new(thread).send_message(&self.0, message).await.map_err(|e| e.to_string())?;
+                send(&self.0, ChannelId::new(thread), message).await?;
             }
             Ok(())
         })
@@ -133,11 +165,13 @@ struct Found {
     what: String,
     picture: Option<String>,
     text: Option<String>,
+    /// What it says, if nothing has to be loaded for that.
+    says: Option<String>,
 }
 
 impl Found {
     fn new((what, picture): (String, Option<String>)) -> Found {
-        Found { what, picture, text: None }
+        Found { what, picture, text: None, says: None }
     }
 }
 
@@ -145,6 +179,10 @@ impl Found {
 fn media_of(m: &Message) -> Vec<Found> {
     // A message that was passed on has its media in the original.
     let passed_on = m.message_snapshots.iter();
+    // Its text is by whoever wrote it, and not by the one who passed it on.
+    let texts = passed_on.clone().filter(|s| !s.content.trim().is_empty()).map(|s| Found {
+        what: "message that was passed on".into(), picture: None, text: None, says: Some(s.content.clone()),
+    });
     let files = m.attachments.iter().chain(passed_on.clone().flat_map(|s| &s.attachments)).map(of_file);
     let stickers = m.sticker_items.iter().map(|s| Found::new((format!("sticker \"{}\"", line(&s.name, 40)), picture_of(s))));
     // Such as a GIF that was picked from Discord's list, which is a link.
@@ -152,7 +190,7 @@ fn media_of(m: &Message) -> Vec<Found> {
         let still = e.thumbnail.as_ref().and_then(|t| t.proxy_url.clone()).or(e.image.as_ref().and_then(|i| i.proxy_url.clone()))?;
         Some(Found::new((format!("preview of the link {}", line(e.url.as_deref().unwrap_or("in the message"), 200)), Some(still))))
     });
-    files.chain(stickers).chain(links).take(EACH).collect()
+    texts.chain(files).chain(stickers).chain(links).take(EACH).collect()
 }
 
 /// Discord has GIF stickers on its other server alone, which the library does not know.
@@ -181,7 +219,7 @@ fn of_file(a: &Attachment) -> Found {
     // Discord calls some kinds of text by other names, or by none.
     let ends = |all: &[&str]| all.iter().any(|e| a.filename.to_ascii_lowercase().ends_with(e));
     let is_text = kind == "text" || ends(&[".md", ".json", ".jsonl", ".log", ".csv", ".toml", ".yaml", ".yml", ".xml", ".rs", ".py", ".js", ".ts", ".sh", ".ps1", ".sql", ".ini"]);
-    Found { what, picture, text: is_text.then(|| a.url.clone()) }
+    Found { what, picture, text: is_text.then(|| a.url.clone()), says: None }
 }
 
 fn emojis<'a>(all: impl Iterator<Item = &'a serenity::all::Emoji>) -> Vec<Emoji> {
@@ -301,8 +339,10 @@ impl Bot {
         let is_newest = self.newest.lock().unwrap_or_else(PoisonError::into_inner).get(&at.get()) == Some(&m.id.get());
         for (n, part) in messages(text).into_iter().enumerate() {
             let new = CreateMessage::new().content(part).allowed_mentions(CreateAllowedMentions::new());
-            let new = if n == 0 && !is_newest { new.reference_message((at, m.id)) } else { new };
-            if let Err(e) = at.send_message(&ctx.http, new).await {
+            // It can have been deleted meanwhile.
+            let to = MessageReference::new(MessageReferenceKind::Default, at).message_id(m.id).fail_if_not_exists(false);
+            let new = if n == 0 && !is_newest { new.reference_message(to) } else { new };
+            if let Err(e) = send(&ctx.http, at, new).await {
                 eprintln!("Could not post in {at}: {e}");
             }
         }
@@ -318,7 +358,7 @@ impl Bot {
                 Some(url) => self.loader.picture(&url).await,
                 None => Err("it is no picture".into()),
             };
-            let mut text = None;
+            let mut text = f.says;
             if let Some(url) = f.text {
                 match self.loader.text(&url).await {
                     Ok(t) => text = Some(t),
@@ -752,6 +792,49 @@ mod tests {
         assert!(all[3].0 == "sticker \"wave\"" && all[3].1.as_ref().unwrap().contains("/9.png"), "{all:?}");
         let all = media_of(&message(json!({"sticker_items": [{"id": "9", "name": "wave", "format_type": 4}]})));
         assert_eq!(all[0].picture.as_deref(), Some("https://media.discordapp.net/stickers/9.gif"));
+    }
+
+    #[test]
+    fn the_text_of_a_message_that_was_passed_on_is_kept_apart() {
+        let of = json!({"message": {"content": "Meet at 8", "timestamp": "2026-01-01T00:00:00Z", "edited_timestamp": null, "mentions": [], "attachments": [], "embeds": [], "type": 0, "flags": 0}});
+        let all = media_of(&message(json!({"message_snapshots": [of]})));
+        assert!(all.len() == 1 && all[0].what.contains("passed on") && all[0].says.as_deref() == Some("Meet at 8"));
+    }
+
+    /// Answers with these states, one for each request, and gives the requests back.
+    fn discord(states: &'static [u16]) -> (Http, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http = serenity::all::HttpBuilder::new("t").proxy(format!("http://{}", server.local_addr().unwrap())).ratelimiter_disabled(true).build();
+        let answers = std::thread::spawn(move || {
+            let answer = |state: &u16| {
+                let (mut to, _) = server.accept().unwrap();
+                let (mut got, mut part) = (String::new(), [0; 4096]);
+                while !got.contains("\r\n\r\n") || !got.trim_end().ends_with('}') {
+                    let n = to.read(&mut part).unwrap();
+                    assert!(n > 0, "{got}");
+                    got += &String::from_utf8_lossy(&part[..n]);
+                }
+                let body = if *state == 200 { serde_json::to_string(&message(json!({}))).unwrap() } else { json!({"code": 0, "message": "no"}).to_string() };
+                write!(to, "HTTP/1.1 {state} X\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+                got.split_once("\r\n\r\n").unwrap().1.to_string()
+            };
+            states.iter().map(answer).collect()
+        });
+        (http, answers)
+    }
+
+    #[tokio::test]
+    async fn a_message_that_does_not_get_through_is_sent_again() {
+        let (http, answers) = discord(&[503, 200]);
+        assert_eq!(Posts(Arc::new(http)).post(4, "hello").await, Ok(()));
+        // As the same message, so that nobody reads it twice.
+        let sent = answers.join().unwrap();
+        assert!(sent[0].contains("hello") && sent[0].contains("\"enforce_nonce\":true") && sent[0] == sent[1], "{sent:?}");
+        // Not one that Discord does not want.
+        let (http, answers) = discord(&[403]);
+        assert!(Posts(Arc::new(http)).post(4, "hello").await.is_err());
+        answers.join().unwrap();
     }
 
     #[test]

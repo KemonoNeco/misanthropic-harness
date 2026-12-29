@@ -289,7 +289,11 @@ impl Stage for Side {
         lock(&self.scene).acted()
     }
 
-    fn ends(&self, mut answer: String) -> String {
+    fn ends(&self, answer: String) -> String {
+        // It came before the answer, which can hold it already.
+        let mut all: Vec<String> = self.progress.left().into_iter().filter(|t| !answer.contains(t)).collect();
+        all.push(answer);
+        let mut answer = all.join("\n\n");
         for told in self.progress.told() {
             answer += &format!("\n-# {}", line(&told, 400));
         }
