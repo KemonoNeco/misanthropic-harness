@@ -12,7 +12,7 @@ use crate::agent::shorten;
 use crate::effects;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
-use crate::model::{Message, ToolCall};
+use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
@@ -171,6 +171,8 @@ pub struct Shared {
     outputs: Folder,
     /// The session's id.
     session: String,
+    /// What the connections to models know it by. A session that goes over another has the id of that one, but asks for itself.
+    asks_as: Option<Arc<str>>,
     book: Mutex<Book>,
 }
 
@@ -268,7 +270,16 @@ struct Deed {
 
 impl Shared {
     pub(crate) fn of(session: String, outputs: Folder) -> Shared {
-        Shared { session, outputs, ..Shared::default() }
+        Shared { asks_as: Some(session.as_str().into()), session, outputs, ..Shared::default() }
+    }
+
+    pub(crate) fn asking_as(self, id: String) -> Shared {
+        Shared { asks_as: Some(id.into()), ..self }
+    }
+
+    /// How requests to a model are sent.
+    pub(crate) fn asker(&self, urgent: bool) -> Asker {
+        Asker { session: self.asks_as.clone(), urgent }
     }
 
     /// The id of the session.

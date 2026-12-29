@@ -3,14 +3,17 @@
 #[cfg(feature = "claude")]
 pub mod claude;
 pub mod http;
+pub mod ollama;
 
 use crate::tools::{Image, Spec};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
+use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// One tool call by the model. `input` is an object, or a string holding what was sent if that was not valid JSON.
@@ -185,6 +188,47 @@ pub trait Model: Send + Sync {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
+}
+
+tokio::task_local! {
+    static ASKER: Asker;
+}
+
+/// Who asks a model, for the few connections that have to know. The model itself gets none of it.
+#[derive(Clone, Debug, Default)]
+pub struct Asker {
+    /// The same for all requests of a session, also after a restart, and different for each session.
+    pub session: Option<Arc<str>>,
+    /// Someone waits for the reply, so it goes before work that can wait.
+    pub urgent: bool,
+}
+
+impl Asker {
+    /// Does this work as this one. What it starts as tasks of their own does not count.
+    pub async fn asks<T>(self, work: impl Future<Output = T>) -> T {
+        ASKER.scope(self, work).await
+    }
+
+    pub fn now() -> Option<Asker> {
+        ASKER.try_with(Clone::clone).ok()
+    }
+}
+
+/// What a service gets as the ID of a session. The session can't be found by it, and it does not tell when it began.
+fn session_id(session: &str) -> String {
+    format!("ses_{:016x}", crate::guard::stamp(session.as_bytes()))
+}
+
+/// The id of a call, or a new one if the service gave none. Ids must differ within a conversation, not only within one reply, and
+/// a saved one can go on in another run of the program.
+fn or_made_up(id: String) -> String {
+    static RUN: OnceLock<u64> = OnceLock::new();
+    static NUMBER: AtomicU64 = AtomicU64::new(0);
+    if !id.is_empty() {
+        return id;
+    }
+    let run = RUN.get_or_init(|| RandomState::new().hash_one("run")) >> 32;
+    format!("call_misan_{run:08x}_{}", NUMBER.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The input of a call that arrived as text. No text means no arguments.

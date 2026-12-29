@@ -3,7 +3,7 @@
 use crate::agent::{Agent, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
 use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
-use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
@@ -17,7 +17,7 @@ use crate::steer::{Address, Steer};
 use crate::store::{json, new_id, project_name, Old, Saved, Saver, Store};
 use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, words, Output, Plan, Spec, Tool};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, OptionFuture};
 use misan_gate::XTool;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -195,6 +195,7 @@ struct Helper {
     record: Arc<Recorder>,
     retries: Retries,
     saver: Option<Saver>,
+    asker: Asker,
 }
 
 impl Helper {
@@ -224,13 +225,17 @@ impl Model for Helper {
             };
             let mut tries = Tries::default();
             let saver = self.saver.as_ref();
-            retry::ask(saver, model.as_ref(), r, &self.retries, &mut tries, &mut |t: &str| heard(t), &mut each).await
+            let mut heard = |t: &str| heard(t);
+            let ask = retry::ask(saver, model.as_ref(), r, &self.retries, &mut tries, &mut heard, &mut each);
+            self.asker.clone().asks(ask).await
         })
     }
 }
 
+const REVIEWER: &str = "reviewer";
+
 /// The program's own reviewer, which may ask a model too.
-struct Ready(Arc<dyn Reviewer>, Saver);
+struct Ready(Arc<dyn Reviewer>, Option<Saver>, Asker);
 
 impl Reviewer for Ready {
     fn model(&self) -> String {
@@ -238,10 +243,10 @@ impl Reviewer for Ready {
     }
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
-            match self.1.ready().await {
-                Ok(()) => self.0.review(case).await,
-                Err(e) => Some(Verdict::Failed(e.message)),
+            if let Some(Err(e)) = OptionFuture::from(self.1.as_ref().map(Saver::ready)).await {
+                return Some(Verdict::Failed(e.message));
             }
+            self.2.clone().asks(self.0.review(case)).await
         })
     }
 }
@@ -457,7 +462,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let shared = Arc::new(Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()));
+    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
+    let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     let mut settings = Arc::new(c.settings);
     let record = Arc::new(c.record);
     record.hides(&settings.env.hidden);
@@ -475,16 +481,18 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let for_others = saver.as_ref().map(|s| s.sub_agent(""));
     let helper = |name, own| {
         let (session, record, retries, saver) = (model.clone(), record.clone(), retries.clone(), for_others.clone());
-        Arc::new(Helper { name, own, session, record, retries, saver }) as Arc<dyn Model>
+        // A call waits for the reviewer, and mostly someone for the call.
+        let asker = shared.asker(name == REVIEWER);
+        Arc::new(Helper { name, own, session, record, retries, saver, asker }) as Arc<dyn Model>
     };
     let by_model = |review: Review| {
         let own = match review {
             Review::BySession => None,
             Review::By(m) => Some(m),
         };
-        Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>
+        Arc::new(ModelReviewer::new(helper(REVIEWER, own))) as Arc<dyn Reviewer>
     };
-    let ready = |r| if let Some(s) = &for_others { Arc::new(Ready(r, s.clone())) } else { r };
+    let ready = |r| Arc::new(Ready(r, for_others.clone(), shared.asker(true))) as Arc<dyn Reviewer>;
     let reviewer = c.reviewer.map(ready).or_else(|| c.review.map(by_model));
 
     let mut kept = BTreeMap::new();

@@ -3,7 +3,7 @@
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
-use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::model::{says_no_pictures, stopped, Asker, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::record::{self, ms, Entry, Recorder};
 use crate::origin::LETTER;
@@ -1352,7 +1352,9 @@ impl Agent {
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
             let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
-            let reply = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
+            let mut heard = |_: &str| {};
+            let ask = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut heard, &mut each);
+            let reply = self.asker().asks(ask).await;
             let summary = reply.ok().and_then(useful);
             if summary.is_some() || !by.fall_back {
                 return summary;
@@ -1372,6 +1374,11 @@ impl Agent {
         let mut talk = self.lighter(old, rejected, cuts);
         talk.push(Message::User(with_wish(compact::SUM_UP)));
         self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
+    }
+
+    /// Someone waits for the main agent once the user said something. Work that nobody sees has only what the program gave it.
+    fn asker(&self) -> Asker {
+        self.guard.shared().asker(self.name.is_none() && !self.words.is_empty())
     }
 
     /// A summary is not worth a long wait, since there is another way to go on.
@@ -1437,7 +1444,9 @@ impl Agent {
         let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
         let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
-        let result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
+        let mut heard = |t: &str| heard(t);
+        let ask = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut heard, &mut each);
+        let result = self.asker().asks(ask).await;
         self.tries = tries;
         self.replies += 1;
         if let (About::Talk, Ok(r)) = (about, &result) {
