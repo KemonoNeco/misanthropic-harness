@@ -185,6 +185,66 @@ async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared
     assert!(run.asked.len() == 1 && !shown.contains("knows what is in:"), "{shown}");
 }
 
+/// Criterion 2.10, the part of the handover. The stand-in connects to another computer, as Claude Code does.
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_leaves_when_only_local_models_may_be_used() {
+    use misan_harness::local::{LocalOnly, Reach};
+    use std::os::unix::fs::PermissionsExt;
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    service.set_nonblocking(true).unwrap();
+    let w = World::new(HOUR);
+    let program = w.copies.path().with_extension("claude");
+    let script = format!("#!/bin/bash\nexec 3<>/dev/tcp/127.0.0.1/{}\necho '{{\"result\": \"far\"}}'\n", service.local_addr().unwrap().port());
+    std::fs::write(&program, script).unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    let kept = tempfile::tempdir().unwrap();
+    let start = |reach: Option<Reach>, resume: Option<String>| {
+        let user = Arc::new(User::default());
+        // The conversation runs here, so that only the handover is tried.
+        struct Here(Scripted);
+        impl Model for Here {
+            fn name(&self) -> &str {
+                "here"
+            }
+            fn is_local(&self) -> bool {
+                true
+            }
+            fn reply<'a>(&'a self, r: Request<'a>, h: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+                assert!(r.tools.iter().any(|t| t.name == TOOL), "the tools stay the same");
+                self.0.reply(r, h)
+            }
+        }
+        let model = Here(Scripted(Mutex::new(vec![call(json!({"task": "write tests"})), says("ok")].into())));
+        let mut c = Config::new(Arc::new(model), Settings::new(&w.kit.project()).unwrap(), user.clone());
+        c.skills.clear();
+        c.hold_back.clear();
+        c.plugins.push(Arc::new(Handover::new(&program, w.copies.path())));
+        (c.store, c.resume, c.reach) = (Some(Store::open(kept.path()).unwrap()), resume, reach);
+        async { (session::start(c).await.unwrap(), user) }
+    };
+    // Nor does the list of the user help, since nothing here sees where Claude Code connects to.
+    let mut id = None;
+    for reach in [Reach::LocalOnly(LocalOnly::default()), Reach::LocalOnly(LocalOnly::new(["api.anthropic.com", "127.0.0.1"]).unwrap())] {
+        let (mut agent, user) = start(Some(reach), None).await;
+        agent.say("go", &mut |_| {}).await.unwrap();
+        id = Some(agent.address().session().to_string());
+        let told = format!("{:?}", agent.messages());
+        assert!(told.contains("Nothing was handed over") && user.0.lock().unwrap().is_empty(), "{told}");
+    }
+    // The saved session goes on, and nobody says it again.
+    let (mut agent, user) = start(None, id.clone()).await;
+    agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(user.0.lock().unwrap().is_empty() && w.copies().is_empty() && service.accept().is_err());
+    drop(agent);
+    // The user lifts it.
+    let (mut agent, user) = start(Some(Reach::Anywhere), id).await;
+    agent.say("go", &mut |_| {}).await.unwrap();
+    assert!(notice(&mut agent).await.contains("far") && user.0.lock().unwrap().len() == 1);
+    assert!(service.accept().is_ok(), "else this shows nothing");
+    std::fs::remove_file(&program).unwrap();
+}
+
 #[tokio::test]
 async fn it_works_in_a_copy_and_the_users_folder_stays_as_it_is() {
     let w = World::new(HOUR);

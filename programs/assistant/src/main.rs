@@ -743,6 +743,27 @@ mod tests {
     }
 
     #[test]
+    fn local_models_only_is_remembered_until_the_user_lifts_it() {
+        let (_, _, c) = given(&["--local-only", "on"], Choices::default()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        c.save(home.path()).unwrap();
+        let c = Choices::read(home.path()).unwrap();
+        assert_eq!(c.local_only().map(|l| l.also()), Some(vec![]));
+        // Nothing that is said about other things changes it.
+        let (_, _, c) = given(&["--model", "b", "--url", "https://x.example"], c).unwrap();
+        assert!(c.local_only().is_some());
+        let (_, _, c) = given(&["--local-only", "box:80"], c).unwrap();
+        assert_eq!(c.local_only().unwrap().also(), ["box:80"]);
+        // Lifted is not the same as never said, since saved conversations have it too.
+        let (_, _, c) = given(&["--local-only", "off"], c).unwrap();
+        assert!(c.local_only().is_none() && c.reach == Some(Reach::Anywhere));
+        assert!(given(&["--local-only", "http://box"], c).is_err());
+        // A file with a list that can't be read does not start, rather than start without it.
+        std::fs::write(home.path().join("choices.json"), r#"{"reach":{"local_only":["*"]}}"#).unwrap();
+        assert!(Choices::read(home.path()).is_err());
+    }
+
+    #[test]
     fn a_handover_is_off_until_the_user_turns_it_on() {
         assert_eq!(Choices::default().handover, None);
         let program = std::env::current_exe().unwrap();

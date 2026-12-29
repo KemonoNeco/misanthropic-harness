@@ -479,6 +479,40 @@ mod tests {
         assert_eq!((&chat["think"], &chat["options"]["num_ctx"]), (&"high".into(), &9_000.into()));
     }
 
+    /// Before there is a session, the switch already holds, also the one that a saved session has.
+    #[tokio::test]
+    async fn local_models_only_holds_for_what_is_asked_before_the_session() {
+        let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
+        me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+        let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+        l.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let (project, sessions) = (dir.path().join("p"), dir.path().join("s"));
+        std::fs::create_dir(&project).unwrap();
+        let args = |more: &[&str]| {
+            let usual = ["--model", "m", "--url", &url, "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap()];
+            read(&[&usual, more].concat())
+        };
+        let refused = |e: Failed| e.to_string().contains("only local models");
+        for api in ["ollama", "chat"] {
+            assert!(refused(run(args(&["--api", api, "--local-only", "on", "-p", "hi"]).unwrap()).await.unwrap_err()), "{api}");
+            // Nobody says it again.
+            assert!(refused(run(args(&["--api", api, "--continue", "-p", "hi"]).unwrap()).await.unwrap_err()), "{api}");
+        }
+        assert!(refused(run(args(&["--api", "ollama", "--local-only", "on", "--check"]).unwrap()).await.unwrap_err()));
+        assert!(l.accept().is_err(), "somebody was there");
+        // It reaches the size of the model at once when the user lifts it.
+        let lifted = args(&["--api", "ollama", "--continue", "--local-only", "off"]).unwrap();
+        assert_eq!(lifted.local_only().unwrap(), None);
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), lifted.find_size()).await;
+        assert!(l.accept().is_ok(), "else this shows nothing");
+        for wrong in ["", "yes please", "http://box", "*"] {
+            assert!(args(&["--local-only", wrong]).is_err(), "{wrong:?}");
+        }
+    }
+
     /// Says yes to everything.
     struct Agrees;
 

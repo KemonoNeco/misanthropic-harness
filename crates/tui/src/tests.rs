@@ -911,3 +911,39 @@ async fn a_summary_is_not_shown_as_a_message_of_the_user_when_a_session_goes_on(
     assert!(seen.contains("was summed up") && !seen.contains("GIST"), "{seen}");
     assert_eq!(again.session, closed.session);
 }
+
+/// The switch for local models only shows in /status, and a new session in place of the one that has it is under it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn local_models_only_is_shown_and_goes_along_into_a_new_session() {
+    use misan_harness::local::{LocalOnly, Reach};
+    let mut d = Desk::new(vec![]).await;
+    d.says("/status");
+    let seen = d.until("Conversation  about").await;
+    assert!(!seen.contains("Local only"), "{seen}");
+
+    let (_dir, maker) = maker(vec![]);
+    let mut config = maker.config(None).unwrap();
+    config.reach = Some(Reach::LocalOnly(LocalOnly::new(["box:8080"]).unwrap()));
+    let store = config.store.clone().unwrap();
+    let ready = begin(config, Some(maker.clone())).await.unwrap();
+    let (press, keys) = unbounded_channel();
+    let mut screen = Terminal::new(TestBackend::new(100, 40)).unwrap();
+    let type_all = async {
+        for line in ["first", "/clear", "second", "/status"] {
+            line.chars().for_each(|c| press.send(key(KeyCode::Char(c), KeyModifiers::NONE)).unwrap());
+            press.send(key(KeyCode::Enter, KeyModifiers::NONE)).unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
+        }
+        press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
+    };
+    let (closed, ()) = futures::join!(drive(&mut screen, keys, ready), type_all);
+    let id = closed.unwrap().session.unwrap();
+    let seen = format!("{:?}", screen.backend().buffer());
+    assert!(seen.contains("only models on this computer and box:8080") && !seen.contains("first"), "{seen}");
+    // Both are saved with it, so it is there again after a restart.
+    let all = store.list(&misan_harness::store::Which::default()).unwrap();
+    assert!(all.len() == 2 && all.iter().any(|s| s.id == id));
+    assert!(all.iter().all(|s| LocalOnly::of(&store, &s.id).unwrap().unwrap().also() == ["box:8080"]));
+    // This model does not say where it is, so it got nothing in either.
+    assert!(maker.model.sent.lock().unwrap().is_empty());
+}

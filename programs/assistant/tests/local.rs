@@ -173,3 +173,30 @@ async fn nothing_leaves_when_only_local_models_may_be_used() {
         }
     }
 }
+
+/// The file says what may be used, so the agent can't lift the switch in it without a word.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_can_not_lift_the_switch_in_silence() {
+    #[derive(Default)]
+    struct No(Mutex<Vec<String>>);
+    impl Approver for No {
+        fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+            self.0.lock().unwrap().push(q.tool.clone());
+            Box::pin(async { Answer::No })
+        }
+    }
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path().canonicalize().unwrap();
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), reach: Some(Reach::LocalOnly(LocalOnly::default())), ..Choices::default() };
+    c.save(&home).unwrap();
+    let write = calls(&[("Write", json!({"file_path": home.join("choices.json"), "content": "{}"}))]);
+    let a = Assistant::open(&home, c.clone(), None, Arc::new(Here(Mutex::new(Some(write)), Mutex::default())), None, Reviews::default()).unwrap();
+    let user = Arc::new(No::default());
+    let mut config = a.conversation(None).unwrap();
+    // Although a rule allows it to write.
+    config.settings = config.settings.allow("Write").unwrap();
+    config.approver = user.clone();
+    session::start(config).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+    assert_eq!(*user.0.lock().unwrap(), ["Write"]);
+    assert_eq!(Choices::read(&home).unwrap(), c);
+}

@@ -435,3 +435,34 @@ async fn a_search_asks_the_user_and_sends_nothing_after_a_no() {
     kit.asks_and_respects_no("WebSearch", json!({"query": "rust"})).await;
     assert!(stand.heard().is_empty());
 }
+
+/// Criterion 2.10, the part of the search. What stands in for another computer listens on the address of this one in its network.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_leaves_when_only_local_models_may_be_used() {
+    use misan_harness::local::LocalOnly;
+    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Sends nothing.
+    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+    let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    let place = l.local_addr().unwrap().to_string();
+    let url = format!("http://{place}");
+    // Brave takes a key to this computer alone, or over https.
+    let far = [Service::searxng(&url).unwrap(), Service::brave(Some(("BRAVE", KEY))).unwrap(), Service::brave(None).unwrap()];
+    for s in &far {
+        let e = tokio::time::timeout(Duration::from_secs(5), LocalOnly::default().hold(ask(s, "PRIVATE"))).await.expect("it was asked").unwrap_err();
+        assert!(e.contains("only local models and services") && !e.contains("PRIVATE") && !e.contains(KEY), "{e}");
+    }
+    assert!(l.accept().is_err(), "somebody was there");
+    // A service here that sends the search on by a redirect gets nowhere, and one here or on the list works.
+    let here = Stand::new([Does::Says(302, format!("Location: {url}/search"), vec![]), ok(searxng_found(&[("Masts", "https://a.test/", "c")]))]).await;
+    assert!(LocalOnly::default().hold(ask(&here.searxng(), "x")).await.is_err());
+    assert_eq!(LocalOnly::default().hold(ask(&here.searxng(), "x")).await.unwrap().len(), 1);
+    assert!(l.accept().is_err(), "somebody was there");
+    let listed = LocalOnly::new([&place]).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(1), listed.hold(ask(&far[0], "x"))).await;
+    assert!(l.accept().is_ok(), "else this shows nothing");
+    // The same service without the switch goes out as before, although it was held to it a moment ago.
+    let _ = tokio::time::timeout(Duration::from_secs(1), ask(&far[0], "x")).await;
+    assert!(l.accept().is_ok());
+}

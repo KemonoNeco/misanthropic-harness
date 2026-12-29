@@ -8,6 +8,7 @@ use misan_discord::front::{Discord, Rooms};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
 use misan_discord::switch::Switch;
+use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
@@ -62,6 +63,9 @@ misan-discord --owner ID --model NAME [options]
                     models has to follow it. All of them have to answer to the name in --model
   --choice NAME     a model for !model. Can be repeated
   --effort LEVEL    how much the model can be told to think with !effort, the least first. Can be repeated
+  --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],... is the
+                    same, with these other computers that you trust as much. It is saved with each conversation, and only
+                    off lifts it. What is said still goes over Discord
   --data DIR        where conversations are saved (default: .misan-discord in your home folder)
   -h, --help        this text";
 
@@ -100,6 +104,7 @@ struct Args {
     picked: Option<PathBuf>,
     choices: Vec<String>,
     efforts: Vec<String>,
+    reach: Option<Reach>,
     data: Option<PathBuf>,
     help: bool,
 }
@@ -158,6 +163,7 @@ impl Args {
                 "--picked" => a.picked = Some(value()?.into()),
                 "--effort" => a.efforts.push(value()?),
                 "--choice" => a.choices.push(value()?),
+                "--local-only" => a.reach = Some(value()?.parse()?),
                 "--data" => a.data = Some(value()?.into()),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -271,7 +277,11 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let secret_key = key.as_ref().map(|(_, k)| k.clone());
     // Not if another model can take its place at the same service, since the size would then be that of the first.
     if let (Some(name), None, false, None) = (&args.model, args.window, args.claude, &args.picked) {
-        args.sizes.find(&args.service(name, secret_key.as_deref())?).await;
+        let service = args.service(name, secret_key.as_deref())?;
+        match &args.reach {
+            Some(Reach::LocalOnly(l)) => l.hold(args.sizes.find(&service)).await,
+            _ => args.sizes.find(&service).await,
+        };
     }
     let model = args.model(secret_key.as_deref(), None)?;
     // All levels are made once here, so that none can fail later.
@@ -298,7 +308,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let servers_api = server_tools.map(|r| Arc::new(r) as Arc<dyn misan_plugin_discord_server::Api>);
     let keys = [Some(token), key].into_iter().flatten().collect();
     let url = (!args.claude).then(|| args.url.clone().unwrap_or_else(|| "http://127.0.0.1:11434/v1".into()));
-    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, ..Choices::default() };
+    let choices = Choices { model: args.model.clone(), url, window: args.window, sizes: args.sizes, off: args.off, passed: args.trust_reviews, quiet: args.quiet, reach: args.reach, ..Choices::default() };
     let channels_file = data.join("channels.json");
     let channels = match std::fs::read(&channels_file) {
         Ok(b) => serde_json::from_slice(&b)?,
@@ -372,6 +382,15 @@ mod tests {
         let a = read("--owner 1 --channel 2 --channel 3 --model m").unwrap();
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
         assert!(read("--help").unwrap().help);
+    }
+
+    #[test]
+    fn local_models_only_is_what_the_user_said_or_an_error() {
+        assert_eq!(read("--owner 1 --model m").unwrap().reach, None);
+        let on = read("--owner 1 --model m --local-only box:80").unwrap().reach;
+        assert!(matches!(on, Some(Reach::LocalOnly(l)) if l.also() == ["box:80"]));
+        assert_eq!(read("--owner 1 --model m --local-only off").unwrap().reach, Some(Reach::Anywhere));
+        assert!(read("--owner 1 --model m --local-only http://box").is_err());
     }
 
     #[test]
