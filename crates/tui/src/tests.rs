@@ -280,6 +280,43 @@ async fn esc_stops_the_turn_and_a_message_steers_it() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ctrl_c_at_a_question_stops_the_turn_and_declines_the_call() {
+    // Many times, since the window and the agent work at the same time.
+    for _ in 0..20 {
+        let call = || calls("", "Bash", json!({"command": "exit 0"}));
+        let mut d = Desk::new(vec![call(), call()]).await;
+        d.says("go");
+        d.until("Allow this?").await;
+        d.key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let seen = d.until("Ready").await;
+        assert!(seen.contains("Stopped.") && seen.contains("did not run"), "{seen}");
+        assert_eq!(d.model.sent.lock().unwrap().len(), 1, "no request begins after the stop");
+        d.says("again");
+        d.until("You declined it before").await;
+        let sent = d.model.sent.lock().unwrap();
+        let Some(Message::Results(r)) = sent[1].iter().find(|m| matches!(m, Message::Results(_))) else { panic!() };
+        assert!(r[0].error && r[0].text.contains("declined this Bash call"), "{}", r[0].text);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_at_a_question_to_pick_from_begins_no_other_request() {
+    let ask = json!({"questions": [{"question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]}]});
+    for i in 0..20 {
+        let mut d = Desk::new(vec![calls("", "AskUserQuestion", ask.clone())]).await;
+        d.says("go");
+        d.until("Which color?").await;
+        match i % 2 {
+            0 => d.key(KeyCode::Esc, KeyModifiers::NONE),
+            _ => d.key(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        }
+        let seen = d.until("Ready").await;
+        assert!(seen.contains("Stopped."), "{seen}");
+        assert_eq!(d.model.sent.lock().unwrap().len(), 1, "no request begins after the stop");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn esc_closes_a_question_that_nobody_has_to_answer_and_the_turn_goes_on() {
     fn ask(d: &mut Desk, may_skip: bool) -> tokio::sync::oneshot::Receiver<Option<Vec<String>>> {
         let options = vec![Pick { label: "No".into(), description: String::new(), preview: None }];
