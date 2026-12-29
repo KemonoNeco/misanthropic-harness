@@ -2,10 +2,12 @@
 mod common;
 use common::*;
 use misan_harness::agent::Ended;
+use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::ollama::Ollama;
 use misan_harness::model::*;
-use misan_harness::record::Recorder;
+use misan_harness::record::{Recorder, Summary};
+use misan_harness::review::ModelReviewer;
 use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -456,4 +458,42 @@ async fn requests_to_claude_are_kept_as_its_library_sends_them() {
     assert!(sent.json().to_string().contains("a-key-for-this-test") && !format!("{all:?}").contains("a-key-for-this-test"), "{all:?}");
     assert_eq!(all[0][1]["reply"]["text"], "a [hidden: a key that is not saved]");
     assert!(!format!("{all:?}").contains("a1b2a1b2"));
+}
+
+/// What the switch for local models only refuses never goes out. The user still finds it, as refused, once for each request.
+#[tokio::test]
+async fn what_the_switch_for_local_models_refuses_is_kept_and_counted_as_refused() {
+    // The first question is whether the service passes the model on.
+    let first = (404, Some("{}".into()));
+    let s = service(vec![first, (200, Some(does("Bash", json!({"command": "touch x"})))), (200, Some(said(&["ok"], true)))]).await;
+    let p = place();
+    let far = |name: &str| Http::new(Api::ChatCompletions, "http://192.0.2.1:9/v1", name).key("the-key-of-this-service");
+    let log = p.dir.path().join("log");
+    let on = || Some(Reach::LocalOnly(LocalOnly::default()));
+    // By the address, before the model is asked, and by what the model is called, in the connection itself.
+    let cloud = Http::new(Api::ChatCompletions, "http://127.0.0.1:9/v1", "big:cloud");
+    for (model, name) in [(far("far"), "far"), (cloud, "big:cloud")] {
+        let mut c = p.config(model, p.on(DAY));
+        (c.reach, c.record) = (on(), Recorder::to(&log).unwrap());
+        let mut a = session::start(c).await.unwrap();
+        a.say("a private text", &mut |_| {}).await.unwrap_err();
+        drop(a);
+        let all = kept(&p.folder());
+        let last = all.last().unwrap();
+        assert!(last.len() == 2 && last[0]["model"] == name && last[0]["refused"] == true && last[0]["body"].is_null(), "{last:?}");
+        assert!(last[1]["error"].as_str().unwrap().contains("Nothing was sent"), "{last:?}");
+    }
+    assert_eq!((count(&p.folder()), Summary::read(&log).unwrap().model_errors), (2, 2));
+    // A reviewer elsewhere that brings its own model, while the one here is asked as usual.
+    let p = place();
+    let mut c = p.config(Http::new(Api::ChatCompletions, &s.url, "here"), p.on(DAY));
+    c.reviewer = Some(Arc::new(ModelReviewer::new(Arc::new(far("judge")))));
+    (c.reach, c.record) = (on(), Recorder::to(&log).unwrap());
+    let mut a = session::start(c).await.unwrap();
+    a.say("a private text", &mut |_| {}).await.unwrap();
+    drop(a);
+    let all = kept(&p.folder());
+    let what: Vec<_> = all.iter().map(|f| (f[0]["model"].as_str().unwrap(), f[0].get("refused").is_some(), f[1].get("reply").is_some())).collect();
+    assert_eq!(what, [("here", false, true), ("judge", true, false), ("here", false, true)]);
+    assert_eq!(Summary::read(&log).unwrap().model_errors, 3);
 }

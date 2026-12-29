@@ -13,6 +13,7 @@
 //! WebFetch loads pages as before, since it asks no service: only the model that reads them has to be here.
 
 use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
+use crate::requests::Note;
 use crate::store::{Old, Store};
 use futures::future::BoxFuture;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
@@ -244,10 +245,10 @@ pub(crate) fn runs_itself(model: &str, about: &Value) -> Result<bool, ModelError
     }
 }
 
-/// Asks the model, unless a switch that this runs under says no.
+/// Asks the model, unless a switch that this runs under says no. Then the request is kept as refused, if requests are kept.
 pub(crate) fn ask<'a>(model: &'a dyn Model, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
     match LocalOnly::now().map(|l| l.may_ask(model)) {
-        Some(Err(why)) => Box::pin(async { Err(error(why)) }),
+        Some(Err(why)) => Box::pin(async move { Note::keeps(&model.behind(), async |_| Err(error(why))).await }),
         _ => model.reply(r, heard),
     }
 }

@@ -4,10 +4,11 @@
 //! These files hold whole conversations. So they lie outside the project, only the user can open them, no agent can read them,
 //! and each goes after a set time. Its name says when, so that the next start can still delete it if no program ran then.
 //! Keys are taken out as in the [`record`](crate::record), and in addresses and headers too. Each file has one line with the
-//! request, and one with the reply once that is over. If the program ends before that, there is no second line.
+//! request, and one with the reply once that is over. If the program ends before that, there is no second line. A request that the
+//! [switch for local models only](crate::local) held back is there too, with `refused` and without a body.
 
 use crate::env::{can_be_hidden, Hidden, Veil};
-use crate::model::{Asker, ModelError, Reply};
+use crate::model::{Asker, ErrorKind, ModelError, Reply};
 use crate::record::{halves, hide_in, ms, now, without_halves, Side};
 use crate::secrets::{can_be_part, without_keys};
 use reqwest::header::HeaderMap;
@@ -72,6 +73,8 @@ struct Sent {
     body: Vec<u8>,
     /// The keys of the service.
     of: Hidden,
+    /// The switch for local models only held it back, so it never went out.
+    refused: bool,
 }
 
 #[derive(Serialize)]
@@ -82,6 +85,8 @@ struct Line {
     url: Value,
     headers: Value,
     body: Box<RawValue>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    refused: bool,
 }
 
 impl std::fmt::Debug for Requests {
@@ -289,7 +294,7 @@ fn begin(file: &Path, s: Sent, keys: &[Hidden]) -> io::Result<()> {
     };
     let mut headers = Value::Object(s.headers);
     hide_in(&mut headers, &hide);
-    let line = Line { at: s.at, model: hide(s.model).into(), method: s.method, url: hide(s.url).into(), headers, body };
+    let line = Line { at: s.at, model: hide(s.model).into(), method: s.method, url: hide(s.url).into(), headers, body, refused: s.refused };
     let mut new = std::fs::OpenOptions::new();
     new.create_new(true).append(true);
     // Only for this user, whatever the folder allows.
@@ -442,7 +447,7 @@ impl Note {
         let file = o.to.name(at);
         lock(&o.way).file = Some((file.clone(), of.clone()));
         let (model, method, url) = (o.model.clone(), method.into(), address(url));
-        let sent = Box::new(Sent { at, model, method, url, headers: plain(headers), body: body.into(), of });
+        let sent = Box::new(Sent { at, model, method, url, headers: plain(headers), body: body.into(), of, refused: false });
         o.to.give(Job::Sent { file, sent });
     }
 
@@ -456,12 +461,32 @@ impl Note {
         let Some(o) = &self.0 else { return };
         match how {
             Ok(reply) => o.over("reply", || json!(reply), false),
-            Err(e) => o.over("error", || e.to_string().into(), true),
+            Err(e) => {
+                if e.kind == ErrorKind::NotAllowed {
+                    o.refused();
+                }
+                o.over("error", || e.to_string().into(), true);
+            }
         }
     }
 }
 
 impl Open {
+    /// Nothing went out, so there is only the model that was to be asked. The error says why. If the name of the service turned out
+    /// to lead elsewhere, the request is already here as it would have gone out.
+    fn refused(&self) {
+        let mut way = lock(&self.way);
+        if way.file.is_some() {
+            return;
+        }
+        let (at, of) = (now(), Hidden::default());
+        let file = self.to.name(at);
+        way.file = Some((file.clone(), of.clone()));
+        let (model, body) = (self.model.clone(), b"null".to_vec());
+        let sent = Sent { at, model, method: String::new(), url: String::new(), headers: Map::new(), body, of, refused: true };
+        self.to.give(Job::Sent { file, sent: Box::new(sent) });
+    }
+
     /// Counts once. What broke off keeps the part that was heard.
     fn over(&self, how: &str, what: impl FnOnce() -> Value, broke: bool) {
         let mut way = lock(&self.way);
