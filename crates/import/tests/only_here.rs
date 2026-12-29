@@ -58,10 +58,12 @@ fn reaches(lock: &str, from: &str) -> bool {
 
 #[test]
 fn only_the_import_uses_sqlite() {
-    // One is a workspace of its own.
-    let mut users: Vec<_> = ["Cargo.toml", "eval/growth/Cargo.toml"].iter().flat_map(|m| direct(&metadata(m))).collect();
+    // One is a workspace of its own. It and the programs are missing where the base is tested alone.
+    let all: Vec<_> = ["Cargo.toml", "eval/growth/Cargo.toml"].iter().filter(|m| at(m).is_file()).map(|m| metadata(m)).collect();
+    let is_here = |name: &&str| all.iter().flat_map(|m| m["packages"].as_array().unwrap()).any(|p| p["name"] == **name);
+    let mut users: Vec<_> = all.iter().flat_map(direct).collect();
     users.sort();
-    let mut allowed = [&STILL[..], &["misan-import"]].concat();
+    let mut allowed: Vec<_> = STILL.into_iter().chain(["misan-import"]).filter(is_here).collect();
     allowed.sort();
     assert_eq!(users, allowed, "if one is less, take it off the list here");
     let lock = std::fs::read_to_string(at("Cargo.lock")).unwrap();
