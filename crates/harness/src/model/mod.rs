@@ -204,8 +204,10 @@ pub struct Asker {
 }
 
 impl Asker {
-    /// Does this work as this one. What it starts as tasks of their own does not count.
-    pub async fn asks<T>(self, work: impl Future<Output = T>) -> T {
+    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent. What it starts as
+    /// tasks of their own does not count.
+    pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
+        self.urgent |= Asker::now().is_some_and(|a| a.urgent);
         ASKER.scope(self, work).await
     }
 

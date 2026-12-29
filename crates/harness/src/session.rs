@@ -232,8 +232,6 @@ impl Model for Helper {
     }
 }
 
-const REVIEWER: &str = "reviewer";
-
 /// The program's own reviewer, which may ask a model too.
 struct Ready(Arc<dyn Reviewer>, Option<Saver>, Asker);
 
@@ -481,8 +479,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let for_others = saver.as_ref().map(|s| s.sub_agent(""));
     let helper = |name, own| {
         let (session, record, retries, saver) = (model.clone(), record.clone(), retries.clone(), for_others.clone());
-        // A call waits for the reviewer, and mostly someone for the call.
-        let asker = shared.asker(name == REVIEWER);
+        // It is as urgent as the turn that needs it.
+        let asker = shared.asker(false);
         Arc::new(Helper { name, own, session, record, retries, saver, asker }) as Arc<dyn Model>
     };
     let by_model = |review: Review| {
@@ -490,9 +488,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             Review::BySession => None,
             Review::By(m) => Some(m),
         };
-        Arc::new(ModelReviewer::new(helper(REVIEWER, own))) as Arc<dyn Reviewer>
+        Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>
     };
-    let ready = |r| Arc::new(Ready(r, for_others.clone(), shared.asker(true))) as Arc<dyn Reviewer>;
+    let ready = |r| Arc::new(Ready(r, for_others.clone(), shared.asker(false))) as Arc<dyn Reviewer>;
     let reviewer = c.reviewer.map(ready).or_else(|| c.review.map(by_model));
 
     let mut kept = BTreeMap::new();

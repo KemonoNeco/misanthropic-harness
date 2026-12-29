@@ -127,13 +127,16 @@ impl Args {
         self.api.as_deref() == Some("ollama")
     }
 
-    fn ollama(&self, name: &str) -> Ollama {
+    fn ollama(&self, name: &str, effort: Option<&str>) -> Ollama {
         let mut model = Ollama::new(self.url.as_deref().unwrap_or("http://127.0.0.1:11434"), name).sizes(&self.sizes);
         if let Some(key) = &self.key {
             model = model.key(key);
         }
         if let Some(tokens) = self.window {
             model = model.context(tokens);
+        }
+        if let Some(level) = effort {
+            model = model.effort(level);
         }
         model
     }
@@ -159,11 +162,7 @@ impl Args {
             return claude(name, self.window, effort);
         }
         if self.is_ollama() {
-            let model = self.ollama(name);
-            return Ok(Arc::new(match effort {
-                Some(level) => model.effort(level),
-                None => model,
-            }));
+            return Ok(Arc::new(self.ollama(name, effort)));
         }
         let model = self.service(name)?;
         Ok(Arc::new(match effort {
@@ -177,7 +176,7 @@ impl Args {
             return claude_models().await;
         }
         if self.is_ollama() {
-            return Ok(self.ollama("").models().await?);
+            return Ok(self.ollama("", None).models().await?);
         }
         Ok(self.sizes.models(&self.service("")?).await?)
     }
@@ -186,7 +185,7 @@ impl Args {
     /// less than the user wants.
     async fn find_size(&self) -> Result<(), Failed> {
         if let Some(name) = self.model.as_ref().filter(|_| self.is_ollama()) {
-            self.ollama(name).find_size().await;
+            self.ollama(name, None).find_size().await;
             return Ok(());
         }
         if let (Some(name), None, false) = (&self.model, self.window, self.claude) {
@@ -313,7 +312,8 @@ fn shown(text: String, on: impl IsTerminal) -> String {
 async fn run(args: Args) -> Result<ExitCode, Failed> {
     if args.check {
         let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
-        println!("{}", shown(args.ollama(name).check().await?.to_string(), std::io::stdout()));
+        let found = args.ollama(name, args.effort.as_deref()).check().await?;
+        println!("{}", shown(found.to_string(), std::io::stdout()));
         return Ok(ExitCode::SUCCESS);
     }
     args.find_size().await?;
@@ -404,6 +404,40 @@ mod tests {
         assert!(read(&["--model", "m", "--check"]).is_err());
         let Err(e) = read(&["--api", "other"]).unwrap().model("m", None) else { panic!("there is no such interface") };
         assert!(e.to_string().contains("ollama"), "{e}");
+    }
+
+    /// Else the test says that all is well, and the first task fails with a model that can't think.
+    #[tokio::test]
+    async fn the_check_asks_with_the_effort_that_tasks_have() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let served = std::thread::spawn(move || {
+            use std::io::Read;
+            // It says no to everything, but only the second request is the chat.
+            let mut chat = String::new();
+            for says in ["200 OK\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
+                let (mut s, _) = l.accept().unwrap();
+                s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
+                let (mut got, mut part) = (vec![], [0; 4096]);
+                chat = loop {
+                    let n = s.read(&mut part).unwrap();
+                    got.extend_from_slice(&part[..n]);
+                    let text = String::from_utf8_lossy(&got).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let long = head.to_lowercase().lines().find_map(|l| l.strip_prefix("content-length: ")?.parse().ok());
+                    if body.len() >= long.unwrap_or(0) {
+                        break body.to_string();
+                    }
+                };
+                s.write_all(format!("HTTP/1.1 {says}").as_bytes()).unwrap();
+            }
+            chat
+        });
+        let args = read(&["--model", "m", "--api", "ollama", "--url", &url, "--effort", "high", "--window", "9000", "--check"]).unwrap();
+        let e = run(args).await.unwrap_err().to_string();
+        assert!(e.contains("does not support that"), "{e}");
+        let chat: serde_json::Value = serde_json::from_str(&served.join().unwrap()).unwrap();
+        assert_eq!((&chat["think"], &chat["options"]["num_ctx"]), (&"high".into(), &9_000.into()));
     }
 
     /// Says yes to everything.
