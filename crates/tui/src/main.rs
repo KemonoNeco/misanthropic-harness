@@ -8,7 +8,7 @@ use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
-use misan_harness::settings::{display, Settings};
+use misan_harness::settings::{as_rule, display, Settings};
 use misan_harness::store::{Store, Which};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -165,6 +165,9 @@ impl Args {
         if let (Some(var), Some(key)) = (&self.key_env, &self.key) {
             settings.hide_key(var, key);
         }
+        if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
+            settings = closed(settings, &home.join(".misan").join("engine"))?;
+        }
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let model = self.model(name, self.effort.as_deref())?;
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
@@ -182,6 +185,30 @@ impl Args {
         }
         Ok(config)
     }
+}
+
+/// Keeps the agent away from the settings of the model server, which `misan-engine` has in this folder, and from the program and
+/// the model that they name. The rules hold whatever the user allows.
+fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
+    let text = std::fs::read_to_string(folder.join("server.json")).unwrap_or_default();
+    let own: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let named = ["program", "model"].into_iter().filter_map(|n| own[n].as_str()).map(PathBuf::from).filter(|p| p.is_absolute());
+    settings.guard(folder);
+    let mut rules = vec![format!("{}/**", as_rule(folder))];
+    for path in named {
+        settings.guard(&path);
+        rules.push(as_rule(&path));
+    }
+    for rule in rules {
+        settings = settings.deny(&format!("Edit({rule})"))?;
+    }
+    // Also with the folder where it lies. By itself it only shows its help.
+    for command in ["misan-engine *", "misan-engine.exe *", "*/misan-engine *", "*/misan-engine.exe *"] {
+        for tool in ["Bash", "PowerShell"] {
+            settings = settings.deny(&format!("{tool}({command})"))?;
+        }
+    }
+    Ok(settings)
 }
 
 /// A record in this folder, which the agent can't change without a question.
@@ -332,6 +359,36 @@ mod tests {
         a.take_key().unwrap();
         assert_eq!(a.key.as_deref(), Some("some words"));
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
+    }
+
+    #[test]
+    fn the_model_server_is_closed_to_the_agent() {
+        use misan_harness::settings::{Decision, Paths, Subject};
+        let dir = tempfile::tempdir().unwrap();
+        let (project, home) = (dir.path().join("project"), dir.path().join("engine"));
+        for d in [&project, &home] {
+            std::fs::create_dir(d).unwrap();
+        }
+        let at = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "x").unwrap();
+            path
+        };
+        let own = serde_json::json!({"program": at("server"), "model": at("m.gguf")});
+        std::fs::write(home.join("server.json"), format!("\u{feff}{own}")).unwrap();
+        // Also where the user allowed everything.
+        let settings = Settings::new(&project).unwrap().allow("Edit").unwrap().allow("Bash").unwrap();
+        let settings = closed(settings, &home).unwrap();
+        let edit = |path: &Path| settings.decide("Edit", &Subject::Paths(&Paths::of(&project, [path.to_str().unwrap()]).unwrap()), &[]);
+        for path in [home.join("server.json"), home.join("results/tune-1.json"), dir.path().join("server"), dir.path().join("m.gguf")] {
+            assert_eq!(edit(&path), Decision::Deny, "{}", path.display());
+        }
+        assert_eq!(edit(&at("other")), Decision::Allow);
+        let run = |command: &str| settings.decide("Bash", &Subject::Command(command), &[]);
+        for command in ["misan-engine undo", "/opt/misan-engine apply plan", "cd x && misan-engine.exe undo"] {
+            assert_eq!(run(command), Decision::Deny, "{command}");
+        }
+        assert_eq!(run("grep misan-engine README.md"), Decision::Allow);
     }
 
     #[test]

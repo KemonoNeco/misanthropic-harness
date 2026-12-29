@@ -1,0 +1,227 @@
+//! Puts it all together: what `misan-engine` does.
+
+use crate::bench::{changed, differences, requests_hash, Finding, Identity, LONGEST, NAME};
+use crate::computer::Computer;
+use crate::gguf::{self, Model};
+use crate::home::{self, Change, Home, Settings, Step};
+use crate::plan::{plan, tries, Now, Plan, State, Tries};
+use crate::servers::{need_mb, Facts, Options, Server};
+use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Outcome, Recheck, Report};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// What tuning found, with everything that it depends on.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Tuned {
+    pub at: jiff::Timestamp,
+    /// With the settings from which it started.
+    pub identity: Identity,
+    pub report: Report,
+}
+
+/// The settings of the user, and all that is known about the server, the model and the computer.
+pub struct Bench {
+    pub home: Home,
+    pub server: Box<dyn Server>,
+    pub settings: Settings,
+    pub facts: Facts,
+    pub now: Now,
+}
+
+impl Bench {
+    /// Reads the settings and looks at the computer. The program is only asked for its version and its options.
+    pub async fn open(home: Home, servers: Vec<Box<dyn Server>>) -> Result<Bench, String> {
+        let settings = home.settings()?;
+        let own = &settings.own;
+        let names = servers.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
+        let server = servers.into_iter().find(|s| s.name() == own.server);
+        let server = server.ok_or_else(|| format!("There is no server {}, only: {names}.", own.server))?;
+        let program = server.ask(&own.program, &own.model).await?;
+        let weights = server.weights(&own.model)?;
+        let model = match gguf::read(&weights) {
+            Ok(m) => m,
+            // Some servers have a format of their own.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && weights.extension().is_none_or(|x| x != "gguf") => {
+                let name = weights.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Model { name, bytes: weights.metadata().map_or(0, |m| m.len()), ..Model::default() }
+            }
+            Err(e) => return Err(format!("The model {} can't be read: {e}.", misan_harness::settings::display(&weights))),
+        };
+        let facts = Facts { computer: Computer::look().await, model, program };
+        let now = home.now(&settings, &facts.program)?;
+        Ok(Bench { home, server, settings, facts, now })
+    }
+
+    pub fn plan(&self) -> Plan {
+        plan(self.server.as_ref(), &self.facts, &self.now)
+    }
+
+    pub fn tries(&self, also: &[String]) -> Result<Tries, String> {
+        for name in also {
+            if !self.server.optimizations().iter().any(|o| self.facts.program.same(name, o.option)) {
+                return Err(format!("{name} is no setting that tuning knows."));
+            }
+        }
+        Ok(tries(self.server.as_ref(), &self.facts, &self.now, also))
+    }
+
+    fn need(&self, options: &Options) -> Option<u64> {
+        need_mb(self.server.as_ref(), &self.facts, options)
+    }
+
+    /// What a result with these settings depends on. The context is only known once the server ran with them.
+    pub async fn identity(&self, options: &Options, context: Option<u64>) -> Result<Identity, String> {
+        let own = self.settings.own.clone();
+        let weights = gguf::parts(&self.server.weights(&own.model)?);
+        let folder = self.home.folder.clone();
+        // Reading a large file takes a while.
+        let hashes = tokio::task::spawn_blocking(move || Ok::<_, String>((home::program(&own.program)?, Home::new(folder).model(&weights)?)));
+        let (program, model) = hashes.await.map_err(|e| e.to_string())??;
+        let set = self.facts.program.set(self.server.context(), options).and_then(|(_, v)| v.parse().ok()).filter(|n| *n > 0);
+        Ok(Identity {
+            server: self.server.name().into(),
+            build: self.facts.program.build.clone(),
+            program,
+            model,
+            computer: self.facts.computer.clone(),
+            options: options.clone(),
+            context: context.or(set),
+            requests: NAME.into(),
+            requests_sha256: requests_hash(self.server.as_ref()),
+        })
+    }
+
+    /// Measures these settings once, after a look whether the computer is free and has enough memory.
+    async fn once(&self, lab: &mut dyn Lab, options: &Options) -> Result<Measured, String> {
+        let look = lab.look().await;
+        if let Some(why) = look.busy {
+            return Err(format!("The computer is too busy to measure: {why}."));
+        }
+        match (self.need(options), look.free_mb) {
+            (_, None) => return Err("How much memory is free could not be found out, so nothing was started.".into()),
+            (Some(need), Some(free)) if free < need => return Err(format!("The server needs about {need} MB of memory, and only {free} MB are free. Nothing was started.")),
+            _ => {}
+        }
+        lab.measure(options, LONGEST).await.map_err(|b| match b {
+            Broke::NoMemory(why) => format!("The server ran out of memory. {why}"),
+            Broke::Failed(why) => why,
+            Broke::TooLong => "It took too long.".into(),
+            Broke::Stopped => "Stopped.".into(),
+        })
+    }
+
+    /// Measures the settings as they are, and keeps the result.
+    pub async fn bench(&self, lab: &mut dyn Lab) -> Result<(Finding, PathBuf), String> {
+        let options = &self.settings.own.options;
+        let measured = self.once(lab, options).await?;
+        let found = Finding::new(self.identity(options, measured.context).await?, measured);
+        let path = self.home.keep("bench", &found)?;
+        Ok((found, path))
+    }
+
+    /// Looks for faster settings, and keeps what it found. Changes no setting.
+    pub async fn tune(&self, lab: &mut dyn Lab, effort: Effort, also: &[String]) -> Result<Tuned, String> {
+        let options = &self.settings.own.options;
+        let all = self.tries(also)?;
+        // Before the first start, since the files could be replaced while it runs.
+        let mut identity = self.identity(options, None).await?;
+        let report = tune(lab, effort, options, &all, self.need(options)).await;
+        identity.context = report.before.as_ref().and_then(|b| b.context).or(identity.context);
+        let tuned = Tuned { at: jiff::Timestamp::now(), identity, report };
+        self.home.keep("tune", &tuned)?;
+        Ok(tuned)
+    }
+
+    /// The settings that a plan would set.
+    pub fn from_plan(&self) -> Result<Proposal, String> {
+        let plan = self.plan();
+        let is = |state| plan.lines.iter().filter(move |l| l.state == state);
+        let missing: Vec<_> = is(State::Yours).filter(|l| !self.facts.program.has(&l.option)).map(|l| l.option.as_str()).collect();
+        if !missing.is_empty() {
+            return Err(format!("You set {}, which this build of the server does not have. Take it out of server.json first.", missing.join(", ")));
+        }
+        let chosen: Options = is(State::Chosen).filter_map(|l| Some((l.option.clone(), l.value.clone()?))).collect();
+        let (tuned, planned) = chosen.into_iter().partition(|(n, v)| self.now.tuned.get(n) == Some(v));
+        Ok(Proposal { options: plan.options, planned, tuned, measured: None })
+    }
+
+    /// The settings that the last tune recommends, if all is still as it was then.
+    pub async fn from_tune(&self) -> Result<Proposal, String> {
+        let Some(t) = self.home.newest::<Tuned>("tune")? else { return Err("There is no tune yet. Start one with: misan-engine tune".into()) };
+        let (Outcome::Faster, Some(after)) = (&t.report.outcome, &t.report.after) else {
+            return Err("The last tune found nothing faster, so there is nothing to apply.".into());
+        };
+        let now = self.identity(&t.identity.options, t.identity.context).await?;
+        // Without the context, which is compared once the server ran.
+        let known = |i: &Identity| Identity { context: Some(0), ..i.clone() };
+        self.refuse(&known(&t.identity), &known(&now))?;
+        let settings = changed(&t.identity.options, &self.settings.own.options);
+        if !settings.is_empty() {
+            return Err(format!("Your settings changed since the tune, so its result does not hold any more: {}. Tune again.", settings.join("; ")));
+        }
+        let set = |all: &Options| -> Options { all.iter().chain(&t.report.changes).map(|(n, v)| (n.clone(), v.clone())).collect() };
+        let last = self.home.last(&self.settings)?;
+        let still = |(n, v): &(String, String)| self.settings.own.options.get(n) == Some(v) && !t.report.changes.contains_key(n);
+        let planned = last.map(|l| l.planned).unwrap_or_default().into_iter().filter(still).collect();
+        Ok(Proposal { options: set(&self.settings.own.options), planned, tuned: set(&self.now.tuned), measured: Some((t.identity, after.clone())) })
+    }
+
+    fn refuse(&self, then: &Identity, now: &Identity) -> Result<(), String> {
+        match differences(then, now)[..] {
+            [] => Ok(()),
+            ref all => Err(format!("This changed since the measurement, so nothing was applied. Tune again.\n{}", all.join("\n"))),
+        }
+    }
+
+    /// Starts the server with the new settings, and only saves them once it answered.
+    pub async fn apply(&self, lab: &mut dyn Lab, p: Proposal) -> Result<Measured, String> {
+        if p.options == self.settings.own.options {
+            return Err("These settings are there already.".into());
+        }
+        let now = self.once(lab, &p.options).await.map_err(|e| format!("The server did not work with the new settings, so nothing was changed. {e}"))?;
+        let identity = self.identity(&p.options, now.context).await?;
+        if let Some((then, _)) = &p.measured {
+            self.refuse(then, &identity)?;
+        }
+        // For later, a tune knows better how fast it is than a single start does.
+        let measured = p.measured.map_or(now.clone(), |(_, after)| after);
+        self.home.apply(&self.settings, &p.options, Change { planned: p.planned, tuned: p.tuned, identity, measured })?;
+        Ok(now)
+    }
+
+    /// The last settings that were applied, if they are still those that are set.
+    fn measured(&self) -> Result<Step, String> {
+        let last = self.home.last(&self.settings)?.ok_or("Nothing was applied yet, so there is no speed to compare with.")?;
+        let settings = changed(&last.identity.options, &self.settings.own.options);
+        if settings.is_empty() { Ok(last) } else { Err(format!("Your settings changed since they were measured: {}.", settings.join("; "))) }
+    }
+
+    /// What changed since the settings were measured or checked last, such as the driver. `None` if there is nothing to compare.
+    pub async fn updated(&self) -> Result<Option<Vec<String>>, String> {
+        let Ok(last) = self.measured() else { return Ok(None) };
+        let then = last.rechecked.unwrap_or(last.identity);
+        let now = self.identity(&self.settings.own.options, then.context).await?;
+        Ok(Some(differences(&then, &now)))
+    }
+
+    /// Measures whether the applied settings are still as fast. Only suggests a tune, and never starts one.
+    pub async fn recheck(&self, lab: &mut dyn Lab) -> Result<(Recheck, Option<Measured>), String> {
+        let last = self.measured()?;
+        let options = &self.settings.own.options;
+        let (verdict, measured) = recheck(lab, options, &last.measured, self.need(options)).await;
+        if let (Recheck::Keep, Some(m)) = (&verdict, &measured) {
+            self.home.rechecked(&self.settings, self.identity(options, m.context).await?)?;
+        }
+        Ok((verdict, measured))
+    }
+}
+
+/// Settings that could be applied, with who chose them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Proposal {
+    pub options: Options,
+    planned: Options,
+    tuned: Options,
+    /// What they were measured with, and how fast they were.
+    measured: Option<(Identity, Measured)>,
+}

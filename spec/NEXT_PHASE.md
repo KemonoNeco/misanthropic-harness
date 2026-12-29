@@ -75,7 +75,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
 | N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
 | N41 | Tuning own models | N33 | large | plugin `training` | on the branch `claude/local-training`, tried only with stand-ins |
-| N42 | Settings of the model server that are measured | | large | base for measuring, the rest a plugin `engine` | measuring, the first of four steps |
+| N42 | Settings of the model server that are measured | | large | base for measuring, the rest a plugin `engine` | built. What needs a real graphics card is left to measure |
 
 ## Base and plugins
 
@@ -954,7 +954,7 @@ read and not run.
 - The kernels stay in the model server. The harness chooses its settings, explains them, measures them and undoes them.
 - Nothing is applied without the user. Tuning only recommends.
 - It comes in steps, each useful by itself: measure (Q1, Q2, Q37), benchmark (Q3 to Q5, Q7, Q8, Q26 to Q29), plan, apply and undo (Q14 to Q22, Q24, Q25, Q32),
-  then tune, with Strata as a second server (the rest). **The first is built.**
+  then tune, with Strata as a second server (the rest). **All four are built.** The criteria marked M need your computer and are open.
 
 **Proposed:** llama.cpp on Windows with an NVIDIA card first. The numbers in Q8, Q17, Q27, Q29 and the 3 seconds in Q37. The disk cache of `llama-server` stays off, since it
 saves prompts with any keys in them.
@@ -999,7 +999,18 @@ saves prompts with any keys in them.
 | Q36 | Strata is added with one file, without a change to the planner or the tuner | T |
 | Q37 | The context size is read from a server that tells it. A size that you gave wins, and a server that does not answer holds up the start by at most 3 seconds | T |
 
-Q1 is shown with a stand-in server so far. That the figures match the log of a real `llama-server` is for the user to check.
+**What each T rests on.** The tests of [plugins/engine](../plugins/engine/tests) name their criteria, but for Q1, Q2 and Q37 (tests of the harness and the programs) and Q26
+and Q29 ([prefix.rs](../crates/harness/tests/prefix.rs)). They use a stand-in for the server and simulated computers. A build of `llama-server` for the processor was also measured,
+tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphics card, on Windows, or with Strata.
+
+**Limits of what is built**
+- Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
+  that is more than the 5%.
+- Q25: a program that the agent writes and you let run can still change files, as with everything else you allow. Any call that names the folder is refused.
+- Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
+  stays the same. A summary of the conversation starts a new one, too.
+
+**Open, with your computer:** Q1 against the log of your server, Q27, Q28, Q30, Q31, Q33 to Q35, and the M part of Q12 and Q23.
 
 ## Order of work
 

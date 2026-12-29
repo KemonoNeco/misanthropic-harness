@@ -1,0 +1,246 @@
+//! Starts the real server on this computer, measures it and ends it.
+
+use crate::bench;
+use crate::computer::{Computer, Now};
+use crate::servers::{also_reads, settings_of, Options, Server, Start};
+use crate::tune::{Broke, Lab, Look, Measured};
+use futures::future::BoxFuture;
+use misan_harness::env::Env;
+use misan_harness::settings::{display, native};
+use misan_harness::tools::shell::kill;
+use process_wrap::tokio::*;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::sync::watch;
+
+/// More use of a card or the processor than this means that something else works.
+pub const BUSY: u64 = 25;
+/// How much of what the server prints is kept, to say why it ended.
+const PRINTED: usize = 256 * 1024;
+/// How long the memory of a card may take to be free again after a server ended.
+const SETTLE: Duration = Duration::from_secs(10);
+/// What an end and the look at memory take beside the measuring.
+const ASIDE: Duration = Duration::from_secs(20);
+
+/// What to start.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Target {
+    pub program: PathBuf,
+    pub model: PathBuf,
+    pub port: u16,
+}
+
+/// Kills the server with everything that it started when this is dropped.
+struct Running(Box<dyn ChildWrapper>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        kill(self.0.as_mut());
+    }
+}
+
+/// The last that the server printed.
+#[derive(Clone, Default)]
+struct Printed(Arc<Mutex<VecDeque<u8>>>);
+
+impl Printed {
+    fn read(&self, from: Option<impl AsyncRead + Unpin + Send + 'static>) {
+        let to = self.0.clone();
+        tokio::spawn(async move {
+            let (Some(mut from), mut part) = (from, vec![0; 16 * 1024]) else { return };
+            while let Ok(n @ 1..) = from.read(&mut part).await {
+                let mut all = to.lock().unwrap_or_else(PoisonError::into_inner);
+                all.extend(&part[..n]);
+                let over = all.len().saturating_sub(PRINTED);
+                all.drain(..over);
+            }
+        });
+    }
+
+    fn text(&self) -> String {
+        let all: Vec<u8> = self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+        String::from_utf8_lossy(&all).into_owned()
+    }
+
+    fn last_lines(&self) -> String {
+        let text = self.text();
+        let lines: Vec<_> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        lines[lines.len().saturating_sub(8)..].join("\n")
+    }
+}
+
+/// The command that starts the server with these settings. `own` gives it a group of its own, which can be killed as a whole.
+pub fn command(server: &dyn Server, target: &Target, options: &Options, scratch: &Path) -> Result<CommandWrap, String> {
+    std::fs::create_dir_all(scratch).map_err(|e| format!("The folder {} can't be made: {e}.", display(scratch)))?;
+    let arguments = server.arguments(&Start { model: &target.model, port: target.port, options, scratch })?;
+    Ok(CommandWrap::with_new(native(&target.program), |c| {
+        c.args(arguments).stdin(Stdio::null());
+        // Its keys are none of the server's business, and variables would change its settings without a trace in the result.
+        for name in Env::default().left_out(&[]) {
+            c.env_remove(name);
+        }
+        for name in settings_of(server) {
+            c.env_remove(name);
+        }
+        // Not the folder where the user happens to be, which can hold libraries of a project.
+        if let Some(folder) = target.program.parent() {
+            c.current_dir(native(folder));
+        }
+    }))
+}
+
+/// Ends when the user wants to stop, and never if nobody can say so any more.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    if stop.wait_for(|s| *s).await.is_err() {
+        std::future::pending::<()>().await
+    }
+}
+
+type Tell<'a> = Box<dyn FnMut(&str) + Send + 'a>;
+
+pub struct RealLab<'a> {
+    pub server: &'a dyn Server,
+    pub target: Target,
+    pub computer: Computer,
+    /// For files that the server needs while it runs.
+    pub scratch: PathBuf,
+    /// Becomes true when the user wants to stop.
+    pub stop: watch::Receiver<bool>,
+    tell: Mutex<Tell<'a>>,
+    /// How much something else may work, in percent.
+    pub busy: u64,
+    began: Instant,
+}
+
+impl<'a> RealLab<'a> {
+    pub fn new(server: &'a dyn Server, target: Target, computer: Computer, scratch: PathBuf, stop: watch::Receiver<bool>) -> RealLab<'a> {
+        RealLab { server, target, computer, scratch, stop, tell: Mutex::new(Box::new(|_| {})), busy: BUSY, began: Instant::now() }
+    }
+
+    /// Who hears how it goes on.
+    pub fn telling(mut self, tell: impl FnMut(&str) + Send + 'a) -> RealLab<'a> {
+        self.tell = Mutex::new(Box::new(tell));
+        self
+    }
+
+    fn free(&self, now: &Now) -> Option<u64> {
+        let cards = self.computer.cards.as_ref().filter(|c| !c.is_empty());
+        // If the driver does not say what is free, all of it is taken to be. Then only the rest can stop a start.
+        let on_cards = now.card_free_mb.or_else(|| Some(cards?.iter().map(|c| c.memory_mb).sum())).unwrap_or(0);
+        Some(now.memory_free_mb? + on_cards)
+    }
+
+    async fn started(&self, options: &Options, printed: &Printed) -> Result<(Running, Option<String>), Broke> {
+        let key = self.server.key(&self.target.model, options).map_err(Broke::Failed)?;
+        let port = self.target.port;
+        if std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).is_ok() {
+            return Err(Broke::Failed(format!("Something answers at port {port} already. If that is your server, end it first.")));
+        }
+        let mut wrap = command(self.server, &self.target, options, &self.scratch).map_err(Broke::Failed)?;
+        wrap.command_mut().stdout(Stdio::piped()).stderr(Stdio::piped());
+        wrap.wrap(KillOnDrop);
+        #[cfg(windows)]
+        wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject);
+        #[cfg(unix)]
+        wrap.wrap(ProcessGroup::leader());
+        let mut child = wrap.spawn().map_err(|e| Broke::Failed(format!("{} can't be started: {e}.", display(&self.target.program))))?;
+        printed.read(child.stdout().take());
+        printed.read(child.stderr().take());
+        Ok((Running(child), key))
+    }
+
+    /// Why it ended or did not answer.
+    fn why(&self, printed: &Printed, what: &str) -> Broke {
+        let text = format!("{what} The last that it printed:\n{}", printed.last_lines());
+        if self.server.no_memory(&printed.text()) { Broke::NoMemory(text) } else { Broke::Failed(text) }
+    }
+
+    async fn run(&self, child: &mut Running, key: Option<&str>, printed: &Printed) -> Result<Measured, Broke> {
+        let ended = async |child: &mut Running| {
+            let status = child.0.inner_mut().wait().await;
+            // What it printed last can still be on its way.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.why(printed, &format!("The server ended with {}.", status.map_or("an error".into(), |s| s.to_string())))
+        };
+        let ready = async {
+            while !self.server.ready(self.target.port).await {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::select! {
+            why = ended(child) => return Err(why),
+            _ = ready => {}
+        }
+        if let Some(file) = self.server.read_too(&printed.text()) {
+            return Err(Broke::Failed(also_reads(&file)));
+        }
+        tokio::select! {
+            // A server that ran out of memory first breaks off the request, and then ends.
+            biased;
+            why = ended(child) => Err(why),
+            got = bench::run(self.server, self.target.port, key) => match got {
+                Ok(m) => Ok(m),
+                Err(why) => {
+                    let gone = tokio::time::timeout(Duration::from_secs(2), child.0.inner_mut().wait()).await.is_ok();
+                    Err(self.why(printed, &format!("{why}{}", if gone { " The server has ended." } else { "" })))
+                }
+            },
+        }
+    }
+
+    async fn measured(&mut self, options: &Options, most: Duration) -> Result<Measured, Broke> {
+        let printed = Printed::default();
+        let before = Now::look().await;
+        let (mut child, key) = self.started(options, &printed).await?;
+        let result = tokio::select! {
+            _ = stopped(self.stop.clone()) => Err(Broke::Stopped),
+            r = tokio::time::timeout(most.saturating_sub(ASIDE), self.run(&mut child, key.as_deref(), &printed)) => r.unwrap_or(Err(Broke::TooLong)),
+        };
+        let during = Now::look().await;
+        drop(child);
+        let _ = std::fs::remove_dir_all(&self.scratch);
+        let settles = Instant::now();
+        while settles.elapsed() < SETTLE {
+            let now = Now::look().await;
+            if now.card_free_mb.zip(before.card_free_mb).is_none_or(|(now, before)| now + 256 >= before) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let took = self.free(&before).zip(self.free(&during)).map(|(before, during)| before.saturating_sub(during));
+        // Without a word of the driver, only a part of it is known.
+        let whole = before.card_free_mb.is_some() || self.computer.cards.as_ref().is_some_and(Vec::is_empty);
+        result.map(|m| Measured { memory_mb: took.filter(|mb| whole && *mb > 0), ..m })
+    }
+}
+
+impl Lab for RealLab<'_> {
+    fn now(&self) -> Duration {
+        self.began.elapsed()
+    }
+
+    fn look(&mut self) -> BoxFuture<'_, Look> {
+        Box::pin(async move {
+            let now = Now::look().await;
+            let busy = |what: &str, percent: Option<u64>| percent.filter(|p| *p > self.busy).map(|p| format!("the {what} is at {p}%"));
+            Look { busy: busy("graphics card", now.card_percent).or(busy("processor", now.processor_percent)), free_mb: self.free(&now), card_free_mb: now.card_free_mb }
+        })
+    }
+
+    fn wait(&mut self, time: Duration) -> BoxFuture<'_, bool> {
+        let stop = self.stop.clone();
+        Box::pin(async move { tokio::time::timeout(time, stopped(stop)).await.is_err() })
+    }
+
+    fn measure<'b>(&'b mut self, options: &'b Options, most: Duration) -> BoxFuture<'b, Result<Measured, Broke>> {
+        Box::pin(self.measured(options, most))
+    }
+
+    fn tell(&mut self, text: &str) {
+        (self.tell.get_mut().unwrap_or_else(PoisonError::into_inner))(text)
+    }
+}

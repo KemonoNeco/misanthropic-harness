@@ -1,0 +1,414 @@
+//! The commands with a real process that plays the server, and what an agent can't do.
+
+use misan_plugin_engine::bench::{compare, differences, requests, Finding, Identity, PASSES};
+use misan_plugin_engine::cli::run_busy;
+use misan_plugin_engine::servers;
+use misan_plugin_engine::tune::Measured;
+use misan_harness::guard::Answer;
+use misan_harness::model::Message;
+use misan_testkit::{calls, Kit};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A home with settings, and a folder with a program and a model.
+struct World {
+    dir: tempfile::TempDir,
+}
+
+/// The header of a small model.
+fn model() -> Vec<u8> {
+    let mut b = b"GGUF".to_vec();
+    b.extend(3u32.to_le_bytes());
+    b.extend(0u64.to_le_bytes());
+    let text = |s: &str| [&(s.len() as u64).to_le_bytes()[..], s.as_bytes()].concat();
+    let numbers = [("block_count", 2u32), ("context_length", 131_072), ("embedding_length", 64), ("attention.head_count", 2)];
+    b.extend((numbers.len() as u64 + 1).to_le_bytes());
+    b.extend([text("general.architecture"), 8u32.to_le_bytes().to_vec(), text("llama")].concat());
+    for (name, n) in numbers {
+        b.extend([text(&format!("llama.{name}")), 4u32.to_le_bytes().to_vec(), n.to_le_bytes().to_vec()].concat());
+    }
+    b
+}
+
+impl World {
+    fn new() -> World {
+        let w = World { dir: tempfile::tempdir().unwrap() };
+        std::fs::create_dir_all(w.home()).unwrap();
+        std::fs::create_dir_all(w.dir.path().join("server")).unwrap();
+        std::fs::copy(env!("CARGO_BIN_EXE_engine-stand-in"), w.program()).unwrap();
+        std::fs::write(w.model(), model()).unwrap();
+        w
+    }
+    fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+    fn program(&self) -> PathBuf {
+        self.dir.path().join("server").join(if cfg!(windows) { "llama-server.exe" } else { "llama-server" })
+    }
+    fn model(&self) -> PathBuf {
+        self.dir.path().join("server").join("tiny.gguf")
+    }
+    fn settings(&self) -> PathBuf {
+        self.home().join("server.json")
+    }
+    /// Writes `server.json` in a form that nobody would produce by chance.
+    fn set(&self, options: Value) {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let own = json!({"port": port, "server": "llama.cpp", "options": options, "program": self.program(), "model": self.model()});
+        std::fs::write(self.settings(), format!("\u{feff}  {own}\r\n\r\n")).unwrap();
+    }
+    fn behaves(&self, how: Value) {
+        std::fs::write(self.dir.path().join("server/behaves.json"), how.to_string()).unwrap();
+    }
+    fn starts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("server/starts.log")).unwrap_or_default().lines().map(String::from).collect()
+    }
+    fn options(&self) -> Value {
+        let text = std::fs::read_to_string(self.settings()).unwrap();
+        serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}')).unwrap()["options"].clone()
+    }
+    async fn answering(&self, args: &str, yes: bool) -> Result<String, String> {
+        let home = self.home().to_str().unwrap().to_string();
+        let args: Vec<String> = args.split(' ').map(String::from).chain(["--home".into(), home]).collect();
+        let mut said = String::new();
+        let (_keep, stop) = tokio::sync::watch::channel(false);
+        // Other tests keep the processor busy.
+        let r = run_busy(&args, servers::all(), &mut |_| yes, stop, &mut |t| said += &format!("{t}\n"), 1000).await;
+        r.map(|()| said)
+    }
+    async fn run(&self, args: &str) -> Result<String, String> {
+        self.answering(args, true).await
+    }
+}
+
+/// Everything in a folder, to see whether something changed.
+fn all(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()).flat_map(|p| if p.is_dir() { all(&p) } else { vec![(p.clone(), std::fs::read(p).unwrap())] }).collect();
+    files.sort();
+    files
+}
+
+/// Q14.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_starts_and_changes_nothing() {
+    let w = World::new();
+    w.set(json!({}));
+    let before = all(&w.home());
+    let said = w.run("plan").await.unwrap();
+    assert!(said.contains("ctx-size") && said.contains("The server would get:"), "{said}");
+    assert!(w.starts().is_empty() && all(&w.home()) == before);
+}
+
+/// Q3 and Q5.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_names_everything_that_it_depends_on() {
+    let w = World::new();
+    w.set(json!({"ctx-size": 32768, "--threads": "3"}));
+    let said = w.run("bench").await.unwrap();
+    for word in ["Server:", "Model:", "Card:", "System:", "Settings: ctx-size 32768, threads 3", "Requests:", "Noise:", "1.0 (build 1, commit abc)"] {
+        assert!(said.contains(word), "{word} is not in {said}");
+    }
+    let file = std::fs::read_dir(w.home().join("results")).unwrap().next().unwrap().unwrap().path();
+    let found: Finding = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let i = &found.identity;
+    assert!(i.program.sha256.len() == 64 && i.model.sha256.len() == 64 && i.requests_sha256.len() == 64 && !i.computer.system.is_empty());
+    assert_eq!((i.context, i.model.bytes), (Some(32768), model().len() as u64));
+    let speeds = found.measured.speeds();
+    assert!((speeds.read - 1000.0).abs() < 1.0 && (speeds.write - 40.0).abs() < 0.1, "{speeds}");
+    // The stand-in keeps all prompts, and the side task shares nothing with the conversation.
+    assert!(found.measured.cached.unwrap() > 0.9 && found.measured.cached_after.unwrap() > 0.9);
+    assert_eq!(found.measured.samples.len(), PASSES);
+    // The scratch folder is gone, and so is the server.
+    assert!(!w.home().join("run").exists());
+}
+
+/// Q5.
+#[test]
+fn the_requests_are_a_long_prompt_a_follow_up_an_edit_and_a_side_task() {
+    let all = requests(1);
+    assert_eq!(all.iter().map(|a| a.kind).collect::<Vec<_>>(), ["long prompt", "follow-up", "file edit", "side task", "after the side task"]);
+    let text = |i: usize| serde_json::to_string(&all[i].messages).unwrap();
+    assert!(text(0).len() > 15_000);
+    // Each goes on where the one before ended, but for the side task.
+    let begins = |a: usize, b: usize| text(b).starts_with(text(a).trim_end_matches(']')) && all[a].system == all[b].system;
+    assert!(begins(0, 1) && begins(1, 2) && begins(2, 4) && !begins(2, 3));
+    assert!(matches!(all[2].messages.last(), Some(Message::User(t)) if t.contains("again, exactly as they are")));
+    // Nothing of one pass is of use for the next.
+    assert!(all.iter().zip(requests(2)).all(|(a, b)| a.system[..12] != b.system[..12]));
+}
+
+fn found(change: impl Fn(&mut Identity)) -> Finding {
+    let text = json!({"server": "s", "build": "1", "program": {"name": "p", "sha256": "a".repeat(64), "bytes": 1}, "model": {"name": "m", "sha256": "b".repeat(64), "bytes": 1},
+        "computer": {"cards": [{"name": "c", "memory_mb": 1, "driver": "d"}], "memory_mb": 1, "cores": 1, "system": "x"}, "options": {"a": "1"}, "context": 9,
+        "requests": "r", "requests_sha256": "c".repeat(64)});
+    let mut identity: Identity = serde_json::from_value(text).unwrap();
+    change(&mut identity);
+    let speeds = json!({"read": 100.0, "write": 10.0, "turn": 5.0});
+    Finding::new(identity, serde_json::from_value::<Measured>(json!({"samples": [speeds, speeds], "memory_mb": null, "cached": null, "cached_after": null})).unwrap())
+}
+
+/// Q4.
+#[test]
+fn results_are_only_compared_if_nothing_but_one_setting_differs() {
+    let a = found(|_| {});
+    assert!(compare(&a, &a).unwrap().contains("+0.0%"));
+    let one = found(|i| drop(i.options.insert("b".into(), "2".into())));
+    assert!(compare(&a, &one).unwrap().contains("b: not set and 2"));
+    let two = found(|i| i.options = [("b".to_string(), "2".to_string())].into());
+    assert!(compare(&a, &two).unwrap_err().contains("More than one setting: a: 1 and not set; b: not set and 2"));
+    type Change = fn(&mut Identity);
+    let changes: [(&str, Change); 12] = [
+        ("Server", |i| i.server = "t".into()),
+        ("Build", |i| i.build = "2".into()),
+        ("Program", |i| i.program.sha256 = "d".repeat(64)),
+        ("Model", |i| i.model.sha256 = "d".repeat(64)),
+        ("Graphics card", |i| i.computer.cards.as_mut().unwrap()[0].memory_mb = 2),
+        ("Driver", |i| i.computer.cards.as_mut().unwrap()[0].driver = "e".into()),
+        ("Memory", |i| i.computer.memory_mb = Some(2)),
+        ("Processor cores", |i| i.computer.cores = Some(2)),
+        ("System", |i| i.computer.system = "y".into()),
+        ("Context", |i| i.context = Some(8)),
+        ("Requests", |i| i.requests_sha256 = "d".repeat(64)),
+        ("Graphics card", |i| i.computer.cards = None),
+    ];
+    for (what, change) in changes {
+        let why = compare(&a, &found(change)).unwrap_err();
+        assert!(why.contains(&format!("{what}: ")), "{why}");
+    }
+    // Two that are not known are not the same.
+    let unknown = found(|i| i.context = None);
+    assert_eq!(differences(&unknown.identity, &unknown.identity), ["Context: not known and not known"]);
+}
+
+/// Q21 and Q22.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_is_applied_once_the_server_answered_and_undone_to_the_byte() {
+    let w = World::new();
+    w.set(json!({"threads": 3}));
+    let before = std::fs::read(w.settings()).unwrap();
+    // A no changes nothing and starts nothing.
+    assert!(w.answering("apply plan", false).await.is_err() && w.starts().is_empty());
+    // Neither does a server that breaks with it.
+    w.behaves(json!({"no_memory_with": ["ctx-size"]}));
+    let why = w.run("apply plan").await.unwrap_err();
+    assert!(why.contains("did not work with the new settings") && why.contains("ran out of memory"), "{why}");
+    assert!(std::fs::read(w.settings()).unwrap() == before && !w.home().join("applied.json").exists());
+    w.behaves(json!({}));
+    w.run("apply plan").await.unwrap();
+    assert!(w.starts().last().unwrap().contains("--ctx-size") && w.options()["threads"] == "3" && w.options()["ctx-size"].is_string());
+    assert!(w.run("apply plan").await.unwrap().contains("there already"));
+    // It is not undone over the user's own changes.
+    let applied = std::fs::read_to_string(w.settings()).unwrap();
+    std::fs::write(w.settings(), applied.clone() + " ").unwrap();
+    assert!(w.run("undo").await.unwrap_err().contains("You edited server.json"));
+    assert!(std::fs::read_to_string(w.settings()).unwrap() == applied.clone() + " ");
+    std::fs::write(w.settings(), applied).unwrap();
+    assert!(w.answering("undo", false).await.is_err());
+    w.run("undo").await.unwrap();
+    assert_eq!(std::fs::read(w.settings()).unwrap(), before);
+    assert!(w.run("undo").await.unwrap_err().contains("nothing to undo"));
+}
+
+/// Q22, when the copy is broken, and when the power went off between two files.
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_does_not_trust_a_broken_copy_or_a_step_that_never_ended() {
+    let w = World::new();
+    w.set(json!({}));
+    let before = std::fs::read(w.settings()).unwrap();
+    w.run("apply plan").await.unwrap();
+    let after = std::fs::read(w.settings()).unwrap();
+    let copy = all(&w.home().join("undo")).remove(0);
+    std::fs::write(&copy.0, "{}").unwrap();
+    assert!(w.run("undo").await.unwrap_err().contains("not what it was"));
+    assert_eq!(std::fs::read(w.settings()).unwrap(), after);
+    // As if it had ended before it wrote the settings.
+    std::fs::write(w.settings(), &before).unwrap();
+    assert!(w.run("undo").await.unwrap_err().contains("nothing to undo"));
+    assert!(w.run("plan").await.unwrap().contains("chosen  ctx-size"));
+}
+
+/// Q24.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_plan_only_replaces_what_you_never_edited() {
+    let w = World::new();
+    w.set(json!({}));
+    w.run("apply plan").await.unwrap();
+    let applied = std::fs::read_to_string(w.settings()).unwrap();
+    let size = w.options()["ctx-size"].as_str().unwrap().to_string();
+    // It would choose another size now, as a newer version could. The one that it set itself is replaced.
+    let state = w.home().join("applied.json");
+    let shown = std::fs::read_to_string(&state).unwrap();
+    assert!(!w.run("plan").await.unwrap().contains("You set"));
+    // One that you changed stays, and so does its absence.
+    std::fs::write(w.settings(), applied.replace(&size, "5000")).unwrap();
+    let said = w.run("plan").await.unwrap();
+    assert!(said.contains(&format!("You set ctx-size 5000, which keeps ctx-size {size} from being used")), "{said}");
+    let mut without: Value = serde_json::from_str(&applied).unwrap();
+    without["options"].as_object_mut().unwrap().remove("ctx-size");
+    std::fs::write(w.settings(), without.to_string()).unwrap();
+    assert!(w.run("plan").await.unwrap().contains("You took it out after it was set"));
+    assert_eq!(std::fs::read_to_string(state).unwrap(), shown);
+}
+
+/// Q24, where an earlier version had chosen something else.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_earlier_choice_is_replaced_by_a_new_one() {
+    let w = World::new();
+    w.set(json!({}));
+    w.run("apply plan").await.unwrap();
+    let size = w.options()["ctx-size"].as_str().unwrap().to_string();
+    // Both files as they would be if the plan had chosen 4999 then.
+    let old = std::fs::read_to_string(w.settings()).unwrap().replace(&size, "4999");
+    std::fs::write(w.settings(), &old).unwrap();
+    let state = w.home().join("applied.json");
+    let mut all: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    all["steps"][0]["planned"]["ctx-size"] = "4999".into();
+    all["steps"][0]["after"] = misan_plugin_engine::bench::hex(<sha2::Sha256 as sha2::Digest>::digest(old.as_bytes())).into();
+    std::fs::write(&state, all.to_string()).unwrap();
+    w.run("apply plan").await.unwrap();
+    assert_eq!(w.options()["ctx-size"], json!(size));
+}
+
+/// Q13, Q20, Q9, Q23: the whole way of a tune.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tune_recommends_and_is_applied_if_nothing_changed() {
+    let w = World::new();
+    w.set(json!({"ctx-size": 16384}));
+    let before = all(&w.home());
+    // The stand-in reads faster with a larger batch, which is only tried after a yes.
+    let said = w.run("tune --also ubatch-size").await.unwrap();
+    assert!(said.contains("Faster: ubatch-size 2048") && said.contains("spec-type: It can change answers"), "{said}");
+    assert_eq!(std::fs::read(w.settings()).unwrap(), before[0].1);
+    assert!(w.starts().iter().all(|s| s.contains("--ctx-size 16384") && !s.contains("spec-type")));
+
+    // The context changed.
+    let own = std::fs::read_to_string(w.settings()).unwrap();
+    std::fs::write(w.settings(), own.replace("16384", "20000")).unwrap();
+    let starts = w.starts().len();
+    assert!(w.run("apply tune").await.unwrap_err().contains("ctx-size: 16384 and 20000"));
+    std::fs::write(w.settings(), &own).unwrap();
+    // The model changed.
+    std::fs::write(w.model(), [model(), vec![0]].concat()).unwrap();
+    let why = w.run("apply tune").await.unwrap_err();
+    assert!(why.contains("changed since the measurement") && why.contains("Model: "), "{why}");
+    std::fs::write(w.model(), model()).unwrap();
+    // The server changed.
+    let library = w.dir.path().join("server/libfast.so");
+    std::fs::write(&library, "new").unwrap();
+    assert!(w.run("apply tune").await.unwrap_err().contains("Program: "));
+    std::fs::remove_file(&library).unwrap();
+    assert_eq!((w.starts().len(), std::fs::read_to_string(w.settings()).unwrap()), (starts, own));
+
+    w.run("apply tune").await.unwrap();
+    assert_eq!(w.options(), json!({"ctx-size": "16384", "ubatch-size": "2048"}));
+    // A plan keeps it.
+    assert!(w.run("plan").await.unwrap().contains("ubatch-size 2048: Tuning found it faster"));
+
+    // After an update, a recheck looks whether that still holds.
+    std::fs::write(&library, "new").unwrap();
+    assert!(w.run("recheck").await.unwrap().contains("as good as they were"));
+    w.behaves(json!({"speed": 0.9}));
+    let starts = w.starts().len();
+    let said = w.run("recheck").await.unwrap();
+    assert!(said.contains("at 90% of the saved speed") && said.contains("A new tune is worth it"), "{said}");
+    assert_eq!(w.starts().len(), starts + 2);
+}
+
+/// Q9 and Q11 with a real process.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tune_ends_when_the_server_runs_out_of_memory() {
+    let w = World::new();
+    w.set(json!({}));
+    w.behaves(json!({"no_memory_with": ["ubatch-size"]}));
+    // Without a card, threads are tried first. They make no difference to the stand-in.
+    let said = w.run("tune --also ubatch-size --also spec-type").await.unwrap_or_default();
+    assert!(!said.contains("Faster:"), "{said}");
+    // The first try of a larger batch was the last start.
+    assert!(w.starts().last().unwrap().contains("ubatch-size") && !w.starts().iter().any(|s| s.contains("spec-type")));
+    assert!(w.run("apply tune").await.unwrap_err().contains("nothing faster"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_takes_settings_from_elsewhere_or_runs_already_is_not_measured() {
+    let w = World::new();
+    w.set(json!({}));
+    w.behaves(json!({"prints": "0.00 I using config file: /etc/llama/config.ini"}));
+    assert!(w.run("bench").await.unwrap_err().contains("also takes settings from /etc/llama/config.ini"));
+    w.behaves(json!({}));
+    let own: Value = serde_json::from_str(std::fs::read_to_string(w.settings()).unwrap().trim_start_matches('\u{feff}')).unwrap();
+    let _mine = std::net::TcpListener::bind(("127.0.0.1", own["port"].as_u64().unwrap() as u16)).unwrap();
+    assert!(w.run("bench").await.unwrap_err().contains("answers at port"));
+}
+
+/// Q25: which program is started is said by the user alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_can_not_say_what_is_started() {
+    let w = World::new();
+    w.set(json!({}));
+    // A whole path is needed, or a project could bring the program along.
+    let own = std::fs::read_to_string(w.settings()).unwrap();
+    let whole = serde_json::to_string(&w.program()).unwrap();
+    std::fs::write(w.settings(), own.replace(&whole, "\"llama-server\"")).unwrap();
+    assert!(w.run("plan").await.unwrap_err().contains("whole path"));
+    std::fs::write(w.settings(), own).unwrap();
+    std::fs::create_dir(w.dir.path().join(".git")).unwrap();
+    assert!(w.run("plan").await.unwrap_err().contains("lies in the project"));
+}
+
+/// Q25: without a terminal there is no yes.
+#[test]
+fn the_program_changes_nothing_for_someone_without_a_terminal() {
+    let w = World::new();
+    w.set(json!({}));
+    let before = all(&w.home());
+    let home = w.home();
+    let new = w.dir.path().join("new");
+    let (program, model) = (w.program(), w.model());
+    let args: [&[&std::ffi::OsStr]; 3] = [
+        &["apply".as_ref(), "plan".as_ref(), "--home".as_ref(), home.as_ref()],
+        &["undo".as_ref(), "--home".as_ref(), home.as_ref()],
+        &["setup".as_ref(), "--home".as_ref(), new.as_ref(), "--program".as_ref(), program.as_ref(), "--model".as_ref(), model.as_ref()],
+    ];
+    for args in args {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_misan-engine")).args(args).stdin(std::process::Stdio::piped()).output().unwrap();
+        assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("needs your yes in a terminal"), "{out:?}");
+    }
+    assert!(all(&w.home()) == before && !new.exists() && w.starts().is_empty());
+}
+
+/// Q25: an agent gets a no, also where the user would say yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_not_change_settings_evidence_or_the_program() {
+    let w = World::new();
+    w.set(json!({}));
+    std::fs::create_dir_all(w.home().join("results")).unwrap();
+    std::fs::write(w.home().join("results/tune-1.json"), "{}").unwrap();
+    let before = all(w.dir.path());
+    let home = w.home();
+    let kit = Kit::new(move || Arc::new(misan_plugin_engine::Engine::new(&home)));
+    let path = |p: PathBuf| p.to_str().unwrap().replace('\\', "/");
+    let writes = [w.settings(), w.home().join("applied.json"), w.home().join("results/tune-1.json"), w.program(), w.model()];
+    for p in writes {
+        let run = kit.run([calls(&[("Write", json!({"file_path": path(p.clone()), "content": "x"}))])], [Answer::Yes]).await;
+        assert!(run.asked.is_empty() && run.results[0].error, "{p:?}: {:?}", run.results);
+    }
+    let (home, program) = (path(w.home()), path(w.program()));
+    let commands = [
+        "misan-engine apply plan".to_string(),
+        "cd / && /opt/misan-engine.exe undo".into(),
+        format!("rm -rf {home}"),
+        format!("cp evil '{program}'"),
+        format!("echo x > \"{home}/server.json\""),
+        format!("python3 -c \"open('{home}/server.json','w')\""),
+        "sed -i s/a/b/ ~/.misan/engine/server.json".into(),
+    ];
+    for command in commands {
+        let run = kit.run([calls(&[("Bash", json!({"command": command}))])], [Answer::Yes]).await;
+        assert!(run.asked.is_empty() && run.results[0].error, "{command}: {:?} {:?}", run.results, run.asked.len());
+    }
+    assert!(all(w.dir.path()) == before);
+    // Its own project is still open to it.
+    let run = kit.run([calls(&[("Write", json!({"file_path": path(kit.project().join("server.json")), "content": "x"}))])], [Answer::Yes]).await;
+    assert!(!run.results[0].error, "{:?}", run.results);
+}

@@ -624,6 +624,8 @@ impl Parts {
         c.shapes_self = true;
         c.utc_offset = Some(now().utc_offset);
         c.record = Recorder::to(&self.home.join("record")).map_err(|e| e.to_string())?;
+        // Whatever can be switched off, no agent of any kind sets up the model server.
+        c.plugins.extend(misan_plugin_engine::home::usual().map(|folder| Arc::new(misan_plugin_engine::Engine::new(folder)) as _));
         Ok(c)
     }
 
