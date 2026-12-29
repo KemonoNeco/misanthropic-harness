@@ -1461,6 +1461,7 @@ async fn a_folder_called_like_a_name_of_the_shell_does_not_lead_around_a_rule() 
         "python3 -c 'open(\"$HOME/../secret/k.txt\")'", "# it's\npython3 -c 'open(\"$HOME/../secret/k.txt\")'",
         "python3 -c 'open(\"$HOME/a b/../../secret/k.txt\")'", "python3 <<'E'\nopen(\"$HOME/../secret/k.txt\")\nE",
         "bash -c 'cat \\$HOME/../secret/k.txt'", "cat \"\\$HOME\"/../secret/k.txt",
+        "# 5\" wide\ncat '$HOME/../secret/k.txt'", "echo $((1<<4)); cat '$HOME/../secret/k.txt'", "cat<<4\nit's\n4\ncat '$HOME/../secret/k.txt'",
         // What Bash does with them.
         "cat ~+/secret/k.txt", "cat ~-/secret/k.txt", "cat ~0/secret/k.txt", "pushd secret; cat ~1/secret/k.txt",
         "pu\"sh\"d sub; cat ~+1/secret/k.txt", "cat '$HOME/zz-none/a.txt'", "bash -c 'cat $HOME/zz-none/a.txt'", "cat ~/zz-none/a.txt",
@@ -1473,6 +1474,8 @@ async fn a_folder_called_like_a_name_of_the_shell_does_not_lead_around_a_rule() 
             "ls a.exe; cat %HOME%\"/a b/../../secret/k.txt\"", "ls a.exe; cat %HOME%/a\\ b/../../secret/k.txt",
             "ls a.exe; cd %HOME%; cat ../secret/k.txt", "ls a.exe; cat < $env:HOME/x/../../secret/k.txt",
             "ls a.exe; cat '${env:HOME}/../secret/k.txt'",
+            "pwsh -v; cat %HOME%/../secret/k.txt", "pwsh -c 'gc %HOME%/../secret/k.txt'", "pwsh -c 'cd %HOME%; gc ../secret/k.txt'",
+            "cat %HOME%/../secret/k.txt | pwsh a.ps1", "cmd.exe /c dir && cd %HOME% && cat ../secret/k.txt",
         ]);
     }
     let asked = [
@@ -1508,6 +1511,13 @@ async fn a_tilde_or_a_program_of_windows_in_a_harmless_command_leads_to_no_quest
         "cat '#' \"$HOME/closed.txt\"", "cd ..; cp \"$HOME/a.txt\" \"$HOME/closed.txt\"", "ls a.exe; cat \"$HOME/closed.txt\"",
         "pwsh a.ps1 $env:HOME/closed.txt", "cmd.exe /c type %USERPROFILE%\\closed.txt", "ls a.exe; cat ${env:HOME}/closed.txt",
         "cp ../a.exe %USERPROFILE%/closed.txt",
+        // A sign in the text that could begin a comment or a text to read changes nothing about that.
+        "ls \"$HOME/../\"* # list", "# copy\ncp \"$HOME/../shared/\"*.txt sub/", "awk -F# '{print $1}' sub/a.txt", "echo \"$#\"; ls \"$HOME/../\"*",
+        "# go\ncd \"$HOME\"; cat ../*.txt", "cat \"$HOME/../closed.txt\" # c", "echo $((1<<4)); ls \"$HOME/../\"*", "cat <<< \"$HOME/../\"*",
+        // Those who get this know the name.
+        "cmd.exe /c type %USERPROFILE%\\..\\*.txt", "cmd.exe /c type %USERPROFILE%\\..\\closed.txt",
+        // All of the inner command is no path.
+        "bash -c 'ls ~/../*'", "bash -c 'ls $HOME/../*'", "bash -c \"ls $HOME/../*\"",
     ] {
         assert_eq!(judge(&mut r, c).await, "ran", "{c}");
     }

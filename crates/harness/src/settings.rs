@@ -1045,7 +1045,9 @@ impl Settings {
             true => self.place(&self.project, fixed).into_iter().map(|(full, _)| clean(&full)).collect(),
             false => {
                 let mut from: Vec<_> = bases.iter().map(|b| b.join(fixed)).collect();
-                if taken.again && fixed.contains("..") {
+                // In `ls ~/../*`, a command within quotes, `ls ~` is no such folder.
+                let is_command = [" ~/", "\"~/", "'~/"].iter().any(|s| fixed.contains(s));
+                if taken.again && fixed.contains("..") && !is_command {
                     // A folder before a `..` may be made only by the command itself, and PowerShell doesn't follow a link there. So
                     // what is left without both counts too, if that is another place.
                     let plain: Vec<_> = from.iter().map(|p| clean(p)).collect();

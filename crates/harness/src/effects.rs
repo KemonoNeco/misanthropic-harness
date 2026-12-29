@@ -658,14 +658,20 @@ enum Names {
 
 fn home(text: &str, names: Names) -> String {
     let literal = names != Names::OfHome;
-    // Else one of these may hold a quote that is none, so it is not known where the others end.
-    let sure = !["#", "<<", "$'"].iter().any(|s| text.contains(s));
+    // From where on it is not known where quotes end, since one of these may hold a quote that is none.
+    let unsure = if has_text_to_read(text) {
+        0
+    } else if text.contains('#') || text.contains("$'") {
+        text.find('\'').unwrap_or(text.len())
+    } else {
+        text.len()
+    };
     // Then it is not known which shell reads the names that Bash doesn't know.
     let windows = literal && (cfg!(windows) || like_windows(text));
     let (mut all, mut from) = (String::with_capacity(text.len()), 0);
-    // The quote that is open, and where a character with an escape before it stands.
-    let (mut quote, mut escaped) = (None, None);
-    let mut room = 400_000;
+    // The quote that is open, where it began, and where a character with an escape before it stands.
+    let (mut quote, mut began, mut escaped) = (None, 0, None);
+    let (mut room, mut room_before) = (400_000, 400_000);
     let mut chars = text.char_indices();
     while let Some((at, c)) = chars.next() {
         match c {
@@ -675,7 +681,7 @@ fn home(text: &str, names: Names) -> String {
                     chars.next();
                 }
             }
-            '\'' | '"' if quote.is_none() => quote = Some(c),
+            '\'' | '"' if quote.is_none() => (quote, began) = (Some(c), at),
             '\'' | '"' if quote == Some(c) => quote = None,
             '$' | '%' if at >= from => {
                 let Some(len) = home_at(&text[at..]) else { continue };
@@ -683,12 +689,15 @@ fn home(text: &str, names: Names) -> String {
                 let mut out = || names == Names::OfFolders || leads_out(&text[at + len..], mark, &mut room);
                 let escaped = escaped == Some(at);
                 let stays = literal && if c == '%' || text[at..at + len].contains(':') {
-                    !windows || out()
+                    // On Windows, Bash makes something else of `$env:HOME`, unless it is told to leave it. PowerShell knows it.
+                    let kept = !cfg!(windows) || c == '%' || escaped || quote == Some('\'');
+                    let before = if quote.is_some() { began } else { at };
+                    !windows || (kept && out() && !knows_name(&text[..before], c == '%', &mut room_before))
                 } else {
                     (mark == Some('\'') && quote == mark)
                         || (escaped && quote.is_none())
                         // A program or shell that gets this may have quotes and escapes of its own.
-                        || (mark.is_some() && (quote == Some('\'') || escaped || !sure) && out())
+                        || (mark.is_some() && (quote == Some('\'') || escaped || at > unsure) && out())
                 };
                 if !stays {
                     all += &text[from..at];
@@ -709,6 +718,24 @@ fn home(text: &str, names: Names) -> String {
         }
     }
     all + &text[from..]
+}
+
+/// Whether a command holds a text for a program to read, as with `<<E`. In `1<<4` it is a number, and `<<<` takes one word.
+fn has_text_to_read(command: &str) -> bool {
+    command.match_indices("<<").any(|(at, _)| {
+        let (before, after) = (command[..at].chars().next_back(), command[at + 2..].chars().next());
+        let is_number = |c: Option<char>| c.is_some_and(|c| c.is_ascii_digit());
+        before != Some('<') && after != Some('<') && !(is_number(before) && is_number(after))
+    })
+}
+
+/// Whether what follows this text goes to a program that knows the name of the home folder there: cmd.exe and others of Windows
+/// `%USERPROFILE%`, and PowerShell `$env:USERPROFILE`. `room` is as in `leads_out`, and without any left, the answer is no.
+fn knows_name(before: &str, percent: bool, room: &mut usize) -> bool {
+    let command = &before[before.rfind([';', '&', '|', '\n', '(']).map_or(0, |at| at + 1)..];
+    let Some(left) = room.checked_sub(command.len()) else { return false };
+    *room = left;
+    if percent { like_windows(command) && !has_powershell(command) } else { has_powershell(command) }
 }
 
 /// Whether a path that goes on with this text leads out of its first folder with `..`. `mark` is the quote before that, if any.

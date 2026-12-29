@@ -461,6 +461,8 @@ What is still open:
 - A rule with backslashes, such as `Read(.\secret\**)`, is accepted on Linux and closes nothing there, since a backslash makes the next character count as
   it is.
 - A command that only mentions `pwsh`, such as `grep pwsh '\.env'`, can be asked about without need.
+- A folder in the project that is really called `$HOME` is missed if a program reads its name from a text or from the middle of quotes, as in
+  `echo 'a $HOME/../secret' | xargs cat`. Closing that would refuse ordinary commands such as `sh -c 'ls $HOME/../*'`.
 - In a pattern, `?` and `[Ü]` don't fit a letter beyond ASCII, so `?bung.txt` isn't seen as `Übung.txt`.
 - The sign `(#i)` of zsh for any letter case, and a path with a space within quotes inside other quotes, are not understood.
 
