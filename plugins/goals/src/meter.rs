@@ -3,17 +3,18 @@
 //! - **Before a request goes out**, it has to fit into what is left, with the longest reply that it lets the model give. What
 //!   it may take is saved first, so neither a crash nor a stop by another program makes a request look free.
 //! - **At the end of the budget** there is one small sum of its own for the wrap-up, and nothing after that.
-//! - **Time** runs while the agent works, and not while a question waits for the user.
+//! - **Time** runs while the agent works. It stands still while a question waits for the user and no agent does anything else.
 
 use crate::graph::seconds;
 use crate::types::*;
 use crate::{lock, Error, Running};
 use futures::future::BoxFuture;
 use misan_harness::agent::wrap_up_time;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict};
+use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::tools::cut;
 use misan_harness::used::Used;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -87,6 +88,12 @@ struct Times {
     is_on: bool,
     /// Questions that wait for the user.
     waits: usize,
+    /// Those of them about a call that ran already, whose agent counts as busy with it.
+    waits_in_call: usize,
+    /// Requests to models that are under way.
+    requests: usize,
+    /// The agents whose last call runs.
+    busy: HashSet<u64>,
     since: Option<Instant>,
     sum: Duration,
 }
@@ -98,7 +105,22 @@ impl Clock {
             t.sum += since.elapsed();
         }
         how(&mut t);
-        t.since = (t.is_on && t.waits == 0).then(Instant::now);
+        // One agent can have a question open while another one works.
+        let works = t.waits == 0 || t.requests > 0 || t.busy.len() > t.waits_in_call;
+        t.since = (t.is_on && works).then(Instant::now);
+    }
+
+    /// This agent has a call that runs, or none any more. One that got lost without a word counts on, so at worst a question takes
+    /// time of the budget.
+    pub fn is_busy(&self, agent: u64, is_busy: bool) {
+        self.change(|t| {
+            if is_busy { t.busy.insert(agent) } else { t.busy.remove(&agent) };
+        });
+    }
+
+    /// No agent has a call that runs.
+    pub fn all_rest(&self) {
+        self.change(|t| t.busy.clear());
     }
 
     pub fn runs(&self, is_on: bool) {
@@ -122,19 +144,35 @@ impl Clock {
     }
 }
 
-/// While a question waits.
-struct Waits<'a>(&'a Clock);
+/// While a question waits. The second says whether it is about a call that ran.
+struct Waits<'a>(&'a Clock, bool);
 
 impl<'a> Waits<'a> {
-    fn new(clock: &'a Clock) -> Waits<'a> {
-        clock.change(|t| t.waits += 1);
-        Waits(clock)
+    fn new(clock: &'a Clock, in_call: bool) -> Waits<'a> {
+        clock.change(|t| (t.waits, t.waits_in_call) = (t.waits + 1, t.waits_in_call + usize::from(in_call)));
+        Waits(clock, in_call)
     }
 }
 
 impl Drop for Waits<'_> {
     fn drop(&mut self) {
-        self.0.change(|t| t.waits -= 1);
+        self.0.change(|t| (t.waits, t.waits_in_call) = (t.waits - 1, t.waits_in_call - usize::from(self.1)));
+    }
+}
+
+/// While a model is asked.
+struct Requests<'a>(&'a Clock);
+
+impl<'a> Requests<'a> {
+    fn new(clock: &'a Clock) -> Requests<'a> {
+        clock.change(|t| t.requests += 1);
+        Requests(clock)
+    }
+}
+
+impl Drop for Requests<'_> {
+    fn drop(&mut self) {
+        self.0.change(|t| t.requests -= 1);
     }
 }
 
@@ -449,6 +487,7 @@ impl Model for Metered {
                 bytes.fetch_add(t.len(), Ordering::Relaxed);
                 heard(t);
             };
+            let _works = Requests::new(&self.1.clock);
             let reply = self.0.reply(Request { max_output, ..r }, &mut hear).await;
             place.ends(&reply);
             reply
@@ -475,7 +514,7 @@ impl Reviewer for Reviews {
     }
 }
 
-/// The way to the user. It stops the clock while they think, and remembers what nobody answered.
+/// The way to the user. It stops the clock while they think and nobody works, and remembers what nobody answered.
 pub(crate) struct Asks {
     pub user: Arc<dyn Approver>,
     pub meter: Arc<Meter>,
@@ -536,7 +575,7 @@ pub(crate) fn short(text: &str, most: usize) -> String {
 impl Approver for Asks {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
-            let _waits = Waits::new(&self.meter.clock);
+            let _waits = Waits::new(&self.meter.clock, q.why == Why::TextByOthers);
             let mut asked = Asked(&self.missed, Some(q.to_string()));
             let answer = self.user.ask(q).await;
             if !matches!(answer, Answer::Nobody) {
@@ -548,7 +587,7 @@ impl Approver for Asks {
 
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
-            let _waits = Waits::new(&self.meter.clock);
+            let _waits = Waits::new(&self.meter.clock, false);
             let what = all.iter().map(|c| c.question.as_str()).collect::<Vec<_>>().join(" / ");
             let mut asked = Asked(&self.missed, Some(what));
             let answer = self.user.choose(all).await;
@@ -563,4 +602,45 @@ impl Approver for Asks {
 /// These questions, as they are told. Keys are hidden before a text is cut, since a part of one is not recognised.
 pub(crate) fn questions(all: &[String], hide: impl Fn(&str) -> String) -> String {
     all.iter().map(|q| format!("- {}", short(&hide(q), QUESTION))).collect::<Vec<_>>().join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_clock_stands_still_only_while_a_question_waits_and_nobody_works() {
+        let clock = Clock::default();
+        let runs = || {
+            let before = clock.worked();
+            std::thread::sleep(Duration::from_millis(5));
+            clock.worked() > before
+        };
+        assert!(!runs());
+        clock.runs(true);
+        assert!(runs());
+        let asks = Waits::new(&clock, false);
+        assert!(!runs());
+        let request = Requests::new(&clock);
+        assert!(runs());
+        drop(request);
+        assert!(!runs());
+        clock.is_busy(1, true);
+        assert!(runs());
+        clock.is_busy(1, false);
+        assert!(!runs());
+        drop(asks);
+        // What the call of agent 1 brought is held back until the user has seen it, so that agent waits as well.
+        clock.is_busy(1, true);
+        let shows = Waits::new(&clock, true);
+        assert!(!runs());
+        clock.is_busy(2, true);
+        assert!(runs());
+        clock.all_rest();
+        assert!(!runs());
+        drop(shows);
+        assert!(runs());
+        clock.runs(false);
+        assert!(!runs());
+    }
 }

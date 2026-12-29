@@ -63,6 +63,14 @@ const LOOKS: Duration = Duration::from_secs(5);
 const NEEDS: &str = "NEEDS THE USER:";
 /// The tool with which an agent says that a goal is reached.
 const DONE: &str = "GoalDone";
+/// The longest wait for a command in the background, once the agent has nothing else to do. It is no longer than a quarter of the time
+/// that is left, so that a server, which never ends, doesn't use up the budget.
+const NEWS: Duration = Duration::from_secs(600);
+/// Open work items that are named.
+const ITEMS: usize = 10;
+/// What the user hears if the last work can have reached the goal without anyone looking.
+const UNLOOKED: &str = "The proof was not looked at after the last work, so the goal may be reached already. It is looked at \
+                        when the work goes on and the agent stops.";
 
 /// What came of a look at the goals.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,7 +109,13 @@ struct Seen {
     says_done: bool,
     /// Something ran since the round began, or since the last question that nobody answered.
     did: bool,
-    /// Something may have changed since the last look.
+    /// Something may have changed since the round began.
+    acted: bool,
+    /// Why nobody looked at the proof in this round, if that has a reason that the agent should know.
+    skipped: String,
+    /// Something may have changed, and no look came to its end since.
+    is_unlooked: bool,
+    /// Something may have changed since the last failed look.
     changed: bool,
     /// What the last failed look said, how often in a row, and how often without any change in between.
     failed: String,
@@ -127,9 +141,10 @@ struct Inner {
     proof: Arc<dyn Proves>,
     meter: Arc<Meter>,
     missed: Arc<Missed>,
-    /// The goals as they were when this program went on with the task.
+    /// The task as it was when this program went on with it.
     task: TaskInfo,
-    goals: Vec<Node>,
+    /// The goals as they were seen last, since the user can drop one at any time.
+    goals: Mutex<Vec<Node>>,
     /// How long a look at the goals may take.
     look: Duration,
     seen: Mutex<Seen>,
@@ -212,6 +227,9 @@ enum Next {
     GoOn,
     /// The same round again, after a while.
     Again(Duration),
+    /// The agent waits for something in the background, so what follows from its answer is decided once that has news. With the
+    /// answer, and with what else the agent is to hear.
+    Listens(String, String),
     WrapUp,
     End(End),
     /// The task is somebody else's now, or paused.
@@ -243,7 +261,7 @@ impl Mode {
             meter,
             missed: Arc::default(),
             task,
-            goals,
+            goals: Mutex::new(goals),
             look,
             seen: Mutex::default(),
             place: Mutex::default(),
@@ -326,12 +344,9 @@ impl Mode {
             // Before each round, since the user can have said something in between.
             match me.may_begin().await {
                 Next::GoOn => {}
-                Next::WrapUp => {
-                    me.wrap_up(agent, heard).await?;
-                    break Some(End::OutOfBudget);
-                }
+                Next::WrapUp => break Some(me.wrap_up(agent, heard).await?),
                 Next::End(end) => break Some(end),
-                Next::Leave | Next::Again(_) => break None,
+                Next::Leave | Next::Again(_) | Next::Listens(..) => break None,
             }
             me.meter.begins_round();
             let mut next = me.round(agent, heard).await?;
@@ -341,17 +356,17 @@ impl Mode {
                     Err(_) => break,
                 };
             }
+            if let Next::Listens(answer, say) = next {
+                next = me.listens(agent, &answer, &say).await;
+            }
             match next {
-                Next::GoOn | Next::Again(_) => {
+                Next::GoOn | Next::Again(_) | Next::Listens(..) => {
                     if me.helpers_work() {
                         // Their news are what the agent waits for.
                         let _ = me.unless_broken(agent.notice()).await;
                     }
                 }
-                Next::WrapUp => {
-                    me.wrap_up(agent, heard).await?;
-                    break Some(End::OutOfBudget);
-                }
+                Next::WrapUp => break Some(me.wrap_up(agent, heard).await?),
                 Next::End(end) => break Some(end),
                 Next::Leave => break None,
             }
@@ -386,6 +401,12 @@ impl Inner {
 
     fn helpers_work(&self) -> bool {
         self.jobs().is_some_and(|j| j.running().iter().any(|(_, what)| is_helper(what)))
+    }
+
+    /// What else is at work in the background: commands, and what plugins started.
+    fn commands(&self) -> Vec<String> {
+        let all = self.jobs().map(|j| j.running()).unwrap_or_default();
+        all.into_iter().filter(|(_, what)| !is_helper(what)).map(|(_, what)| self.hide(&what)).collect()
     }
 
     fn stop_helpers(&self) {
@@ -431,11 +452,11 @@ impl Inner {
         // At most a tenth of what the model can hold, at about 3 bytes for each token.
         let most = usize::try_from(window.unwrap_or(32_000) * 3 / 10).unwrap_or(usize::MAX).clamp(GOALS.0, GOALS.1);
         self.tell(&format!(
-            "{begin}\n\n{}\nHow this works:\n- When you stop, the harness looks at the proof, and only that closes a goal. If it is not reached, \
-             you go on.\n- The goal allows nothing: calls ask the user as always. If nobody answers, do other work for the goal.\n- If only \
+            "{begin}\n\n{}\nHow this works:\n- When you stop and no work item is open, the harness looks at the proof, and only that closes a goal. \
+             If it is not reached, you go on.\n- The goal allows nothing: calls ask the user as always. If nobody answers, do other work for the goal.\n- If only \
              the user can bring it on and nothing else is left to do, begin your answer with \"{NEEDS}\" and say what you need.\n- You can't \
              change the goal, its proof or its budget. {}",
-            told(&self.task, &self.goals, most),
+            told(&self.task, &locked(&self.goals), most),
             self.left(),
         ));
         Ok(())
@@ -499,6 +520,8 @@ impl Inner {
                     Ok(TaskState::Running) | Err(Error::Away(_) | Error::Busy(_)) => {}
                     _ => return,
                 }
+                // A turn can be long, and what the agent does for a goal that was dropped is of no use.
+                let _ = self.standing().await;
             }
         };
         tokio::select! {
@@ -513,7 +536,11 @@ impl Inner {
         self.missed.is_new();
         {
             let mut s = locked(&self.seen);
-            (s.looked, s.is_looking, s.says_done, s.did) = (None, false, false, false);
+            (s.looked, s.is_looking, s.says_done, s.did, s.acted) = (None, false, false, false, false);
+            s.skipped.clear();
+        }
+        if !self.helpers_work() {
+            self.meter.clock.all_rest();
         }
         let steer = agent.steer();
         let (ended, broken) = {
@@ -557,9 +584,11 @@ impl Inner {
                 };
                 if refused > 1 { self.blocked(&format!("The model refused to go on: {why}")) } else { self.goes_on("") }
             }
-            Ok(Ended::Answer(answer)) => self.answered(&answer),
-            Ok(Ended::CutOff) => self.answered("Your last reply reached the longest length for one reply, so work in smaller steps."),
-            Ok(Ended::StepLimit) => self.answered(""),
+            Ok(Ended::Answer(answer)) => self.answered(&answer, "", false),
+            Ok(Ended::CutOff) => {
+                self.answered("", "Your last reply reached the longest length for one reply, so work in smaller steps.\n", false)
+            }
+            Ok(Ended::StepLimit) => self.answered("", "", false),
             Err(e) => match self.meter.save().await {
                 Ok(TaskState::Running) | Err(Error::Away(_) | Error::Busy(_)) if e.may_pass() => {
                     let tries = {
@@ -579,10 +608,56 @@ impl Inner {
         })
     }
 
-    /// What follows from a turn that came to its end.
-    fn answered(&self, answer: &str) -> Next {
+    /// Whether the agent has nothing to do but to wait for something that it started in the background, and that still runs. Then
+    /// neither a failed check nor an idle round says that it is stuck.
+    fn waits_for_news(&self, answer: &str) -> bool {
+        if answer.trim_start().starts_with(NEEDS) || !self.jobs().is_some_and(|j| !j.running().is_empty()) {
+            return false;
+        }
+        let s = locked(&self.seen);
+        match &s.looked {
+            Some(Looked::NeedsUser(_)) => false,
+            // It may look again and again how far it is, with commands that count as a change.
+            Some(_) => !s.acted || s.times + 1 >= FAILURES_ALL_THE_SAME,
+            None => !s.did && !s.is_looking && !self.helpers_work(),
+        }
+    }
+
+    /// Waits for news of what runs in the background, for a while.
+    async fn listens(self: &Arc<Self>, agent: &mut Agent, answer: &str, say: &str) -> Next {
+        let (used, b) = (self.meter.used(), self.meter.budget());
+        let most = NEWS.min(b.time.saturating_sub(used.time) / 4);
+        match self.unless_broken(tokio::time::timeout(most, agent.notice())).await {
+            // What it is comes up before the next round.
+            Err(_) => Next::GoOn,
+            Ok(Ok(())) => {
+                {
+                    let mut s = locked(&self.seen);
+                    // There is something new to work with, whatever came before.
+                    (s.times, s.without_change, s.idle, s.changed, s.did) = (0, 0, 0, true, true);
+                }
+                self.answered(answer, say, true)
+            }
+            Ok(Err(_)) => {
+                let still = self.commands().join("; ");
+                let what = if still.is_empty() { String::new() } else { format!(" ({still})") };
+                let wait = in_words(most);
+                let text = format!(
+                    "Something still runs in the background{what}, but nothing came from it in {wait}. Look at how far it is, do other \
+                     work, or stop it.\n"
+                );
+                self.answered(answer, &format!("{say}{text}"), true)
+            }
+        }
+    }
+
+    /// What follows from a turn that came to its end. `say` is for the agent, if it goes on.
+    fn answered(&self, answer: &str, say: &str, has_waited: bool) -> Next {
+        if !has_waited && self.waits_for_news(answer) {
+            return Next::Listens(answer.into(), say.into());
+        }
         let (missed, helps) = (self.missed(), self.helpers_work());
-        let (looked, did) = {
+        let (looked, did, skipped) = {
             let mut s = locked(&self.seen);
             (s.refused, s.away) = (0, 0);
             // Waiting for its helpers is work.
@@ -590,7 +665,7 @@ impl Inner {
             if std::mem::take(&mut s.is_looking) {
                 s.looked = Some(Looked::Not("The look at the proof stopped unexpectedly, or took too long.".into()));
             }
-            (s.looked.take(), s.did)
+            (s.looked.take(), s.did, s.skipped.clone())
         };
         if let Some(needs) = answer.trim_start().strip_prefix(NEEDS) {
             let asked = if missed.is_empty() { String::new() } else { format!("\nNobody answered:\n{missed}") };
@@ -625,9 +700,13 @@ impl Inner {
             }
         }
         if locked(&self.seen).idle >= FAILURES {
-            return self.blocked(&format!("The agent stopped {FAILURES} times without doing anything."));
+            return self.blocked(&format!("The agent stopped {FAILURES} times without doing anything. {skipped}"));
         }
-        let mut say = match failed {
+        let mut say = say.to_string();
+        if !skipped.is_empty() {
+            say += &format!("{skipped} Close those that are done, or call {DONE} if the goal is reached without them.\n");
+        }
+        say += &match failed {
             Some(w) => {
                 let text = end_of(&w.text, CHECK);
                 let left = w.text.len() - text.len();
@@ -670,6 +749,7 @@ impl Inner {
         let me = self.clone();
         match aside(move || me.task().view().graph()).await {
             Ok(graph) => {
+                self.sees(&graph);
                 let goals = || graph.nodes.iter().filter(|n| n.kind == Kind::Goal && n.state != State::Dropped);
                 let is_open = goals().any(|g| g.state != State::Proven);
                 Ok((!is_open).then(|| if goals().next().is_some() { End::Done } else { End::Stopped }))
@@ -680,15 +760,25 @@ impl Inner {
         }
     }
 
+    /// Keeps the goals as they are now, and tells the agent which of them the user dropped.
+    fn sees(&self, graph: &Graph) {
+        let now: Vec<_> = graph.nodes.iter().filter(|n| n.kind == Kind::Goal).cloned().collect();
+        let before = std::mem::replace(&mut *locked(&self.goals), now.clone());
+        let was_open = |id| before.iter().any(|g| g.id == id && g.state != State::Dropped);
+        let gone = now.iter().filter(|g| g.state == State::Dropped && was_open(g.id));
+        gone.for_each(|g| self.tell(&format!("The user dropped goal {}, so don't work on it any more.", g.id)));
+    }
+
     /// One round in which the agent can only save what it has and say how far it came. It has tokens and time of its own.
-    async fn wrap_up(self: &Arc<Self>, agent: &mut Agent, heard: &mut (dyn FnMut(&str) + Send)) -> Result<(), Error> {
+    /// Says how the work ended.
+    async fn wrap_up(self: &Arc<Self>, agent: &mut Agent, heard: &mut (dyn FnMut(&str) + Send)) -> Result<End, Error> {
         self.stop_helpers();
         self.meter.wraps_up();
         // Saved before, so that a crash in it doesn't bring another one.
         match self.meter.save().await {
             Ok(TaskState::Running) => {}
             Err(e @ (Error::Away(_) | Error::Busy(_))) => return Err(e),
-            _ => return Ok(()),
+            _ => return Ok(End::OutOfBudget),
         }
         self.tell("The budget for this goal is used up. This is your last turn for it, and only for saving what you have.");
         let steps = (agent.options.max_steps, agent.options.wrap_up, agent.options.max_time);
@@ -716,7 +806,9 @@ impl Inner {
             }
         }
         (agent.options.max_steps, agent.options.wrap_up, agent.options.max_time) = steps;
-        Ok(())
+        // The user can have stopped it meanwhile. After a break, there would be nothing left to go on with.
+        let is_stopped = *locked(&self.wish) == Some(Wish::Stop);
+        Ok(if is_stopped { End::Stopped } else { End::OutOfBudget })
     }
 
     /// Saves how it ended, and reads the report from what was saved.
@@ -727,8 +819,17 @@ impl Inner {
         });
         let said = short(&self.hide(said.unwrap_or_default()), SAID);
         let saved = self.meter.save().await;
-        let (me, wish) = (self.clone(), *locked(&self.wish));
-        aside(move || {
+        let more = {
+            let s = locked(&self.seen);
+            match end {
+                Some(End::OutOfBudget) if s.is_unlooked => UNLOOKED,
+                // Else the reason says it.
+                Some(End::Blocked(_)) if s.is_unlooked && s.skipped.is_empty() => UNLOOKED,
+                _ => "",
+            }
+        };
+        let (me, wish, runs) = (self.clone(), *locked(&self.wish), self.commands());
+        let report = aside(move || {
             // Of a task that has ended elsewhere, nothing can change.
             let is_ours = match saved {
                 Ok(state) => !state.has_ended(),
@@ -744,7 +845,7 @@ impl Inner {
                     })?;
                 }
                 let done = match end {
-                    Some(end) => me.run.end(&end),
+                    Some(end) => me.run.end_with(&end, more),
                     None if wish == Some(Wish::Pause) => task.pause(""),
                     None => Ok(()),
                 };
@@ -754,17 +855,15 @@ impl Inner {
                 }
             }
             me.task().view().report()
-        }).await
+        }).await?;
+        Ok(Report { runs, ..report })
     }
 
-    /// The agent has nothing more to do on its own list, so its answer means that it is done.
-    async fn has_no_work(self: &Arc<Self>) -> bool {
-        if self.helpers_work() {
-            return false;
-        }
+    /// What is left on the agent's own list. If that is nothing, its answer means that it is done.
+    async fn open_items(self: &Arc<Self>) -> Vec<NodeId> {
         let me = self.clone();
-        let is_open = |n: &Node| n.kind == Kind::Item && matches!(n.state, State::Open | State::Claimed);
-        aside(move || Ok(!me.task().view().graph()?.nodes.iter().any(is_open))).await.unwrap_or(true)
+        let is_open = |n: &&Node| n.kind == Kind::Item && matches!(n.state, State::Open | State::Claimed);
+        aside(move || Ok(me.task().view().graph()?.nodes.iter().filter(is_open).map(|n| n.id).collect())).await.unwrap_or_default()
     }
 }
 
@@ -778,6 +877,13 @@ impl Plugin for Mode {
         let (session, notices, jobs) = (to.session().into(), to.notices(), Arc::downgrade(&to.jobs()));
         *locked(&self.0.place) = Some(Place { session, notices, jobs, settings: to.settings().clone() });
         to.hooks(Watch(self.0.clone()));
+        let me = self.0.clone();
+        // It refuses nothing. An agent decides about one call after another, so the ones before are over or have not begun yet, and
+        // this one may have to wait for the user.
+        to.rule(move |call| {
+            me.meter.clock.is_busy(call.agent.id, false);
+            None
+        });
         Ok(())
     }
 }
@@ -795,13 +901,20 @@ impl Hooks for Watch {
     }
 
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
+        // One that only touches the harness can wait for others, such as for a sub-agent or for an answer.
+        if !matches!(call.access, Access::Own) {
+            self.0.meter.clock.is_busy(call.agent.id, true);
+        }
         let mut s = locked(&self.0.seen);
         // A command doesn't say whether it changes anything, so it may have. The one of the check doesn't count.
-        s.changed |= !s.is_looking && !matches!(call.access, Access::Read(_) | Access::Own | Access::Web(_));
+        if !s.is_looking && !matches!(call.access, Access::Read(_) | Access::Own | Access::Web(_)) {
+            (s.changed, s.acted, s.is_unlooked) = (true, true, true);
+        }
         Box::pin(async { Ok(()) })
     }
 
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
+        self.0.meter.clock.is_busy(call.agent.id, false);
         if !call.inner {
             let mut s = locked(&self.0.seen);
             // What it did before a question that nobody answered doesn't show that it found other work.
@@ -818,8 +931,18 @@ impl Hooks for Watch {
                 return None;
             }
             let says_done = locked(&me.seen).says_done;
-            if !says_done && !me.has_no_work().await {
-                return None;
+            if !says_done {
+                // Their news bring the agent back.
+                if me.helpers_work() {
+                    return None;
+                }
+                let open = me.open_items().await;
+                if !open.is_empty() {
+                    let more = if open.len() > ITEMS { format!(" and {} more", open.len() - ITEMS) } else { String::new() };
+                    let some = open.iter().take(ITEMS).map(NodeId::to_string).collect::<Vec<_>>().join(", ");
+                    locked(&me.seen).skipped = format!("The proof was not looked at, since work items are still open: {some}{more}.");
+                    return None;
+                }
             }
             locked(&me.seen).is_looking = true;
             let limit = me.meter.clock.worked().saturating_add(me.look);
@@ -830,7 +953,7 @@ impl Hooks for Watch {
             let mut s = locked(&me.seen);
             // Else it stays as one that did not come to its end.
             if looked.is_some() {
-                (s.looked, s.is_looking) = (looked, false);
+                (s.looked, s.is_looking, s.is_unlooked) = (looked, false, false);
             }
             // What follows is up to the rounds, which count for the budget.
             None
@@ -838,7 +961,7 @@ impl Hooks for Watch {
     }
 
     fn carries(&self, agent: &Who) -> Option<String> {
-        let text = || told(&self.0.task, &self.0.goals, CARRIED_BYTES * 3 / 5);
+        let text = || told(&self.0.task, &locked(&self.0.goals), CARRIED_BYTES * 3 / 5);
         agent.name.is_none().then(|| format!("The user set this goal, and only its proof closes it:\n{}", text()))
     }
 

@@ -512,10 +512,10 @@ impl Task {
     /// Ends the task, and its graph stays as it is from then on. Items that workers have are open again, for when it goes on.
     /// It is done only with a goal proven and none left open.
     pub fn end(&self, end: &End) -> Result<(), Error> {
-        self.once(|w| self.end_in(w, end))
+        self.once(|w| self.end_in(w, end, ""))
     }
 
-    pub(crate) fn end_in(&self, w: &mut Work, end: &End) -> Result<(), Error> {
+    pub(crate) fn end_in(&self, w: &mut Work, end: &End, more: &str) -> Result<(), Error> {
         let (state, why) = match end {
             End::Done => (TaskState::Done, String::new()),
             End::Blocked(why) => (TaskState::Blocked, clean(why)),
@@ -540,7 +540,8 @@ impl Task {
             }
         }
         claims::give_back_all(w, self.id())?;
-        self.become_(w, state, &why)
+        let line = if why.is_empty() || more.is_empty() { "" } else { "\n" };
+        self.become_(w, state, &format!("{why}{line}{more}"))
     }
 
     /// Puts the task in this state. While it has ended, nothing can be noted in it.

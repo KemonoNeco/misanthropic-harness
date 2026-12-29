@@ -38,9 +38,14 @@ impl Running {
 
     /// The same as [`Task::end`], but only if the task still is ours.
     pub fn end(&self, end: &End) -> Result<(), Error> {
+        self.end_with(end, "")
+    }
+
+    /// With something more that the user should know, after the reason.
+    pub(crate) fn end_with(&self, end: &End, more: &str) -> Result<(), Error> {
         self.task.once(|w| {
             self.held.check(w)?;
-            self.task.end_in(w, end)
+            self.task.end_in(w, end, more)
         })
     }
 }

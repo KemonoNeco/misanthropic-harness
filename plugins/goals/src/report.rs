@@ -22,6 +22,9 @@ pub struct Report {
     pub said: String,
     /// The saved session that works on it, or did last. A program goes on with that one.
     pub session: Option<String>,
+    /// Commands that the agent started and that still run in its session, as of the end of [`Mode::work`](crate::Mode::work).
+    /// Nobody else knows of them, so a report that is read from the database names none.
+    pub runs: Vec<String>,
 }
 
 impl View {
@@ -37,6 +40,7 @@ impl View {
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
+            runs: vec![],
             task,
         })
     }
@@ -84,6 +88,9 @@ impl fmt::Display for Report {
         writeln!(f, "Budget: {}.", t.budget)?;
         if t.began.is_some() {
             writeln!(f, "Used: {}.", t.used)?;
+        }
+        if !self.runs.is_empty() {
+            writeln!(f, "Still running: {}. Whoever closes the session ends it.", self.runs.join("; "))?;
         }
         if t.state == TaskState::OutOfBudget {
             // One that is not at its limit had no room for the next request.
