@@ -1,17 +1,15 @@
 //! What a step of work, a lock and a clean-up do when something comes in between: a line that breaks at the worst moment, a
 //! table that others lock, or an error.
 
+mod common;
+
+use common::{Between, COMMIT};
 use misan_database::testing::{self, ask, beside, Own};
 use misan_database::{Database, Error, Place};
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_secs(20);
-/// As it goes over the line. A step also begins with the word COMMITTED.
-const COMMIT: &str = "COMMIT\0";
 
 fn place() -> (tempfile::TempDir, Place) {
     let dir = tempfile::tempdir().unwrap();
@@ -62,65 +60,6 @@ fn awaited(table: &str) -> String {
 
 fn waiting(table: &str) -> String {
     format!("SELECT 'yes' FROM pg_locks WHERE relation = 'misan.{table}'::regclass AND NOT granted")
-}
-
-/// Stands between a program and the server. Once the program sends what `swallow` says, the server still gets it, but its answer
-/// doesn't come back, and the program's line is gone. The server isn't told, as when a network breaks.
-struct Between {
-    port: u16,
-    swallow: Arc<Mutex<Option<&'static str>>>,
-    /// Lets no new line through.
-    closed: Arc<AtomicBool>,
-}
-
-impl Between {
-    fn new(to: u16) -> Between {
-        let door = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = door.local_addr().unwrap().port();
-        let (swallow, closed) = (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
-        let (what, shut) = (swallow.clone(), closed.clone());
-        std::thread::spawn(move || {
-            for program in door.incoming().map_while(Result::ok) {
-                if !shut.load(Ordering::SeqCst) {
-                    pass_on(program, TcpStream::connect(("127.0.0.1", to)).unwrap(), what.clone());
-                }
-            }
-        });
-        Between { port, swallow, closed }
-    }
-
-    fn swallow(&self, what: &'static str) {
-        *self.swallow.lock().unwrap() = Some(what);
-    }
-}
-
-fn pass_on(program: TcpStream, server: TcpStream, swallow: Arc<Mutex<Option<&'static str>>>) {
-    let gone = Arc::new(AtomicBool::new(false));
-    let (mut from, mut to, is_gone) = (program.try_clone().unwrap(), server.try_clone().unwrap(), gone.clone());
-    std::thread::spawn(move || {
-        let mut piece = vec![0; 1 << 16];
-        while let Some(n) = from.read(&mut piece).ok().filter(|n| *n > 0) {
-            let mut what = swallow.lock().unwrap();
-            if what.is_some_and(|w| piece[..n].windows(w.len()).any(|p| p == w.as_bytes())) {
-                *what = None;
-                is_gone.store(true, Ordering::SeqCst);
-            }
-            let _ = to.write_all(&piece[..n]);
-        }
-        if !is_gone.load(Ordering::SeqCst) {
-            let _ = to.shutdown(Shutdown::Both);
-        }
-    });
-    let (mut from, mut to) = (server, program);
-    std::thread::spawn(move || {
-        let mut piece = vec![0; 1 << 16];
-        while let Some(n) = from.read(&mut piece).ok().filter(|n| *n > 0) {
-            if gone.load(Ordering::SeqCst) || to.write_all(&piece[..n]).is_err() {
-                let _ = to.shutdown(Shutdown::Both);
-            }
-        }
-        let _ = to.shutdown(Shutdown::Both);
-    });
 }
 
 /// It is ours from the start, and free for others as soon as it is given back.

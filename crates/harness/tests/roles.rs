@@ -1,6 +1,8 @@
 //! Agents with instructions of their own, and models for side tasks.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::Agent;
@@ -11,7 +13,7 @@ use misan_harness::record::Recorder;
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::json;
 use std::io;
 use std::path::PathBuf;
@@ -124,7 +126,7 @@ async fn a_changed_file_is_announced_and_the_prompt_stays_the_same_also_after_a_
     let model = Does::new(|_, _| says("ok"));
     let config = |resume| {
         let mut c = p.config(model.clone(), if resume { None } else { Some("ada") });
-        let s = Store::open(&store).unwrap();
+        let s = stores::open(&store);
         c.resume = resume.then(|| s.list(&Which::default()).unwrap()[0].id.clone());
         c.store = Some(s);
         c
@@ -140,7 +142,7 @@ async fn a_changed_file_is_announced_and_the_prompt_stays_the_same_also_after_a_
     a.say("4", &mut |_| {}).await.unwrap();
     let sent = model.sent.lock().unwrap();
     assert!(sent.len() == 4 && sent.iter().all(|(system, _)| *system == sent[0].0));
-    assert_eq!(Store::open(&store).unwrap().list(&Which { agent: Some("ada".into()), ..Which::default() }).unwrap().len(), 1);
+    assert_eq!(stores::open(&store).list(&Which { agent: Some("ada".into()), ..Which::default() }).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -502,19 +504,19 @@ async fn a_session_saved_with_fewer_files_to_watch_hears_of_a_new_one_too() {
         let model = Does::new(|_, _| says("ok"));
         let config = |resume: Option<String>| {
             let mut c = p.config(model.clone(), None);
-            (c.store, c.resume) = (Some(Store::open(&store).unwrap()), resume);
+            (c.store, c.resume) = (Some(stores::open(&store)), resume);
             c
         };
         let mut a = session::start(config(None)).await.unwrap();
         a.say("1", &mut |_| {}).await.unwrap();
         drop(a);
-        let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
-        let db = rusqlite::Connection::open(store.join("sessions.db")).unwrap();
-        let saved: String = db.query_row("SELECT data FROM state WHERE key = 'prompt'", [], |r| r.get(0)).unwrap();
+        let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
+        let saved = stores::ask(&store, "SELECT data FROM misan.state WHERE key = 'prompt'");
         let mut prompt: serde_json::Value = serde_json::from_str(&saved).unwrap();
         prompt["sources"].as_array_mut().unwrap().retain(|s| s["path"].as_str().unwrap().ends_with(kept));
         assert_eq!(prompt["sources"].as_array().unwrap().len(), 1);
-        db.execute("UPDATE state SET data = ?1 WHERE key = 'prompt'", [prompt.to_string()]).unwrap();
+        let prompt = prompt.to_string().replace('\'', "''");
+        stores::beside(&store, &format!("UPDATE misan.state SET data = '{prompt}' WHERE key = 'prompt'"));
         std::fs::write(p.root.join(new), "new rules").unwrap();
         let mut a = session::start(config(Some(id))).await.unwrap();
         a.say("2", &mut |_| {}).await.unwrap();

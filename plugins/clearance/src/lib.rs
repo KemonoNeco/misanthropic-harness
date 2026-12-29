@@ -7,12 +7,15 @@
 //! What is learned in one conversation reaches others, through memories, notes, skills and the history. So it is also noted from which
 //! folders all of them read, and a session that gets what was learned needs all of these cleared.
 //!
+//! The lists are in the database, for all programs of a home. If they can't be asked, nothing goes out.
+//!
 //! A command does not say what it reads. The folders that stand in it count, and the one that it runs in.
 
 mod book;
 
 pub use book::Clearance;
 
+use book::Book;
 use futures::future::BoxFuture;
 use misan_harness::agent::Summaries;
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
@@ -23,6 +26,7 @@ use misan_harness::settings::{display, Settings};
 use misan_harness::tools::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::{LazyCell, OnceCell};
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -130,9 +134,10 @@ impl Session {
         Arc::new(Through { model, service: service.map(String::from), is: Is::Reviewer, session: self.clone() })
     }
 
-    /// Whether a request could go to this service now. For what chooses between models.
+    /// Whether a request could go to this service now. For what chooses between models. Without an answer of the database within a few
+    /// seconds, it could not.
     pub fn may_see(&self, service: &str) -> bool {
-        self.against(service).is_ok_and(|all| all.is_empty())
+        self.clearance.load_soon().is_ok_and(|book| self.against(service, &book).is_empty())
     }
 
     fn now(&self) -> std::sync::MutexGuard<'_, Now> {
@@ -140,23 +145,20 @@ impl Session {
     }
 
     /// What keeps a request from going to this service.
-    fn against(&self, service: &str) -> io::Result<Vec<PathBuf>> {
+    fn against(&self, service: &str, book: &Book) -> Vec<PathBuf> {
         if self.learned {
-            self.learn()?;
+            self.learn(book);
         }
-        let all = self.now().read.clone();
-        self.clearance.not_cleared(service, &all)
+        book.not_cleared(service, &self.now().read)
     }
 
     /// Counts all that any session read as read by this one. It stays in the conversation, also if that goes on without memories.
-    fn learn(&self) -> io::Result<()> {
-        let all = self.clearance.read()?;
+    fn learn(&self, book: &Book) {
         let mut now = self.now();
-        if !all.is_subset(&now.read) {
-            now.read.extend(all);
+        if !book.read.is_subset(&now.read) {
+            now.read.extend(book.read.iter().cloned());
             now.save();
         }
-        Ok(())
     }
 
     /// Notes that the session had to do with these folders. Saved first, so that no cut can lose it.
@@ -168,8 +170,9 @@ impl Session {
         Ok(())
     }
 
-    /// The folders that this call has to do with, apart from those that the session already had.
-    fn folders(&self, look: &Look, settings: &Settings) -> Vec<PathBuf> {
+    /// The folders that this call has to do with, apart from those that the session already had. `book` gives the lists, or nothing if they
+    /// can't be read.
+    fn folders<'b>(&self, look: &Look, settings: &Settings, book: impl Fn() -> Option<&'b Book>) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = match look.access {
             Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().map(|p| folder_of(p)).collect(),
             Access::Shell(c) => named(c, look.project),
@@ -186,7 +189,7 @@ impl Session {
             !f.starts_with(look.project) && !settings.in_project(f) && !known.iter().any(|k| f.starts_with(k)) && !self.clearance.is_own(f)
         });
         if !others.is_empty() {
-            let all = self.clearance.read().map_or(others, |all| all.into_iter().collect());
+            let all = book().map_or(others, |b| b.read.iter().cloned().collect());
             found.extend(all.into_iter().filter(|f| !known.iter().any(|k| f.starts_with(k))));
         }
         found.sort();
@@ -196,7 +199,10 @@ impl Session {
 
     /// Why the user has to be asked about this call.
     fn asks(&self, look: &Look, settings: &Settings) -> Option<String> {
-        let folders = self.folders(look, settings);
+        // Asked for once at most, and only if it is needed. No thread waits for this, so not for long either.
+        let lists = LazyCell::new(|| self.clearance.load_soon().ok());
+        let book = || (*lists).as_ref();
+        let folders = self.folders(look, settings, book);
         let service = {
             let mut now = self.now();
             now.called.extend(folders.iter().cloned());
@@ -206,7 +212,9 @@ impl Session {
         let list = |all: &[PathBuf]| all.iter().map(|p| display(p)).collect::<Vec<_>>().join("\n");
         if let Some(service) = service {
             // Without the list, nothing is cleared.
-            let new = self.clearance.not_cleared(&service, &folders.iter().cloned().collect()).unwrap_or(folders.clone());
+            let new = if folders.is_empty() { vec![] } else {
+                book().map_or_else(|| folders.clone(), |b| b.not_cleared(&service, &folders.iter().cloned().collect()))
+            };
             if !new.is_empty() {
                 why.push(format!("May {service} see what is in here, now and later?\n{}", list(&new)));
                 let mut now = self.now();
@@ -216,18 +224,25 @@ impl Session {
             }
         }
         if look.leaves && !self.may_send {
-            if self.learned && self.learn().is_err() {
-                why.push("This can send something to another computer, and it can't be told what the conversation knows.".into());
+            match book() {
+                Some(b) if self.learned => self.learn(b),
+                None if self.learned => why.push("This can send something to another computer, and it can't be told what the conversation knows.".into()),
+                _ => {}
             }
             let mut all = self.now().read.clone();
             all.extend(folders);
-            let private = self.clearance.private(&all).unwrap_or(all.into_iter().collect());
+            let private = book().map_or_else(|| all.iter().cloned().collect(), |b| b.private(&all));
             if !private.is_empty() {
                 why.push(format!("This can send something to another computer, and the conversation knows what is in:\n{}", list(&private)));
             }
         }
         (!why.is_empty()).then(|| why.join("\n\n"))
     }
+}
+
+/// Runs work with the database on a thread for that, since async work can't wait for it.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(io::Error::other)?
 }
 
 fn call_text(look: &Look) -> String {
@@ -308,7 +323,15 @@ impl Plugin for Session {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        to.guard(self.clearance.folder());
+        if let Some(server) = self.clearance.server() {
+            let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
+            if real(server).starts_with(real(to.settings().project())) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "The database with the cleared folders must not lie in the project."));
+            }
+            // Its password is enough to clear a folder.
+            to.lock_away(server);
+        }
+        self.clearance.old_folder().into_iter().for_each(|f| to.guard(f));
         let state = to.state();
         // What can't be read may have known everything.
         let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false }));
@@ -321,7 +344,7 @@ impl Plugin for Session {
         }
         // What it once knew is still in its messages.
         if self.learned || !apart {
-            self.learn()?;
+            self.learn(&self.clearance.load()?);
         }
         self.note(&before)?;
         let (session, settings) = (self.clone(), to.settings().clone());
@@ -338,26 +361,31 @@ struct Notes {
 
 impl Hooks for Notes {
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
-        let done = || -> io::Result<()> {
-            let folders = self.session.folders(call, &self.settings);
-            let (service, asked) = {
-                let mut now = self.session.now();
-                let text = call_text(call);
-                let at = now.asked.iter().position(|(c, _)| *c == text);
-                (now.service.clone(), at.map(|i| now.asked.remove(i).1).unwrap_or_default())
-            };
+        let session = self.session.clone();
+        let lists = OnceCell::new();
+        let folders = session.folders(call, &self.settings, || lists.get_or_init(|| session.clearance.load_soon()).as_ref().ok());
+        if let Some(Err(e)) = lists.into_inner() {
+            return Box::pin(async move { Err(format!("The list of folders that were read can't be read: {e}.")) });
+        }
+        let (service, asked) = {
+            let mut now = session.now();
+            let text = call_text(call);
+            let at = now.asked.iter().position(|(c, _)| *c == text);
+            (now.service.clone(), at.map(|i| now.asked.remove(i).1).unwrap_or_default())
+        };
+        let done = move || -> io::Result<()> {
             if let Some(service) = service {
                 // The call runs, so the user said yes to these.
-                asked.iter().try_for_each(|f| self.session.clearance.allow(&service, f))?;
-                let new = self.session.clearance.not_cleared(&service, &folders.iter().cloned().collect())?;
+                asked.iter().try_for_each(|f| session.clearance.allow(&service, f))?;
+                let folders = folders.iter().cloned().collect::<BTreeSet<_>>();
+                let new = if folders.is_empty() { vec![] } else { session.clearance.not_cleared(&service, &folders)? };
                 if let Some(f) = new.first() {
                     return Err(io::Error::other(format!("{service} may not see what is in {}", display(f))));
                 }
             }
-            if folders.is_empty() { Ok(()) } else { self.session.note(&folders) }
+            if folders.is_empty() { Ok(()) } else { session.note(&folders) }
         };
-        let done = done().map_err(|e| format!("{e}."));
-        Box::pin(async { done })
+        Box::pin(async { aside(done).await.map_err(|e| format!("{e}.")) })
     }
 
     /// Else something would be read that nobody noted.
@@ -401,19 +429,23 @@ impl Model for Through {
             self.session.now().service = self.service.clone();
         }
         let Some(service) = &self.service else { return self.model.reply(r, heard) };
-        let called = || {
-            let called = self.session.now().called.clone();
-            self.session.clearance.not_cleared(service, &called)
+        let (session, to, is) = (self.session.clone(), service.clone(), self.is);
+        let against = move || {
+            let book = session.clearance.load()?;
+            let all = session.against(&to, &book);
+            let called = |all: Vec<_>| if all.is_empty() { book.not_cleared(&to, &session.now().called) } else { all };
+            Ok(if is == Is::Reviewer { called(all) } else { all })
         };
-        let against = self.session.against(service).and_then(|all| if all.is_empty() && self.is == Is::Reviewer { called() } else { Ok(all) });
-        let why = match against {
-            Ok(all) if all.is_empty() => return self.model.reply(r, heard),
-            Ok(all) => {
-                let all: Vec<_> = all.iter().map(|p| display(p)).collect();
-                format!("this conversation has to do with what is in {}, and you have not cleared that for {service}", all.join(" and "))
-            }
-            Err(e) => format!("the list of cleared folders can't be read: {e}"),
-        };
-        Box::pin(async move { Err(ModelError::new(ErrorKind::Rejected, format!("Nothing was sent, since {why}."))) })
+        Box::pin(async move {
+            let why = match aside(against).await {
+                Ok(all) if all.is_empty() => return self.model.reply(r, heard).await,
+                Ok(all) => {
+                    let all: Vec<_> = all.iter().map(|p| display(p)).collect();
+                    format!("this conversation has to do with what is in {}, and you have not cleared that for {service}", all.join(" and "))
+                }
+                Err(e) => format!("the list of cleared folders can't be read: {e}"),
+            };
+            Err(ModelError::new(ErrorKind::Rejected, format!("Nothing was sent, since {why}.")))
+        })
     }
 }

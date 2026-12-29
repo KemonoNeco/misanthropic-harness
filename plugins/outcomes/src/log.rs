@@ -491,8 +491,12 @@ impl Log {
         self.ids()?.iter().map(|id| self.session(id)).collect()
     }
 
-    /// Deletes what is kept of sessions that are not in the store, with their cases in the queue. Returns how many.
+    /// Deletes what is kept of sessions that are not in the store, with their cases in the queue. Returns how many. As long as
+    /// sessions of an earlier version still have to be taken over, nothing is deleted.
     pub fn tidy(&self, store: &Store) -> io::Result<usize> {
+        if old_ones_wait(store)? {
+            return Ok(0);
+        }
         let mut gone = 0;
         for id in self.ids()? {
             if is_gone(store, &id)? {
@@ -510,6 +514,18 @@ impl Log {
         let all = self.sessions(store)?;
         Ok(all.into_iter().flat_map(|s| s.corrections.into_values()).filter(|p| p.right.is_some()).collect())
     }
+}
+
+/// Whether sessions of an earlier version lie beside the store and were never taken over, for example since that broke off. They
+/// would look as if they had been deleted. `crates/import` takes them over and notes it under these names. It is only for programs
+/// that use it, so that nothing else has to know the old format.
+pub fn old_ones_wait(store: &Store) -> io::Result<bool> {
+    let file = store.folder().join("sessions.db");
+    if !file.is_file() {
+        return Ok(false);
+    }
+    let name = file.canonicalize()?.to_string_lossy().into_owned();
+    Ok(!store.kept_for_all()?.get("taken over").is_some_and(|all| all.contains_key(&name)))
 }
 
 pub(crate) fn is_gone(store: &Store, session: &str) -> io::Result<bool> {

@@ -516,9 +516,9 @@ async fn a_saved_session_goes_on_in_a_new_container() {
     needs_docker!("a_saved_session_goes_on_in_a_new_container");
     let saved = tempfile::tempdir().unwrap();
     let folder = saved.path().join("sessions");
-    let store = misan_harness::store::Store::open(&folder).unwrap();
+    let store = misan_testkit::store(&folder);
     let r = Rig::with(false, |r| r, move |mut c| {
-        c.store = Some(misan_harness::store::Store::open(&folder).unwrap());
+        c.store = Some(misan_testkit::store(&folder));
         c.resume = c.store.as_ref().unwrap().list(&Default::default()).unwrap().first().map(|s| s.id.clone());
         only_tools(c)
     })

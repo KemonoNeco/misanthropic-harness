@@ -100,10 +100,11 @@ fn failed(e: Wrong) -> String {
 }
 
 /// Which events `e` of which sessions `s` an agent may see: those of the agent `$1`, in the projects `$2` or the session `$3`.
-fn own(t: &Step, [agent, projects, session]: [&str; 3]) -> String {
-    let is = if t.is_postgres() { "IS NOT DISTINCT FROM" } else { "IS" };
-    let one_of = t.one_of(projects);
-    format!("e.kind = 'message' AND s.agent {is} {agent} AND (s.id = {session} OR (s.archived = FALSE AND s.project {one_of}))")
+fn own([agent, projects, session]: [&str; 3]) -> String {
+    format!(
+        "e.kind = 'message' AND s.agent IS NOT DISTINCT FROM {agent}
+         AND (s.id = {session} OR (s.archived = FALSE AND s.project = ANY({projects})))"
+    )
 }
 
 /// Whether a line may be from the middle of a private key. The last one can be short.
@@ -250,7 +251,7 @@ impl History {
             let which = format!(
                 "{} AND NOT (e.session = $6 AND e.agent = '' AND e.id > coalesce(
                  (SELECT max(id) FROM events WHERE session = $6 AND agent = '' AND kind = 'fresh'), 0))",
-                own(t, ["$4", "$5", "$6"])
+                own(["$4", "$5", "$6"])
             );
             let values = [self.agent.as_deref().into(), Value::All(projects), (&self.session).into()];
             // More than are shown, since branches of a session hold the same messages.
@@ -303,7 +304,7 @@ impl History {
         let none = || format!("There is no message {id} in the history of this project. HistorySearch gives the numbers.");
         let look = |t: &mut Step| {
             let values = [id.into(), self.agent.as_deref().into(), Value::All(&projects), (&self.session).into()];
-            let own = own(t, ["$2", "$3", "$4"]);
+            let own = own(["$2", "$3", "$4"]);
             let sql = format!("SELECT e.session, e.agent FROM events e JOIN sessions s ON s.id = e.session WHERE e.id = $1 AND {own}");
             let Some((session, agent)) = t.row(&sql, &values, |r| Ok((r.text(0)?, r.text(1)?)))? else { return Ok(None) };
             let mut some = |which: &str, most: usize| {

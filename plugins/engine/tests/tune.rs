@@ -56,6 +56,8 @@ struct Pc {
     /// All that was started, and when.
     log: Vec<(Options, Duration)>,
     looked_free: bool,
+    /// How many tokens it says a conversation can have.
+    context: Option<u64>,
     stop_after: usize,
     /// How fast each start writes, over and over. Empty if the settings say it.
     script: Vec<f64>,
@@ -90,7 +92,7 @@ impl Pc {
             free_from: vec![],
             breaks: BTreeMap::new(),
             log: vec![],
-            looked_free: false,
+            looked_free: false, context: None,
             stop_after: usize::MAX,
             script: vec![],
             takes_mb: vec![20_000],
@@ -175,7 +177,7 @@ impl Lab for Pc {
             };
             let samples = (0..3).map(&mut sample).collect();
             let took = on_card.map_or(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()], |(_, took)| took);
-            Ok(Measured { samples, memory_mb: Some(took).filter(|mb| *mb > 0), context: on_card.map(|(_, took)| took), ..Measured::default() })
+            Ok(Measured { samples, memory_mb: Some(took).filter(|mb| *mb > 0), context: self.context.or(on_card.map(|(_, took)| took)), ..Measured::default() })
         })();
         Box::pin(async move { result })
     }
@@ -683,6 +685,14 @@ fn a_recheck_wants_most_of_the_speed_and_never_starts_a_tune() {
     assert_eq!(check(Pc::new(1), &less(19_100)).0, Recheck::Keep);
     assert!(matches!(check(Pc::new(1), &less(19_000)).0, Recheck::TuneAgain(why) if why.contains("20000 MB")));
     assert_eq!(check(Pc::new(1), &Measured { memory_mb: None, ..before.clone() }).0, Recheck::Keep);
+    // As fast as before, but with less room for a conversation.
+    let holds = |tokens| Measured { context: Some(tokens), ..before.clone() };
+    let mut now = Pc::new(1);
+    now.context = Some(16_384);
+    assert!(matches!(check(now, &holds(32_768)), (Recheck::TuneAgain(why), 2) if why.contains("only have 16384 tokens, and could have 32768")));
+    let mut now = Pc::new(1);
+    now.context = Some(32_000);
+    assert_eq!(check(now, &holds(32_768)).0, Recheck::Keep);
     let mut busy = Pc::new(1);
     busy.busy_until = Duration::MAX;
     assert_eq!(check(busy, &before), (Recheck::TooBusy("a game runs".into()), 0));

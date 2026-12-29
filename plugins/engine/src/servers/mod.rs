@@ -242,6 +242,17 @@ pub trait Server: Send + Sync {
     /// The arguments that start it.
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String>;
 
+    /// The same settings for a start that only answers the test requests, which go to this computer alone. The error says which of them
+    /// would keep the requests from getting there.
+    fn for_tests(&self, options: &Options) -> Result<Options, String> {
+        Ok(options.clone())
+    }
+
+    /// The cards of the computer that it leaves alone with these settings, by number, as far as that is known.
+    fn unused(&self, _facts: &Facts, _options: &Options) -> Vec<usize> {
+        vec![]
+    }
+
     /// Whether a variable with this name would change its settings behind the back of the user. The server is started without it.
     fn is_setting(&self, variable: &str) -> bool;
 

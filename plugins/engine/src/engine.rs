@@ -229,9 +229,13 @@ impl Bench {
         Ok(Proposal { options: plan.options, planned, tuned, measured: None })
     }
 
-    /// The settings that the last tune recommends, if all is still as it was then.
+    /// The settings that the last tune recommends, if all is still as it was then. One that was stopped or failed says nothing, so the
+    /// one before it still counts.
     pub async fn from_tune(&self) -> Result<Proposal, String> {
-        let Some(t) = self.home.newest::<Tuned>("tune")? else { return Err("There is no tune yet. Start one with: misan-engine tune".into()) };
+        let ended = |t: &Tuned| matches!(t.report.outcome, Outcome::Faster | Outcome::AlreadyFastest);
+        let Some(t) = self.home.newest::<Tuned>("tune", ended)? else {
+            return Err("There is no tune yet that came to an end. Start one with: misan-engine tune".into());
+        };
         let (Outcome::Faster, Some(after)) = (&t.report.outcome, &t.report.after) else {
             return Err("The last tune found nothing faster, so there is nothing to apply.".into());
         };
@@ -281,12 +285,20 @@ impl Bench {
         if settings.is_empty() { Ok(last) } else { Err(format!("Your settings changed since they were measured: {}.", settings.join("; "))) }
     }
 
-    /// What changed since the settings were measured or checked last, such as the driver. `None` if there is nothing to compare.
+    /// What changed since settings were measured or checked last, such as the driver or the program. That is also told if the settings
+    /// themselves were edited since then. `None` if there is nothing to compare.
     pub async fn updated(&self) -> Result<Option<Vec<String>>, String> {
-        let Ok(last) = self.measured() else { return Ok(None) };
+        let Some(last) = self.home.last(&self.settings)? else { return Ok(None) };
         let then = last.rechecked.unwrap_or(last.identity);
         let now = self.identity(&self.settings.own.options, then.context).await?;
+        // The user knows of those edits.
+        let then = Identity { options: now.options.clone(), ..then };
         Ok(Some(news(&then, &now)))
+    }
+
+    /// Whether the settings are those that were measured, so that a recheck can compare them.
+    pub fn is_measured(&self) -> bool {
+        self.measured().is_ok()
     }
 
     /// Measures whether the applied settings are still as fast. Only suggests a tune, and never starts one.

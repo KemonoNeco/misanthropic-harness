@@ -1,10 +1,11 @@
-//! What is kept between looks: the counts of the day and what failed. One small file, and locks for those who use it.
+//! What is kept between looks: the counts of the day and what failed. One small text in the database, for all programs.
 
 use crate::{Due, Item, Now, SetAside, Waits, FAILURES};
+use misan_database::{random, Database, Error, Held, Shared};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -17,14 +18,20 @@ pub struct Limits {
     pub for_a_run: u64,
 }
 
-const STATE: &str = "upkeep.json";
+/// The name of the state in the database, and of the right to do jobs.
+const NAME: &str = "upkeep";
+const WORK: &str = "upkeep work";
+/// Where earlier versions kept the state.
+const OLD: &str = "upkeep.json";
+/// Where a state goes that can't be read.
+const BROKEN: &str = "upkeep.broken.json";
 const HOUR: i64 = 60 * 60;
 const DAY: i64 = 24 * HOUR;
 /// How long to wait after the first failure, and after the second. A lost connection should not use up all tries at once.
 const WAITS: [i64; 2] = [HOUR / 2, 4 * HOUR];
 /// A failure this old does not count any more.
-const OLD: i64 = 30 * DAY;
-/// How long to wait for another program that changes the state, which takes only a moment.
+const FORGOTTEN: i64 = 30 * DAY;
+/// How long to wait for an earlier version that uses its files.
 const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Times are seconds since 1970 in UTC.
@@ -63,6 +70,9 @@ struct Trouble {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Running {
+    /// Tells this run from all others.
+    #[serde(default)]
+    id: String,
     job: String,
     key: String,
     #[serde(default)]
@@ -71,12 +81,22 @@ pub(crate) struct Running {
     tokens: u64,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) enum End {
     /// Whether that is true is only known after [`State::check`].
     Done,
     /// It counts neither as a run nor as a failure.
     Stopped,
     Failed(String),
+}
+
+/// How a run ended, if that could not be saved since the database was away. Else it would count as a crash later.
+#[derive(Clone, Debug)]
+pub(crate) struct Unsaved {
+    pub running: Running,
+    pub spent: u64,
+    pub end: End,
+    pub now: Now,
 }
 
 impl OfJob {
@@ -110,7 +130,7 @@ impl State {
             (self.day, self.since) = (day, day * DAY - ahead);
             for job in self.jobs.values_mut() {
                 (job.runs, job.tokens) = (0, 0);
-                job.trouble.retain(|_, t| t.failures >= FAILURES || at - t.at < OLD);
+                job.trouble.retain(|_, t| t.failures >= FAILURES || at - t.at < FORGOTTEN);
             }
         }
     }
@@ -140,7 +160,8 @@ impl State {
         let left = limits.tokens.saturating_sub(of.tokens);
         of.runs += 1;
         of.tokens += limits.for_a_run;
-        let running = Running { job: job.into(), key: due.key.clone(), since: moment(due.since), tokens: limits.for_a_run };
+        let (key, since) = (due.key.clone(), moment(due.since));
+        let running = Running { id: random(), job: job.into(), key, since, tokens: limits.for_a_run };
         self.running = Some(running.clone());
         (running, left)
     }
@@ -176,6 +197,15 @@ impl State {
         true
     }
 
+    /// Counts how a run ended that seems to go on here. False if it is another one.
+    pub fn mend(&mut self, late: &Unsaved) -> bool {
+        let is_it = self.running.as_ref().is_some_and(|r| r.id == late.running.id);
+        if is_it {
+            self.end(&late.running, late.spent, late.end.clone(), late.now);
+        }
+        is_it
+    }
+
     fn all_aside(&mut self) -> impl Iterator<Item = (SetAside, &mut bool)> {
         self.jobs.iter_mut().flat_map(|(job, of)| {
             of.trouble.iter_mut().filter(|(_, t)| t.failures >= FAILURES).map(move |(key, t)| {
@@ -193,92 +223,133 @@ impl State {
         self.all_aside().filter_map(|(a, told)| (!std::mem::replace(told, true)).then_some(a)).collect()
     }
 
+    /// These could not be told after all.
+    pub fn not_told(&mut self, those: &[SetAside]) {
+        self.all_aside().filter(|(a, _)| those.contains(a)).for_each(|(_, told)| *told = false);
+    }
+
     pub fn forgive(&mut self, item: &Item) -> bool {
         self.jobs.get_mut(&item.job).is_some_and(|of| of.trouble.remove(&item.key).is_some())
     }
 }
 
-/// The folder with the state. The system lets go of each lock if a program ends, however it does.
-pub(crate) struct Files {
+/// The state in the database, and the folder in which earlier versions kept it.
+pub(crate) struct Kept {
+    pub db: Database,
     pub folder: PathBuf,
+    state: Shared,
 }
 
-impl Files {
-    pub fn open(folder: &Path) -> io::Result<Files> {
+impl Kept {
+    /// Takes over what an earlier version left in the folder, once. Its file stays as it is.
+    pub fn open(db: &Database, folder: &Path) -> io::Result<Kept> {
         let mut new = std::fs::DirBuilder::new();
         new.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
         new.create(folder)?;
-        Ok(Files { folder: std::path::absolute(folder)? })
-    }
-
-    /// Locked by every program in which the user waits for an answer.
-    pub fn busy(&self) -> PathBuf {
-        self.folder.join("busy.lock")
+        let folder = std::path::absolute(folder)?;
+        // Kept until all is saved, so that an earlier version changes nothing meanwhile.
+        let (mut locks, mut is_open) = (vec![], false);
+        let state = db.shared(NAME, || {
+            locks = vec![earlier(&folder.join("state.lock"))?];
+            let work = earlier(&folder.join("work.lock"));
+            is_open = work.is_err();
+            locks.push(work?);
+            take_over(&folder)
+        });
+        let state = state.map_err(|e| if is_open { io::Error::new(io::ErrorKind::WouldBlock, e) } else { e.into() })?;
+        Ok(Kept { db: db.clone(), folder, state })
     }
 
     /// The right to do jobs, for as long as this is kept. Nothing if another program has it.
-    pub fn work(&self) -> Result<Option<File>, String> {
-        let file = lock_file(&self.folder.join("work.lock")).map_err(cant)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(e)) => Err(cant(e)),
-        }
+    pub fn work(&self) -> Result<Option<Held>, Error> {
+        self.db.hold(WORK)
     }
 
-    /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between.
-    pub fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, String> {
-        let _alone = self.hold()?;
-        let path = self.folder.join(STATE);
-        let before = match std::fs::read(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
-            Err(e) => return Err(cant(e)),
+    /// Whether that right is still ours. Another program can have it if the line to the database broke off.
+    pub fn still_ours(&self, work: &Held) -> Result<(), Error> {
+        self.db.look(|w| work.check(w))
+    }
+
+    /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between. With `work`, only
+    /// as long as that is ours. If the line breaks off, `change` can run again, but it counts once.
+    pub fn change<T>(&self, work: Option<&Held>, mut change: impl FnMut(&mut State) -> T) -> Result<T, Error> {
+        let mut done = None;
+        let step = |before: &str| {
+            let mut state = match serde_json::from_str(before) {
+                Ok(state) => state,
+                // Only a hand or another version does that. Without a new start, nothing would be done ever again.
+                Err(_) => {
+                    put_aside(&self.folder, before.as_bytes())?;
+                    State::default()
+                }
+            };
+            done = Some(change(&mut state));
+            let after = json(&state)?;
+            // What was done is not given as the answer, since the database keeps those for a day.
+            Ok(((after != before).then_some(after), String::new()))
         };
-        let mut state = match serde_json::from_slice(&before) {
+        match work {
+            Some(work) => self.state.change_while(work, step)?,
+            None => self.state.change(step)?,
+        };
+        done.ok_or_else(|| Error::Other("Nothing was changed.".into()))
+    }
+}
+
+/// The first state: that of the old file, if there is one.
+fn take_over(folder: &Path) -> Result<String, Error> {
+    let state = match std::fs::read(folder.join(OLD)) {
+        Ok(text) => match serde_json::from_slice(&text) {
             Ok(state) => state,
-            Err(_) if before.is_empty() => State::default(),
-            // Only a damaged disk or a hand does that. Without a new start, nothing would be done ever again.
             Err(_) => {
-                std::fs::rename(&path, self.folder.join("upkeep.broken.json")).map_err(cant)?;
+                put_aside(folder, &text)?;
                 State::default()
             }
-        };
-        let done = change(&mut state);
-        let after = serde_json::to_vec_pretty(&state).map_err(|e| cant(e.into()))?;
-        if after != before {
-            // It is there whole or not at all, whatever happens meanwhile.
-            let mut new = tempfile::NamedTempFile::new_in(&self.folder).map_err(cant)?;
-            new.write_all(&after).and_then(|()| new.as_file().sync_all()).map_err(cant)?;
-            new.persist(&path).map_err(|e| cant(e.error))?;
-        }
-        Ok(done)
-    }
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => State::default(),
+        Err(e) => return Err(file(e)),
+    };
+    json(&state)
+}
 
-    fn hold(&self) -> Result<File, String> {
-        let file = lock_file(&self.folder.join("state.lock")).map_err(cant)?;
-        let since = Instant::now();
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(file),
-                Err(TryLockError::Error(e)) => return Err(cant(e)),
-                Err(TryLockError::WouldBlock) if since.elapsed() > PATIENCE => {
-                    return Err("Another program is changing the state of the upkeep and does not finish.".into());
-                }
-                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+fn put_aside(folder: &Path, text: &[u8]) -> Result<(), Error> {
+    std::fs::write(folder.join(BROKEN), text).map_err(file)
+}
+
+fn json(state: &State) -> Result<String, Error> {
+    serde_json::to_string(state).map_err(|e| file(e.into()))
+}
+
+/// The lock of an earlier version. Nothing if there never was one.
+fn earlier(path: &Path) -> Result<Option<File>, Error> {
+    let lock = match OpenOptions::new().write(true).open(path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(file(e)),
+    };
+    let since = Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(Some(lock)),
+            Err(TryLockError::Error(e)) => return Err(file(e)),
+            Err(TryLockError::WouldBlock) if since.elapsed() > PATIENCE => {
+                return Err(Error::Other("An earlier version of this program does its upkeep just now. Close it, or wait until it \
+                                         is done."
+                    .into()));
             }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
         }
     }
 }
 
-pub(crate) fn lock_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).truncate(false).write(true).open(path)
+fn file(e: io::Error) -> Error {
+    Error::Other(format!("Can't use the old state of the upkeep: {e}."))
 }
 
-fn cant(e: io::Error) -> String {
-    format!("Can't use the state of the upkeep: {e}.")
+pub(crate) fn cant(e: Error) -> String {
+    format!("Can't use the state of the upkeep. {e}")
 }
 
 #[cfg(test)]
@@ -386,14 +457,65 @@ mod tests {
         assert_eq!(s.may("j", &due("k", 1), limits, at(17 * HOUR, 0)), Ok(()));
     }
 
+    fn open(folder: &Path) -> io::Result<Kept> {
+        Kept::open(&Database::open(misan_database::testing::place(folder)).unwrap(), folder)
+    }
+
     #[test]
     fn a_state_that_can_not_be_read_is_put_aside() {
+        let (dir, broken) = (tempfile::tempdir().unwrap(), "{\"day\": ");
+        let kept = open(dir.path()).unwrap();
+        kept.state.change(|_| Ok((Some(broken.into()), String::new()))).unwrap();
+        assert_eq!(kept.change(None, |s| s.day).unwrap(), 0);
+        assert_eq!(std::fs::read_to_string(dir.path().join(BROKEN)).unwrap(), broken);
+        kept.change(None, |s| s.day = 7).unwrap();
+        assert_eq!(kept.change(None, |s| s.day).unwrap(), 7);
+    }
+
+    #[test]
+    fn an_old_state_that_can_not_be_read_stays_and_the_count_begins_anew() {
+        let (dir, broken) = (tempfile::tempdir().unwrap(), "{\"day\": ");
+        std::fs::write(dir.path().join(OLD), broken).unwrap();
+        let kept = open(dir.path()).unwrap();
+        assert_eq!(kept.change(None, |s| s.day).unwrap(), 0);
+        for name in [OLD, BROKEN] {
+            assert_eq!(std::fs::read_to_string(dir.path().join(name)).unwrap(), broken);
+        }
+    }
+
+    #[test]
+    fn what_an_earlier_version_left_is_taken_over_once_and_not_while_that_works() {
         let dir = tempfile::tempdir().unwrap();
-        let files = Files::open(dir.path()).unwrap();
-        std::fs::write(dir.path().join(STATE), "{\"day\": ").unwrap();
-        assert_eq!(files.change(|s| s.day).unwrap(), 0);
-        assert!(dir.path().join("upkeep.broken.json").exists());
-        files.change(|s| s.day = 7).unwrap();
-        assert_eq!(files.change(|s| s.day).unwrap(), 7);
+        let old = |day: i64| {
+            let text = format!("{{\"day\": {day}, \"jobs\": {{\"j\": {{\"runs\": 3}}}}}}");
+            std::fs::write(dir.path().join(OLD), &text).unwrap();
+            text
+        };
+        old(1);
+        let lock = File::create(dir.path().join("work.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(open(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        let text = old(2);
+        drop(lock);
+        let kept = open(dir.path()).unwrap();
+        assert_eq!(kept.change(None, |s| (std::mem::replace(&mut s.day, 5), s.jobs["j"].runs)).unwrap(), (2, 3));
+        assert_eq!(std::fs::read_to_string(dir.path().join(OLD)).unwrap(), text);
+        assert_eq!(open(dir.path()).unwrap().change(None, |s| s.day).unwrap(), 5);
+    }
+
+    #[test]
+    fn a_run_whose_end_was_saved_late_is_no_crash_and_only_that_run() {
+        let limits = Limits { runs: 9, tokens: 100, for_a_run: 10 };
+        let mut s = State::default();
+        let late = |s: &mut State, end| {
+            let running = s.begin("j", &due("k", 1), limits).0;
+            Unsaved { running, spent: 4, end, now: at(0, 0) }
+        };
+        let first = late(&mut s, End::Stopped);
+        assert!(s.mend(&first) && !s.mend(&first) && !s.after_a_crash(at(0, 0)));
+        assert_eq!((s.jobs["j"].runs, s.jobs["j"].tokens, s.jobs["j"].trouble.len()), (0, 4, 0));
+        // Another program began one since.
+        let _other = late(&mut s, End::Done);
+        assert!(!s.mend(&first) && s.after_a_crash(at(0, 0)));
     }
 }

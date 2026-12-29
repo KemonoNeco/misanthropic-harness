@@ -59,10 +59,35 @@ pub enum Stop {
 /// `input` counts all input tokens, and `cached` the part of them that was read from a cache. `None` if the service did not
 /// say, which is not the same as nothing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(from = "SavedUsage", into = "SavedUsage")]
 pub struct Usage {
     pub input: u64,
     pub cached: Option<u64>,
     pub output: u64,
+}
+
+/// How it stands in a file. Builds from before `cached` could be not known take nothing but a number there, and two builds can use
+/// the same folder. So a 0 with a mark beside it, which they pass over, stands for what the service did not say.
+#[derive(Deserialize, Serialize)]
+struct SavedUsage {
+    input: u64,
+    #[serde(default)]
+    cached: Option<u64>,
+    output: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_not_told: bool,
+}
+
+impl From<SavedUsage> for Usage {
+    fn from(s: SavedUsage) -> Usage {
+        Usage { input: s.input, cached: s.cached.filter(|_| !s.cache_not_told), output: s.output }
+    }
+}
+
+impl From<Usage> for SavedUsage {
+    fn from(u: Usage) -> SavedUsage {
+        SavedUsage { input: u.input, cached: Some(u.cached.unwrap_or(0)), output: u.output, cache_not_told: u.cached.is_none() }
+    }
 }
 
 /// What the server itself measured while it made a reply. Nothing here comes from the clock of the harness, whose times also
@@ -309,6 +334,26 @@ fn same<'a>(r: &'a Reply, format: &str, model: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Two builds can use one folder, and the older one stops at anything but a number.
+    #[test]
+    fn a_cache_that_is_not_known_is_saved_so_that_older_builds_can_read_it() {
+        #[derive(Deserialize)]
+        struct Older {
+            cached: u64,
+        }
+        for cached in [None, Some(0), Some(7)] {
+            let usage = Usage { input: 9, cached, output: 1 };
+            let text = serde_json::to_string(&usage).unwrap();
+            assert_eq!(serde_json::from_str::<Older>(&text).unwrap().cached, cached.unwrap_or(0));
+            assert_eq!(serde_json::from_str::<Usage>(&text).unwrap(), usage);
+        }
+        // As builds in between wrote it.
+        let read = |text: &str| serde_json::from_str::<Usage>(text).unwrap().cached;
+        assert_eq!((read(r#"{"input":9,"cached":null,"output":1}"#), read(r#"{"input":9,"cached":3,"output":1}"#)), (None, Some(3)));
+    }
+
     #[test]
     fn what_servers_say_of_pictures_is_known() {
         // llama-server, Ollama, LM Studio and vLLM.

@@ -413,8 +413,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 - The list of exact facts goes by the form of words. It misses an id that looks like a plain word, and can list a word that only looks
   like an id. When it is full, it says how many are missing.
 - The ready reviewer was not tried with a real model. It makes mistakes like any model (A7), so measure one before you trust it.
-- `Http` can't know how much a model holds. Without `Http::window`, a conversation is summed up at 256,000 tokens, or once the
-  service rejects it as too long, which is recognised by common words in its message.
+- Few services say how much a model holds. `Sizes::find` takes that from the list of models of those that do, such as llama.cpp. Without
+  that and without `Http::window`, a conversation is summed up at 256,000 tokens, or once the service rejects it as too long, which
+  is recognised by common words in its message.
 - Nothing was run on macOS, against a real model, or with a real MCP or language server.
 
 **Test coverage**: 525 tests pass on 2026-12-22, on Windows. On Linux on 2026-12-23, with the base half of the next phase, 637 and

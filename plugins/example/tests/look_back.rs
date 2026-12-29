@@ -5,7 +5,7 @@ use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_plugin_example::look_back::look_back;
 use misan_testkit::{calls, says};
 use serde_json::json;
@@ -40,7 +40,7 @@ async fn it_writes_about_a_session_without_a_trace_in_the_list() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("p")).unwrap();
     std::fs::create_dir_all(dir.path().join("agents/ada")).unwrap();
-    let (model, store) = (Arc::new(Friend::default()), Store::open(&dir.path().join("sessions")).unwrap());
+    let (model, store) = (Arc::new(Friend::default()), misan_testkit::store(&dir.path().join("sessions")));
     let config = || {
         let mut c = Config::new(model.clone(), Settings::new(&dir.path().join("p")).unwrap(), Arc::new(Nobody));
         (c.agents, c.agent) = (Some(dir.path().join("agents")), Some("ada".into()));

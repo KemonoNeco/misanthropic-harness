@@ -1,8 +1,10 @@
 //! One round of work while nobody is there.
 
-use crate::state::{cut, date, seconds, Entry, Status, Task};
+use crate::aside::{aside, beside};
+use crate::state::{cant, cut, date, seconds, Entry, Over, State, Status, Task};
 use crate::{Heartbeat, OWN};
 use futures::future::BoxFuture;
+use misan_database::Held;
 use misan_harness::agent::{wrap_up_time, Ended, WRAP_UP};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Job, Question};
@@ -21,6 +23,8 @@ use std::time::{Duration, SystemTime};
 const END: &str = "EndRound";
 /// After this many failures in a row, a task waits for the user.
 const FAILURES: u32 = 3;
+/// The right to do a round, for one program at a time.
+const ROUND_LOCK: &str = "heartbeat round";
 /// Bytes of a log entry and of a report.
 const NOTE: usize = 1_500;
 const REPORT: usize = 6_000;
@@ -202,37 +206,39 @@ impl Heartbeat {
         format!("It is {}. The long task {}:\n{}{cut_off}", clock(now, utc_offset), t.name, t.whole(12, utc_offset))
     }
 
-    fn own_text(&self, place: &Path, now: i64, utc_offset: i32) -> Result<String, String> {
-        let (state, tasks) = (self.files.state()?, self.tasks()?);
+    fn own_text(&self, state: &State, place: &Path, now: i64, utc_offset: i32) -> Result<String, String> {
+        let tasks = self.tasks()?;
         let list = |all: Vec<String>| if all.is_empty() { "nothing yet".into() } else { all.join("\n") };
         let did = list(state.own.iter().map(|e: &Entry| format!("- {}: {}", date(e.at, utc_offset), cut(&e.text, 400))).collect());
         let open = list(tasks.iter().filter(|t| t.is_open()).map(|t| t.line(!t.by_others())).collect());
-        let left = self.left(&state.told, now, utc_offset);
+        let left = state.left(self.rhythm.tells, &date(now, utc_offset));
         let left = if left == 0 { "Today's unasked messages are used up, so leave out `tell`.".into() } else { format!("Unasked messages left for today: {left}.") };
         let cut_off = if state.own_running { "\n\nThe last round was cut off, and its work may be half done." } else { "" };
         Ok(format!("It is {}. {left} The folder that you can change files in is {}.\n\n## What you did by yourself lately\n{did}\n\n## Long tasks, which have rounds of their own\n{open}{cut_off}\n\nWork from your memory that is about security, such as an audit or a pentest, is not for this round: leave its files and notes closed, and take something else.", clock(now, utc_offset), misan_harness::settings::display(place)))
     }
 
-    fn left(&self, told: &(String, u32), now: i64, utc_offset: i32) -> u32 {
-        self.rhythm.tells.saturating_sub(if told.0 == date(now, utc_offset) { told.1 } else { 0 })
+    /// Takes the right to do a round, unless another program does one or did one since it was asked here what is due.
+    fn begins(&self) -> Result<Held, String> {
+        let held = self.files.db.hold(ROUND_LOCK).map_err(cant)?.ok_or("Another program does a round just now.")?;
+        // Only now, since nobody can end one any more.
+        let last = self.files.state()?.round;
+        if self.seen().as_ref().is_some_and(|seen| *seen != last) {
+            return Err("Another program did a round meanwhile.".into());
+        }
+        Ok(held)
     }
 
-    /// Saves in one step how a round ended.
+    /// Saves how a round went. What the state takes is saved even without the database.
+    fn over(&self, over: Over) -> Result<(), String> {
+        *self.seen() = Some(over.round.clone());
+        self.files.end(over)
+    }
+
     fn ended(&self, key: &str, end: End, now: i64, utc_offset: i32) -> Result<(), String> {
         let (did, tell) = (cut(end.did.trim(), NOTE), end.tell.map(|t| cut(t.trim(), REPORT)).filter(|t| !t.is_empty()));
+        let over = Over { tells: self.rhythm.tells, ..Over::new(key, now, utc_offset) };
         if key == OWN {
-            return self.files.change(|s| {
-                (s.last, s.last_own, s.own_running) = (now, now, false);
-                match tell {
-                    Some(t) if self.left(&s.told, now, utc_offset) > 0 => {
-                        let today = date(now, utc_offset);
-                        s.told = if s.told.0 == today { (today, s.told.1 + 1) } else { (today, 1) };
-                        s.did(now, &format!("{did} (The user was told.)"));
-                        s.report(now, OWN, &t);
-                    }
-                    _ => s.did(now, &did),
-                }
-            });
+            return self.over(Over { did, tell, ..over });
         }
         let is_done = self.files.change_task(key, |t| {
             t.note(now, &did);
@@ -245,14 +251,10 @@ impl Heartbeat {
             Ok(t.status == Status::Done)
         })?;
         // The user hears of the end in any case.
-        let tell = tell.or(is_done.then(|| format!("It is done. {did}")));
-        self.files.change(|s| {
-            s.last = now;
-            tell.iter().for_each(|t| s.report(now, key, t));
-        })
+        self.over(Over { tell: tell.or(is_done.then(|| format!("It is done. {did}"))), ..over })
     }
 
-    fn failed(&self, key: &str, why: &str, now: i64) -> Result<(), String> {
+    fn failed(&self, key: &str, why: &str, now: i64, utc_offset: i32) -> Result<(), String> {
         let why = cut(why, NOTE);
         let mut gives_up = false;
         if key != OWN {
@@ -267,16 +269,8 @@ impl Heartbeat {
                 Ok(())
             })?;
         }
-        self.files.change(|s| {
-            (s.last, s.own_running) = (now, false);
-            if key == OWN {
-                s.last_own = now;
-                s.did(now, &format!("The round failed: {why}"));
-            }
-            if gives_up {
-                s.report(now, key, &format!("It failed {FAILURES} times in a row and waits for you now. The last time: {why}"));
-            }
-        })
+        let tell = gives_up.then(|| format!("It failed {FAILURES} times in a row and waits for you now. The last time: {why}"));
+        self.over(Over { did: format!("The round failed: {why}"), tell, ..Over::new(key, now, utc_offset) })
     }
 }
 
@@ -286,28 +280,32 @@ fn clock(now: i64, utc_offset: i32) -> String {
 }
 
 /// Does what [`Heartbeat::due`] gave. The configuration is one as for a conversation in [`Heartbeat::place`]. If this is dropped before it
-/// ends, the round stays due, and the next one hears that the last was cut off.
+/// ends, the round stays due, and the next one hears that the last was cut off. Only one program does a round at a time. If another one was
+/// faster since [`Heartbeat::due`], or the database can't be asked, nothing is done, and that is no failure.
 pub async fn round(c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), Failed> {
-    let limit = how.time;
-    let ends = Ends::default();
-    let utc_offset = c.utc_offset.unwrap_or(0);
+    let asks = of.clone();
+    let held = aside(move || asks.begins()).await.and_then(|held| held).map_err(passing)?;
+    let (limit, utc_offset, ends) = (how.time, c.utc_offset.unwrap_or(0), Ends::default());
     let work = work(c, of, key, how, &ends);
     let done = match limit {
         Some(limit) => match tokio::time::timeout(limit, work).await {
             Ok(done) => done,
             // What it saved counts, though it did not come to its last word.
-            Err(_) => match taken(&ends) {
-                Some(end) => of.ended(key, end, seconds(SystemTime::now()), utc_offset).map_err(fatal),
-                None => Err(too_long(limit, "")),
-            },
+            Err(_) => taken(&ends).ok_or_else(|| too_long(limit, "")),
         },
         None => work.await,
     };
-    match &done {
-        Err(e) if !e.is_passing => of.failed(key, &e.why, seconds(SystemTime::now())).map_err(fatal)?,
-        _ => {}
-    }
-    done
+    let (of, key) = (of.clone(), key.to_string());
+    // What came of it is saved to the end, also if nobody waits for it any more, and only then another program may begin one.
+    let save = move || {
+        let (_held, now) = (held, seconds(SystemTime::now()));
+        match done {
+            Ok(end) => of.ended(&key, end, now, utc_offset).map_err(fatal),
+            Err(e) if e.is_passing => Err(e),
+            Err(e) => of.failed(&key, &e.why, now, utc_offset).map_err(fatal).and(Err(e)),
+        }
+    };
+    aside(save).await.map_err(fatal)?
 }
 
 fn taken(ends: &Ends) -> Option<End> {
@@ -322,20 +320,32 @@ fn too_long(limit: Duration, said: &str) -> Failed {
 
 /// For a round that can't even begin.
 pub fn cannot(of: &Heartbeat, key: &str, why: String) -> Failed {
-    let _ = of.failed(key, &why, seconds(SystemTime::now()));
+    let (of, key, theirs) = (of.clone(), key.to_string(), why.clone());
+    let _ = beside(move || of.failed(&key, &theirs, seconds(SystemTime::now()), 0));
     fatal(why)
+}
+
+/// Nothing was done, and later it can work.
+fn passing(why: String) -> Failed {
+    Failed { why, is_passing: true }
 }
 
 fn fatal(why: String) -> Failed {
     Failed { why, is_passing: false }
 }
 
-async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -> Result<(), Failed> {
+async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -> Result<End, Failed> {
     let (now, utc_offset) = (seconds(SystemTime::now()), c.utc_offset.unwrap_or(0));
     let is_own = key == OWN;
     let (text, writes, web) = if is_own {
-        let text = of.own_text(c.settings.project(), now, utc_offset).map_err(fatal)?;
-        of.files.change(|s| s.own_running = true).map_err(fatal)?;
+        let files = of.files.clone();
+        let change = move || files.change(|s| {
+            let before = s.clone();
+            s.own_running = true;
+            before
+        });
+        let before = aside(change).await.and_then(|before| before).map_err(passing)?;
+        let text = of.own_text(&before, c.settings.project(), now, utc_offset).map_err(fatal)?;
         (text, true, false)
     } else {
         let t = of.task(key).map_err(fatal)?;
@@ -355,6 +365,10 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
     c.hold_back.clear();
     c.off = vec![Feature::History, Feature::Agents, Feature::Workflows, Feature::Worktrees, Feature::Tasks];
     c.settings.guard(of.files.folder());
+    // Nobody is asked here, and its password opens all that is saved.
+    if let Some(server) = of.files.db.folder() {
+        c.settings.lock_away(server).map_err(fatal)?;
+    }
     let mut tools = vec!["Read", "Glob", "Grep", END];
     if writes {
         tools.extend(["Write", "Edit", "Script"]);
@@ -390,7 +404,7 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
     let ended = agent.go_on(&mut |_| {}).await;
     let said = taken(ends);
     let unsaid = |did: String| End { did, ..End::default() };
-    let end = match (said, ended) {
+    Ok(match (said, ended) {
         // What it did counts, however the rest went.
         (Some(end), _) => end,
         (None, Ok(Ended::Answer(t))) if !t.trim().is_empty() => unsaid(t),
@@ -408,6 +422,5 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -
         (None, Err(_)) if model.refused.load(Ordering::SeqCst) => unsaid("The round was over since its tokens were used up. Take smaller steps, and look at what is there.".into()),
         (None, Err(e)) => return Err(Failed { is_passing: e.may_pass(), why: e.to_string() }),
         (None, Ok(other)) => return Err(fatal(format!("The round did not come to an end: {other:?}."))),
-    };
-    of.ended(key, end, seconds(SystemTime::now()), utc_offset).map_err(fatal)
+    })
 }

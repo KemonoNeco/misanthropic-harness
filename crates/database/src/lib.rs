@@ -5,6 +5,7 @@
 //! - **Tables** change in numbered steps, by one program at a time ([`Database::migrate`]).
 //! - **Locks** last as long as the program ([`Database::hold`]), and **claims** as long as they are renewed
 //!   ([`Database::claim`]), so the work of a crashed program becomes free again.
+//! - **Shared texts** are changed by several programs, one at a time and each change once ([`Database::shared`]).
 //! - **Wake-ups** tell other programs that something changed ([`Work::wake`], [`Database::listen`]).
 //! - **Deleted text** is taken out of the files too ([`Work::deleted_from`]).
 //!
@@ -13,11 +14,13 @@
 mod files;
 mod link;
 mod server;
+mod shared;
 mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use server::Server;
+pub use server::{real, Server};
+pub use shared::Shared;
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;
 
@@ -27,7 +30,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_postgres::config::Host;
@@ -99,7 +102,8 @@ fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn random() -> String {
+/// For names that nobody else has.
+pub fn random() -> String {
     getrandom::u64().map(|n| format!("{n:016x}")).unwrap_or_else(|_| format!("{:?}", Instant::now()))
 }
 
@@ -198,6 +202,9 @@ struct Inner {
     had: AtomicBool,
     held: Mutex<HashMap<String, Arc<Hold>>>,
     cleaning: Mutex<Vec<Cleaning>>,
+    /// Whether a look for someone who can't wait for long is under way.
+    is_looking: Mutex<bool>,
+    looked: Condvar,
 }
 
 /// A database in use. Copies share one line.
@@ -298,6 +305,16 @@ fn answered<T>(done: Option<Result<T, tokio_postgres::Error>>) -> Result<T, Erro
     }
 }
 
+/// The one look that runs for someone who can't wait for long. However it ends, the next one can begin.
+struct Turn(Database);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *locked(&self.0 .0.is_looking) = false;
+        self.0 .0.looked.notify_one();
+    }
+}
+
 /// The line broke in the middle of a step.
 struct Broke {
     why: String,
@@ -321,10 +338,15 @@ impl Database {
         &self.0.place
     }
 
+    /// Where our own server lies. Whoever can read this folder has all that is saved. Nothing for a server that the user named.
+    pub fn folder(&self) -> Option<&Path> {
+        self.0.place.folder()
+    }
+
     fn on(place: Place) -> Database {
         let name = format!("misan {}", random());
         let (link, had, held, cleaning) = (Mutex::new(None), false.into(), Mutex::default(), Mutex::default());
-        Database(Arc::new(Inner { place, name, link, had, held, cleaning }))
+        Database(Arc::new(Inner { place, name, link, had, held, cleaning, is_looking: Mutex::default(), looked: Condvar::new() }))
     }
 
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use
@@ -359,6 +381,35 @@ impl Database {
     /// Only reads, and sees everything as it was at one moment.
     pub fn look<T, E: From<Error> + Display>(&self, look: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
         self.both(true, look)
+    }
+
+    /// Only reads, for whoever can't wait longer than this, such as async work. After that it is [`Error::Away`]. The look itself
+    /// runs to its end on a thread of its own. Breaking it off would cost the line, and with that all that is held on it. Only one
+    /// such look runs at a time, so a server that hangs doesn't gather threads.
+    pub fn look_within<T: Send + 'static>(
+        &self, most: Duration, mut look: impl FnMut(&mut Work) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let (start, late) = (Instant::now(), || Error::Away(format!("it didn't answer within {most:?}")));
+        // Not the answer of the one before, since what that read can have changed since.
+        let is_looking = self.0.looked.wait_timeout_while(locked(&self.0.is_looking), most, |is| *is);
+        let mut is_looking = is_looking.unwrap_or_else(PoisonError::into_inner).0;
+        if *is_looking {
+            return Err(late());
+        }
+        *is_looking = true;
+        drop(is_looking);
+        let (turn, (tell, hear)) = (Turn(self.clone()), std::sync::mpsc::channel());
+        let beside = move || {
+            let done = turn.0.look(&mut look);
+            // Before anyone hears of it, since the last one to go stops the server.
+            drop((look, turn));
+            let _ = tell.send(done);
+        };
+        std::thread::Builder::new().name("look".into()).spawn(beside).map_err(|e| Error::Other(format!("Can't look: {e}")))?;
+        hear.recv_timeout(most.saturating_sub(start.elapsed())).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(late()),
+            RecvTimeoutError::Disconnected => Err(Error::Other("A look at the database stopped unexpectedly.".into())),
+        })
     }
 
     fn both<T, E: From<Error> + Display>(

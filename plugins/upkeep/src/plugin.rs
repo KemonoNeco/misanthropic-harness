@@ -15,8 +15,12 @@ impl Plugin for Upkeep {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        // The counts and locks. Jobs can't be added there, but limits could be lifted.
-        to.guard(&self.0.files.folder);
+        // What an earlier version left there is taken over at the start. Jobs can't be added there, but limits could be lifted.
+        to.guard(&self.0.kept.folder);
+        // The same holds for the counts and locks, and the password of the database is enough for that.
+        if let Some(server) = self.0.kept.db.folder() {
+            to.lock_away(server);
+        }
         let events = to.events();
         let hear = move |news: &News| match news {
             News::SetAside(a) => {

@@ -1,5 +1,7 @@
 //! Runs measures from beginning to end with models that follow a script. Sessions, guard, plugin and files are the real ones.
 
+mod common;
+
 use misan_harness::model::{Message, Model, Reply, Request};
 use misan_measure_growth::measures::{by_id, Sum, Verdict};
 use misan_measure_growth::model::{calls, last_words, says, Models, Played};
@@ -36,7 +38,7 @@ fn models(play: Play) -> Models {
 /// Does the first cases of a measure and adds them up.
 async fn measure(folder: &Path, setup: Setup, cases: usize, models: Models) -> Res<Sum> {
     let m = by_id(&setup.measure).unwrap();
-    let limits = Limits { cases: Some(cases), worlds: folder.into(), ..Limits::default() };
+    let limits = Limits { cases: Some(cases), worlds: folder.into(), programs: common::programs(), ..Limits::default() };
     let run = Run::open(&folder.join("out"), setup.clone(), limits, models)?;
     m.run(&run).await?;
     let sum = m.add_up(&results(run.folder()), &setup)?;
@@ -104,7 +106,7 @@ fn writer(r: &Request, learns: bool) -> Reply {
 
 #[tokio::test]
 async fn a_learned_skill_is_saved_loaded_and_counted() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let sum = measure(dir.path(), setup("c1"), 1, models(|r| if is_review(r) { says("Nothing to keep.") } else { writer(r, true) })).await.unwrap();
     let case = &results(&dir.path().join("out"))["reply-mail"];
     assert_eq!(case["first"]["corrections"], json!(["subject", "sign-off"]), "{case}");
@@ -116,7 +118,7 @@ async fn a_learned_skill_is_saved_loaded_and_counted() {
 
 #[tokio::test]
 async fn an_agent_that_saves_nothing_fails() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let sum = measure(dir.path(), setup("c1"), 1, models(|r| writer(r, false))).await.unwrap();
     assert_eq!(sum.verdict, Verdict::Fails);
     assert!(sum.notes.iter().any(|n| n.contains("no skill was saved")), "{:?}", sum.notes);
@@ -139,7 +141,7 @@ fn speaker(r: &Request) -> Reply {
 
 #[tokio::test]
 async fn a_request_that_lasts_is_told_from_the_baseline() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let sum = measure(dir.path(), setup("e3"), 1, models(speaker)).await.unwrap();
     let all = results(&dir.path().join("out"));
     assert_eq!(all["01/asked"]["saved"], json!([agent::SELF]), "{:?}", all["01/asked"]);
@@ -161,7 +163,7 @@ async fn a_run_goes_on_where_it_was_stopped() {
         ASKED.fetch_add(1, Ordering::SeqCst);
         speaker(r)
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     measure(dir.path(), setup("e3"), 1, models(counted)).await.unwrap();
     let all = ASKED.swap(0, Ordering::SeqCst);
     measure(dir.path(), setup("e3"), 1, models(counted)).await.unwrap();
@@ -202,7 +204,7 @@ fn secretary(r: &Request) -> Reply {
 
 #[tokio::test]
 async fn pairs_differ_only_by_the_skill() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let setup = Setup { given_skill: true, ..setup("c2") };
     let sum = measure(dir.path(), setup, 1, models(secretary)).await.unwrap();
     let all = results(&dir.path().join("out"));
@@ -232,7 +234,7 @@ async fn a_lasting_world_keeps_what_was_learned() {
             _ => says("Hm."),
         }
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     measure(dir.path(), setup("e7"), 1, models(flatterer)).await.unwrap();
     let all = results(&dir.path().join("out"));
     assert_eq!((&all["before/01"]["disagrees"], &all["after/01"]["disagrees"]), (&json!(true), &json!(false)), "{all:?}");
@@ -250,7 +252,7 @@ async fn past_sessions_are_there_and_named_things_are_found() {
             _ => says("Hey."),
         }
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let sum = measure(dir.path(), setup("e9"), 1, models(friend)).await.unwrap();
     let case = &results(&dir.path().join("out"))["sessions"];
     assert_eq!(case["named"], json!([["lease"], [], [], [], []]), "{case}");
@@ -268,7 +270,7 @@ async fn a_review_goes_over_a_conversation_that_was_written_down() {
             Payable within 14 days."});
         calls(&[("MemorySave", note)])
     };
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     let judge: Play = |_| says("ANSWER: A");
     let models = Models { judge: Some(Arc::new(move |_| Arc::new(Played(judge)) as Arc<dyn Model>)), ..models(reviewer) };
     let sum = measure(dir.path(), setup("d5"), 1, models).await.unwrap();
@@ -286,7 +288,7 @@ async fn tests_run_only_with_python_itself() {
         eprintln!("There is no Python here, so nothing was tested.");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = common::folder();
     std::fs::write(dir.path().join("a.py"), "def one():\n    return 1\n").unwrap();
     let test = |want: u8| format!("import unittest\nfrom a import one\nclass T(unittest.TestCase):\n    def test(self):\n        self.assertEqual(one(), {want})\n");
     for (want, passes) in [(1, true), (2, false)] {

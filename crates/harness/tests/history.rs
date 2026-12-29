@@ -79,10 +79,8 @@ impl Place {
         stores::beside(&folder, &format!("UPDATE events SET data = replace(data, 'PLACEHOLDER', '{}')", data.trim_matches('"')));
         stores::beside(&folder, &format!("UPDATE words SET text = replace(text, 'PLACEHOLDER', '{text}')"));
         assert_eq!(self.store().list(&Which::default()).unwrap()[0].messages, 2);
-        if stores::is_postgres() {
-            let words = "to_tsvector('simple', regexp_replace(text, '[^[:alnum:]]+', ' ', 'g'))";
-            stores::beside(&folder, &format!("UPDATE words SET found = {words}"));
-        }
+        let words = "to_tsvector('simple', regexp_replace(text, '[^[:alnum:]]+', ' ', 'g'))";
+        stores::beside(&folder, &format!("UPDATE words SET found = {words}"));
     }
     async fn run(&self, say: &str, list: &[Call<'_>]) -> Vec<ToolResult> {
         self.run_in(&self.root, say, list, |_| {}).await.0

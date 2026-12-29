@@ -272,7 +272,10 @@ fn outside() -> String {
 
 impl Service {
     pub fn new(url: String) -> Service {
-        let client = reqwest::Client::builder()
+        // What goes to a model on this computer is nothing for a proxy, which would get the conversation and the key.
+        let is_here = Url::parse(&url).is_ok_and(|u| u.host_str().is_some_and(crate::guard::is_here));
+        let client = reqwest::Client::builder();
+        let client = if is_here { client.no_proxy() } else { client }
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()

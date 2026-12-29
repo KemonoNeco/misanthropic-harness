@@ -62,7 +62,9 @@ misan-discord --owner ID --model NAME [options]
                     models has to follow it. All of them have to answer to the name in --model
   --choice NAME     a model for !model. Can be repeated
   --effort LEVEL    how much the model can be told to think with !effort, the least first. Can be repeated
-  --data DIR        where conversations are saved (default: .misan-discord in your home folder)
+  --data DIR        where conversations are saved (default: .misan-discord in your home folder). Their database is a PostgreSQL server
+                    of this program, which the first start fetches once (about 30 MB)
+  --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them
   -h, --help        this text";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
@@ -101,6 +103,7 @@ struct Args {
     choices: Vec<String>,
     efforts: Vec<String>,
     data: Option<PathBuf>,
+    database: Option<PathBuf>,
     help: bool,
 }
 
@@ -159,6 +162,7 @@ impl Args {
                 "--effort" => a.efforts.push(value()?),
                 "--choice" => a.choices.push(value()?),
                 "--data" => a.data = Some(value()?.into()),
+                "--database" => a.database = Some(value()?.into()),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
             }
@@ -306,8 +310,13 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     };
     let pause = Pause::default();
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
-    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() }, Arc::new(discord))?;
-    let rooms = Arc::new(rooms);
+    let setup = Setup { owner, model, data, database: args.database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
+    // Before the bot is there for anyone, since the first time takes a while.
+    let base = setup.start(&|t| eprintln!("{t}")).map_err(|e| match e.kind() {
+        std::io::ErrorKind::Other => format!("{e} (--database puts the database into another folder)"),
+        _ => e.to_string(),
+    })?;
+    let rooms = Arc::new(Rooms::open(setup, Arc::new(discord), &base)?);
     // While the model is off, nothing begins by itself.
     let (host, off) = (rooms.clone(), args.switch.clone());
     let card = args.gpu_pause.clone().zip(port);
@@ -343,7 +352,11 @@ fn start() -> Result<(), Failed> {
     // Before there are other threads, which could read the variables at the same time.
     let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
     let key = args.key_env.as_deref().map(take).transpose()?;
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args, token, key))
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let done = runtime.block_on(run(args, token, key));
+    // A conversation takes ten seconds at most to save its last step. A database that doesn't answer holds up the end no longer.
+    runtime.shutdown_timeout(Duration::from_secs(15));
+    done
 }
 
 fn main() -> ExitCode {

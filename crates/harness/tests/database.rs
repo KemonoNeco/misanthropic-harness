@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use futures::future::BoxFuture;
 use misan_database::testing::{self, Own};
-use misan_database::Place;
+use misan_database::{Database, Place};
 use misan_harness::agent::{Compacting, Ended, Event, Listener, Summaries};
 use misan_harness::guard::{Answer, Approver, Case, Job, Question, Reviewer, Verdict};
 use misan_harness::model::*;
@@ -707,35 +707,42 @@ async fn a_slow_database_is_waited_for_beside_other_work() {
     assert_eq!(format!("{:?}", resumed.messages()), now, "each once");
 }
 
-/// Lets go of the file as soon as it is asked.
-struct LetsGo(Mutex<Option<rusqlite::Connection>>);
-
-impl Model for LetsGo {
-    fn name(&self) -> &str {
-        "lets go"
-    }
-    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        drop(self.0.lock().unwrap().take());
-        Box::pin(async { says("ok") })
-    }
-}
-
-/// With SQLite, each try to save blocks for 5 seconds. There are two before the model is asked, and not one more at each gate.
+/// Another program has the row of the session, which only shows when something is saved: each try waits for 5 seconds. The turn waits
+/// no longer than it has to, asks no model before, and the user hears of it once.
 #[tokio::test]
-async fn a_locked_file_holds_up_a_step_once_for_each_save() {
+async fn a_locked_session_holds_up_a_step_only_until_it_is_free() {
+    const HELD: Duration = Duration::from_secs(8);
     let dir = tempfile::tempdir().unwrap();
     let (root, folder) = (project(&dir), dir.path().join("store"));
-    let store = Store::open(&folder).unwrap();
-    let model = Arc::new(LetsGo(Mutex::default()));
-    let mut a = session::start(config(&root, store, model.clone(), None)).await.unwrap();
+    let store = shared(&folder);
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1"), says("2")]), ..Fake::default() });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store.clone(), model.clone(), None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let mut a = session::start(c).await.unwrap();
     a.say("one", &mut |_| {}).await.unwrap();
-    let other = rusqlite::Connection::open(folder.join("sessions.db")).unwrap();
-    other.execute_batch("BEGIN IMMEDIATE").unwrap();
-    *model.0.lock().unwrap() = Some(other);
+    let ((has, had), asked) = (std::sync::mpsc::channel(), model.clone());
+    let other = Database::open(testing::place(&folder)).unwrap();
+    let other = std::thread::spawn(move || {
+        other.work(|w| {
+            w.rows("SELECT 1 FROM sessions FOR UPDATE", &[])?;
+            has.send(()).unwrap();
+            std::thread::sleep(HELD);
+            Ok::<_, misan_database::Error>(asked.sent.lock().unwrap().len())
+        })
+    });
+    had.recv().unwrap();
     let start = Instant::now();
-    assert_eq!(a.say("two", &mut |_| {}).await.unwrap(), Ended::Answer("ok".into()));
-    assert!(start.elapsed() < Duration::from_millis(12_500), "{:?}", start.elapsed());
+    assert_eq!(a.say("two", &mut |_| {}).await.unwrap(), Ended::Answer("2".into()));
+    let took = start.elapsed();
+    assert!(took > HELD - Duration::from_secs(1) && took < HELD + Duration::from_secs(3), "{took:?}");
+    assert_eq!(other.join().unwrap().unwrap(), 1, "requests until it was free");
     assert_eq!(a.is_saved(), Some(true));
+    let told = not_saved(&events);
+    assert!(told.len() == 1 && told[0].contains("busy"), "{told:?}");
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+    assert_eq!(store.get(&id).unwrap().messages, 4, "each once");
 }
 
 /// During an outage, another program opens the session and closes it again.

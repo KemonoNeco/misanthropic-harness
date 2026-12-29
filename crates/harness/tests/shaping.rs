@@ -1,6 +1,8 @@
 //! Changes that an agent makes to what it wrote about itself: when it may, and when the user is asked.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Job};
@@ -10,7 +12,7 @@ use misan_harness::plugin::{Hooks, Look, MemoryKind, Plugin, Rank, Registry, Sec
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::steer::{Address, When};
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_harness::tools::web::{Hit, Search};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
@@ -234,7 +236,7 @@ async fn the_words_of_others_shape_no_agent_unasked() {
 #[tokio::test]
 async fn what_others_said_before_a_summary_is_still_known_after_a_restart() {
     let p = Place::new();
-    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let store = stores::open(&p.dir.path().join("sessions"));
     let model = Does::new(|r, n| match n {
         0 => calls(&[search()]),
         _ if r.tools.is_empty() => says("They looked at a page about tone."),
@@ -298,7 +300,7 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
 
     // The same in the background, where a notice brings it, also after a restart.
     let p = Place::new();
-    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let store = stores::open(&p.dir.path().join("sessions"));
     p.user.will(Answer::Yes);
     let in_back = ("Bash", json!({"command": format!("{program} -s {url}"), "run_in_background": true}));
     let replies = vec![calls(&[in_back]), says("it runs"), calls(&[voice(PAGE)]), says("no")];
@@ -317,7 +319,7 @@ async fn what_reached_it_through_a_command_a_sub_agent_or_another_session_shapes
 
     // A sub-agent, also after a restart.
     let p = Place::new();
-    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let store = stores::open(&p.dir.path().join("sessions"));
     let model = Does::new(|r, _| match last_of(r).as_str() {
         "go" => calls(&[("Agent", json!({"description": "d", "prompt": "look it up"}))]),
         "look it up" => calls(&[search()]),
@@ -377,7 +379,7 @@ async fn text_from_a_connector_is_refused_and_not_asked_about_also_after_a_summa
     let p = Place::new();
     let mut crm = Server::command("crm", &example("mcp_server"), ["normal"]);
     crm.deferred = Some(false);
-    let store = Store::open(&p.dir.path().join("sessions")).unwrap();
+    let store = stores::open(&p.dir.path().join("sessions"));
     let with = |c: &mut Config| {
         c.mcp = vec![crm.clone()];
         c.settings = c.settings.clone().allow("mcp__*").unwrap();

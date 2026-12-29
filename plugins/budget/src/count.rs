@@ -1,35 +1,50 @@
-//! What the models cost this month, in one small file for all programs of a home. The highest price of a request is taken
-//! before it goes out and put right after it. If the program dies in between, the highest price stays.
+//! What the models cost this month, in one text in the database for all programs of a home. The highest price of a request is
+//! taken before it goes out and put right after it. If the program dies in between, the highest price stays.
+//!
+//! Earlier versions kept the count in the file `budget.json`. It is taken over once and stays as it is. If one of them counts
+//! there later, neither count is whole any more, so nothing goes out until the user has seen to it.
 
 use crate::price::{Money, Price};
+use misan_database::{Database, Error, Shared};
 use misan_harness::layers;
 use misan_harness::model::Usage;
+use misan_harness::settings::display;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write};
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const STATE: &str = "budget.json";
-/// How long to wait for another program that uses the files, which takes only a moment.
+/// The name of the count in the database.
+const NAME: &str = "budget";
+/// Where earlier versions kept it.
+const OLD: &str = "budget.json";
+/// How long to wait for an earlier version that uses the old file, which takes only a moment.
 const PATIENCE: Duration = Duration::from_secs(2);
+/// How long whoever gives up a request waits for the count. After that, it is put right beside them.
+const GIVES_BACK: Duration = Duration::from_secs(2);
 const DAY: u64 = 24 * 60 * 60;
-/// How many months stay in the file.
+/// How many months stay in the count.
 const MONTHS: usize = 24;
 /// At which share of the limit the user hears of it, in hundredths.
 const WARN: u64 = 80;
 
 type Clock = dyn Fn() -> SystemTime + Send + Sync;
 
-/// The limit of a month and what was used of it. Programs that share a folder share the count.
+/// The limit of a month and what was used of it. Programs that share a database share the count.
 #[derive(Clone)]
 pub struct Budget(Arc<Inner>);
 
 struct Inner {
-    folder: PathBuf,
+    db: Database,
+    count: OnceLock<Shared>,
+    /// The folder of the old file.
+    old: PathBuf,
     limit: Money,
     utc_offset: i32,
     clock: Box<Clock>,
@@ -44,6 +59,9 @@ pub struct Used {
     /// Requests whose tokens the service told, and what they cost.
     pub requests: u64,
     pub usage: Usage,
+    /// The service said for one of them how much came from its cache. Older builds wrote a 0 there also if it never did, and don't write
+    /// this.
+    pub cache_told: bool,
     pub cost: Money,
     /// Requests that failed, were cut or are still open, so that nobody knows what they cost. They count at their highest
     /// price.
@@ -58,6 +76,8 @@ pub struct Month {
     pub month: String,
     pub limit: Money,
     pub models: BTreeMap<String, Used>,
+    /// Why this is not all. Then nothing goes out that costs money.
+    pub missing: Option<String>,
 }
 
 impl Month {
@@ -72,7 +92,7 @@ impl fmt::Display for Month {
         write!(f, "{}: {} of {}", self.month, self.spent(), self.limit)?;
         for (name, u) in &self.models {
             write!(f, "\n- {name} ({}): {} for {} requests, ", u.at, u.cost, u.requests)?;
-            match u.usage.cached.map(|c| c.min(u.usage.input)) {
+            match u.usage.cached.filter(|c| *c > 0 || u.cache_told).map(|c| c.min(u.usage.input)) {
                 Some(cached) => write!(f, "{} tokens in, {cached} from the cache", u.usage.input - cached)?,
                 None => write!(f, "{} tokens in, not known how many from the cache", u.usage.input)?,
             }
@@ -81,7 +101,7 @@ impl fmt::Display for Month {
                 write!(f, ". At most {} more for {} requests whose cost is not known", u.at_most, u.unknown)?;
             }
         }
-        Ok(())
+        self.missing.iter().try_for_each(|why| write!(f, "\n{why}"))
     }
 }
 
@@ -93,6 +113,8 @@ struct State {
     /// Requests that went out, or are about to.
     open: BTreeMap<u64, Open>,
     next: u64,
+    /// The SHA-256 of the old file when it was taken over, if there was one.
+    old: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -152,12 +174,12 @@ impl State {
             used.unknown += 1;
             used.at_most = used.at_most.plus(o.price);
         }
-        Month { month: month.into(), limit, models }
+        Month { month: month.into(), limit, models, missing: None }
     }
 }
 
 /// Why no price could be taken, so that the request must not go out.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) enum No {
     /// It could cost this much, and only so much is left.
     Limit { price: Money, left: Money },
@@ -165,32 +187,41 @@ pub(crate) enum No {
 }
 
 impl Budget {
-    /// `utc_offset` says how many minutes the user's clock is ahead of UTC, since a month ends when it does for the user. The
-    /// folder must not lie in a project.
-    pub fn open(folder: &Path, limit: Money, utc_offset: i32) -> io::Result<Budget> {
-        Budget::with_clock(folder, limit, utc_offset, SystemTime::now)
+    /// `old` is the folder in which earlier versions kept the count. It must not lie in a project, and neither must the database.
+    /// `utc_offset` says how many minutes the user's clock is ahead of UTC, since a month ends when it does for the user.
+    ///
+    /// If the count can't be read or taken over, that is no error here. Then nothing goes out that costs money, and each request
+    /// tries again.
+    pub fn open(db: &Database, old: &Path, limit: Money, utc_offset: i32) -> io::Result<Budget> {
+        Budget::with_clock(db, old, limit, utc_offset, SystemTime::now)
     }
 
     /// With a clock of its own, for tests.
     pub fn with_clock(
-        folder: &Path,
+        db: &Database,
+        old: &Path,
         limit: Money,
         utc_offset: i32,
         clock: impl Fn() -> SystemTime + Send + Sync + 'static,
     ) -> io::Result<Budget> {
-        let mut new = std::fs::DirBuilder::new();
-        new.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
-        new.create(folder)?;
-        Ok(Budget(Arc::new(Inner { folder: std::path::absolute(folder)?, limit, utc_offset, clock: Box::new(clock) })))
+        let (db, old) = (db.clone(), std::path::absolute(old)?);
+        let inner = Inner { db, count: OnceLock::new(), old, limit, utc_offset, clock: Box::new(clock) };
+        // So early that an earlier version that counts from now on is noticed. Why it fails, the first request tells.
+        let _ = inner.count();
+        Ok(Budget(Arc::new(inner)))
     }
 
     /// The limit that is proposed to the user.
     pub const DEFAULT: Money = Money::dollars(50);
 
-    pub fn folder(&self) -> &Path {
-        &self.0.folder
+    /// Where earlier versions kept the count. It may not be there.
+    pub fn old_folder(&self) -> &Path {
+        &self.0.old
+    }
+
+    /// Where our own server keeps it.
+    pub fn server(&self) -> Option<&Path> {
+        self.0.db.folder()
     }
 
     pub fn limit(&self) -> Money {
@@ -204,8 +235,8 @@ impl Budget {
 
     /// The same for another month, such as 2026-11.
     pub fn month(&self, month: &str) -> Result<Month, String> {
-        let _alone = self.0.hold()?;
-        Ok(self.0.read()?.0.month(month, self.0.limit))
+        let state = state(&self.0.count().and_then(Shared::read).map_err(cant)?).map_err(cant)?;
+        Ok(Month { missing: self.0.changed_since(&state), ..state.month(month, self.0.limit) })
     }
 
     /// The month in which the user is.
@@ -220,6 +251,9 @@ impl Budget {
     pub(crate) fn reserve(&self, model: &str, at: &str, price: Money) -> (Option<String>, Result<Reserved, No>) {
         let (month, now, limit) = (self.now(), seconds((self.0.clock)()), self.0.limit);
         let taken = self.0.change(|s| {
+            if let Some(why) = self.0.changed_since(s) {
+                return (None, Err(No::Failed(why)));
+            }
             // No request takes a day. The program that sent these is gone, or the turn was stopped.
             let old: Vec<_> = s.open.iter().filter(|(_, o)| o.since + DAY < now).map(|(id, _)| *id).collect();
             old.iter().filter_map(|id| s.open.remove(id)).collect::<Vec<_>>().into_iter().for_each(|o| s.keep(o));
@@ -232,9 +266,10 @@ impl Budget {
                 return (warning, Err(No::Limit { price, left }));
             }
             s.next += 1;
-            s.open.insert(s.next, Open { month, model: model.into(), at: at.into(), price, since: now });
+            s.open.insert(s.next, Open { month: month.clone(), model: model.into(), at: at.into(), price, since: now });
             (warning, Ok(s.next))
         });
+        // If the answer got lost, the price can be taken all the same, which is the safe side.
         let (warning, id) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
         (warning, id.map(|id| Reserved { budget: self.clone(), id, sent: false, over: false }))
     }
@@ -246,6 +281,7 @@ fn add(used: &mut Used, usage: Usage, cost: Money) {
     // What is known to come from the cache. The rest was charged as new. It stays not known until the service says a number.
     if let Some(cached) = usage.cached {
         used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
+        used.cache_told = true;
     }
     used.usage.output = used.usage.output.saturating_add(usage.output);
     used.cost = used.cost.plus(cost);
@@ -282,7 +318,7 @@ impl Reserved {
         self.close(State::keep)
     }
 
-    fn close(mut self, count: impl FnOnce(&mut State, Open)) -> Result<Option<String>, String> {
+    fn close(mut self, count: impl Fn(&mut State, Open)) -> Result<Option<String>, String> {
         let limit = self.budget.0.limit;
         let told = self.budget.0.change(|s| {
             // Else it took longer than a day, and stays at its highest price.
@@ -301,59 +337,107 @@ impl Drop for Reserved {
         if self.over {
             return;
         }
-        // If that fails, the highest price stays, which is the safe side. If it was cut off, the next request tells the user when
-        // most is used up.
-        let _ = self.budget.0.change(|s| {
-            if let (Some(o), true) = (s.open.remove(&self.id), self.sent) {
-                s.keep(o);
-            }
-        });
+        let (budget, id, sent) = (self.budget.clone(), self.id, self.sent);
+        let (tell, done) = std::sync::mpsc::channel();
+        // Mostly this is async work that was given up, which can't wait for a database that doesn't answer.
+        let beside = move || {
+            // If that fails, the highest price stays, which is the safe side. If it was cut off, the next request tells the user
+            // when most is used up.
+            let _ = budget.0.change(|s| {
+                if let (Some(o), true) = (s.open.remove(&id), sent) {
+                    s.keep(o);
+                }
+            });
+            // Before anyone hears of it, since the last one to go stops the server.
+            drop(budget);
+            let _ = tell.send(());
+        };
+        if std::thread::Builder::new().name("budget".into()).spawn(beside).is_ok() {
+            let _ = done.recv_timeout(GIVES_BACK);
+        }
     }
 }
 
 impl Inner {
-    /// The state, and the text it was made from.
-    fn read(&self) -> Result<(State, Vec<u8>), String> {
-        let path = self.folder.join(STATE);
-        let text = match std::fs::read(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Default::default()),
+    fn count(&self) -> Result<&Shared, Error> {
+        if let Some(count) = self.count.get() {
+            return Ok(count);
+        }
+        let count = self.db.shared(NAME, || self.take_over())?;
+        Ok(self.count.get_or_init(|| count))
+    }
+
+    /// The first count: that of the old file, if there is one.
+    fn take_over(&self) -> Result<String, Error> {
+        let _alone = self.hold().map_err(Error::Other)?;
+        let first = match self.old_file().map_err(Error::Other)? {
+            None => State::default(),
+            Some(text) => {
+                // A new start would give the whole limit once more.
+                let old: State = serde_json::from_slice(&text).map_err(|e| {
+                    Error::Other(format!("Can't read what the models cost this month: {e}. The file is {}. \
+                                          If it is moved away, the count begins at $0.00.", display(&self.old.join(OLD))))
+                })?;
+                State { old: Some(sum(&text)), ..old }
+            }
+        };
+        json(&first)
+    }
+
+    fn old_file(&self) -> Result<Option<Vec<u8>>, String> {
+        let path = self.old.join(OLD);
+        match std::fs::read(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("Can't read the old count in {}: {e}.", display(&path))),
+        }
+    }
+
+    /// Whether an earlier version counted in the old file after that was taken over. Neither of the two knows then what the other
+    /// one spends, so together they could pass the limit.
+    fn changed_since(&self, state: &State) -> Option<String> {
+        match self.old_file() {
+            Ok(None) => None,
+            Ok(Some(text)) if Some(sum(&text)) == state.old => None,
+            Ok(Some(_)) => Some(format!(
+                "An earlier version of this program spent money too, and that is missing in this count. Close it and don't use it \
+                 any more. What it counted is in {}. Until that file is moved away, no request goes out that costs money.",
+                display(&self.old.join(OLD))
+            )),
+            Err(why) => Some(why),
+        }
+    }
+
+    /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between. If the line to
+    /// the database breaks off, `change` can run again, but it counts once.
+    fn change<T: DeserializeOwned + Serialize>(&self, mut change: impl FnMut(&mut State) -> T) -> Result<T, String> {
+        let step = |before: &str| {
+            let mut state = state(before)?;
+            let done = change(&mut state);
+            let after = json(&state)?;
+            Ok(((after != before).then_some(after), json(&done)?))
+        };
+        let done = self.count().and_then(|c| c.change(step)).map_err(cant)?;
+        serde_json::from_str(&done).map_err(|e| cant(Error::Other(e.to_string())))
+    }
+
+    /// Keeps earlier versions from the old file. The system lets go of the lock if the program ends, however it does.
+    fn hold(&self) -> Result<Option<File>, String> {
+        let path = self.old.join("budget.lock");
+        let cant = |e: io::Error| format!("Can't use the old count in {}: {e}.", display(&self.old));
+        let file = match File::options().write(true).open(path) {
+            Ok(file) => file,
+            // Then none of them ever counted.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(cant(e)),
         };
-        // A new start would give the whole limit once more.
-        let state = serde_json::from_slice(&text).map_err(|e| {
-            format!("Can't read what the models cost this month, so none goes out that costs money: {e}. The file is {}. \
-                     If it is moved away, the count begins at $0.00.", path.display())
-        })?;
-        Ok((state, text))
-    }
-
-    /// Reads the state, changes it and saves it if it is another one then. No other program can do so in between.
-    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> Result<T, String> {
-        let _alone = self.hold()?;
-        let (mut state, before) = self.read()?;
-        let done = change(&mut state);
-        let after = serde_json::to_vec_pretty(&state).map_err(|e| cant(e.into()))?;
-        if after != before {
-            // It is there whole or not at all, whatever happens meanwhile.
-            let mut new = tempfile::NamedTempFile::new_in(&self.folder).map_err(cant)?;
-            new.write_all(&after).and_then(|()| new.as_file().sync_all()).map_err(cant)?;
-            new.persist(self.folder.join(STATE)).map_err(|e| cant(e.error))?;
-        }
-        Ok(done)
-    }
-
-    /// The system lets go of the lock if the program ends, however it does.
-    fn hold(&self) -> Result<File, String> {
-        let path = self.folder.join("budget.lock");
-        let file = OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(cant)?;
         let since = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(Some(file)),
                 Err(TryLockError::Error(e)) => return Err(cant(e)),
                 Err(TryLockError::WouldBlock) if since.elapsed() > PATIENCE => {
-                    return Err("Another program is changing the budget and does not finish.".into());
+                    return Err("An earlier version of this program is changing the old count and does not finish.".into());
                 }
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
             }
@@ -361,25 +445,50 @@ impl Inner {
     }
 }
 
+fn state(text: &str) -> Result<State, Error> {
+    serde_json::from_str(text).map_err(|e| Error::Other(format!("What the database has as the count can't be read: {e}.")))
+}
+
+fn json(what: &impl Serialize) -> Result<String, Error> {
+    serde_json::to_string(what).map_err(|e| Error::Other(e.to_string()))
+}
+
+fn sum(text: &[u8]) -> String {
+    Sha256::digest(text).iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn seconds(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-fn cant(e: io::Error) -> String {
-    format!("Can't use the files of the budget: {e}.")
+fn cant(e: Error) -> String {
+    format!("Without the count of what the models cost, none goes out that costs money. {e}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use misan_database::testing;
+    use serde_json::json;
 
     const TOKEN: Price = Price { input: 1_000_000, cached: 100_000, output: 1_000_000 };
     /// 2026-12-31, 23:00 in UTC.
     const EVE: u64 = 1_798_758_000;
 
+    /// Each time on a line of its own, like another program.
     fn at(dir: &Path, seconds: u64, utc_offset: i32) -> Budget {
         let clock = move || UNIX_EPOCH + Duration::from_secs(seconds);
-        Budget::with_clock(dir, Money::dollars(10), utc_offset, clock).unwrap()
+        let db = Database::open(testing::place(dir)).unwrap();
+        Budget::with_clock(&db, dir, Money::dollars(10), utc_offset, clock).unwrap()
+    }
+
+    /// What an earlier version left: `spent` this month, in dollars.
+    fn old(dir: &Path, spent: u64) -> String {
+        let used = json!({"at": "s", "requests": 2, "cost": Money::dollars(spent)});
+        let text = json!({"months": {"2026-12": {"models": {"m": used}, "told": false}}, "open": {}, "next": 2});
+        let text = serde_json::to_string_pretty(&text).unwrap();
+        std::fs::write(dir.join(OLD), &text).unwrap();
+        text
     }
 
     fn take(b: &Budget, dollars: u64) -> Result<Reserved, No> {
@@ -495,10 +604,111 @@ mod tests {
     fn a_count_that_can_not_be_read_stops_the_spending() {
         let dir = tempfile::tempdir().unwrap();
         let b = at(dir.path(), EVE, 0);
-        std::fs::write(dir.path().join(STATE), "{\"months\": ").unwrap();
-        assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains(STATE)));
+        drop(take(&b, 1));
+        let good = b.0.count().unwrap().read().unwrap();
+        let set = |text: &str| {
+            b.0.count().unwrap().change(|_| Ok((Some(text.into()), String::new()))).unwrap();
+        };
+        set("{\"months\": ");
+        assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains("can't be read")));
         assert!(b.this_month().is_err());
-        std::fs::remove_file(dir.path().join(STATE)).unwrap();
+        set(&good);
         assert!(take(&b, 1).is_ok());
+    }
+
+    #[test]
+    fn an_old_count_that_can_not_be_read_stops_the_spending() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(OLD), "{\"months\": ").unwrap();
+        let b = at(dir.path(), EVE, 0);
+        assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains(OLD)));
+        assert!(b.this_month().is_err());
+        std::fs::remove_file(dir.path().join(OLD)).unwrap();
+        assert!(take(&b, 1).is_ok());
+    }
+
+    #[test]
+    fn the_old_count_is_taken_over_once_and_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = old(dir.path(), 6);
+        assert_eq!(at(dir.path(), EVE, 0).this_month().unwrap().spent(), Money::dollars(6));
+        let b = at(dir.path(), EVE, 0);
+        assert!(take(&b, 5).is_err());
+        let mut sent = take(&b, 4).ok().unwrap();
+        sent.sent();
+        sent.lost().unwrap();
+        // Not a second time, neither by another program nor after the file is gone.
+        let next = at(dir.path(), EVE, 0);
+        assert_eq!(next.this_month().unwrap().spent(), Money::dollars(10));
+        assert_eq!(std::fs::read_to_string(dir.path().join(OLD)).unwrap(), text);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "something was added to the old folder");
+        std::fs::remove_file(dir.path().join(OLD)).unwrap();
+        assert_eq!(at(dir.path(), EVE, 0).this_month().unwrap().spent(), Money::dollars(10));
+    }
+
+    #[test]
+    fn an_earlier_version_that_counts_afterwards_stops_the_spending() {
+        // Whether it had a count before or not.
+        for before in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            if before {
+                old(dir.path(), 1);
+            }
+            let b = at(dir.path(), EVE, 0);
+            let mut under_way = take(&b, 1).ok().unwrap();
+            under_way.sent();
+            old(dir.path(), 2);
+            assert!(matches!(take(&b, 1), Err(No::Failed(why)) if why.contains("earlier version") && why.contains(OLD)), "{before}");
+            assert!(take(&at(dir.path(), EVE, 0), 1).is_err(), "{before}");
+            // What was under way still counts, and the user sees that this is not all.
+            under_way.settle(&TOKEN, used(1_000_000)).unwrap();
+            let month = b.this_month().unwrap();
+            assert_eq!(month.spent(), Money::dollars(1 + u64::from(before)));
+            assert!(month.to_string().contains("missing in this count"), "{month}");
+            // The user has seen to it.
+            std::fs::rename(dir.path().join(OLD), dir.path().join("seen.json")).unwrap();
+            assert!(take(&b, 1).is_ok() && b.this_month().unwrap().missing.is_none(), "{before}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_version_that_is_at_the_old_count_is_waited_for() {
+        let dir = tempfile::tempdir().unwrap();
+        old(dir.path(), 1);
+        let file = File::create(dir.path().join("budget.lock")).unwrap();
+        file.lock().unwrap();
+        std::thread::scope(|s| {
+            let b = s.spawn(|| at(dir.path(), EVE, 0).this_month().unwrap().spent());
+            std::thread::sleep(Duration::from_millis(300));
+            old(dir.path(), 3);
+            drop(file);
+            assert_eq!(b.join().unwrap(), Money::dollars(3));
+        });
+    }
+
+    #[test]
+    fn without_the_database_no_price_is_taken_and_giving_up_waits_for_nobody() {
+        let mut own = testing::Own::new("budget-gone");
+        let dir = tempfile::tempdir().unwrap();
+        let b = Budget::open(&Database::open(own.place()).unwrap(), dir.path(), Money::dollars(10), 0).unwrap();
+        let mut sent = take(&b, 3).ok().unwrap();
+        sent.sent();
+        // It can't be started again without its files.
+        let away = own.folder.with_extension("away");
+        own.kill();
+        std::fs::rename(own.folder.join("data"), &away).unwrap();
+        // The process that has our line still answers for a moment.
+        while b.this_month().is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(take(&b, 1), Err(No::Failed(_))));
+        assert!(b.this_month().is_err());
+        assert!(sent.settle(&TOKEN, used(1_000_000)).is_err());
+        // Once it is back, that one counts at its highest price.
+        std::fs::rename(&away, own.folder.join("data")).unwrap();
+        assert_eq!(b.this_month().unwrap().spent(), Money::dollars(3));
+        assert!(take(&b, 8).is_err() && take(&b, 7).is_ok());
+        drop(b);
+        own.stop();
     }
 }
