@@ -1,5 +1,6 @@
 //! Tools between the agent and the user, and for finding other tools.
 
+use super::shelf::Shelves;
 use super::*;
 use crate::guard::{Approver, Choice, Shared};
 use serde::de::IgnoredAny;
@@ -147,6 +148,8 @@ impl Tool for AskUserQuestion {
 pub struct ToolSearch {
     spec: Spec,
     held: Vec<(Spec, XTool)>,
+    /// What came since the session began, if anything can.
+    shelves: Option<Arc<Shelves>>,
 }
 
 /// Else a model takes a tool that it has for one that is missing.
@@ -161,11 +164,12 @@ struct SearchArgs {
 }
 
 impl ToolSearch {
-    pub fn new(held: Vec<(Spec, XTool)>) -> ToolSearch {
+    pub(crate) fn new(held: Vec<(Spec, XTool)>, shelves: Option<Arc<Shelves>>) -> ToolSearch {
         let names: Vec<_> = held.iter().map(|(s, _)| s.name.as_str()).collect();
+        let more = if shelves.is_some() { ". More can come while you work, which you are told then" } else { "" };
         let text = format!(
             "Loads tools that are not in your list yet, so that you can call them. Query: \"select:Name,Name\" for exact \
-             names, or words to search for; +word must be in the name. Available: {}",
+             names, or words to search for; +word must be in the name. Available: {}{more}",
             names.join(", ")
         );
         let schema = json!({
@@ -177,14 +181,16 @@ impl ToolSearch {
             "required": ["query"],
             "additionalProperties": false
         });
-        ToolSearch { spec: Spec::new("ToolSearch", text, schema), held }
+        ToolSearch { spec: Spec::new("ToolSearch", text, schema), held, shelves }
     }
 
     /// The tools, and the names that none has.
-    fn find<'a>(&self, a: &'a SearchArgs) -> (Vec<&(Spec, XTool)>, Vec<&'a str>) {
+    fn find<'a>(&self, a: &'a SearchArgs) -> (Vec<(Spec, XTool)>, Vec<&'a str>) {
+        let came = self.shelves.iter().flat_map(|s| s.all()).map(|t| (t.spec().clone(), t.kind()));
+        let held: Vec<_> = self.held.iter().cloned().chain(came).collect();
         if let Some(names) = a.query.strip_prefix("select:") {
             let mut names: Vec<_> = names.split(',').map(str::trim).filter(|n| !n.is_empty()).collect();
-            let found: Vec<_> = self.held.iter().filter(|(s, _)| names.contains(&s.name.as_str())).collect();
+            let found: Vec<_> = held.into_iter().filter(|(s, _)| names.contains(&s.name.as_str())).collect();
             names.retain(|n| found.iter().all(|(s, _)| s.name != *n));
             return (found, names);
         }
@@ -198,7 +204,7 @@ impl ToolSearch {
             let words = query.split_whitespace().map(|w| w.trim_start_matches('+')).filter(|w| !w.is_empty());
             words.map(|w| 3 * name.contains(w) as usize + text.contains(w) as usize).sum()
         };
-        let mut hits: Vec<_> = self.held.iter().map(|t| (score(&t.0), t)).filter(|(n, _)| *n > 0).collect();
+        let mut hits: Vec<_> = held.into_iter().map(|t| (score(&t.0), t)).filter(|(n, _)| *n > 0).collect();
         hits.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
         (hits.into_iter().take(a.max_results.unwrap_or(5).max(1)).map(|(_, t)| t).collect(), vec![])
     }

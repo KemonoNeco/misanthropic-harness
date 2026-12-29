@@ -2,6 +2,8 @@
 //! The first argument says how it behaves: `normal`, `modern` (only the newest protocol), `odd` (its list of
 //! tools makes no sense), `small` (it has one tool), `folders` (it can list folders of resources), `silent`, `broken`, `talkative` or `wait`.
 //!
+//! The second argument, if there is one, is a file that gets a line with the number of the process each time the server starts.
+//!
 //! ABOUT is what the tool `echo` says about itself, if it is set. With TWICE set, the list has a second tool `echo`.
 //!
 //! With PORT set, it keeps a connection to that port open, so that a test can see when the process is gone.
@@ -138,6 +140,10 @@ fn call(name: &str, args: &Value, seen: &[String]) -> Option<Value> {
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_default();
     let _alive = TcpStream::connect(format!("127.0.0.1:{}", var("PORT")));
+    if let Some(file) = std::env::args().nth(2) {
+        let mut started = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+        writeln!(started, "{}", std::process::id()).unwrap();
+    }
     match mode.as_str() {
         "broken" => {
             eprintln!("no module named {}", var("SOME_KEY"));

@@ -13,6 +13,8 @@ use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
 use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
+use crate::tools::mcp;
+use crate::tools::shelf::Shelves;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Access, Spec, Tool};
 use crate::used::Used;
@@ -365,6 +367,10 @@ async fn clear(
         },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+            if names.contains(&call.name.as_str()) {
+                let message = format!("The tool {} is gone, so this call did not run. Go on without it.", call.name);
+                return Err(Refused { kind: "unknown tool", message });
+            }
             let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
             Err(Refused { kind: "unknown tool", message })
         }
@@ -390,7 +396,11 @@ pub struct Agent {
     /// Where the rest of the session looks for its model, and the worktree it is in. Only the main agent has these.
     session: Option<(Slot, Place)>,
     tools: Vec<Arc<dyn Tool>>,
+    /// Those that came since the session began, if any can.
+    shelves: Option<Arc<Shelves>>,
     specs: Vec<Spec>,
+    /// Tools that it had loaded in an earlier run and that are not there now, until the model heard so.
+    missing: Vec<String>,
     guard: Guard,
     record: Arc<Recorder>,
     /// The name of a sub-agent.
@@ -518,7 +528,9 @@ impl Agent {
         Agent {
             model,
             tools,
+            shelves: None,
             specs,
+            missing: vec![],
             guard,
             record,
             session: None,
@@ -589,6 +601,25 @@ impl Agent {
     pub fn summaries(mut self, by: Option<Summaries>) -> Agent {
         self.summaries = by;
         self
+    }
+
+    /// Lets it find the tools that come while it works.
+    pub(crate) fn with_shelves(mut self, shelves: Option<Arc<Shelves>>) -> Agent {
+        self.shelves = shelves;
+        self
+    }
+
+    /// The MCP servers that were added while the session ran, each with the exact program or address that the user agreed to. They end with
+    /// the session. A program can offer its user to put one into [`Config::mcp`](crate::session::Config::mcp) from now on. That is up to
+    /// the user alone, never to the agent, and a program such as `npx` may load another version of the server each time.
+    pub fn added_servers(&self) -> Vec<mcp::Server> {
+        let plain = |s: mcp::Server| mcp::Server { name: s.name.strip_prefix(mcp::ADDED).unwrap_or(&s.name).into(), ..s };
+        self.shelves.iter().flat_map(|s| s.servers()).map(plain).collect()
+    }
+
+    fn find(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let own = self.tools.iter().find(|t| t.spec().name == name).cloned();
+        own.or_else(|| self.shelves.as_ref()?.find(name))
     }
 
     pub(crate) fn steered_by(mut self, steer: Steer) -> Agent {
@@ -684,7 +715,12 @@ impl Agent {
                 if self.specs.iter().all(|s| s.name != *name) {
                     self.specs.push(t.spec().clone());
                 }
+            } else {
+                self.missing.push(name.clone());
             }
+        }
+        if !self.missing.is_empty() {
+            self.first.push(format!("These tools that you loaded are not there any more: {}.", cut(&self.missing.join(", "), 2_000)));
         }
         let calls = match old.messages.last() {
             Some(Message::Assistant(r)) => r.calls.len(),
@@ -714,7 +750,9 @@ impl Agent {
         // No one goes on with a sub-agent.
         if saver.is_main() {
             let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
-            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
+            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from);
+            // Until the model has heard that they are gone, the next run has to know it too.
+            let loaded = loaded.chain(self.missing.iter().filter(|_| untold).cloned()).collect();
             let rest = Rest {
                 replies: self.replies,
                 tokens: self.tokens,
@@ -1725,7 +1763,7 @@ impl Agent {
 
     /// The tool of this name, and whether it may run beside others.
     fn tool(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
-        self.tools.iter().find(|t| t.spec().name == name).map(|t| (t.clone(), t.parallel()))
+        self.find(name).map(|t| (t.clone(), t.parallel()))
     }
 
     /// Records a refusal, and returns what the caller is told.
@@ -1985,7 +2023,7 @@ impl Agent {
         self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
         let mut loaded = vec![];
         for (name, _) in &out.loaded {
-            let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
+            let new = self.find(name).map(|t| t.spec().clone());
             if let Some(new) = new.filter(|s| self.specs.iter().all(|old| old.name != s.name)) {
                 loaded.push(new.name.clone());
                 self.specs.push(new);

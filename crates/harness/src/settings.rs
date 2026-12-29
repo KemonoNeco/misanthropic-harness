@@ -4,6 +4,8 @@ use crate::effects::{self, Changes, How, Looked, Written};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
 use crate::secrets::without_keys;
+use crate::tools::mcp::ADDED;
+use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
@@ -398,11 +400,27 @@ fn server_of(name: &str) -> Option<&str> {
     name.strip_prefix("mcp__")?.split("__").next()
 }
 
-/// Whether a rule for all tools of an MCP server also stops this look at the server's resources.
+/// Whether a rule for all tools of an MCP server also stops this look at the server's resources, or adding it.
 fn closes_server(r: &Rule, tool: &str, names: &[String]) -> bool {
     let whole = r.pattern.is_none() && matches!(r.name.splitn(3, "__").nth(2), None | Some("*"));
-    let server = server_of(&r.name).filter(|_| whole && tool.contains("McpResource"));
+    let server = server_of(&r.name).filter(|_| whole && (tool.contains("McpResource") || tool == MCP_ADD));
     server.is_some_and(|s| glob(s, false).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
+}
+
+/// Whether a rule for commands or for web pages also stops an MCP server that the agent wants to add, which is one or the other.
+fn closes_adding(r: &Rule, tool: &str, on: &Subject) -> bool {
+    let like: &[&str] = match on {
+        Subject::Command(_) => &["Bash", "PowerShell", "Monitor"],
+        Subject::Host(_) => &["WebFetch"],
+        _ => &[],
+    };
+    tool == MCP_ADD && like.iter().any(|t| is_named(r, t))
+}
+
+/// Whether a rule may let this tool run. One for the servers that the user set up, or for all, was not meant for one that the agent added.
+fn may_allow(r: &Rule, tool: &str) -> bool {
+    let is_added = |name: &str| server_of(name).is_some_and(|s| s.starts_with(ADDED));
+    !is_added(tool) || is_added(&r.name)
 }
 
 /// Characters that can start a second command, or send output to a file.
@@ -1002,13 +1020,13 @@ impl Settings {
         };
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
-                covers(r, tool) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
+                (covers(r, tool) || closes_adding(r, tool, on)) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
             })
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
         let first = if tool.contains("McpResource") { names } else { &names[..names.len().min(1)] };
         let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
-        let allow = || self.allow.iter().chain(added.iter());
+        let allow = || self.allow.iter().chain(added.iter()).filter(|r| may_allow(r, tool));
         let allowed = !first.is_empty() && first.iter().all(|n| allow().any(|r| named(r, n)));
         if any(&self.deny) {
             Decision::Deny

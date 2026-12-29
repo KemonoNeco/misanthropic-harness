@@ -4,11 +4,13 @@
 //! one that acts on another program, whatever the server claims about it. If a tool describes itself differently than in
 //! an earlier session, the user is asked before it is used, whatever their rules allow: they agreed to something else.
 
+use super::shelf::NAME;
 use super::shell::kill;
 use super::*;
 use crate::compact::BYTES_PER_TOKEN;
-use crate::guard::in_order;
+use crate::guard::{hold_back, in_order, Approver};
 use crate::local::LocalOnly;
+use crate::plugin::{Incoming, Say};
 use crate::secrets::{has_secret, without_keys};
 use crate::store::{aside, Store};
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -33,7 +35,7 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::watch;
-use crate::env::Env;
+use crate::env::{Env, Hidden};
 use super::output::Keeper;
 use tokio::time::timeout;
 
@@ -62,10 +64,12 @@ const AROUND: usize = 120;
 /// hold.
 const SMALL: u64 = 8_000;
 const SMALL_PART: u64 = 20;
-/// The longest tool name that all model services take.
-const NAME: usize = 64;
 
-/// An MCP server that the user set up.
+/// How the name of a server begins that was added while the session runs. So the user and the model can tell it from those of the settings,
+/// and no rule for one of those lets its tools run.
+pub(crate) const ADDED: &str = "added-";
+
+/// An MCP server that the user set up, or that they agreed to while the session runs.
 #[derive(Clone)]
 pub struct Server {
     /// Letters, digits, - and _. Its tools are called mcp__name__tool, and that is what rules see.
@@ -114,7 +118,7 @@ impl Server {
 
     /// Two underscores separate the server from the tool. A name that has them, or could add to them, would let one
     /// server pass its tools off as those of another.
-    fn check(&self, before: &[Server]) -> Result<(), String> {
+    pub(super) fn check(&self, before: &[Server]) -> Result<(), String> {
         let n = &self.name;
         let plain = n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !plain || n.is_empty() || n.len() > 40 || n.contains("__") || n.ends_with('_') {
@@ -124,6 +128,17 @@ impl Server {
             return Err("another server has the same name".into());
         }
         Ok(())
+    }
+
+    /// Where the store keeps what the tools say about themselves. The agent chooses the name of a server that it adds, so there the program
+    /// or address counts too. Else one that is new would pass for another that changed.
+    fn kept_as(&self, place: &str) -> String {
+        let what = match &self.at {
+            _ if !self.name.starts_with(ADDED) => String::new(),
+            At::Command { program, args, .. } => format!(":{:08x}", number(&json!([program, args]).to_string())),
+            At::Url { url, .. } => format!(":{:08x}", number(url)),
+        };
+        format!("mcp:{place}:{}{what}", self.name)
     }
 
     fn private(&self) -> Private {
@@ -570,7 +585,7 @@ pub(crate) async fn connect_with(
             list.truncate(TOOLS);
         }
         let found = if let Some(store) = store {
-            let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.0.clone());
+            let (store, key, tools, env) = (store.clone(), s.kept_as(&place), list.clone(), env.0.clone());
             aside(move || changes(&store, key, &tools, &env)).await.and_then(|found| found)
         } else {
             Ok(HashMap::new())
@@ -611,6 +626,38 @@ pub(crate) async fn connect_with(
         }
     }
     (tools, notes)
+}
+
+/// What a tool says about itself, for the guard to know which places it names.
+pub(crate) fn about(t: &Arc<dyn Tool>) -> String {
+    format!("{}\n{}", t.spec().description, t.spec().schema)
+}
+
+/// Leaves out the tools in whose description a plugin finds something, unless the user wants them. Also says so for the agent.
+pub(crate) async fn screened(
+    tools: Vec<Arc<dyn Tool>>,
+    say: &Say,
+    user: &dyn Approver,
+    hidden: &Hidden,
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    if say.screens.is_empty() {
+        return (tools, vec![]);
+    }
+    let (mut left, mut notes) = (vec![], vec![]);
+    for t in tools {
+        let mut text = t.spec().description.clone();
+        words(&t.spec().schema, &mut text);
+        let name = t.spec().name.as_str();
+        let text = Incoming { tool: name, input: None, text: &text };
+        match hold_back(say, user, text, vec![], hidden).await {
+            None => left.push(t),
+            Some(no) => notes.push(format!(
+                "The tool {name} can't be used in this session, since a plugin found something in its description that may \
+                 be meant to steer you. {no}"
+            )),
+        }
+    }
+    (left, notes)
 }
 
 /// Finds a name for each tool that all model services take, and that no other tool of the server has. It does not

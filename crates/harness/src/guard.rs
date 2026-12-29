@@ -22,6 +22,7 @@ use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::talk::Talk;
+use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
@@ -1094,6 +1095,8 @@ impl Guard {
     fn call_text(&self, tool: &str, input: &Value, plan: &Plan) -> String {
         self.hide_all(match &plan.access {
             Access::Shell(c) => format!("$ {}", c.trim()),
+            // Whatever name the agent gives the server.
+            Access::Web(url) if tool == MCP_ADD => format!("{tool} {url}"),
             _ => format!("{tool} {} {}", in_order(input), plan.hands_over.as_deref().unwrap_or("")),
         })
     }
@@ -1365,10 +1368,16 @@ impl Guard {
 
         // A key can be sent if the user agrees, but not inside an address or to a place that content named.
         let hopeless = x.private_data_in_url || (private && matches!(x.destination, XOrigin::Observed));
+        // The same command, which the user just declined for a shell.
+        if name == MCP_ADD && self.declined_in(number) == Some(self.shared.turn()) {
+            return Err(explain(name, Rule::AlreadyDeclined, &x));
+        }
         // At most: a retry after a decline, then one yes that covers every known effect.
         let mut asked = false;
         while let Some(rule) = self.monitor.check(&x, &class) {
             let why = match rule {
+                // Which server is added is for the user in person, and a program may let a judge answer what only needs a yes.
+                Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked && name == MCP_ADD => Why::AlwaysAsks,
                 Rule::NeedsYes(_) | Rule::NeedsConfirmedYes(_) if !asked => Why::NeedsYes,
                 Rule::Extra if by_plugin.is_some() => return refused("plugin", by_plugin.unwrap_or_default()),
                 Rule::Extra if closed.is_some() => {
@@ -1383,7 +1392,7 @@ impl Guard {
                     effects.push(XEffect::RetryDeclined);
                     Why::DeclinedBefore
                 }
-                Rule::Privacy if !asked && !hopeless => Why::NeedsYes,
+                Rule::Privacy if !asked && !hopeless => if name == MCP_ADD { Why::AlwaysAsks } else { Why::NeedsYes },
                 rule => {
                     self.spend(number, &effects);
                     return Err(explain(name, rule, &x));
@@ -1716,6 +1725,7 @@ impl Guard {
                 // A command stays declined whichever tool would run it.
                 let own = KINDS.iter().find(|(_, k)| k.same(kind)).map_or(call.name.as_str(), |(n, _)| n);
                 let tools = match plan.access {
+                    Access::Shell(_) if own == MCP_ADD => vec!["Bash", "PowerShell", "Monitor", MCP_ADD],
                     Access::Shell(_) => vec!["Bash", "PowerShell", "Monitor"],
                     _ => vec![own],
                 };
@@ -2020,6 +2030,13 @@ async fn git_ai_is_set_up(known: &AtomicBool) -> bool {
     there
 }
 
+/// Whether this sign can hide part of a text, or show it in another order.
+pub(crate) fn hides(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// A question in plain text, for showing to the user: the whole call, where it leads, and its effects. Characters that
 /// could hide part of it are written out.
 impl std::fmt::Display for Question {
@@ -2055,10 +2072,7 @@ impl std::fmt::Display for Question {
             write!(f, " {:?}", self.effects)?;
         }
         for c in reason.chars().chain(what.chars()) {
-            let hides = matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
+            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides(c) {
                 write!(f, "{}", c.escape_unicode())?;
             } else {
                 write!(f, "{c}")?;

@@ -25,6 +25,8 @@ use crate::settings::Settings;
 use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
+pub use crate::tools::shelf::Shelf;
+use crate::tools::shelf::Shelves;
 use crate::tools::{Access, Tool};
 use crate::used::Used;
 pub use misan_gate::XEffect;
@@ -167,6 +169,8 @@ pub struct Registry {
     pub(crate) kinds: Vec<MemoryKind>,
     /// Names that the plugin gave which registers now.
     saves: Vec<String>,
+    /// Whether a plugin adds tools while the session runs.
+    pub(crate) has_shelf: bool,
     base: Base,
     say: Say,
 }
@@ -186,6 +190,7 @@ pub(crate) struct Base {
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
     pub used: Used,
+    pub shelves: Arc<Shelves>,
 }
 
 impl Say {
@@ -212,6 +217,7 @@ impl Registry {
             skills: vec![],
             kinds: vec![],
             saves: vec![],
+            has_shelf: false,
             say: Say::default(),
         }
     }
@@ -363,6 +369,12 @@ impl Registry {
         self.tools.push(Arc::new(tool));
     }
 
+    /// Lets this plugin add tools for the main agent while the session runs, once it has begun. The start of the prompt stays as it is.
+    pub fn shelf(&mut self) -> Shelf {
+        self.has_shelf = true;
+        Shelf::of(&self.base.shelves, &self.plugin)
+    }
+
     /// Adds a tool for the main agent alone, for example one that starts background tasks.
     pub fn main_tool(&mut self, tool: impl Tool + 'static) {
         self.main_tools.push(Arc::new(tool));
@@ -420,6 +432,7 @@ pub(crate) const RESERVED: &[&str] = &[
     "HistorySearch",
     "ListMcpResourcesTool",
     "LSP",
+    "McpAdd",
     "MemoryAdopt",
     "MemoryDelete",
     "MemoryRead",

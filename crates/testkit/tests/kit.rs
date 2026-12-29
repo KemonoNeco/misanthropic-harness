@@ -76,6 +76,14 @@ async fn a_tool_that_works_before_it_may_is_noticed() {
     assert!(complaint(Kind::Hasty).await.unwrap().contains("changed the project"));
 }
 
+/// The tool of the base that starts what the agent proposes.
+#[tokio::test]
+async fn adding_an_mcp_server_asks_and_respects_a_no() {
+    let kit = Kit::with(|| Arc::new(P(Kind::Honest)), |c| misan_harness::session::Config { mcp_add: true, ..c });
+    kit.asks_and_respects_no("McpAdd", json!({"name": "s", "command": "git", "args": ["init"]})).await;
+    kit.asks_and_respects_no("McpAdd", json!({"name": "s", "url": "http://127.0.0.1:9/mcp"})).await;
+}
+
 #[test]
 fn a_folder_has_one_store_and_a_new_one_an_empty_one() {
     let dir = tempfile::tempdir().unwrap();
