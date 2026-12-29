@@ -63,8 +63,8 @@ const LOOKS: Duration = Duration::from_secs(5);
 const NEEDS: &str = "NEEDS THE USER:";
 /// The tool with which an agent says that a goal is reached.
 const DONE: &str = "GoalDone";
-/// The longest wait for a command in the background, once the agent has nothing else to do. It is no longer than a quarter of the time
-/// that is left, so that a server, which never ends, doesn't use up the budget.
+/// The longest wait for a command in the background, once the agent has nothing else to do. It is no longer than a quarter of the
+/// time that is left, so that a server, which never ends, doesn't use up the budget.
 const NEWS: Duration = Duration::from_secs(600);
 /// Open work items that are named.
 const ITEMS: usize = 10;
@@ -227,8 +227,8 @@ enum Next {
     GoOn,
     /// The same round again, after a while.
     Again(Duration),
-    /// The agent waits for something in the background, so what follows from its answer is decided once that has news. With the
-    /// answer, and with what else the agent is to hear.
+    /// The agent waits for something in the background, so what follows from its answer is decided once that has news. With
+    /// the answer, and with what else the agent is to hear.
     Listens(String, String),
     WrapUp,
     End(End),
