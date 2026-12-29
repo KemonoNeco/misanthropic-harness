@@ -249,14 +249,16 @@ async fn a_real_connection_says_whether_a_request_was_read() {
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     tokio::spawn(async move {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for answer in ["HTTP/1.1 503 X\r\ncontent-length: 0\r\n\r\n", "HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\ndata: "] {
+        let errors = [503, 529, 504, 500, 502, 408].map(|n| format!("HTTP/1.1 {n} X\r\ncontent-length: 0\r\n\r\n"));
+        for answer in errors.into_iter().chain(["HTTP/1.1 200 OK\r\ncontent-length: 99\r\n\r\ndata: ".into()]) {
             let (mut s, _) = l.accept().await.unwrap();
             let _ = s.read(&mut [0; 9000]).await.unwrap();
             s.write_all(answer.as_bytes()).await.unwrap();
             s.shutdown().await.unwrap();
         }
     });
-    for unread in [true, false] {
+    // A service that is too busy turns it away. One that broke or took too long, or a gateway before it, may have worked on it.
+    for unread in [true, true, false, false, false, false, false] {
         let e = Http::new(Api::ChatCompletions, &url, "m").reply(r, &mut |_| {}).await.unwrap_err();
         assert!(e.may_pass() && e.unread == unread, "{e:?}");
     }

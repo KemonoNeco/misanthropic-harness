@@ -367,6 +367,20 @@ async fn claude_keeps_thinking_blocks_and_caches_the_conversation() {
     assert_eq!(sent["cache_control"]["type"], "ephemeral");
 }
 
+/// Else a budget would not see what a try took that the service gave up only later.
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn claude_only_calls_a_request_unread_that_was_turned_away() {
+    let cases = [(400, true), (402, true), (429, true), (503, true), (529, true), (408, false), (500, false), (502, false), (504, false)];
+    let s = server(cases.iter().map(|(status, _)| (*status, String::new())).collect()).await;
+    let client = anthropic::Client::builder().api_key("k").base_url(&s.url).max_retries(0).build().unwrap();
+    let m = misan_harness::model::claude::Claude::new(client, "claude-opus-5-6");
+    for (status, unread) in cases {
+        let e = ask(&m, &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!(e.unread, unread, "{status}: {e:?}");
+    }
+}
+
 /// Asks for tools in turn: Read, then ToolSearch, then the tool that it loaded. Gives the requests, with their beta.
 #[cfg(feature = "claude")]
 async fn load_a_tool(m: impl FnOnce(anthropic::Client) -> misan_harness::model::claude::Claude) -> Vec<(Value, Option<String>)> {

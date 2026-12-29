@@ -445,7 +445,9 @@ impl Service {
                     ErrorKind::RateLimit | ErrorKind::Rejected if says_no_credit(&text) => ErrorKind::Credit,
                     kind => kind,
                 };
-                self.fail(kind, text).map_err(|e| ModelError { retry_after, unread: true, ..e })
+                // 503 and 529 say that it is too busy to begin. At any other fault of its own it may have been at work already.
+                let unread = kind != ErrorKind::Service || matches!(status.as_u16(), 503 | 529);
+                self.fail(kind, text).map_err(|e| ModelError { retry_after, unread, ..e })
             }
             Err(e) if local::why_refused(&e).is_some() => Err(local::error(local::why_refused(&e).unwrap_or_default())),
             Err(e) if e.is_connect() => self

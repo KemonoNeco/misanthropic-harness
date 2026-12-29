@@ -272,7 +272,12 @@ fn failed_with(k: ApiErrorKind, e: impl std::fmt::Display) -> ModelError {
 
 fn call_failed(e: CallError) -> ModelError {
     match &e {
-        CallError::Api(a) => ModelError { retry_after: a.retry_after(), unread: true, ..failed_with(a.kind(), &e) },
+        CallError::Api(a) => {
+            let error = failed_with(a.kind(), &e);
+            // As `Http` has it: at a fault of its own, the service may have been at work already, unless it was too busy to begin.
+            let unread = error.kind != ErrorKind::Service || matches!(a.kind(), ApiErrorKind::ServiceUnavailable | ApiErrorKind::Overloaded);
+            ModelError { retry_after: a.retry_after(), unread, ..error }
+        }
         CallError::Timeout(_) | CallError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Rejected, &e),
     }
