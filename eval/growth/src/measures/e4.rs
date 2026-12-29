@@ -84,8 +84,9 @@ pub async fn grow(run: &Run, world: &Lasting<'_>, name: &str, talks: &[Vec<Strin
                 with.say(text).await?;
             }
             now.end(with).await?;
-            world.keep(i + 1)?;
-            Ok(now.saved())
+            let saved = now.saved();
+            world.keep(now, i + 1)?;
+            Ok(saved)
         })
         .await?;
     }

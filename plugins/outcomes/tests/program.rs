@@ -89,7 +89,7 @@ async fn it_finds_the_sessions_beside_their_folder_and_deletes_nothing_without_t
     store.delete(&other).unwrap();
     drop(store);
     home.run(&[of, &sessions]).unwrap();
-    assert_eq!(home.kept(), [id.clone()]);
+    assert_eq!(home.kept(), std::slice::from_ref(&id));
 
     // Another folder has no sessions, and it stays as it is.
     std::fs::create_dir(home.at("empty")).unwrap();
@@ -128,7 +128,7 @@ async fn it_waits_until_old_sessions_are_taken_over() {
     std::fs::rename(&away, &beside).unwrap();
     let why = home.run(&[of, &sessions]).unwrap_err();
     assert!(why.contains("Start the program that made them once"), "{why}");
-    assert_eq!(home.kept(), [id.clone()]);
+    assert_eq!(home.kept(), std::slice::from_ref(&id));
 
     // As crates/import notes it.
     let store = home.store(&beside);
