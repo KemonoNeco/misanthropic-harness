@@ -214,11 +214,13 @@ pub(crate) const STEPS: &[&str] = &["
     ALTER TABLE goal_limit_files ALTER path SET STATISTICS 0, ALTER hash SET STATISTICS 0;
 ", "
     -- How often something ran that may have changed a file. What proves a goal has to have the number of now.
-    ALTER TABLE goal_tasks ADD changes BIGINT NOT NULL DEFAULT 0;
+    -- `by_checks` of them were by checks of the harness, so nobody did something about a failure with them.
+    ALTER TABLE goal_tasks ADD changes BIGINT NOT NULL DEFAULT 0, ADD by_checks BIGINT NOT NULL DEFAULT 0;
     -- `changes` is the number when a check of the harness began. The others say which lines of a file, with which checksum, a call showed.
     -- `hash` is only there once the session has seen all of it.
     ALTER TABLE goal_calls ADD changes BIGINT, ADD part_hash TEXT, ADD from_line BIGINT, ADD to_line BIGINT, ADD to_end BOOLEAN;
-    ALTER TABLE goal_results ADD changes BIGINT;
+    -- `done` is the number without those of checks.
+    ALTER TABLE goal_results ADD changes BIGINT, ADD done BIGINT;
     CREATE INDEX goal_calls_by_task ON goal_calls(task, session, id);
     ALTER TABLE goal_calls ALTER part_hash SET STATISTICS 0;
 "];

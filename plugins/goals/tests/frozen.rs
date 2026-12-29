@@ -124,3 +124,79 @@ async fn changed_tests_that_were_not_frozen_are_named() {
     let told = p.task().view().changed_tests().unwrap();
     assert_eq!(told, ["my_test.py is new", "tests/run.sh was changed", "spec/a.rb is gone"]);
 }
+
+/// The tests can lie elsewhere, and only a link to them where the user froze them.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_frozen_link_leads_to_is_frozen_too() {
+    let link = |to: &str, at: std::path::PathBuf| std::os::unix::fs::symlink(to, at).unwrap();
+    let all = ["tests -> real/run.sh was changed", "tests/run.sh -> real/run.sh was changed", "tests/more -> real/run.sh was changed"];
+    for (n, said) in all.iter().enumerate() {
+        let p = Proving::new(&[check(if n == 2 { "bash tests/more/run.sh" } else { RUN })], &["tests"], |d| {
+            fill(d);
+            std::fs::rename(d.join("tests"), d.join("real")).unwrap();
+            match n {
+                0 => link("real", d.join("tests")),
+                1 => {
+                    std::fs::create_dir(d.join("tests")).unwrap();
+                    link("../real/run.sh", d.join("tests/run.sh"));
+                }
+                _ => {
+                    std::fs::create_dir(d.join("tests")).unwrap();
+                    link("../real", d.join("tests/more"));
+                    // Circles, and links that lead nowhere.
+                    link("..", d.join("real/deep/up"));
+                    link(".", d.join("tests/self"));
+                    link("nothing", d.join("tests/dead"));
+                    link("..", d.join("tests/up"));
+                }
+            }
+        });
+        assert!(p.task().view().changed_frozen().unwrap().is_empty(), "{said}");
+        let words = p.task().view().events(0).unwrap()[0].words.clone();
+        assert_eq!(words.contains("tests/up") && words.contains("not frozen"), n == 2, "{words}");
+        let run = p.run([bash("echo true > real/run.sh"), says("done"), says("done"), says("done")], YES).await;
+        assert_eq!(p.states(), [State::Open], "{said}");
+        assert!(run.notes[0].contains(said), "{said}: {:?}", run.notes);
+        p.run([bash("echo 'grep -q right src.txt' > real/run.sh; echo right > src.txt"), says("done")], YES).await;
+        assert_eq!(p.states(), [State::Proven], "{said}");
+    }
+}
+
+/// Nothing would be frozen, and the user would not know.
+#[test]
+fn a_name_that_freezes_nothing_is_refused_or_told() {
+    let (_dir, place) = common::place();
+    let (goals, project) = (common::open(&place), tempfile::tempdir().unwrap());
+    fill(project.path());
+    std::fs::write(project.path().join("odd[1].sh"), "x").unwrap();
+    let add = |frozen: &str| {
+        let project = project.path().to_str().unwrap().into();
+        goals.add(&NewTask { project, frozen: vec![frozen.into()], ..common::new(frozen) })
+    };
+    for bad in ["tests/*.sh", "**/run.sh", "tests/{a,b}", "~/tests", "~"] {
+        let e = add(bad).unwrap_err().to_string();
+        assert!(e.contains(bad), "{e}");
+    }
+    assert!(goals.tasks().unwrap().is_empty());
+    let words = |id| goals.task(id, "x").unwrap().unwrap().view().events(0).unwrap()[0].words.clone();
+    // A file can have such signs in its name.
+    assert_eq!(words(add("odd[1].sh").unwrap()), "");
+    let said = words(add("later/tests").unwrap());
+    assert!(said.contains("later/tests") && said.contains("isn't there yet"), "{said}");
+}
+
+/// The files that a check leaves there are not the fault of the agent, and only the user can say that they may be there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_writes_new_files_into_what_is_frozen_is_told_to_the_user() {
+    let run = "test -d tests/cache || { mkdir tests/cache; echo x > tests/cache/x; }; bash tests/run.sh";
+    let p = Proving::new(&[check(run)], &["tests"], |d| {
+        fill(d);
+        std::fs::write(d.join("src.txt"), "right").unwrap();
+    });
+    let run = p.run([says("done"), says("done")], YES).await;
+    assert_eq!((p.states(), run.notes.len(), run.asked.len()), (vec![State::Open], 0, 1), "{:?}", run.notes);
+    assert!(p.told().iter().any(|t| t.contains("tests/cache/x is new") && t.contains("freeze")), "{:?}", p.told());
+    p.task().freeze().unwrap();
+    p.run([says("done")], YES).await;
+    assert_eq!(p.states(), [State::Proven]);
+}

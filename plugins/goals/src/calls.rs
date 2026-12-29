@@ -10,7 +10,7 @@
 use crate::forbids::sum;
 use crate::graph::{change, folders, paths, Said};
 use crate::tools::{folder_of, named};
-use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, View};
+use crate::{clean, lock, mark, Call, Error, NodeId, State, Task, TaskId, View};
 use futures::future::BoxFuture;
 use misan_database::{Row, Work};
 use misan_harness::plugin::{Called, Hooks, Look, Then};
@@ -75,6 +75,8 @@ pub(crate) struct Seen {
     pub task: Task,
     pub session: String,
     pub settings: Arc<Settings>,
+    /// The folder of the task.
+    project: PathBuf,
     now: Mutex<Now>,
     /// Files may have changed and that isn't saved yet.
     owed: AtomicBool,
@@ -202,10 +204,20 @@ impl Saved<'_> {
 
 /// Notes that files may have changed. What a check or a count had shown before is open again.
 pub(crate) fn changed(w: &mut Work, task: &Task, why: &str) -> Result<(), Error> {
-    w.run("UPDATE goal_tasks SET changes = changes + 1 WHERE id = $1", &[&task.id().0])?;
+    count_change(w, task, why, false, None)
+}
+
+/// The same for a change by a check of the harness, which leaves the goal open or proven that it is for.
+pub(crate) fn changed_by_check(w: &mut Work, task: &Task, why: &str, of: Option<NodeId>) -> Result<(), Error> {
+    count_change(w, task, why, true, of)
+}
+
+fn count_change(w: &mut Work, task: &Task, why: &str, by_check: bool, of: Option<NodeId>) -> Result<(), Error> {
+    let sql = "UPDATE goal_tasks SET changes = changes + 1, by_checks = by_checks + $2::boolean::int WHERE id = $1";
+    w.run(sql, &[&task.id().0, &by_check])?;
     let sql = "SELECT n.id FROM goal_nodes n JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
-               WHERE n.task = $1 AND n.state = 'proven' AND p.kind <> 'look' ORDER BY n.id";
-    for r in w.rows(sql, &[&task.id().0])? {
+               WHERE n.task = $1 AND n.state = 'proven' AND p.kind <> 'look' AND n.id IS DISTINCT FROM $2 ORDER BY n.id";
+    for r in w.rows(sql, &[&task.id().0, &of.map(|n| n.0)])? {
         change(w, task, NodeId(r.get(0)), State::Open, &Said::plain(why))?;
     }
     Ok(())
@@ -213,13 +225,13 @@ pub(crate) fn changed(w: &mut Work, task: &Task, why: &str) -> Result<(), Error>
 
 impl Seen {
     /// A session that goes on is still known by what was saved of it.
-    pub fn new(task: Task, session: &str, settings: Arc<Settings>) -> Result<Seen, Error> {
+    pub fn new(task: Task, session: &str, settings: Arc<Settings>, project: &Path) -> Result<Seen, Error> {
         let sql = "SELECT coalesce(bool_or(from_others), FALSE), ARRAY(SELECT DISTINCT f FROM goal_calls c, unnest(c.folders) f
                        WHERE c.task = $1 AND c.session = $2) FROM goal_calls WHERE task = $1 AND session = $2";
         let rows = task.db().look(|w| w.rows(sql, &[&task.id().0, &session]))?;
         let mut now = Now { others: rows[0].get(0), folders: paths(&rows[0], 1).into_iter().collect(), ..Now::default() };
         now.folders.insert(settings.project().to_path_buf());
-        Ok(Seen { task, session: session.into(), settings, now: Mutex::new(now), owed: AtomicBool::new(false) })
+        Ok(Seen { task, session: session.into(), settings, project: project.into(), now: Mutex::new(now), owed: AtomicBool::new(false) })
     }
 
     fn now(&self) -> MutexGuard<'_, Now> {
@@ -237,12 +249,55 @@ impl Seen {
         self.now().checks.push(Check { agent, tool: tool.into(), input: input.clone(), has_begun: false });
     }
 
-    /// The turn was stopped while the last one of this agent ran, so nobody will hear of its end.
-    pub fn forgets(&self, agent: u64) {
+    /// The turn was stopped while the last one of this agent ran, so nobody will hear of its end, nor what it changed until then.
+    pub fn forgets(self: &Arc<Seen>, agent: u64) {
         let mut now = self.now();
-        if let Some(i) = now.checks.iter().rposition(|c| c.agent == agent) {
-            now.checks.remove(i);
+        let at = now.checks.iter().rposition(|c| c.agent == agent);
+        if !at.is_some_and(|i| now.checks.remove(i).has_begun) {
+            return;
         }
+        drop(now);
+        self.owes();
+        // Soon, since this may be the end of the session. If it fails, it is still owed.
+        if let Ok(now) = tokio::runtime::Handle::try_current() {
+            let seen = self.clone();
+            now.spawn_blocking(move || seen.settle());
+        }
+    }
+
+    /// Something may have changed files, and that could not be saved. The next look for a proof does it first.
+    pub fn owes(&self) {
+        self.owed.store(true, Ordering::SeqCst);
+    }
+
+    /// The other tasks that somebody may still work on in the folder of this one, or in one above or below it.
+    pub fn beside(&self) -> Result<Vec<Task>, Error> {
+        let sql = "SELECT id, project FROM goal_tasks WHERE id <> $1 AND state IN ('waiting', 'running', 'paused') ORDER BY id";
+        let rows = self.task.db().look(|w| w.rows(sql, &[&self.task.id().0]))?;
+        let is_here = |r: &&Row| {
+            let given = PathBuf::from(r.get::<_, &str>(1));
+            let there = given.canonicalize().unwrap_or(given);
+            [&self.project, self.settings.project()].iter().any(|p| there.starts_with(p) || p.starts_with(&there))
+        };
+        Ok(rows.iter().filter(is_here).map(|r| Task::new(View::new(self.task.db(), TaskId(r.get(0))), self.task.who())).collect())
+    }
+
+    /// Opens the goals of those tasks too. Each in a step of its own, so that two sessions never wait for each other in a circle.
+    pub fn tells_others(&self, why: &str, step: fn(&mut Work, &Task, &str) -> Result<(), Error>) -> Result<(), Error> {
+        for other in self.beside()? {
+            let why = format!("{why} It was for task {}.", self.task.id());
+            other.once(|w| if lock(w, other.id())?.has_ended() { Ok(()) } else { step(w, &other, &why) })?;
+        }
+        Ok(())
+    }
+
+    /// A check of this task changed files, and its own goals know it already.
+    pub fn check_changed(&self, why: &str) -> Result<(), Error> {
+        let told = self.tells_others(why, |w, task, why| changed_by_check(w, task, why, None));
+        if told.is_err() {
+            self.owes();
+        }
+        told
     }
 
     /// Saves that files may have changed, if that is still to be done. No proof can be looked for before.
@@ -256,6 +311,7 @@ impl Seen {
     fn note_change(&self, why: &str) -> Result<(), Error> {
         self.owed.store(true, Ordering::SeqCst);
         self.task.once(|w| if lock(w, self.task.id())?.has_ended() { Ok(()) } else { changed(w, &self.task, why) })?;
+        self.tells_others(why, changed)?;
         self.owed.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -294,6 +350,7 @@ impl Seen {
             call.insert(w, &self.task, &self.session).map(|_| ())
         })?;
         if changes {
+            self.tells_others(&opened(tool), changed)?;
             self.owed.store(false, Ordering::SeqCst);
         }
         Ok(())

@@ -4,6 +4,7 @@
 use crate::common::{new, open, place};
 use misan_database::testing::ask;
 use misan_database::Place;
+use misan_harness::agent::{Event, Listener};
 use misan_harness::guard::Answer;
 use misan_harness::model::Reply;
 use misan_harness::session::Config;
@@ -20,6 +21,10 @@ pub struct Proving {
     pub goals: Goals,
     pub id: TaskId,
     pub running: Running,
+    /// What the user was told in the sessions so far.
+    pub told: Arc<Mutex<Vec<String>>>,
+    /// The task that the next session works on.
+    now: Arc<Mutex<Option<(Goals, TaskId)>>>,
     _dir: tempfile::TempDir,
 }
 
@@ -56,6 +61,8 @@ impl Proving {
         let now: Arc<Mutex<Option<(Goals, TaskId)>>> = Arc::default();
         let (first, second) = (now.clone(), now.clone());
         let of = |now: &Mutex<Option<(Goals, TaskId)>>| now.lock().unwrap().clone().unwrap();
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let hears = told.clone();
         let kit = Kit::with(
             move || {
                 let (goals, id) = of(&first);
@@ -64,6 +71,12 @@ impl Proving {
             move |mut c| {
                 let (goals, id) = of(&second);
                 c.plugins.push(Arc::new(goals.tools(id, Role::Alone, c.model.clone()).unwrap()));
+                let hears = hears.clone();
+                c.options.events = Some(Listener::new(move |e| {
+                    if let Event::Plugin { text, .. } = e {
+                        hears.lock().unwrap().push(text.clone());
+                    }
+                }));
                 change(c)
             },
         );
@@ -74,11 +87,24 @@ impl Proving {
         let id = goals.add(&NewTask { project, frozen, goals: wanted, ..new("The task") }).unwrap();
         let running = goals.start_next(1).unwrap().unwrap();
         *now.lock().unwrap() = Some((goals.clone(), id));
-        Proving { kit, place, goals, id, running, _dir: dir }
+        Proving { kit, place, goals, id, running, told, now, _dir: dir }
     }
 
     pub async fn run(&self, replies: impl IntoIterator<Item = Reply>, answers: impl IntoIterator<Item = Answer>) -> Run {
         self.kit.run(replies, answers).await
+    }
+
+    /// Another task that runs beside the first, with this folder as its project. The sessions after this work on it.
+    pub fn and_another(&self, project: &Path, proof: Proof) -> (Task, Running) {
+        let project = project.to_str().unwrap().into();
+        let id = self.goals.add(&NewTask { project, goals: vec![("Other".into(), proof)], ..new("Another task beside it") }).unwrap();
+        let running = self.goals.start_next(2).unwrap().unwrap();
+        *self.now.lock().unwrap() = Some((self.goals.clone(), id));
+        (self.goals.task(id, "test").unwrap().unwrap(), running)
+    }
+
+    pub fn told(&self) -> Vec<String> {
+        self.told.lock().unwrap().clone()
     }
 
     pub fn task(&self) -> Task {

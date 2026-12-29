@@ -1,5 +1,6 @@
 //! Reads and changes the graph of one task.
 
+use crate::calls::changed;
 use crate::frozen::Sums;
 use crate::proof::LONGEST;
 use crate::types::*;
@@ -169,7 +170,7 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
             w.run(sql, &[&id.0, &about[n], &node])?;
         }
         sums.insert(w, id)?;
-        note(w, id, "user", "added", None, "")?;
+        note(w, id, "user", "added", None, &sums.say())?;
         Ok(id)
     })
 }
@@ -535,7 +536,11 @@ impl Task {
     pub fn go_on(&self) -> Result<(), Error> {
         self.once(|w| match lock(w, self.id())? {
             TaskState::Waiting | TaskState::Running => Ok(()),
-            _ => self.become_(w, TaskState::Waiting, ""),
+            old => {
+                self.become_(w, TaskState::Waiting, "")?;
+                // Nothing was noted in it since it ended.
+                if old.has_ended() { changed(w, self, "The task had ended, and files may have changed since.") } else { Ok(()) }
+            }
         })
     }
 

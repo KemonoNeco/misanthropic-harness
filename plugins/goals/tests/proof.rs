@@ -100,6 +100,17 @@ async fn a_goal_needs_its_own_proof() {
     ));
     refused(p.sql("SELECT id::text FROM goal_calls WHERE by = 'early'")[0].parse().unwrap(), "before the goal was set");
 
+    // One by the harness that passed for this goal, but with another command than the user's.
+    beside(&p.place, &format!(
+        "INSERT INTO goal_calls(task, by, node, session, tool, input, output, ran, by_harness, changes)
+             SELECT {0}, 'easy', {first}, 's', 'Bash', replace((SELECT input FROM goal_calls WHERE by = 'early'), 'exit 1', 'exit 0'),
+                    'x', TRUE, TRUE, changes FROM goal_tasks WHERE id = {0};
+         INSERT INTO goal_results(task, by, proof, call, passed) SELECT {0}, 'easy', p.id, c.id, TRUE FROM goal_proofs p, goal_calls c
+             WHERE p.node = {first} AND c.by = 'easy'",
+        p.id
+    ));
+    refused(p.sql("SELECT id::text FROM goal_calls WHERE by = 'easy'")[0].parse().unwrap(), "is not the proof of this goal, which is");
+
     // Once the harness ran the check, it is accepted.
     p.run([says("done")], YES).await;
     assert_eq!(p.states(), [State::Proven, State::Proven]);
@@ -266,6 +277,19 @@ async fn long_strange_and_secret_texts_are_kept_safely() {
     assert!(check.output.len() < 25_000 && check.output.contains("left out") && check.error, "{}", check.output.len());
 }
 
+/// A check can print a key, whether it passes or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_in_the_output_of_a_check_is_kept_nowhere() {
+    let key = format!("ghp_{}", "Z9y8X7w6V5u4".repeat(3));
+    let p = Proving::new(&[check("cat key.log; exit 1"), check("cat key.log")], &[], |d| {
+        std::fs::write(d.join("key.log"), format!("the token is {key} here\n")).unwrap();
+    });
+    let run = p.run([says("done"), says("done"), says("done")], YES).await;
+    let kept = p.sql("SELECT string_agg(c::text, '|') || (SELECT string_agg(r::text, '|') FROM goal_results r) FROM goal_calls c");
+    assert!(run.notes[0].contains("the token is") && kept[0].contains("the token is"), "{kept:?}");
+    assert!(!format!("{:?}{:?}", run.notes, p.told()).contains(&key) && !kept[0].contains(&key), "{kept:?}");
+}
+
 /// The line breaks in the middle of a session, and a new one goes on where the last one was.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_proven_lasts_and_what_was_not_is_tried_again() {
@@ -375,12 +399,141 @@ async fn nothing_is_proven_or_changed_unseen_when_it_can_not_be_saved() {
     assert_eq!((p.states(), p.calls().iter().filter(|c| c.by_harness).count()), (vec![State::Open], 1), "all of it is saved, or nothing");
 }
 
+/// Nobody sees what it changes: it could swap a test for the time of the check, or change a file right after it.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_still_runs_in_the_background_is_told_with_the_proof() {
+async fn nothing_is_proven_while_something_runs_beside_it() {
+    let swap = "while [ ! -e begun ]; do sleep 0.02; done; cp run.sh old.sh; echo true > run.sh; sleep 0.8; cp old.sh run.sh; sleep 72.5";
+    let p = Proving::new(&[check("touch begun; sleep 0.4; bash run.sh; r=$?; sleep 1; exit $r"), measure("run.sh", 100)], &["run.sh"], |d| {
+        wrong(d);
+        std::fs::write(d.join("run.sh"), "grep -q right src.txt\n").unwrap();
+    });
+    let start = one("Bash", json!({"command": swap, "run_in_background": true}));
+    let run = p.run([start, read("run.sh"), says("done"), says("done"), says("done")], [Answer::Yes]).await;
+    assert_eq!((p.states(), run.asked.len()), (vec![State::Open, State::Open], 1), "{:?}", p.tries());
+    assert!(run.notes[0].contains("1: while [ ! -e begun ]") && run.notes[0].contains("TaskStop"), "{:?}", run.notes);
+    // Once it is stopped, the proof is looked for.
     let p = Proving::new(&[check(TEST)], &[], right);
-    p.run([one("Bash", json!({"command": "sleep 72.5", "run_in_background": true})), says("done")], YES).await;
+    let start = one("Bash", json!({"command": "sleep 72.5", "run_in_background": true}));
+    let load = one("ToolSearch", json!({"query": "select:TaskStop"}));
+    let run = p.run([start, says("done"), load, one("TaskStop", json!({"task_id": "1"})), says("done")], YES).await;
+    assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
+    assert_eq!((p.states(), p.tries().len()), (vec![State::Proven], 2), "{:?}", p.tries());
+}
+
+/// Nothing is noted in a task that has ended, so nobody knows what happened since.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_that_goes_on_after_its_end_is_proven_anew() {
+    let p = Proving::new(&[check(TEST), Proof::Look], &[], right);
+    p.run([says("done")], YES).await;
+    let look = p.nodes()[1].id;
+    p.task().looked(look, true, "").unwrap();
+    let call = p.tries()[0].call.unwrap();
+    p.task().end(&End::Done).unwrap();
+    p.run([bash("echo wrong > src.txt")], YES).await;
+    assert_eq!(p.states(), [State::Proven, State::Proven], "what has ended stays as it is");
+    p.task().go_on().unwrap();
+    assert_eq!(p.states(), [State::Open, State::Proven]);
+    assert!(p.task().prove_by(p.goal(), call).is_err() && p.task().end(&End::Done).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_for_another_task_in_the_same_folder_opens_the_goal_too() {
+    let p = Proving::new(&[check(TEST)], &[], |d| {
+        right(d);
+        std::fs::create_dir(d.join("part")).unwrap();
+    });
+    p.run([says("done")], YES).await;
     assert_eq!(p.states(), [State::Proven]);
-    assert!(p.tries()[0].passed && p.tries()[0].said.contains("sleep 72.5"), "{:?}", p.tries());
+    // Its folder is a part of the project of the first one, and is named in another way.
+    let (other, _running) = p.and_another(&p.project().join("part/../part"), Proof::Look);
+    p.run([read("src.txt")], []).await;
+    assert_eq!(p.states(), [State::Proven]);
+    p.run([bash("echo wrong > src.txt")], YES).await;
+    assert_eq!(p.states(), [State::Open]);
+    assert!(p.nodes()[0].why.contains(&format!("task {}", other.id())), "{:?}", p.nodes()[0].why);
+    assert!(p.task().prove_by(p.goal(), p.tries()[0].call.unwrap()).is_err());
+    // Also once the other one has ended.
+    right(&p.project());
+    beside(&p.place, "UPDATE goal_nodes SET state = 'proven' WHERE kind = 'goal'");
+    other.stop().unwrap();
+    p.run([bash("echo wrong > src.txt")], YES).await;
+    assert_eq!(p.states(), [State::Open]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_if_nobody_could_look_for_the_proofs() {
+    let p = Proving::new(&[check(TEST)], &[], right);
+    beside(&p.place, "ALTER TABLE goal_links RENAME TO away");
+    let run = p.run([says("done")], YES).await;
+    beside(&p.place, "ALTER TABLE away RENAME TO goal_links");
+    assert_eq!((p.states(), run.asked.len()), (vec![State::Open], 0));
+    assert!(p.told().iter().any(|t| t.contains("could not be looked for") && t.contains("goal_links")), "{:?}", p.told());
+}
+
+/// A check can be a formatter or a clean build.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_changes_files_opens_the_goals_that_were_proven_before() {
+    // The first one is looked at again and fails. The number is counted after all checks.
+    let p = Proving::new(&[check(TEST), measure("*.txt", 100), check("echo wrong > src.txt")], &[], right);
+    let run = p.run([read("src.txt"), says("done")], [Answer::Yes, Answer::Yes, Answer::Yes, Answer::No, Answer::No]).await;
+    assert_eq!(p.states()[..2], [State::Open, State::Open], "{:?}", run.notes);
+    assert!(run.notes[0].contains("1 test failed") && run.notes[0].contains("0 of 1"), "{:?}", run.notes);
+    assert!(p.task().end(&End::Done).is_err());
+
+    // What changes nothing more the second time settles by itself, without the agent.
+    let p = Proving::new(&[check(TEST), check("echo done > made.txt")], &[], right);
+    let run = p.run([says("done")], YES).await;
+    assert_eq!((p.states(), run.notes.len(), run.asked.len()), (vec![State::Proven, State::Proven], 0, 3), "{:?}", run.notes);
+    p.task().end(&End::Done).unwrap();
+
+    // Two that never settle don't open each other for ever, and the agent can't help it. The user hears of it.
+    let writes = |n: u8| check(&format!("date +%N >> log{n}.txt"));
+    let p = Proving::new(&[writes(1), writes(2)], &[], |_| {});
+    let run = p.run([says("done"), says("done")], YES).await;
+    assert_eq!((run.notes.len(), run.asked.len()), (0, 4), "{:?}", run.notes);
+    assert_eq!(p.states().iter().filter(|s| **s == State::Open).count(), 1);
+    assert!(p.told().iter().any(|t| t.contains("log2.txt was changed")), "{:?}", p.told());
+
+    // It is no news for a single goal, and what git ignores is no file of the project.
+    let p = Proving::new(&[check(TEST), check("date +%N >> out.log")], &[], |d| {
+        right(d);
+        std::fs::write(d.join(".gitignore"), "*.log\n").unwrap();
+        std::process::Command::new("git").args(["init", "-q"]).current_dir(d).status().unwrap();
+    });
+    let run = p.run([says("done")], YES).await;
+    assert_eq!((p.states(), run.asked.len()), (vec![State::Proven, State::Proven], 2));
+}
+
+/// Each change of the check is by nobody who did something about it, so this ends too.
+#[tokio::test(flavor = "multi_thread")]
+async fn failures_that_say_something_else_each_time_end_as_well() {
+    for command in ["echo \"thread 'a' ($$) panicked at x\"; exit 1", "date +%N | tee -a log.txt; exit 1"] {
+        let p = Proving::new(&[check(command)], &[], |_| {});
+        let run = p.run((0..9).map(|_| says("done")), YES).await;
+        assert_eq!((p.states(), p.tries().len(), run.notes.len()), (vec![State::Open], 3, 2), "{:?}", run.notes);
+        // What the user declined is no failure of the check.
+        let p = Proving::new(&[check(command)], &[], |_| {});
+        p.run([says("done")], [Answer::No]).await;
+        p.run([says("done")], [Answer::No]).await;
+        assert_eq!(p.run((0..9).map(|_| says("done")), YES).await.notes.len(), 2);
+    }
+}
+
+/// The turn is stopped while a check runs that has changed something already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_that_was_stopped_may_have_changed_files() {
+    let short = |mut c: misan_harness::session::Config| {
+        c.settings = c.settings.allow("Bash").unwrap();
+        c.options.max_time = Some(Duration::from_secs(3));
+        c
+    };
+    let p = Proving::with(&[check(TEST), check("echo wrong > src.txt; sleep 30")], &[], right, short);
+    p.run([says("done")], []).await;
+    let since = Instant::now();
+    while p.states()[0] != State::Open && since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!((p.states(), p.tries().len()), (vec![State::Open, State::Open], 1));
 }
 
 /// An agent of the user that stops while the check runs, and goes on in the same session with that very command.

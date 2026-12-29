@@ -4,7 +4,7 @@
 //! after each check. What looks like a test and isn't frozen is only told to the user.
 
 use crate::calls::changed;
-use crate::forbids::{differences, place, sum, sums, TOO_MANY, UNREAD};
+use crate::forbids::{differences, place, sum, sums, sums_and_links, FILES, TOO_MANY, UNREAD};
 use crate::{lock_graph, wrong, Error, Task, View};
 use misan_database::Work;
 use misan_harness::plugin::{Look, Registry};
@@ -24,6 +24,44 @@ pub(crate) struct Sums {
     roots: Vec<String>,
     paths: Vec<String>,
     sums: Vec<String>,
+    /// What the user should know of what they froze, a line for each.
+    notes: Vec<String>,
+}
+
+/// Stands in place of a checksum for a link to a folder in which all of the frozen one lies. Following it would freeze the work too.
+const AROUND: &str = "a folder around it";
+
+/// The checksums of what is frozen, with those of the files that links in it lead to: a link to a test stays the same when somebody
+/// changes the test. These have the link in their name, then two slashes, which no name of a file has, and where it leads.
+fn below(project: &Path, root: &Path) -> BTreeMap<String, String> {
+    let (mut all, mut links) = sums_and_links(root);
+    // A folder is looked at once, however many links lead there and in circles.
+    let mut seen: Vec<PathBuf> = if root.is_symlink() { vec![] } else { root.canonicalize().into_iter().collect() };
+    let home = root.canonicalize().unwrap_or_default();
+    links.sort();
+    let mut left = std::collections::VecDeque::from(links);
+    while let Some(link) = left.pop_front() {
+        // One that leads nowhere is new once it leads somewhere.
+        let Some(real) = link.canonicalize().ok().filter(|r| !seen.iter().any(|s| r.starts_with(s))) else { continue };
+        let name = crate::clean(&display(link.strip_prefix(root).unwrap_or(&link)));
+        if real != home && home.starts_with(&real) {
+            all.insert(format!("{name}//{}", crate::calls::name_of(project, &real)), AROUND.into());
+            continue;
+        }
+        let (behind, mut more) = sums_and_links(&real);
+        for (path, sum) in behind {
+            let at = if path.is_empty() || sum == TOO_MANY { real.clone() } else { real.join(path) };
+            all.insert(format!("{name}//{}", crate::calls::name_of(project, &at)), sum);
+        }
+        if all.len() > FILES {
+            all.insert(String::new(), TOO_MANY.into());
+            break;
+        }
+        more.sort();
+        left.extend(more);
+        seen.push(real);
+    }
+    all
 }
 
 impl Sums {
@@ -39,9 +77,20 @@ impl Sums {
         let project = project.canonicalize().unwrap_or_else(|_| project.into());
         let mut all = Sums::default();
         for root in frozen {
-            let name = display(root);
-            for (path, sum) in sums(&project.join(root)) {
-                let whole = if path.is_empty() { name.clone() } else { format!("{name}/{path}") };
+            let (name, at) = (display(root), project.join(root));
+            if at.symlink_metadata().is_err() {
+                // A pattern or a short form of a path would freeze nothing.
+                if name == "~" || name.starts_with("~/") {
+                    return wrong(format!("There is no {name}. Write the whole path of what is to be frozen."));
+                }
+                place(&project, &name).map_err(Error::Other)?;
+                all.notes.push(in_one_line(&format!("{name} is frozen but isn't there yet. It counts as a change once it is.")));
+            }
+            for (path, sum) in below(&project, &at) {
+                let whole = if path.is_empty() { name.clone() } else { format!("{name}/{}", path.replacen("//", " -> ", 1)) };
+                if sum == AROUND {
+                    all.notes.push(in_one_line(&format!("{whole} is a folder around what is frozen, so what is in it is not frozen.")));
+                }
                 match sum.as_str() {
                     UNREAD => return wrong(format!("{whole} can't be frozen, since it can't be read.")),
                     TOO_MANY => return wrong(format!("{name} can't be frozen, since it has too many files.")),
@@ -60,6 +109,11 @@ impl Sums {
             }
         }
         self
+    }
+
+    /// What the user should know of what they froze.
+    pub fn say(&self) -> String {
+        self.notes.join("\n")
     }
 
     pub fn insert(&self, w: &mut Work, task: crate::TaskId) -> Result<(), Error> {
@@ -90,7 +144,7 @@ fn tests(project: &Path, frozen: &[PathBuf]) -> Option<BTreeMap<String, String>>
 }
 
 /// A name in one line, since a file can have a line break in it.
-fn in_one_line(text: &str) -> String {
+pub(crate) fn in_one_line(text: &str) -> String {
     let sign = |c: char| char::from_u32(0x2400 + c as u32).filter(|_| c < ' ').unwrap_or('\u{fffd}');
     text.chars().map(|c| if c.is_control() { sign(c) } else { c }).collect()
 }
@@ -98,7 +152,7 @@ fn in_one_line(text: &str) -> String {
 /// Refuses Edit and Write there, in the words of the user's own rules and for whatever way leads there.
 pub(crate) fn register(project: &Path, frozen: &[PathBuf], to: &mut Registry) {
     for f in frozen {
-        // A name that no rule can hold is still known by the look below.
+        // The rule after this holds one that these words can't.
         if let Ok((_, rule)) = place(project, &display(f)) {
             to.deny(&rule);
         }
@@ -136,7 +190,7 @@ impl View {
         let mut told = Vec::<String>::new();
         for root in &info.frozen {
             let name = display(root);
-            let lines = differences(&name, Some(kept.get(&name).unwrap_or(&none)), &sums(&project.join(root)));
+            let lines = differences(&name, Some(kept.get(&name).unwrap_or(&none)), &below(&project, &project.join(root)));
             for line in lines.iter().map(|l| in_one_line(l)) {
                 // One can lie within another.
                 if !told.contains(&line) {
