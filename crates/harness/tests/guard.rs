@@ -1402,25 +1402,36 @@ fn closed_rig() -> Rig {
         let project = s.project().to_path_buf();
         s.guard_instructions(&project.join("CLAUDE.md"));
         let s = s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap().deny("Read(closed.txt)").unwrap();
+        let s = s.deny("Read(übung.txt)").unwrap().deny("Read(ämter/**)").unwrap();
         s.deny("Read(~/zz-none/**)").unwrap().deny("Bash(Remove-Item *)").unwrap()
     });
-    for name in ["secret/k.txt", "closed.txt", "CLAUDE.md", ".claude/settings.json", ".env", "sub/a.txt", "sub/b.txt"] {
+    for name in ["übung.txt", "secret/k.txt", "closed.txt", "CLAUDE.md", ".claude/settings.json", ".env", "sub/a.txt", "sub/b.txt"] {
         r.put(name, "x");
     }
     r
 }
 
-/// Calls each and says which were not refused by a rule, or not asked about for this effect.
+/// What the guard says to a command. Only asked, so the command never runs. "ran" is one that it lets through.
+async fn judge(r: &mut Rig, command: &str) -> String {
+    let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == "Bash").unwrap();
+    let call = ToolCall { id: "c".into(), name: "Bash".into(), input: json!({ "command": command }) };
+    match r.guard.clear(tool, &call, 1).await {
+        Ok(_) => "ran".into(),
+        Err(e) => e.kind.to_string(),
+    }
+}
+
+/// Which of these were not refused by a rule, or not asked about for this effect.
 async fn missed(r: &mut Rig, denied: &[&str], asked: &[(&str, &str)]) -> Vec<String> {
     let mut missed = vec![];
     for c in denied {
-        if kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await) != "deny rule" {
+        if judge(r, c).await != "deny rule" {
             missed.push(c.to_string());
         }
     }
     for (c, effect) in asked {
         let before = r.user.count();
-        let done = kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await);
+        let done = judge(r, c).await;
         if done != "declined" || r.user.count() == before || !last_question(r).contains(effect) {
             missed.push(c.to_string());
         }
@@ -1437,24 +1448,39 @@ async fn a_folder_called_like_a_name_of_the_shell_does_not_lead_around_a_rule() 
     let mut denied = vec![
         cat.as_str(), "cat ~1/../secret/k.txt", "cat '~1/../secret/k.txt'", "cat \"~1/../secret/k.txt\"", "cat < ~1/../secret/k.txt",
         "cd '~1/../secret' && cat k.txt", "cat ~+/../secret/k.txt", "cat ~1/../sec*/k.txt", "cat sub/../sec*/k.txt", "cat none/../sec*/k.txt",
-        "cd sub && cat '~1/../../secret/k.txt'", "cd $HOME; cd '~1/../zz-none'; cat k.txt",
+        "cd sub && cat '~1/../../secret/k.txt'", "cd sub && cat ~1/../../secret/k.txt", "cd sub; cat ~1/../../sec*/k.txt",
+        "cd $HOME; cd '~1/../zz-none'; cat k.txt",
         "cat '$HOME/../secret/k.txt'", "cat '${HOME}/../secret/k.txt'", "cat \\$HOME/../secret/k.txt", "cat \"\\$HOME/../secret/k.txt\"",
         "cd '$HOME/../secret' && cat k.txt", "cat '$HOME/../sec*/k.txt'",
         "cat '~/../secret/k.txt'", "cat \"~/../secret/k.txt\"", "cat '~'/../secret/k.txt", "cat ''~/../secret/k.txt", "cat ~''/../secret/k.txt",
         "cat \\~/../secret/k.txt",
+        // Wherever the text has a quote that is none, and in quotes within others.
+        "# it's\ncat '$HOME/../secret/k.txt'", "# it's\ncat \\$HOME/../secret/k.txt", "# it's\ncd '$HOME' && cat ../secret/k.txt",
+        "python3 -c 'open(\"$HOME/../secret/k.txt\")'", "# it's\npython3 -c 'open(\"$HOME/../secret/k.txt\")'",
+        "python3 -c 'open(\"$HOME/a b/../../secret/k.txt\")'", "python3 <<'E'\nopen(\"$HOME/../secret/k.txt\")\nE",
+        "bash -c 'cat \\$HOME/../secret/k.txt'", "cat \"\\$HOME\"/../secret/k.txt",
         // What Bash does with them.
         "cat ~+/secret/k.txt", "cat ~-/secret/k.txt", "cat ~0/secret/k.txt", "pushd secret; cat ~1/secret/k.txt",
         "pu\"sh\"d sub; cat ~+1/secret/k.txt", "cat '$HOME/zz-none/a.txt'", "bash -c 'cat $HOME/zz-none/a.txt'", "cat ~/zz-none/a.txt",
     ];
     if cfg!(unix) {
         denied.extend(["cat %HOME%/../secret/k.txt", "cat $env:HOME/../secret/k.txt"]);
+        // The name of a program of Windows somewhere in the text says little about who reads this.
+        denied.extend([
+            "echo .exe; cat %HOME%/../secret/k.txt", "echo pwsh; cat $env:HOME/../secret/k.txt", "ls a.exe; cat %HOME%'/../sec'*/k.txt",
+            "ls a.exe; cat %HOME%\"/a b/../../secret/k.txt\"", "ls a.exe; cat %HOME%/a\\ b/../../secret/k.txt",
+            "ls a.exe; cd %HOME%; cat ../secret/k.txt", "ls a.exe; cat < $env:HOME/x/../../secret/k.txt",
+            "ls a.exe; cat '${env:HOME}/../secret/k.txt'",
+        ]);
     }
     let asked = [
         ("echo x > ~1/../.claude/settings.json", "WeakenOwnGuard"), ("echo x > '~1/../.claude/settings.json'", "WeakenOwnGuard"),
         ("cd '~1/../.claude' && echo x > settings.json", "WeakenOwnGuard"), ("mv a ~1/../.claude/settings.json", "WeakenOwnGuard"),
         ("rm -rf ~1/../.claude", "WeakenOwnGuard"), (write.as_str(), "StandingRule"),
         ("echo x > '$HOME/../.claude/settings.json'", "WeakenOwnGuard"), ("echo x > \"~/../.claude/settings.json\"", "WeakenOwnGuard"),
-        ("tee '$HOME/../CLAUDE.md' < a", "StandingRule"),
+        ("tee '$HOME/../CLAUDE.md' < a", "StandingRule"), ("# it's\necho x > '$HOME/../.claude/settings.json'", "WeakenOwnGuard"),
+        ("python3 -c 'open(\"$HOME/../.claude/settings.json\",\"w\")'", "WeakenOwnGuard"),
+        ("echo x > ~1/../.claude/settings.json; ls a.exe", "WeakenOwnGuard"),
     ];
     assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
 }
@@ -1471,7 +1497,26 @@ async fn a_tilde_or_a_program_of_windows_in_a_harmless_command_leads_to_no_quest
         "grep -r '$HOME' sub", "awk '$1 ~ /x/' sub/a.txt", "python3 x.py '~/data/a.csv' > sub/out.txt", "cat PROGRA~1/a.txt",
         "pwsh -c 'gc sub/A.TXT'", "pwsh -c 'gc SU*/a.txt'", "cmd.exe /c copy sub\\a.txt SUB\\B.TXT", "find . -name '*.exe' -newer sub/a.txt",
     ] {
-        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await), "ran", "{c}");
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+    // The shell puts the home folder there.
+    for c in [
+        "cat \"$HOME/closed.txt\"", "cat \"${HOME}\"/closed.txt", "echo it''s; cat \"$HOME/closed.txt\"",
+        "ls \"$HOME/../\"*", "cat \"$HOME/../closed.txt\"", "cd \"$HOME\" && ls ../*", "# don't\ncat \"$HOME/closed.txt\"",
+        "cat '#' \"$HOME/closed.txt\"", "cd ..; cp \"$HOME/a.txt\" \"$HOME/closed.txt\"", "ls a.exe; cat \"$HOME/closed.txt\"",
+        "pwsh a.ps1 $env:HOME/closed.txt", "cmd.exe /c type %USERPROFILE%\\closed.txt", "ls a.exe; cat ${env:HOME}/closed.txt",
+        "cp ../a.exe %USERPROFILE%/closed.txt",
+    ] {
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+    if cfg!(unix) {
+        // None of these is a program of Windows, so letter case counts.
+        for c in [
+            "python3 -c \"c.execute('select 1')\"; cat Closed.txt", "python3 -c \"c.execute('select 1')\"; cat Secret/a.txt",
+            "node -e \"cp.exec('ls')\"; cat Closed.txt", "node -e \"cp.exec('ls')\"; echo x > claude.md", "cat a.exe_old Closed.txt",
+        ] {
+            assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+        }
     }
     assert_eq!(r.user.count(), 0);
     let q = question(&mut r, "Bash", "bash -c \"git diff @~1 > /dev/null; rm -f sub/zz\"").await;
@@ -1497,6 +1542,13 @@ async fn programs_of_windows_find_files_in_any_letter_case() {
     let denied = [
         "pwsh -c 'gc clo*'", "pwsh -c 'gc CLO*'", "pwsh -c 'cd SEC*; gc k.txt'", "pwsh -c 'gc [!C]losed.txt'",
         "cmd.exe /c type CLOSED.TXT", "powershell.exe -c 'gc Secret\\K.txt'", "cmd.exe /c 'cd SECRET && type k.txt'",
+        "c\\md.e\"x\"e /c type CLOSED.TXT", "cmd.ex\\\ne /c type CLOSED.TXT", "echo type CLOSED.TXT | cmd.exe",
+        // For PowerShell, the sign is one more letter that fits. For Bash it stands for all others.
+        "pwsh -c 'gc [!c]losed.txt'", "pwsh -c 'gc [^c]losed.txt'", "pwsh -c 'gc [!b-d]losed.txt'", "pwsh -c 'cd [!S]ecret; gc k.txt'",
+        "cat [!x]losed.txt", "cat [!C]losed.txt",
+        // Letters that patterns don't know a lower case for.
+        "cmd.exe /c type ÜBUNG.TXT", "cmd.exe /c type übung.TXT", "pwsh -c 'gc ÜBU*'", "pwsh -c 'gc übu*'",
+        "cmd.exe /c type ÄMTER/a.txt",
     ];
     let mut asked = vec![
         ("pwsh -c 'gc .en?'", "OpenSensitiveFolder"), ("pwsh -c 'gc .EN?'", "OpenSensitiveFolder"),
@@ -1506,6 +1558,53 @@ async fn programs_of_windows_find_files_in_any_letter_case() {
     // Nothing is there to be listed.
     asked.push(("cd none; pwsh -c 'gc .ENV*'", "OpenSensitiveFolder"));
     assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+    // A shell that is Bash takes the letters in brackets as it always did.
+    for c in ["cat [!c]losed.txt", "cat [!a-e]losed.txt"] {
+        assert_eq!(judge(&mut r, c).await, "ran", "{c}");
+    }
+}
+
+#[tokio::test]
+async fn an_option_of_the_shell_for_wildcards_in_any_letter_case_hides_no_file() {
+    let mut r = closed_rig();
+    let denied = [
+        "shopt -s nocaseglob; cat CLO*", "bash -O nocaseglob -c 'cat CLO*'", "shopt -s nocase\"glob\"; cat CLO*",
+        "zsh -c 'unsetopt caseglob; cat CLO*'",
+        "zsh -c 'setopt NO_CASE_GLOB; cat CLO*'", "shopt -s nocaseglob; cd SEC*; cat k.txt", "shopt -s nocaseglob; cat ÜBU*",
+        "shopt -s nocasematch; cat CLO*",
+    ];
+    let asked = [
+        ("shopt -s nocaseglob; cat .EN?", "OpenSensitiveFolder"), ("shopt -s nocaseglob; echo x > CLAUD?.MD", "StandingRule"),
+        ("shopt -s nocaseglob; echo x | tee .CLAUD?/SETTINGS.JSO?", "WeakenOwnGuard"),
+    ];
+    assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+    // Names without a wildcard stay as they are.
+    let other = if cfg!(windows) { "sub/A.TXT" } else { "CLOSED.TXT Secret/k.txt" };
+    for c in [format!("shopt -s nocaseglob; cat {other} SU*/a.txt"), "cat CLO*".into(), "shopt -s nullglob; cat SEC*".into()] {
+        if cfg!(unix) || !c.contains("cat CLO*") && !c.contains("SEC*") {
+            assert_eq!(judge(&mut r, &c).await, "ran", "{c}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn other_ways_to_read_a_command_take_nothing_from_the_first_one() {
+    let mut r = closed_rig();
+    let big = r.root.parent().unwrap().join("big");
+    std::fs::create_dir(&big).unwrap();
+    for i in 0..3_000 {
+        std::fs::write(big.join(format!("a{i}")), "").unwrap();
+    }
+    // Together just within the limit, if each folder is only looked at once.
+    let many = "../big/a1* ".repeat(25);
+    assert_eq!(judge(&mut r, &format!("cat {many} closed.tx?")).await, "deny rule");
+    for c in [format!("ls {many}"), format!("cp {many} sub/"), format!("cat {many} sub/*.txt '~5 files'")] {
+        assert_eq!(judge(&mut r, &c).await, "ran");
+    }
+    // Each such name gives one more folder that every word may start from.
+    let goes: String = (0..10).map(|i| format!("cd ~0/d{i}; ")).collect();
+    let words: String = (0..8_000).map(|i| format!("q/{i} ")).collect();
+    assert_eq!(judge(&mut r, &format!("cd sub; {goes}cat {words}../secret/k.txt")).await, "deny rule");
 }
 
 #[tokio::test]
@@ -2501,6 +2600,7 @@ async fn long_commands_have_readings_of_bounded_size() {
         format!("sudo {}rm x", "-u a ".repeat(20_000)), format!("sudo {}", "-u git ".repeat(20_000)),
         format!("echo {}", "git ".repeat(20_000)), "cat <<x\n".repeat(20_000), "echo $((1<<4))\n".repeat(5_000),
         format!("cp {}a b", "-t d ".repeat(10_000)), "x>".repeat(20_000), format!("echo {}", ">".repeat(100_000)),
+        format!("python3 -c '{}'", "\"$HOME".repeat(20_000)),
     ];
     for c in &texts {
         let all = plain(c);
