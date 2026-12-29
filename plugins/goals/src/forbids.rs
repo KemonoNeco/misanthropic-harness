@@ -227,6 +227,9 @@ impl View {
     }
 }
 
+/// Limits, each with what is different below it, a line for each file.
+pub(crate) type Found = Vec<(Limit, Vec<String>)>;
+
 impl Task {
     /// Keeps a limit that an agent found. It holds at once if the words are the user's. One that is there already stays as it is, apart from
     /// a suggestion that turns out to be the user's word. What lies in or around one that the user dropped is only suggested, or that
@@ -301,7 +304,7 @@ impl Task {
     }
 
     /// The same, with the limit that the lines are about. What was found before an error is not found again, so it comes beside that.
-    pub(crate) fn look_over_each(&self, project: &Path) -> (Vec<(Limit, Vec<String>)>, Result<(), Error>) {
+    pub(crate) fn look_over_each(&self, project: &Path) -> (Found, Result<(), Error>) {
         let mut all = vec![];
         let done = self.compare(project, false, &mut all);
         (all, done)
@@ -312,7 +315,7 @@ impl Task {
         self.compare(project, true, &mut vec![])
     }
 
-    fn compare(&self, project: &Path, only_new: bool, all: &mut Vec<(Limit, Vec<String>)>) -> Result<(), Error> {
+    fn compare(&self, project: &Path, only_new: bool, all: &mut Found) -> Result<(), Error> {
         let state = self.view().info()?.state;
         if state.has_ended() {
             return wrong(format!("Task {} has ended ({state}), so nothing in it can change.", self.id()));
