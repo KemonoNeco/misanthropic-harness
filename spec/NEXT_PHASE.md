@@ -75,6 +75,7 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N39 | Where content may go | N37 | large | base hook and plugin `clearance` | yes |
 | N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
 | N41 | Tuning own models | N33 | large | plugin `training` | on the branch `claude/local-training`, tried only with stand-ins |
+| N42 | Settings of the model server that are measured | | large | base for measuring, the rest a plugin `engine` | measuring, the first of four steps |
 
 ## Base and plugins
 
@@ -940,6 +941,65 @@ H2, H3, H6 and H7 judged how the router chose, and went with it.
 | I15 | A deleted observation or conversation is in no example of the next round | T |
 | I16 | An adapter that fails a test can't be switched on by accident, and the one before still works | T |
 | I17 | Blind, you prefer the trained model in at least 14 of 20 pairs of answers | Y |
+
+### N42. Settings of the model server that are measured, not guessed
+
+**Asked** on 2026-12-28: "I want our harness to include model optimizations but also structure it in a way that easy to use, measure, and build apon and
+maintainable", and then: "make a list of acceptance crieria so our implemention doesnt fall short of strattas".
+
+[Strata](https://github.com/niko1221/strata) is a model server with a tuner of its own. The criteria were set against its source, commit 464a7bd, which was
+read and not run.
+
+**Must**
+- The kernels stay in the model server. The harness chooses its settings, explains them, measures them and undoes them.
+- Nothing is applied without the user. Tuning only recommends.
+- It comes in steps, each useful by itself: measure (Q1, Q2, Q37), benchmark (Q3 to Q5, Q7, Q8, Q26 to Q29), plan, apply and undo (Q14 to Q22, Q24, Q25, Q32),
+  then tune, with Strata as a second server (the rest). **The first is built.**
+
+**Proposed:** llama.cpp on Windows with an NVIDIA card first. The numbers in Q8, Q17, Q27, Q29 and the 3 seconds in Q37. The disk cache of `llama-server` stays off, since it
+saves prompts with any keys in them.
+
+| ID | Done when | How |
+|---|---|---|
+| Q1 | Prompt speed, output speed, cached tokens and accepted guesses come from the server's own timings, never from an estimate | T |
+| Q2 | A value that the server did not give stays not known, and is never shown or saved as 0 | T |
+| Q3 | Each result names the server build, the hash of the model file, graphics card, driver, system, settings, requests and noise | T |
+| Q4 | Results are only compared if all of these match, but for the setting under test and the noise. Else it says what differs | T |
+| Q5 | The test requests include a long prompt, a follow-up, a file edit and a side task | T |
+| Q6 | Tuning starts from your settings, changes one at a time, and measures old and new in turn | T |
+| Q7 | A winner gains at least 3%, and at least twice the measured noise and drift. It wins both rounds of a quick tune or 4 of 5 in a thorough one, and loses at most 2% on other speeds | T |
+| Q8 | On a simulated computer with 3% noise, identical settings win in at most 5 of 100 tunes | T |
+| Q9 | "Faster", "already the fastest", "computer too busy", "failed" and "stopped" are different results. None changes your settings by itself | T |
+| Q10 | Settings known to do harm are never tried, and the reason is shown | T |
+| Q11 | Nothing starts without enough memory. It waits while the computer is busy, and the first crash for lack of memory ends the search | T |
+| Q12 | A quick tune takes at most 20 minutes and a thorough one 2 hours, without the time it waits | T, M |
+| Q13 | Only settings that can't change answers are picked without asking about each one. The others need your yes | T |
+| Q14 | `plan` starts nothing, and gives a reason for each setting that it chose or declined | T |
+| Q15 | Your own settings always win, and the plan says what they keep from being used | T |
+| Q16 | An option that this build of the server does not have is declined and not sent | T |
+| Q17 | Saved plans cover at least 3 models, 5 sizes of graphics memory and 3 of RAM. A change to one fails a test until it is accepted | T |
+| Q18 | Each optimization has a label, evidence and a review date. Without evidence it stays off, and a date that has passed fails a test | T |
+| Q19 | No internal setting is an environment variable, and the page about the settings is made from the list of optimizations | T |
+| Q20 | `apply` refuses if the server, the model or the context changed since the measurement | T |
+| Q21 | New settings have to start and give an answer before they are saved | T |
+| Q22 | `undo` restores the old file byte for byte, and refuses if you edited it since | T |
+| Q23 | After an update of the server, model or driver, a short recheck wants 95% of the saved speed and at most 5% more memory. Else it suggests a new tune, and never starts one | T, M |
+| Q24 | New defaults only replace settings that you never edited | T |
+| Q25 | Neither the agent nor a project can change the settings, the evidence or which program is started as the server | T |
+| Q26 | The system prompt and the tools stay the same to the byte in a session, and a test names the first difference | T |
+| Q27 | From the second turn on, at least 90% of the previous prompt comes from the cache | M |
+| Q28 | That also holds after a review, a summary or another side task | M |
+| Q29 | The harness adds at most 5 ms to a request | T |
+| Q30 | Settings that count as changing no answers give the same ones to fixed questions at temperature 0 | M |
+| Q31 | Settings that can change answers pass tests for finding facts, tool calls and coding. The tests and their results are in the repository | M |
+| Q32 | All evidence that is named is in the repository | T |
+| Q33 | Before a release, each supported setup is started as you would start it, also on Windows. It fails if it is more than 5% slower beyond the noise | M |
+| Q34 | Tuned settings are never slower than the defaults of `llama-server`, beyond the noise | M |
+| Q35 | Tuned llama.cpp and Strata are measured on the same computer, with the same model file and requests. The result is written down, whoever is faster | M |
+| Q36 | Strata is added with one file, without a change to the planner or the tuner | T |
+| Q37 | The context size is read from a server that tells it. A size that you gave wins, and a server that does not answer holds up the start by at most 3 seconds | T |
+
+Q1 is shown with a stand-in server so far. That the figures match the log of a real `llama-server` is for the user to check.
 
 ## Order of work
 
