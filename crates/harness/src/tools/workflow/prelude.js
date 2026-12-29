@@ -1,5 +1,5 @@
 // Runs before a script and gives it its functions. Evaluates to a function that the harness calls once.
-((start, note, end, args, check) => {
+((kind, start, note, end, args, check) => {
   'use strict'
   // What the functions here need is kept, since a script can change the built-ins.
   const RealString = String
@@ -39,6 +39,23 @@
     const result = await new Promise((yes, no) => (waiting[id] = [yes, no]))
     if (result === null) note(`Agent ${label || id} gave no object that fits the schema, so its result is null.`, false)
     return result
+  }
+
+  // For a script that calls tools instead.
+  const call = async (tool, input = {}) => {
+    need(typeof tool === 'string' && tool, "call needs the name of a tool first, such as call('Read', {file_path: 'a.txt'})")
+    need(typeof input === 'object' && input && !isArray(input), 'the second argument of call must be an object with the arguments of the tool')
+    const id = start(text(tool), text(safeStringify(input)))
+    return new Promise((yes, no) => (waiting[id] = [yes, no]))
+  }
+  const RealPromise = Promise
+  const print = (...values) => {
+    let line = ''
+    for (let i = 0; i < values.length; i++) {
+      need(!(values[i] instanceof RealPromise), 'print got a call that is still at work. Write print(await call(...))')
+      line += (i ? ' ' : '') + show(values[i])
+    }
+    note(text(line), false)
   }
 
   const orNull = async (where, f) => {
@@ -387,11 +404,13 @@
     Function: noCode,
     RegExp: SafeRegExp,
     Date: SafeDate,
-    agent,
-    parallel,
-    pipeline,
-    phase: title => note(`== ${text(title)}`, false),
-    log: line => note(text(line), false),
+    ...(kind === 'calls' ? { call, print, console: { log: print } } : {
+      agent,
+      parallel,
+      pipeline,
+      phase: title => note(`== ${text(title)}`, false),
+      log: line => note(text(line), false),
+    }),
     args: args === undefined ? undefined : parse(args),
   }
   const all = getOwnPropertyNames(assigned)

@@ -1,48 +1,61 @@
-//! Runs a script in QuickJS, on a thread of its own. The script can reach nothing but the functions in `prelude.js`.
+//! Runs a script in QuickJS, on a thread of its own. The script can reach nothing but the functions in `prelude.js`: those of
+//! a workflow lead agents, and those of a script of a plugin call tools. See [`run_calls`].
 
+use super::super::output::Keeper;
+use crate::origin::{self, mark};
+use crate::plugin::Answered;
+use futures::stream::{FuturesUnordered, StreamExt};
+use misan_gate::XOrigin;
 use rquickjs::context::{intrinsic as i, EvalOptions};
 use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Exception, Function, Module, Object, Persistent};
 use rquickjs::{Runtime, Value};
 use serde::Deserialize;
 use serde_json::Value as Json;
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
+use tokio::time::sleep_until;
 
 const MEMORY: usize = 64 * 1024 * 1024;
 const STACK: usize = 512 * 1024;
 /// Far more than `STACK`, since the engine itself needs some too.
 const THREAD_STACK: usize = 8 * 1024 * 1024;
-/// How long a script may compute before it has to wait for an agent.
-pub const TIME: Duration = Duration::from_secs(3);
+/// How long a script may compute before it has to wait for an agent or a call.
+const TIME: Duration = Duration::from_secs(3);
 /// How long `check` waits for the compiler, which has no clock and is slow for some long scripts. Long enough for a short
 /// one on a busy computer.
 const CHECK_TIME: Duration = TIME;
-const AGENTS: u32 = 200;
+/// A script stops by itself after `TIME`, except inside a slow built-in function. After this, nobody waits for it any more.
+const PATIENCE: Duration = Duration::from_secs(TIME.as_secs() + 2);
+/// How long a script that was told to stop has to hand over what it printed.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+pub(super) const AGENTS: u32 = 200;
 /// What `agent` takes. These are copied out of the engine's memory, so its limit does not hold for them.
 const PROMPT_BYTES: usize = 200_000;
 const LABEL_BYTES: usize = 1_000;
 const SCHEMA_BYTES: usize = 20_000;
-const LOG_BYTES: usize = 10_000;
-const LOG_LINE: usize = 500;
+/// What `call` takes: the name of a tool, and its arguments.
+const TOOL_BYTES: usize = 200;
+const INPUT_BYTES: usize = 200_000;
 /// How much of an error is told, also in the log, which in `parallel` and `pipeline` is the only place for it.
-pub const ERROR_BYTES: usize = 2_000;
+pub(super) const ERROR_BYTES: usize = 2_000;
 /// How deep lists and objects in `meta` may be nested.
 const DEPTH: u32 = 32;
 const START: &str = "The script must start with: export const meta = {name: '...', description: '...'}";
 
 /// What a script says about itself.
 #[derive(Debug, Deserialize)]
-pub struct Meta {
+pub(super) struct Meta {
     pub name: String,
     pub description: String,
 }
 
 /// An agent that a script asks for.
-pub struct Ask {
+pub(super) struct Ask {
     pub id: u32,
     pub prompt: String,
     pub label: String,
@@ -52,14 +65,118 @@ pub struct Ask {
     pub role: Option<String>,
 }
 
-/// The id of an agent, and its result as JSON or what went wrong.
-pub type Answer = (u32, Result<String, String>);
+/// A tool that a script calls.
+pub struct Call {
+    /// Counts the calls of the script from 1.
+    pub id: u32,
+    pub tool: String,
+    /// Always an object.
+    pub input: Json,
+}
 
-pub enum Event {
-    Agent(Ask),
+/// The id of an agent or a call, and its result as JSON or what went wrong.
+pub(super) type Answer = (u32, Result<String, String>);
+
+pub(super) enum Event<W> {
+    Asks(W),
     /// It did all it can until the next answer. Comes once after the start and once after each answer.
     Waits,
     End { result: Result<String, String>, log: String },
+}
+
+/// Numbers what a script asks for, up to a limit, and sends it on.
+pub(super) struct Asks<W> {
+    asked: Rc<Cell<u32>>,
+    most: u32,
+    to: UnboundedSender<Event<W>>,
+}
+
+/// What a script can ask for.
+pub(super) trait Wish: Sized + Send + 'static {
+    /// Which functions `prelude.js` gives to the script.
+    const KIND: &'static str;
+    /// What a script waits for, in words.
+    const WAITS_FOR: &'static str;
+    /// The most bytes of what it logs or prints, and of one line of that.
+    const LOG: (usize, usize);
+    /// The script as the body of a function, with every line where it was.
+    fn body(script: &str) -> String;
+    /// Why it can't ask for more than this many.
+    fn no_more(most: u32) -> String;
+    /// The function by which `prelude.js` asks. It returns the number of what was asked for.
+    fn host<'js>(c: &Ctx<'js>, asks: Asks<Self>) -> rquickjs::Result<Function<'js>>;
+}
+
+impl<W: Wish> Asks<W> {
+    /// Fails if one of these texts is longer than it may be. They leave the engine's memory, so its limit no longer holds.
+    fn fits(c: &Ctx, whose: &str, hint: &str, sizes: &[(&str, usize, usize)]) -> rquickjs::Result<()> {
+        let Some((what, len, most)) = sizes.iter().find(|(_, len, most)| len > most) else { return Ok(()) };
+        Err(Exception::throw_message(c, &format!("the {what} of {whose} has {len} bytes. The most is {most}. {hint}")))
+    }
+
+    fn send(&self, c: &Ctx, make: impl FnOnce(u32) -> W) -> rquickjs::Result<u32> {
+        if self.asked.get() >= self.most {
+            return Err(Exception::throw_message(c, &W::no_more(self.most)));
+        }
+        self.asked.set(self.asked.get() + 1);
+        let _ = self.to.send(Event::Asks(make(self.asked.get())));
+        Ok(self.asked.get())
+    }
+}
+
+impl Wish for Ask {
+    const KIND: &'static str = "agents";
+    const WAITS_FOR: &'static str = "an agent";
+    const LOG: (usize, usize) = (10_000, 500);
+
+    fn body(script: &str) -> String {
+        script.replacen("export", "", 1)
+    }
+
+    fn no_more(most: u32) -> String {
+        format!("a script can start {most} agents, and it did. Give each agent more of the work")
+    }
+
+    fn host<'js>(c: &Ctx<'js>, asks: Asks<Ask>) -> rquickjs::Result<Function<'js>> {
+        let start = move |c: Ctx, prompt: String, label: String, schema: Option<String>, role: Option<String>| {
+            let sizes = [
+                ("prompt", prompt.len(), PROMPT_BYTES),
+                ("label", label.len(), LABEL_BYTES),
+                ("agentType", role.as_ref().map_or(0, String::len), LABEL_BYTES),
+                ("schema", schema.as_ref().map_or(0, String::len), SCHEMA_BYTES),
+            ];
+            Asks::<Ask>::fits(&c, "agent", "Let the agent read long texts from a file", &sizes)?;
+            asks.send(&c, |id| Ask { id, prompt, label, schema, role })
+        };
+        Function::new(c.clone(), start)
+    }
+}
+
+impl Wish for Call {
+    const KIND: &'static str = "calls";
+    const WAITS_FOR: &'static str = "a call";
+    // All of it is for the model, or for a file if it is too long for that.
+    const LOG: (usize, usize) = (5_000_000, 5_000_000);
+
+    fn body(script: &str) -> String {
+        script.into()
+    }
+
+    fn no_more(most: u32) -> String {
+        format!("a script can make {most} calls, and it did. Search for more at once, or go on in another script")
+    }
+
+    fn host<'js>(c: &Ctx<'js>, asks: Asks<Call>) -> rquickjs::Result<Function<'js>> {
+        let start = move |c: Ctx, tool: String, input: String| {
+            let sizes = [("tool", tool.len(), TOOL_BYTES), ("input", input.len(), INPUT_BYTES)];
+            Asks::<Call>::fits(&c, "call", "Make it shorter", &sizes)?;
+            let input = serde_json::from_str(&input).ok().filter(Json::is_object);
+            let wrong = "the input of call must be an object that JSON can hold, not nested too deeply";
+            let input = input.ok_or_else(|| Exception::throw_message(&c, wrong))?;
+            asks.send(&c, |id| Call { id, tool, input })
+        };
+        Function::new(c.clone(), start)
+    }
 }
 
 /// Stops a script when its time is over or nobody waits for it any more.
@@ -292,23 +409,18 @@ fn meta(script: &str) -> Result<Json, String> {
     })
 }
 
-/// The script as the body of a function, with every line where it was.
-fn body(script: &str) -> String {
-    script.replacen("export", "", 1)
-}
-
-/// The module that runs. Its default export is the script as a function.
-fn as_module(script: &str) -> String {
-    format!("export default (async () => {{{}\n}})", body(script))
+/// The module that runs. Its default export is the script, given as the body of a function.
+fn as_module(body: &str) -> String {
+    format!("export default (async () => {{{body}\n}})")
 }
 
 /// Compiles the script as modules, which runs nothing of it. What a body writes after closing its function can't fit
 /// both of them.
-fn compile(script: &str) -> Result<(), String> {
+fn compile(body: &str) -> Result<(), String> {
     let (_rt, context) = engine(&Clock::new(TIME, Arc::default())).map_err(|e| e.to_string())?;
-    let declared = format!("async function body() {{{}\n}}", body(script));
+    let declared = format!("async function body() {{{body}\n}}");
     context.with(|c| {
-        for text in [as_module(script), declared] {
+        for text in [as_module(body), declared] {
             let compiled = Module::declare(c.clone(), "script", text).catch(&c).map(drop);
             compiled.map_err(|e| format!("The script has an error: {}.", tell(e)))?;
         }
@@ -317,7 +429,7 @@ fn compile(script: &str) -> Result<(), String> {
 }
 
 /// Reads what a script says about itself. Nothing of the script runs.
-pub fn about(script: &str) -> Result<Meta, String> {
+pub(super) fn about(script: &str) -> Result<Meta, String> {
     let meta = serde_json::from_value::<Meta>(meta(script)?).map_err(|e| format!("{START}. Its meta: {e}."))?;
     if meta.name.trim().is_empty() || meta.name.len() > 80 || meta.name.contains(char::is_control) {
         return Err("The name in meta must be a short text of one line.".into());
@@ -326,15 +438,23 @@ pub fn about(script: &str) -> Result<Meta, String> {
 }
 
 /// `about`, after a check of the script's syntax. Nothing of it runs here either.
-pub fn check(script: &str) -> Result<Meta, String> {
+pub(super) fn check(script: &str) -> Result<Meta, String> {
     let meta = about(script)?;
-    let (done, compiled) = mpsc::channel();
-    let text = script.to_string();
-    let thread = std::thread::Builder::new().name("check".into()).stack_size(THREAD_STACK);
-    thread.spawn(move || done.send(compile(&text))).map_err(|e| e.to_string())?;
-    let slow = "The script takes too long to check. Make it shorter, and pass data in args.";
-    compiled.recv_timeout(CHECK_TIME).map_err(|_| slow)??;
+    check_body(Ask::body(script))?;
     Ok(meta)
+}
+
+/// Checks the syntax of a script that calls tools. Nothing of it runs.
+pub fn check_calls(script: &str) -> Result<(), String> {
+    check_body(Call::body(script))
+}
+
+fn check_body(body: String) -> Result<(), String> {
+    let (done, compiled) = mpsc::channel();
+    let thread = std::thread::Builder::new().name("check".into()).stack_size(THREAD_STACK);
+    thread.spawn(move || done.send(compile(&body))).map_err(|e| e.to_string())?;
+    let slow = "The script takes too long to check. Make it shorter, and pass data in args.";
+    compiled.recv_timeout(CHECK_TIME).map_err(|_| slow)?
 }
 
 /// Lines from the script, up to a limit.
@@ -345,8 +465,8 @@ struct Log {
 }
 
 impl Log {
-    fn add(&mut self, line: &str, most: usize) {
-        if self.text.len() < LOG_BYTES {
+    fn add(&mut self, line: &str, most: usize, room: usize) {
+        if self.text.len() < room {
             self.text.push_str(&super::shortened(line, most));
             self.text.push('\n');
         } else {
@@ -361,29 +481,181 @@ impl Log {
     }
 }
 
-pub fn too_long() -> String {
-    format!("it computed for too long: more than {} seconds without waiting for an agent", TIME.as_secs())
+fn too_long<W: Wish>() -> String {
+    format!("it computed for too long: more than {} seconds without waiting for {}", TIME.as_secs(), W::WAITS_FOR)
 }
 
-/// Starts a script. Its events end with `End`. It stops soon after `stop` is set or the other end of `answers` is gone.
-pub fn start(
+/// How a script ended.
+pub struct Ran {
+    /// What it returned, or why it did not get there.
+    pub result: Result<String, String>,
+    /// What it logged or printed until then, a line each.
+    pub log: String,
+    /// How many agents or calls it asked for, and how many of them were stopped because they still worked at the end.
+    pub asked: usize,
+    pub unfinished: usize,
+}
+
+/// Runs a script that calls tools to its end. `call` makes one of its calls: it gives the text for the script, or an error that
+/// the script can handle. Nothing here asks the guard, so `call` has to use a [`Caller`](crate::plugin::Caller).
+///
+/// The script gets `args`, which is JSON, and can make this many calls. When the time is over it is stopped, and what it printed
+/// until then is still there. Dropping the future stops the script and its calls.
+pub async fn run_calls<F: Future<Output = Result<String, String>>>(
     script: String,
     args: Option<String>,
-    events: UnboundedSender<Event>,
+    (most, time): (u32, Duration),
+    mut call: impl FnMut(Call) -> F,
+) -> Ran {
+    let answer = |c: Call| {
+        let (id, work) = (c.id, call(c));
+        async move { (id, work.await.map(|text| Json::from(text).to_string())) }
+    };
+    run(script, args, most, Some(time), answer).await
+}
+
+/// Tells the script's thread to stop, however the wait for it ended.
+struct StopIt(Arc<AtomicBool>);
+
+impl Drop for StopIt {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Runs a script to its end, with what it asks for. Dropping the future stops both.
+pub(super) async fn run<W: Wish, F: Future<Output = Answer>>(
+    script: String,
+    args: Option<String>,
+    most: u32,
+    time: Option<Duration>,
+    mut work: impl FnMut(W) -> F,
+) -> Ran {
+    let failed = |why: String| (Err(why), String::new());
+    let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let (answer, answers) = mpsc::channel();
+    let stop = StopIt(Arc::default());
+    if let Err(e) = start(script, args, most, to, answers, stop.0.clone()) {
+        return Ran { result: Err(format!("its thread did not start: {e}")), log: String::new(), asked: 0, unfinished: 0 };
+    }
+    let mut at_work = FuturesUnordered::new();
+    let mut asked = 0;
+    let now = tokio::time::Instant::now;
+    let (since, limit) = (now(), time.unwrap_or_default());
+    // The turns that the script still has to finish, and when it was last heard of.
+    let (mut turns, mut heard) = (1, now());
+    let (result, log) = loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(Event::Asks(wish)) => {
+                    asked += 1;
+                    at_work.push(work(wish));
+                }
+                Some(Event::Waits) => (turns, heard) = (turns - 1, now()),
+                Some(Event::End { result, log }) => break (result, log),
+                None => break failed("the script stopped unexpectedly".into()),
+            },
+            Some(done) = at_work.next() => {
+                let _ = answer.send(done);
+                if turns == 0 {
+                    heard = now();
+                }
+                turns += 1;
+            }
+            _ = sleep_until(heard + PATIENCE), if turns > 0 => break failed(too_long::<W>()),
+            _ = sleep_until(since + limit), if time.is_some() => {
+                // What it printed is on its thread, which sends it when it ends.
+                drop((stop, answer));
+                let last = async {
+                    loop {
+                        match events.recv().await {
+                            Some(Event::End { log, .. }) => break log,
+                            Some(_) => {}
+                            None => break String::new(),
+                        }
+                    }
+                };
+                let log = tokio::time::timeout(LAST_WORDS, last).await.unwrap_or_default();
+                break (Err(format!("it took longer than {} seconds", limit.as_secs_f32())), log);
+            }
+        }
+    };
+    Ran { result, log, asked, unfinished: at_work.len() }
+}
+
+/// Whose words a script got from its calls. Once it had text by others, all that it gives back counts as theirs, since nobody can
+/// tell what it made of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Whose(Option<Theirs>);
+
+/// Ordered by how much care the text needs.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+enum Theirs {
+    Outside,
+    Connector,
+}
+
+impl Whose {
+    /// Takes note of what a call of this tool gave.
+    pub fn hears(&mut self, tool: &str, gave: &Answered) {
+        // What the guard says about a refused call is not by others.
+        if !gave.ran {
+            return;
+        }
+        let by = origin::of_result(Some(tool), &gave.text).map(|by| match by {
+            XOrigin::Connector => Theirs::Connector,
+            _ => Theirs::Outside,
+        });
+        // The history only says that some of it is from outside. It counts as a connector's, as where that is not known.
+        let old = (tool.starts_with("History") && gave.text.contains(FROM_OUTSIDE)).then_some(Theirs::Connector);
+        for by in [by, old].into_iter().flatten() {
+            self.0 = Some(self.0.map_or(by, |was| if by > was { by } else { was }));
+        }
+    }
+
+    /// Puts before the text what tells the guard and the model that it holds words of others, if it does.
+    pub fn marks(&self, text: String) -> String {
+        let by = match self.0 {
+            None => return text,
+            Some(Theirs::Outside) => XOrigin::Observed,
+            Some(Theirs::Connector) => XOrigin::Connector,
+        };
+        format!("{}\n{text}", mark(by))
+    }
+
+    /// Keeps a text of which the model only gets a part, and says for the model where the rest is.
+    pub fn keep(&self, text: &str, keeper: &Keeper) -> String {
+        match self.0 {
+            Some(Theirs::Connector) => keeper.keep_of_connector(text),
+            by => keeper.keep(text, by.is_some()),
+        }
+    }
+}
+
+/// Stands in the output of the history beside a message that holds text by others.
+const FROM_OUTSIDE: &str = "with text from outside";
+
+/// Starts a script. Its events end with `End`. It stops soon after `stop` is set or the other end of `answers` is gone.
+fn start<W: Wish>(
+    script: String,
+    args: Option<String>,
+    most: u32,
+    events: UnboundedSender<Event<W>>,
     answers: mpsc::Receiver<Answer>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new().name("workflow".into()).stack_size(THREAD_STACK).spawn(move || {
+    std::thread::Builder::new().name("script".into()).stack_size(THREAD_STACK).spawn(move || {
         let log = Rc::new(RefCell::new(Log::default()));
-        let result = drive(&script, args, &events, &answers, stop, &log);
+        let result = drive(&W::body(&script), args, most, &events, &answers, stop, &log);
         let _ = events.send(Event::End { result, log: log.take().finish() });
     })
 }
 
-fn drive(
-    script: &str,
+fn drive<W: Wish>(
+    body: &str,
     args: Option<String>,
-    events: &UnboundedSender<Event>,
+    most: u32,
+    events: &UnboundedSender<Event<W>>,
     answers: &mpsc::Receiver<Answer>,
     stop: Arc<AtomicBool>,
     log: &Rc<RefCell<Log>>,
@@ -394,29 +666,10 @@ fn drive(
     let started = Rc::new(Cell::new(0));
 
     let set_up = |c: &Ctx| -> rquickjs::Result<Persistent<Object<'static>>> {
-        let (n, to) = (started.clone(), events.clone());
-        let start = move |c: Ctx, prompt: String, label: String, schema: Option<String>, role: Option<String>| {
-            let sizes = [
-                ("prompt", prompt.len(), PROMPT_BYTES),
-                ("label", label.len(), LABEL_BYTES),
-                ("agentType", role.as_ref().map_or(0, String::len), LABEL_BYTES),
-                ("schema", schema.as_ref().map_or(0, String::len), SCHEMA_BYTES),
-            ];
-            if let Some((what, len, most)) = sizes.into_iter().find(|(_, len, most)| len > most) {
-                let why = format!("the {what} of agent has {len} bytes. The most is {most}");
-                return Err(Exception::throw_message(&c, &format!("{why}. Let the agent read long texts from a file")));
-            }
-            if n.get() == AGENTS {
-                let why = format!("a script can start {AGENTS} agents, and it did. Give each agent more of the work");
-                return Err(Exception::throw_message(&c, &why));
-            }
-            n.set(n.get() + 1);
-            let _ = to.send(Event::Agent(Ask { id: n.get(), prompt, label, schema, role }));
-            Ok(n.get())
-        };
         let log = log.clone();
         let note = move |line: String, error: bool| {
-            log.borrow_mut().add(&line, if error { ERROR_BYTES } else { LOG_LINE })
+            let (room, most) = W::LOG;
+            log.borrow_mut().add(&line, if error { ERROR_BYTES } else { most }, room)
         };
         let to = ended.clone();
         let end = move |fine: bool, text: String| to.set(Some(if fine { Ok(text) } else { Err(text) }));
@@ -427,10 +680,11 @@ fn drive(
             false => Ok(()),
         };
         let prelude: Function = eval(c, "harness", include_str!("prelude.js").into())?;
-        let (start, note) = (Function::new(c.clone(), start)?, Function::new(c.clone(), note)?);
-        let hooks: Object = prelude.call((start, note, Function::new(c.clone(), end)?, args, Function::new(c.clone(), check)?))?;
+        let start = W::host(c, Asks { asked: started.clone(), most, to: events.clone() })?;
+        let (note, end) = (Function::new(c.clone(), note)?, Function::new(c.clone(), end)?);
+        let hooks: Object = prelude.call((W::KIND, start, note, end, args, Function::new(c.clone(), check)?))?;
         // A module, as `check` compiled it, so that both read the script the same way.
-        let (module, ready) = Module::declare(c.clone(), "script", as_module(script))?.eval()?;
+        let (module, ready) = Module::declare(c.clone(), "script", as_module(body))?.eval()?;
         ready.finish::<()>()?;
         let body: Function = module.get("default")?;
         let script: Value = body.call(())?;
@@ -440,7 +694,7 @@ fn drive(
     // The engine's own words. Errors of agents and of the script start with `Error: `.
     let full = |e: &str| e.trim_start_matches("InternalError: ").starts_with("out of memory");
     let failed = |e: String| match e {
-        _ if clock.is_over() => too_long(),
+        _ if clock.is_over() => too_long::<W>(),
         e if full(&e) => format!("{e}. The most is {} MB", MEMORY >> 20),
         e => e,
     };
@@ -457,7 +711,7 @@ fn drive(
             context.with(|c| round(&c).catch(&c).map_err(tell)).map_err(failed)?;
         }
         if clock.is_over() {
-            return Err(too_long());
+            return Err(too_long::<W>());
         }
         if let Some(result) = ended.take() {
             return result.map_err(failed);
@@ -487,7 +741,7 @@ mod tests {
         let (to, _events) = tokio::sync::mpsc::unbounded_channel();
         let (answer, answers) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = start(body.into(), None, to, answers, stop.clone()).unwrap();
+        let thread = start::<Ask>(body.into(), None, AGENTS, to, answers, stop.clone()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!thread.is_finished());
         end(&stop, answer);
@@ -509,7 +763,7 @@ mod tests {
     fn result(body: &str) -> Result<String, String> {
         let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
         let (_answer, answers) = mpsc::channel();
-        start(body.into(), None, to, answers, Arc::default()).unwrap();
+        start::<Ask>(body.into(), None, AGENTS, to, answers, Arc::default()).unwrap();
         let from = Instant::now();
         loop {
             if let Ok(Event::End { result, .. }) = events.try_recv() {
@@ -518,6 +772,72 @@ mod tests {
             assert!(from.elapsed() < Duration::from_secs(10), "{body} goes on");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Runs a script whose calls all answer `gave` after a while, or never if there is none.
+    async fn with_calls(script: &str, limits: (u32, Duration), gave: Option<&str>) -> Ran {
+        check_calls(script).unwrap();
+        run_calls(script.into(), None, limits, |c| async move {
+            assert!(c.input.is_object() && c.id > 0);
+            match gave {
+                Some(t) => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    Ok(format!("{t} {}", c.tool))
+                }
+                None => std::future::pending().await,
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_script_that_takes_too_long_keeps_what_it_printed() {
+        for wait in ["await call('Read')", "await Promise.all([call('a'), call('b')])", "for (;;);"] {
+            let from = Instant::now();
+            let ran = with_calls(&format!("print('one')\n{wait}"), (9, Duration::from_millis(300)), None).await;
+            assert_eq!(ran.log, "one\n", "{wait}");
+            assert!(ran.result.unwrap_err().contains("longer than 0.3 seconds") && from.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_are_counted_also_when_nobody_waits_for_them() {
+        let limits = (3, Duration::from_secs(20));
+        let ran = with_calls("return [await call('a'), await call('b', {x: 1}), args]", limits, Some("ok")).await;
+        assert_eq!((ran.result.unwrap().as_str(), ran.asked, ran.unfinished), (r#"["ok a","ok b",null]"#, 2, 0));
+        let ran = with_calls("for (let i = 0; i < 1e4; i++) call('a').catch(() => {})", limits, None).await;
+        assert_eq!((ran.result, ran.asked, ran.unfinished), (Ok(String::new()), 3, 3));
+        let ran = with_calls("for (let i = 0; i < 9; i++) await call('a')", limits, Some("ok")).await;
+        assert!(ran.result.unwrap_err().contains("a script can make 3 calls") && ran.asked == 3);
+    }
+
+    #[tokio::test]
+    async fn a_script_that_calls_tools_has_no_agents_and_prints_all() {
+        let kinds = "return [typeof agent, typeof parallel, typeof pipeline, typeof log, typeof eval, typeof Proxy, typeof call]";
+        let limits = (3, Duration::from_secs(20));
+        let want = r#"["undefined","undefined","undefined","undefined","undefined","undefined","function"]"#;
+        assert_eq!(with_calls(kinds, limits, None).await.result, Ok(want.into()));
+        // A log of a workflow has room for 10,000 bytes and cuts each line.
+        let ran = with_calls("console.log('x'.repeat(1e6)); print(); print(null, undefined, 1n < 2)", limits, None).await;
+        assert_eq!(ran.log, format!("{}\n\nnull  true\n", "x".repeat(1_000_000)));
+        let ran = with_calls("for (;;) print('x'.repeat(1e6))", limits, None).await;
+        assert!(ran.result.is_err() && ran.log.len() < 11_000_000 && ran.log.contains("more lines were left out"));
+        // It is told as it is, though the word stands at the start of a workflow.
+        assert_eq!(with_calls("return 'export'", limits, None).await.result, Ok("export".into()));
+    }
+
+    #[test]
+    fn what_a_script_got_from_others_is_remembered_by_the_strictest_of_them() {
+        let gave = |text: &str, ran| Answered { text: text.into(), error: false, images: vec![], ran };
+        let mut whose = Whose::default();
+        whose.hears("Read", &gave("1\tplain, with text from outside", true));
+        whose.hears("WebFetch", &gave("The user said no.", false));
+        assert_eq!(whose.marks("x".into()), "x");
+        whose.hears("Read", &gave(&format!("{}\npage", mark(XOrigin::Observed)), true));
+        assert_eq!(whose.marks("x".into()), format!("{}\nx", mark(XOrigin::Observed)));
+        whose.hears("HistorySearch", &gave("[3] at noon, output of tools, with text from outside, session a\nx", true));
+        whose.hears("WebSearch", &gave("hit", true));
+        assert_eq!(whose.marks("x".into()), format!("{}\nx", mark(XOrigin::Connector)));
     }
 
     #[test]
