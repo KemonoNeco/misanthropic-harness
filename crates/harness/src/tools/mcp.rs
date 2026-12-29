@@ -8,6 +8,7 @@ use super::shell::kill;
 use super::*;
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::in_order;
+use crate::local::LocalOnly;
 use crate::secrets::{has_secret, without_keys};
 use crate::store::Store;
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -359,23 +360,27 @@ const MOVED: &str = "the server has moved, to a place that the message is not se
 
 /// Follows a server that moved to another path, but never takes the user's headers to another host. After 301, 302 and
 /// 303 the client would ask for the new address without the message, so only 307 and 308 are followed.
-fn web_client() -> Result<reqwest::Client, String> {
+fn web_client(only: Option<&LocalOnly>) -> Result<reqwest::Client, String> {
     let same = Policy::custom(|a| {
         let stays = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());
         let whole = matches!(a.status().as_u16(), 307 | 308);
         if stays && whole && a.previous().len() <= 5 { a.follow() } else { a.error(MOVED) }
     });
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(same).build();
-    client.map_err(|e| chain(&e))
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    // The policy for redirects stays on the same host, which was checked.
+    let client = if let Some(l) = only { l.client(client) } else { client };
+    client.redirect(same).build().map_err(|e| chain(&e))
 }
 
 type Web = StreamableHttpClientTransport<reqwest::Client>;
 
-fn web_transport(url: &str, headers: &[(String, String)]) -> Result<Web, String> {
+fn web_transport(url: &str, headers: &[(String, String)], only: Option<&LocalOnly>) -> Result<Web, String> {
     let url = reqwest::Url::parse(url).map_err(|e| format!("its address is not valid: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(format!("its address must start with https:// or http://, not {}:", url.scheme()));
     }
+    // Nobody can tell whether it searches or asks a model.
+    only.map_or(Ok(()), |l| l.check(url.as_str()))?;
     let mut all = HashMap::new();
     for (k, v) in headers {
         let name = HeaderName::try_from(k).map_err(|_| format!("{k:?} is not a valid header name"))?;
@@ -384,7 +389,7 @@ fn web_transport(url: &str, headers: &[(String, String)]) -> Result<Web, String>
         all.insert(name, value);
     }
     let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(all);
-    Ok(StreamableHttpClientTransport::with_client(web_client()?, config))
+    Ok(StreamableHttpClientTransport::with_client(web_client(only)?, config))
 }
 
 /// Why there is no connection. `refused` means that the server is there but didn't accept the greeting.
@@ -399,7 +404,7 @@ impl From<String> for NoStart {
     }
 }
 
-async fn greet(s: &Server, project: &Path, inherited: &Env, how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
+async fn greet(s: &Server, project: &Path, (inherited, only): (&Env, Option<&LocalOnly>), how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
     let me = wire::Implementation::new("misan", env!("CARGO_PKG_VERSION"));
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
@@ -411,7 +416,7 @@ async fn greet(s: &Server, project: &Path, inherited: &Env, how: ClientLifecycle
             (serve_client_with_lifecycle(me, pipes, how).await, Some(process))
         }
         At::Url { url, headers } => {
-            (serve_client_with_lifecycle(me, web_transport(&url, &headers)?, how).await, None)
+            (serve_client_with_lifecycle(me, web_transport(&url, &headers, only)?, how).await, None)
         }
     };
     let e = match service {
@@ -433,7 +438,7 @@ async fn greet(s: &Server, project: &Path, inherited: &Env, how: ClientLifecycle
 }
 
 impl Connection {
-    async fn open(s: &Server, project: &Path, env: &Env) -> Result<(Connection, Vec<wire::Tool>), String> {
+    async fn open(s: &Server, project: &Path, env: (&Env, Option<&LocalOnly>)) -> Result<(Connection, Vec<wire::Tool>), String> {
         // Nearly every server knows the older greeting. Those that dropped it refuse, and get the newer one.
         let new = ClientLifecycleMode::Discover { preferred_versions: vec![wire::ProtocolVersion::LATEST] };
         let (service, process) = match greet(s, project, env, ClientLifecycleMode::Initialize).await {
@@ -519,16 +524,16 @@ fn held(servers: &[(u64, Option<bool>)], window: Option<u64>) -> Vec<bool> {
 
 /// Connects to all servers at the same time. Also says, for the agent, what went wrong with which one.
 pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
-    connect_with(servers, project, &Env::default(), None, None).await
+    connect_with(servers, project, (&Env::default(), None), None, None).await
 }
 
 /// The same with the user's choice of the keys that servers get from the environment. What a server is given by
-/// [`Server::with`] always reaches it. The store remembers what the tools say about themselves. The store remembers what the tools say about themselves.
+/// [`Server::with`] always reaches it. With [`LocalOnly`], servers on other computers are refused. The store remembers what the tools say about themselves.
 /// `window` is how many tokens the model can hold.
 pub(crate) async fn connect_with(
     servers: &[Server],
     project: &Path,
-    env: &Env,
+    env: (&Env, Option<&LocalOnly>),
     store: Option<&Store>,
     window: Option<u64>,
 ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
@@ -559,7 +564,7 @@ pub(crate) async fn connect_with(
             list.truncate(TOOLS);
         }
         let found = if let Some(store) = store {
-            let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.clone());
+            let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.0.clone());
             // A database can take minutes to say that it isn't there.
             let found = tokio::task::spawn_blocking(move || changes(&store, key, &tools, &env)).await;
             found.unwrap_or_else(|e| Err(std::io::Error::other(e)))

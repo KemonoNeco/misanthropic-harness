@@ -10,6 +10,7 @@
 
 use crate::agent::shorten;
 use crate::effects;
+use crate::local::LocalOnly;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
@@ -176,6 +177,8 @@ pub struct Shared {
     session: String,
     /// What the connections to models know it by. A session that goes over another has the id of that one, but asks for itself.
     asks_as: Option<Arc<str>>,
+    /// The switch for local models only. It never changes while the session runs.
+    local: Option<LocalOnly>,
     book: Mutex<Book>,
 }
 
@@ -276,13 +279,22 @@ impl Shared {
         Shared { asks_as: Some(session.as_str().into()), session, outputs, ..Shared::default() }
     }
 
+    /// Holds all that the session asks a model to this.
+    pub(crate) fn only_local(self, local: Option<LocalOnly>) -> Shared {
+        Shared { local, ..self }
+    }
+
+    pub(crate) fn local(&self) -> Option<&LocalOnly> {
+        self.local.as_ref()
+    }
+
     pub(crate) fn asking_as(self, id: String) -> Shared {
         Shared { asks_as: Some(id.into()), ..self }
     }
 
     /// How requests to a model are sent.
     pub(crate) fn asker(&self, urgent: bool) -> Asker {
-        Asker { session: self.asks_as.clone(), urgent }
+        Asker { session: self.asks_as.clone(), urgent, local: self.local.clone() }
     }
 
     /// The id of the session.

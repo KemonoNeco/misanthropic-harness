@@ -19,6 +19,7 @@
 //! ```
 
 use futures::future::BoxFuture;
+use misan_harness::local::Clients;
 use misan_harness::session::Config;
 use misan_harness::tools::web::{Hit, Search};
 use reqwest::header::{HeaderValue, ACCEPT, USER_AGENT};
@@ -66,7 +67,7 @@ enum Kind {
 pub struct Service {
     kind: Kind,
     base: Url,
-    client: reqwest::Client,
+    clients: Arc<Clients>,
 }
 
 impl fmt::Debug for Service {
@@ -96,16 +97,17 @@ fn address(text: &str, has_key: bool) -> Result<Url, String> {
 impl Service {
     fn new(kind: Kind, at: &str) -> Result<Service, String> {
         let base = address(at, matches!(kind, Kind::Brave(_)))?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            // Another place must get neither the key nor the query.
-            .redirect(reqwest::redirect::Policy::none())
-            .referer(false)
-            // As in WebFetch: the address of a proxy can hold a password, which would go along with each request.
-            .no_proxy()
-            .build()
-            .map_err(|e| format!("The HTTP client can't start: {e}"))?;
-        Ok(Service { kind, base, client })
+        let client = || {
+            reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(10))
+                // Another place must get neither the key nor the query.
+                .redirect(reqwest::redirect::Policy::none())
+                .referer(false)
+                // As in WebFetch: the address of a proxy can hold a password, which would go along with each request.
+                .no_proxy()
+        };
+        let clients = Clients::new(client).map_err(|e| format!("The HTTP client can't start: {e}"))?;
+        Ok(Service { kind, base, clients: Arc::new(clients) })
     }
 
     /// Brave Search with a key, given with the name of the variable that it is from. Without one, each search says so and sends
@@ -171,6 +173,8 @@ impl Service {
     async fn find(&self, query: &str, allowed: &[String], blocked: &[String]) -> Result<Vec<Hit>, String> {
         let query = with_domains(query, allowed, blocked);
         let mut url = self.base.clone();
+        // It only reaches this computer if the user wants that.
+        let client = self.clients.to(url.as_str()).map_err(|why| format!("{why}."))?;
         let request = match &self.kind {
             Kind::Brave(None) => return Err("There is no key for Brave Search. Nothing was sent. Only the user can set one up.".into()),
             Kind::Brave(Some(key)) => {
@@ -180,12 +184,12 @@ impl Service {
                 url.set_path(&format!("{}/res/v1/web/search", url.path().trim_end_matches('/')));
                 let more = [("count", "20"), ("result_filter", "web"), ("text_decorations", "false")];
                 url.query_pairs_mut().append_pair("q", &query).extend_pairs(more);
-                self.client.get(url).header("X-Subscription-Token", key.header.clone())
+                client.get(url).header("X-Subscription-Token", key.header.clone())
             }
             Kind::Searxng => {
                 url.set_path(&format!("{}/search", url.path().trim_end_matches('/')));
                 url.query_pairs_mut().append_pair("q", &query).append_pair("format", "json");
-                self.client.get(url)
+                client.get(url)
             }
         };
         let request = request.header(ACCEPT, "application/json").header(USER_AGENT, "misan").build();
@@ -194,7 +198,7 @@ impl Service {
         loop {
             // It has no body, so it can always be copied.
             let again = request.try_clone().ok_or("The request can't be repeated.")?;
-            let r = self.client.execute(again).await.map_err(|e| self.failed(format!("can't be reached: {}", why(e))))?;
+            let r = client.execute(again).await.map_err(|e| self.failed(format!("can't be reached: {}", why(e))))?;
             let status = r.status().as_u16();
             if status == 200 {
                 return self.read(&body(r).await.map_err(|e| self.failed(e))?);
@@ -272,6 +276,10 @@ impl Service {
 }
 
 impl Search for Service {
+    fn address(&self) -> Option<String> {
+        Some(self.base.to_string())
+    }
+
     fn search<'a>(&'a self, query: &'a str, allowed: &'a [String], blocked: &'a [String]) -> BoxFuture<'a, Result<Vec<Hit>, String>> {
         Box::pin(self.find(query, allowed, blocked))
     }

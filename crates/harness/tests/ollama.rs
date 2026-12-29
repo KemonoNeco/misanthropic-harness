@@ -204,7 +204,7 @@ async fn an_urgent_request_that_comes_third_is_served_second() {
     let may = Arc::new(Semaphore::new(0));
     let s = Server::new(Some(may.clone()), |_| (200, text("ok"))).await;
     let send = |what: &'static str, urgent, m: Ollama| {
-        let asker = Asker { session: None, urgent };
+        let asker = Asker { urgent, ..Asker::default() };
         tokio::spawn(asker.asks(async move { ask(&m, &user(what), None).await.0.unwrap() }))
     };
     // Each with a connection of its own, by another name of the same server, and even for another model.

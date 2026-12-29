@@ -7,6 +7,7 @@ use crate::worker::Event;
 use crate::{At, Inner};
 use futures::future::BoxFuture;
 use misan_harness::guard::{self, Case, Reviewer};
+use misan_harness::local::LocalOnly;
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
 use serde_json::Value;
@@ -94,8 +95,14 @@ impl Drop for Place {
     }
 }
 
-fn judge(by: &Arc<dyn Reviewer>, case: &Case, limit: Duration) -> Opinion {
-    match within(limit, by.review(case)) {
+fn judge(by: &Arc<dyn Reviewer>, case: &Case, (limit, local): &(Duration, Option<LocalOnly>)) -> Opinion {
+    let asked = async {
+        match local {
+            Some(l) => l.hold(by.review(case)).await,
+            None => by.review(case).await,
+        }
+    };
+    match within(*limit, asked) {
         Ok(v) => opinion(v),
         Err(why) => Opinion::Failed(why),
     }
@@ -133,9 +140,11 @@ impl Shadow {
         let Some(place) = place.filter(|_| second.is_some() || spot.is_some()) else { return };
         let (second, spot) = (second.map(|b| b.reviewer.clone()), spot.map(|b| b.reviewer.clone()));
         let (case, limit, to) = (case.clone(), o.review_limit, Arc::downgrade(&self.to));
+        // The threads beside the session know nothing of its switch for local models only.
+        let local = LocalOnly::now();
         beside(move || {
             let _place = place;
-            finish((r, input), &case, (second, spot), limit, &to);
+            finish((r, input), &case, (second, spot), (limit, local), &to);
         });
     }
 }
@@ -143,10 +152,10 @@ impl Shadow {
 type Two = (Option<Arc<dyn Reviewer>>, Option<Arc<dyn Reviewer>>);
 
 /// Asks the others and writes down what they said. It holds the plugin only weakly, so that one that hangs does not keep it.
-fn finish((mut r, input): (Reviewed, Arc<Value>), case: &Case, (second, spot): Two, limit: Duration, to: &Weak<Inner>) {
+fn finish((mut r, input): (Reviewed, Arc<Value>), case: &Case, (second, spot): Two, how: (Duration, Option<LocalOnly>), to: &Weak<Inner>) {
     let ask = |by: Option<Arc<dyn Reviewer>>, v: &mut Option<Verdict>| {
         if let (Some(by), Some(v)) = (by, v) {
-            v.opinion = judge(&by, case, limit);
+            v.opinion = judge(&by, case, &how);
             // Another model may have stepped in.
             v.model = name(&by).unwrap_or(std::mem::take(&mut v.model));
         }

@@ -4,6 +4,7 @@
 use crate::agent::shorten;
 use crate::compact::in_short;
 use crate::guard::{judge_saw, Case, Reviewer, Verdict};
+use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use futures::future::BoxFuture;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
@@ -204,7 +205,7 @@ impl Reviewer for ModelReviewer {
             let messages = [Message::User(text)];
             let request = Request { system: self.task, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
             let limit = self.limit.unwrap_or(if self.model.is_local() { LOCAL_LIMIT } else { LIMIT });
-            let reply = match tokio::time::timeout(limit, self.model.reply(request, &mut |_: &str| {})).await {
+            let reply = match tokio::time::timeout(limit, local::ask(self.model.as_ref(), request, &mut |_: &str| {})).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Some(Verdict::Failed(e.to_string())),
                 Err(_) => return Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32()))),

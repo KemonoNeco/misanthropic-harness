@@ -15,6 +15,7 @@ use futures::future::BoxFuture;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::local::{on_this_computer as is_local, LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::record::Recorder;
@@ -69,6 +70,9 @@ pub struct Choices {
     pub handover: Option<PathBuf>,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
     pub quiet: Option<(u8, u8)>,
+    /// Whether only models, search services and MCP servers on this computer may be used, or on the list in it. Until the user says
+    /// something, each conversation goes on as it was saved.
+    pub reach: Option<Reach>,
     /// What the service says that its models can hold. It is asked again at each start.
     #[serde(skip)]
     pub sizes: Sizes,
@@ -176,6 +180,19 @@ impl Choices {
         !self.off.contains(&part)
     }
 
+    /// The switch for local models only, if the user turned it on.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        match &self.reach {
+            Some(Reach::LocalOnly(l)) => Some(l),
+            _ => None,
+        }
+    }
+
+    /// The model as it is asked under that switch, also where no session holds it, such as in a proof.
+    fn held(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
+        self.local_only().map_or(model.clone(), |l| l.model(model))
+    }
+
     /// Whether the model runs on this computer, so that nothing leaves it.
     pub fn is_local(&self) -> bool {
         self.url.as_deref().is_some_and(is_local)
@@ -189,7 +206,7 @@ impl Choices {
     /// The model with this name, or the chosen one.
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
-        let Some(url) = &self.url else { return claude(name, self.window, key) };
+        let Some(url) = &self.url else { return claude(name, self.window, key).map(|m| self.held(m)) };
         let mut model = Http::new(Api::ChatCompletions, url, name).sizes(&self.sizes);
         if let Some(key) = key {
             model = model.key(key);
@@ -197,7 +214,7 @@ impl Choices {
         if let Some(tokens) = self.window {
             model = model.window(tokens);
         }
-        Ok(Arc::new(model))
+        Ok(self.held(Arc::new(model)))
     }
 
     /// Asks the service how much the model can hold, unless the user said so. The models made from these choices then know it, also
@@ -205,7 +222,11 @@ impl Choices {
     pub async fn find_size(&self, key: Option<&str>) {
         if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
             let service = Http::new(Api::ChatCompletions, url, name);
-            self.sizes.find(&if let Some(key) = key { service.key(key) } else { service }).await;
+            let service = if let Some(key) = key { service.key(key) } else { service };
+            match self.local_only() {
+                Some(l) => l.hold(self.sizes.find(&service)).await,
+                None => self.sizes.find(&service).await,
+            };
         }
     }
 }
@@ -223,16 +244,6 @@ fn claude(name: &str, window: Option<u64>, key: Option<&str>) -> Result<Arc<dyn 
 #[cfg(not(feature = "claude"))]
 fn claude(_: &str, _: Option<u64>, _: Option<&str>) -> Result<Arc<dyn Model>, String> {
     Err("Say with --url where the model is. For Claude, build the program with the feature `claude`.".into())
-}
-
-/// Whether an address leads to this computer.
-fn is_local(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let place = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    // Before an @ stands a user name, which can look like a host.
-    let place = place.rsplit('@').next().unwrap_or_default().to_lowercase();
-    let host = if place.starts_with('[') { place.split(']').next().unwrap_or_default() } else { place.split(':').next().unwrap_or_default() };
-    host == "localhost" || host == "[::1" || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Nobody can be asked. The window puts itself in the place of this.
@@ -646,6 +657,8 @@ impl Parts {
         let mut settings = settings.refuse_keys(&self.choices.key_files);
         // It says what may be spent.
         settings.guard(&self.home.join(cloud::FILE));
+        // It says whether only local models may be used, and which folders a service may see.
+        settings.guard(&self.home.join(CHOICES));
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
@@ -657,6 +670,7 @@ impl Parts {
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
         (c.store, c.memory) = (Some(self.store.clone()), Some(self.home.join("memory")));
         c.shapes_self = true;
+        c.reach = self.choices.reach.clone();
         c.utc_offset = Some(now().utc_offset);
         c.record = Recorder::to(&self.home.join("record")).map_err(|e| e.to_string())?;
         Ok(c)

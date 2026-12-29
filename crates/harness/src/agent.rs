@@ -3,6 +3,7 @@
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
+use crate::local::LocalOnly;
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::record::{self, ms, Entry, Recorder};
@@ -519,6 +520,11 @@ impl Agent {
     pub fn address(&self) -> Address {
         let saver = self.keep.as_ref().map(|k| Arc::downgrade(&k.saver));
         Address { steer: self.steer.clone(), shared: self.guard.shared().clone(), saver }
+    }
+
+    /// The switch for local models only, if the session is under it.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        self.guard.shared().local()
     }
 
     /// The way to reach the agent while a turn runs.

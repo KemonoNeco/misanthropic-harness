@@ -1,5 +1,6 @@
 //! Asks a model again when a reply breaks off or the service is busy.
 
+use crate::local;
 use crate::model::{Heard, Model, ModelError, Reply, Request};
 use crate::store::Saver;
 use futures::future::BoxFuture;
@@ -59,7 +60,7 @@ impl Tries {
 pub(crate) type Each<'a> = dyn FnMut(&Result<Reply, ModelError>, Duration, Option<Duration>) + Send + 'a;
 
 /// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once. All requests of a session
-/// come through here, and each first waits until what comes of it could be saved.
+/// come through here, and each first waits until what comes of it could be saved. The switch for [local models only](local) holds here.
 pub(crate) async fn ask(
     saver: Option<&Saver>,
     model: &dyn Model,
@@ -78,7 +79,7 @@ pub(crate) async fn ask(
             some_text |= !t.is_empty();
             heard(t);
         };
-        let result = model.reply(r, &mut hear).await;
+        let result = local::ask(model, r, &mut hear).await;
         let wait = result.as_ref().err().and_then(|e| tries.wait(plan, e, some_text));
         each(&result, start.elapsed(), wait);
         match wait {
@@ -113,6 +114,9 @@ impl Model for Patient {
     }
     fn is_local(&self) -> bool {
         self.model.is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model.address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {

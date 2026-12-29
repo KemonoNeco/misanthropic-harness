@@ -244,6 +244,9 @@ impl Model for Counted {
     fn is_local(&self) -> bool {
         self.model.is_local()
     }
+    fn address(&self) -> Option<String> {
+        self.model.address()
+    }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             // What the request holds counts before it goes out, with about 4 bytes for a token.

@@ -16,6 +16,7 @@ pub mod guard;
 pub mod loops;
 pub mod layers;
 mod history;
+pub mod local;
 mod memory;
 pub mod model;
 mod origin;

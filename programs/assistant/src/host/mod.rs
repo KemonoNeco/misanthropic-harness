@@ -705,6 +705,7 @@ impl<F: Front> Host<F> {
         c.off.push(Feature::LoopGuard);
         c.options.max_steps = STEPS;
         c.store = Some(self.store.clone());
+        c.reach = self.setup.choices.reach.clone();
         if self.assistant.is_some() {
             // It learns from this conversation, too. None of what it knows is in here, since others hear it.
             (c.agents, c.agent) = (Some(self.setup.data.join(format!("assistant-{}", self.setup.owner)).join("agents")), Some(AGENT.into()));

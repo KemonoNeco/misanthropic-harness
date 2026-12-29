@@ -6,6 +6,7 @@ use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Share
 use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
+use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
@@ -97,6 +98,9 @@ pub struct Config {
     /// [`Job::talk`](crate::guard::Job::talk) gives is the saved one. The models and limits of this configuration count, not
     /// those of the agent. The program gives the task as a notice, since it is not the user's word.
     pub over: Option<String>,
+    /// Whether only models, search services and MCP servers on this computer may be used, or on the list of the user. It is saved with
+    /// the session. Without a word here, one that goes on, or that this one goes [over](Config::over), keeps what it was saved with.
+    pub reach: Option<Reach>,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -150,6 +154,7 @@ impl Config {
             utc_offset: None,
             tools: None,
             over: None,
+            reach: None,
             plugins: vec![],
         }
     }
@@ -216,6 +221,9 @@ impl Model for Helper {
     }
     fn is_local(&self) -> bool {
         self.model().is_local()
+    }
+    fn address(&self) -> Option<String> {
+        self.model().address()
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         let model = self.model();
@@ -474,11 +482,19 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.skills.insert(0, a.skills());
     }
 
+    // A copy of a session, or one that goes over it, has read what that one was told. So it is held to the same.
+    let local_before = old.as_ref().or(over.as_ref().map(|(o, ..)| o)).map(LocalOnly::saved).transpose()?.flatten();
+    let local = match c.reach {
+        None => local_before.clone(),
+        Some(Reach::Anywhere) => None,
+        Some(Reach::LocalOnly(l)) => Some(l),
+    };
+
     let questions = Arc::new(OneAtATime::new(c.approver));
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
+    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()).only_local(local.clone());
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     let mut settings = Arc::new(c.settings);
     let record = Arc::new(c.record);
@@ -566,7 +582,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let mut common = crate::tools::base();
     common.extend(todo::tools(&tasks));
     common.push(Arc::new(web::WebFetch::new(helper("page reader", c.page_reader))));
-    common.extend(c.search.map(|s| Arc::new(web::WebSearch::new(s)) as Arc<dyn Tool>));
+    common.extend(c.search.map(|s| Arc::new(web::WebSearch::new(s).only(local.clone())) as Arc<dyn Tool>));
     let servers = lsp::Servers::with(c.lsp, settings.env.clone());
     common.extend(lsp::Lsp::new(servers.clone()).map(|t| Arc::new(t) as Arc<dyn Tool>));
     let with_skills: Vec<_> = team_folders.iter().map(layers::Agent::skills).map(|s| s.is_dir().then_some(s)).collect();
@@ -581,7 +597,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
-    let connecting = mcp::connect_with(&c.mcp, settings.project(), &settings.env, c.store.as_ref(), c.model.window());
+    let connecting = mcp::connect_with(&c.mcp, settings.project(), (&settings.env, local.as_ref()), c.store.as_ref(), c.model.window());
     let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
     let skills: Arc<dyn Tool> = Arc::new(skills);
@@ -679,6 +695,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     // are given, which are gone or may be.
     let of_all = {
         let (shared, tasks, running, states) = (shared.clone(), tasks.clone(), running.clone(), states.clone());
+        let told = local.is_some() || local_before.is_some();
         Arc::new(move |mut names: Vec<String>| {
             for (id, what) in running.running() {
                 let name = format!("{id} ({what})");
@@ -694,6 +711,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
                 ("tasks".into(), tasks.saved()),
                 ("jobs".into(), json(&(running.next(), names))),
             ]);
+            if told {
+                all.push((local::KEY.into(), json(&shared.local())));
+            }
             all
         })
     };
@@ -745,6 +765,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             }
         })
     };
+
+    if let Some(s) = saver.as_ref().filter(|_| old.is_some() && local != local_before) {
+        // The word of the user counts from now on, also if the program ends before anything else is saved.
+        let shared = shared.clone();
+        s.save_states(move || vec![(local::KEY.into(), json(&shared.local()))]);
+    }
 
     let mut tools = common;
     let connected = background::shells(running.clone(), notices.clone());

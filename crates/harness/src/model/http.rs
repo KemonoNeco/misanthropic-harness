@@ -3,6 +3,7 @@
 //! its [own interface](super::ollama), which shares how a service is reached and how its stream is read.
 
 use super::*;
+use crate::local::{self, on_this_computer, Clients};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
 use reqwest::header::HeaderName;
@@ -36,7 +37,7 @@ pub struct Http {
 
 /// How a service is reached, whatever it speaks.
 pub(super) struct Service {
-    pub client: reqwest::Client,
+    clients: Clients,
     /// Where it takes a conversation.
     pub url: String,
     /// The address as messages name it, without user name and password.
@@ -223,7 +224,7 @@ impl Http {
     async fn listed(&self) -> Result<Vec<(String, Option<u64>)>, ModelError> {
         let to = &self.service;
         let ask = async {
-            let v = to.json(to.client.get(&self.list), "a list of models").await?;
+            let v = to.json(to.client()?.get(&self.list), "a list of models").await?;
             let Some(all) = v["data"].as_array() else {
                 return to.fail(ErrorKind::Service, "The service sent no list of models.");
             };
@@ -272,15 +273,22 @@ fn outside() -> String {
 
 impl Service {
     pub fn new(url: String) -> Service {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("the HTTP client has fixed settings");
+        let client = || reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none());
+        let clients = Clients::new(client).expect("the HTTP client has fixed settings");
         let (address, password) = without_password(&url);
         let (host, header) = OPENCODE;
         let is_it = Url::parse(&url).is_ok_and(|u| u.host_str() == Some(host));
-        Service { client, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
+        Service { clients, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
+    }
+
+    /// The client for the next request, or why there may be none now. All addresses of a service are on the same host.
+    pub fn client(&self) -> Result<reqwest::Client, ModelError> {
+        self.clients.to(&self.url).map_err(|why| local::error(self.hide_key(why)))
+    }
+
+    /// Without the path, which nobody needs who only wants to know where it is.
+    pub fn at(&self) -> Option<String> {
+        Url::parse(&self.url).ok().filter(Url::has_host).map(|u| u.origin().ascii_serialization())
     }
 
     /// A short answer in JSON. `what` names it for an error. Whoever asks says how long it may take, since nothing here ends it.
@@ -355,7 +363,7 @@ impl Service {
 
     /// Sends the request once.
     async fn send(&self, body: &Value, most: Duration) -> Result<reqwest::Response, ModelError> {
-        let send = self.checked(self.client.post(&self.url).json(body));
+        let send = self.checked(self.client()?.post(&self.url).json(body));
         tokio::time::timeout(most, send).await.unwrap_or_else(|_| self.never_began(most))
     }
 
@@ -382,6 +390,7 @@ impl Service {
                 let kind = if says_no_pictures(&text) { ErrorKind::Rejected } else { kind(status) };
                 self.fail(kind, text).map_err(|e| ModelError { retry_after, ..e })
             }
+            Err(e) if local::why_refused(&e).is_some() => Err(local::error(local::why_refused(&e).unwrap_or_default())),
             Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
             Err(e) => self.fail(ErrorKind::Connection, e.to_string()),
         }
@@ -496,14 +505,6 @@ fn kind_in_stream(error: &Value) -> ErrorKind {
     }
 }
 
-/// Whether this address is one of this computer, as far as its text says.
-pub(super) fn on_this_computer(url: &str) -> bool {
-    let url = Url::parse(url).ok();
-    let host = url.as_ref().and_then(Url::host_str).unwrap_or_default().to_lowercase();
-    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>();
-    host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
-}
-
 impl Model for Http {
     fn name(&self) -> &str {
         &self.model
@@ -515,6 +516,10 @@ impl Model for Http {
 
     fn is_local(&self) -> bool {
         on_this_computer(&self.service.url)
+    }
+
+    fn address(&self) -> Option<String> {
+        self.service.at()
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
@@ -937,7 +942,7 @@ mod tests {
     #[test]
     fn only_the_address_of_opencodes_gateway_brings_its_header() {
         let headers = |m: Http| {
-            let q = m.service.client.post(&m.service.url);
+            let q = m.service.client().unwrap().post(&m.service.url);
             m.service.with_headers(q).build().unwrap().headers().keys().map(ToString::to_string).filter(|h| h.contains("session")).collect::<Vec<_>>()
         };
         for api in [Api::Responses, Api::ChatCompletions] {

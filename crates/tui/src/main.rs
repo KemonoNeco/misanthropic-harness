@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use misan_tui::Program;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::ollama::Ollama;
 use misan_harness::model::Model;
@@ -11,6 +12,7 @@ use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
+use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -38,6 +40,9 @@ misan --model NAME [options]
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
                     fast the model was. Known keys are left out
   --stats DIR       show how fast the models in such a record were and how much came from their cache, and end
+  --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
+                    is the same, with these other computers that you trust as much. It is saved with the session, and
+                    only off lifts it
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -63,6 +68,7 @@ struct Args {
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
+    reach: Option<Reach>,
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
@@ -89,6 +95,7 @@ impl Args {
                 "--stats" => a.stats = Some(value()?.into()),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
+                "--local-only" => a.reach = Some(value()?.parse()?),
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
@@ -194,6 +201,30 @@ impl Args {
         Ok(())
     }
 
+    /// The saved session to go on with. `resume` goes before what the options say.
+    fn which(&self, store: &Store, project: &Path, resume: Option<&str>, newest: bool) -> Result<Option<String>, Failed> {
+        if resume.is_some() || !newest {
+            return Ok(resume.map(String::from));
+        }
+        let which = Which { project: Some(project.into()), most: 1, ..Which::default() };
+        let newest = store.list(&which)?.into_iter().next();
+        Ok(Some(newest.ok_or("There is no saved session of this project.")?.id))
+    }
+
+    /// The switch for local models only, for what is asked before the session is there.
+    fn local_only(&self) -> Result<Option<LocalOnly>, Failed> {
+        match (&self.reach, &self.sessions) {
+            (Some(Reach::LocalOnly(l)), _) => Ok(Some(l.clone())),
+            (None, Some(folder)) if self.newest || self.resume.is_some() => {
+                let settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
+                let store = Store::open(folder)?;
+                let id = self.which(&store, settings.project(), self.resume.as_deref(), self.newest)?;
+                Ok(id.map(|id| LocalOnly::of(&store, &id)).transpose()?.flatten())
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
@@ -211,14 +242,10 @@ impl Args {
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
+        config.reach = self.reach.clone();
         if let Some(folder) = &self.sessions {
             let store = Store::open(folder)?;
-            config.resume = resume.map(String::from);
-            if newest && config.resume.is_none() {
-                let which = Which { project: Some(config.settings.project().into()), most: 1, ..Which::default() };
-                let newest = store.list(&which)?.into_iter().next();
-                config.resume = Some(newest.ok_or("There is no saved session of this project.")?.id);
-            }
+            config.resume = self.which(&store, config.settings.project(), resume, newest)?;
             config.store = Some(store);
         }
         Ok(config)
@@ -279,7 +306,10 @@ async fn claude_models() -> Result<Vec<String>, Failed> {
 
 impl Program for Args {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
-        self.config(resume, false).map_err(|e| e.to_string())
+        let mut config = self.config(resume, false).map_err(|e| e.to_string())?;
+        // The user lifted it for the session that the program began with, and not for others that they open from there.
+        config.reach.take_if(|r| *r == Reach::Anywhere);
+        Ok(config)
     }
     fn model(&self, name: &str, effort: Option<&str>) -> Result<Arc<dyn Model>, String> {
         self.model(name, effort).map_err(|e| e.to_string())
@@ -309,14 +339,23 @@ fn shown(text: String, on: impl IsTerminal) -> String {
     if on.is_terminal() { misan_tui::clean(&text) } else { text }
 }
 
+/// Does this work, held to the switch if there is one.
+async fn under<T>(local: &Option<LocalOnly>, work: impl Future<Output = T>) -> T {
+    match local {
+        Some(l) => l.hold(work).await,
+        None => work.await,
+    }
+}
+
 async fn run(args: Args) -> Result<ExitCode, Failed> {
     if args.check {
         let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
-        let found = args.ollama(name, args.effort.as_deref()).check().await?;
+        let model = args.ollama(name, args.effort.as_deref());
+        let found = under(&args.local_only()?, model.check()).await?;
         println!("{}", shown(found.to_string(), std::io::stdout()));
         return Ok(ExitCode::SUCCESS);
     }
-    args.find_size().await?;
+    under(&args.local_only()?, args.find_size()).await?;
     let config = args.config(args.resume.as_deref(), args.newest)?;
     let Some(task) = args.print.clone() else {
         let closed = misan_tui::run_with(config, Arc::new(args)).await?;

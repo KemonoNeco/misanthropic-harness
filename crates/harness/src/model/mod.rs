@@ -5,6 +5,7 @@ pub mod claude;
 pub mod http;
 pub mod ollama;
 
+use crate::local::LocalOnly;
 use crate::tools::{Image, Spec};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -141,6 +142,8 @@ pub enum ErrorKind {
     Rejected,
     Connection,
     Service,
+    /// The user does not want this model to be asked, see [`LocalOnly`]. Nothing was sent.
+    NotAllowed,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +195,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Where its service is, for one on another computer that can be [listed](crate::local::LocalOnly) by the user. One that passes
+    /// requests on says what the other says. Only a connection that keeps to [`LocalOnly::now`] by itself may say this.
+    fn address(&self) -> Option<String> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
 }
 
@@ -206,13 +215,21 @@ pub struct Asker {
     pub session: Option<Arc<str>>,
     /// Someone waits for the reply, so it goes before work that can wait.
     pub urgent: bool,
+    /// What the user said about models elsewhere, which holds for all that is asked here.
+    pub local: Option<LocalOnly>,
 }
 
 impl Asker {
     /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent. What it starts as
-    /// tasks of their own does not count.
+    /// tasks of their own does not count. A [`LocalOnly`] around it holds on.
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
-        self.urgent |= Asker::now().is_some_and(|a| a.urgent);
+        if let Some(around) = Asker::now() {
+            self.urgent |= around.urgent;
+            self.local = match (around.local, self.local) {
+                (Some(a), Some(b)) => Some(a.and(&b)),
+                (a, b) => a.or(b),
+            };
+        }
         ASKER.scope(self, work).await
     }
 

@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{search, Assistant, Choices, Part};
+use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::record::Summary;
@@ -61,6 +62,9 @@ It remembers these, so you give them once:
                     to do by itself, only with a model on this computer)
   --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
+  --local-only WHAT on: only models on this computer are asked, for whatever it does, and no search service, MCP server or
+                    Claude Code elsewhere gets anything. HOST[:PORT],... is the same, with these other computers that you
+                    trust as much. off lifts it, also for conversations that were saved with it
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
@@ -208,6 +212,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 let hours = hours.ok_or(format!("--quiet needs two hours such as 23-8, not {text:?}."))?;
                 remembered.push(Box::new(move |c| c.quiet = Some(hours)));
             }
+            "--local-only" => { let r: Reach = value()?.parse()?; remembered.push(Box::new(|c| c.reach = Some(r))) }
             "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
             "--handover" => {
                 let claude = match value()?.as_str() {

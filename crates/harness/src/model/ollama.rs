@@ -5,8 +5,9 @@
 //!
 //! What it takes and sends is described in `docs/api.md` and `api/types.go` of <https://github.com/ollama/ollama>.
 
-use super::http::{on_this_computer, push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
+use super::http::{push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
+use crate::local::on_this_computer;
 use reqwest::Url;
 use serde_json::{json, Map};
 use std::collections::{HashMap, VecDeque};
@@ -156,7 +157,7 @@ impl Ollama {
     }
 
     async fn most(&self, wait: Duration) -> Result<Option<u64>, ModelError> {
-        let q = self.service.client.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
+        let q = self.service.client()?.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
         let about = self.in_time(self.service.json(q, "a description of the model"), wait).await?;
         let info = &about["model_info"];
         let most = match info["general.architecture"].as_str() {
@@ -175,7 +176,7 @@ impl Ollama {
     }
 
     async fn get(&self, what: &str, name: &str, wait: Duration) -> Result<Value, ModelError> {
-        self.in_time(self.service.json(self.service.client.get(format!("{}/api/{what}", self.base)), name), wait).await
+        self.in_time(self.service.json(self.service.client()?.get(format!("{}/api/{what}", self.base)), name), wait).await
     }
 
     async fn in_time(&self, ask: impl Future<Output = Result<Value, ModelError>>, wait: Duration) -> Result<Value, ModelError> {
@@ -363,6 +364,10 @@ impl Model for Ollama {
         on_this_computer(&self.base)
     }
 
+    fn address(&self) -> Option<String> {
+        self.service.at()
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
             let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
@@ -521,7 +526,7 @@ impl Ollama {
         let tools = [Spec::new("connection_test", "Shows that calling a tool works.", schema)];
         let messages = [Message::User(text)];
         let ask = |tools| Request { system: "", tools, messages: &messages, max_output: None };
-        let asker = Asker { session: None, urgent: true };
+        let asker = Asker { urgent: true, ..Asker::default() };
         let reply = asker.asks(async {
             match self.reply(ask(&tools), &mut |_| {}).await {
                 // Its template has no place for them. The rest can still be found out.
