@@ -1166,7 +1166,9 @@ async fn a_declined_path_is_recognised_however_a_task_writes_it() {
         assert_eq!(tell(&mut r, t).await, "passed on", "{t}");
     }
     for t in [full.to_uppercase(), full.to_lowercase(), "read Notes/A.txt".into()] {
-        assert_eq!(tell(&mut r, &t).await, if cfg!(windows) { "passed on" } else { "ran" }, "{t}");
+        // The random name of the folder can be without a capital letter.
+        let is_same = cfg!(windows) || t == full;
+        assert_eq!(tell(&mut r, &t).await, if is_same { "passed on" } else { "ran" }, "{t}");
     }
     for t in ["read b/notes/a.txt", "read ../notes/a.txt", "read a-notes/a.txt", "read notes/a.txt.b", "out.txt"] {
         assert_eq!(tell(&mut r, t).await, "ran", "{t}");
