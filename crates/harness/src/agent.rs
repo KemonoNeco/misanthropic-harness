@@ -626,6 +626,24 @@ impl Agent {
         }
     }
 
+    /// As long as the database can't be reached, no model is asked and no call runs, since what comes of it could be lost.
+    async fn wait_for_store(&mut self) {
+        let (mut pause, mut was_there) = (Duration::from_millis(250), false);
+        while let Some(store) = self.keep.as_ref().filter(|_| self.behind).map(|k| k.saver.store().clone()) {
+            // It may start the database again.
+            if tokio::task::spawn_blocking(move || store.is_there()).await.unwrap_or(true) {
+                self.save();
+                // It is there and says no, which waiting doesn't change.
+                if std::mem::replace(&mut was_there, true) {
+                    return;
+                }
+                continue;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(10));
+        }
+    }
+
     /// Tells the program that the text of the reply so far is void, since it is asked for again at once.
     fn void(&self, why: String) {
         self.tell(Event::Restarted { why, wait: Duration::ZERO });
@@ -926,7 +944,11 @@ impl Agent {
             steps += 1;
             self.save();
             let stopped = self.steer.clone();
-            match stopped.unless_stopped(self.step(heard)).await {
+            let step = async {
+                self.wait_for_store().await;
+                self.step(heard).await
+            };
+            match stopped.unless_stopped(step).await {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(end))) => {
                     // What the user said meanwhile may change what is wanted.
@@ -1051,6 +1073,7 @@ impl Agent {
         // Before anything runs, so that it is known that it may have.
         self.open = calls.iter().map(|_| Open::Waits).collect();
         self.save();
+        self.wait_for_store().await;
         self.run(calls).await;
         self.close_open_calls();
         if let Some((plugin, why)) = self.ended_by.take() {
@@ -1163,7 +1186,11 @@ impl Agent {
         // A failure here says nothing about the time when room is needed.
         let before = (std::mem::take(&mut self.no_summary), self.next_try);
         let steer = self.steer.clone();
-        let shorter = steer.unless_stopped(self.summed_up(None, keep)).await;
+        let shorter = async {
+            self.wait_for_store().await;
+            self.summed_up(None, keep).await
+        };
+        let shorter = steer.unless_stopped(shorter).await;
         if let Some(Some(shorter)) = shorter {
             self.replace(shorter);
             return Compacting::Done;
@@ -1496,6 +1523,7 @@ impl Agent {
             at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
         }
         self.save();
+        self.wait_for_store().await;
         // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         loop {

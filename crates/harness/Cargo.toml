@@ -24,6 +24,7 @@ grep-searcher = "0.1.18"
 html5gum = { version = "0.9.2", default-features = false }
 ignore = "0.4.35"
 image = { version = "0.25.10", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+misan-database = { path = "../database" }
 misan-gate = { path = "../gate" }
 pdf-extract = "0.12.1"
 percent-encoding = "2.3.2"
@@ -37,6 +38,7 @@ serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt", "macros", "process", "time", "io-util", "sync"] }
 toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+unicode-normalization = "0.1.26"
 url = "2.5.9"
 weezl = "0.1.12"
 which = "8.0.7"
@@ -53,4 +55,5 @@ new_without_default = "allow"
 
 [dev-dependencies]
 anthropic = { version = "0.4", features = ["test-util"] }
+misan-database = { path = "../database", features = ["testing"] }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "test-util"] }

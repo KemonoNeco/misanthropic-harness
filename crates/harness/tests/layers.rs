@@ -1,5 +1,5 @@
 //! The base must not depend on what is built on it: crates in `crates/` never on plugins, the rule check on nothing of
-//! this workspace, and the harness only on the rule check. This holds for optional, build and test dependencies too.
+//! this workspace nor the database, and the harness only on these two. This holds for optional, build and test dependencies too.
 
 use serde_json::{json, Value};
 use std::path::Path;
@@ -21,7 +21,9 @@ fn wrong(metadata: &Value) -> Vec<String> {
             let is_plugin = name.starts_with("misan-plugin-") || to.as_ref().is_some_and(|t| t.starts_with("plugins/"));
             let allowed = match (from.trim_end_matches("/Cargo.toml"), &to) {
                 ("crates/gate", Some(_)) => false,
-                ("crates/harness", Some(t)) => t == "crates/gate",
+                // Its own tests use it with one more feature.
+                ("crates/database", Some(t)) => t == "crates/database",
+                ("crates/harness", Some(t)) => t == "crates/gate" || t == "crates/database",
                 _ => true,
             };
             if is_plugin || !allowed {

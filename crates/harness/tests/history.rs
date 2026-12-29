@@ -1,6 +1,8 @@
 //! Searching earlier sessions, and this one before it was summed up.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use misan_harness::agent::{Agent, Options};
 use misan_harness::features::Feature;
@@ -49,7 +51,7 @@ fn number(text: &str, words: &str) -> String {
 
 impl Place {
     fn store(&self) -> Store {
-        Store::open(&self.dir.path().join("store")).unwrap()
+        stores::open(&self.dir.path().join("store"))
     }
     fn config(&self, model: Arc<dyn Model>, project: &Path) -> Config {
         let mut c = Config::new(model, Settings::new(project).unwrap(), self.user.clone());
@@ -71,12 +73,16 @@ impl Place {
     /// Saves a message as older versions did, which left keys in it.
     async fn saved_before(&self, message: &str) {
         self.run("PLACEHOLDER", &[]).await;
-        let files = std::fs::read_dir(self.dir.path().join("store")).unwrap().map(|f| f.unwrap().path());
-        let db = rusqlite::Connection::open(files.into_iter().find(|f| f.extension().is_some_and(|e| e == "db")).unwrap()).unwrap();
-        let data = json!(message).to_string();
-        let change = "UPDATE events SET data = replace(data, 'PLACEHOLDER', ?1)";
-        assert!(db.execute(change, [data.trim_matches('"')]).unwrap() > 0);
-        assert!(db.execute("UPDATE words SET text = replace(text, 'PLACEHOLDER', ?1) WHERE text LIKE '%PLACEHOLDER%'", [message]).unwrap() > 0);
+        let text = message.replace('\'', "''");
+        let data = json!(text).to_string();
+        let folder = self.dir.path().join("store");
+        stores::beside(&folder, &format!("UPDATE events SET data = replace(data, 'PLACEHOLDER', '{}')", data.trim_matches('"')));
+        stores::beside(&folder, &format!("UPDATE words SET text = replace(text, 'PLACEHOLDER', '{text}')"));
+        assert_eq!(self.store().list(&Which::default()).unwrap()[0].messages, 2);
+        if stores::is_postgres() {
+            let words = "to_tsvector('simple', regexp_replace(text, '[^[:alnum:]]+', ' ', 'g'))";
+            stores::beside(&folder, &format!("UPDATE words SET found = {words}"));
+        }
     }
     async fn run(&self, say: &str, list: &[Call<'_>]) -> Vec<ToolResult> {
         self.run_in(&self.root, say, list, |_| {}).await.0

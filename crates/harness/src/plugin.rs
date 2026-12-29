@@ -388,7 +388,8 @@ mod tests {
     #[test]
     fn a_value_set_while_a_step_is_saved_is_not_overwritten_by_the_older_one() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join("s")).unwrap();
+        let folder = dir.path().join("s");
+        let store = Store::in_database(&folder, misan_database::testing::place(&folder)).unwrap();
         let saver = Arc::new(store.begin(dir.path(), None, Hidden::default()).unwrap());
         saver.write(&[Line::message(&Message::User("go".into()))], |_| vec![]).unwrap();
         let states = States::of(BTreeMap::new(), Some(&saver));
@@ -412,8 +413,7 @@ mod tests {
         });
         step.unwrap();
         setter.unwrap().join().unwrap();
-        let db = rusqlite::Connection::open(store.folder().join("sessions.db")).unwrap();
-        let kept: String = db.query_row("SELECT data FROM state WHERE key = 'plugin:p'", [], |r| r.get(0)).unwrap();
-        assert_eq!(kept, "2");
+        let kept = store.db().look(|t| t.rows("SELECT data FROM state WHERE key = 'plugin:p'", &[], |r| r.text(0)));
+        assert_eq!(kept.unwrap(), ["2"]);
     }
 }
