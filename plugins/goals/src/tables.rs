@@ -24,7 +24,9 @@ pub(crate) const STEPS: &[&str] = &["
         budget_rounds BIGINT NOT NULL CHECK (budget_rounds > 0), budget_tokens BIGINT NOT NULL CHECK (budget_tokens > 0),
         budget_seconds BIGINT NOT NULL CHECK (budget_seconds > 0),
         rounds BIGINT NOT NULL DEFAULT 0, tokens BIGINT NOT NULL DEFAULT 0, seconds BIGINT NOT NULL DEFAULT 0,
-        wrapped BOOLEAN NOT NULL DEFAULT FALSE, reads BIGINT[] NOT NULL DEFAULT '{}', todo TEXT NOT NULL DEFAULT '',
+        wrapped BOOLEAN NOT NULL DEFAULT FALSE, reads BIGINT[] NOT NULL DEFAULT '{}',
+        frozen TEXT[] NOT NULL DEFAULT '{}',
+        todo TEXT NOT NULL DEFAULT '', todo_from_others BOOLEAN NOT NULL DEFAULT FALSE, todo_folders TEXT[] NOT NULL DEFAULT '{}',
         made TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(), began TIMESTAMPTZ, ended TIMESTAMPTZ
     );
 
@@ -106,6 +108,7 @@ pub(crate) const STEPS: &[&str] = &["
         FOREIGN KEY(task, call) REFERENCES goal_calls(task, id) ON DELETE CASCADE
     );
 
+    -- The checksum of each file below the paths in `frozen` of the task.
     CREATE TABLE goal_frozen(
         task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, root TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL
     );

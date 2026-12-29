@@ -8,6 +8,7 @@ description = "Keeps the goals of the user in a graph, with the work for them, w
 [dependencies]
 getrandom = "0.4.4"
 misan-database = { path = "../../crates/database" }
+misan-harness = { path = "../../crates/harness" }
 
 [dev-dependencies]
 misan-database = { path = "../../crates/database", features = ["testing"] }

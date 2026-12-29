@@ -104,13 +104,12 @@ fn the_graph_of_an_earlier_task_can_be_read_and_never_changed() {
     }
     // Nor SQL that heeds nothing: every table of the graph, every way.
     let tables = ["nodes", "links", "proofs", "results", "things", "about", "calls", "evidence", "frozen", "limits", "claims", "events"];
-    let new_id = goals.task(id, "x").unwrap().unwrap().id();
     for table in tables {
         let all = [
             format!("INSERT INTO goal_{table} SELECT * FROM goal_{table} WHERE task = {old} LIMIT 1"),
             format!("INSERT INTO goal_{table} OVERRIDING SYSTEM VALUE SELECT * FROM goal_{table} WHERE task = {old} LIMIT 1"),
             format!("UPDATE goal_{table} SET task = task WHERE task = {old}"),
-            format!("UPDATE goal_{table} SET task = {new_id} WHERE task = {old}"),
+            format!("UPDATE goal_{table} SET task = {id} WHERE task = {old}"),
             format!("DELETE FROM goal_{table} WHERE task = {old}"),
             format!("TRUNCATE goal_{table} CASCADE"),
         ];
@@ -131,7 +130,6 @@ fn the_graph_of_an_earlier_task_can_be_read_and_never_changed() {
         assert!(try_sql(&place, &sql).unwrap_err().to_string().contains("MG001"), "{sql}");
     }
     assert!(try_sql(&place, "TRUNCATE goal_tasks CASCADE").is_err());
-    // Not even within one step by way of another state.
     assert_eq!(view.graph().unwrap(), before);
     assert_eq!(view.info().unwrap().state, TaskState::Stopped);
 

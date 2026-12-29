@@ -1,8 +1,11 @@
 //! What tasks and their graphs consist of.
 
 use misan_database::Error;
+use misan_harness::model::Model;
+use misan_harness::session::Config;
 use std::fmt::Display;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 macro_rules! words {
@@ -96,10 +99,10 @@ impl TaskState {
     }
 }
 
-/// How a task ends.
+/// How a task ends. The texts are for the user. Nothing is kept about where they come from, so no model gets them.
 #[derive(Clone, Debug, PartialEq)]
 pub enum End {
-    /// Each goal is proven, or the user dropped it.
+    /// At least one goal is proven, and the user dropped all others.
     Done,
     /// With the reason.
     Blocked(String),
@@ -160,6 +163,50 @@ pub struct Budget {
     pub time: Duration,
 }
 
+/// A text of an agent, with where it comes from. One of the program or the user is made from a plain text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Words {
+    /// Saved as it is, so take out keys before.
+    pub text: String,
+    /// Whether a part of it may come from others, such as from a web page. Then no model may take it for the word of the user.
+    pub from_others: bool,
+    /// The folders that whoever wrote it had read from. A model whose service may not see one of them must not get the text.
+    pub folders: Vec<PathBuf>,
+}
+
+impl<T: Into<String>> From<T> for Words {
+    fn from(text: T) -> Words {
+        Words { text: text.into(), ..Words::default() }
+    }
+}
+
+/// What a session is for within a task. Its tools and rules follow from that.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// One agent plans and works.
+    Alone,
+    Planner,
+    /// On this item.
+    Worker(NodeId),
+    /// Only looks at what others did.
+    Checks,
+}
+
+/// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
+pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Config, String> + Send + Sync>;
+
+/// A model that the program lets work on tasks, as a planner or a worker.
+#[derive(Clone)]
+pub struct Hand {
+    pub name: String,
+    /// Whether it runs on this computer.
+    pub local: bool,
+    /// Where its requests go, as the user cleared it. Nothing for a local one.
+    pub service: Option<String>,
+    pub model: Arc<dyn Model>,
+    pub prepare: Prepare,
+}
+
 #[derive(Clone, Debug)]
 pub struct NewTask {
     /// Any short mark that the caller makes for this one task. Adding it again under the same mark adds nothing, so whoever is
@@ -168,6 +215,8 @@ pub struct NewTask {
     pub project: String,
     pub title: String,
     pub goals: Vec<(String, Proof)>,
+    /// Files and folders that nobody may change while the task is worked on, such as the tests. Taken as they are given here.
+    pub frozen: Vec<PathBuf>,
     pub budget: Budget,
     /// The earlier tasks that this one can read.
     pub reads: Vec<TaskId>,
@@ -179,22 +228,22 @@ pub struct NewNode {
     pub by: String,
     /// All but a goal, which only comes with a new task.
     pub kind: Kind,
-    /// Saved as it is, so take out keys before.
+    /// This and the next two as in [`Words`]. They hold for the names of its things too.
     pub text: String,
-    /// Whether a part of it may come from others, such as from a web page. Then no model may take it for the word of the user.
     pub from_others: bool,
-    /// The folders that whoever wrote it had read from. A model whose service may not see one of them must not get the text.
     pub folders: Vec<PathBuf>,
     /// The saved session that it was written in.
     pub session: Option<String>,
     /// From this node to others of the same task.
     pub links: Vec<(What, NodeId)>,
+    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so.
+    pub things: Vec<Pointer>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
-        let (from_others, folders, session, links) = (false, vec![], None, vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links }
+        let (from_others, folders, session, links, things) = (false, vec![], None, vec![], vec![]);
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things }
     }
 }
 
@@ -215,9 +264,16 @@ pub struct TaskInfo {
     pub project: String,
     pub title: String,
     pub state: TaskState,
-    /// Why it is in this state, if there is something to say.
+    /// Why it is in this state, if there is something to say. For the user only, see [`End`].
     pub why: String,
+    pub frozen: Vec<PathBuf>,
     pub budget: Budget,
+    /// What was used of the budget so far.
+    pub used: Budget,
+    /// Whether the last round, for a summary, was given.
+    pub wrapped: bool,
+    /// What the planner wants to do next.
+    pub todo: Words,
     pub reads: Vec<TaskId>,
     pub made: SystemTime,
     pub began: Option<SystemTime>,
@@ -232,7 +288,9 @@ pub struct Node {
     pub text: String,
     /// Why it is in this state, if there is something to say.
     pub why: String,
+    /// Of the text, and of all reasons that were ever given for a state.
     pub from_others: bool,
+    /// The same.
     pub folders: Vec<PathBuf>,
     pub session: Option<String>,
     pub made: SystemTime,
@@ -284,6 +342,7 @@ pub struct Change {
     /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`.
     pub what: String,
     pub node: Option<NodeId>,
+    /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].
     pub words: String,
     pub at: SystemTime,
 }

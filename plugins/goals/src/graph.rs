@@ -3,7 +3,6 @@
 use crate::types::*;
 use crate::{claims, clean, lock, lock_graph, note, wrong};
 use misan_database::{Database, Error, Row, Work};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,6 +22,28 @@ fn folder(path: &Path) -> Result<String, Error> {
 
 fn has_text(what: &str, text: &str) -> Result<(), Error> {
     if text.trim().is_empty() { wrong(format!("There is no text for {what}.")) } else { Ok(()) }
+}
+
+fn folders(all: &[PathBuf]) -> Result<Vec<String>, Error> {
+    all.iter().map(|f| folder(f)).collect()
+}
+
+/// Words that were looked over, so that they can be saved within a step.
+pub(crate) struct Said {
+    pub text: String,
+    from_others: bool,
+    folders: Vec<String>,
+}
+
+impl Said {
+    pub(crate) fn new(words: Words) -> Result<Said, Error> {
+        Ok(Said { text: clean(&words.text), from_others: words.from_others, folders: folders(&words.folders)? })
+    }
+
+    /// Words of this program.
+    pub(crate) fn plain(text: &str) -> Said {
+        Said { text: text.into(), from_others: false, folders: vec![] }
+    }
 }
 
 /// A mark is the key of an index, which takes only short ones.
@@ -56,8 +77,19 @@ fn check(new: &NewTask) -> Result<(), Error> {
             Proof::Look => {}
         }
     }
+    if new.frozen.iter().any(|p| p.as_os_str().is_empty()) {
+        return wrong("What is frozen needs a name.");
+    }
     let b = &new.budget;
     if b.rounds == 0 || b.tokens == 0 || b.time.is_zero() { wrong("A budget can't be 0.") } else { Ok(()) }
+}
+
+/// The proof as it is kept.
+fn in_seconds(proof: &Proof) -> Proof {
+    match proof.clone() {
+        Proof::Check { tool, command, time } => Proof::Check { tool, command, time: Duration::from_secs(seconds(time).unsigned_abs()) },
+        other => other,
+    }
 }
 
 pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
@@ -65,19 +97,26 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     let (project, title) = (clean(&new.project), clean(&new.title));
     let reads: Vec<i64> = new.reads.iter().map(|t| t.0).collect();
     let texts: Vec<String> = new.goals.iter().map(|(t, _)| clean(t)).collect();
+    let frozen = folders(&new.frozen)?;
     let tokens = i64::try_from(new.budget.tokens).unwrap_or(i64::MAX);
     let (rounds, time) = (i64::from(new.budget.rounds), seconds(new.budget.time));
     db.work(|w| {
-        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads)
-                   VALUES($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (by) DO NOTHING RETURNING id";
-        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads])?;
+        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
+        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
         let Some(id) = added.first().map(|r| TaskId(r.get(0))) else {
             // Somebody may have meant another task, which must not be lost.
-            let sql = "SELECT id FROM goal_tasks t WHERE by = $1 AND project = $2 AND title = $3
-                       AND $4 = ARRAY(SELECT text FROM goal_nodes WHERE task = t.id AND kind = 'goal' ORDER BY id)";
-            let same = w.rows(sql, &[&new.by, &project, &title, &texts])?;
-            let taken = || wrong(format!("There is another task with the mark {}.", new.by));
-            return same.first().map_or_else(taken, |r| Ok(TaskId(r.get(0))));
+            let sql = "SELECT id FROM goal_tasks WHERE by = $1 AND project = $2 AND title = $3 AND budget_rounds = $4
+                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8";
+            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+            if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
+                let wanted = new.goals.iter().zip(&texts).map(|((_, proof), text)| (text.clone(), Some(in_seconds(proof))));
+                let kept = nodes(w, id, None)?.into_iter().filter(|n| n.kind == Kind::Goal).map(|n| (n.text, n.proof));
+                if kept.eq(wanted) {
+                    return Ok(id);
+                }
+            }
+            return wrong(format!("There is another task with the mark {}.", new.by));
         };
         let missing = "SELECT r FROM unnest($1::bigint[]) r WHERE r = $2 OR NOT EXISTS(SELECT 1 FROM goal_tasks WHERE id = r)";
         if let Some(r) = w.rows(missing, &[&reads, &id.0])?.first() {
@@ -107,15 +146,20 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     })
 }
 
+fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
+    r.get::<_, Vec<String>>(at).into_iter().map(PathBuf::from).collect()
+}
+
 /// All tasks, or this one if it is there.
 pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, Error> {
-    let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended
+    let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended,
+                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders
                FROM goal_tasks WHERE $1::bigint IS NULL OR id = $1 ORDER BY id";
     let info = |r: &Row| {
-        let budget = Budget {
-            rounds: r.get::<_, i64>(5).try_into().unwrap_or(u32::MAX),
-            tokens: r.get::<_, i64>(6).unsigned_abs(),
-            time: Duration::from_secs(r.get::<_, i64>(7).unsigned_abs()),
+        let budget = |at: usize| Budget {
+            rounds: r.get::<_, i64>(at).try_into().unwrap_or(u32::MAX),
+            tokens: r.get::<_, i64>(at + 1).unsigned_abs(),
+            time: Duration::from_secs(r.get::<_, i64>(at + 2).unsigned_abs()),
         };
         let reads = r.get::<_, Vec<i64>>(8).into_iter().map(TaskId).collect();
         Ok(TaskInfo {
@@ -124,7 +168,11 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
             title: r.get(2),
             state: TaskState::of(r.get(3))?,
             why: r.get(4),
-            budget,
+            frozen: paths(r, 16),
+            budget: budget(5),
+            used: budget(12),
+            wrapped: r.get(15),
+            todo: Words { text: r.get(17), from_others: r.get(18), folders: paths(r, 19) },
             reads,
             made: r.get(9),
             began: r.get(10),
@@ -159,7 +207,7 @@ fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, E
             text: r.get(3),
             why: r.get(4),
             from_others: r.get(5),
-            folders: r.get::<_, Vec<String>>(6).into_iter().map(PathBuf::from).collect(),
+            folders: paths(r, 6),
             session: r.get(7),
             made: r.get(8),
             changed: r.get(9),
@@ -226,6 +274,9 @@ impl View {
     }
 }
 
+/// The name that says what it is for in a later task.
+pub type Earlier = View;
+
 /// A task to work on.
 #[derive(Clone)]
 pub struct Task {
@@ -255,7 +306,7 @@ impl Task {
     }
 
     /// One of the earlier tasks that the user let this one read.
-    pub fn earlier(&self, id: TaskId) -> Result<Option<View>, Error> {
+    pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_named = self.view.info()?.reads.contains(&id);
         let is_there = is_named && !self.db().look(|w| infos(w, Some(id)))?.is_empty();
         Ok(is_there.then(|| View::new(self.db(), id)))
@@ -270,22 +321,26 @@ impl Task {
         })
     }
 
-    /// Changes the state of a node. Not to proven, since a goal only closes through its proof, and not to claimed, which is up to
-    /// [`Worker::take`](crate::Worker::take). A fact that is withdrawn or turned down needs a reason, and opens the goals again
-    /// that it supports. A worker loses their item.
-    pub fn set(&self, id: NodeId, state: State, why: &str) -> Result<(), Error> {
-        let why = clean(why);
+    /// Changes the state of a node. Not of a goal, which is up to its proof and the user ([`Task::drop_goal`]), and not to claimed,
+    /// which is up to [`Worker::take`](crate::Worker::take). A fact that is withdrawn or turned down needs a reason, and opens the
+    /// goals again that it supports. A worker loses their item.
+    pub fn set(&self, id: NodeId, state: State, why: impl Into<Words>) -> Result<(), Error> {
+        let why = Said::new(why.into())?;
         match state {
-            State::Proven => return wrong("A goal only closes through its proof."),
             State::Claimed => return wrong("Only a worker claims an item."),
-            State::Withdrawn | State::TurnedDown => has_text("the reason", &why)?,
+            State::Withdrawn | State::TurnedDown => has_text("the reason", &why.text)?,
             _ => {}
         }
         self.db().work(|w| {
             lock_graph(w, self.id())?;
-            let found = w.rows("SELECT state, why FROM goal_nodes WHERE task = $1 AND id = $2", &[&self.id().0, &id.0])?;
+            let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6
+                       FROM goal_nodes WHERE task = $1 AND id = $2";
+            let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
             let Some(old) = found.first() else { return no_node(self.id(), id) };
-            if (old.get::<_, &str>(0), old.get::<_, &str>(1)) == (state.name(), &why) {
+            if old.get::<_, &str>(0) == Kind::Goal.name() {
+                return wrong("A goal only closes through its proof, and only the user drops it.");
+            }
+            if old.get(1) {
                 return Ok(());
             }
             change(w, self, id, state, &why)?;
@@ -299,9 +354,35 @@ impl Task {
                            WHERE l.task = $1 AND l.what IN ('supports', 'part_of'))
                        SELECT n.id FROM goal_nodes n JOIN led ON n.id = led.id WHERE n.state = 'proven' ORDER BY n.id";
             for r in w.rows(sql, &[&self.id().0, &id.0])? {
-                change(w, self, NodeId(r.get(0)), State::Open, &format!("What it rested on is gone ({id}): {why}"))?;
+                let text = format!("What it rested on is gone ({id}): {}", why.text);
+                let gone = Said { text, from_others: why.from_others, folders: why.folders.clone() };
+                change(w, self, NodeId(r.get(0)), State::Open, &gone)?;
             }
             Ok(())
+        })
+    }
+
+    /// The user doesn't want this goal any more. Programs call it for them, and no tool of a model may lead here.
+    pub fn drop_goal(&self, id: NodeId, why: &str) -> Result<(), Error> {
+        let why = Said::plain(&clean(why));
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            let sql = "SELECT state FROM goal_nodes WHERE task = $1 AND id = $2 AND kind = 'goal'";
+            match w.rows(sql, &[&self.id().0, &id.0])?.first() {
+                None => wrong(format!("There is no goal with the number {id} in task {}.", self.id())),
+                Some(r) if r.get::<_, &str>(0) == State::Dropped.name() => Ok(()),
+                _ => change(w, self, id, State::Dropped, &why),
+            }
+        })
+    }
+
+    /// Keeps what the planner wants to do next, in place of what was there. Nobody is woken, since the planner knows it.
+    pub fn set_todo(&self, todo: &Words) -> Result<(), Error> {
+        let todo = Said::new(todo.clone())?;
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            let sql = "UPDATE goal_tasks SET todo = $2, todo_from_others = $3, todo_folders = $4 WHERE id = $1";
+            w.run(sql, &[&self.id().0, &todo.text, &todo.from_others, &todo.folders]).map(|_| ())
         })
     }
 
@@ -316,32 +397,14 @@ impl Task {
         })
     }
 
-    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version.
+    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version. Whoever writes a node of their own
+    /// names its things there ([`NewNode::things`]), since the names of these count as coming from where the node does.
     pub fn about(&self, node: NodeId, things: &[Pointer]) -> Result<(), Error> {
-        for t in things {
-            let is_line = |s: &str, most: usize| !s.is_empty() && s.len() <= most && !s.chars().any(char::is_control);
-            if !is_line(&t.what, 30) || !is_line(&t.name, 2000) {
-                return wrong("A name in the map needs 1 to 2,000 bytes in one line, and its kind up to 30.");
-            }
-            let is_sum = |s: &String| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-            if !t.sum.as_ref().is_none_or(is_sum) {
-                return wrong("The map only takes SHA-256 checksums, in small hexadecimal letters.");
-            }
-        }
+        check_things(things)?;
         self.db().work(|w| {
             lock_graph(w, self.id())?;
             has_node(w, self.id(), node)?;
-            let mut changed = 0;
-            for t in things {
-                let add = "INSERT INTO goal_things(task, what, name) VALUES($1, $2, $3) ON CONFLICT DO NOTHING";
-                w.run(add, &[&self.id().0, &t.what, &t.name])?;
-                let sql = "INSERT INTO goal_about AS a (task, node, thing, hash)
-                           SELECT task, $2, id, $5 FROM goal_things WHERE task = $1 AND what = $3 AND name = $4
-                           ON CONFLICT (task, node, thing) DO UPDATE SET hash = excluded.hash
-                           WHERE excluded.hash IS NOT NULL AND a.hash IS DISTINCT FROM excluded.hash";
-                changed += w.run(sql, &[&self.id().0, &node.0, &t.what, &t.name, &t.sum])?;
-            }
-            if changed > 0 { note(w, self.id(), &self.who, "map", Some(node), "") } else { Ok(()) }
+            if map(w, self.id(), node, things)? { note(w, self.id(), &self.who, "map", Some(node), "") } else { Ok(()) }
         })
     }
 
@@ -382,7 +445,7 @@ impl Task {
     }
 
     /// Ends the task, and its graph stays as it is from then on. Items that workers have are open again, for when it goes on.
-    /// It is done only with no goal left open.
+    /// It is done only with a goal proven and none left open.
     pub fn end(&self, end: &End) -> Result<(), Error> {
         self.db().work(|w| self.end_in(w, end))
     }
@@ -401,9 +464,13 @@ impl Task {
         }
         lock_graph(w, self.id())?;
         if state == TaskState::Done {
-            let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'goal' AND state = 'open' ORDER BY id LIMIT 1";
-            if let Some(r) = w.rows(sql, &[&self.id().0])?.first() {
-                return wrong(format!("The goal {} is still open.", r.get::<_, i64>(0)));
+            let sql = "SELECT id, state FROM goal_nodes WHERE task = $1 AND kind = 'goal' AND state <> 'dropped' ORDER BY state, id LIMIT 1";
+            match w.rows(sql, &[&self.id().0])?.first() {
+                None => return wrong("All goals were dropped, so nothing was reached. The task can be stopped."),
+                Some(r) if r.get::<_, &str>(1) != State::Proven.name() => {
+                    return wrong(format!("The goal {} is still open.", r.get::<_, i64>(0)));
+                }
+                _ => {}
             }
         }
         claims::give_back_all(w, self.id())?;
@@ -433,10 +500,42 @@ fn has_node(w: &mut Work, task: TaskId, id: NodeId) -> Result<(), Error> {
     if found.is_empty() { no_node(task, id) } else { Ok(()) }
 }
 
-pub(crate) fn change(w: &mut Work, task: &Task, id: NodeId, state: State, why: &str) -> Result<(), Error> {
-    let sql = "UPDATE goal_nodes SET state = $3, why = $4, changed = clock_timestamp() WHERE task = $1 AND id = $2";
-    w.run(sql, &[&task.id().0, &id.0, &state.name(), &why])?;
-    note(w, task.id(), &task.who, state.name(), Some(id), why)
+pub(crate) fn change(w: &mut Work, task: &Task, id: NodeId, state: State, why: &Said) -> Result<(), Error> {
+    // Its events keep earlier reasons, so where these came from is never forgotten.
+    let sql = "UPDATE goal_nodes SET state = $3, why = $4, changed = clock_timestamp(), from_others = from_others OR $5,
+                   folders = folders || ARRAY(SELECT new FROM unnest($6::text[]) new WHERE new <> ALL(folders))
+               WHERE task = $1 AND id = $2";
+    w.run(sql, &[&task.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
+    note(w, task.id(), &task.who, state.name(), Some(id), &why.text)
+}
+
+fn check_things(things: &[Pointer]) -> Result<(), Error> {
+    for t in things {
+        let is_line = |s: &str, most: usize| !s.is_empty() && s.len() <= most && !s.chars().any(char::is_control);
+        if !is_line(&t.what, 30) || !is_line(&t.name, 2000) {
+            return wrong("A name in the map needs 1 to 2,000 bytes in one line, and its kind up to 30.");
+        }
+        let is_sum = |s: &String| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !t.sum.as_ref().is_none_or(is_sum) {
+            return wrong("The map only takes SHA-256 checksums, in small hexadecimal letters.");
+        }
+    }
+    Ok(())
+}
+
+/// False if the map said all of it already.
+fn map(w: &mut Work, task: TaskId, node: NodeId, things: &[Pointer]) -> Result<bool, Error> {
+    let mut is_new = false;
+    for t in things {
+        let add = "INSERT INTO goal_things(task, what, name) VALUES($1, $2, $3) ON CONFLICT DO NOTHING";
+        w.run(add, &[&task.0, &t.what, &t.name])?;
+        let sql = "INSERT INTO goal_about AS a (task, node, thing, hash)
+                   SELECT task, $2, id, $5 FROM goal_things WHERE task = $1 AND what = $3 AND name = $4
+                   ON CONFLICT (task, node, thing) DO UPDATE SET hash = excluded.hash
+                   WHERE excluded.hash IS NOT NULL AND a.hash IS DISTINCT FROM excluded.hash";
+        is_new |= w.run(sql, &[&task.0, &node.0, &t.what, &t.name, &t.sum])? > 0;
+    }
+    Ok(is_new)
 }
 
 /// False if they were linked already.
@@ -467,33 +566,50 @@ impl Ready<'_> {
     pub(crate) fn new(new: &NewNode) -> Result<Ready<'_>, Error> {
         check_mark(&new.by)?;
         has_text("this", &new.text)?;
+        check_things(&new.things)?;
         let state = match new.kind {
             Kind::Goal => return wrong("Only the user sets a goal, with a new task."),
             Kind::Item | Kind::Hint => State::Open,
             Kind::Fact => State::Reported,
             Kind::Digest => State::Kept,
         };
-        let folders = new.folders.iter().map(|f| folder(f)).collect::<Result<_, _>>()?;
-        Ok(Ready { new, text: clean(&new.text), session: new.session.as_deref().map(clean), folders, state })
+        let (folders, session) = (folders(&new.folders)?, new.session.as_deref().map(clean));
+        Ok(Ready { new, text: clean(&new.text), session, folders, state })
     }
 
     pub(crate) fn save(&self, w: &mut Work, task: &Task) -> Result<NodeId, Error> {
         let (new, id) = (self.new, task.id());
-        let sql = "SELECT id, kind = $3 AND text = $4 FROM goal_nodes WHERE task = $1 AND by = $2";
-        if let Some(r) = w.rows(sql, &[&id.0, &new.by, &new.kind.name(), &self.text])?.first() {
+        // The reason for a later state may have come from more folders.
+        let sql = "SELECT id, kind = $3 AND text = $4 AND (from_others OR NOT $5) AND folders @> $6 FROM goal_nodes
+                   WHERE task = $1 AND by = $2";
+        let found = w.rows(sql, &[&id.0, &new.by, &new.kind.name(), &self.text, &new.from_others, &self.folders])?;
+        if let Some(r) = found.first() {
             // Somebody may have meant another one, which must not be lost.
-            let is_same = r.get(1);
-            return if is_same { Ok(NodeId(r.get(0))) } else { wrong(format!("Something else has the mark {}.", new.by)) };
+            if !r.get::<_, bool>(1) {
+                return wrong(format!("Something else has the mark {}.", new.by));
+            }
+            let node = NodeId(r.get(0));
+            if self.connect(w, id, node)? {
+                note(w, id, &task.who, "linked", Some(node), "")?;
+            }
+            return Ok(node);
         }
         let sql = "INSERT INTO goal_nodes(task, by, kind, state, text, from_others, folders, session)
                    VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id";
         let (kind, state) = (new.kind.name(), self.state.name());
         let added = w.rows(sql, &[&id.0, &new.by, &kind, &state, &self.text, &new.from_others, &self.folders, &self.session])?;
         let node = NodeId(added[0].get(0));
-        for (what, to) in &new.links {
-            connect(w, id, node, *what, *to)?;
-        }
+        self.connect(w, id, node)?;
         note(w, id, &task.who, "added", Some(node), kind)?;
         Ok(node)
+    }
+
+    /// False if all of its links and things were there already.
+    fn connect(&self, w: &mut Work, task: TaskId, node: NodeId) -> Result<bool, Error> {
+        let mut is_new = map(w, task, node, &self.new.things)?;
+        for (what, to) in &self.new.links {
+            is_new |= connect(w, task, node, *what, *to)?;
+        }
+        Ok(is_new)
     }
 }

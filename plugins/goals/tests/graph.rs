@@ -269,6 +269,145 @@ fn a_step_that_is_done_again_after_the_line_broke_is_done_once() {
         }
     });
     assert_eq!(count(&place, "SELECT count(*) FROM goal_nodes WHERE state = 'counts'"), 400);
-    assert_eq!(count(&place, "SELECT count(*) FROM goal_events WHERE what = 'added'"), 400);
+    assert_eq!(count(&place, "SELECT count(*) FROM goal_events WHERE what = 'added' AND node IS NOT NULL"), 400);
     assert_eq!(count(&place, "SELECT count(*) FROM goal_events WHERE what = 'counts'"), 400);
+}
+
+#[test]
+fn a_task_that_is_said_again_with_another_proof_or_budget_is_not_taken_for_the_same() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let first = NewTask { frozen: vec!["tests".into()], ..new("a") };
+    let id = goals.add(&first).unwrap();
+    let proof = |command: &str| Proof::Check { tool: "Bash".into(), command: command.into(), time: LONG };
+    let text = || first.goals[0].0.clone();
+    for other in [
+        NewTask { goals: vec![(text(), proof("true"))], ..first.clone() },
+        NewTask { goals: vec![(text(), Proof::Look)], ..first.clone() },
+        NewTask { budget: Budget { tokens: 5, ..first.budget }, ..first.clone() },
+        NewTask { frozen: vec![], ..first.clone() },
+    ] {
+        assert!(goals.add(&other).is_err(), "{other:?}");
+    }
+    assert_eq!(goals.add(&first).unwrap(), id);
+    let kept = &goals.tasks().unwrap()[0];
+    assert_eq!((kept.budget, &kept.frozen), (first.budget, &first.frozen));
+}
+
+#[test]
+fn a_task_is_only_done_with_a_proven_goal_and_only_the_user_drops_one() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let two = NewTask { goals: vec![("One".into(), Proof::Look), ("Two".into(), Proof::Look)], ..new("a") };
+    let task = goals.task(goals.add(&two).unwrap(), "planner").unwrap().unwrap();
+    let ids: Vec<NodeId> = task.view().graph().unwrap().nodes.iter().map(|n| n.id).collect();
+    // What a planner has at hand to change items leaves goals alone, or it could end the task by dropping them.
+    for state in State::ALL {
+        assert!(task.set(ids[0], *state, "I say so").is_err(), "{state}");
+    }
+    assert!(task.view().graph().unwrap().nodes.iter().all(|n| n.state == State::Open));
+    let item = task.add(&node("i", Kind::Item, "i")).unwrap();
+    assert!(task.drop_goal(item, "").is_err());
+    task.drop_goal(ids[0], "not needed").unwrap();
+    task.drop_goal(ids[0], "not needed").unwrap();
+    assert!(task.end(&End::Done).is_err());
+    // With all of them dropped, nothing was reached.
+    task.drop_goal(ids[1], "").unwrap();
+    assert!(task.end(&End::Done).is_err());
+    try_sql(&place, &format!("UPDATE goal_nodes SET state = 'proven' WHERE id = {}", ids[1])).unwrap();
+    task.end(&End::Done).unwrap();
+}
+
+#[test]
+fn a_node_that_is_said_again_loses_nothing_that_is_new_in_it() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let task = goals.task(goals.add(&new("a")).unwrap(), "w").unwrap().unwrap();
+    let item = task.add(&node("i", Kind::Item, "i")).unwrap();
+    let seen = pointer("file", "/p/a.rs", Some(&"a".repeat(64)));
+    let first = NewNode { things: vec![seen], ..node("f", Kind::Fact, "f") };
+    let fact = task.add(&first).unwrap();
+    assert_eq!(task.view().graph().unwrap().things[0].by, [(fact, Some("a".repeat(64)))]);
+    let more = NewNode { links: vec![(What::Supports, item)], things: vec![pointer("page", "https://example.com", None)], ..first.clone() };
+    assert_eq!(task.add(&more).unwrap(), fact);
+    assert_eq!(task.add(&more).unwrap(), fact);
+    let graph = task.view().graph().unwrap();
+    assert_eq!((graph.nodes.len(), graph.links.len(), graph.things.len()), (3, 1, 2));
+    // From elsewhere it is something else: whoever must not see this folder would get it.
+    assert!(task.add(&NewNode { folders: vec!["/secret".into()], ..first.clone() }).is_err());
+    assert!(task.add(&NewNode { from_others: true, ..first }).is_err());
+    // A thing that is refused takes the node with it.
+    assert!(task.add(&NewNode { things: vec![pointer("file", "a\nb", None)], ..node("g", Kind::Fact, "g") }).is_err());
+    assert_eq!(task.view().graph().unwrap().nodes.len(), 3);
+}
+
+#[test]
+fn the_reason_for_a_state_brings_the_folders_that_it_comes_from() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    goals.add(&new("a")).unwrap();
+    let run = goals.start_next(1).unwrap().unwrap();
+    let task = run.task();
+    let item = task.add(&NewNode { folders: vec!["/p".into()], ..node("i", Kind::Item, "i") }).unwrap();
+    let claim = task.worker("w").unwrap().take(LONG).unwrap().unwrap();
+    let read = Words { from_others: true, folders: vec!["/p".into(), "/secret".into()], ..Words::from("The key is walnut") };
+    claim.end(Left::Blocked, read).unwrap();
+    let now = task.view().node(item).unwrap().unwrap();
+    assert_eq!((now.why.as_str(), now.from_others), ("The key is walnut", true));
+    assert_eq!(now.folders, [PathBuf::from("/p"), "/secret".into()]);
+    // The change says it too, so the node keeps it even when its reason is another one.
+    task.set(item, State::Open, "again").unwrap();
+    assert_eq!(task.view().node(item).unwrap().unwrap().folders.len(), 2);
+    // A fact that is withdrawn takes its reason to the goal that it opens.
+    let goal = task.view().graph().unwrap().nodes[0].id;
+    let fact = task.add(&NewNode { links: vec![(What::Supports, goal)], ..node("f", Kind::Fact, "f") }).unwrap();
+    try_sql(&place, "UPDATE goal_nodes SET state = 'proven' WHERE kind = 'goal'").unwrap();
+    task.set(fact, State::Withdrawn, Words { folders: vec!["/other".into()], ..Words::from("walnut") }).unwrap();
+    let goal = task.view().node(goal).unwrap().unwrap();
+    assert!(goal.why.contains("walnut") && goal.folders == [PathBuf::from("/other")], "{goal:?}");
+}
+
+#[test]
+fn the_to_do_list_is_kept_with_the_task() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let task = goals.task(id, "planner").unwrap().unwrap();
+    assert_eq!(task.view().info().unwrap().todo, Words::default());
+    let list = Words { folders: vec!["/secret".into()], ..Words::from("1. a.rs\n2. ö\0") };
+    task.set_todo(&list).unwrap();
+    let kept = Words { text: "1. a.rs\n2. ö\u{fffd}".into(), ..list };
+    let again = open(&place).task(id, "planner").unwrap().unwrap();
+    assert_eq!(again.view().info().unwrap().todo, kept);
+    task.stop().unwrap();
+    assert!(task.set_todo(&"2.".into()).is_err());
+    assert_eq!(task.view().info().unwrap().todo, kept);
+}
+
+#[test]
+fn a_change_while_the_line_was_away_is_still_read() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    let task = goals.task(id, "w").unwrap().unwrap();
+    let mut ear = Database::open(place.clone()).unwrap().listen(CHANNEL).unwrap();
+    task.seen(task.news().unwrap().last().unwrap().id).unwrap();
+    cut(&place);
+    // 20 changes, of which the ear hears none.
+    (0..20).for_each(|n| _ = task.add(&node(&n.to_string(), Kind::Item, "x")).unwrap());
+    assert_eq!(ear.wait(LONG).unwrap(), Woken::Missed);
+    assert_eq!(task.news().unwrap().len(), 20);
+}
+
+#[test]
+fn the_goals_lie_in_the_database_of_the_conversations() {
+    // As a program of the harness has it: the conversations on one line, and what is shared on another.
+    let (dir, place) = place();
+    let store = misan_harness::store::Store::in_database(&dir.path().join("sessions"), place.clone()).unwrap();
+    let goals = open(&place);
+    let id = goals.add(&new("a")).unwrap();
+    // Opened by a program that knows nothing of goals, they stay.
+    drop(store);
+    let _store = misan_harness::store::Store::in_database(&dir.path().join("sessions"), place.clone()).unwrap();
+    assert_eq!(open(&place).tasks().unwrap()[0].id, id);
 }

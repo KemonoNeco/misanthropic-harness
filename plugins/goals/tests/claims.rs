@@ -2,7 +2,7 @@
 
 mod common;
 use common::*;
-use misan_database::testing::{beside, Own};
+use misan_database::testing::Own;
 use misan_database::Place;
 use misan_plugin_goals::*;
 use std::collections::HashMap;
@@ -11,6 +11,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const SHORT: Duration = Duration::from_millis(300);
+/// Longer than any server is away here. Else an item would rightly go to another worker.
+const LASTING: Duration = Duration::from_secs(600);
 
 /// A task that runs, with this many items.
 fn running(goals: &Goals, items: usize) -> (Running, Vec<NodeId>) {
@@ -31,7 +33,7 @@ fn insist<T>(mut what: impl FnMut() -> Result<T, Error>) -> T {
     loop {
         match what() {
             Ok(v) => return v,
-            Err(Error::Away(_)) if start.elapsed() < LONG => std::thread::sleep(Duration::from_millis(5)),
+            Err(Error::Away(_)) if start.elapsed() < LASTING => std::thread::sleep(Duration::from_millis(5)),
             Err(e) => panic!("{e:?}"),
         }
     }
@@ -41,27 +43,28 @@ fn insist<T>(mut what: impl FnMut() -> Result<T, Error>) -> T {
 fn all_at_once(place: &Place, items: usize, beside: impl Fn() + Sync) {
     let goals = open(place);
     let (run, made) = running(&goals, items);
-    let (id, left, done) = (run.task().id(), AtomicUsize::new(8), Mutex::new(Vec::new()));
-    std::thread::scope(|s| {
-        for n in 0..8 {
-            let (left, done) = (&left, &done);
-            s.spawn(move || {
-                let task = insist(|| Ok(open(place).task(id, "worker")?.unwrap()));
-                let worker = task.worker(&format!("w{n}")).unwrap();
-                while let Some(claim) = insist(|| worker.take(LONG)) {
-                    insist(|| claim.end(Left::Done, ""));
-                    done.lock().unwrap().push(claim.item());
-                }
-                left.fetch_sub(1, Ordering::SeqCst);
-            });
+    let done = Mutex::new(Vec::new());
+    // Before anything breaks: a program that is started while the one that runs the task has no line pauses the task.
+    let task = |_| open(place).task(run.task().id(), "worker").unwrap().unwrap();
+    let workers: Vec<Worker> = (0..8).map(|n| task(n).worker(&format!("w{n}")).unwrap()).collect();
+    let work = |worker: &Worker| {
+        while let Some(claim) = insist(|| worker.take(LASTING)) {
+            insist(|| claim.end(Left::Done, ""));
+            done.lock().unwrap().push(claim.item());
         }
-        while left.load(Ordering::SeqCst) > 0 {
+    };
+    std::thread::scope(|s| {
+        let all: Vec<_> = workers.iter().map(|w| s.spawn(|| work(w))).collect();
+        while !all.iter().all(|t| t.is_finished()) {
             beside();
         }
     });
     let mut done = done.into_inner().unwrap();
     done.sort_unstable();
-    assert_eq!(done, made, "each once");
+    // Only the wrong ones, since a thousand numbers say nothing to anyone.
+    let times = |i: &NodeId| done.iter().filter(|d| *d == i).count();
+    let wrong: Vec<_> = made.iter().map(|i| (*i, times(i))).filter(|(_, n)| *n != 1).collect();
+    assert!(wrong.is_empty() && done.len() == made.len(), "not done once each: {wrong:?}");
     // Nor did the database see one twice or a claim that ran out.
     let sum = |sql: &str| count(place, sql);
     assert_eq!(sum("SELECT count(*) FROM goal_events WHERE what = 'done'"), items as i64);
@@ -254,8 +257,7 @@ fn a_claim_that_was_changed_beside_us_does_no_harm() {
     let goals = open(&place);
     let (run, items) = running(&goals, 1);
     let claim = run.task().worker("a").unwrap().take(LONG).unwrap().unwrap();
-    // Not even by SQL can one worker have two items, or an item two claims.
-    beside(&place, "SELECT 1");
+    // Not even by SQL can an item have two claims.
     let sql = format!("INSERT INTO goal_claims(task, item, id) VALUES({}, {}, 'x')", run.task().id(), items[0]);
     assert!(try_sql(&place, &sql).is_err());
     claim.end(Left::Done, "").unwrap();

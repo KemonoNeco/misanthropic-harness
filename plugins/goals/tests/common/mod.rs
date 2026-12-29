@@ -26,6 +26,7 @@ pub fn new(title: &str) -> NewTask {
         title: title.into(),
         goals: vec![("All tests pass".into(), Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG })],
         budget: Budget { rounds: 30, tokens: 2_000_000, time: Duration::from_secs(7200) },
+        frozen: vec![],
         reads: vec![],
     }
 }

@@ -13,14 +13,27 @@
 //!
 //! All of it waits for the database, so async code calls it on a thread of its own.
 
+mod calls;
 mod claims;
+mod engine;
+mod forbids;
+mod frozen;
 mod graph;
+mod measure;
+mod meter;
+mod mode;
+mod overview;
+mod planner;
+mod proof;
 mod queue;
+mod report;
 mod tables;
+mod tools;
 mod types;
+mod worker;
 
 pub use claims::{Claim, Worker};
-pub use graph::{Task, View, CHANNEL};
+pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use queue::Running;
 pub use types::*;
@@ -63,7 +76,7 @@ impl Goals {
     }
 
     /// One to read only.
-    pub fn earlier(&self, id: TaskId) -> Result<Option<View>, Error> {
+    pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_there = !self.db.look(|w| graph::infos(w, Some(id)))?.is_empty();
         Ok(is_there.then(|| View::new(&self.db, id)))
     }

@@ -1,6 +1,6 @@
 //! Gives each work item to one worker, for a time that they renew. All times are those of the database.
 
-use crate::graph::{change, Ready};
+use crate::graph::{change, Ready, Said};
 use crate::types::*;
 use crate::{clean, lock, lock_graph, mark, note, Task};
 use misan_database::{Error, Work};
@@ -51,8 +51,8 @@ fn free_run_out(w: &mut Work, task: &Task) -> Result<(), Error> {
         let (item, tries) = (NodeId(r.get(0)), r.get::<_, i64>(1));
         note(w, task.id(), task.who(), "ran out", Some(item), "")?;
         let (state, why) = match tries {
-            TRIES.. => (State::Blocked, format!("{tries} workers began this, and none of them was heard of again.")),
-            _ => (State::Open, String::new()),
+            TRIES.. => (State::Blocked, Said::plain(&format!("{tries} workers began this, and none of them was heard of again."))),
+            _ => (State::Open, Said::plain("")),
         };
         change(w, task, item, state, &why)?;
     }
@@ -73,7 +73,7 @@ pub(crate) fn give_back_all(w: &mut Work, task: TaskId) -> Result<(), Error> {
 }
 
 impl Worker {
-    /// Takes the open item that has waited longest, for this time, if there is one and the task runs. A worker that has one
+    /// Takes the open item that was added first, for this time, if there is one and the task runs. A worker that has one
     /// already gets that one again, so asking twice takes no second one.
     pub fn take(&self, time: Duration) -> Result<Option<Claim>, Error> {
         let (new, task) = (mark()?, &self.task);
@@ -155,9 +155,9 @@ impl Claim {
         })
     }
 
-    /// The worker is done with the item, in one way or another.
-    pub fn end(&self, how: Left, why: &str) -> Result<(), Error> {
-        let why = clean(why);
+    /// The worker is done with the item, in one way or another. The reason mostly is a text of the worker, so say what they had read.
+    pub fn end(&self, how: Left, why: impl Into<Words>) -> Result<(), Error> {
+        let why = Said::new(why.into())?;
         let state = match how {
             Left::Done => State::Done,
             Left::Reported => State::Reported,
