@@ -232,6 +232,7 @@ impl Server {
         let mut tries = 0;
         let (mut started, mut failed) = (false, None::<ExitStatus>);
         loop {
+            let mut give_up = false;
             let fault = match self.answers() {
                 Ok(()) => return Ok(()),
                 // It is still starting, or about to stop.
@@ -239,9 +240,14 @@ impl Server {
                     std::thread::sleep(Duration::from_millis(50));
                     continue;
                 }
+                Err(Fault::Refused(why)) => {
+                    // Another start can't change that.
+                    give_up = true;
+                    why
+                }
                 Err(Fault::Busy(why) | Fault::Other(why)) => why,
             };
-            if tries >= TRIES || tries > 0 && start.elapsed() > START {
+            if give_up || tries >= TRIES || tries > 0 && start.elapsed() > START {
                 let last = std::fs::read(&log).unwrap_or_default();
                 let last = String::from_utf8_lossy(&last);
                 let last: Vec<_> = last.lines().rev().take(5).collect();
@@ -311,7 +317,7 @@ impl Server {
         }
         // If it was killed, its number can be that of another program by now, which would be ended instead. One that is there but
         // refuses our password has nobody else to end it.
-        if matches!(self.answers(), Err(Fault::Other(_))) && !self.process().is_some_and(|(a, _)| self.is_ours(&a)) {
+        if matches!(self.answers(), Err(Fault::Refused(_) | Fault::Other(_))) && !self.process().is_some_and(|(a, _)| self.is_ours(&a)) {
             return Ok(());
         }
         self.stop()

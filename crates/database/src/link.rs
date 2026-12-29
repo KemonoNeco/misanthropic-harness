@@ -24,6 +24,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 pub(crate) enum Fault {
     /// The server is there, but starts or stops just now.
     Busy(String),
+    /// It is there, and the password doesn't fit.
+    Refused(String),
     Other(String),
 }
 
@@ -86,7 +88,11 @@ pub(crate) fn connect(config: &Config, is_ours: bool, wakes: Option<Sender<Notif
 }
 
 fn fault(e: tokio_postgres::Error) -> Fault {
-    if e.code() == Some(&SqlState::CANNOT_CONNECT_NOW) { Fault::Busy(text(&e)) } else { Fault::Other(text(&e)) }
+    match e.code() {
+        Some(&SqlState::CANNOT_CONNECT_NOW) => Fault::Busy(text(&e)),
+        Some(&SqlState::INVALID_PASSWORD) => Fault::Refused(text(&e)),
+        _ => Fault::Other(text(&e)),
+    }
 }
 
 /// Makes the line, hands over the client, and keeps the line going.

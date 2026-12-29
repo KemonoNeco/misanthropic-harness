@@ -148,7 +148,7 @@ impl Place {
             match link::connect(&self.config(name, limits), self.server.is_some(), wakes.clone()) {
                 Ok(c) => return Ok(c),
                 Err(Fault::Busy(_)) if start.elapsed() < RETURN => std::thread::sleep(Duration::from_millis(50)),
-                Err(Fault::Busy(why) | Fault::Other(why)) => match &self.server {
+                Err(Fault::Busy(why) | Fault::Refused(why) | Fault::Other(why)) => match &self.server {
                     Some(s) if !revived => {
                         s.revive().map_err(|e| Error::Away(e.to_string()))?;
                         revived = true;

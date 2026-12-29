@@ -56,6 +56,8 @@ fn a_start_that_fails_since_the_password_does_not_fit_leaves_no_server_behind() 
         std::fs::write(&file, wrong).unwrap();
         let (is, e) = failure(own, &testing::folder());
         own = is;
+        // On Windows, each further start would wait half a minute for the server that runs.
+        assert!(!e.contains("already exists"), "it was started again: {e}");
         let left = own.pid();
         if left.is_some() {
             own.kill();
