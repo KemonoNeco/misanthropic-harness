@@ -119,10 +119,12 @@ pub struct Ending<'a> {
     pub rounds_left: u32,
     /// Makes calls of the tools that the agent has, as the agent would: each goes through its guard with the same rules, questions and
     /// refusals, and stands in the record. That a plugin asks for it is no yes. The model is not told of these calls. They end when
-    /// the hook does, also when it takes longer than its [`Hooks::time_limit`], which holds for the time of a question too. Their
-    /// [`Hooks::before_run`] comes while this hook still waits, so it must hold no lock then that both need. Their
-    /// [`Hooks::after_call`] comes once this hook is done. An agent always offers this; only a hook that is called in another way,
-    /// as in a test, may get `None`.
+    /// the hook does, also when it takes longer than its [`Hooks::time_limit`], which holds for the time of a question too. The
+    /// [time of the turn](crate::agent::Options::max_time) goes on as well: when it is over, this hook and its calls are broken off,
+    /// the answer stands unless a hook sent it back before, and only the record tells. Then or after a stop, a look at the calls that
+    /// were done may be missing too. Their [`Hooks::before_run`] comes while this hook still waits, so it must hold no lock then that
+    /// both need. Their [`Hooks::after_call`] comes once this hook is done. An agent always offers this; only a hook that is called in
+    /// another way, as in a test, may get `None`.
     pub caller: Option<Caller>,
 }
 

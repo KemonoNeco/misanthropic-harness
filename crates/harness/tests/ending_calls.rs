@@ -476,3 +476,107 @@ async fn no_calls_are_made_at_the_end_of_a_wrap_up() {
     assert_eq!(s.go().await, Ended::StepLimit);
     assert!(s.gave().is_empty() && !s.there("made"));
 }
+
+/// The answer is there by then, so the model needs no other reply for it.
+#[tokio::test]
+async fn an_answer_stays_one_when_the_time_ends_in_a_call_at_the_end() {
+    let mut s = start(makes(&[bash(&format!("{SLEEPS} 85.25"))]), vec![says("done"), says("wrapped")], |c, dir| {
+        c.settings = c.settings.clone().allow("Bash").unwrap();
+        c.record = Recorder::to(&dir.join("log")).unwrap();
+        (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_secs(1)), 1);
+    })
+    .await;
+    assert_eq!(s.go().await, Ended::Answer("done".into()));
+    assert!(s.there("begun") && is_gone("sleep 85.25").await);
+    assert_eq!(s.model.sent.lock().unwrap().len(), 1);
+    assert!(!format!("{:?}", s.agent.messages()).contains("time for this turn"), "{:?}", s.agent.messages());
+    let S { dir, agent, .. } = s;
+    drop(agent);
+    let file = std::fs::read_dir(dir.path().join("log")).unwrap().next().unwrap().unwrap().path();
+    let log = std::fs::read_to_string(file).unwrap();
+    assert!(log.contains("The call was interrupted") && log.contains("The plugin ends was broken off"), "{log}");
+}
+
+/// Once a hook found that something is missing, the answer is none, whatever another hook is still at.
+#[tokio::test]
+async fn work_that_a_hook_sent_back_is_wrapped_up_when_the_time_ends_in_the_next_hook() {
+    struct Back;
+    impl Hooks for Back {
+        fn turn_ending<'a>(&'a self, _: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
+            Box::pin(async { Some("The mast is missing.".into()) })
+        }
+    }
+    struct First;
+    impl Plugin for First {
+        fn name(&self) -> &str {
+            "first"
+        }
+        fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+            to.hooks(Back);
+            Ok(())
+        }
+    }
+    let mut s = start(makes(&[bash(&format!("{SLEEPS} 86.25"))]), vec![says("done"), says("wrapped")], |c, _| {
+        c.settings = c.settings.clone().allow("Bash").unwrap();
+        c.plugins.insert(0, Arc::new(First));
+        (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_secs(1)), 1);
+    })
+    .await;
+    assert_eq!(s.go().await, Ended::StepLimit);
+    assert!(is_gone("sleep 86.25").await);
+    // Also what the first one found is told, not only that the time is over.
+    let sent = format!("{:?}", s.model.sent.lock().unwrap()[1]);
+    assert!(sent.contains("The mast is missing.") && sent.contains("time for this turn is over"), "{sent}");
+}
+
+/// Its text is not lost if the time ends while others look at the calls that it made.
+#[tokio::test]
+async fn a_hook_that_sent_the_agent_back_is_heard_when_the_time_ends_right_after() {
+    struct Slow;
+    impl Hooks for Slow {
+        fn after_call<'a>(&'a self, _: &'a Called<'a>) -> BoxFuture<'a, Then> {
+            Box::pin(std::future::pending())
+        }
+    }
+    struct Second;
+    impl Plugin for Second {
+        fn name(&self) -> &str {
+            "second"
+        }
+        fn register(&self, to: &mut Registry) -> std::io::Result<()> {
+            to.hooks(Slow);
+            Ok(())
+        }
+    }
+    let ends = Ends { back: 1, ..makes(&[("Glob", json!({"pattern": "*"}))]) };
+    let mut s = start(ends, vec![says("done"), says("wrapped")], |c, _| {
+        c.plugins.push(Arc::new(Second));
+        (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_secs(1)), 1);
+    })
+    .await;
+    assert_eq!(s.go().await, Ended::StepLimit);
+    let sent = format!("{:?}", s.model.sent.lock().unwrap()[1]);
+    assert!(sent.contains("Not yet."), "{sent}");
+}
+
+/// The program let go of a turn while a hook looked at its answer. That answer is none for the next turn.
+#[tokio::test]
+async fn an_answer_of_a_turn_that_was_dropped_does_not_end_the_next_one() {
+    let sleeps = |n| bash(&format!("{SLEEPS} {n}"));
+    let mut s = start(makes(&[sleeps("87.25")]), vec![says("done"), calls(&[sleeps("88.25")])], |c, _| {
+        c.settings = c.settings.clone().allow("Bash").unwrap();
+        (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_secs(3)), 0);
+    })
+    .await;
+    let begun = s.dir.path().join("project/begun");
+    let mut hear = |_: &str| {};
+    tokio::select! {
+        e = s.agent.say("go", &mut hear) => panic!("{e:?}"),
+        () = async {
+            while !begun.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        } => {}
+    }
+    assert_eq!(s.go().await, Ended::StepLimit);
+}

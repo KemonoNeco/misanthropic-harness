@@ -432,6 +432,8 @@ pub struct Agent {
     over: Vec<Over>,
     /// The plugin that ends this turn, and why.
     ended_by: Option<(String, String)>,
+    /// The answer that hooks look at while the turn would end, unless one of them sent it back, and the plugin that is at it.
+    looked_at: Option<(String, Option<String>)>,
     /// How often each hook sent the agent back since the last message to it.
     rounds: HashMap<usize, u32>,
     /// What was tried again in this turn.
@@ -540,6 +542,7 @@ impl Agent {
             untold: vec![],
             over: vec![],
             ended_by: None,
+            looked_at: None,
             rounds: HashMap::new(),
             tries: Tries::default(),
             facts: Facts::default(),
@@ -1044,6 +1047,7 @@ impl Agent {
     async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
         self.ended_by = None;
+        self.looked_at = None;
         self.tries = Tries::default();
         self.last_words.clear();
         self.tell_halt();
@@ -1104,8 +1108,21 @@ impl Agent {
                 // Also for the reviewer, the helpers and the sub-agents that it waits for.
                 STEP_ENDS.scope(until, self.guard.shared().asker(self.awaited).asks(self.step(&mut hear))).await
             });
-            let mut done = match stopped.unless_stopped(within(until, step)).await {
+            let came = stopped.unless_stopped(within(until, step)).await;
+            let looked_at = self.looked_at.take();
+            let mut done = match came {
                 Some(Some(done)) => Some(done),
+                // The answer was there in time, so what still looked at it has failed, as if it took too long by itself.
+                Some(None) if let Some((answer, plugin)) = looked_at => {
+                    if let Some(plugin) = plugin {
+                        let text = format!("The plugin {plugin} was broken off at the end of a turn, since the time for the turn was over.");
+                        self.log(|| Entry::Notice { text });
+                    }
+                    self.take_ended();
+                    self.tell_remarks();
+                    self.ended_by = None;
+                    Some(Ok(Some(Ended::Answer(answer))))
+                }
                 Some(None) => {
                     // The reply that was under way is lost, and another one follows.
                     let is_half = some_text && !matches!(self.messages.last(), Some(Message::Assistant(_)));
@@ -1113,6 +1130,8 @@ impl Agent {
                         self.void("The time for the turn was over.".into());
                     }
                     self.close_open_calls();
+                    // What hooks found before the time was over.
+                    self.tell_remarks();
                     // What a plugin wanted to end is over anyway.
                     self.ended_by = None;
                     is_late = true;
@@ -1290,7 +1309,9 @@ impl Agent {
             }
             // At its limit, the turn ends whatever a hook has to say.
             if stop == Stop::Done && !self.wraps {
+                self.looked_at = Some((text.clone(), None));
                 let back = self.sent_back(&text).await;
+                self.looked_at = None;
                 // A look at a call that a hook made then can end the turn as well. Without more work, the answer has ended it already.
                 let ended = self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why));
                 if back {
@@ -1366,6 +1387,7 @@ impl Agent {
         for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
             let used = self.rounds.get(&i).copied().unwrap_or(0);
             let rounds_left = hook.most_rounds().saturating_sub(used);
+            self.looked_at = (!back).then(|| (answer.into(), Some(plugin.clone())));
             let (to, mut asks) = unbounded_channel::<Ask>();
             let turn = Ending { agent: &who, project: &project, answer, rounds_left, caller: Some(Caller(to)) };
             // Its calls run beside it. Whatever way it ends, those that are left end with it, and a caller that it kept is of no use.
@@ -1375,7 +1397,6 @@ impl Agent {
                 () = self.serve(&mut asks, FuturesUnordered::new(), true) => Err("its calls ended before it did".into()),
             };
             self.take_ended();
-            self.look_back().await;
             match came {
                 Ok(None) => {}
                 Ok(Some(text)) if rounds_left > 0 => {
@@ -1393,6 +1414,11 @@ impl Agent {
                     self.log(|| Entry::Notice { text });
                 }
             }
+            if back {
+                self.looked_at = None;
+            }
+            // After it is known what the hook said, or that would be lost if the time ends here.
+            self.look_back().await;
         }
         self.tell_remarks();
         back
