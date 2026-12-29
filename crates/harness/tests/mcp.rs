@@ -1,5 +1,7 @@
 //! MCP servers: a stand-in started as a process (examples/mcp_server.rs), and one over HTTP on this computer.
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use misan_harness::agent::*;
 use misan_harness::guard::{Answer, Why};
@@ -797,7 +799,7 @@ impl Again {
         let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&list), says("done")]), ..Fake::default() });
         let mut c = Config::new(model.clone(), allow_all(Settings::new(&root).unwrap()), user.clone());
         c.mcp = vec![server];
-        c.store = Some(misan_harness::store::Store::open(&self.dir.path().join("store")).unwrap());
+        c.store = Some(stores::open(&self.dir.path().join("store")));
         let mut agent = session::start(c).await.unwrap();
         agent.say("go", &mut |_| {}).await.unwrap();
         let sent = model.sent.lock().unwrap();

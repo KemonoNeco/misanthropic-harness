@@ -1,6 +1,8 @@
 //! Output that is too long, commands that take too long, keys, dangerous commands, loops, and hooks for the user's messages.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended};
@@ -11,7 +13,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told, XEffect};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -303,7 +305,7 @@ async fn a_no_to_a_call_that_held_a_key_outlives_a_restart() {
         let mut c = Config::new(model.clone(), settings, user.clone());
         c.skills.clear();
         c.options = no_retries();
-        c.store = Some(Store::open(&dir.path().join("store")).unwrap());
+        c.store = Some(stores::open(&dir.path().join("store")));
         c.resume = resume;
         (session::start(c).await.unwrap(), model)
     };
@@ -311,7 +313,7 @@ async fn a_no_to_a_call_that_held_a_key_outlives_a_restart() {
     let (mut a, _) = start(vec![calls(&[bash(&held)]), says("ok")], None, None).await;
     a.say("go", &mut |_| {}).await.unwrap();
     drop(a);
-    let id = Store::open(&dir.path().join("store")).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&dir.path().join("store")).list(&Which::default()).unwrap()[0].id.clone();
 
     user.asked.lock().unwrap().clear();
     let task = ("Agent", json!({"description": "d", "prompt": format!("Run `{held}`")}));

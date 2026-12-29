@@ -1,6 +1,8 @@
 //! Reaching an agent while it works, from the user and from other sessions.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, Event, Listener};
@@ -438,7 +440,7 @@ async fn an_end_of_the_turn_by_a_plugin_does_not_outlast_a_stop() {
 #[tokio::test]
 async fn a_no_that_reaches_an_idle_session_is_saved_there_at_once() {
     let folder = tempfile::tempdir().unwrap();
-    let store = || Some(misan_harness::store::Store::open(folder.path()).unwrap());
+    let store = || Some(stores::open(folder.path()));
     let mut b = set(vec![says("ok")], |c| c.store = store()).await;
     b.go().await.unwrap();
     let to = b.agent.address();

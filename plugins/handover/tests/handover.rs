@@ -313,7 +313,7 @@ async fn it_is_stopped_at_its_limit_and_only_one_works_at_a_time() {
 async fn a_session_that_goes_on_hears_that_a_task_was_cut_off() {
     let w = World::new(HOUR);
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path()).unwrap();
+    let store = misan_testkit::store(dir.path());
     let (mut agent, _) = Start { store: Some((store.clone(), None)), ..w.start() }.agent(vec![call(json!({"task": "hang"}))]).await;
     agent.say("Tell Claude to do this", &mut |_| {}).await.unwrap();
     drop(agent);
