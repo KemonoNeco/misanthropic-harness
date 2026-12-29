@@ -1,0 +1,64 @@
+crates/harness/src/effects.rs
+  s_89217808e4d87e::t_1eda45e1e2cdc6 115-127
+  s_89217808e4d87e::t_acfe7bbe15eef3 157,177-178,206-211,762-763,864-866
+programs/assistant/src/main.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 502-503,505,543-545
+  s_89217808e4d87e::t_247e9097795613 660-661,663-664
+crates/harness/tests/before/11.txt
+  s_89217808e4d87e::t_dcf305620b20d6 144
+plugins/upkeep/src/lib.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 251-267
+programs/assistant/src/lib.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 192,196,202-203
+crates/harness/tests/before/13.txt
+  s_89217808e4d87e::t_dcf305620b20d6 119,180,182,259,263,266
+crates/harness/tests/unchanged.rs
+  s_89217808e4d87e::t_9faa15f71b6c4b 3-4,219
+crates/harness/src/guard.rs
+  s_89217808e4d87e::t_1eda45e1e2cdc6 1208
+plugins/upkeep/tests/upkeep.rs
+  s_89217808e4d87e::t_247e9097795613 652-668
+crates/harness/tests/before/12.txt
+  s_89217808e4d87e::t_dcf305620b20d6 103,156,158,211,213,215,229,232,236,239
+crates/harness/src/settings.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 546-548,555-558,613,621-622
+plugins/engine/src/bench.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 245
+crates/harness/tests/before/6.txt
+  s_89217808e4d87e::t_dcf305620b20d6 78
+plugins/engine/src/cli.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 132,135-136,138-146,185-188
+  s_89217808e4d87e::t_1eda45e1e2cdc6 4
+crates/harness/tests/closed.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 116-117,128,153-155,211-228,230-240
+  s_89217808e4d87e::t_1eda45e1e2cdc6 229
+  s_89217808e4d87e::t_138977f187d82b 241
+plugins/engine/src/engine.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 41-48,66
+plugins/engine/tests/engine.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 4,23-27,100,213,532
+crates/harness/tests/before/record.txt
+  s_89217808e4d87e::t_dcf305620b20d6 2,5,9
+crates/harness/src/model/http.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 35-36,125,140-145,347
+crates/harness/src/model/mod.rs
+  s_89217808e4d87e::t_acfe7bbe15eef3 114
+crates/harness/tests/before/7.txt
+  s_89217808e4d87e::t_dcf305620b20d6 87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "00dacf7f663325983c254c95c7c2e184c71d3424",
+  "prompts": {},
+  "sessions": {
+    "s_89217808e4d87e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "bcd72d31-419d-4a49-aff7-e730e8a2c418",
+        "model": "claude-opus-5-6"
+      },
+      "human_author": "KemonoNeco <71939623+KemonoNeco@users.noreply.github.com>"
+    }
+  }
+}
