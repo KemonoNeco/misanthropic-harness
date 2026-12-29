@@ -28,6 +28,7 @@ misan-engine: the settings of the model server on this computer
   undo                 puts back server.json from before the last apply
   start                starts the server with your settings
   settings             lists all settings that it knows
+  help                 shows this
 
   --home FOLDER        where all this is kept. Default: ~/.misan/engine";
 
@@ -51,6 +52,11 @@ fn parsed(args: &[String]) -> Result<Args, String> {
     while let Some(arg) = all.next() {
         let mut value = || all.next().cloned().ok_or_else(|| format!("{arg} needs a value."));
         match arg.as_str() {
+            // Whatever else is there, someone who asks how it works wants nothing done.
+            "--help" | "-h" => {
+                a.words = vec!["help".into()];
+                return Ok(a);
+            }
             "--home" => a.home = Some(value()?.into()),
             "--also" => a.also.push(value()?.trim_start_matches('-').into()),
             "--thorough" => a.thorough = true,
@@ -95,7 +101,10 @@ fn setup(home: &Home, a: Args, servers: &[Box<dyn Server>], agrees: &mut Agrees)
     if !agrees(&format!("Use {} as the program that is started, with {}?", display(&own.program), display(&own.model))) {
         return Err("Nothing was changed.".into());
     }
-    Ok(format!("Your settings are in {}. See what could be set with: misan-engine plan", display(&home.setup(&own)?)))
+    let aside = home.setup(&own)?.map(|p| {
+        format!("What was applied to an earlier server.json does not count for this one. It is noted in {} now, and the old copies are still there.\n", display(&p))
+    });
+    Ok(format!("{}Your settings are in {}. See what could be set with: misan-engine plan", aside.unwrap_or_default(), display(&home.file(home::SETTINGS))))
 }
 
 /// Each setting that the servers are known to have, with what is known about it.
@@ -160,15 +169,14 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
     }
     let own = &b.settings.own;
     let target = Target { program: own.program.clone(), model: own.model.clone(), port: own.port };
-    let scratch = b.home.file("run");
     if words == ["plan"] {
         show(&b.plan().to_string());
         return Ok(());
     }
     if words == ["start"] {
-        return start(&b, &target, scratch, &mut show).await;
+        return start(&b, &target, &mut show).await;
     }
-    let mut lab = RealLab::new(b.server.as_ref(), target, b.facts.computer.clone(), scratch, stop);
+    let mut lab = RealLab::new(b.server.as_ref(), target, b.facts.computer.clone(), b.home.file("run"), stop);
     lab.busy = busy;
     match words[..] {
         ["bench"] => {
@@ -224,12 +232,17 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
 }
 
 /// Runs the server until it ends. It prints to this terminal, and hears its Ctrl+C.
-async fn start(b: &Bench, target: &Target, scratch: PathBuf, show: &mut (dyn FnMut(&str) + Send)) -> Result<(), String> {
+async fn start(b: &Bench, target: &Target, show: &mut (dyn FnMut(&str) + Send)) -> Result<(), String> {
+    // Where another command measures, this server would slow it down or take its port. Once it runs, `undo` works beside it.
+    let lock = b.home.lock()?;
+    // Not the folder of those that measure, who clean it up while this one may still need it.
+    let scratch = b.home.file("start");
     if let Some(all) = b.updated().await?.filter(|all| !all.is_empty()) {
         show(&format!("This changed since your settings were measured. See whether they are still as fast with: misan-engine recheck\n{}", all.join("\n")));
     }
     let mut wrap = command(b.server.as_ref(), target, &b.settings.own.options, &scratch)?;
     let mut child = wrap.command_mut().spawn().map_err(|e| format!("{} can't be started: {e}.", display(&target.program)))?;
+    drop(lock);
     let ended = child.wait().await.map_err(|e| format!("The server was lost track of: {e}."))?;
     let _ = std::fs::remove_dir_all(scratch);
     if ended.success() { Ok(()) } else { Err(format!("The server ended with {ended}.")) }

@@ -29,6 +29,8 @@ struct Machine {
     seen: Vec<String>,
     /// How much faster or slower it is, from the file.
     speed: f64,
+    /// The size of a conversation, if it is not the one that it was told.
+    context: Option<u64>,
     dies: bool,
 }
 
@@ -73,7 +75,7 @@ fn answer(to: &mut TcpStream, machine: &mut Machine) -> std::io::Result<()> {
     }
     let mut body = vec![0; length];
     from.read_exact(&mut body)?;
-    let context: u64 = machine.option("ctx-size").and_then(|c| c.parse().ok()).unwrap_or(8192);
+    let context = machine.context.or_else(|| machine.option("ctx-size")?.parse().ok()).unwrap_or(8192);
     let (kind, text) = match path.as_str() {
         "/health" => ("application/json", json!({"status": "ok"}).to_string()),
         "/v1/models" => ("application/json", json!({"data": [{"id": "stand-in", "meta": {"n_ctx": context}}]}).to_string()),
@@ -116,7 +118,13 @@ fn main() {
         println!("{text}");
     }
     let without_memory = |list: &Value| list.as_array().into_iter().flatten().filter_map(Value::as_str).any(|o| of(o).is_some());
-    let mut machine = Machine { speed: behaves["speed"].as_f64().unwrap_or(1.0), dies: without_memory(&behaves["no_memory_with"]), seen: vec![], options: options.clone() };
+    let mut machine = Machine {
+        speed: behaves["speed"].as_f64().unwrap_or(1.0),
+        context: behaves["context"].as_u64(),
+        dies: without_memory(&behaves["no_memory_with"]),
+        seen: vec![],
+        options: options.clone(),
+    };
     let listener = TcpListener::bind(("127.0.0.1", of("port").unwrap().parse().unwrap())).unwrap();
     for to in listener.incoming() {
         let _ = to.and_then(|mut to| answer(&mut to, &mut machine));

@@ -1,14 +1,20 @@
 //! The commands with a real process that plays the server, and what an agent can't do.
 
 use misan_plugin_engine::bench::{compare, differences, requests, Finding, Identity, PASSES};
-use misan_plugin_engine::cli::run_busy;
-use misan_plugin_engine::servers;
+use misan_plugin_engine::cli::{run_busy, HELP};
+use misan_plugin_engine::computer::{Card, Computer};
+use misan_plugin_engine::engine::Bench;
+use misan_plugin_engine::gguf::Model;
+use misan_plugin_engine::home::Home;
+use misan_plugin_engine::servers::{self, Facts, Options, Program};
 use misan_plugin_engine::tune::Measured;
 use misan_harness::guard::Answer;
 use misan_harness::model::Message;
+use misan_harness::settings::display;
 use misan_testkit::{calls, Kit};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 
 /// A home with settings, and a folder with a program and a model.
@@ -31,6 +37,13 @@ fn model() -> Vec<u8> {
     b
 }
 
+/// A free port that the system gives to nobody by chance, so that it is still free once the server is started.
+fn port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 120) as u16 * 100;
+    std::iter::repeat_with(|| first + NEXT.fetch_add(1, Ordering::Relaxed)).find(|p| std::net::TcpListener::bind(("127.0.0.1", *p)).is_ok()).unwrap()
+}
+
 impl World {
     fn new() -> World {
         let w = World { dir: tempfile::tempdir().unwrap() };
@@ -38,6 +51,9 @@ impl World {
         std::fs::create_dir_all(w.dir.path().join("server")).unwrap();
         std::fs::copy(env!("CARGO_BIN_EXE_engine-stand-in"), w.program()).unwrap();
         std::fs::write(w.model(), model()).unwrap();
+        // What another test starts meanwhile holds the copy open for a moment, and a file that is open for writing can't be started.
+        let busy = |e: std::io::Error| e.kind() == std::io::ErrorKind::ExecutableFileBusy;
+        while std::process::Command::new(w.program()).arg("--version").output().is_err_and(busy) {}
         w
     }
     fn home(&self) -> PathBuf {
@@ -54,8 +70,7 @@ impl World {
     }
     /// Writes `server.json` in a form that nobody would produce by chance.
     fn set(&self, options: Value) {
-        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
-        let own = json!({"port": port, "server": "llama.cpp", "options": options, "program": self.program(), "model": self.model()});
+        let own = json!({"port": port(), "server": "llama.cpp", "options": options, "program": self.program(), "model": self.model()});
         std::fs::write(self.settings(), format!("\u{feff}  {own}\r\n\r\n")).unwrap();
     }
     fn behaves(&self, how: Value) {
@@ -298,7 +313,13 @@ async fn a_tune_recommends_and_is_applied_if_nothing_changed() {
     std::fs::write(&library, "new").unwrap();
     assert!(w.run("apply tune").await.unwrap_err().contains("Program: "));
     std::fs::remove_file(&library).unwrap();
-    assert_eq!((w.starts().len(), std::fs::read_to_string(w.settings()).unwrap()), (starts, own));
+    assert_eq!((w.starts().len(), std::fs::read_to_string(w.settings()).unwrap()), (starts, own.clone()));
+    // The server gives another context although nothing else changed, as when other programs hold memory. Only a start shows that.
+    w.behaves(json!({"context": 4096}));
+    let why = w.run("apply tune").await.unwrap_err();
+    assert!(why.contains("changed since the measurement") && why.contains("Context: 16384 and 4096"), "{why}");
+    assert!(w.starts().len() == starts + 1 && std::fs::read_to_string(w.settings()).unwrap() == own && !w.home().join("applied.json").exists());
+    w.behaves(json!({}));
 
     w.run("apply tune").await.unwrap();
     assert_eq!(w.options(), json!({"ctx-size": "16384", "ubatch-size": "2048"}));
@@ -315,6 +336,28 @@ async fn a_tune_recommends_and_is_applied_if_nothing_changed() {
     assert_eq!(w.starts().len(), starts + 2);
 }
 
+/// Q11.
+#[test]
+fn the_needed_memory_is_the_model_its_conversations_and_the_work() {
+    let server = servers::named("llama.cpp").unwrap();
+    let mb = 1_048_576;
+    let names = [vec!["c", "ctx-size"], vec!["ctk", "cache-type-k"], vec!["ctv", "cache-type-v"]];
+    let program = Program { build: "1".into(), options: names.map(|n| n.into_iter().map(String::from).collect()).to_vec() };
+    let facts = Facts { computer: Computer::default(), model: Model { bytes: 4000 * mb, token_bytes: Some(65_536), ..Model::default() }, program };
+    let need = |facts: &Facts, all: &[(&str, &str)]| {
+        let all: Options = all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        servers::need_mb(server.as_ref(), facts, &all)
+    };
+    // 16384 tokens with 64 KB each are 1024 MB. With 8 bits instead of 16, and a scale for each 32 numbers, 34 of 64 bytes are left.
+    assert_eq!(need(&facts, &[("ctx-size", "16384")]), Some(4000 + 1024 + 512));
+    assert_eq!(need(&facts, &[("c", "32768")]), Some(4000 + 2048 + 512));
+    assert_eq!(need(&facts, &[("ctx-size", "16384"), ("cache-type-k", "q8_0")]), Some(4000 + 784 + 512));
+    assert_eq!(need(&facts, &[("ctx-size", "16384"), ("ctk", "q8_0"), ("ctv", "q8_0")]), Some(4000 + 544 + 512));
+    // Without a size of its own, the server makes do with 4096 tokens if it has to.
+    assert_eq!((need(&facts, &[]), need(&facts, &[("ctx-size", "0")])), (Some(4000 + 256 + 512), Some(4000 + 256 + 512)));
+    assert_eq!(need(&Facts { model: Model::default(), ..facts }, &[("ctx-size", "16384")]), None);
+}
+
 /// Q9 and Q11 with a real process.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tune_ends_when_the_server_runs_out_of_memory() {
@@ -327,6 +370,95 @@ async fn a_tune_ends_when_the_server_runs_out_of_memory() {
     // The first try of a larger batch was the last start.
     assert!(w.starts().last().unwrap().contains("ubatch-size") && !w.starts().iter().any(|s| s.contains("spec-type")));
     assert!(w.run("apply tune").await.unwrap_err().contains("nothing faster"));
+}
+
+/// Q9 and Q13: a tune that has nothing to try says why, and what it could try after a yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tune_with_nothing_to_try_says_what_is_left() {
+    let w = World::new();
+    w.set(json!({}));
+    let mut b = Bench::open(Home::new(w.home()), servers::all()).await.unwrap();
+    b.facts.computer.cards = Some(vec![Card { name: "c".into(), memory_mb: 24_576, driver: "1".into() }]);
+    let said = b.nothing_to_try(&[]).unwrap();
+    for text in ["settings that can change answers", "The whole model is on the card", "misan-engine tune --also ubatch-size --also spec-type"] {
+        assert!(said.contains(text), "{text} is not in {said}");
+    }
+    // The same on any computer, as the user sees it.
+    w.set(json!({"threads": 3, "threads-batch": 3, "ubatch-size": 256}));
+    let before = all(&w.home());
+    let why = w.run("tune").await.unwrap_err();
+    assert!(why.contains("You set threads 3") && why.ends_with("misan-engine tune --also spec-type"), "{why}");
+    let why = w.run("tune --also ubatch-size").await.unwrap_err();
+    assert!(why.contains("You set ubatch-size 256"), "{why}");
+    w.set(json!({"threads": 3, "threads-batch": 3, "ubatch-size": 256, "spec-type": "none"}));
+    let why = w.run("tune").await.unwrap_err();
+    assert!(why.starts_with("There is nothing to try.") && !why.contains("--also"), "{why}");
+    assert!(w.starts().is_empty() && all(&w.home()).len() == before.len());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn help_is_shown_whatever_else_is_asked() {
+    let w = World::new();
+    for args in ["help", "--help", "-h", "undo --help", "tune --thorough -h"] {
+        assert_eq!(w.answering(args, false).await.unwrap(), format!("{HELP}\n"), "{args}");
+    }
+    assert!(all(&w.home()).is_empty());
+}
+
+/// Q22 and Q24: a new `server.json` has nothing to do with what was applied to the one before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_setup_begins_without_the_old_steps() {
+    let w = World::new();
+    w.set(json!({}));
+    w.run("apply plan").await.unwrap();
+    let setup = format!("setup --program {} --model {}", w.program().display(), w.model().display());
+    assert!(w.run(&setup).await.unwrap_err().contains("is there already"));
+    let (applied, copies) = (std::fs::read(w.home().join("applied.json")).unwrap(), all(&w.home().join("undo")));
+    std::fs::remove_file(w.settings()).unwrap();
+    let said = w.run(&setup).await.unwrap();
+    // The old notes and copies are still there, for whoever wants the old file back.
+    let aside: Vec<_> = all(&w.home()).into_iter().filter(|(p, _)| p.file_name().unwrap().to_str().unwrap().starts_with("applied")).collect();
+    assert!(aside.len() == 1 && aside[0].1 == applied && said.contains(&display(&aside[0].0)), "{said}");
+    assert!(!copies.is_empty() && all(&w.home().join("undo")) == copies);
+    let said = w.run("plan").await.unwrap();
+    assert!(said.contains("chosen  ctx-size") && !said.contains("You took it out"), "{said}");
+    assert!(w.run("undo").await.unwrap_err().contains("nothing to undo"));
+    // The first one has nothing to set aside.
+    std::fs::remove_file(w.settings()).unwrap();
+    assert!(!w.run(&setup).await.unwrap().contains("earlier server.json"));
+}
+
+/// Q22: two commands can't change the same files at once, so no step is lost and each can be undone.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_one_command_works_in_a_folder_at_a_time() {
+    let w = World::new();
+    w.set(json!({}));
+    let before = std::fs::read(w.settings()).unwrap();
+    let (a, b) = tokio::join!(w.run("apply plan"), w.run("apply plan"));
+    assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+    w.run("undo").await.unwrap();
+    assert_eq!(std::fs::read(w.settings()).unwrap(), before);
+    assert!(w.run("undo").await.unwrap_err().contains("nothing to undo"));
+
+    w.run("apply plan").await.unwrap();
+    let (files, starts) = (all(&w.home()), w.starts().len());
+    let other = Home::new(w.home()).lock().unwrap();
+    let setup = format!("setup --program {} --model {}", w.program().display(), w.model().display());
+    std::fs::remove_file(w.settings()).unwrap();
+    assert!(w.run(&setup).await.unwrap_err().contains("Another misan-engine command"));
+    std::fs::write(w.settings(), &files.iter().find(|(p, _)| *p == w.settings()).unwrap().1).unwrap();
+    w.behaves(json!({}));
+    for args in ["bench", "tune --also ubatch-size", "recheck", "start", "undo"] {
+        let why = w.run(args).await.unwrap_err();
+        assert!(why.contains("Another misan-engine command") && why.contains("Wait until it has ended"), "{args}: {why}");
+    }
+    // What only reads goes on.
+    w.run("plan").await.unwrap();
+    assert!(all(&w.home()) == files && w.starts().len() == starts);
+    // The file of the lock stays, and says nothing by itself.
+    drop(other);
+    assert!(w.home().join("lock").exists());
+    w.run("undo").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

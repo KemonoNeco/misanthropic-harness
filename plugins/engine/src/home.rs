@@ -1,7 +1,7 @@
 //! The folder with the settings of the server, what was applied, and the results.
 //!
 //! `server.json` belongs to the user, who may edit it at any time. `applied.json` says what was set in it by `apply`, so that
-//! everything else in it is known to be theirs.
+//! everything else in it is known to be theirs. Only one command at a time changes these files, see [`Home::lock`].
 
 use crate::bench::{hex, Exact, Identity};
 use crate::plan::Now;
@@ -11,7 +11,8 @@ use misan_harness::settings::display;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -21,6 +22,7 @@ const APPLIED: &str = "applied.json";
 const UNDO: &str = "undo";
 pub const RESULTS: &str = "results";
 const HASHES: &str = "hashes.json";
+const LOCK: &str = "lock";
 
 /// Where it is unless the user says otherwise.
 pub fn usual() -> Option<PathBuf> {
@@ -79,6 +81,20 @@ pub struct Step {
     /// The same settings with a newer server, model or driver, if a recheck found them as fast.
     #[serde(default)]
     pub rechecked: Option<Identity>,
+    /// What was set by this step or an earlier one, and changed or taken out by the user before this step.
+    #[serde(default)]
+    edited: BTreeSet<String>,
+    /// It is being applied or undone right now. If that broke off, nothing says that the user ever had these settings.
+    #[serde(default)]
+    pending: bool,
+}
+
+impl Step {
+    /// What `apply` had set at any time, and the user changed or took out by now.
+    fn edited_until(&self, has: &Options) -> BTreeSet<String> {
+        let other = self.planned.iter().chain(&self.tuned).filter(|(n, v)| has.get(*n) != Some(v)).map(|(n, _)| n);
+        self.edited.iter().chain(other).cloned().collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -105,15 +121,27 @@ pub struct Settings {
     bytes: Vec<u8>,
 }
 
+/// See [`Home::lock`].
+pub struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // To close the file is not enough: a program that is being started right now has it too for a moment.
+        let _ = self.0.unlock();
+    }
+}
+
 fn sha(bytes: &[u8]) -> String {
     hex(Sha256::digest(bytes))
 }
 
 /// Writes a file whole or not at all.
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(test)]
+    tests::may_break(path)?;
     let part = path.with_extension("part");
     let done = (|| {
-        let mut file = std::fs::File::create(&part)?;
+        let mut file = File::create(&part)?;
         if let Ok(old) = path.metadata() {
             file.set_permissions(old.permissions())?;
         }
@@ -170,15 +198,38 @@ impl Home {
         Ok(Settings { own, bytes })
     }
 
-    /// Makes a new `server.json`. Never replaces one.
-    pub fn setup(&self, own: &Own) -> Result<PathBuf, String> {
+    /// Keeps other commands from changing anything here until it is dropped. The system also lets go of it if this program
+    /// crashes, so the file itself says nothing.
+    pub fn lock(&self) -> Result<Lock, String> {
+        let path = self.file(LOCK);
+        let file = File::options().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{} can't be opened: {e}.", display(&path)))?;
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                Err(format!("Another misan-engine command, such as a tune, works in {} right now. Wait until it has ended, or end it.", display(&self.folder)))
+            }
+            // Some network drives have no locks. There it is up to the user to start one command after another.
+            Ok(()) | Err(TryLockError::Error(_)) => Ok(Lock(file)),
+        }
+    }
+
+    /// Makes a new `server.json`. Never replaces one. What was applied to an earlier one says nothing about this one, so that is
+    /// set aside. The result says where, if there was anything.
+    pub fn setup(&self, own: &Own) -> Result<Option<PathBuf>, String> {
         std::fs::create_dir_all(&self.folder).map_err(|e| format!("{} can't be made: {e}.", display(&self.folder)))?;
+        let _lock = self.lock()?;
         let path = self.file(SETTINGS);
         if path.exists() {
             return Err(format!("{} is there already. Edit it, or take it away first.", display(&path)));
         }
+        let old = self.file(APPLIED);
+        let aside = self.file(&format!("applied-{}.json", jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S-%3f")));
+        let aside = match std::fs::rename(&old, &aside) {
+            Ok(()) => Some(aside),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("{} belongs to an earlier server.json and can't be set aside: {e}.", display(&old))),
+        };
         write(&path, &json(own)?)?;
-        Ok(path)
+        Ok(aside)
     }
 
     /// The steps that count, with `server.json` as it is.
@@ -189,12 +240,28 @@ impl Home {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Applied::default()),
             Err(e) => return Err(format!("{} can't be read: {e}.", display(&path))),
         };
-        // It was written before the settings. If they are as before the step, that never came to its end.
+        // If the settings are as before the last step, it is not in force. One that broke off only counts if they are as after it.
+        // Once the user edited them, nobody can tell any more, and then all that is set counts as theirs.
         let now = sha(bytes);
-        if all.steps.last().is_some_and(|s| s.before == now && s.after != now) {
-            all.steps.pop();
+        all.steps.pop_if(|s| s.before == now || (s.pending && s.after != now));
+        if let Some(last) = all.steps.last_mut() {
+            last.pending = false;
         }
         Ok(all)
+    }
+
+    fn note(&self, all: &Applied) -> Result<(), String> {
+        write(&self.file(APPLIED), &json(all)?)
+    }
+
+    /// Writes `server.json`. First it is noted that the last step is `pending`, so that nothing wrong is left behind wherever this
+    /// breaks off.
+    fn replace(&self, bytes: &[u8], pending: &Applied, was: &Applied) -> Result<(), String> {
+        self.note(pending)?;
+        write(&self.file(SETTINGS), bytes).inspect_err(|_| {
+            // Nothing happened, so also a later edit does not make anything doubtful.
+            let _ = self.note(was);
+        })
     }
 
     /// The last step that was applied, if any.
@@ -210,14 +277,15 @@ impl Home {
         let (planned, tuned) = (still(&last.planned), still(&last.tuned));
         let yours: Options = has.iter().filter(|(n, _)| !planned.contains_key(*n) && !tuned.contains_key(*n)).map(|(n, v)| (n.clone(), v.clone())).collect();
         let gone = |n: &&String| program.set(n, has).is_none() && !has.contains_key(*n);
-        let taken_out = last.planned.keys().chain(last.tuned.keys()).filter(gone).cloned().collect();
+        let taken_out = last.edited_until(has).iter().filter(gone).cloned().collect();
         Ok(Now { yours, tuned, taken_out })
     }
 
     /// Sets these options. `settings` is what the change was worked out from, so it is refused if the file is another one now.
-    pub fn apply(&self, settings: &Settings, options: &Options, change: Change) -> Result<(), String> {
+    /// Only for someone who holds the [`lock`](Home::lock).
+    pub(crate) fn apply(&self, settings: &Settings, options: &Options, change: Change) -> Result<(), String> {
         if self.bytes()? != settings.bytes {
-            return Err("You edited server.json meanwhile, so nothing was changed.".into());
+            return Err("server.json was edited meanwhile, so this was not applied.".into());
         }
         let mut applied = self.applied(&settings.bytes)?;
         let path = self.file(SETTINGS);
@@ -233,6 +301,9 @@ impl Home {
         let before = sha(&settings.bytes);
         let copy = format!("{:03}-{}.json", applied.steps.len() + 1, &before[..12]);
         write(&undo.join(&copy), &settings.bytes)?;
+        let mut edited = applied.steps.last().map(|l| l.edited_until(&settings.own.options)).unwrap_or_default();
+        edited.retain(|n| !change.planned.contains_key(n) && !change.tuned.contains_key(n));
+        let was = applied.clone();
         applied.steps.push(Step {
             at: jiff::Timestamp::now(),
             before,
@@ -243,16 +314,26 @@ impl Home {
             identity: change.identity,
             measured: change.measured,
             rechecked: None,
+            edited,
+            pending: true,
         });
-        write(&self.file(APPLIED), &json(&applied)?)?;
-        write(&path, &new)
+        self.replace(&new, &applied, &was)?;
+        if let Some(last) = applied.steps.last_mut() {
+            last.pending = false;
+        }
+        self.note(&applied).map_err(|e| {
+            format!("The new settings are in server.json, but {e} If you edit server.json before the next apply or undo, all of them count as set by you.")
+        })
     }
 
     /// Puts back the file from before the last step, to the byte.
     pub fn undo(&self) -> Result<String, String> {
+        // Without settings, there may not even be a folder.
+        self.bytes()?;
+        let _lock = self.lock()?;
         let bytes = self.bytes()?;
         let mut applied = self.applied(&bytes)?;
-        let Some(last) = applied.steps.pop() else { return Err("Nothing was applied, so there is nothing to undo.".into()) };
+        let Some(last) = applied.steps.last().cloned() else { return Err("Nothing was applied, so there is nothing to undo.".into()) };
         if sha(&bytes) != last.after {
             return Err("You edited server.json since then, so it was left as it is.".into());
         }
@@ -261,20 +342,27 @@ impl Home {
         if sha(&old) != last.before {
             return Err(format!("The copy {} is not what it was. Nothing was changed.", display(&copy)));
         }
-        // In this order, since a step whose settings are not there any more does not count, see `applied`.
-        write(&self.file(SETTINGS), &old)?;
-        write(&self.file(APPLIED), &json(&applied)?)?;
-        let _ = std::fs::remove_file(copy);
+        let was = applied.clone();
+        applied.steps.last_mut().into_iter().for_each(|l| l.pending = true);
+        self.replace(&old, &applied, &was)?;
+        applied.steps.pop();
+        // If this fails, the step stays marked, and does not count either.
+        if self.note(&applied).is_ok() {
+            let _ = std::fs::remove_file(copy);
+        }
         Ok(format!("server.json is as it was before {}.", last.at.strftime("%Y-%m-%d %H:%M UTC")))
     }
 
-    /// Notes that the last settings are still as fast with this server, model and driver.
-    pub fn rechecked(&self, settings: &Settings, identity: Identity) -> Result<(), String> {
+    /// Notes that the last settings are still as fast with this server, model and driver. Only for someone who holds the lock.
+    pub(crate) fn rechecked(&self, settings: &Settings, identity: Identity) -> Result<(), String> {
+        if self.bytes()? != settings.bytes {
+            return Err("server.json was edited meanwhile, so this says nothing about the settings that are there now.".into());
+        }
         let mut applied = self.applied(&settings.bytes)?;
         if let Some(last) = applied.steps.last_mut() {
             last.rechecked = Some(identity);
         }
-        write(&self.file(APPLIED), &json(&applied)?)
+        self.note(&applied)
     }
 
     /// Keeps a result, and gives the path to it.
@@ -357,4 +445,201 @@ pub fn program(path: &Path) -> Result<Exact, String> {
     }
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(Exact { name, sha256: sha(all.as_bytes()), bytes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::ops::Range;
+
+    thread_local! {
+        /// How many files were written, and which of them can't be. All from one on are as if the power went off.
+        static BREAKS: RefCell<(usize, Range<usize>)> = const { RefCell::new((0, 0..0)) };
+    }
+
+    pub fn may_break(path: &Path) -> Result<(), String> {
+        let breaks = BREAKS.with_borrow_mut(|(n, which)| {
+            *n += 1;
+            which.contains(&(*n - 1))
+        });
+        if breaks { Err(format!("{} can't be written: a test breaks it.", display(path))) } else { Ok(()) }
+    }
+
+    fn breaking<T>(which: Range<usize>, run: impl FnOnce() -> T) -> T {
+        BREAKS.set((0, which));
+        let result = run();
+        BREAKS.set((0, 0..0));
+        result
+    }
+
+    /// Each file that can't be written, alone and with all after it, for a command that writes so many.
+    fn all_breaks(writes: usize) -> impl Iterator<Item = Range<usize>> {
+        (0..=writes).flat_map(|n| [n..n + 1, n..usize::MAX])
+    }
+
+    fn options(all: &[(&str, &str)]) -> Options {
+        all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+    }
+
+    struct World {
+        _dir: tempfile::TempDir,
+        home: Home,
+    }
+
+    impl World {
+        fn new(own: &[(&str, &str)]) -> World {
+            let dir = tempfile::tempdir().unwrap();
+            let home = Home::new(dir.path().join("home"));
+            let file = |name: &str| dir.path().join(name);
+            home.setup(&Own { server: "s".into(), program: file("p"), model: file("m"), port: 1, options: options(own) }).unwrap();
+            World { _dir: dir, home }
+        }
+        fn apply(&self, planned: &[(&str, &str)], tuned: &[(&str, &str)]) -> Result<(), String> {
+            let settings = self.home.settings()?;
+            let mut all = self.now().yours;
+            all.extend(options(planned).into_iter().chain(options(tuned)));
+            let change = Change { planned: options(planned), tuned: options(tuned), identity: Identity::default(), measured: Measured::default() };
+            self.home.apply(&settings, &all, change)
+        }
+        /// As the user would, by hand.
+        fn edit(&self, change: impl FnOnce(&mut Options)) {
+            let mut own = self.home.settings().unwrap().own;
+            change(&mut own.options);
+            std::fs::write(self.home.file(SETTINGS), serde_json::to_string(&own).unwrap()).unwrap();
+        }
+        fn has(&self) -> Options {
+            self.home.settings().unwrap().own.options
+        }
+        fn now(&self) -> Now {
+            let program = Program { build: "1".into(), options: vec![vec!["a".into(), "also-a".into()], vec!["b".into()]] };
+            self.home.now(&self.home.settings().unwrap(), &program).unwrap()
+        }
+    }
+
+    /// Q22 and Q24: wherever an apply breaks off, a step that did not happen says nothing about what the user does later.
+    #[test]
+    fn an_apply_that_broke_off_never_counts() {
+        const WRITES: usize = 4;
+        for which in all_breaks(WRITES) {
+            let w = World::new(&[("mine", "1")]);
+            w.apply(&[("a", "1")], &[]).unwrap();
+            let before = w.has();
+            let done = breaking(which.clone(), || w.apply(&[("a", "1")], &[("b", "1")]));
+            assert_eq!(done.is_ok(), which.start == WRITES, "{which:?} {done:?}");
+            let arrived = w.has() != before;
+            // Only the last file is written after the settings, and then the user hears that they are there.
+            assert_eq!(arrived, which.start >= WRITES - 1, "{which:?}");
+            assert_eq!(done.is_err_and(|e| e.contains("The new settings are in server.json")), which.start == WRITES - 1);
+            let tuned = |yes: bool| if yes { options(&[("b", "1")]) } else { Options::new() };
+            assert_eq!(w.now(), Now { yours: options(&[("mine", "1")]), tuned: tuned(arrived), taken_out: vec![] }, "{which:?}");
+
+            w.edit(|o| drop(o.insert("more".into(), "2".into())));
+            let now = w.now();
+            assert!(now.taken_out.is_empty(), "{which:?} {now:?}");
+            assert_eq!(now.tuned, tuned(which.start == WRITES), "{which:?}");
+            assert!(now.yours.contains_key("mine") && now.yours.contains_key("more") && !now.yours.contains_key("a"), "{which:?} {now:?}");
+            // The next one works, and is undone to the byte.
+            let own = w.home.bytes().unwrap();
+            w.apply(&[("a", "3")], &[]).unwrap();
+            w.home.undo().unwrap();
+            assert!(w.home.bytes().unwrap() == own && w.now() == now, "{which:?}");
+        }
+    }
+
+    /// The same for an undo.
+    #[test]
+    fn a_step_whose_undo_broke_off_never_counts() {
+        const WRITES: usize = 3;
+        for (which, again) in all_breaks(WRITES).flat_map(|which| [(which.clone(), false), (which, true)]) {
+            let w = World::new(&[("mine", "1")]);
+            w.apply(&[("a", "1")], &[]).unwrap();
+            let before = w.home.bytes().unwrap();
+            w.apply(&[("a", "1")], &[("b", "1")]).unwrap();
+            let done = breaking(which.clone(), || w.home.undo());
+            let arrived = w.home.bytes().unwrap() == before;
+            assert_eq!((arrived, done.is_ok()), (which.start >= WRITES - 1, which.start >= WRITES - 1), "{which:?} {done:?}");
+            assert_eq!(w.now().tuned.contains_key("b"), !arrived, "{which:?}");
+            // As long as nobody edits the file, it can be tried again.
+            if again {
+                w.home.undo().unwrap();
+                assert_eq!(w.home.bytes().unwrap() == before, !arrived, "{which:?}");
+                continue;
+            }
+            w.edit(|o| drop(o.insert("more".into(), "2".into())));
+            let now = w.now();
+            assert!(now.taken_out.is_empty(), "{which:?} {now:?}");
+            assert_eq!(now.yours.contains_key("b") || now.tuned.contains_key("b"), !arrived, "{which:?} {now:?}");
+            // Only where the power went off after the mark, it can't be known whose it is.
+            assert_eq!(now.yours.contains_key("b"), which == (1..usize::MAX), "{which:?} {now:?}");
+            assert!(now.yours.contains_key("mine") && now.yours.contains_key("more") && !now.yours.contains_key("a"), "{which:?} {now:?}");
+            assert!(w.home.undo().unwrap_err().contains("You edited server.json"));
+        }
+    }
+
+    /// Q24.
+    #[test]
+    fn what_you_took_out_stays_out_until_you_set_it_again() {
+        let w = World::new(&[]);
+        w.apply(&[("a", "1"), ("b", "1")], &[]).unwrap();
+        w.edit(|o| drop(o.remove("a")));
+        assert_eq!(w.now().taken_out, ["a"]);
+        // Over later steps, and when they are undone.
+        w.apply(&[("b", "2")], &[]).unwrap();
+        w.apply(&[("b", "2")], &[("c", "1")]).unwrap();
+        assert_eq!(w.now(), Now { yours: options(&[]), tuned: options(&[("c", "1")]), taken_out: vec!["a".into()] });
+        // Tuning took this one away again, which is not what the user did.
+        w.apply(&[], &[("c", "1")]).unwrap();
+        assert_eq!(w.now().taken_out, ["a"]);
+        for _ in 0..2 {
+            w.home.undo().unwrap();
+            assert_eq!(w.now().taken_out, ["a"]);
+        }
+        // Under whichever name it is set again, it is the user's, also after a further step.
+        for name in ["a", "also-a"] {
+            w.edit(|o| drop(o.insert(name.into(), "1".into())));
+            w.apply(&[("b", name)], &[]).unwrap();
+            assert_eq!(w.now(), Now { yours: options(&[(name, "1")]), ..Now::default() });
+            w.edit(|o| drop(o.remove(name)));
+            assert_eq!(w.now().taken_out, ["a"]);
+        }
+        // One that was only changed counts as well once it is gone.
+        w.edit(|o| drop(o.insert("b".into(), "9".into())));
+        w.apply(&[], &[("c", "2")]).unwrap();
+        w.edit(|o| drop(o.remove("b")));
+        assert_eq!(w.now().taken_out, ["a", "b"]);
+        // What is set after a yes is not out any more.
+        w.apply(&[], &[("a", "5")]).unwrap();
+        assert_eq!(w.now(), Now { yours: options(&[]), tuned: options(&[("a", "5")]), taken_out: vec!["b".into()] });
+    }
+
+    #[test]
+    fn the_lock_is_free_again_at_once() {
+        let w = World::new(&[]);
+        let lock = w.home.lock().unwrap();
+        assert!(w.home.lock().is_err());
+        // As a program that is being started right then would have it.
+        let _child = lock.0.try_clone().unwrap();
+        drop(lock);
+        w.home.lock().unwrap();
+    }
+
+    /// Q23: what was measured says nothing about a file that is another one by now.
+    #[test]
+    fn a_recheck_is_only_noted_for_the_settings_that_it_measured() {
+        let w = World::new(&[]);
+        w.apply(&[("a", "1")], &[]).unwrap();
+        let settings = w.home.settings().unwrap();
+        let checked = |build: &str| Identity { build: build.into(), ..Identity::default() };
+        w.home.rechecked(&settings, checked("2")).unwrap();
+        assert_eq!(w.home.last(&settings).unwrap().unwrap().rechecked, Some(checked("2")));
+        // Another step came meanwhile, or the user edited the file.
+        w.apply(&[("a", "2")], &[]).unwrap();
+        for _ in 0..2 {
+            let applied = std::fs::read(w.home.file(APPLIED)).unwrap();
+            assert!(w.home.rechecked(&settings, checked("3")).unwrap_err().contains("edited meanwhile"));
+            assert_eq!(std::fs::read(w.home.file(APPLIED)).unwrap(), applied);
+            w.edit(|o| drop(o.insert("b".into(), "1".into())));
+        }
+    }
 }

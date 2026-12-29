@@ -4,8 +4,8 @@ use crate::bench::{changed, differences, requests_hash, Finding, Identity, LONGE
 use crate::computer::Computer;
 use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
-use crate::plan::{plan, tries, Now, Plan, State, Tries};
-use crate::servers::{need_mb, Facts, Options, Server};
+use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries};
+use crate::servers::{need_mb, Aim, Answers, Facts, Options, Server};
 use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -26,6 +26,13 @@ pub struct Bench {
     pub settings: Settings,
     pub facts: Facts,
     pub now: Now,
+}
+
+/// What changed since then. What nobody knew then and nobody knows now is left out, since measuring again would not help. For
+/// two results that are to be compared, that is not enough.
+fn news(then: &Identity, now: &Identity) -> Vec<String> {
+    let unknown = differences(then, then);
+    differences(then, now).into_iter().filter(|d| !unknown.contains(d)).collect()
 }
 
 impl Bench {
@@ -63,6 +70,25 @@ impl Bench {
             }
         }
         Ok(tries(self.server.as_ref(), &self.facts, &self.now, also))
+    }
+
+    /// Why there is nothing to try, and what could be tried after a yes.
+    pub fn nothing_to_try(&self, also: &[String]) -> Result<String, String> {
+        let all = self.server.optimizations();
+        let can_change: Vec<_> = all.iter().filter(|o| o.answers == Answers::CanChange).map(|o| o.option.to_string()).collect();
+        let mut more: Vec<_> = self.tries(&can_change)?.all.into_iter().map(|t| format!("--also {}", t.option)).collect();
+        more.dedup();
+        let for_speed = |option: &str| all.iter().any(|o| o.option == option && o.aim != Aim::Nothing);
+        let line = |l: Line| format!("  {}: {}", shown(&l.option, l.value.as_deref().unwrap_or_default()), l.why);
+        let why = self.tries(also)?.not.into_iter().filter(|l| for_speed(&l.option)).map(line);
+        let (first, last) = match &more[..] {
+            [] => ("There is nothing to try.", None),
+            more => (
+                "Nothing is left to try but settings that can change answers, and those need your yes.",
+                Some(format!("Name those that you agree to try, such as: misan-engine tune {}", more.join(" "))),
+            ),
+        };
+        Ok(std::iter::once(first.to_string()).chain(why).chain(last).collect::<Vec<_>>().join("\n"))
     }
 
     fn need(&self, options: &Options) -> Option<u64> {
@@ -112,6 +138,7 @@ impl Bench {
 
     /// Measures the settings as they are, and keeps the result.
     pub async fn bench(&self, lab: &mut dyn Lab) -> Result<(Finding, PathBuf), String> {
+        let _lock = self.home.lock()?;
         let options = &self.settings.own.options;
         let measured = self.once(lab, options).await?;
         let found = Finding::new(self.identity(options, measured.context).await?, measured);
@@ -121,8 +148,12 @@ impl Bench {
 
     /// Looks for faster settings, and keeps what it found. Changes no setting.
     pub async fn tune(&self, lab: &mut dyn Lab, effort: Effort, also: &[String]) -> Result<Tuned, String> {
-        let options = &self.settings.own.options;
         let all = self.tries(also)?;
+        if all.all.is_empty() {
+            return Err(self.nothing_to_try(also)?);
+        }
+        let _lock = self.home.lock()?;
+        let options = &self.settings.own.options;
         // Before the first start, since the files could be replaced while it runs.
         let mut identity = self.identity(options, None).await?;
         let report = tune(lab, effort, options, &all, self.need(options)).await;
@@ -167,7 +198,7 @@ impl Bench {
     }
 
     fn refuse(&self, then: &Identity, now: &Identity) -> Result<(), String> {
-        match differences(then, now)[..] {
+        match news(then, now)[..] {
             [] => Ok(()),
             ref all => Err(format!("This changed since the measurement, so nothing was applied. Tune again.\n{}", all.join("\n"))),
         }
@@ -178,6 +209,7 @@ impl Bench {
         if p.options == self.settings.own.options {
             return Err("These settings are there already.".into());
         }
+        let _lock = self.home.lock()?;
         let now = self.once(lab, &p.options).await.map_err(|e| format!("The server did not work with the new settings, so nothing was changed. {e}"))?;
         let identity = self.identity(&p.options, now.context).await?;
         if let Some((then, _)) = &p.measured {
@@ -201,12 +233,13 @@ impl Bench {
         let Ok(last) = self.measured() else { return Ok(None) };
         let then = last.rechecked.unwrap_or(last.identity);
         let now = self.identity(&self.settings.own.options, then.context).await?;
-        Ok(Some(differences(&then, &now)))
+        Ok(Some(news(&then, &now)))
     }
 
     /// Measures whether the applied settings are still as fast. Only suggests a tune, and never starts one.
     pub async fn recheck(&self, lab: &mut dyn Lab) -> Result<(Recheck, Option<Measured>), String> {
         let last = self.measured()?;
+        let _lock = self.home.lock()?;
         let options = &self.settings.own.options;
         let (verdict, measured) = recheck(lab, options, &last.measured, self.need(options)).await;
         if let (Recheck::Keep, Some(m)) = (&verdict, &measured) {
