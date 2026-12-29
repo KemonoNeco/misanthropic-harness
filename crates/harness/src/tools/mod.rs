@@ -13,6 +13,7 @@ pub(crate) mod history;
 pub(crate) mod memory;
 pub mod mcp;
 pub(crate) mod mcp_add;
+mod mcp_schema;
 pub mod notebook;
 pub mod output;
 mod pdf;

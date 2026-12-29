@@ -357,7 +357,7 @@ fn chain(e: &(dyn Error + 'static)) -> String {
 
 /// JSON for the model, with the line breaks and tabs of its texts as they are, so that code and other text in data stay
 /// readable. The guard resolves escapes, so it sees the addresses in either form.
-fn json_text(v: &Value) -> String {
+pub(super) fn json_text(v: &Value) -> String {
     let real = |s: &str| s.replace(r"\n", "\n").replace(r"\t", "\t").replace(r"\r", "\r");
     // What stands between two written backslashes can't end inside an escape.
     v.to_string().split(r"\\").map(real).collect::<Vec<_>>().join(r"\\")
@@ -714,15 +714,19 @@ fn listable(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// The server's schema. Services reject one that is not for an object, has rules that combine others at the top or has
-/// an argument with a name such as `$filter`, and then every request that holds the tool. The server checks the
+/// The server's schema. Services reject one that is not valid somewhere in it, is not for an object, has rules that combine others at the
+/// top or has an argument with a name such as `$filter`, and then every request that holds the tool. The server checks the
 /// arguments itself.
 fn schema(t: &wire::Tool) -> Value {
+    let too_large = || {
+        let text = "The server's description of the arguments is too large to show. Its errors say what is wrong.";
+        json!({"type": "object", "properties": {}, "description": text})
+    };
     let mut schema = t.schema_as_json_value();
     if schema.to_string().len() > SCHEMA {
-        let text = "The server's description of the arguments is too large to show. Its errors say what is wrong.";
-        return json!({"type": "object", "properties": {}, "description": text});
+        return too_large();
     }
+    mcp_schema::make_valid(&mut schema);
     schema["type"] = "object".into();
     if !schema["properties"].is_object() {
         schema["properties"] = json!({});
@@ -764,6 +768,11 @@ fn schema(t: &wire::Tool) -> Value {
     if !notes.is_empty() {
         let own = schema["description"].as_str().map(|d| format!("{d} ")).unwrap_or_default();
         schema["description"] = format!("{own}{}", notes.join(". ")).into();
+    }
+    mcp_schema::drop_loose_ends(&mut schema);
+    // Many small mistakes, each told in words, can take far more room than they had.
+    if schema.to_string().len() > 2 * SCHEMA {
+        return too_large();
     }
     schema
 }
