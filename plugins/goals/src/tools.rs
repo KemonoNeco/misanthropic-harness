@@ -9,7 +9,8 @@
 
 use crate::forbids::{is_quote, place, Held};
 use crate::overview::{self, Sight};
-use crate::{lock_graph, mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State, Task, TaskId, View, What, Words};
+use crate::{lock_graph, mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
+use crate::{Task, TaskId, View, What, Words};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::model::Model;
@@ -41,8 +42,8 @@ pub struct Tools {
 
 impl Goals {
     /// The tools for a session with this role and this model. How much the model can hold decides how long an overview is, and one that isn't
-    /// on this computer only gets texts from folders that the session had to do with already, unless [`Tools::shows`] says otherwise. A session that can change
-    /// to a model elsewhere needs that too.
+    /// on this computer only gets texts from folders that the session had to do with already, unless [`Tools::shows`] says
+    /// otherwise. A session that can change to a model elsewhere needs that too.
     pub fn tools(&self, task: TaskId, who: Role, model: Arc<dyn Model>) -> Result<Tools, Error> {
         let name = match who {
             Role::Alone => "agent",
@@ -231,7 +232,11 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             };
             // What isn't there yet can't be read, but the folder that it will be in can.
             let there = path.ancestors().find_map(|p| Some((p == path, p.canonicalize().ok()?)));
-            found.extend(there.map(|(is_it, real)| (is_it, folder_of(&real))).filter(|(is_it, f)| *is_it || f.parent().is_some()).map(|(_, f)| f));
+            let Some((is_it, real)) = there else { continue };
+            let folder = folder_of(&real);
+            if is_it || folder.parent().is_some() {
+                found.push(folder);
+            }
         }
     }
     found
@@ -366,7 +371,10 @@ fn has(name: &str, text: &str) -> Result<(), String> {
         return Err(format!("Nothing was saved, since `{name}` is empty."));
     }
     if text.len() > TEXT {
-        return Err(format!("Nothing was saved, since `{name}` has {} bytes, and the most is {TEXT}. Say it shorter, or put it in a file and name that.", text.len()));
+        let long = text.len();
+        return Err(format!(
+            "Nothing was saved, since `{name}` has {long} bytes, and the most is {TEXT}. Say it shorter, or put it in a file and name that."
+        ));
     }
     Ok(())
 }
@@ -396,15 +404,17 @@ impl Which {
     fn spec(self, who: Role) -> Spec {
         let text = |about: &str| json!({"type": "string", "description": about});
         let number = |about: &str| json!({"type": "integer", "description": about});
-        let calls = json!({"type": "array", "items": {"type": "integer"}, "description": "Numbers of the saved calls that show it. A wrong number gets you a list of the right ones"});
+        let calls = json!({"type": "array", "items": {"type": "integer"}, "description":
+            "Numbers of the saved calls that show it. A wrong number gets you a list of the right ones"});
         let (about, fields, required) = match self {
             Which::Plan => (
                 "Changes the plan of the task, one thing at a time. A goal is up to the user, and only its proof closes it.",
                 json!({
                     "action": {"type": "string", "enum": ["item", "hint", "change", "drop", "again", "todo"], "description":
-                        "item: add a piece of work for one worker. hint: add something to keep in mind. change: put a new text in the place of an item or \
-                         hint. drop: take one out. again: open an item again that stopped or is done. todo: replace your to-do list"},
-                    "text": text("For item, hint, change and todo. A worker only knows what stands in the item, so say what to do and when it is done"),
+                        "item: add a piece of work for one worker. hint: add something to keep in mind. change: put a new text in \
+                         the place of an item or hint. drop: take one out. again: open an item again that stopped or is done. todo: replace your to-do list"},
+                    "text": text("For item, hint, change and todo. A worker only knows what stands in the item, so say what to do and when \
+                                  it is done"),
                     "id": number("For change, drop and again: the item or hint"),
                     "goal": number("For item: the goal or item that it is a part of, if there are several goals"),
                     "why": text("For change, drop and again: the reason")
@@ -417,7 +427,8 @@ impl Which {
                 json!(["text", "calls"]),
             ),
             Which::Done if matches!(who, Role::Worker(_)) => (
-                "Hands in your item, with what came out. After that, end your turn. If you can't do the item, don't call this: end your turn and say why.",
+                "Hands in your item, with what came out. After that, end your turn. If you can't do the item, don't call this: \
+                 end your turn and say why.",
                 json!({"text": text("What you did and found, and what is open"), "calls": calls}),
                 json!(["text"]),
             ),
@@ -439,7 +450,10 @@ impl Which {
             ),
             Which::Look => (
                 "Shows the task in short, or one part of it whole.",
-                json!({"id": number("The goal, item, fact or hint to show whole"), "task": number("An earlier task that the user named, instead of this one")}),
+                json!({
+                    "id": number("The goal, item, fact or hint to show whole"),
+                    "task": number("An earlier task that the user named, instead of this one")
+                }),
                 json!([]),
             ),
             Which::Withdraw => (
@@ -535,7 +549,9 @@ impl Tool for GoalTool {
 /// What went wrong, for the model.
 fn say(e: Error) -> String {
     match e {
-        Error::Taken(_) => "This item is not yours any more: you handed it in, or another worker has it now. Nothing was saved. End your turn.".into(),
+        Error::Taken(_) => {
+            "This item is not yours any more: you handed it in, or another worker has it now. Nothing was saved. End your turn.".into()
+        }
         Error::Away(why) => format!("The database is away, so perhaps nothing was saved: {why}. Look with GoalLook before you say it again."),
         Error::Busy(why) => format!("The database is busy, and nothing was saved: {why}. Try it again later."),
         e => format!("Nothing was saved: {e}"),
@@ -560,7 +576,8 @@ impl Tools {
 
     /// The item or hint of this number, or why it can't be this one.
     fn find(&self, id: NodeId, kinds: &[Kind]) -> Result<crate::Node, String> {
-        let node = self.view().node(id).map_err(say)?.ok_or_else(|| format!("There is nothing with the number {id} in this task. GoalLook shows what there is."))?;
+        let none = || format!("There is nothing with the number {id} in this task. GoalLook shows what there is.");
+        let node = self.view().node(id).map_err(say)?.ok_or_else(none)?;
         if kinds.contains(&node.kind) {
             return Ok(node);
         }
@@ -651,7 +668,8 @@ impl Tools {
         if calls.is_empty() {
             return Err(self.with_calls("Nothing was saved, since a fact needs the numbers of the calls that show it, in `calls`.".into(), job));
         }
-        let new = NewNode { links: of.map(|of| (What::Supports, of)).into_iter().collect(), calls: calls.to_vec(), ..self.node(Kind::Fact, text, job)? };
+        let links = of.map(|of| (What::Supports, of)).into_iter().collect();
+        let new = NewNode { links, calls: calls.to_vec(), ..self.node(Kind::Fact, text, job)? };
         let added = match &self.claim {
             Some(claim) => claim.add(&new),
             None => self.task.add(&new),
@@ -692,7 +710,8 @@ impl Tools {
             Some(n) => self.find(NodeId(n), &[Kind::Goal, Kind::Item])?,
             None => self.find(self.only_goal()??, &[Kind::Goal])?,
         };
-        if of.kind == Kind::Goal && of.state != State::Open || of.kind == Kind::Item && !matches!(of.state, State::Open | State::Blocked | State::Stopped | State::OutOfSteps) {
+        let stopped = matches!(of.state, State::Blocked | State::Stopped | State::OutOfSteps);
+        if of.state != State::Open && !(of.kind == Kind::Item && stopped) {
             return Err(format!("#{} is {}, so it can't be handed in.", of.id, of.state));
         }
         if !a.calls.is_empty() {

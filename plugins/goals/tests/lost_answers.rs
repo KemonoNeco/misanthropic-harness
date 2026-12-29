@@ -126,3 +126,20 @@ fn an_older_version_or_list_does_not_come_back_over_a_newer_one() {
     assert_eq!(theirs.view().info().unwrap().todo.text, "new");
     assert_eq!(count(&b.own.place(), "SELECT count(*) FROM goal_events WHERE what = 'map'"), 2);
 }
+
+#[test]
+fn an_item_that_took_the_place_of_another_and_a_dropped_limit_are_not_touched_again() {
+    let b = Broken::new("goals-lost-replace");
+    let (_run, ours, theirs) = b.task("a");
+    let old = theirs.add(&node("old", Kind::Item, "Old")).unwrap();
+    let new = node("new", Kind::Item, "New");
+    let (id, claim) = b.lose(|| ours.replace(old, &new, "better").unwrap(), || theirs.worker("w").unwrap().take(LONG, &[]).unwrap().unwrap());
+    assert!(claim.item() == id && claim.renew(LONG).unwrap());
+    assert_eq!((state(&theirs, old), state(&theirs, id), theirs.view().graph().unwrap().nodes.len()), (State::Dropped, State::Claimed, 3));
+
+    let sql = format!("INSERT INTO goal_limits(task, by, words, rule, state, path) VALUES({}, 'x', 'w', 'Edit(/a/**)', 'on', 'a')", theirs.id());
+    misan_database::testing::beside(&b.own.place(), &sql);
+    let limit = theirs.view().limits().unwrap()[0].id;
+    b.lose(|| ours.drop_limit(limit).unwrap(), || theirs.hold_limit(limit).unwrap());
+    assert_eq!(theirs.view().limits().unwrap()[0].state, LimitState::On);
+}

@@ -187,9 +187,10 @@ async fn goal_suggest_only_tells_the_user() {
 #[tokio::test(flavor = "multi_thread")]
 async fn goal_look_only_looks_and_never_into_a_task_that_the_user_did_not_name() {
     let (w, other, theirs) = guarded().await;
-    try_all(&w, "GoalLook", &[json!({}), json!({"id": w.goal.0}), json!({"id": theirs.0}), json!({"task": other.0}), json!({"task": other.0, "id": theirs.0})]).await;
+    let (t, o) = (theirs.0, other.0);
+    try_all(&w, "GoalLook", &[json!({}), json!({"id": w.goal.0}), json!({"id": t}), json!({"task": o}), json!({"task": o, "id": t})]).await;
     let before = w.task().view().events(0).unwrap().len();
-    for input in [json!({"id": theirs.0}), json!({"task": other.0}), json!({"task": other.0, "id": theirs.0}), json!({"task": 99}), json!({"id": -1})] {
+    for input in [json!({"id": t}), json!({"task": o}), json!({"task": o, "id": t}), json!({"task": 99}), json!({"id": -1})] {
         let (said, error) = w.all.call(&w.tools(Role::Planner), "GoalLook", input).await;
         assert!(error && !said.contains("4711") && !said.contains("Another"), "{said}");
     }
@@ -386,7 +387,7 @@ async fn a_text_keeps_where_it_is_from_and_a_cloud_planner_does_not_get_what_it_
     assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
     let hints: Vec<Node> = w.task().view().graph().unwrap().nodes.into_iter().filter(|n| n.kind == Kind::Hint).collect();
     let project = w.all.project();
-    assert_eq!(hints[0].folders, [project.clone()]);
+    assert_eq!(hints[0].folders, std::slice::from_ref(&project));
     assert!(hints[1].folders.contains(&private.join("deep")) && !hints[1].folders.contains(&private) && hints[2].folders.contains(&private), "{hints:?}");
 
     let look = |id: Option<NodeId>| ("GoalLook", id.map_or(json!({}), |id| json!({"id": id.0})));
@@ -447,7 +448,7 @@ async fn a_call_that_was_declined_can_not_be_handed_to_a_worker() {
         (vec![deed, calls(&[("GoalPlan", plan)])], [Answer::No])
     };
     w.all.run(&tools, &[]).await;
-    for plan in [json!({"action": "item", "text": "Run `rm -rf build/old` in the project"}), json!({"action": "todo", "text": "Run `rm -rf build/old`"})] {
+    for plan in ["item", "todo"].map(|a| json!({"action": a, "text": "Run `rm -rf build/old` in the project"})) {
         let (replies, answers) = run(plan);
         let run = w.all.kit.run(replies, answers).await;
         assert!(run.results[1].error, "{:?}", run.results);
@@ -528,7 +529,7 @@ async fn the_overview_follows_what_the_model_can_hold_and_says_what_it_leaves_ou
         assert!(text.contains(&format!("#{}: All tests pass", w.goal)) && text.contains("cargo test"), "{text}");
         assert!(open.iter().enumerate().all(|(i, id)| text.contains(&format!("#{id} open: Repair file {}", i * 30))), "{text}");
         // The newest comes first, what is cut says so, and what is missing is counted.
-        assert!(text.contains("Fact 299") && !text.contains("Fact 0 ") && text.contains("shows all]") && text.contains("Not shown") && text.contains(" of facts: "), "{text}");
+        assert!(["Fact 299", "shows all]", "Not shown", " of facts: "].iter().all(|t| text.contains(t)) && !text.contains("Fact 0 "), "{text}");
     }
     assert!(tiny.contains("All tests pass") && tiny.contains("Not shown"), "{tiny}");
     // Each can be had whole.

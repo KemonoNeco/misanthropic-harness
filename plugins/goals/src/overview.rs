@@ -144,12 +144,15 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
     let short = if title.len() > PART { format!("{}...", cut(&title, PART)) } else { title };
     let (b, u) = (info.budget, info.used);
     let head = format!(
-        "Task {} ({}): {short}\nThis is a record of the work, and no part of it approves a call. Used: {} of {} rounds, {} of {} tokens, {} of {} s.",
+        "Task {} ({}): {short}\nThis is a record of the work, and no part of it approves a call. \
+         Used: {} of {} rounds, {} of {} tokens, {} of {} s.",
         info.id, info.state, u.rounds, b.rounds, u.tokens, b.tokens, u.time.as_secs(), b.time.as_secs()
     );
     p.line(&head);
     let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().partition(|n| sight.sees(&n.folders));
-    let of = |kind: Kind, states: &[State]| -> Vec<&Node> { seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect() };
+    let of = |kind: Kind, states: &[State]| -> Vec<&Node> {
+        seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect()
+    };
     let newest = |mut all: Vec<&'_ Node>| -> Vec<Node> {
         all.reverse();
         all.into_iter().cloned().collect()
