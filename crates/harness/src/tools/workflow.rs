@@ -80,10 +80,13 @@ impl Crew {
         let mut agent = (self.make)(&format!("{}/{label}", self.name), &input, self.settings);
         // With a schema, an empty answer gets a second try like any answer without an object.
         let plain = schema.is_none();
-        let mut say = async |text: &str| match report(agent.say(text, &mut |_| {}).await) {
-            (text, false) if plain && text.trim().is_empty() => Err(format!("{label} ended without a report.")),
-            (text, false) => Ok(text),
-            (why, true) => Err(format!("{label} failed. {why}")),
+        let mut say = async |text: &str| {
+            let end = agent.say(text, &mut |_| {}).await;
+            match report(end, &agent) {
+                (text, false) if plain && text.trim().is_empty() => Err(format!("{label} ended without a report.")),
+                (text, false) => Ok(text),
+                (why, true) => Err(format!("{label} failed. {why}")),
+            }
         };
         let text = say(&prompt).await?;
         let Some(schema) = schema else { return Ok(Value::from(text).to_string()) };

@@ -3,7 +3,7 @@
 use crate::state::{cut, date, seconds, Entry, Status, Task};
 use crate::{Heartbeat, OWN};
 use futures::future::BoxFuture;
-use misan_harness::agent::Ended;
+use misan_harness::agent::{wrap_up_time, Ended, WRAP_UP};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Job, Question};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
@@ -56,7 +56,7 @@ const FREE: &str = "\n\n# This round\nNo task is due, so find something that is 
 /// What a round may use.
 #[derive(Clone, Default)]
 pub struct How {
-    /// Replies of the model.
+    /// Replies of the model. It gets [`WRAP_UP`] more to end the round if it did not by then.
     pub steps: u32,
     /// Tokens, in and out. No further request goes out once they are used up.
     pub tokens: u64,
@@ -66,7 +66,8 @@ pub struct How {
     pub plugins: Vec<Arc<dyn Plugin>>,
     /// Files and folders that a round with web pages can't read, such as those with memories and conversations.
     pub closed: Vec<PathBuf>,
-    /// A round that takes longer has failed. Let this end it, and not the program: a round that is dropped stays due.
+    /// A round that takes longer has failed. Its last part is for ending it, once what still runs was stopped. Let this end it, and
+    /// not the program: a round that is dropped stays due.
     pub time: Option<Duration>,
 }
 
@@ -179,6 +180,7 @@ impl Plugin for Ending {
         }
         let must = if self.of_task { json!(["did", "next"]) } else { json!(["did"]) };
         let schema = json!({"type": "object", "properties": of, "required": must, "additionalProperties": false});
+        to.saves(END);
         to.main_tool(EndRound(Spec::new(END, "Ends the round and saves what the next one has to know.", schema), self.ends.clone()));
         Ok(())
     }
@@ -287,11 +289,18 @@ fn clock(now: i64, utc_offset: i32) -> String {
 /// ends, the round stays due, and the next one hears that the last was cut off.
 pub async fn round(c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), Failed> {
     let limit = how.time;
-    let work = work(c, of, key, how);
+    let ends = Ends::default();
+    let utc_offset = c.utc_offset.unwrap_or(0);
+    let work = work(c, of, key, how, &ends);
     let done = match limit {
-        Some(limit) => tokio::time::timeout(limit, work).await.unwrap_or_else(|_| {
-            Err(fatal(format!("It took longer than {} minutes and was stopped, so its work may be half done. Take a smaller step.", limit.as_secs_f32() / 60.0)))
-        }),
+        Some(limit) => match tokio::time::timeout(limit, work).await {
+            Ok(done) => done,
+            // What it saved counts, though it did not come to its last word.
+            Err(_) => match taken(&ends) {
+                Some(end) => of.ended(key, end, seconds(SystemTime::now()), utc_offset).map_err(fatal),
+                None => Err(too_long(limit, "")),
+            },
+        },
         None => work.await,
     };
     match &done {
@@ -299,6 +308,16 @@ pub async fn round(c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(),
         _ => {}
     }
     done
+}
+
+fn taken(ends: &Ends) -> Option<End> {
+    ends.lock().unwrap_or_else(PoisonError::into_inner).take()
+}
+
+fn too_long(limit: Duration, said: &str) -> Failed {
+    let said = if said.is_empty() { String::new() } else { format!(" What you said at the end: {said}") };
+    let minutes = limit.as_secs_f32() / 60.0;
+    fatal(format!("It took longer than {minutes} minutes and was stopped, so its work may be half done. Take a smaller step.{said}"))
 }
 
 /// For a round that can't even begin.
@@ -311,7 +330,7 @@ fn fatal(why: String) -> Failed {
     Failed { why, is_passing: false }
 }
 
-async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), Failed> {
+async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How, ends: &Ends) -> Result<(), Failed> {
     let (now, utc_offset) = (seconds(SystemTime::now()), c.utc_offset.unwrap_or(0));
     let is_own = key == OWN;
     let (text, writes, web) = if is_own {
@@ -356,22 +375,36 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), 
         tools.push("MemoryRead");
     }
     c.tools = Some(tools.into_iter().map(String::from).collect());
-    c.options.max_steps = how.steps;
+    (c.options.max_steps, c.options.wrap_up) = (how.steps, WRAP_UP);
+    // Within the whole time, with a bit to spare, since that began sooner and would else cut off the wrap-up with what was said in it.
+    // One that is too short for that has no time to end in order.
+    let spare = |t: Duration| (t / 20).min(Duration::from_secs(10));
+    c.options.max_time = how.time.and_then(|t| t.checked_sub(wrap_up_time(t) + spare(t))).filter(|t| !t.is_zero());
     c.options.system = format!("{ROUND}{}", if is_own { FREE } else { TASK });
-    let ends = Ends::default();
     // What they add as tools is only there if it is among those above.
     c.plugins = how.plugins;
     c.plugins.push(Arc::new(Ending { ends: ends.clone(), of_task: !is_own }));
 
     let mut agent = session::start(c).await.map_err(|e| fatal(format!("The round could not start: {e}.")))?.hears_first(text);
+    let (begun, max_time) = (tokio::time::Instant::now(), agent.options.max_time);
     let ended = agent.go_on(&mut |_| {}).await;
-    let said = ends.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let said = taken(ends);
     let unsaid = |did: String| End { did, ..End::default() };
     let end = match (said, ended) {
         // What it did counts, however the rest went.
         (Some(end), _) => end,
         (None, Ok(Ended::Answer(t))) if !t.trim().is_empty() => unsaid(t),
-        (None, Ok(Ended::StepLimit)) => unsaid(format!("The round was over after {} steps, before you said what came of it. Take smaller steps, and look at what is there.", how.steps)),
+        (None, Ok(Ended::StepLimit)) => {
+            let said = agent.last_words();
+            if let Some(limit) = how.time.filter(|_| max_time.is_some_and(|t| begun.elapsed() >= t)) {
+                return Err(too_long(limit, said));
+            }
+            let what = match said {
+                "" => "before you said what came of it".into(),
+                said => format!("and all you said of it was: {said:?}"),
+            };
+            unsaid(format!("The round was over after {} steps, {what}. Take smaller steps, and look at what is there.", how.steps))
+        }
         (None, Err(_)) if model.refused.load(Ordering::SeqCst) => unsaid("The round was over since its tokens were used up. Take smaller steps, and look at what is there.".into()),
         (None, Err(e)) => return Err(Failed { is_passing: e.may_pass(), why: e.to_string() }),
         (None, Ok(other)) => return Err(fatal(format!("The round did not come to an end: {other:?}."))),

@@ -81,10 +81,13 @@ impl Program {
     /// them on.
     pub(super) fn start(&self, command: &str, settings: &Settings) -> Result<Process, String> {
         let project = crate::settings::native(settings.project());
+        let mark = Mark::new();
         let mut wrap = CommandWrap::with_new(&self.path, |c| {
             settings.env.strip(c, &crate::effects::programs(command));
             // Else `cd -` and `~-` lead to where the user was before, and the check of the command knows nothing of that.
             c.env_remove("OLDPWD");
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            c.env(MARK, &mark.0);
             if self.is_bash && cfg!(windows) {
                 // Git Bash changes backslashes, quotes and line ends in its arguments, but not in its environment.
                 // The variable is put into the text and removed before the command runs.
@@ -108,17 +111,71 @@ impl Program {
         wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject); // no console window
         #[cfg(unix)]
         wrap.wrap(ProcessGroup::leader());
-        wrap.spawn().map(Process).map_err(|e| format!("The command could not start: {e}."))
+        wrap.spawn().map(|child| Process(child, mark)).map_err(|e| format!("The command could not start: {e}."))
     }
 }
 
+/// The variable with which all that a command starts can be found again.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MARK: &str = "MISAN_RUN_ID";
+
+/// Tells the processes of one command from those of all others.
+pub(super) struct Mark(#[cfg(any(target_os = "linux", target_os = "android"))] String);
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl Mark {
+    fn new() -> Mark {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        // Another run of the program can have had the same process id.
+        Mark(format!("{}-{since}-{}", std::process::id(), LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+    }
+
+    /// Those that lost their parent and have a session of their own are found by nothing else.
+    fn kill(&self) {
+        let mark = format!("{MARK}={}", self.0);
+        let has_it = |pid: &u32| {
+            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+            env.split(|b| *b == 0).any(|v| v == mark.as_bytes())
+        };
+        // Again, since one can start another before it is killed.
+        for _ in 0..5 {
+            let all: Vec<_> = parents().into_iter().map(|(pid, _)| pid).filter(|p| *p > 1 && *p != std::process::id()).filter(has_it).collect();
+            if all.is_empty() {
+                return;
+            }
+            kill_each(&all);
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+impl Mark {
+    fn new() -> Mark {
+        Mark()
+    }
+    fn kill(&self) {}
+}
+
 /// A command that was started. When this is dropped, it is killed with everything it started.
-pub(super) struct Process(pub(super) Box<dyn ChildWrapper>);
+pub(super) struct Process(pub(super) Box<dyn ChildWrapper>, Mark);
+
+impl Process {
+    /// Stops the command. If it came to its end before, what it cut loose is meant to outlive it, such as a program that keeps keys,
+    /// and goes on.
+    fn stop(&mut self) {
+        let runs = self.0.id().is_some();
+        kill(self.0.as_mut());
+        if runs {
+            self.1.kill();
+        }
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
         // On Unix, KillOnDrop alone would only reach the shell itself.
-        kill(self.0.as_mut());
+        self.stop();
     }
 }
 
@@ -394,7 +451,7 @@ impl Tool for Shell {
                 return Output { started: vec![id], ..Output::ok(text) };
             }
             if ended.is_none() {
-                kill(process.0.as_mut());
+                process.stop();
                 let _ = tokio::time::timeout(PATIENCE, exit(process.0.as_mut())).await;
             }
             // On Unix a program left running holds the pipe, as may one that escaped the kill.

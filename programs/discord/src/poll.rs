@@ -61,7 +61,8 @@ impl Tool for PollTool {
     }
 
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
-        read(input).map(|_| Access::Own.into())
+        // Others see it, like all that is posted.
+        read(input).map(|_| Plan { own_text: true, ..Access::Outside.into() })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
