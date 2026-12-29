@@ -7,6 +7,7 @@
 //!   becomes free again.
 //! - **Every change** is noted and wakes those who listen to [`CHANNEL`]. Whoever was away reads what they missed
 //!   ([`Task::news`]).
+//! - **Goal mode** lets one agent work on a task until it ends, with its tools, limits, checks and budget ([`Goals::mode`]).
 //!
 //! The graph is data. Nothing in it is a yes to anything, and to a model it comes as the text of others. Programs call this for the
 //! user. What a tool of a model may do with it is up to that tool.

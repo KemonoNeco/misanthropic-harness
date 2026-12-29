@@ -393,7 +393,8 @@ pub struct Change {
     pub who: String,
     /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About limits: `limit` and `changed`, if there is a
     /// change where none may be. `suggested` is a proof that an agent has in mind. About the work of one agent: `session`, with the number
-    /// of the one that works on it, `said`, with its last words, and `budget`, if the user set another one.
+    /// of the one that works on it, `said`, with its last words, `tests`, with what looks like a test and was changed, and `budget`, if the
+    /// user set another one.
     pub what: String,
     pub node: Option<NodeId>,
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].

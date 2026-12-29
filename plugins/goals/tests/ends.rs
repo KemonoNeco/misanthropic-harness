@@ -3,6 +3,8 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "common/working.rs"]
+mod working;
 #[path = "../../../crates/database/tests/common/mod.rs"]
 mod line;
 use common::*;
@@ -11,7 +13,7 @@ use line::{Between, COMMIT};
 use misan_database::testing::{beside, Own};
 use misan_database::{Database, Place};
 use misan_harness::agent::Agent;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict};
+use misan_harness::guard::{Answer, Approver, Case, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Ending, Plugin, Registry};
 use misan_harness::review::Review;
@@ -20,94 +22,10 @@ use misan_harness::settings::Settings;
 use misan_plugin_goals::*;
 use misan_testkit::{calls, says};
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-
-/// The system prompt, the tools and the messages of a request.
-type Sent = (String, Vec<String>, Vec<Message>);
-type Reacts = dyn Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync;
-
-/// Reacts to each request, which it gets with the number of those before it. It counts what it said that each took.
-struct Does {
-    react: Box<Reacts>,
-    sent: Mutex<Vec<Sent>>,
-    took: AtomicU64,
-    slow: Duration,
-}
-
-impl Does {
-    fn new(react: impl Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync + 'static) -> Arc<Does> {
-        Does::slow(Duration::ZERO, react)
-    }
-    fn slow(slow: Duration, react: impl Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync + 'static) -> Arc<Does> {
-        Arc::new(Does { react: Box::new(react), sent: Mutex::default(), took: AtomicU64::new(0), slow })
-    }
-    fn count(&self) -> usize {
-        self.sent.lock().unwrap().len()
-    }
-    /// All that the model was told in its last request, as text.
-    fn last(&self) -> String {
-        format!("{:?}", self.sent.lock().unwrap().last().unwrap().2)
-    }
-}
-
-impl Model for Does {
-    fn name(&self) -> &str {
-        "does"
-    }
-    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        let n = {
-            let mut sent = self.sent.lock().unwrap();
-            sent.push((r.system.into(), r.tools.iter().map(|t| format!("{} {}", t.name, t.schema)).collect(), r.messages.to_vec()));
-            sent.len() - 1
-        };
-        Box::pin(async move {
-            tokio::time::sleep(self.slow).await;
-            let reply = (self.react)(&r, n)?;
-            heard(&reply.text);
-            self.took.fetch_add(reply.usage.input + reply.usage.output, SeqCst);
-            Ok(reply)
-        })
-    }
-}
-
-fn took(input: u64, output: u64, r: Reply) -> Reply {
-    Reply { usage: Usage { input, output, cached: None }, ..r }
-}
-
-fn bash(command: &str) -> Reply {
-    calls(&[("Bash", json!({"command": command}))])
-}
-
-/// Gives always the same answer, after a while.
-struct User {
-    answer: Answer,
-    after: Duration,
-    asked: Mutex<Vec<Question>>,
-}
-
-impl User {
-    fn new(answer: Answer) -> Arc<User> {
-        Arc::new(User { answer, after: Duration::ZERO, asked: Mutex::default() })
-    }
-    fn commands(&self) -> Vec<String> {
-        self.asked.lock().unwrap().iter().map(|q| q.input["command"].as_str().unwrap_or(&q.tool).to_string()).collect()
-    }
-}
-
-impl Approver for User {
-    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        self.asked.lock().unwrap().push(q.clone());
-        Box::pin(async {
-            tokio::time::sleep(self.after).await;
-            self.answer.clone()
-        })
-    }
-    fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(async { None })
-    }
-}
+use working::*;
 
 /// Stands in for the real proof: it runs the command of each open goal, and closes the goal if that worked.
 struct Checks(Place, AtomicUsize);
@@ -191,10 +109,6 @@ impl S {
         let mut agent = self.session(&mode, model, user, |_| {}).await;
         mode.work(&mut agent, &mut |_| {}).await.unwrap()
     }
-}
-
-fn small(rounds: u32, tokens: u64, time: u64) -> Budget {
-    Budget { rounds, tokens, time: Duration::from_secs(time) }
 }
 
 // The five ends of N10, criterion 3.1.

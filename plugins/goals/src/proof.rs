@@ -7,24 +7,25 @@
 //! - **It has to be the newest word.** It counts if it ran after the goal was set and no call that may have changed a file came
 //!   since, with the exact command of the user and in the folder of the task, and if all that is frozen was the same before it
 //!   and after it.
-//! - **Nothing runs beside it** that this session started, since nobody sees what that changes, and when.
+//! - **Nothing runs beside it** that this session started, since nobody sees what that changes, and when. The user hears what it is.
 //! - **A check can change files too**, such as a formatter. Then the goals that were proven before it are looked at again.
 
 use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen;
 use crate::measure::Before;
 use crate::graph::{change, Said};
-use crate::{clean, lock_graph, mark, wrong, Error, Goals, Kind, Node, NodeId, Proof, State, Task, TaskId, TaskState, Try, View};
+use crate::{clean, lock_graph, mark, wrong, Error, Goals, Kind, Looked, Node, NodeId, Proof, Proves, State, Task, TaskId, TaskState};
+use crate::{Try, View, Words};
 use futures::future::BoxFuture;
 use misan_database::{Row, Work};
 use misan_harness::plugin::{Ending, Events, Hooks, Plugin, Registry};
 use misan_harness::settings::display;
 use misan_harness::tools::jobs::Jobs;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 /// Bytes of the end of a check's output that the agent gets.
@@ -36,14 +37,17 @@ pub(crate) const LONGEST: Duration = Duration::from_secs(600);
 /// After so many failures that are all the same, with nothing done in between, the agent isn't sent back again.
 const STUCK: u32 = 3;
 /// So often a check runs in one look, if other checks change files after it.
-const RUNS: u32 = 2;
+pub(crate) const RUNS: u32 = 2;
+/// Bytes of what the proofs of all goals say, and at least of each. What is left out of one is its middle.
+const ALL: usize = 9_000;
+const EACH: usize = 1_500;
 
 /// Looks after the proofs of a task in one session: it saves the calls, keeps the frozen files as they are, and looks for the
 /// proofs.
 ///
 /// As a plugin it does all of it: whenever the main agent ends its turn with no work left open, it looks for the proof of each
 /// open goal, and sends the agent back with what is missing. A plugin of its own can use [`Proofs::watch`] instead and decide
-/// itself.
+/// itself, as goal mode does ([`Goals::mode`]). Never use both in one session, or each check runs twice.
 #[derive(Clone)]
 pub struct Proofs {
     task: Task,
@@ -55,6 +59,10 @@ pub struct Prover {
     seen: Arc<Seen>,
     project: PathBuf,
     jobs: Arc<Jobs>,
+    /// For what is up to the user and not to the agent.
+    events: Events,
+    /// What they were told already.
+    told: Arc<Mutex<HashSet<String>>>,
 }
 
 /// Forgets a check that is broken off.
@@ -87,6 +95,8 @@ pub enum Came {
     NotRun(String),
     /// The user has to look ([`Task::looked`]).
     NeedsLook,
+    /// Something went wrong on the way, such as with the database, so nobody knows. Tell the user. With the reason.
+    Unknown(String),
 }
 
 /// What a goal is to be closed by.
@@ -219,7 +229,7 @@ impl Proofs {
         frozen::register(&project, &info.frozen, to);
         let seen = Arc::new(Seen::new(self.task.clone(), to.session(), to.settings().clone(), &project).map_err(io::Error::other)?);
         to.hooks(Sees(seen.clone()));
-        Ok(Prover { seen, project, jobs: to.jobs() })
+        Ok(Prover { seen, project, jobs: to.jobs(), events: to.events(), told: Arc::default() })
     }
 }
 
@@ -231,8 +241,7 @@ impl Plugin for Proofs {
     fn register(&self, to: &mut Registry) -> io::Result<()> {
         let most = self.task.view().info().map_err(io::Error::other)?.budget.rounds;
         let prover = self.watch(to)?;
-        let events = to.events();
-        to.hooks(AtEnd { prover, most, events });
+        to.hooks(AtEnd { prover, most });
         Ok(())
     }
 }
@@ -240,8 +249,6 @@ impl Plugin for Proofs {
 struct AtEnd {
     prover: Prover,
     most: u32,
-    /// For what is up to the user and not to the agent.
-    events: Events,
 }
 
 impl Hooks for AtEnd {
@@ -259,20 +266,20 @@ impl Hooks for AtEnd {
             let tried = match tried {
                 Ok(tried) => tried,
                 Err(e) => {
-                    self.events.tell(&format!("The proofs of the goals could not be looked for: {e}"), json!({}));
+                    self.prover.events.tell(&format!("The proofs of the goals could not be looked for: {e}"), json!({}));
                     return None;
                 }
             };
             for t in &tried {
                 let text = match &t.came {
-                    Came::NotRun(why) => format!("Goal {} could not be proven. {why}", t.goal),
+                    Came::NotRun(why) | Came::Unknown(why) => format!("Goal {} could not be proven. {why}", t.goal),
                     // Nobody else would hear why it ended here.
                     Came::Failed { why, same } if *same >= STUCK => {
                         format!("Goal {} is not reached, and the agent does nothing more about it. {why}", t.goal)
                     }
                     _ => continue,
                 };
-                self.events.tell(&text, json!({"goal": t.goal.0}));
+                self.prover.events.tell(&text, json!({"goal": t.goal.0}));
             }
             Prover::sends_back(&tried)
         })
@@ -301,9 +308,7 @@ impl Prover {
 
     /// Whether an item is still to be done, so that it is too early for a proof. After an error nobody knows, so tell the user.
     pub async fn has_open_work(&self) -> Result<bool, Error> {
-        let graph = self.blocking(|p| p.seen.task.view().graph()).await?;
-        let is_open = |n: &Node| n.kind == Kind::Item && matches!(n.state, State::Open | State::Claimed | State::Reported);
-        Ok(graph.nodes.iter().any(is_open))
+        self.blocking(|p| Ok(!p.seen.task.view().open_items()?.is_empty())).await
     }
 
     /// Looks for the proof of this goal, or of all that are open, one after another. Call it from [`Hooks::turn_ending`] of the
@@ -323,7 +328,7 @@ impl Prover {
                 Some(Proof::Measure { .. }) => self.count(n.id).await,
                 Some(Proof::Look) | None => Ok(Came::NeedsLook),
             };
-            all.insert(n.id.0, came.unwrap_or_else(|e| Came::NotRun(e.to_string())));
+            all.insert(n.id.0, came.unwrap_or_else(|e| Came::Unknown(e.to_string())));
             let Some(why) = changed else { continue };
             for again in self.open(goal).await? {
                 let id = again.id;
@@ -356,7 +361,15 @@ impl Prover {
         .await
     }
 
-    /// What this session started and still runs. Nobody sees what it changes, so nothing is proven beside it.
+    /// Tells the user this, but not again and again.
+    fn tells_once(&self, text: String, data: Value) {
+        if self.told.lock().unwrap_or_else(PoisonError::into_inner).insert(text.clone()) {
+            self.events.tell(&text, data);
+        }
+    }
+
+    /// What this session started and still runs. Nobody sees what it changes, so nothing is proven beside it. The user hears which it is,
+    /// since a server never ends by itself.
     fn beside(&self) -> Option<String> {
         const NAMED: usize = 5;
         let all = self.jobs.running();
@@ -366,9 +379,17 @@ impl Prover {
         };
         let list: Vec<String> = all.iter().take(NAMED).map(one).collect();
         let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
+        if all.is_empty() {
+            return None;
+        }
+        let list = format!("{}{more}", list.join("\n"));
+        let ids: Vec<_> = all.iter().map(|(id, _)| id).collect();
+        let text = "No goal can be proven while something that the agent started runs in the background, since it could change files unseen. The \
+                    agent was told to wait for it or to stop it. This still runs:";
+        self.tells_once(format!("{text}\n{list}"), json!({"running": ids}));
         let text = "Nothing can be proven while something runs in the background, since it could change files unseen. Wait until it is over, \
                     or stop it with TaskStop. This still runs:";
-        (!all.is_empty()).then(|| format!("{text}\n{}{more}", list.join("\n")))
+        Some(format!("{text}\n{list}"))
     }
 
     /// The text that sends the agent back to work, if there is something that it can do. Not if it only runs in circles.
@@ -421,11 +442,9 @@ impl Prover {
             } else if !came.ran {
                 format!("Its check did not run: {text}")
             } else if is_own {
-                listed(
-                    "The check itself wrote new files into what is frozen, so it doesn't count:",
-                    &bad,
-                    "Only the user can change that: freeze it as it is now, or set the goal with a command that writes them elsewhere.",
-                )
+                // What to do comes first, since a long list can be cut.
+                let first = format!("The check itself wrote new files into what is frozen, so it doesn't count. {ELSEWHERE} These are new:");
+                listed(&first, &bad, "")
             } else if !bad.is_empty() && !came.error {
                 touched("while its check ran", &bad)
             } else {
@@ -566,6 +585,54 @@ impl Prover {
     }
 }
 
+/// The proofs that goal mode looks at. When it is enough is up to goal mode, so all that the agent can work on goes there, also what
+/// [`Prover::sends_back`] would keep back.
+impl Proves for Prover {
+    fn looks<'a>(&'a self, _: &'a Task, turn: &'a Ending<'a>) -> BoxFuture<'a, Looked> {
+        Box::pin(async move {
+            match self.try_at_end(turn, None).await {
+                Ok(tried) => self.sum_up(&tried),
+                Err(e) => Looked::Unknown(e.to_string()),
+            }
+        })
+    }
+}
+
+impl Prover {
+    fn sum_up(&self, tried: &[Tried]) -> Looked {
+        let is_failed = |t: &&Tried| matches!(t.came, Came::Failed { .. });
+        let each = (ALL / tried.iter().filter(is_failed).count().max(1)).max(EACH);
+        let (mut work, mut unknown, mut user, mut is_again) = (vec![], vec![], vec![], true);
+        for Tried { goal, came } in tried {
+            match came {
+                Came::Proven => {}
+                Came::Failed { why, same } => {
+                    is_again &= *same > 1;
+                    work.push(format!("Goal {goal}: {}", without_middle(why, each)));
+                }
+                Came::Unknown(why) => unknown.push(format!("Goal {goal} could not be looked at. {why}")),
+                Came::NotRun(why) => user.push(format!("Goal {goal} could not be proven. {why}")),
+                Came::NeedsLook => user.push(format!("Goal {goal} is reached once you have looked at it and say so.")),
+            }
+        }
+        if !work.is_empty() {
+            // The agent goes on, so nobody else would tell them now.
+            unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
+            let (from_others, folders) = {
+                let (from_others, folders) = self.seen.heard().unwrap_or((true, vec![]));
+                (from_others, folders.into_iter().map(PathBuf::from).collect())
+            };
+            let words = Words { text: work.join("\n\n"), from_others, folders };
+            return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
+        }
+        if !unknown.is_empty() {
+            user.into_iter().for_each(|t| self.tells_once(t, json!({})));
+            return Looked::Unknown(unknown.join("\n"));
+        }
+        if user.is_empty() { Looked::Reached } else { Looked::NeedsUser(user.join("\n")) }
+    }
+}
+
 /// Puts down what came of a look at a goal, and gives its number.
 #[allow(clippy::too_many_arguments)]
 fn result(
@@ -585,17 +652,38 @@ fn result(
     added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
 }
 
+/// How a goal is set so that its check leaves what is frozen alone.
+const ELSEWHERE: &str = "Only the user can change that: set the goal with a command that writes such files elsewhere or not at all (for \
+                         Python, with `PYTHONDONTWRITEBYTECODE=1` before it), freeze only the files that matter instead of the whole folder, \
+                         or freeze the folder again as it is now.";
+
 /// What the agent hears of frozen files that are different.
 fn touched(when: &str, bad: &[String]) -> String {
     let first = format!("Files that the user froze were different {when}, so it doesn't count:");
-    listed(&first, bad, "Put them back as they were. If you can't, tell the user.")
+    let new = "Delete these files. If running the tests brings them back, tell the user";
+    let last = match bad.iter().all(|l| l.ends_with(" is new")) {
+        true => format!("{new}. {ELSEWHERE}"),
+        false => "Put them back as they were. If you can't, tell the user.".into(),
+    };
+    listed(&first, bad, &last)
+}
+
+/// A text of at most about this many bytes, with its start and more of its end.
+fn without_middle(text: &str, most: usize) -> String {
+    if text.len() <= most {
+        return text.into();
+    }
+    let start = &text[..text.floor_char_boundary(most / 4)];
+    let end = &text[text.ceil_char_boundary(text.len() - most * 3 / 4)..];
+    format!("{start}\n[{} bytes left out here]\n{end}", text.len() - start.len() - end.len())
 }
 
 /// The first of these lines between two others.
 fn listed(first: &str, all: &[String], last: &str) -> String {
     const NAMED: usize = 20;
     let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
-    format!("{first}\n{}{more}\n{last}", all[..all.len().min(NAMED)].join("\n"))
+    let last = if last.is_empty() { String::new() } else { format!("\n{last}") };
+    format!("{first}\n{}{more}{last}", all[..all.len().min(NAMED)].join("\n"))
 }
 
 /// What the agent hears of a check that failed: the end of its output, where most programs say what is wrong.

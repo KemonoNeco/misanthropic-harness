@@ -296,21 +296,28 @@ impl Task {
     ///
     /// Ask before and after each item, and before the task ends. It reads all files below the limits.
     pub fn look_over(&self, project: &Path) -> Result<Vec<String>, Error> {
-        self.compare(project, false)
+        let (found, done) = self.look_over_each(project);
+        done.map(|()| found.into_iter().flat_map(|(_, lines)| lines).collect())
+    }
+
+    /// The same, with the limit that the lines are about. What was found before an error is not found again, so it comes beside that.
+    pub(crate) fn look_over_each(&self, project: &Path) -> (Vec<(Limit, Vec<String>)>, Result<(), Error>) {
+        let mut all = vec![];
+        let done = self.compare(project, false, &mut all);
+        (all, done)
     }
 
     /// Keeps how the files below new limits are, for a later [`Task::look_over`]. Those that were looked at are left to that.
     pub(crate) fn first_look(&self, project: &Path) -> Result<(), Error> {
-        self.compare(project, true).map(|_| ())
+        self.compare(project, true, &mut vec![])
     }
 
-    fn compare(&self, project: &Path, only_new: bool) -> Result<Vec<String>, Error> {
+    fn compare(&self, project: &Path, only_new: bool, all: &mut Vec<(Limit, Vec<String>)>) -> Result<(), Error> {
         let state = self.view().info()?.state;
         if state.has_ended() {
             return wrong(format!("Task {} has ended ({state}), so nothing in it can change.", self.id()));
         }
         let project = project.canonicalize().map_err(|e| Error::Other(format!("Can't look at {}: {e}", display(project))))?;
-        let mut all = vec![];
         let sql = "SELECT id FROM goal_limits WHERE task = $1 AND state = 'on' AND NOT (looked AND $2)";
         let wanted = self.db().look(|w| w.rows(sql, &[&self.id().0, &only_new]))?;
         let wanted: Vec<i64> = wanted.iter().map(|r| r.get(0)).collect();
@@ -341,9 +348,11 @@ impl Task {
                 let words = told[..told.len().min(NAMED)].join("\n") + &more;
                 note(w, self.id(), self.who(), "changed", None, &words)
             })?;
-            all.extend(told);
+            if !told.is_empty() {
+                all.push((limit, told));
+            }
         }
-        Ok(all)
+        Ok(())
     }
 }
 

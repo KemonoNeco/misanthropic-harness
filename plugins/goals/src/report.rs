@@ -1,6 +1,7 @@
 //! Tells the user how a task stands and how it ended. All of it is read from the database, so it is the same after a restart,
 //! in another program, and before the work begins.
 
+use crate::frozen::in_one_line;
 use crate::meter::short;
 use crate::types::*;
 use crate::{Error, View};
@@ -9,6 +10,8 @@ use std::fmt;
 /// Bytes of a goal, and of what the agent said last.
 const GOAL: usize = 1_000;
 const SAID: usize = 6_000;
+/// Files that are named under each heading.
+const FILES: usize = 100;
 
 /// How a task stands, for the user. No model gets it, since nothing says where its texts come from.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +28,13 @@ pub struct Report {
     /// Commands that the agent started and that still run in its session, as of the end of [`Mode::work`](crate::Mode::work).
     /// Nobody else knows of them, so a report that is read from the database names none.
     pub runs: Vec<String>,
+    /// What nobody may change while the task is worked on, and what an agent only suggests for that. The user can drop each, or let one
+    /// hold that is only suggested ([`Task::drop_limit`](crate::Task::drop_limit), [`Task::hold_limit`](crate::Task::hold_limit)).
+    pub limits: Vec<Limit>,
+    /// What changed there all the same, as far as it was compared, a line for each file.
+    pub broken: Vec<String>,
+    /// The files that look like tests, are not frozen and are different since the task was set, as of the end of the work.
+    pub tests: Vec<String>,
 }
 
 impl View {
@@ -41,6 +51,9 @@ impl View {
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
             runs: vec![],
+            limits: self.limits()?.into_iter().filter(|l| l.state != LimitState::Dropped).collect(),
+            broken: self.broken_limits()?.iter().map(|l| in_one_line(l)).collect(),
+            tests: last.remove("tests").unwrap_or_default().lines().map(String::from).collect(),
             task,
         })
     }
@@ -52,6 +65,16 @@ fn proof(p: &Proof) -> String {
         Proof::Measure { pattern, percent } => format!("{percent}% of the files that fit {pattern} are checked"),
         Proof::Look => "you look at it".into(),
     }
+}
+
+/// These files under a heading, or nothing if there are none.
+fn listed(f: &mut fmt::Formatter, heading: &str, all: &[String]) -> fmt::Result {
+    if all.is_empty() {
+        return Ok(());
+    }
+    writeln!(f, "{heading}")?;
+    all.iter().take(FILES).try_for_each(|l| writeln!(f, "- {l}"))?;
+    if all.len() > FILES { writeln!(f, "- and {} more", all.len() - FILES) } else { Ok(()) }
 }
 
 impl fmt::Display for Report {
@@ -92,6 +115,15 @@ impl fmt::Display for Report {
         if !self.runs.is_empty() {
             writeln!(f, "Still running: {}. Whoever closes the session ends it.", self.runs.join("; "))?;
         }
+        for l in &self.limits {
+            let (path, words) = (in_one_line(&l.path), short(&in_one_line(l.words.trim()), GOAL));
+            match l.state {
+                LimitState::On => writeln!(f, "Nobody may change {path}: \"{words}\". You can drop this limit ({}).", l.id)?,
+                _ => writeln!(f, "Suggested: nobody may change {path}, \"{words}\". You can let this limit ({}) hold, or drop it.", l.id)?,
+            }
+        }
+        listed(f, "Changed though nobody may change it. Nobody can tell who did it, so it may have been you:", &self.broken)?;
+        listed(f, "Look at these. They look like tests, were not frozen, and are different since the goal was set:", &self.tests)?;
         if t.state == TaskState::OutOfBudget {
             // One that is not at its limit had no room for the next request.
             let (u, b) = (&t.used, &t.budget);

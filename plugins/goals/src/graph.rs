@@ -321,13 +321,35 @@ impl View {
         self.db.look(|w| w.rows(sql, &[&self.id.0, &after])).map(changes)
     }
 
-    /// The last session of its one agent, and what that said last, if there was one.
+    /// The work items that are still to be done, so that it is too early for a proof.
+    pub(crate) fn open_items(&self) -> Result<Vec<NodeId>, Error> {
+        let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('open', 'claimed', 'reported') ORDER BY id";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| NodeId(r.get(0))).collect())
+    }
+
+    /// What was changed below the limits of the user, as [`Task::look_over`] found it, a line for each.
+    pub(crate) fn broken_limits(&self) -> Result<Vec<String>, Error> {
+        let sql = "SELECT words FROM goal_events WHERE task = $1 AND what = 'changed' ORDER BY id";
+        let all = self.db.look(|w| w.rows(sql, &[&self.id.0]))?;
+        let mut told = Vec::<String>::new();
+        for line in all.iter().flat_map(|r| r.get::<_, &str>(0).lines()) {
+            if !told.iter().any(|t| t == line) {
+                told.push(line.into());
+            }
+        }
+        Ok(told)
+    }
+
+    /// The last session of its one agent, what that said last, and the tests that it changed, if there are any.
     pub(crate) fn last_words(&self) -> Result<HashMap<String, String>, Error> {
-        let sql = "SELECT DISTINCT ON (what) what, words FROM goal_events WHERE task = $1 AND what IN ('session', 'said')
+        let sql = "SELECT DISTINCT ON (what) what, words FROM goal_events WHERE task = $1 AND what IN ('session', 'said', 'tests')
                    ORDER BY what, id DESC";
         Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
     }
 }
+
+/// Why goals are open again once a task goes on after its end.
+const ENDED: &str = "The task had ended, and files may have changed since.";
 
 /// The name that says what it is for in a later task.
 pub type Earlier = View;
@@ -551,7 +573,7 @@ impl Task {
             old => {
                 self.become_(w, TaskState::Waiting, "")?;
                 // Nothing was noted in it since it ended.
-                if old.has_ended() { changed(w, self, "The task had ended, and files may have changed since.") } else { Ok(()) }
+                if old.has_ended() { changed(w, self, ENDED) } else { Ok(()) }
             }
         })
     }
@@ -574,7 +596,10 @@ impl Task {
             // In one step, or it could be started with the old budget in between.
             let waits = (!matches!(state, TaskState::Waiting | TaskState::Running)).then_some(TaskState::Waiting);
             self.allow(w, budget, waits)?;
-            if waits.is_some() { note(w, self.id(), &self.who, TaskState::Waiting.name(), None, "") } else { Ok(()) }
+            if waits.is_some() {
+                note(w, self.id(), &self.who, TaskState::Waiting.name(), None, "")?;
+            }
+            if state.has_ended() { changed(w, self, ENDED) } else { Ok(()) }
         })
     }
 
