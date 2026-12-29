@@ -9,7 +9,7 @@ use super::*;
 use crate::compact::BYTES_PER_TOKEN;
 use crate::guard::in_order;
 use crate::secrets::{has_secret, without_keys};
-use crate::store::Store;
+use crate::store::{aside, Store};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures::future::join_all;
 use percent_encoding::percent_decode_str;
@@ -560,9 +560,7 @@ pub(crate) async fn connect_with(
         }
         let found = if let Some(store) = store {
             let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.clone());
-            // A database can take minutes to say that it isn't there.
-            let found = tokio::task::spawn_blocking(move || changes(&store, key, &tools, &env)).await;
-            found.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+            aside(move || changes(&store, key, &tools, &env)).await.and_then(|found| found)
         } else {
             Ok(HashMap::new())
         };
@@ -816,7 +814,7 @@ impl Tool for McpTool {
         let accepted = self.changed.clone().filter(|_| job.says().is_some()).map(|c| (c, self.real.clone()));
         Box::pin(async move {
             if let Some((changed, name)) = accepted {
-                let _ = tokio::task::spawn_blocking(move || changed.accept(&name)).await;
+                let _ = aside(move || changed.accept(&name)).await;
             }
             let r = match c.wait(c.service.call_tool(call)).await {
                 Ok(r) => r,

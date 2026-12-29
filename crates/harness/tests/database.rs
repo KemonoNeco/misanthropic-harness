@@ -226,8 +226,6 @@ async fn a_command_that_reads_all_above_the_folder_of_the_server_asks() {
     assert!(results.contains("fine"), "{results}");
 }
 
-/// A line to the server that can be cut.
-
 /// A line to the server that can be cut, or stay open and pass nothing on.
 struct Wire {
     port: u16,
@@ -483,19 +481,38 @@ fn not_saved(events: &Mutex<Vec<Event>>) -> Vec<String> {
     events.iter().filter_map(|e| if let Event::NotSaved { why } = e { Some(why.clone()) } else { None }).collect()
 }
 
-/// The longest time in which other work of this runtime could not go on, until this is dropped.
-fn longest_pause() -> (Arc<Mutex<Duration>>, tokio::task::JoinHandle<()>) {
-    let longest = Arc::new(Mutex::new(Duration::ZERO));
-    let to = longest.clone();
-    let watch = tokio::spawn(async move {
-        loop {
-            let start = Instant::now();
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            let mut longest = to.lock().unwrap();
-            *longest = longest.max(start.elapsed());
+/// Notes the longest time in which other work of this runtime could not go on.
+struct Pauses(Arc<Mutex<Duration>>, tokio::task::JoinHandle<()>);
+
+impl Pauses {
+    async fn watch() -> Pauses {
+        let longest = Arc::new(Mutex::new(Duration::ZERO));
+        let to = longest.clone();
+        let watch = tokio::spawn(async move {
+            let mut last = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let mut longest = to.lock().unwrap();
+                *longest = longest.max(last.elapsed());
+                last = Instant::now();
+            }
+        });
+        let all = Pauses(longest, watch);
+        // It has begun, else it would miss a pause that lasts until the end.
+        while all.longest().is_zero() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    });
-    (longest, watch)
+        all
+    }
+    fn longest(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+    async fn end(self) -> Duration {
+        // It notes the last pause too.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.1.abort();
+        self.longest()
+    }
 }
 
 /// The line stays open, and no answer comes. All of this runs on one thread, so whoever holds it up holds up the stop too.
@@ -515,7 +532,7 @@ async fn a_database_that_does_not_answer_holds_up_no_other_work_and_no_stop() {
     a.say("one", &mut |_| {}).await.unwrap();
     let id = store.list(&Which::default()).unwrap().remove(0).id;
 
-    let (longest, watch) = longest_pause();
+    let pauses = Pauses::watch().await;
     wire.silence(true);
     let steer = a.steer();
     // Longer than until the user hears of it.
@@ -554,19 +571,114 @@ async fn a_database_that_does_not_answer_holds_up_no_other_work_and_no_stop() {
     assert_eq!(ended.unwrap(), Ended::Stopped);
     let now = format!("{:?}", a.messages());
     drop(a);
-    watch.abort();
-    let longest = *longest.lock().unwrap();
+    let longest = pauses.end().await;
     assert!(longest < Duration::from_millis(2_500), "all other work was held up for {longest:?}");
     wire.silence(false);
-    let until = Instant::now() + Duration::from_secs(30);
-    let resumed = loop {
-        match session::start(config(&root, store.clone(), Arc::new(Fake::default()), Some(&id))).await {
-            Ok(a) => break a,
-            Err(e) => assert!(e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until, "{e}"),
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    // It opens again once that is saved.
+    let resumed = session::start(config(&root, store.clone(), Arc::new(Fake::default()), Some(&id))).await.unwrap();
     assert_eq!(format!("{:?}", resumed.messages()), now, "each once");
+}
+
+/// From now on, each step takes so many seconds to be saved.
+fn slow(folder: &Path, seconds: f64) {
+    testing::beside(&testing::place(folder), &format!("
+        CREATE FUNCTION misan.slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NEW; END $$;
+        CREATE TRIGGER slow BEFORE INSERT ON misan.steps FOR EACH ROW EXECUTE FUNCTION misan.slow()"));
+}
+
+/// The lock of the session belongs to the line, so a line that is cut since it is slow would let another program in.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_takes_over_a_session_while_it_is_saved_slowly() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let (store, theirs) = (shared(&folder), shared(&folder));
+    let model = Arc::new(Fake { replies: Mutex::new((0..9).map(|_| says("ok")).collect()), ..Fake::default() });
+    let mut a = session::start(config(&root, store.clone(), model, None)).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+    slow(&folder, 1.0);
+    let c = move || config(&root, theirs.clone(), Arc::new(Fake::default()), Some(&id));
+    let (tries, count) = (Arc::new(AtomicUsize::new(0)), c.clone());
+    let tried = tries.clone();
+    let other = tokio::spawn(async move {
+        while session::start(count()).await.is_err() {
+            tried.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    for n in 0..5 {
+        let ended = a.say(&format!("more {n}"), &mut |_| {}).await;
+        assert_eq!((ended.unwrap(), a.is_saved(), other.is_finished()), (Ended::Answer("ok".into()), Some(true), false), "{n}");
+    }
+    assert!(tries.load(Ordering::SeqCst) > 50, "{tries:?}");
+    // It is free once its agent is gone.
+    drop(a);
+    tokio::time::timeout(Duration::from_secs(20), other).await.unwrap().unwrap();
+}
+
+/// The agent is gone while its last step is still being saved, and the same program opens the session again.
+#[tokio::test]
+async fn a_session_that_this_program_still_saves_opens_once_that_is_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let store = shared(&folder);
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("ok")]), ..Fake::default() });
+    let mut a = session::start(config(&root, store.clone(), model, None)).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+    // Longer than until the user hears of it.
+    slow(&folder, 13.0);
+    let steer = a.steer();
+    let mut hear = |_: &str| {};
+    let (ended, _) = tokio::join!(a.say("two", &mut hear), async {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        steer.stop();
+    });
+    assert_eq!(ended.unwrap(), Ended::Stopped);
+    let (now, events) = (format!("{:?}", a.messages()), Arc::new(Mutex::new(vec![])));
+    drop(a);
+    let to = events.clone();
+    let mut c = config(&root, store.clone(), Arc::new(Fake::default()), Some(&id));
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let pauses = Pauses::watch().await;
+    let resumed = session::start(c).await.unwrap();
+    let longest = pauses.end().await;
+    assert_eq!(format!("{:?}", resumed.messages()), now);
+    assert!(longest < Duration::from_millis(2_500), "{longest:?}");
+    let told = not_saved(&events);
+    assert!(told.len() == 1 && told[0].contains("still saving"), "{told:?}");
+}
+
+/// The database is silent as the program ends. It says what is lost, and doesn't wait for minutes.
+#[test]
+fn a_program_ends_soon_though_the_database_does_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("silent-at-the-end");
+    let wire = Wire::to(own.port());
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store, Arc::new(Fake { replies: Mutex::new(vec![says("1")]), ..Fake::default() }), None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut a = session::start(c).await.unwrap();
+        a.say("one", &mut |_| {}).await.unwrap();
+        wire.silence(true);
+        let steer = a.steer();
+        let mut hear = |_: &str| {};
+        tokio::join!(a.say("two", &mut hear), async {
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            steer.stop();
+        }).0.unwrap();
+    });
+    let start = Instant::now();
+    drop(runtime);
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    let told = not_saved(&events);
+    assert!(told.iter().any(|t| t.contains("lost if the program ends")), "{told:?}");
+    wire.silence(false);
 }
 
 /// Slower than an agent can wait for, at each step. It takes longer, but it goes on, and nothing is saved twice.
@@ -575,9 +687,7 @@ async fn a_slow_database_is_waited_for_beside_other_work() {
     let dir = tempfile::tempdir().unwrap();
     let (root, folder) = (project(&dir), dir.path().join("store"));
     let store = shared(&folder);
-    testing::beside(&testing::place(&folder), "
-        CREATE FUNCTION misan.slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.2); RETURN NEW; END $$;
-        CREATE TRIGGER slow BEFORE INSERT ON misan.steps FOR EACH ROW EXECUTE FUNCTION misan.slow()");
+    slow(&folder, 1.2);
     let write = ("Write", json!({"file_path": root.join("a"), "content": "x"}));
     let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[write]), says("done")]), ..Fake::default() });
     let events = Arc::new(Mutex::new(vec![]));
@@ -585,10 +695,9 @@ async fn a_slow_database_is_waited_for_beside_other_work() {
     let mut c = config(&root, store.clone(), model, None);
     c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
     let mut a = session::start(c).await.unwrap();
-    let (longest, watch) = longest_pause();
+    let pauses = Pauses::watch().await;
     assert_eq!(a.say("write it", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
-    watch.abort();
-    let longest = *longest.lock().unwrap();
+    let longest = pauses.end().await;
     assert!(longest < Duration::from_millis(1_100), "all other work was held up for {longest:?}");
     assert_eq!((a.is_saved(), not_saved(&events)), (Some(true), vec![]));
     let now = format!("{:?}", a.messages());

@@ -613,14 +613,8 @@ impl Agent {
         }
         let states = Arc::new(move |saved: &Saved| more(untold, saved).into_iter().chain(own.iter().cloned()).collect());
         // What can't be saved now waits for the next time.
-        self.behind = match saver.save(&self.unsaved, states) {
-            Ok(()) => {
-                self.unsaved.clear();
-                None
-            }
-            // Without a runtime, it was not beside this but at once.
-            Err(why) => saver.came_of(&mut self.unsaved).unwrap_or(Err(why)).err(),
-        };
+        saver.save(&self.unsaved, states);
+        self.behind = saver.came_of(&mut self.unsaved).unwrap_or(Err(Trouble::Away)).err();
     }
 
     /// Waits for what is saved beside the agent. The program was told if it failed.
