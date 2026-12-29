@@ -202,6 +202,8 @@ impl Assistant {
         if let Some(f) = &had {
             self.folders().take_back(f);
         }
+        // Only the file, since that says it. What is cleared stays as it is.
+        let _alone = Choices::alone(home).map_err(|e| e.to_string())?;
         let mut choices = Choices::read(home).map_err(|e| e.to_string())?;
         let before = choices.working.len();
         choices.working.retain(|f| !is_it(f));

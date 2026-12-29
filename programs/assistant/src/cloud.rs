@@ -13,13 +13,16 @@
 //! Claude without a `url`, that is taken care of. The assistant starts it as an agent of its own, called `cloud`, that knows nothing but
 //! its task. It gets nothing from a folder that the user did not clear for its service.
 
-use crate::Choices;
+use crate::{Base, Choices};
+use misan_database::Database;
+use misan_harness::layers;
 use misan_harness::model::Model;
-use misan_plugin_budget::{Budget, Money, Paid, Price};
+use misan_plugin_budget::{Budget, Money, Month, Paid, Price};
 use serde::Deserialize;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 pub(crate) const FILE: &str = "cloud.json";
 /// What the agent is called that works with it, and the model in the settings of that agent.
@@ -125,8 +128,8 @@ impl Cloud {
     }
 
     /// The model for one session, within the limit of the month.
-    pub(crate) fn paid(&self, home: &Path, utc_offset: i32) -> io::Result<Paid> {
-        let budget = Budget::open(&home.join("budget"), self.limit, utc_offset)?;
+    pub(crate) fn paid(&self, db: &Database, home: &Path, utc_offset: i32) -> io::Result<Paid> {
+        let budget = Budget::open(db, &home.join("budget"), self.limit, utc_offset)?;
         Ok(Paid::new(NAME, &self.service, self.model.clone(), budget, self.price).holds(self.window).replies(self.max_output))
     }
 }
@@ -188,7 +191,7 @@ fn read(path: &Path) -> io::Result<Option<String>> {
 }
 
 /// It is there whole or not at all, also if another program does the same.
-fn write(path: &Path, text: &str) -> io::Result<()> {
+pub(crate) fn write(path: &Path, text: &str) -> io::Result<()> {
     let new = path.with_extension(format!("{}.new", std::process::id()));
     std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&new);
@@ -199,9 +202,20 @@ fn remove(path: &Path) -> io::Result<()> {
     std::fs::remove_file(path).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
-/// What it cost this month.
-pub fn costs(home: &Path, utc_offset: i32) -> Result<String, String> {
+/// Whether an earlier version counted costs here.
+pub fn has_old_count(home: &Path) -> bool {
+    home.join("budget/budget.json").exists()
+}
+
+/// What it cost this month. Without the database, nothing was counted yet.
+pub fn costs(home: &Path, base: Option<&Base>, utc_offset: i32) -> Result<String, String> {
     let limit = File::read(home)?.ok_or(format!("There is no model that costs money. {FILE} in {} sets one.", home.display()))?.dollars_a_month;
-    let budget = Budget::open(&home.join("budget"), Money::dollars(limit), utc_offset).map_err(|e| e.to_string())?;
+    let limit = Money::dollars(limit);
+    let Some(base) = base else {
+        let mut month = layers::day(SystemTime::now(), utc_offset);
+        month.truncate(7);
+        return Ok(Month { month, limit, ..Month::default() }.to_string());
+    };
+    let budget = Budget::open(&base.shared, &home.join("budget"), limit, utc_offset).map_err(|e| e.to_string())?;
     Ok(budget.this_month()?.to_string())
 }

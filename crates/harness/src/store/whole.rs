@@ -35,7 +35,7 @@ pub struct Part {
     pub words: Option<String>,
 }
 
-/// Which numbers the events of an old store have here. Each old store counts from 1, so those of a second one have to move. SQLite
+/// Which numbers the events of an old store have here. Each old store counts from 1, so those of a second one have to move. It
 /// also gives the numbers of deleted events again, and then what is new gets others here. So the last of these that has a number
 /// counts. No two have the same numbers here.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -162,16 +162,12 @@ impl Whole {
 
 fn read(t: &mut Step, id: &str) -> Result<Option<Whole>, Wrong> {
     let Some(session) = t.row(&format!("SELECT {COLUMNS} FROM sessions WHERE id = $1"), values![id], session)? else { return Ok(None) };
-    let first = if t.is_postgres() { "AND w.part = 0" } else { "" };
-    let sql = format!(
-        "SELECT e.id, e.at, e.agent, e.kind, e.data, w.text FROM events e LEFT JOIN words w ON {} {first}
-         WHERE e.session = $1 ORDER BY e.id",
-        t.of_event("w")
-    );
+    let sql = "SELECT e.id, e.at, e.agent, e.kind, e.data, w.text FROM events e
+               LEFT JOIN words w ON w.event = e.id AND w.session = e.session AND w.part = 0 WHERE e.session = $1 ORDER BY e.id";
     let part = |r: &Row| {
         Ok(Part { id: r.number(0)?, at: r.number(1)?, agent: r.text(2)?, kind: r.text(3)?, data: r.text(4)?, words: r.maybe(5)? })
     };
-    let events = t.rows(&sql, values![id], part)?;
+    let events = t.rows(sql, values![id], part)?;
     let states = t.rows("SELECT key, data FROM state WHERE session = $1", values![id], |r| Ok((r.text(0)?, r.text(1)?)))?;
     Ok(Some(Whole { session, events, states: states.into_iter().collect() }))
 }
@@ -198,22 +194,16 @@ impl Store {
                 return Ok(room);
             }
             let sequence = "pg_get_serial_sequence('events', 'id')::regclass";
-            let given = if t.is_postgres() {
-                // Nobody saves an event meanwhile, else it could get a number in the middle of these.
-                t.run("LOCK TABLE ONLY events IN SHARE ROW EXCLUSIVE MODE", &[])?;
-                t.row(&format!("SELECT coalesce(pg_sequence_last_value({sequence}), 0)"), &[], |r| r.number(0))?
-            } else {
-                t.row("SELECT coalesce(max(id), 0) FROM events", &[], |r| r.number(0))?
-            };
+            // Nobody saves an event meanwhile, else it could get a number in the middle of these.
+            t.run("LOCK TABLE ONLY events IN SHARE ROW EXCLUSIVE MODE", &[])?;
+            let given = t.row(&format!("SELECT coalesce(pg_sequence_last_value({sequence}), 0)"), &[], |r| r.number(0))?;
             // Those that came with a number of their own.
-            let sql = format!("SELECT coalesce(max(id), 0) FROM events WHERE id > $2 AND NOT (session {})", t.one_of("$1"));
-            let others = t.row(&sql, &[Value::All(&sessions), after.into()], |r| r.number(0))?;
+            let sql = "SELECT coalesce(max(id), 0) FROM events WHERE id > $2 AND NOT (session = ANY($1))";
+            let others = t.row(sql, &[Value::All(&sessions), after.into()], |r| r.number(0))?;
             let ends = rooms.values().map(Room::end).max();
             let used = [given, others, ends].into_iter().flatten().max().unwrap_or(0);
             room.0.push((after, highest, (used - after).max(0)));
-            if t.is_postgres() {
-                t.row(&format!("SELECT setval({sequence}, $1)"), values![room.end()], |_| Ok(()))?;
-            }
+            t.row(&format!("SELECT setval({sequence}, $1)"), values![room.end()], |_| Ok(()))?;
             all.insert(name.into(), json(&room));
             set(t, "", ROOMS, &json(&all))?;
             Ok(room)

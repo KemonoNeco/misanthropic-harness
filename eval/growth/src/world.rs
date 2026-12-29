@@ -6,6 +6,7 @@ use crate::model::Watched;
 use crate::run::Run;
 use crate::{at, number, Res};
 use futures::future::BoxFuture;
+use misan_database::{Place, Server};
 use misan_harness::agent::{Agent, Ended, Event, Listener};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
@@ -78,8 +79,43 @@ impl Approver for SaysNo {
     }
 }
 
+/// The saved sessions of a world, on a server of its own: a copy of the world has them too, and a history that is searched holds
+/// nothing of other worlds.
+struct Sessions {
+    /// Always there until this is dropped.
+    open: Option<(Store, Arc<Server>)>,
+}
+
+const DATABASE: &str = "store-database";
+/// How long the last session of a world may take to save the rest.
+const LAST: Duration = Duration::from_secs(30);
+
+impl Sessions {
+    fn open(root: &Path, programs: &Path) -> Res<Sessions> {
+        // Each world is set up, which says nothing new.
+        let tell = |t: &str| if !t.starts_with("Setting up") { eprintln!("{t}") };
+        let server = Server::start_with_programs(&root.join(DATABASE), programs, &tell).map(Arc::new).map_err(at("The database"))?;
+        let store = Store::in_database(&root.join("store"), Place::own(server.clone())).map_err(at("The saved sessions"))?;
+        Ok(Sessions { open: Some((store, server)) })
+    }
+}
+
+impl Drop for Sessions {
+    /// The server stops here, so that its files can be copied or removed. A session that ended just now can still use it.
+    fn drop(&mut self) {
+        let Some((store, server)) = self.open.take() else { return };
+        drop(store);
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&server) > 1 && start.elapsed() < LAST {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 pub struct World {
     root: PathBuf,
+    /// Before the folder, so that its server is gone when that is removed.
+    sessions: Sessions,
     /// Removes the folder in the end.
     _temp: Option<tempfile::TempDir>,
     pub parts: Parts,
@@ -96,6 +132,14 @@ impl World {
     pub fn new(run: &Run, case: &str, seed: &str, parts: Parts) -> Res<World> {
         let temp = tempfile::Builder::new().prefix("misan-measure-").tempdir_in(&run.limits.worlds);
         let temp = temp.map_err(at("A temporary folder"))?;
+        // PostgreSQL doesn't run as root, so then its server is another user, who has to get through.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            if temp.path().metadata().is_ok_and(|m| m.uid() == 0) {
+                std::fs::set_permissions(temp.path(), PermissionsExt::from_mode(0o711)).map_err(at("A temporary folder"))?;
+            }
+        }
         World::in_folder(run, case, seed, parts, temp.path().into(), Some(temp))
     }
 
@@ -105,7 +149,8 @@ impl World {
         }
         let log = Log::new(run.talk_file(case)?, &root);
         let model = Arc::new(Watched::new((run.models.agent)(run.seed(seed))));
-        Ok(World { root, _temp: temp, parts, model, log, drafts: run.setup.drafts, answer: run.limits.answer })
+        let sessions = Sessions::open(&root, &run.limits.programs)?;
+        Ok(World { root, sessions, _temp: temp, parts, model, log, drafts: run.setup.drafts, answer: run.limits.answer })
     }
 
     pub fn project(&self) -> PathBuf {
@@ -160,7 +205,7 @@ impl World {
         c.skills.clear();
         c.agents = Some(self.root.join("agents"));
         c.agent = Some(agent::NAME.into());
-        c.store = Some(self.store()?);
+        c.store = Some(self.store().clone());
         c.memory = self.parts.memory.then(|| self.root.join("memory"));
         c.shapes_self = true;
         c.utc_offset = Some(UTC_OFFSET);
@@ -182,8 +227,8 @@ impl World {
         Ok(Talk { agent, model: self.model.clone(), log: self.log.clone(), logged: 0, answer: self.answer })
     }
 
-    pub fn store(&self) -> Res<Store> {
-        Store::open(&self.root.join("store")).map_err(at("The saved sessions"))
+    pub fn store(&self) -> &Store {
+        &self.sessions.open.as_ref().expect("it is only taken when this is dropped").0
     }
 
     /// Ends a conversation, and lets the agent learn from it as far as this build can.
@@ -196,7 +241,7 @@ impl World {
     }
 
     pub fn last_session(&self) -> Res<String> {
-        let list = self.store()?.list(&Which::default()).map_err(at("The saved sessions"))?;
+        let list = self.store().list(&Which::default()).map_err(at("The saved sessions"))?;
         list.into_iter().max_by_key(|s| s.created).map(|s| s.id).ok_or_else(|| "The session was not saved.".into())
     }
 
@@ -363,6 +408,11 @@ impl<'a> Lasting<'a> {
     /// The world as it was after so many conversations.
     pub fn after(&self, count: usize, case: &str) -> Res<World> {
         let now = self.folder.join("now");
+        // If the program was killed, its server can still be at work there. The last one to leave stops it.
+        let database = now.join(DATABASE);
+        if database.join("data/postmaster.pid").exists() {
+            let _ = Server::start_with_programs(&database, &self.run.limits.programs, &|_| {});
+        }
         remove(&now)?;
         if count > 0 {
             copy(&self.copy(count), &now).map_err(at(format!("The state of {} after {count} conversations", self.name)))?;
@@ -371,8 +421,9 @@ impl<'a> Lasting<'a> {
     }
 
     /// Keeps the world as it is after this many conversations. The state before it stays too, since the program can end before
-    /// the result of the newest one is saved.
-    pub fn keep(&self, count: usize) -> Res<()> {
+    /// the result of the newest one is saved. The world ends with this: files of a database that is in use can't be copied.
+    pub fn keep(&self, now: World, count: usize) -> Res<()> {
+        drop(now);
         let half = self.folder.join("half");
         remove(&half)?;
         remove(&self.copy(count))?;
@@ -389,6 +440,7 @@ impl<'a> Lasting<'a> {
     }
 }
 
+/// A folder with all in it, with the same rights and owners: a database refuses files that others can read or that aren't its own.
 fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
@@ -397,9 +449,27 @@ fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
         if e.file_type()?.is_dir() {
             copy(&e.path(), &to)?;
         } else if e.file_name() != ".lock" {
-            std::fs::copy(e.path(), to)?;
+            std::fs::copy(e.path(), &to)?;
+            like(&e.path(), &to)?;
         }
     }
+    like(from, to)
+}
+
+#[cfg(unix)]
+fn like(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt};
+    let (from, now) = (from.metadata()?, to.metadata()?);
+    // Only root can give a file away, and only for root the server is another user.
+    if from.uid() != now.uid() {
+        chown(to, Some(from.uid()), Some(from.gid()))?;
+    }
+    std::fs::set_permissions(to, from.permissions())
+}
+
+/// On Windows, a file has the rights of its folder.
+#[cfg(not(unix))]
+fn like(_: &Path, _: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

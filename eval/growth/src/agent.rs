@@ -133,7 +133,7 @@ pub async fn review(world: &World, session: &str) -> Res<()> {
 async fn tidy(world: &World) -> Res<()> {
     let (growth, how, now) = (growth(world.parts), reviews(world), std::time::SystemTime::now());
     let agents = world.agent().parent().map(Path::to_path_buf).unwrap_or_default();
-    if misan_plugin_growth::tidy_due(&world.store()?, &agents, NAME, &growth, &how, now).is_none() {
+    if misan_plugin_growth::tidy_due(world.store(), &agents, NAME, &growth, &how, now).is_none() {
         return Ok(());
     }
     let work = misan_plugin_growth::tidy_up(world.config(world.model.clone())?, &growth, &how);

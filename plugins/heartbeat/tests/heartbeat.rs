@@ -1,4 +1,5 @@
 use futures::future::BoxFuture;
+use misan_database::{testing, Database, Shared};
 use misan_harness::guard::Answer;
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::session::Config;
@@ -34,6 +35,20 @@ impl Model for Script {
     }
 }
 
+/// Each time on a line of its own, like another program.
+fn database(folder: &Path) -> Database {
+    Database::open(testing::place(folder)).unwrap()
+}
+
+fn open(folder: &Path, rhythm: Rhythm) -> Heartbeat {
+    Heartbeat::open(&database(folder), folder, rhythm).unwrap()
+}
+
+/// What the database has of all that is no task.
+fn state(folder: &Path) -> Shared {
+    database(folder).shared("heartbeat", || panic!("it is not there")).unwrap()
+}
+
 struct World {
     dir: tempfile::TempDir,
     beat: Heartbeat,
@@ -45,7 +60,7 @@ impl World {
         for name in ["work", "memory"] {
             std::fs::create_dir(dir.path().join(name)).unwrap();
         }
-        let beat = Heartbeat::open(&dir.path().join("heartbeat"), rhythm).unwrap();
+        let beat = open(&dir.path().join("heartbeat"), rhythm);
         World { dir, beat }
     }
 
@@ -146,13 +161,13 @@ async fn one_thing_at_a_time_is_due_and_nothing_in_quiet_hours() {
     // After a round there is nothing for an hour, and then the other task comes, before that one again.
     w.round("sooner", vec![end(json!({"did": "a", "next": "b"}))]).await.0.unwrap();
     let now = SystemTime::now();
-    let any = World { beat: Heartbeat::open(&w.dir.path().join("heartbeat"), rhythm()).unwrap(), ..w };
+    let any = World { beat: open(&w.dir.path().join("heartbeat"), rhythm()), ..w };
     assert_eq!(any.beat.due(now, 0).unwrap(), []);
     any.round("a-later", vec![end(json!({"did": "a", "next": "b", "status": "waiting"}))]).await.0.unwrap();
     assert_eq!(first(&any.beat, now + 2 * HOUR, 0).unwrap(), "sooner");
     any.beat.stop("sooner").unwrap();
     assert_eq!(first(&any.beat, now + 2 * HOUR, 0).unwrap(), OWN);
-    let calm = Heartbeat::open(&any.dir.path().join("heartbeat"), Rhythm { initiative: false, ..rhythm() }).unwrap();
+    let calm = open(&any.dir.path().join("heartbeat"), Rhythm { initiative: false, ..rhythm() });
     assert_eq!(calm.due(now + 2 * HOUR, 0).unwrap(), []);
 }
 
@@ -275,17 +290,21 @@ async fn all_tasks_and_own_initiative_get_their_turn() {
         change(&mut v);
         std::fs::write(folder.join(file), v.to_string()).unwrap();
     };
+    let state = state(&folder);
     let mut done = std::collections::BTreeMap::new();
     for hour in 1..=60 {
         let at = start + hour * 3_600;
         let key = first(&w.beat, UNIX_EPOCH + Duration::from_secs(at as u64), 0).unwrap();
         // What the end of a round saves.
-        edit("state.json", &|s| {
+        let ends = |text: &str| {
+            let mut s: Value = serde_json::from_str(text).unwrap();
             s["last"] = at.into();
             if key == OWN {
                 s["last_own"] = at.into();
             }
-        });
+            Ok((Some(s.to_string()), String::new()))
+        };
+        state.change(ends).unwrap();
         if key != OWN {
             edit(&format!("tasks/{key}.json"), &|t| t["next_at"] = (at + 3_600).into());
         }
@@ -381,8 +400,114 @@ async fn what_a_page_may_have_said_is_marked() {
 
 #[test]
 fn a_broken_state_is_put_away() {
+    let (dir, broken) = (tempfile::tempdir().unwrap(), "{\"last\": ");
+    let folder = dir.path().join("heartbeat");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("state.json"), broken).unwrap();
+    let beat = open(&folder, rhythm());
+    assert!(beat.reports().unwrap().is_empty() && folder.join("state.broken.json").exists());
+    assert_eq!(std::fs::read_to_string(folder.join("state.json")).unwrap(), broken);
+    // The same for the one in the database.
+    std::fs::remove_file(folder.join("state.broken.json")).unwrap();
+    state(&folder).change(|_| Ok((Some(broken.into()), String::new()))).unwrap();
+    assert!(beat.reports().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(folder.join("state.broken.json")).unwrap(), broken);
+    assert!(state(&folder).read().unwrap().contains("began"));
+}
+
+#[test]
+fn what_an_earlier_version_left_is_taken_over_once_and_stays_as_it_was() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("state.json"), "{\"last\": ").unwrap();
-    let beat = Heartbeat::open(dir.path(), rhythm()).unwrap();
-    assert!(beat.reports().unwrap().is_empty() && dir.path().join("state.broken.json").exists());
+    let folder = dir.path().join("heartbeat");
+    std::fs::create_dir(&folder).unwrap();
+    let old = json!({"began": 5, "last": 6, "reports": [{"id": 3, "at": 6, "about": "masts", "text": "It is done."}], "next_report": 3});
+    std::fs::write(folder.join("state.json"), old.to_string()).unwrap();
+    let beat = open(&folder, rhythm());
+    assert_eq!(beat.reports().unwrap()[0].text, "It is done.");
+    beat.told(&[3]).unwrap();
+    assert!(open(&folder, rhythm()).reports().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(folder.join("state.json")).unwrap(), old.to_string());
+}
+
+#[tokio::test]
+async fn of_two_programs_only_one_does_a_round_that_is_due() {
+    let w = World::new(rhythm());
+    w.task("masts", json!({})).await;
+    let other = open(&w.dir.path().join("heartbeat"), rhythm());
+    let now = SystemTime::now();
+    let ended = || end(json!({"did": "Looked.", "next": "Go on.", "tell": "There are masts."}));
+    let model = |n| Arc::new(Script(Mutex::new((0..n).map(|_| ended()).collect()), Mutex::default()));
+    let config = |m: &Arc<Script>| Config::new(m.clone(), Settings::new(&w.dir.path().join("work")).unwrap(), Arc::new(Yes));
+    let how = || How { steps: 10, tokens: 100_000, ..How::default() };
+    // Both see it, and one is faster.
+    assert_eq!((first(&w.beat, now, 0), first(&other, now, 0)), (Some("masts".into()), Some("masts".into())));
+    let (one, two) = (model(9), model(9));
+    let (a, b) = tokio::join!(round(config(&one), &w.beat, "masts", how()), round(config(&two), &other, "masts", how()));
+    let failed: Vec<_> = [a, b].into_iter().filter_map(Result::err).collect();
+    assert!(failed.len() == 1 && failed[0].is_passing && failed[0].why.contains("Another program"), "{failed:?}");
+    // Also a while later, since it was asked before the round of the other.
+    for beat in [&w.beat, &other] {
+        let late = model(9);
+        let done = round(config(&late), beat, "masts", how()).await;
+        // Only the one that did the round knows of it.
+        assert_eq!(done.is_ok(), !late.1.lock().unwrap().is_empty());
+    }
+    let t = w.beat.task("masts").unwrap();
+    assert_eq!((t.log.len(), t.failures, w.beat.reports().unwrap().len()), (2, 0, 2));
+    assert_eq!(one.1.lock().unwrap().is_empty(), !two.1.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_round_that_ends_while_the_database_is_away_is_told_once_it_is_back() {
+    /// Takes the database away while it is asked.
+    struct TakesAway(testing::Own);
+    impl Model for TakesAway {
+        fn name(&self) -> &str {
+            "takes away"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            if self.0.folder.join("data").exists() {
+                self.0.kill();
+                std::fs::rename(self.0.folder.join("data"), self.0.folder.with_extension("away")).unwrap();
+            }
+            Box::pin(async { Ok(calls(&[("EndRound", json!({"did": "Looked.", "tell": "There are masts."}))])) })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let own = testing::Own::new("heartbeat-gone");
+    let (folder, away) = (own.folder.clone(), own.folder.with_extension("away"));
+    let db = Database::open(own.place()).unwrap();
+    let beat = Heartbeat::open(&db, &dir.path().join("heartbeat"), rhythm()).unwrap();
+    std::fs::create_dir(dir.path().join("work")).unwrap();
+    let model: Arc<dyn Model> = Arc::new(TakesAway(own));
+    let config = || Config::new(model.clone(), Settings::new(&dir.path().join("work")).unwrap(), Arc::new(Yes));
+    let how = || How { steps: 10, tokens: 100_000, ..How::default() };
+    round(config(), &beat, OWN, how()).await.unwrap();
+    // Nothing goes to the model without it.
+    let e = round(config(), &beat, OWN, how()).await.unwrap_err();
+    assert!(e.is_passing, "{e:?}");
+    assert!(beat.reports().is_err() && beat.due(SystemTime::now(), 0).is_err());
+    std::fs::rename(&away, folder.join("data")).unwrap();
+    for _ in 0..2 {
+        let told: Vec<_> = beat.reports().unwrap().into_iter().map(|r| r.text).collect();
+        assert_eq!(told, ["There are masts."]);
+    }
+    assert_eq!(beat.due(SystemTime::now(), 0).unwrap(), []);
+    assert!(!dir.path().join("heartbeat/unsaved.json").exists());
+    drop((beat, db));
+}
+
+#[tokio::test]
+async fn a_round_can_not_read_the_password_of_the_database() {
+    let w = World::new(rhythm());
+    w.task("masts", json!({})).await;
+    let password = testing::folder().join("password");
+    let text = std::fs::read_to_string(&password).unwrap();
+    let looks = [
+        ("Read", json!({"file_path": password})),
+        ("Grep", json!({"pattern": ".", "path": testing::folder(), "glob": "pass*", "output_mode": "content"})),
+    ];
+    let model = w.round("masts", looks.into_iter().map(|c| Ok(calls(&[c]))).collect()).await.1;
+    let sent = model.1.lock().unwrap();
+    assert!(sent.len() > 2 && !sent.last().unwrap().1.contains(text.trim()), "{}", sent.last().unwrap().1);
 }

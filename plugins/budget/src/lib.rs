@@ -1,11 +1,11 @@
 //! Keeps a limit on what a model costs in a month.
 //!
 //! ```no_run
-//! # use misan_plugin_budget::{Budget, Paid, Price}; use misan_harness::{model::Model, session::Config}; use std::{path::Path, sync::Arc};
-//! # fn f(mut config: Config, model: Arc<dyn Model>) -> std::io::Result<()> {
+//! # use misan_plugin_budget::{Budget, Paid, Price}; use misan_database::Database; use misan_harness::{model::Model, session::Config}; use std::{path::Path, sync::Arc};
+//! # fn f(mut config: Config, model: Arc<dyn Model>, db: Database) -> std::io::Result<()> {
 //! let price = Price { input: 5_000_000, cached: 500_000, output: 25_000_000 };
-//! // One folder and one limit for all programs of a home.
-//! let budget = Budget::open(Path::new("/home/me/.misan/budget"), Budget::DEFAULT, 60)?;
+//! // One database and one limit for all programs of a home. The folder is where earlier versions kept the count.
+//! let budget = Budget::open(&db, Path::new("/home/me/.misan/budget"), Budget::DEFAULT, 60)?;
 //! // As the model of a session, or as one that an agent can name, and as a plugin.
 //! let paid = Paid::new("cloud", "example.com", model, budget, price).holds(200_000).replies(32_000);
 //! config.models.insert("cloud".into(), Arc::new(paid.clone()));
@@ -150,9 +150,9 @@ fn most_tokens(r: &Request) -> u64 {
     bytes as u64 + parts as u64 * AROUND_PART + AROUND_ALL + pictures * PICTURE
 }
 
-/// Runs work with files on a thread for that.
+/// Runs work with the database on a thread for that.
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
-    tokio::task::spawn_blocking(work).await.map_err(|e| format!("The work with the files of the budget failed: {e}."))
+    tokio::task::spawn_blocking(work).await.map_err(|e| format!("The work with the count failed: {e}."))
 }
 
 impl Model for Paid {
@@ -179,12 +179,17 @@ impl Plugin for Paid {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
-        if real(self.budget.folder()).starts_with(real(to.settings().project())) {
+        // What is not there yet counts by the folder that it will be in.
+        let real = |p: &Path| p.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?))).unwrap_or_else(|| p.into());
+        let project = real(to.settings().project());
+        if [Some(self.budget.old_folder()), self.budget.server()].into_iter().flatten().any(|f| real(f).starts_with(&project)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "The folder of the budget must not lie in the project."));
         }
-        // An agent that could change the count could spend what it likes.
-        to.guard(self.budget.folder());
+        // An agent that could change the count could spend what it likes. The password of the database is enough for that.
+        to.guard(self.budget.old_folder());
+        if let Some(server) = self.budget.server() {
+            to.lock_away(server);
+        }
         *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(to.events());
         Ok(())
     }

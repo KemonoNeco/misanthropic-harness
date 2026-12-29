@@ -4,13 +4,16 @@
 //! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options, and shows it in a window. For people who talk with
 //! it from elsewhere, such as in Discord, [`host::Host`] runs it.
 
+mod base;
 pub mod bounds;
 pub mod cloud;
 pub mod host;
 mod jobs;
 pub mod trial;
 
+pub use base::Base;
 use futures::future::BoxFuture;
+use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Question};
@@ -35,6 +38,7 @@ use misan_plugin_upkeep::{Limits, LocalModel, Now, ThisComputer, Upkeep};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -54,8 +58,8 @@ pub struct Choices {
     pub url: Option<String>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
-    /// Folders that a model on another computer may see, with the conversations in them. When this is read, those are added that
-    /// the user cleared for its service in a conversation.
+    /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
+    /// conversation, which are in the database: see [`Choices::join`].
     pub cleared: Vec<PathBuf>,
     /// Folders that it may always work in, besides the project.
     pub working: Vec<PathBuf>,
@@ -71,6 +75,10 @@ pub struct Choices {
     /// What the service says that its models can hold. It is asked again at each start.
     #[serde(skip)]
     pub sizes: Sizes,
+    /// The database has the lists of what is cleared, so `cleared` is a copy, and only what the lists have counts. Without this, a
+    /// folder that was taken back would be cleared again by a copy that nobody could change any more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
 }
 
 /// What can be switched off.
@@ -120,17 +128,56 @@ impl Part {
 }
 
 impl Choices {
+    /// What the file says. That needs no database.
     pub fn read(home: &Path) -> io::Result<Choices> {
-        let mut c: Choices = match std::fs::read(home.join(CHOICES)) {
+        Ok(match std::fs::read(home.join(CHOICES)) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| io::Error::other(format!("{CHOICES} can't be read: {e}")))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Choices::default(),
             Err(e) => return Err(e),
-        };
-        let more = c.cleared_before(home)?;
-        c.cleared.extend(more);
-        c.cleared.sort();
-        c.cleared.dedup();
-        Ok(c)
+        })
+    }
+
+    /// Keeps other programs from changing the file until the result goes. Whoever reads it to save it again needs this, so that no
+    /// change of theirs is lost.
+    pub fn alone(home: &Path) -> io::Result<File> {
+        std::fs::create_dir_all(home)?;
+        let file = File::options().create(true).truncate(false).write(true).open(home.join("choices.lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Puts in the folders that were cleared for its service in whatever way.
+    pub fn join(&mut self, base: &Base) -> io::Result<()> {
+        if self.shared {
+            self.cleared.clear();
+        }
+        self.cleared.extend(self.cleared_before(base)?);
+        self.cleared.sort();
+        self.cleared.dedup();
+        Ok(())
+    }
+
+    /// Lets the service of the model see just these folders, for all programs of the home.
+    pub fn share(&mut self, base: &Base) -> io::Result<()> {
+        if let Some(service) = self.service() {
+            let all = Choices::lists(base)?;
+            let before = all.cleared()?.remove(&service).unwrap_or_default();
+            // One after the other, so that nothing goes that another program clears just now.
+            for f in before.iter().filter(|f| !self.cleared.contains(f)) {
+                all.take_back(&service, f)?;
+            }
+            for f in self.cleared.iter().filter(|f| !before.contains(*f)) {
+                allow(&all, &service, f)?;
+            }
+        }
+        self.shared = true;
+        Ok(())
+    }
+
+    /// Which service may see which folder.
+    pub fn lists(base: &Base) -> io::Result<Clearance> {
+        let home = &base.home;
+        Clearance::open(&base.shared, "clearance", Some(&home.join("clearance")), std::slice::from_ref(home))
     }
 
     /// The service that the model belongs to, or nothing for one on this computer.
@@ -144,31 +191,27 @@ impl Choices {
     }
 
     /// Which service may see which folder, with those that the user chose. Nothing if that is switched off.
-    pub fn clearance(&self, home: &Path) -> io::Result<Option<Clearance>> {
+    pub fn clearance(&self, base: &Base) -> io::Result<Option<Clearance>> {
         if !self.has(Part::Clearance) {
             return Ok(None);
         }
-        let all = Clearance::open(&home.join("clearance"), &[home.into()])?;
-        if let Some(service) = self.service() {
-            // One that is gone keeps nobody from talking.
-            self.cleared.iter().filter(|f| f.is_dir()).try_for_each(|f| all.allow(&service, f))?;
+        let all = Choices::lists(base)?;
+        if let Some(service) = self.service().filter(|_| !self.shared) {
+            self.cleared.iter().try_for_each(|f| allow(&all, &service, f))?;
         }
         Ok(Some(all))
     }
 
     /// The folders that were cleared for this service up to now, by whatever way.
-    pub fn cleared_before(&self, home: &Path) -> io::Result<Vec<PathBuf>> {
-        let folder = home.join("clearance");
-        let Some(service) = self.service().filter(|_| folder.is_dir()) else { return Ok(vec![]) };
-        Ok(Clearance::open(&folder, &[])?.cleared()?.remove(&service).into_iter().flatten().collect())
+    pub fn cleared_before(&self, base: &Base) -> io::Result<Vec<PathBuf>> {
+        let Some(service) = self.service() else { return Ok(vec![]) };
+        Ok(Choices::lists(base)?.cleared()?.remove(&service).into_iter().flatten().collect())
     }
 
+    /// Writes the file. What is cleared counts for all programs only after [`Choices::share`].
     pub fn save(&self, home: &Path) -> io::Result<()> {
         std::fs::create_dir_all(home)?;
-        if let Some(service) = self.service() {
-            Clearance::open(&home.join("clearance"), &[])?.set(&service, &self.cleared)?;
-        }
-        std::fs::write(home.join(CHOICES), serde_json::to_string_pretty(self)?)
+        cloud::write(&home.join(CHOICES), &serde_json::to_string_pretty(self)?)
     }
 
     fn has(&self, part: Part) -> bool {
@@ -209,6 +252,11 @@ impl Choices {
     }
 }
 
+/// One that is gone keeps nobody from talking.
+fn allow(all: &Clearance, service: &str, folder: &Path) -> io::Result<()> {
+    all.allow(service, folder).or_else(|e| if folder.is_dir() { Err(e) } else { Ok(()) })
+}
+
 #[cfg(feature = "claude")]
 fn claude(name: &str, window: Option<u64>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
     let client = key.map_or_else(anthropic::Client::from_env, anthropic::Client::new).map_err(|e| e.to_string())?;
@@ -245,6 +293,8 @@ impl Approver for Nobody {
 
 struct Parts {
     home: PathBuf,
+    /// The database, for what programs share.
+    shared: Database,
     choices: Choices,
     key: Option<String>,
     model: Arc<dyn Model>,
@@ -328,19 +378,19 @@ impl Assistant {
     /// `project` is the folder that it works in. Without one, that is a folder of its own in the home. What the user chose
     /// counts before what `reviews` says about folders and trust.
     pub fn open(
-        home: &Path,
+        base: &Base,
         choices: Choices,
         key: Option<String>,
         model: Arc<dyn Model>,
         project: Option<&Path>,
         reviews: Reviews,
     ) -> io::Result<Assistant> {
+        let (home, db) = (&base.home, &base.shared);
         for folder in ["agents", "workspace"] {
             std::fs::create_dir_all(home.join(folder))?;
         }
         std::fs::create_dir_all(home.join("agents").join(AGENT))?;
-        let store = Store::open(&home.join("sessions"))?;
-        let clearance = choices.clearance(home)?;
+        let clearance = choices.clearance(base)?;
         let folders = Folders::new(choices.working.clone());
         let (character, skills, memory) = (choices.has(Part::Character), choices.has(Part::Skills), choices.has(Part::Kinds));
         let growth = Growth { character, skills, memory, folders: choices.folders(), ..Growth::default() };
@@ -349,14 +399,14 @@ impl Assistant {
             true => {
                 let usual = Rhythm::default();
                 let rhythm = Rhythm { quiet: choices.quiet.unwrap_or(usual.quiet), initiative: choices.has(Part::Initiative) && choices.is_local(), ..usual };
-                Some(Heartbeat::open(&home.join("heartbeat"), rhythm)?)
+                Some(Heartbeat::open(db, &home.join("heartbeat"), rhythm)?)
             }
             false => None,
         };
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new() });
         let upkeep = match has_jobs {
-            true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
+            true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
         Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
@@ -536,7 +586,7 @@ impl Assistant {
         }
         if let Some(cloud) = p.cloud.get() {
             // It is at another service than the rest.
-            let paid = Arc::new(cloud.paid(&p.home, now().utc_offset).map_err(|e| e.to_string())?);
+            let paid = Arc::new(cloud.paid(&p.shared, &p.home, now().utc_offset).map_err(|e| e.to_string())?);
             c.plugins.push(paid.clone());
             let model = match &session {
                 Some(s) => s.model(paid, Some(&cloud.service)),
@@ -597,6 +647,7 @@ impl Assistant {
     }
 
     /// Lets work that failed too often be tried anew, such as after another model or key was chosen. Tells how much it was.
+    /// Asks the database, so async work does it on a thread for that.
     pub fn retry(&self) -> Result<usize, String> {
         let Some(upkeep) = &self.upkeep else { return Ok(0) };
         let all = upkeep.set_aside()?;

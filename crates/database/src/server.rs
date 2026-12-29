@@ -89,7 +89,12 @@ impl Server {
         Server::start_with(folder, None, false, tell)
     }
 
-    /// With the program files in another folder, if they are there already.
+    /// The same with the program files in another folder, which servers of many folders can share. If they aren't there yet, they
+    /// are fetched into it.
+    pub fn start_with_programs(folder: &Path, programs: &Path, tell: &dyn Fn(&str)) -> Result<Server, Error> {
+        Server::start_with(folder, Some(programs), false, tell)
+    }
+
     pub(crate) fn start_with(folder: &Path, programs: Option<&Path>, quick: bool, tell: &dyn Fn(&str)) -> Result<Server, Error> {
         let wrong = |e: io::Error| other(&format!("The folder of the database, {}", folder.display()), e);
         // What can be in the way is looked for before anything is made.
@@ -117,7 +122,10 @@ impl Server {
         // Before the lock, so that the lock is free when a start fails: the end of the server takes it again.
         let mut server;
         let _alone = alone(&folder)?;
-        let files = files::get(programs.unwrap_or(&folder), tell)?;
+        let files = match programs.map(self::real).transpose().map_err(wrong)?.filter(|p| *p != folder) {
+            None => files::get(&folder, tell)?,
+            Some(programs) => files_of(&programs, tell)?,
+        };
         // Only now, so that the server's user can't lead root elsewhere while it unpacks.
         #[cfg(unix)]
         if let Some((user, group)) = instead_of_root(&folder) {
@@ -532,6 +540,16 @@ fn is_needed(name: &str) -> bool {
     VARIABLES.contains(&if cfg!(windows) { name.to_uppercase() } else { name.into() }.as_str())
 }
 
+/// The program files in a folder that isn't that of the server. Those who start the servers of other folders can be at it too.
+fn files_of(programs: &Path, tell: &dyn Fn(&str)) -> Result<PathBuf, Error> {
+    if let Some(there) = files::there(programs) {
+        return Ok(there);
+    }
+    files::make(programs, files::OPEN).map_err(|e| other(&format!("The folder {}", programs.display()), e))?;
+    let _alone = alone(programs)?;
+    files::get(programs, tell)
+}
+
 /// Only one program at a time sets up, starts or stops the server.
 fn alone(folder: &Path) -> Result<File, Error> {
     let file = to_lock(&folder.join("starting")).and_then(|f| f.lock().map(|()| f));
@@ -579,8 +597,8 @@ fn arguments(_: u32) -> Option<String> {
     None
 }
 
-/// The real path of a folder that need not be there yet.
-fn real(folder: &Path) -> io::Result<PathBuf> {
+/// The real path of a folder that need not be there yet, as PostgreSQL understands it.
+pub fn real(folder: &Path) -> io::Result<PathBuf> {
     let folder = std::path::absolute(folder)?;
     let mut missing = vec![];
     for around in folder.ancestors() {

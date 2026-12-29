@@ -1,5 +1,5 @@
-//! How the search in PostgreSQL splits texts into words: runs of letters and numbers, without regard to case and accents, as
-//! SQLite does it. PostgreSQL's own way takes `src/store.rs` for one word, which nobody finds by `store`.
+//! How the search in PostgreSQL splits texts into words: runs of letters and numbers, without regard to case and accents.
+//! PostgreSQL's own way takes `src/store.rs` for one word, which nobody finds by `store`.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -128,7 +128,6 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
 /// One thing that is looked for: a word, or several that have to follow each other as in `store.rs`.
 #[derive(Clone, Debug)]
 pub(crate) struct Term {
-    text: String,
     words: Vec<String>,
     /// Longer words count too.
     begins: bool,
@@ -136,15 +135,10 @@ pub(crate) struct Term {
 
 impl Term {
     pub fn new(text: &str, begins: bool) -> Term {
-        Term { text: text.into(), words: split(text).into_iter().map(|(_, w)| w).collect(), begins }
+        Term { words: split(text).into_iter().map(|(_, w)| w).collect(), begins }
     }
 
-    /// For SQLite. In quotes, so that nothing is taken for a command of the search.
-    pub(super) fn quoted(&self) -> String {
-        format!("\"{}\"{}", self.text.replace('"', "\"\""), if self.begins { "*" } else { "" })
-    }
-
-    /// For PostgreSQL. Nothing if there is no word in it.
+    /// As PostgreSQL takes it. Nothing if there is no word in it.
     pub(super) fn query(&self) -> Option<String> {
         let all = self.words.iter().take(PIECE).map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" <-> ");
         (!self.words.is_empty()).then(|| format!("({all}{})", if self.begins && self.words.len() <= PIECE { ":*" } else { "" }))
@@ -198,21 +192,29 @@ mod tests {
         split(text).into_iter().map(|(_, w)| w).collect()
     }
 
+    /// The words that SQLite made of these, noted from this test while the sessions were still kept there. It leaves some accents, so
+    /// those are taken off here.
     #[test]
     fn words_are_split_as_sqlite_splits_them() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE VIRTUAL TABLE t USING fts5(x); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance)").unwrap();
-        let texts = [
-            "src/store.rs:42 C:\\Users\\me --no-verify snake_case CamelCase a.b.c",
-            "Über Größe naïve Crème brûlée ÅNGSTRÖM Ærø Łódź İstanbul",
-            "Привет мир Ёлка Ελληνικά 東京都 テスト 한국어 x² ½ 3.14 1,000",
-            "don't it's 'quoted' \"double\" <tag> & * ( ) | ! :* e\u{301}cole \u{0}nul",
+        let texts: [(&str, &[&str]); 4] = [
+            (
+                "src/store.rs:42 C:\\Users\\me --no-verify snake_case CamelCase a.b.c",
+                &["src", "store", "rs", "42", "c", "users", "me", "no", "verify", "snake", "case", "camelcase", "a", "b", "c"],
+            ),
+            (
+                "Über Größe naïve Crème brûlée ÅNGSTRÖM Ærø Łódź İstanbul",
+                &["uber", "große", "naive", "creme", "brulee", "angstrom", "ærø", "łodz", "istanbul"],
+            ),
+            (
+                "Привет мир Ёлка Ελληνικά 東京都 テスト 한국어 x² ½ 3.14 1,000",
+                &["привет", "мир", "ёлка", "ελληνικά", "東京都", "テスト", "한국어", "x²", "½", "3", "14", "1", "000"],
+            ),
+            (
+                "don't it's 'quoted' \"double\" <tag> & * ( ) | ! :* e\u{301}cole \u{0}nul",
+                &["don", "t", "it", "s", "quoted", "double", "tag", "ecole", "nul"],
+            ),
         ];
-        for text in texts {
-            db.execute_batch("DELETE FROM t").unwrap();
-            db.execute("INSERT INTO t VALUES(?1)", [text]).unwrap();
-            let mut q = db.prepare("SELECT term FROM v ORDER BY offset").unwrap();
-            let theirs: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for (text, theirs) in texts {
             let theirs: Vec<String> = theirs.iter().map(|w| words(w).concat()).collect();
             assert_eq!(words(text), theirs, "{text}");
         }
