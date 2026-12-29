@@ -393,7 +393,8 @@ mod tests {
         assert!(read("--owner me --channel 2 --model m").is_err());
         let a = read("--owner 1 --channel 2 --channel 3 --model m").unwrap();
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
-        assert!(read("--help").unwrap().help);
+        assert!(read("--help").unwrap().help && !a.accept_database);
+        assert!(read("--owner 1 --model m --accept-database").unwrap().accept_database);
     }
 
     #[test]
