@@ -84,7 +84,8 @@ pub struct Step {
     /// What was set by this step or an earlier one, and changed or taken out by the user before this step.
     #[serde(default)]
     edited: BTreeSet<String>,
-    /// It is being applied or undone right now. If that broke off, nothing says that the user ever had these settings.
+    /// It is being applied or undone right now. If that broke off, nothing says that the user ever had these settings. Without this mark,
+    /// as in a file from before there was one, the step was completed.
     #[serde(default)]
     pending: bool,
 }
@@ -156,6 +157,13 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
+/// Can break in the tests, as a write can.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    tests::may_break(to).map_err(std::io::Error::other)?;
+    std::fs::rename(from, to)
+}
+
 fn json(value: &impl Serialize) -> Result<Vec<u8>, String> {
     serde_json::to_vec_pretty(value).map(|mut v| {
         v.push(b'\n');
@@ -221,14 +229,22 @@ impl Home {
         if path.exists() {
             return Err(format!("{} is there already. Edit it, or take it away first.", display(&path)));
         }
+        let new = json(own)?;
         let old = self.file(APPLIED);
         let aside = self.file(&format!("applied-{}.json", jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S-%3f")));
-        let aside = match std::fs::rename(&old, &aside) {
+        let aside = match rename(&old, &aside) {
             Ok(()) => Some(aside),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(format!("{} belongs to an earlier server.json and can't be set aside: {e}.", display(&old))),
         };
-        write(&path, &json(own)?)?;
+        write(&path, &new).map_err(|e| match &aside {
+            // Nothing took the place of the earlier server.json, so its notes still count if it comes back.
+            Some(aside) if rename(aside, &old).is_err() => {
+                let aside = display(aside);
+                format!("{e} What was applied to the earlier server.json is noted in {aside} now. To undo that, name it applied.json again.")
+            }
+            _ => e,
+        })?;
         Ok(aside)
     }
 
@@ -240,10 +256,11 @@ impl Home {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Applied::default()),
             Err(e) => return Err(format!("{} can't be read: {e}.", display(&path))),
         };
-        // If the settings are as before the last step, it is not in force. One that broke off only counts if they are as after it.
-        // Once the user edited them, nobody can tell any more, and then all that is set counts as theirs.
+        // A step that broke off only counts if the settings are as after it. Once the user edited them, nobody can tell any more, and
+        // then all that is set counts as theirs. One that was completed always counts: if the settings are as before it, the user
+        // took out what it set.
         let now = sha(bytes);
-        all.steps.pop_if(|s| s.before == now || (s.pending && s.after != now));
+        all.steps.pop_if(|s| s.pending && s.after != now);
         if let Some(last) = all.steps.last_mut() {
             last.pending = false;
         }
@@ -299,7 +316,9 @@ impl Home {
         let undo = self.file(UNDO);
         std::fs::create_dir_all(&undo).map_err(|e| format!("{} can't be made: {e}.", display(&undo)))?;
         let before = sha(&settings.bytes);
-        let copy = format!("{:03}-{}.json", applied.steps.len() + 1, &before[..12]);
+        // Never the name of one that is there, since the notes that a setup set aside can still need that one.
+        let mut names = (applied.steps.len() + 1..).map(|n| format!("{n:03}-{}.json", &before[..12]));
+        let copy = names.find(|name| !undo.join(name).exists()).unwrap_or_default();
         write(&undo.join(&copy), &settings.bytes)?;
         let mut edited = applied.steps.last().map(|l| l.edited_until(&settings.own.options)).unwrap_or_default();
         edited.retain(|n| !change.planned.contains_key(n) && !change.tuned.contains_key(n));
@@ -334,7 +353,12 @@ impl Home {
         let bytes = self.bytes()?;
         let mut applied = self.applied(&bytes)?;
         let Some(last) = applied.steps.last().cloned() else { return Err("Nothing was applied, so there is nothing to undo.".into()) };
-        if sha(&bytes) != last.after {
+        let (now, time) = (sha(&bytes), last.at.strftime("%Y-%m-%d %H:%M UTC"));
+        if now == last.before {
+            // The step before it is not what the user asked to undo.
+            return Err(format!("server.json already is as it was before the last apply ({time}), so it was left as it is."));
+        }
+        if now != last.after {
             return Err("You edited server.json since then, so it was left as it is.".into());
         }
         let copy = self.file(UNDO).join(&last.copy);
@@ -350,7 +374,7 @@ impl Home {
         if self.note(&applied).is_ok() {
             let _ = std::fs::remove_file(copy);
         }
-        Ok(format!("server.json is as it was before {}.", last.at.strftime("%Y-%m-%d %H:%M UTC")))
+        Ok(format!("server.json is as it was before {time}."))
     }
 
     /// Notes that the last settings are still as fast with this server, model and driver. Only for someone who holds the lock.
@@ -607,6 +631,116 @@ mod tests {
         // What is set after a yes is not out any more.
         w.apply(&[], &[("a", "5")]).unwrap();
         assert_eq!(w.now(), Now { yours: options(&[]), tuned: options(&[("a", "5")]), taken_out: vec!["b".into()] });
+        // Also not once a later step drops it, since that is not what the user did.
+        w.apply(&[("c", "3")], &[]).unwrap();
+        assert!(!w.has().contains_key("a") && w.now().taken_out == ["b"], "{:?}", w.now());
+    }
+
+    /// Q22 and Q24: it counts too if the file has the same bytes again as before the step, whatever comes after that.
+    #[test]
+    fn what_you_took_out_right_after_an_apply_stays_out() {
+        const WRITES: usize = 4;
+        // Files from before there was a mark for a step that is pending have none.
+        for (which, marked) in all_breaks(WRITES).flat_map(|which| [(which.clone(), true), (which, false)]) {
+            let w = World::new(&[("mine", "1")]);
+            let applied = w.home.file(APPLIED);
+            let settings = |bytes: &[u8]| std::fs::write(w.home.file(SETTINGS), bytes).unwrap();
+            w.apply(&[("a", "1")], &[]).unwrap();
+            let before = w.home.bytes().unwrap();
+            w.apply(&[("a", "2")], &[("b", "1")]).unwrap();
+            let after = w.home.bytes().unwrap();
+            if !marked {
+                let mut all: Value = serde_json::from_slice(&std::fs::read(&applied).unwrap()).unwrap();
+                all["steps"].as_array_mut().unwrap().iter_mut().for_each(|s| drop(s.as_object_mut().unwrap().remove("pending").unwrap()));
+                std::fs::write(&applied, all.to_string()).unwrap();
+            }
+            settings(&before);
+            // The user also put the old value back.
+            let edited = Now { yours: options(&[("a", "1"), ("mine", "1")]), tuned: Options::new(), taken_out: vec!["b".into()] };
+            let undo_says_so = || {
+                let (now, notes) = (w.home.bytes().unwrap(), std::fs::read(&applied).unwrap());
+                let why = w.home.undo().unwrap_err();
+                assert!(why.starts_with("server.json already is as it was before the last apply"), "{which:?} {why}");
+                assert!(w.home.bytes().unwrap() == now && std::fs::read(&applied).unwrap() == notes && w.now() == edited, "{which:?}");
+            };
+            assert_eq!(w.now(), edited, "{which:?}");
+            undo_says_so();
+            // Whether or not the next one breaks off, and once it is undone.
+            let done = breaking(which.clone(), || w.apply(&[], &[("c", "1")]));
+            assert_eq!(done.is_ok(), which.start == WRITES, "{which:?} {done:?}");
+            assert_eq!((w.has().contains_key("c"), w.now().taken_out), (which.start >= WRITES - 1, edited.taken_out.clone()), "{which:?}");
+            if w.has().contains_key("c") {
+                w.home.undo().unwrap();
+            }
+            assert!(w.home.bytes().unwrap() == before, "{which:?}");
+            undo_says_so();
+            // With all of it back in place, both steps can be undone.
+            settings(&after);
+            assert_eq!((w.now().tuned, w.now().taken_out), (options(&[("b", "1")]), vec![]), "{which:?}");
+            w.home.undo().unwrap();
+            assert!(w.home.bytes().unwrap() == before && w.now().yours == options(&[("mine", "1")]), "{which:?}");
+            w.home.undo().unwrap();
+            assert!(w.has() == options(&[("mine", "1")]) && w.now().taken_out.is_empty(), "{which:?}");
+        }
+    }
+
+    /// Q22: without a new `server.json`, the old notes still belong to the old one.
+    #[test]
+    fn a_setup_that_fails_keeps_what_was_applied() {
+        // It sets the notes aside, writes the settings, and only puts the notes back if that failed.
+        for which in all_breaks(1) {
+            let w = World::new(&[]);
+            let own = w.home.settings().unwrap().own;
+            w.apply(&[("a", "1")], &[]).unwrap();
+            let (settings, notes) = (w.home.bytes().unwrap(), std::fs::read(w.home.file(APPLIED)).unwrap());
+            std::fs::remove_file(w.home.file(SETTINGS)).unwrap();
+            let why = breaking(which.clone(), || w.home.setup(&own)).unwrap_err();
+            assert!(!w.home.file(SETTINGS).exists(), "{which:?}");
+            if which == (1..usize::MAX) {
+                let aside = std::fs::read_dir(&w.home.folder).unwrap().map(|e| e.unwrap().path()).find(|p| display(p).contains("applied-")).unwrap();
+                assert!(why.contains(&display(&aside)) && std::fs::read(&aside).unwrap() == notes, "{why}");
+                std::fs::rename(aside, w.home.file(APPLIED)).unwrap();
+            }
+            assert!(std::fs::read(w.home.file(APPLIED)).unwrap() == notes, "{which:?} {why}");
+            std::fs::write(w.home.file(SETTINGS), settings).unwrap();
+            assert!(w.now().yours.is_empty(), "{which:?}");
+            w.home.undo().unwrap();
+            assert!(w.has().is_empty(), "{which:?}");
+        }
+        // A path that can't stand in the file is found before anything is moved.
+        #[cfg(unix)]
+        {
+            let w = World::new(&[]);
+            let program = PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"/\xff"));
+            let own = Own { program, ..w.home.settings().unwrap().own };
+            w.apply(&[("a", "1")], &[]).unwrap();
+            std::fs::remove_file(w.home.file(SETTINGS)).unwrap();
+            assert!(w.home.setup(&own).is_err() && w.home.file(APPLIED).exists());
+        }
+    }
+
+    /// Q22: the notes that a setup set aside point to copies that are still there, also if the new settings are the same.
+    #[test]
+    fn an_undo_leaves_the_copies_of_an_earlier_setup() {
+        let w = World::new(&[]);
+        let copies = || -> BTreeMap<PathBuf, Vec<u8>> {
+            std::fs::read_dir(w.home.file(UNDO)).unwrap().map(|e| e.unwrap().path()).map(|p| (p.clone(), std::fs::read(p).unwrap())).collect()
+        };
+        let own = w.home.settings().unwrap().own;
+        w.apply(&[("a", "1")], &[]).unwrap();
+        let (settings, old) = (w.home.bytes().unwrap(), copies());
+        assert_eq!(old.len(), 1);
+        std::fs::remove_file(w.home.file(SETTINGS)).unwrap();
+        let aside = w.home.setup(&own).unwrap().unwrap();
+        w.apply(&[("a", "1")], &[]).unwrap();
+        assert_eq!(copies().len(), 2);
+        w.home.undo().unwrap();
+        assert!(copies() == old);
+        // So whoever wants the old files back can also undo what they say.
+        std::fs::rename(aside, w.home.file(APPLIED)).unwrap();
+        std::fs::write(w.home.file(SETTINGS), settings).unwrap();
+        w.home.undo().unwrap();
+        assert!(w.has().is_empty() && copies().is_empty());
     }
 
     #[test]

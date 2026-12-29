@@ -2,12 +2,14 @@
 
 use crate::bench::{self, Finding};
 use crate::engine::{Bench, Tuned};
-use crate::home::{self, Home, Own};
+use crate::home::{self, Home, Lock, Own};
 use crate::lab::{command, RealLab, Target, BUSY};
 use crate::servers::{settings_of, Options, Server};
 use crate::tune::{Effort, Outcome, Recheck};
 use misan_harness::settings::display;
-use std::path::PathBuf;
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::sync::watch;
 
 pub const HELP: &str = "\
@@ -30,7 +32,7 @@ misan-engine: the settings of the model server on this computer
   settings             lists all settings that it knows
   help                 shows this
 
-  --home FOLDER        where all this is kept. Default: ~/.misan/engine";
+  --home FOLDER        where all this is kept. Default: ~/.misan/engine, and agents are only kept away from that one";
 
 /// Asks the user something. Only a yes counts.
 pub type Agrees<'a> = dyn FnMut(&str) -> bool + Send + 'a;
@@ -86,7 +88,12 @@ fn folder(given: Option<PathBuf>) -> Result<PathBuf, String> {
     }
 }
 
-fn setup(home: &Home, a: Args, servers: &[Box<dyn Server>], agrees: &mut Agrees) -> Result<String, String> {
+/// Whether this is the folder that the programs of the harness close to their agents, however it was written.
+fn is_usual(folder: &Path, usual: Option<&Path>) -> bool {
+    usual.is_some_and(|u| folder == u || folder.canonicalize().is_ok_and(|f| u.canonicalize().is_ok_and(|u| f == u)))
+}
+
+fn setup(home: &Home, a: Args, servers: &[Box<dyn Server>], agrees: &mut Agrees, usual: Option<&Path>) -> Result<String, String> {
     let whole = |p: Option<PathBuf>, what: &str| {
         let p = p.ok_or_else(|| format!("setup needs {what}."))?;
         let p = std::path::absolute(&p).map_err(|e| format!("{} can't be used: {e}.", display(&p)))?;
@@ -104,7 +111,11 @@ fn setup(home: &Home, a: Args, servers: &[Box<dyn Server>], agrees: &mut Agrees)
     let aside = home.setup(&own)?.map(|p| {
         format!("What was applied to an earlier server.json does not count for this one. It is noted in {} now, and the old copies are still there.\n", display(&p))
     });
-    Ok(format!("{}Your settings are in {}. See what could be set with: misan-engine plan", aside.unwrap_or_default(), display(&home.file(home::SETTINGS))))
+    let open = match is_usual(&home.folder, usual) {
+        true => "",
+        false => "\nThis is not the usual folder, so the agents of the harness are not kept away from it or from the program.",
+    };
+    Ok(format!("{}Your settings are in {}. See what could be set with: misan-engine plan{open}", aside.unwrap_or_default(), display(&home.file(home::SETTINGS))))
 }
 
 /// Each setting that the servers are known to have, with what is known about it.
@@ -148,7 +159,7 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
     let home = Home::new(folder(a.home.take())?);
     match words[..] {
         ["setup"] => {
-            show(&setup(&home, a, &servers, agrees)?);
+            show(&setup(&home, a, &servers, agrees, home::usual().as_deref())?);
             return Ok(());
         }
         ["undo"] => {
@@ -231,19 +242,73 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
     Ok(())
 }
 
+/// A folder of its own for the files of a start, and the lock that says that they are in use. Only for someone who holds the lock of
+/// the home folder.
+fn scratch(home: &Home, port: u16) -> Result<(PathBuf, Lock), String> {
+    let all = home.file("start");
+    // A start that was killed left its folder here, and the system let go of its lock. Its server may still run, but then it answers.
+    let answers = |port: u16| TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2)).is_ok();
+    let port_of = |folder: &Path| folder.file_name()?.to_str()?.split('-').next()?.parse().ok();
+    for old in std::fs::read_dir(&all).into_iter().flatten().flatten().map(|e| e.path()) {
+        if port_of(&old).is_some_and(|p| Home::new(&old).lock().is_ok() && !answers(p)) {
+            let _ = std::fs::remove_dir_all(old);
+        }
+    }
+    let new = (1..).map(|n| all.join(format!("{port}-{n}"))).find(|f| !f.exists()).unwrap_or_default();
+    std::fs::create_dir_all(&new).map_err(|e| format!("The folder {} can't be made: {e}.", display(&new)))?;
+    let used = Home::new(&new).lock()?;
+    Ok((new, used))
+}
+
 /// Runs the server until it ends. It prints to this terminal, and hears its Ctrl+C.
 async fn start(b: &Bench, target: &Target, show: &mut (dyn FnMut(&str) + Send)) -> Result<(), String> {
     // Where another command measures, this server would slow it down or take its port. Once it runs, `undo` works beside it.
     let lock = b.home.lock()?;
-    // Not the folder of those that measure, who clean it up while this one may still need it.
-    let scratch = b.home.file("start");
     if let Some(all) = b.updated().await?.filter(|all| !all.is_empty()) {
         show(&format!("This changed since your settings were measured. See whether they are still as fast with: misan-engine recheck\n{}", all.join("\n")));
     }
-    let mut wrap = command(b.server.as_ref(), target, &b.settings.own.options, &scratch)?;
-    let mut child = wrap.command_mut().spawn().map_err(|e| format!("{} can't be started: {e}.", display(&target.program)))?;
-    drop(lock);
-    let ended = child.wait().await.map_err(|e| format!("The server was lost track of: {e}."))?;
+    let (scratch, used) = scratch(&b.home, target.port)?;
+    let ended = async {
+        let mut wrap = command(b.server.as_ref(), target, &b.settings.own.options, &scratch)?;
+        let mut child = wrap.command_mut().spawn().map_err(|e| format!("{} can't be started: {e}.", display(&target.program)))?;
+        drop(lock);
+        child.wait().await.map_err(|e| format!("The server was lost track of: {e}."))
+    }.await;
+    // First the lock, since Windows may not delete a file that is open.
+    drop(used);
     let _ = std::fs::remove_dir_all(scratch);
+    let ended = ended?;
     if ended.success() { Ok(()) } else { Err(format!("The server ended with {ended}.")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Q25: only the usual folder is closed to agents, so whoever takes another one has to know that.
+    #[test]
+    fn setup_says_so_if_agents_are_not_kept_away_from_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("server"), "").unwrap();
+        std::fs::write(file("model"), "").unwrap();
+        // The home folder of whoever runs this has nothing to do with it.
+        let usual = file("usual");
+        let said = |folder: PathBuf| {
+            let words = ["setup".into(), "--program".into(), display(&file("server")), "--model".into(), display(&file("model"))];
+            let said = setup(&Home::new(&folder), parsed(&words).unwrap(), &crate::servers::all(), &mut |_| true, Some(&usual)).unwrap();
+            std::fs::remove_file(folder.join(home::SETTINGS)).unwrap();
+            said
+        };
+        let open = |said: String| said.contains("This is not the usual folder, so the agents of the harness are not kept away from it");
+        assert!(open(said(file("other"))));
+        assert!(!open(said(usual.clone())));
+        assert!(!open(said(file("other").join("..").join("usual"))));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&usual, file("link")).unwrap();
+            assert!(!open(said(file("link"))));
+        }
+        assert!(HELP.contains("agents are only kept away from that one"));
+    }
 }

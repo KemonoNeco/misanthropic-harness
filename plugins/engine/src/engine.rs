@@ -4,7 +4,7 @@ use crate::bench::{changed, differences, requests_hash, Finding, Identity, LONGE
 use crate::computer::Computer;
 use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
-use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries};
+use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries, Try};
 use crate::servers::{need_mb, tokens, Aim, Answers, Facts, Options, Server};
 use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Need, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,13 @@ impl Bench {
         more.dedup();
         let for_speed = |option: &str| all.iter().any(|o| o.option == option && o.aim != Aim::Nothing);
         let line = |l: Line| format!("  {}: {}", shown(&l.option, l.value.as_deref().unwrap_or_default()), l.why);
-        let why = self.tries(also)?.not.into_iter().filter(|l| for_speed(&l.option)).map(line);
+        let named = |option: &str| also.iter().any(|a| self.facts.program.same(a, option));
+        let why = self.tries(also)?.not.into_iter().filter(|l| for_speed(&l.option) || named(&l.option)).map(line);
+        // What tuning set already is not tried again, and `tries` says nothing about it.
+        let set = |t: &Try| self.facts.program.set(&t.option, &self.now.tuned).is_some_and(|(_, value)| value == t.value);
+        let untuned = tries(self.server.as_ref(), &self.facts, &Now { tuned: Options::new(), ..self.now.clone() }, also).all;
+        let there = untuned.into_iter().filter(set);
+        let there = there.map(|t| format!("  {}: Tuning found it faster, so it is set already.", shown(&t.option, &t.value)));
         let (first, last) = match &more[..] {
             [] => ("There is nothing to try.", None),
             more => (
@@ -88,7 +94,7 @@ impl Bench {
                 Some(format!("Name those that you agree to try, such as: misan-engine tune {}", more.join(" "))),
             ),
         };
-        Ok(std::iter::once(first.to_string()).chain(why).chain(last).collect::<Vec<_>>().join("\n"))
+        Ok(std::iter::once(first.to_string()).chain(why).chain(there).chain(last).collect::<Vec<_>>().join("\n"))
     }
 
     fn need(&self, options: &Options) -> Option<Need> {

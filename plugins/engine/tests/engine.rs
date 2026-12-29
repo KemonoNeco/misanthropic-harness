@@ -13,9 +13,11 @@ use misan_harness::model::Message;
 use misan_harness::settings::display;
 use misan_testkit::{calls, Kit};
 use serde_json::{json, Value};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// A home with settings, and a folder with a program and a model.
 struct World {
@@ -273,8 +275,14 @@ async fn undo_does_not_trust_a_broken_copy_or_a_step_that_never_ended() {
     std::fs::write(&copy.0, "{}").unwrap();
     assert!(w.run("undo").await.unwrap_err().contains("not what it was"));
     assert_eq!(std::fs::read(w.settings()).unwrap(), after);
-    // As if it had ended before it wrote the settings.
+    // As if it had ended before it wrote the settings. The mark tells that from a user who took out what was set.
     std::fs::write(w.settings(), &before).unwrap();
+    assert!(w.run("undo").await.unwrap_err().contains("already is as it was before the last apply"));
+    let state = w.home().join("applied.json");
+    let mut notes: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(notes["steps"][0]["pending"].take(), json!(false));
+    notes["steps"][0]["pending"] = json!(true);
+    std::fs::write(&state, notes.to_string()).unwrap();
     assert!(w.run("undo").await.unwrap_err().contains("nothing to undo"));
     assert!(w.run("plan").await.unwrap().contains("chosen  ctx-size"));
 }
@@ -439,6 +447,17 @@ async fn a_tune_with_nothing_to_try_says_what_is_left() {
     for text in ["settings that can change answers", "The whole model is on the card", "misan-engine tune --also ubatch-size --also spec-type"] {
         assert!(said.contains(text), "{text} is not in {said}");
     }
+    // What is named gets its reason, also if it does not matter for speed, or if the only value that it could try is set already.
+    b.now.tuned = [("spec-type".to_string(), "ngram-mod".to_string())].into();
+    let reasons = [
+        ("parallel", "  parallel: There is nothing to try."),
+        ("spec-type", "  spec-type ngram-mod: Tuning found it faster, so it is set already."),
+    ];
+    for (name, why) in reasons {
+        assert!(!said.contains(why), "{said}");
+        let said = b.nothing_to_try(&[name.into()]).unwrap();
+        assert_eq!(said.matches(why).count(), 1, "{said}");
+    }
     // The same on any computer, as the user sees it.
     w.set(json!({"threads": 3, "threads-batch": 3, "ubatch-size": 256}));
     let before = all(&w.home());
@@ -472,6 +491,7 @@ async fn a_new_setup_begins_without_the_old_steps() {
     let (applied, copies) = (std::fs::read(w.home().join("applied.json")).unwrap(), all(&w.home().join("undo")));
     std::fs::remove_file(w.settings()).unwrap();
     let said = w.run(&setup).await.unwrap();
+    assert!(said.contains("This is not the usual folder, so the agents of the harness are not kept away from it"), "{said}");
     // The old notes and copies are still there, for whoever wants the old file back.
     let aside: Vec<_> = all(&w.home()).into_iter().filter(|(p, _)| p.file_name().unwrap().to_str().unwrap().starts_with("applied")).collect();
     assert!(aside.len() == 1 && aside[0].1 == applied && said.contains(&display(&aside[0].0)), "{said}");
@@ -510,11 +530,69 @@ async fn only_one_command_works_in_a_folder_at_a_time() {
     }
     // What only reads goes on.
     w.run("plan").await.unwrap();
+    // On Windows, nobody can read a file that is locked.
+    drop(other);
     assert!(all(&w.home()) == files && w.starts().len() == starts);
     // The file of the lock stays, and says nothing by itself.
-    drop(other);
     assert!(w.home().join("lock").exists());
     w.run("undo").await.unwrap();
+}
+
+/// What the server at this port answers.
+fn asked(port: u16, path: &str) -> std::io::Result<String> {
+    let mut to = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    write!(to, "GET {path} HTTP/1.1\r\n\r\n")?;
+    let mut said = String::new();
+    to.read_to_string(&mut said).map(|_| said)
+}
+
+/// A start has files of its own, which another one neither deletes nor writes over. What a killed one left does not pile up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_start_leaves_the_files_of_the_first_alone() {
+    let w = World::new();
+    w.set(json!({"threads": 3}));
+    let own: Value = serde_json::from_str(std::fs::read_to_string(w.settings()).unwrap().trim_start_matches('\u{feff}')).unwrap();
+    let at = own["port"].as_u64().unwrap() as u16;
+    // The stand-in ends at the first request that is more than a look at how it is, so this test can end it.
+    w.behaves(json!({"no_memory_with": ["threads"]}));
+    let scratch = w.home().join("start");
+    let folders = || -> Vec<PathBuf> { std::fs::read_dir(&scratch).into_iter().flatten().map(|e| e.unwrap().path()).collect() };
+    // Two were killed, but the server of one of them still answers.
+    let server = std::net::TcpListener::bind(("127.0.0.1", port())).unwrap();
+    let (left, needed) = (scratch.join(format!("{at}-1")), scratch.join(format!("{}-1", server.local_addr().unwrap().port())));
+    for folder in [&left, &needed] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("old.json"), "old").unwrap();
+    }
+
+    let second = async {
+        for _ in 0..1000 {
+            if asked(at, "/health").is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let cleaned = !left.join("old.json").exists();
+        let files: Vec<_> = folders().into_iter().filter(|f| *f != needed).map(|f| f.join("config.json")).collect();
+        files.iter().for_each(|f| std::fs::write(f, "first").unwrap());
+        // The port is taken, so this one ends at once. If it took the place of the first, the request below ends it.
+        let second = tokio::time::timeout(Duration::from_secs(30), w.run("start")).await.unwrap_or(Ok("It still runs.".into()));
+        let read: Vec<_> = files.iter().map(|f| std::fs::read_to_string(f).unwrap_or_default()).collect();
+        let _ = asked(at, "/v1/chat/completions");
+        (second, cleaned, read)
+    };
+    let (first, (second, cleaned, read)) = tokio::join!(w.run("start"), second);
+    // Checked only now, since a server that still runs would outlive a test that failed.
+    for ended in [first, second] {
+        assert!(ended.as_ref().is_err_and(|e| e.contains("The server ended with")), "{ended:?}");
+    }
+    assert!(cleaned && read == ["first"] && w.starts().len() == 2, "{cleaned} {read:?}");
+    // Both cleaned up after themselves, and left alone what a server may still need, for as long as it answers.
+    assert_eq!(folders(), [needed]);
+    drop(server);
+    w.set(json!({"no-such-option": 1}));
+    w.run("start").await.unwrap_err();
+    assert!(folders().is_empty(), "{:?}", folders());
 }
 
 #[tokio::test(flavor = "multi_thread")]

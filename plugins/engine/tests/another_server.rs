@@ -255,6 +255,37 @@ async fn what_was_never_known_did_not_change() {
     assert_eq!(b.updated().await.unwrap().unwrap(), ["Build: quill 7 and quill 8", "Processor cores: not known and 4"]);
 }
 
+/// Takes the line with this option out of `server.json`, as someone does in an editor.
+fn take_out(dir: &tempfile::TempDir, option: &str) {
+    let path = home(dir).file("server.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (gone, rest): (Vec<_>, Vec<_>) = text.split_inclusive('\n').partition(|l| l.contains(&format!("\"{option}\": ")));
+    assert_eq!(gone.len(), 1, "{text}");
+    std::fs::write(&path, rest.concat()).unwrap();
+}
+
+/// Q24: also if that leaves the file as it was before the step, and the option before it is still set.
+#[tokio::test]
+async fn a_line_that_you_took_out_right_after_an_apply_stays_out() {
+    let dir = new();
+    let b = opened(&dir).await;
+    b.apply(&mut pc(), b.from_plan().unwrap()).await.unwrap();
+    let planned = std::fs::read(home(&dir).file("server.json")).unwrap();
+    let b = opened(&dir).await;
+    b.tune(&mut pc(), Effort::QUICK, &[]).await.unwrap();
+    b.apply(&mut pc(), b.from_tune().await.unwrap()).await.unwrap();
+    take_out(&dir, "lanes");
+    assert!(std::fs::read(home(&dir).file("server.json")).unwrap() == planned);
+    let b = opened(&dir).await;
+    assert_eq!(b.now.taken_out, ["lanes"]);
+    assert!(b.tries(&[]).unwrap().all.is_empty());
+    assert!(b.nothing_to_try(&[]).unwrap().contains("lanes: You took it out after it was set, so it is not tried again."));
+    // An undo does not go on to the plan, which nobody asked for.
+    let why = home(&dir).undo().unwrap_err();
+    assert!(why.contains("already is as it was before the last apply"), "{why}");
+    assert_eq!(opened(&dir).await.settings.own.options, options(&[("room", "4096")]));
+}
+
 /// Q24: also after a step that had nothing to do with it.
 #[tokio::test]
 async fn a_plan_does_not_bring_back_what_you_took_out_before_a_tune() {
