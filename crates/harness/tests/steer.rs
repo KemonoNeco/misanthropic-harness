@@ -462,3 +462,73 @@ async fn a_no_that_reaches_an_idle_session_is_saved_there_at_once() {
     let asked: Vec<_> = user.asked.lock().unwrap().iter().map(|q| q.why).collect();
     assert_eq!(asked, [Why::DeclinedBefore]);
 }
+
+/// Says no to the first question and stops the turn with it, and yes from then on. It can also have a message for the agent.
+#[derive(Default)]
+struct Ends {
+    steer: Mutex<Option<misan_harness::steer::Steer>>,
+    more: bool,
+    asked: Mutex<Vec<Why>>,
+}
+
+impl misan_harness::guard::Approver for Ends {
+    fn ask<'a>(&'a self, q: &'a misan_harness::guard::Question) -> BoxFuture<'a, Answer> {
+        self.asked.lock().unwrap().push(q.why);
+        Box::pin(async {
+            let Some(steer) = self.steer.lock().unwrap().take() else { return Answer::Yes };
+            if self.more {
+                steer.say(When::Now, "do this instead");
+            }
+            steer.stop();
+            Answer::No
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_no_that_comes_with_a_stop_counts_and_nothing_starts_after_it() {
+    for more in [false, true] {
+        let read = |n: &str| ("Read", json!({ "file_path": n }));
+        let user = Arc::new(Ends { more, ..Ends::default() });
+        let replies = vec![calls(&[read("a.txt"), read("b.txt"), bash("touch ran")]), calls(&[read("b.txt")]), says("ok")];
+        let by = user.clone();
+        let mut s = set(replies, |c| {
+            c.approver = by;
+            c.settings = c.settings.clone().allow("Bash").unwrap().ask("Read(b.txt)").unwrap();
+        })
+        .await;
+        for n in ["a.txt", "b.txt"] {
+            std::fs::write(s.dir.path().join(n), "words").unwrap();
+        }
+        *user.steer.lock().unwrap() = Some(s.agent.steer());
+        let end = s.go().await.unwrap();
+        if more {
+            assert_eq!(end, Ended::Answer("ok".into()), "the message is handed over");
+        } else {
+            assert_eq!(end, Ended::Stopped);
+            assert_eq!(s.model.sent.lock().unwrap().len(), 1);
+            s.agent.say("do this instead", &mut |_| {}).await.unwrap();
+        }
+        let second = s.model.sent.lock().unwrap()[1].clone();
+        let [.., Message::Results(r), Message::User(t)] = &second[..] else { panic!("{second:?}") };
+        assert_eq!(t, "do this instead");
+        assert!(r[1].error && r[1].text.contains("declined this Read call"), "{r:?}");
+        assert!([&r[0], &r[2]].iter().all(|r| r.error && r.text.contains("did not start")), "{r:?}");
+        assert!(!s.dir.path().join("ran").exists());
+        assert_eq!(*user.asked.lock().unwrap(), [Why::AskRule, Why::DeclinedBefore]);
+    }
+}
+
+#[tokio::test]
+async fn a_stop_at_the_question_of_a_sub_agent_ends_the_work_of_both() {
+    let task = json!({"description": "d", "prompt": "do it", "name": "scout"});
+    let user = Arc::new(Ends::default());
+    let replies = vec![calls(&[("Agent", task)]), calls(&[bash("echo 1")]), calls(&[bash("echo 1")]), says("ok")];
+    let by = user.clone();
+    let mut s = set(replies, |c| c.approver = by).await;
+    *user.steer.lock().unwrap() = Some(s.agent.steer());
+    assert_eq!(s.go().await.unwrap(), Ended::Stopped);
+    assert_eq!(s.model.sent.lock().unwrap().len(), 2, "neither of them begins another request");
+    s.agent.say("you do it", &mut |_| {}).await.unwrap();
+    assert_eq!(*user.asked.lock().unwrap(), [Why::NoReviewer, Why::DeclinedBefore]);
+}

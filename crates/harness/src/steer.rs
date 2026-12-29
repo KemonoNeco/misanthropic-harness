@@ -126,6 +126,10 @@ impl Steer {
         self.state().stop = false;
     }
 
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.state().stop
+    }
+
     async fn until(&self, there: impl Fn(&State) -> bool) {
         loop {
             let bell = self.0.bell.notified();

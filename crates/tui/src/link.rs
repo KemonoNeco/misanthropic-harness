@@ -8,6 +8,7 @@ use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Model, ModelError};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then, Told, Who};
 use misan_harness::session::Config;
+use misan_harness::steer::Steer;
 use misan_harness::store::Store;
 use serde_json::Value;
 use std::io;
@@ -27,7 +28,7 @@ pub enum News {
     /// The main agent's reply is complete.
     Replied,
     Event(Event),
-    Ask(Box<Question>, oneshot::Sender<Answer>),
+    Ask(Box<Question>, oneshot::Sender<Answered>),
     Choose(Vec<Choice>, oneshot::Sender<Option<Vec<String>>>),
     Ended { how: Result<Ended, ModelError>, size: u64, limit: u64 },
     TookBack(Option<String>),
@@ -45,6 +46,23 @@ pub struct Call {
     pub who: Who,
     pub tool: String,
     pub input: Value,
+}
+
+/// What the user said to a question.
+pub struct Answered {
+    pub answer: Answer,
+    /// Set if the turn ends with it.
+    pub stops: Option<Stops>,
+}
+
+/// Stops the turn when it is dropped. So it goes with an answer: the agent hears the answer first and can't go on before the stop.
+/// If nobody takes the answer, the turn is stopped all the same.
+pub struct Stops(pub Steer);
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
 }
 
 /// What the user wants of the agent, apart from messages. Those go through its `Steer`.
@@ -90,7 +108,12 @@ impl Approver for User {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         let (to, answer) = oneshot::channel();
         let _ = self.0.send(News::Ask(Box::new(q.clone()), to));
-        Box::pin(async { answer.await.unwrap_or(Answer::Nobody) })
+        Box::pin(async {
+            let Ok(Answered { answer, stops }) = answer.await else { return Answer::Nobody };
+            // Nothing is awaited from here until the guard has noted the answer, so the stop can't get ahead of it.
+            drop(stops);
+            answer
+        })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         let (to, answers) = oneshot::channel();
