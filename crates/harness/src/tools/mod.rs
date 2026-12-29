@@ -85,6 +85,10 @@ pub struct Plan {
     pub shapes_self: Option<String>,
     /// The call in plain words for the user, if its arguments are hard to read.
     pub says: Option<String>,
+    /// `says` holds all of the call. Else its arguments are shown to the user as well.
+    pub in_full: bool,
+    /// A yes to this question holds beyond the one call, so no model may give it for the user.
+    pub lasts: bool,
     /// What this gives back is not by others, whatever it touches: it only says what the tool did. Else the result of a call that
     /// reaches out is marked as text from outside.
     pub own_text: bool,
@@ -144,6 +148,8 @@ impl From<Access> for Plan {
             remembers: None,
             shapes_self: None,
             says: None,
+            in_full: false,
+            lasts: false,
             own_text: false,
             names: vec![],
         }

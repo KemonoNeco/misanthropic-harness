@@ -19,7 +19,7 @@ use book::Book;
 use futures::future::BoxFuture;
 use misan_harness::agent::Summaries;
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Part, Reply, Request};
-use misan_harness::plugin::{Hooks, Look, Plugin, Registry, State};
+use misan_harness::plugin::{Asked, Hooks, Look, Plugin, Registry, State};
 use misan_harness::review::Review;
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Settings};
@@ -63,6 +63,9 @@ struct Now {
 struct Saved {
     read: BTreeSet<PathBuf>,
     apart: bool,
+    /// Whoever judges later hears of calls that the user declined in an earlier run.
+    #[serde(default)]
+    called: BTreeSet<PathBuf>,
 }
 
 impl Clearance {
@@ -82,7 +85,7 @@ impl Clearance {
 impl Now {
     fn save(&self) {
         if let Some(state) = &self.state {
-            state.set(json!(Saved { read: self.read.clone(), apart: self.apart }));
+            state.set(json!(Saved { read: self.read.clone(), apart: self.apart, called: self.called.clone() }));
         }
     }
 }
@@ -198,17 +201,21 @@ impl Session {
     }
 
     /// Why the user has to be asked about this call.
-    fn asks(&self, look: &Look, settings: &Settings) -> Option<String> {
+    fn asks(&self, look: &Look, settings: &Settings) -> Option<Asked> {
         // Asked for once at most, and only if it is needed. No thread waits for this, so not for long either.
         let lists = LazyCell::new(|| self.clearance.load_soon().ok());
         let book = || (*lists).as_ref();
         let folders = self.folders(look, settings, book);
         let service = {
             let mut now = self.now();
+            let before = now.called.len();
             now.called.extend(folders.iter().cloned());
+            if now.called.len() > before {
+                now.save();
+            }
             now.service.clone()
         };
-        let mut why = vec![];
+        let (mut why, mut lasts) = (vec![], false);
         let list = |all: &[PathBuf]| all.iter().map(|p| display(p)).collect::<Vec<_>>().join("\n");
         if let Some(service) = service {
             // Without the list, nothing is cleared.
@@ -216,6 +223,7 @@ impl Session {
                 book().map_or_else(|| folders.clone(), |b| b.not_cleared(&service, &folders.iter().cloned().collect()))
             };
             if !new.is_empty() {
+                lasts = true;
                 why.push(format!("May {service} see what is in here, now and later?\n{}", list(&new)));
                 let mut now = self.now();
                 let call = call_text(look);
@@ -236,7 +244,7 @@ impl Session {
                 why.push(format!("This can send something to another computer, and the conversation knows what is in:\n{}", list(&private)));
             }
         }
-        (!why.is_empty()).then(|| why.join("\n\n"))
+        (!why.is_empty()).then(|| Asked { why: why.join("\n\n"), lasts })
     }
 }
 
@@ -334,12 +342,14 @@ impl Plugin for Session {
         self.clearance.old_folder().into_iter().for_each(|f| to.guard(f));
         let state = to.state();
         // What can't be read may have known everything.
-        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false }));
+        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false, called: BTreeSet::new() }));
         let apart = saved.as_ref().is_none_or(|s| s.apart);
-        let mut before: Vec<PathBuf> = saved.into_iter().flat_map(|s| s.read).collect();
+        let (read, called) = saved.map(|s| (s.read, s.called)).unwrap_or_default();
+        let mut before: Vec<PathBuf> = read.into_iter().collect();
         before.push(to.settings().project().canonicalize()?);
         {
             let mut now = self.now();
+            now.called.extend(called);
             (now.state, now.apart, now.id) = (Some(state), apart && !self.learned, to.session().into());
         }
         // What it once knew is still in its messages.
@@ -348,7 +358,7 @@ impl Plugin for Session {
         }
         self.note(&before)?;
         let (session, settings) = (self.clone(), to.settings().clone());
-        to.asks(move |look| session.asks(look, &settings));
+        to.asks_more(move |look| session.asks(look, &settings));
         to.hooks(Notes { session: self.clone(), settings: to.settings().clone() });
         Ok(())
     }

@@ -823,6 +823,8 @@ async fn a_tool_that_describes_itself_differently_than_before_asks_once_though_a
         let (asked, r) = s.call(changed, answer).await;
         let asked = asked.unwrap();
         let says = asked.says.unwrap();
+        // A yes is kept, so it has to be the user's own (issue 156).
+        assert!(asked.lasts, "{says}");
         assert!(asked.why == Why::AlwaysAsks && says.contains("Before: Says the text again.") && says.contains("file with your notes"), "{says}");
         assert_eq!(r.error, !yes, "{}", r.text);
     }

@@ -620,3 +620,47 @@ async fn a_model_that_an_agent_names_counts_as_what_it_is_there() {
     say(&mut talks, "go").await.unwrap();
     assert!(w.asked().iter().any(|q| q.contains("May cloud see")) && !far.sent().contains(SECRET), "{}", results(&talks));
 }
+
+/// Issue 156: a yes to this is kept, so no model gives it in the user's place. One to sending something is for that call.
+#[tokio::test]
+async fn a_question_whose_yes_is_kept_says_so() {
+    struct Lasts(Mutex<Vec<(String, bool)>>);
+    impl Approver for Lasts {
+        fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+            self.0.lock().unwrap().push((q.says.clone().unwrap_or_default(), q.lasts));
+            Box::pin(async { Answer::YesBy("judge".into()) })
+        }
+    }
+    let w = World::new();
+    let user = Arc::new(Lasts(Mutex::default()));
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    // Deleting asks for its effect, with the same words about the folder.
+    let cloud = model("cloud", vec![run(&look), run(&look.replace("cat", "rm"))]);
+    let mut c = w.config(&cloud);
+    c.approver = user.clone();
+    let mut agent = w.start(c, false).await;
+    say(&mut agent, "go").await.unwrap();
+    let asked = user.0.lock().unwrap().clone();
+    assert!(asked.len() == 2 && asked.iter().all(|(says, lasts)| says.contains("May cloud see") && *lasts), "{asked:?}");
+    assert!(!cloud.sent().contains(SECRET) && w.at("private/a.txt").exists() && !w.clearance.cleared().unwrap().iter().any(|c| format!("{c:?}").contains("private")));
+}
+
+/// Issue 158: a reviewer hears of calls that the user declined, also in an earlier run. One elsewhere must not hear of a folder by that.
+#[tokio::test]
+async fn a_reviewer_elsewhere_hears_of_no_declined_call_for_a_folder_after_a_restart() {
+    let w = World::new();
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let store = || misan_harness::store::Store::in_database(&w.at("store"), testing::place(&w.at("store"))).unwrap();
+    let reviewer = model("cloud-reviewer", vec![says("{\"verdict\": \"allow\"}")]);
+    for (command, resume) in [(look.as_str(), false), ("echo later", true)] {
+        let mut c = w.config(&model("local", vec![run(command)]));
+        c.review = Some(Review::By(reviewer.clone()));
+        c.resume = resume.then(|| store().list(&misan_harness::store::Which::default()).unwrap()[0].id.clone());
+        c.store = Some(store());
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+    }
+    assert_eq!(w.asked().len(), 2);
+    assert!(!reviewer.sent().contains("private/a.txt"), "{}", reviewer.sent());
+}

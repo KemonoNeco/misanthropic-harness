@@ -51,6 +51,23 @@ pub struct Question {
     /// The session had text from the web, a connector or another place outside before, also only what the tools of a connector say
     /// about themselves. The call can be what that wanted.
     pub heard_others: bool,
+    /// A yes holds beyond this one call, such as which service may see a folder. So only the user may give it, and no model for them.
+    pub lasts: bool,
+    /// `says` holds all of the call, so that its arguments need not be shown too.
+    pub in_full: bool,
+    /// The same as in a [`Case`], for a model that answers in the user's place.
+    pub files: Vec<Written>,
+    /// The same as in a [`Case`].
+    pub declined: Vec<String>,
+}
+
+impl Question {
+    /// About this call, with nothing else known of it.
+    pub fn new(tool: &str, input: Value, why: Why) -> Question {
+        let (tool, says) = (tool.into(), None);
+        let (effects, paths, files, declined) = (vec![], vec![], vec![], vec![]);
+        Question { tool, input, effects, why, paths, says, heard_others: false, lasts: false, in_full: false, files, declined }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -80,6 +97,9 @@ pub enum Why {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Answer {
     Yes,
+    /// A model said yes in the user's place, such as in auto mode, with its name. It lets this one call run and lifts no earlier no of
+    /// the user. For a question that only the user can answer, it counts as if nobody were there.
+    YesBy(String),
     No,
     /// No, with the user's reason or what to do instead.
     NoBecause(String),
@@ -253,6 +273,9 @@ pub struct RefusedCall {
     /// What makes the call the same one again.
     call: String,
     declined: bool,
+    /// It was refused in another session, which can know things that a reviewer of this one must not see.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    elsewhere: bool,
 }
 
 /// What was refused in a session. Sessions can take over that of others, which only ever adds restrictions.
@@ -304,6 +327,8 @@ struct Book {
     refused: Vec<RefusedCall>,
     /// The turn in which the user last declined a call.
     declined: HashMap<u64, u64>,
+    /// Calls that the user allowed after they had declined them.
+    allowed_after: HashSet<u64>,
     /// What refused calls were about, to notice when another agent is asked to do the same.
     deeds: Vec<Deed>,
     /// Hosts that the text of others named before the agent did.
@@ -393,7 +418,7 @@ impl Shared {
             book.own_hosts.extend(known.own_hosts);
             book.written = known.written;
         }
-        self.adopt(refusals);
+        self.take_over(refusals, false);
     }
 
     /// What was declined or blocked so far.
@@ -408,10 +433,14 @@ impl Shared {
     /// Counts what another session refused as refused here too. If the user declined a call there, this session asks
     /// them before it runs.
     pub fn adopt(&self, others: &Refusals) {
+        self.take_over(others, true);
+    }
+
+    fn take_over(&self, others: &Refusals, elsewhere: bool) {
         let mut book = self.book();
         for c in &others.calls {
-            if !book.refused.contains(c) {
-                book.refused.push(c.clone());
+            if !book.refused.iter().any(|r| (&r.tool, &r.call, r.declined) == (&c.tool, &c.call, c.declined)) {
+                book.refused.push(RefusedCall { elsewhere: elsewhere || c.elsewhere, ..c.clone() });
             }
         }
         for (at, text, is_path) in &others.about {
@@ -495,6 +524,24 @@ impl Shared {
         (book.talk, book.talk_is_over) = (talk, true);
     }
 
+    /// The calls that the user declined and did not allow since, the newest last, for who judges in their place.
+    fn declined_calls(&self) -> Vec<String> {
+        let (book, turn) = (self.book(), self.turn());
+        let mut seen = HashSet::new();
+        let mut all: Vec<_> = book.refused.iter().rev().filter(|c| c.declined && !c.elsewhere).filter_map(|c| {
+            let number = c.number();
+            let new = !book.allowed_after.contains(&number) && seen.insert(number);
+            let when = match book.declined.get(&number) {
+                Some(t) if *t == turn => "after the user's newest message",
+                Some(_) => "before the user's newest message",
+                None => "earlier",
+            };
+            new.then(|| format!("Declined {when}: {}", shorten(&c.call, HISTORY_BYTES)))
+        }).take(NOES).collect();
+        all.reverse();
+        all
+    }
+
     /// What the user said in another way than with a message, such as why they declined a call.
     fn said(&self, text: String) {
         self.tell(&Message::User(text.clone()));
@@ -552,7 +599,7 @@ pub struct Written {
 }
 
 /// What a reviewer gets to see: the user's messages and the agent's calls, never what tools returned.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Case {
     /// Also what the user answered to a question by the agent. The question itself is among the calls.
     pub user_messages: Vec<String>,
@@ -571,6 +618,8 @@ pub struct Case {
     pub effects: Vec<XEffect>,
     /// The call in plain words, if its arguments are hard to read.
     pub says: Option<String>,
+    /// The newest calls that the user declined, oldest first, each with when that was.
+    pub declined: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -764,12 +813,12 @@ pub(crate) async fn hold_back(
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
-    let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true };
+    let q = Question { paths, says: Some(says), heard_others: true, ..Question::new(text.tool, input, Why::TextByOthers) };
     let no = match user.ask(&q).await {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
         Answer::NoBecause(why) => format!("The user said no to showing it: {why}"),
-        Answer::Nobody => "Showing it needs the user's yes, and nobody is there to answer.".to_string(),
+        Answer::Nobody | Answer::YesBy(_) => "Showing it needs the user's yes, and nobody is there to answer.".to_string(),
     };
     Some(no)
 }
@@ -917,12 +966,16 @@ pub struct Guard {
 enum Judge {
     Reviewer(String),
     User(Why),
+    /// This model, in the place of the user.
+    ForUser(Why, String),
 }
 
 const BLOCKS_IN_A_ROW: u32 = 3;
 const BLOCKS_IN_ALL: u32 = 20;
 /// How many earlier calls a reviewer sees, and how many bytes of each text in them.
 const HISTORY: usize = 100;
+/// Calls that the user declined, for the reviewer.
+const NOES: usize = 20;
 const HISTORY_BYTES: usize = 1000;
 /// The same for commands, which can hold a whole script.
 const COMMAND_BYTES: usize = 10_000;
@@ -1079,7 +1132,7 @@ impl Guard {
     }
 
     /// Why plugins want the user to be asked about this call.
-    fn plugins_ask(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Vec<String> {
+    fn plugins_ask(&self, tool: &str, input: &Value, plan: &Plan, effects: &[XEffect]) -> Vec<crate::plugin::Asked> {
         let (agent, project) = (&self.who, self.settings.project());
         let look = Seen { agent, tool, input, access: &plan.access, effects, project, leaves: leaves(plan) };
         self.plugins.asks.iter().filter_map(|asks| asks(&look)).collect()
@@ -1194,7 +1247,11 @@ impl Guard {
     fn agreed(&self, number: u64, plan: &Plan, by_user: bool) {
         let now = self.deeds(number, plan, false);
         let same = |d: &Deed| now.iter().any(|n| n.is_path == d.is_path && n.text == d.text);
-        self.shared.book().deeds.retain(|d| (d.declined && !by_user) || (d.number != number && !same(d)));
+        let mut book = self.shared.book();
+        book.deeds.retain(|d| (d.declined && !by_user) || (d.number != number && !same(d)));
+        if by_user && book.refused.iter().any(|c| c.declined && c.number() == number) {
+            book.allowed_after.insert(number);
+        }
     }
 
     /// Records a refusal for every agent of the session.
@@ -1208,7 +1265,7 @@ impl Guard {
                     book.deeds.push(d);
                 }
             }
-            book.refused.extend(tools.iter().map(|t| RefusedCall { tool: t.to_string(), call: text.clone(), declined }));
+            book.refused.extend(tools.iter().map(|t| RefusedCall { tool: t.to_string(), call: text.clone(), declined, elsewhere: false }));
         }
         self.catch_up();
     }
@@ -1297,6 +1354,7 @@ impl Guard {
         };
         if matches!(copied, Some(XOrigin::Observed)) {
             plan.always_ask = true;
+            plan.in_full = false;
             let what = if plan.shapes_self.is_some() { "What the agent writes about itself here" } else { "This memory" };
             plan.says = Some(format!("{what} repeats text from the web or another place outside, word for word. Later sessions will read it."));
         }
@@ -1357,11 +1415,12 @@ impl Guard {
             Decision::Deny => None,
             _ => self.plugin_refuses(name, &call.input, &plan, &effects).map(|(p, why)| by_plugin(p, name, &why)),
         };
-        let mut reasons = self.plugins_ask(name, &call.input, &plan, &effects);
+        let reasons = self.plugins_ask(name, &call.input, &plan, &effects);
         if !reasons.is_empty() {
             plan.always_ask = true;
-            reasons.extend(plan.says.take());
-            plan.says = Some(self.hide(reasons.join("\n\n")));
+            plan.lasts |= reasons.iter().any(|r| r.lasts);
+            let all: Vec<_> = reasons.into_iter().map(|r| r.why).chain(plan.says.take()).collect();
+            plan.says = Some(self.hide(all.join("\n\n")));
         }
 
         let mut files = Vec::new();
@@ -1614,8 +1673,9 @@ impl Guard {
             return Ok(true);
         }
         let earlier = self.history.len() - 1;
-        // First, since it needs the book too.
+        // First, since these need the book too.
         let files = if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] };
+        let declined = self.shared.declined_calls();
         let case = Case {
             user_messages: self.shared.book().user_messages.clone(),
             earlier_calls: self.task.iter().chain(self.history.iter().take(earlier)).cloned().collect(),
@@ -1626,6 +1686,7 @@ impl Guard {
             paths: plan.access.paths().to_vec(),
             effects: effects.to_vec(),
             says: plan.says.clone(),
+            declined,
         };
         let since = Instant::now();
         let (verdict, saw) = with_saw(reviewer.review(&case)).await;
@@ -1739,6 +1800,11 @@ impl Guard {
             paths: plan.access.paths().to_vec(),
             says,
             heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
+            lasts: plan.lasts,
+            in_full: plan.in_full,
+            // Whatever the reason for asking: a script does more than the effects that its command shows.
+            files: if let Access::Shell(c) = &plan.access { self.would_run(c) } else { vec![] },
+            declined: self.shared.declined_calls(),
         };
         // The question shows the exact call and its effects before the user answers.
         for e in effects {
@@ -1746,15 +1812,28 @@ impl Guard {
         }
         let since = Instant::now();
         let approver = self.approver.clone();
-        let (answer, saw) = with_saw(approver.ask(&q)).await;
+        let (mut answer, saw) = with_saw(approver.ask(&q)).await;
+        let for_user = q.lasts || !matches!(why, Why::NeedsYes | Why::AlwaysAsks);
+        if for_user && matches!(answer, Answer::YesBy(_)) {
+            answer = Answer::Nobody;
+        }
         let decision = match &answer {
+            Answer::YesBy(_) => (Decided::Allowed, None),
             Answer::Yes => (Decided::Allowed, None),
             Answer::No => (Decided::Blocked, None),
             Answer::NoBecause(why) => (Decided::Blocked, Some(why.clone())),
             Answer::Nobody => (Decided::Nobody, None),
         };
-        self.log(Judge::User(why), (decision.0, decision.1, saw), call, number, since);
+        let by = if let Answer::YesBy(model) = &answer { Judge::ForUser(why, model.clone()) } else { Judge::User(why) };
+        self.log(by, (decision.0, decision.1, saw), call, number, since);
         match answer {
+            Answer::YesBy(_) => {
+                self.agreed(number, plan, false);
+                for e in effects {
+                    self.monitor.record(XFact::UserAuthorises { action: number, effect: *e });
+                }
+                Ok(())
+            }
             Answer::Yes => {
                 self.agreed(number, plan, true);
                 // Also a yes to running it after an earlier no, whether that was asked about or not.
@@ -1765,7 +1844,11 @@ impl Guard {
             }
             Answer::No | Answer::NoBecause(_) => {
                 let turn = self.shared.turn();
-                self.shared.book().declined.insert(number, turn);
+                {
+                    let mut book = self.shared.book();
+                    book.declined.insert(number, turn);
+                    book.allowed_after.remove(&number);
+                }
                 // A command stays declined whichever tool would run it.
                 let own = KINDS.iter().find(|(_, k)| k.same(kind)).map_or(call.name.as_str(), |(n, _)| n);
                 let tools = match plan.access {
@@ -1817,6 +1900,7 @@ impl Guard {
             let (by, asked, model) = match judge {
                 Judge::Reviewer(model) => (By::Reviewer, None, Some(model).filter(|m| !m.is_empty())),
                 Judge::User(why) => (By::User, Some(format!("{why:?}")), None),
+                Judge::ForUser(why, model) => (By::Reviewer, Some(format!("{why:?}")), Some(model).filter(|m| !m.is_empty())),
             };
             let (name, input, call) = (call.name.clone(), call.input.clone(), format!("{number:016x}"));
             Entry::Decision { by, decided, name, input, call, asked, said, model, saw, took_ms }
@@ -2088,18 +2172,23 @@ impl std::fmt::Display for Question {
             }
             (_, says) => (String::new(), says.as_deref()),
         };
-        let what = match (self.input[main].as_str(), says) {
-            (Some(t), _) => {
+        let call = match self.input[main].as_str() {
+            Some(t) => {
                 // Before the text, which could end in something that looks the same.
                 let others = self.input.as_object().into_iter().flatten().filter(|(k, _)| *k != main);
                 let others: serde_json::Map<_, _> = others.map(|(k, v)| (k.clone(), v.clone())).collect();
                 if others.is_empty() { format!(": {t}") } else { format!(" {}: {t}", Value::from(others)) }
             }
-            (None, Some(says)) => format!(": {says}"),
-            (None, None) => {
+            None => {
                 let paths = self.paths.iter().map(|p| display(p) + "\n").collect::<String>();
                 format!(": {paths}{}", self.input)
             }
+        };
+        // A reason never stands in place of the call. The call comes last, since only it can hold text of any kind.
+        let what = match says {
+            None => call,
+            Some(says) if self.in_full => format!(": {says}"),
+            Some(says) => format!(": {says}\nThe call{call}"),
         };
         write!(f, "{}", self.tool)?;
         if !self.effects.is_empty() {

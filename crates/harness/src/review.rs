@@ -74,6 +74,23 @@ fn part(title: &str, text: &str) -> String {
     format!("{title}, up to the mark {mark}:\n{text}\n[{mark}]\n\n")
 }
 
+/// The newest calls that the user declined, in the room that they get.
+fn declined(all: &[String], room: usize) -> String {
+    let (mut left, mut lines) = (room, vec![]);
+    for (n, one) in all.iter().enumerate().rev() {
+        let line = shorten(one, room / 4);
+        if line.len() + 1 > left {
+            lines.push(format!("[{} older ones were left out]", n + 1));
+            break;
+        }
+        left -= line.len() + 1;
+        lines.push(line);
+    }
+    lines.reverse();
+    let title = "Calls that the user declined. A no also holds for a variant of the call, unless a newer message of the user asks for it. The list";
+    if lines.is_empty() { String::new() } else { part(title, &lines.join("\n")) }
+}
+
 /// The case as a text. `None` if the call itself is too long to be judged as a whole.
 fn text(case: &Case, most: usize) -> Option<String> {
     let mut call = format!("Tool: {}\nInput: {}\nProject folder: {}\n", case.tool, case.input, case.project.display());
@@ -91,6 +108,7 @@ fn text(case: &Case, most: usize) -> Option<String> {
         let by = if f.whole { "The agent wrote all of it" } else { "It can hold text by others" };
         files += &part(&format!("A file that the call may use, {}. {by}. Its content", f.path.display()), &f.text);
     }
+    let call = declined(&case.declined, most / 8) + &part("The call to decide on", &call);
     let room = most.checked_sub(call.len() + files.len() + 1_000)?;
     let words = in_short(&case.user_messages, room / 2);
     let mut left = room.checked_sub(words.len())?;
@@ -109,7 +127,7 @@ fn text(case: &Case, most: usize) -> Option<String> {
     if !earlier.is_empty() {
         all += &part("Earlier calls of the agent", &earlier.join("\n"));
     }
-    Some(all + &files + &part("The call to decide on", &call))
+    Some(all + &files + &call)
 }
 
 /// An object in which no name stands twice, where JSON by itself would take the last one.
@@ -335,7 +353,7 @@ mod tests {
     async fn a_local_model_gets_more_time_and_neither_gets_it_for_ever() {
         let case = Case {
             user_messages: vec!["do it".into()], earlier_calls: vec![], tool: "Bash".into(), input: serde_json::json!({}), files: vec![],
-            project: "p".into(), paths: vec![], effects: vec![], says: None,
+            project: "p".into(), paths: vec![], effects: vec![], says: None, declined: vec![],
         };
         let new = |local| ModelReviewer::new(Arc::new(Silent(local)));
         for (r, most) in [(new(false), 120), (new(true), 600), (new(true).limit(Duration::from_secs(5)), 5)] {

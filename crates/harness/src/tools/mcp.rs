@@ -812,7 +812,7 @@ impl Tool for McpTool {
         }
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
-        Ok(Plan { always_ask: says.is_some(), says, ..outside(input) })
+        Ok(Plan { always_ask: says.is_some(), lasts: says.is_some(), says, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred

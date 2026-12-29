@@ -619,6 +619,7 @@ async fn a_long_call_is_asked_about_with_a_file() {
 fn a_question_hides_nothing() {
     let q = |command: &str| Question {
         tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false,
+        ..Question::new("", json!({}), misan_harness::guard::Why::NoReviewer)
     };
     assert!(crate::ask::plain(&q("ls -la\necho hi")).unwrap().contains("ls -la\necho hi"));
     for bad in ["ls\n```\nrm x", "ls \u{202e}x", "ls\rrm", &"x".repeat(3_000)] {

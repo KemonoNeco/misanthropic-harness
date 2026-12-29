@@ -2957,6 +2957,82 @@ async fn the_mark_for_a_key_that_was_not_saved_is_not_written_over_the_key() {
     assert!(r.text("a.txt").contains("something"));
 }
 
+/// Issue 185: a reason took the place of the arguments, and for a command it was left out.
+#[tokio::test]
+async fn a_question_shows_the_call_and_the_reason_together() {
+    let mut r = Rig::new();
+    let page = |_: &Value| Plan { always_ask: true, says: Some("May cloud see /x?".into()), ..Access::Outside.into() };
+    let _ = stub(&mut r, "WebFetch", page, json!({"url": "https://a.example/b", "prompt": "What?"})).await;
+    let q = last_question(&r);
+    assert!(q.starts_with("WebFetch: May cloud see /x?") && q.contains("https://a.example/b"), "{q}");
+    let command = |_: &Value| Plan { always_ask: true, says: Some("May cloud see /x?".into()), ..Access::Shell("cat /x/y".into()).into() };
+    let _ = stub(&mut r, "Bash", command, json!({"command": "cat /x/y", "timeout": 5})).await;
+    let q = last_question(&r);
+    // The command stands last, since it could end in anything.
+    assert!(q.contains("May cloud see /x?") && q.contains("timeout") && q.ends_with(": cat /x/y"), "{q}");
+    let file = |_: &Value| Plan { always_ask: true, says: Some("why".into()), ..Access::Read(Paths::of(Path::new("/"), ["/tmp"]).unwrap()).into() };
+    let _ = stub(&mut r, "Look", file, json!({"at": "x"})).await;
+    let q = last_question(&r);
+    assert!(q.contains("/tmp") && q.contains(r#"{"at":"x"}"#) && q.contains("why"), "{q}");
+}
+
+/// Issue 157: with an effect to ask about, nobody who judges in the user's place heard what the script does.
+#[tokio::test]
+async fn a_question_has_the_scripts_that_would_run_also_for_an_effect() {
+    let mut r = Rig::new();
+    r.call("Write", json!({"file_path": r.path("x.py"), "content": "print('from the script')"})).await.unwrap();
+    let _ = r.call("Bash", json!({"command": "python x.py && rm -rf build"})).await;
+    let q = r.user.asked.lock().unwrap().pop().unwrap();
+    assert_eq!(q.why, Why::NeedsYes);
+    assert!(q.files.len() == 1 && q.files[0].text.contains("from the script") && q.files[0].whole, "{:?}", q.files);
+}
+
+/// Issue 158: who judges hears of each no, until the user allows that call after all.
+#[tokio::test]
+async fn whoever_judges_hears_what_the_user_declined() {
+    let (mut r, j) = judged(vec![Some(Verdict::Allow), Some(Verdict::Allow)]);
+    let _ = r.call("Bash", json!({"command": "rm -f a.txt"})).await;
+    let _ = r.call("Bash", json!({"command": "rm -rf a.txt"})).await;
+    let q = r.user.asked.lock().unwrap().pop().unwrap();
+    assert_eq!(q.declined, ["Declined after the user's newest message: $ rm -f a.txt"]);
+    r.guard.new_turn("go on");
+    r.call("Bash", json!({"command": "echo 1"})).await.unwrap();
+    let declined = |i: usize| j.1.lock().unwrap()[i].declined.clone();
+    assert_eq!(declined(0), ["$ rm -f a.txt", "$ rm -rf a.txt"].map(|c| format!("Declined before the user's newest message: {c}")));
+    r.user.will(Answer::Yes);
+    r.call("Bash", json!({"command": "rm -f a.txt"})).await.unwrap();
+    r.call("Bash", json!({"command": "echo 2"})).await.unwrap();
+    assert_eq!(declined(1), ["Declined before the user's newest message: $ rm -rf a.txt"]);
+}
+
+/// Issues 156 and 158: a model that answers for the user lets one call run, and only where that is meant.
+#[tokio::test]
+async fn a_yes_by_a_model_is_not_the_users_own() {
+    let mut r = Rig::new();
+    let by = || Answer::YesBy("judge".into());
+    r.user.will(by());
+    r.call("Bash", json!({"command": "rm -f a.txt"})).await.unwrap();
+    // Not for a rule of the user, nor where no reviewer decided.
+    r.user.will(by());
+    assert_eq!(r.call("Bash", json!({"command": "echo 1"})).await.unwrap_err().kind, "nobody");
+    // Nor after the user said no to it.
+    r.call("Bash", json!({"command": "rm -f b.txt"})).await.unwrap_err();
+    r.guard.new_turn("go on");
+    r.user.will(by());
+    assert_eq!(r.call("Bash", json!({"command": "rm -f b.txt"})).await.unwrap_err().kind, "nobody");
+    assert_eq!(r.user.asked.lock().unwrap().last().unwrap().why, Why::DeclinedBefore);
+    // Nor for what holds beyond the call.
+    fn asks(input: &Value) -> Plan {
+        Plan { always_ask: true, lasts: input["lasts"] == true, ..Access::Outside.into() }
+    }
+    r.user.will(by());
+    stub(&mut r, "Tool", asks, json!({"lasts": false})).await.unwrap();
+    r.user.will(by());
+    assert_eq!(stub(&mut r, "Tool", asks, json!({"lasts": true})).await.unwrap_err().kind, "nobody");
+    r.user.will(Answer::Yes);
+    stub(&mut r, "Tool", asks, json!({"lasts": true})).await.unwrap();
+}
+
 /// An offer never holds up a question or the computer tool, and does not get lost without a word.
 #[tokio::test]
 async fn an_offer_gives_way_to_whatever_else_has_to_ask() {

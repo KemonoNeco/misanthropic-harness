@@ -195,6 +195,7 @@ impl Tool for HandToClaude {
             hands_over: Some(message.clone()),
             sends: Some(message),
             says: Some(says),
+            in_full: true,
             ..Access::Outside.into()
         })
     }

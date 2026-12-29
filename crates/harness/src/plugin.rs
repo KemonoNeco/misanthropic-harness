@@ -72,7 +72,15 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
 /// Says why the user has to be asked before a call, for them to read, or `None`. It holds whatever the user's rules allow
 /// and also where a reviewer decides.
-pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
+pub type Asks = dyn Fn(&Look) -> Option<Asked> + Send + Sync;
+
+/// Why the user has to be asked about a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub why: String,
+    /// What the plugin makes of a yes holds beyond this one call. Then only the user may give it, and no model for them.
+    pub lasts: bool,
+}
 
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
@@ -387,6 +395,11 @@ impl Registry {
     /// Adds a look at calls that can have the user asked first, whatever they allowed for the tool. Several reasons stand in
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
+        self.asks_more(move |look| asks(look).map(|why| Asked { why, lasts: false }));
+    }
+
+    /// The same for a question whose yes can hold beyond the one call.
+    pub fn asks_more(&mut self, asks: impl Fn(&Look) -> Option<Asked> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
     }
 
