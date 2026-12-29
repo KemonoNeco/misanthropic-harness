@@ -293,8 +293,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Err(_) => args.channels.into_iter().collect(),
     };
     let pause = Pause::default();
-    let discord = Discord { desk: desk.clone(), owner, data: data.clone(), media: args.media, servers: servers_api, about, pause: pause.clone() };
-    discord.check()?;
+    let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
     let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() }, Arc::new(discord))?;
     let rooms = Arc::new(rooms);
     // While the model is off, nothing begins by itself.

@@ -67,22 +67,29 @@ pub struct Came {
 }
 
 pub struct Discord {
-    pub desk: Arc<Desk>,
-    pub owner: u64,
+    desk: Arc<Desk>,
+    owner: u64,
     /// The folder of the program. Files that the agent wants to post at work lie in there.
-    pub data: PathBuf,
+    data: PathBuf,
     /// The folder with files that the agent can post.
-    pub media: Option<PathBuf>,
+    media: Option<PathBuf>,
     /// Discord's API, if the agent that works gets tools to look after servers, for the owner alone.
-    pub servers: Option<Arc<dyn server::Api>>,
+    servers: Option<Arc<dyn server::Api>>,
     /// More instructions by the owner.
-    pub about: String,
-    pub pause: Pause,
+    about: String,
+    pause: Pause,
 }
 
 impl Discord {
+    /// Refuses a folder with media that is missing or holds the data.
+    pub fn new(desk: Arc<Desk>, owner: u64, data: PathBuf, media: Option<PathBuf>, servers: Option<Arc<dyn server::Api>>, about: String, pause: Pause) -> io::Result<Discord> {
+        let discord = Discord { desk, owner, data, media, servers, about, pause };
+        discord.check()?;
+        Ok(discord)
+    }
+
     /// Whoever talks with the bot can have these files posted, so what it keeps must not be among them.
-    pub fn check(&self) -> io::Result<()> {
+    fn check(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.data)?;
         match &self.media {
             Some(folder) if !folder.is_dir() || self.data.canonicalize()?.starts_with(folder.canonicalize()?) => {

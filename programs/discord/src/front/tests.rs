@@ -162,6 +162,18 @@ fn test() -> Test {
     open(tempfile::tempdir().unwrap(), OWNER)
 }
 
+#[test]
+fn a_folder_with_media_must_be_there_and_not_hold_the_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let (data, media) = (dir.path().join("data"), dir.path().join("media"));
+    std::fs::create_dir_all(&media).unwrap();
+    let new = |media: PathBuf| Discord::new(Arc::new(Desk::new(OWNER, Arc::new(Fake::default()))), OWNER, data.clone(), Some(media), None, String::new(), Pause::default());
+    for refused in [dir.path().to_path_buf(), data.clone(), dir.path().join("missing")] {
+        assert!(new(refused).is_err());
+    }
+    assert!(new(media).is_ok());
+}
+
 fn said(by: u64, text: &str) -> Said<'_, Came> {
     let extras = Extras { emojis: vec![Emoji::Custom { id: 5, name: "blob".into(), animated: false }], stickers: vec![("Wave".into(), 6)] };
     let came = Came { message: (7, 8), extras: Arc::new(extras), media: vec![] };
