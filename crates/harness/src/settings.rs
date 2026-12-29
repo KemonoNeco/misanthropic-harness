@@ -468,6 +468,7 @@ impl Settings {
         // Where the line goes, for each way to read it.
         let elsewhere = &bases[1.min(bases.len())..];
         let reached: Vec<_> = elsewhere.iter().filter(|p| native(p).is_dir()).cloned().collect();
+        let root = effects::names_root(command);
         let mut left = BTreeSet::new();
         for reads in whole_folders(command) {
             let from = match reads.runs {
@@ -479,7 +480,8 @@ impl Settings {
             let at = |w: &str| from.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0))).filter(is_there).collect::<Vec<_>>();
             let there: Vec<_> = sure.iter().flatten().flat_map(|w| at(w)).collect();
             // As PowerShell reads it outside Windows. The folder that it runs in still counts, since other programs don't.
-            let slashed = sure.iter().flatten().filter(|w| taken.any_case && w.contains('\\')).flat_map(|w| at(&w.replace('\\', "/")));
+            let slashed = sure.iter().flatten().filter(|_| taken.any_case)
+                .filter_map(|w| effects::with_slashes(w, root)).flat_map(|w| at(&w));
             left.extend(slashed.map(|p| (reads.only.clone(), p)));
             // Else it may be the folder that it runs in.
             let own = if there.is_empty() || sure.contains(&None) { from } else { &[] };
