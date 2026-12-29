@@ -132,12 +132,16 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         "ls *.gguf | xargs cp -t TOP/models 2>&1 | tail -1", "ls *.gguf | xargs cp -t TOP/models -S .bak", "ls *.gguf | xargs -I F cp F TOP/models", "ls *.gguf | xargs -I{} cp {} TOP/models",
         "find TOP/models -name '*.gguf' | xargs rm", "ls TOP/models/*.gguf | xargs rm -f", "find TOP/models -type f | while read f; do rm \"$f\"; done",
         "Get-ChildItem TOP/models -Recurse | Remove-Item", "D=TOP/models; rm -rf $D", "D=TOP/models; cp m.gguf $D/", "cd TOP/models && rm \"$PWD/m.gguf\"",
+        "Get-ChildItem TOP/models | ri", "find TOP/models -name '*.gguf' -exec truncate -s 0 {} +", "find TOP/models -exec sh -c 'rm {}' \\;", "find TOP/server -exec sed -i s/a/b/ {} +",
+        // The whole path of the program.
+        "sudo /bin/rm -rf TOP/models", "env /bin/mv TOP/models TOP/m2", "A=1 /bin/rm -rf TOP/server", "nohup /usr/bin/env /bin/rm -rf TOP/models", "sudo /bin/cp m.gguf TOP/models/",
+        "mv -- -t TOP/models engine", "rsync -a rsync://host/models TOP/models", "curl -oTOP/models/m.gguf https://example.com",
         // What stands after the folder is no target.
         "cp m.gguf TOP/models 2>/dev/null", "cp m.gguf TOP/models/ 2>&1 | tail -1", "cp -r engine TOP 1>/dev/null 2>&1", "install m.gguf TOP/models -m 644", "cp m.gguf TOP/models -S .bak",
         "rsync -a --delete ./ TOP/models/ --exclude '*.tmp'", "Copy-Item m.gguf TOP/models -ErrorAction Stop",
         // An archive can hold any names.
         "tar -xzf new.tgz -C TOP/models", "tar xf new.tgz -C TOP", "tar xf new.tgz -CTOP/models", "tar --extract -f new.tgz -C TOP/models", "unzip new.zip -d TOP/server", "unzip -o new.zip -dTOP/models",
-        "7z x new.7z -oTOP/server", "Expand-Archive new.zip TOP/models",
+        "tar xf new.tgz --directory=TOP/models", "sudo -u me tar xf new.tgz -C TOP/models", "7z x new.7z -oTOP/server", "Expand-Archive new.zip TOP/models",
     ];
     for command in refused {
         let command = command.replace("TOP", &top);
@@ -147,7 +151,10 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
     let open = [
         "mv new.gguf TOP/models/", "cp a.txt TOP/models 2>/dev/null", "cp -t TOP/models a.txt", "env cp a.txt TOP/models/", "install -m755 a.txt TOP/server/", "cp *.txt TOP/server/", "cp *.txt ..",
         "cp -r engine TOP/models", "cp a.txt b.txt TOP", "mv a.txt ..", "rsync -a a.txt TOP/models/", "ln -s TOP/models/other.gguf .", "mv TOP/models/other.gguf .",
-        "for f in *.txt; do mv \"$f\" \"$f.bak\"; done", "rm -f $(ls *.bak)", "tar -xzf new.tgz -C .", "cp m.gguf TOP/server/",
+        "for f in *.txt; do mv \"$f\" \"$f.bak\"; done", "rm -f $(ls *.bak)", "tar -xzf new.tgz -C .", "cp m.gguf TOP/server/", "install a.txt TOP/models -m 644", "cp a.txt TOP/models -S .bak", "rsync -a TOP/models/ --progress .",
+        // A variable elsewhere says nothing about these.
+        "cp a.txt TOP/ ; echo $?", "rm -f x.log; ls TOP/models; echo $?", "cd TOP && rm -f x.log && echo server -j$(nproc)", "rm -f x.log; grep -rn 'main(' TOP/server",
+        "rm -f x.log && git -C TOP log -1 --format='%h (%s)'", "ls TOP/models | wc -l; rm -f x.log", "/bin/ls TOP/models; rm -f x.log",
     ];
     for command in open {
         let command = command.replace("TOP", &top);
