@@ -1,11 +1,12 @@
-//! Lets a tool call other tools, for example from a script. Each call goes through the guard of the agent that uses the
-//! tool, as a call of its own: the same rules, questions, refusals and records.
+//! Lets a tool call other tools, for example from a script, and a hook when a turn would end. Each call goes through the guard of
+//! the agent that uses the tool, as a call of its own: the same rules, questions, refusals and records.
 
 use crate::tools::Image;
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
-/// Makes calls while a tool runs. A tool gets one from [`Job::caller`](crate::guard::Job::caller).
+/// Makes calls while a tool or a hook runs. A tool gets one from [`Job::caller`](crate::guard::Job::caller), a hook from
+/// [`Ending::caller`](super::Ending::caller).
 #[derive(Clone)]
 pub struct Caller(pub(crate) mpsc::UnboundedSender<Ask>);
 
@@ -33,7 +34,7 @@ impl Caller {
     pub async fn call(&self, tool: &str, input: Value) -> Answered {
         let (to, answer) = oneshot::channel();
         let gone = || Answered {
-            text: "The call did not run, or was stopped: the tool that made it is no longer at work.".into(),
+            text: "The call did not run, or was stopped: what made it is no longer at work.".into(),
             error: true,
             images: vec![],
             ran: false,

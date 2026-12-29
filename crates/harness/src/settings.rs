@@ -3,6 +3,7 @@
 use crate::effects::{self, Changes, How, Looked, Written};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
+use crate::secrets::without_keys;
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
@@ -617,6 +618,12 @@ impl Settings {
     /// Hides a key that is not among the variables of this program, such as one that came from a file.
     pub fn hide_key(&self, name: &str, value: &str) {
         self.env.hidden.add(name, value);
+    }
+
+    /// The text without keys, for whoever saves it: known ones are hidden, and so is what has the form of a key though nobody knows it.
+    /// Do this before a text is cut, since a part of a key is not recognised. In what is JSON, do it for each text and not for the whole.
+    pub fn for_saving(&self, text: &str) -> String {
+        without_keys(self.env.hidden.hide(text.into()))
     }
 
     /// Marks a file or folder that says what the agent may do, such as the settings of hooks. The user is always asked

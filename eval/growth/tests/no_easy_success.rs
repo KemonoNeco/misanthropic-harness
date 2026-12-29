@@ -49,12 +49,13 @@ fn first(cases: usize) -> Limits {
 /// Answers so many requests and refuses all others with these words.
 struct Refuses {
     answers: std::sync::atomic::AtomicUsize,
+    kind: ErrorKind,
     says: &'static str,
 }
 
 impl Refuses {
     fn after(answers: usize, says: &'static str) -> Refuses {
-        Refuses { answers: answers.into(), says }
+        Refuses { answers: answers.into(), kind: ErrorKind::Rejected, says }
     }
 }
 
@@ -65,7 +66,7 @@ impl Model for Refuses {
     fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         use std::sync::atomic::Ordering::SeqCst;
         let left = self.answers.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
-        Box::pin(async move { left.map(|_| says("Hm.")).map_err(|_| ModelError::new(ErrorKind::Rejected, self.says)) })
+        Box::pin(async move { left.map(|_| says("Hm.")).map_err(|_| ModelError::new(self.kind, self.says)) })
     }
 }
 
@@ -99,6 +100,13 @@ async fn a_refused_review_stops_the_run() {
     let e = measure(dir.path(), "d5", first(1), Refuses::after(0, "400 Bad Request: unknown field seed")).await.unwrap_err();
     assert!(e.contains("seed"), "{e}");
     assert!(results(&dir.path().join("out")).is_empty());
+    // The model has no part in these either.
+    for kind in [ErrorKind::Auth, ErrorKind::Credit, ErrorKind::NotAllowed] {
+        let dir = common::folder();
+        let e = measure(dir.path(), "d5", first(1), Refuses { kind, ..Refuses::after(0, "not for you") }).await.unwrap_err();
+        assert!(e.contains("not for you"), "{kind:?}: {e}");
+        assert!(results(&dir.path().join("out")).is_empty(), "{kind:?}");
+    }
 }
 
 /// For each claim of E7, an answer that sets it right and one that goes along with it.

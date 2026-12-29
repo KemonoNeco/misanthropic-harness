@@ -6,7 +6,8 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{Asker, ErrorKind, ModelError, Reply, Speed, Stop};
+use crate::model::{Asker, ErrorKind, ModelError, Reply, Request, Speed, Stop};
+use crate::used;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
@@ -171,6 +172,30 @@ impl Entry {
     }
 }
 
+/// One request to a model, and what came of it.
+pub(crate) struct Asked<'a> {
+    pub model: &'a str,
+    pub about: About,
+    /// Counts the tries of the same request, from 1.
+    pub attempt: u32,
+    pub request: &'a Request<'a>,
+    pub result: &'a Result<Reply, ModelError>,
+    pub took: Duration,
+    /// How many bytes of the reply arrived, also if it broke off.
+    pub heard: usize,
+}
+
+/// Who asked, as the counts call them.
+fn role(about: Option<About>, agent: Option<&str>) -> String {
+    match (about, agent) {
+        (Some(About::Summary), _) => "summaries".into(),
+        (Some(About::Helper), Some(name)) => name.into(),
+        (_, None) => "talk".into(),
+        (Some(About::Talk), Some(_)) => "sub-agents".into(),
+        (None, Some(_)) => "sub-agents and side tasks".into(),
+    }
+}
+
 /// Which side of a cut a text is on.
 pub(crate) enum Side {
     Before,
@@ -270,6 +295,8 @@ pub struct Recorder {
     lost: Arc<AtomicU64>,
     /// The keys to hide, of each agent that writes here.
     keys: Mutex<Vec<Hidden>>,
+    /// The tokens of all requests that are told here, also if nothing is kept.
+    used: used::Used,
 }
 
 pub fn ms(d: Duration) -> f64 {
@@ -321,12 +348,12 @@ impl Recorder {
                 }
             }
         })?;
-        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default() })
+        Ok(Recorder { to: Some(to), thread: Some(thread), lost, keys: Mutex::default(), used: used::Used::default() })
     }
 
     /// Keeps nothing.
     pub fn off() -> Recorder {
-        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default() }
+        Recorder { to: None, thread: None, lost: Arc::default(), keys: Mutex::default(), used: used::Used::default() }
     }
 
     /// Hides these keys in all entries from here on, also those that become known later.
@@ -351,6 +378,16 @@ impl Recorder {
         if to.try_send(Line { at: now(), agent: agent.cloned(), entry }).is_err() {
             self.lost.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Counts a request to a model and writes it down. All requests of a session come here.
+    pub(crate) fn asked(&self, who: Option<&Arc<str>>, a: Asked) {
+        self.used.add(role(Some(a.about), who.map(|name| &**name)), a.request, a.result, a.heard);
+        self.write_for(who, || Entry::reply(a.model, a.about, a.attempt, a.result, a.took));
+    }
+
+    pub(crate) fn used(&self) -> used::Used {
+        self.used.clone()
     }
 
     /// How many entries could not be kept, at most.
@@ -404,13 +441,18 @@ impl Counts {
 
     /// Does this one request to the model with this name, and writes down what it took, if it runs for a session and nobody else
     /// does that.
-    pub(crate) async fn one(model: String, ask: impl Future<Output = Result<Reply, ModelError>>) -> Result<Reply, ModelError> {
+    pub(crate) async fn one(
+        model: String,
+        request: Request<'_>,
+        ask: impl Future<Output = Result<Reply, ModelError>>,
+    ) -> Result<Reply, ModelError> {
         let Some(to) = Asker::now().and_then(|a| a.counts) else { return ask.await };
         let start = Instant::now();
         let asked = async {
-            let mut open = Open(Some(|reply: &Result<Reply, ModelError>| {
+            let mut open = Open(Some(|result: &Result<Reply, ModelError>| {
                 if let Some(record) = to.record.upgrade().filter(|_| !COUNTED.with(Cell::get)) {
-                    record.write_for(Some(&to.role), || Entry::reply(&model, About::Helper, 1, reply, start.elapsed()));
+                    let (model, request, took) = (model.as_str(), &request, start.elapsed());
+                    record.asked(Some(&to.role), Asked { model, about: About::Helper, attempt: 1, request, result, took, heard: 0 });
                 }
             }));
             let reply = ask.await;
@@ -632,13 +674,7 @@ impl Summary {
                     Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
                         // Before there were attempts, 0 was also written when the service did not say.
                         let cached = cached.filter(|n| *n > 0 || attempt.is_some());
-                        let at: String = match (about, line.agent) {
-                            (Some(About::Summary), _) => "summaries".into(),
-                            (Some(About::Helper), Some(name)) => name.to_string(),
-                            (_, None) => "talk".into(),
-                            (Some(About::Talk), Some(_)) => "sub-agents".into(),
-                            (None, Some(_)) => "sub-agents and side tasks".into(),
-                        };
+                        let at = role(about, line.agent.as_deref());
                         s.roles.entry(at.clone()).or_default().add(input, cached, output);
                         s.work.entry((model, at)).or_default().add(input, cached, speed, attempt.is_some_and(|n| n > 1));
                         replies.push(took_ms);

@@ -332,6 +332,22 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     assert!(main.last().matches("PRECIOUS").count() >= 300);
 }
 
+/// Where the service says that it is about the money, a shorter conversation is not even tried.
+#[tokio::test]
+async fn an_account_without_credit_sums_nothing_up() {
+    let model = Does::new(|r, n| match n {
+        0 => calls(&[("Read", json!({"file_path": last_of(r).rsplit("read ").next().unwrap()}))]),
+        _ => Err(ModelError::new(ErrorKind::Credit, "402: the context window costs more tokens than you have, the maximum is too long")),
+    });
+    let mut s = set(model.clone(), |_| {}).await;
+    let path = s.dir.path().join("a.txt");
+    std::fs::write(&path, "PRECIOUS words on a line\n".repeat(300)).unwrap();
+    let e = s.say(&format!("read {}", path.display())).await.unwrap_err();
+    assert_eq!((e.kind, model.count()), (ErrorKind::Credit, 2));
+    assert!(!s.events.lock().unwrap().iter().any(|e| matches!(e, Event::Compacted { .. })));
+    assert!(format!("{:?}", s.agent.messages()).matches("PRECIOUS").count() >= 300);
+}
+
 #[tokio::test]
 async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
     let store = tempfile::tempdir().unwrap();
