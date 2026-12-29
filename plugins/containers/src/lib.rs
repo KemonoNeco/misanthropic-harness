@@ -75,7 +75,7 @@ impl Containers {
         let mut why = vec![];
         for program in programs {
             match Engine::new(program, &own, image).await {
-                Ok(engine) => return Ok(Containers(Arc::new(engine))),
+                Ok(engine) => return Ok(Containers(engine)),
                 Err(e) => why.push(e),
             }
         }

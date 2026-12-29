@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Each of these is a mount of its own, and thousands of them would take very long.
 const MOST_MOUNTS: usize = 300;
@@ -224,6 +224,8 @@ pub struct Begun {
     aside: BTreeSet<String>,
     /// The links among them. Nothing holds a link as it is in a container, so they are made again afterwards.
     links: Vec<(String, String)>,
+    /// The container that it runs in.
+    pub container: String,
     /// When the command is over at the latest.
     until: SystemTime,
 }
@@ -272,13 +274,13 @@ fn entry(p: &Path, to: Option<&Path>) -> (String, Option<String>) {
 }
 
 impl Begun {
-    pub fn new(folder: &Path, look: &Look, until: SystemTime) -> Begun {
+    pub fn new(folder: &Path, look: &Look, container: &str, until: SystemTime) -> Begun {
         let links = look.kept.iter().chain(&look.closed).filter_map(|(p, to)| Some((p.to_str()?.into(), to.as_ref()?.to_str()?.into())));
         let kept = look.kept.iter().map(|(p, to)| entry(p, to.as_deref())).collect();
         let closed = look.closed.keys().map(|p| format!("{p:?}")).collect();
         let names = |of: &BTreeSet<PathBuf>| of.iter().map(|p| format!("{p:?}")).collect();
         let (shut, aside) = (names(&look.shut), names(&look.aside));
-        Begun { folder: folder.to_string_lossy().into_owned(), kept, closed, shut, aside, links: links.collect(), until }
+        Begun { folder: folder.to_string_lossy().into_owned(), kept, closed, shut, aside, links: links.collect(), container: container.into(), until }
     }
 
     pub fn folder(&self) -> &str {
@@ -286,12 +288,16 @@ impl Begun {
     }
 
     /// After a cut. The rules of that session are gone, but not what only the user may ever allow.
-    pub fn finish(&self) -> String {
+    /// `ended` is when its container ended, if that is known.
+    pub fn finish(&self, ended: Option<SystemTime>) -> String {
         let folder = Path::new(&self.folder);
         let Ok(settings) = Settings::new(folder) else { return format!("A command was cut off in {}, which is gone.", display(folder)) };
-        // What was made later than the command could run is not from it.
-        let text = self.put_aside(&settings, Some(self.until));
-        format!("A command in a container was cut off when the program ended, in {}. Check what it did.{text}", display(folder))
+        // What was made later than the command could run is not from it, but from the user. A second more, since a service in a machine of
+        // its own has another clock.
+        let text = self.put_aside(&settings, Some(ended.map_or(self.until, |e| e + Duration::from_secs(1))));
+        let own = "If you made some of this yourself since then, such as a repository, give it its old name back.";
+        let own = if ended.is_none() && text.contains("got another name") { format!("\n\n[{own}]") } else { String::new() };
+        format!("A command in a container was cut off when the program ended, in {}. Check what it did.{text}{own}", display(folder))
     }
 
     /// Puts aside what a command made and only the user may allow, such as hooks of Git, which would run outside. It stays in its
@@ -427,10 +433,9 @@ fn aside(path: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
-    use std::time::Duration;
 
     fn begun(folder: &Path, settings: &Settings) -> Begun {
-        Begun::new(folder, &Look::at(folder, settings), SystemTime::now() + Duration::from_secs(60))
+        Begun::new(folder, &Look::at(folder, settings), "c", SystemTime::now() + Duration::from_secs(60))
     }
 
     #[test]
@@ -461,9 +466,16 @@ mod tests {
         let text = serde_json::to_vec(&Begun { until: SystemTime::now() - Duration::from_secs(9), ..begun(&task, &settings) }).unwrap();
         std::fs::create_dir(task.join(".vscode")).unwrap();
         let begun: Begun = serde_json::from_slice(&text).unwrap();
-        assert!(!begun.finish().contains("another name"));
+        assert!(!begun.finish(None).contains("another name"));
         assert!(task.join(".git/hooks").exists() && task.join(".vscode").exists());
         assert!(begun.put_aside(&settings, None).contains(".vscode") && !task.join(".vscode").exists());
+        // The end of the container counts, if it is known. Else the text says whose it can be.
+        let begun = self::begun(&task, &settings);
+        std::fs::create_dir(task.join(".vscode")).unwrap();
+        let text = begun.finish(Some(SystemTime::now() - Duration::from_secs(9)));
+        assert!(task.join(".vscode").exists() && !text.contains("another name"), "{text}");
+        let text = begun.finish(None);
+        assert!(!task.join(".vscode").exists() && text.contains("If you made some of this yourself"), "{text}");
     }
 
     #[test]
@@ -475,7 +487,7 @@ mod tests {
         let begun = begun(&task, &settings);
         std::fs::create_dir(task.join(".git")).unwrap();
         let _cut_off_before_it_was_saved = begun.put_aside(&settings, None);
-        let text = begun.finish();
+        let text = begun.finish(None);
         assert!(text.contains("from-container-1-.git.aside") && !text.contains("old"), "{text}");
     }
 

@@ -363,6 +363,19 @@ impl Drop for Killed {
     }
 }
 
+/// Starts this test program once more, and waits until its command in `task` runs.
+fn start_helper(dir: &Path) -> Killed {
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    c.args(["--exact", "helper_that_is_killed", "--ignored", "--nocapture"]).env("MISAN_CRASH", dir);
+    let mut child = Killed(c.stdout(std::process::Stdio::null()).spawn().unwrap());
+    let begun = Instant::now();
+    while !dir.join("task/runs").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(60) && child.0.try_wait().unwrap().is_none(), "the helper did not get there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    child
+}
+
 /// 4.6: no container is left after a crash. The program is this test itself, started once more and killed in the middle of a command.
 #[tokio::test]
 async fn after_a_crash_no_container_is_left() {
@@ -370,18 +383,7 @@ async fn after_a_crash_no_container_is_left() {
     let dir = tempfile::tempdir().unwrap();
     let (own, project) = (dir.path().canonicalize().unwrap().join("own"), dir.path().canonicalize().unwrap().join("task"));
     std::fs::create_dir(&project).unwrap();
-    let name = "helper_that_is_killed";
-    let start = || {
-        let mut c = Command::new(std::env::current_exe().unwrap());
-        c.args(["--exact", name, "--ignored", "--nocapture"]).env("MISAN_CRASH", dir.path());
-        let mut child = Killed(c.stdout(std::process::Stdio::null()).spawn().unwrap());
-        let begun = Instant::now();
-        while !project.join("runs").exists() {
-            assert!(begun.elapsed() < Duration::from_secs(60) && child.0.try_wait().unwrap().is_none(), "the helper did not get there");
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        child
-    };
+    let start = || start_helper(dir.path());
     let child = start();
     let mine = containers(&own);
     assert!(!mine.is_empty());
@@ -420,6 +422,26 @@ async fn after_a_crash_no_container_is_left() {
     none_left(&own);
     assert!(docker(&["ps", "-q", "--no-trunc"]).contains(&other));
     docker(&["rm", "-f", &other]);
+}
+
+/// Only what the command made is taken for its work, though it had more time: the user goes on in that folder by themselves.
+#[tokio::test]
+async fn what_the_user_makes_after_a_crash_stays() {
+    needs_docker!("what_the_user_makes_after_a_crash_stays");
+    let dir = tempfile::tempdir().unwrap();
+    let (own, project) = (dir.path().canonicalize().unwrap().join("own"), dir.path().canonicalize().unwrap().join("task"));
+    std::fs::create_dir(&project).unwrap();
+    drop(start_helper(dir.path()));
+    none_left(&own);
+    std::fs::rename(project.join(".git"), dir.path().join("seen")).unwrap();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(git(&project, &["init", "-q"]).status.success());
+    std::fs::create_dir(project.join("sub")).unwrap();
+    // One by the command stays suspicious, whatever the user does beside it.
+    std::fs::rename(dir.path().join("seen"), project.join("sub/.git")).unwrap();
+    let told = Containers::find(&own, &IMAGE).await.unwrap().told();
+    assert!(project.join(".git/HEAD").exists() && !project.join("sub/.git").exists(), "{told:?}");
+    assert!(told.len() == 1 && told[0].1.contains("sub/from-container-1-.git.aside"), "{told:?}");
 }
 
 /// Not a test. Another one starts this and kills it.
@@ -950,7 +972,7 @@ async fn one_processor_is_enough() {
     // Only what is used lies in its folder.
     let mut all: Vec<_> = std::fs::read_dir(&own).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     all.sort();
-    assert_eq!(all, ["begun", "busy", "empty", "lock", "nothing", "programs", "told", "try"]);
+    assert_eq!(all, ["begun", "busy", "empty", "lock", "nothing", "programs", "sweep", "told", "try"]);
     // The real one, with a limit that no computer reaches.
     let many = misan_plugin_containers::Limits { processors: 5000.0, ..Default::default() };
     let r = Rig::with(false, move |r| r.limits(many.clone()), only_tools).await;

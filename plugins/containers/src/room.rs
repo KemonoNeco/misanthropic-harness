@@ -125,13 +125,14 @@ impl Inner {
         if self.anew.swap(false, Ordering::Relaxed) {
             more += "\n\n[The container was made anew before this, so what was in /tmp is gone.]";
         }
-        let begun = Begun::new(settings.project(), &look, SystemTime::now() + most + PATIENCE);
+        let name = place.as_ref().map(|l| l.name.clone()).ok_or("The container is gone.")?;
+        let begun = Begun::new(settings.project(), &look, &name, SystemTime::now() + most + PATIENCE);
         let note = self.engine.begins(&begun).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
         let live = place.take().ok_or("The container is gone.")?;
         let mut working = Working { engine: self.engine.clone(), settings: settings.clone(), left: Some((live, Marks { begun, note, _turn: turn })) };
         let Some((live, _)) = &working.left else { return Err("The container is gone.".into()) };
         // From its input, so that a long one has room, and it finds nothing there to read.
-        let shell = if self.engine.has_bash { "bash" } else { "sh" };
+        let shell = if self.engine.has_bash.load(Ordering::Relaxed) { "bash" } else { "sh" };
         const TAKE: &str =
             "exec \"$1\" -c 'MISAN_COMMAND=$(cat); exec </dev/null; eval \"unset MISAN_COMMAND; $MISAN_COMMAND\"' \"$1\"";
         let ran = live.run(&self.engine, TAKE, &[shell], command.as_bytes(), most, room).await;

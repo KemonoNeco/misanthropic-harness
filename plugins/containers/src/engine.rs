@@ -9,15 +9,15 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 /// How long Docker itself gets for anything, such as starting a container.
 const PATIENCE: Duration = Duration::from_secs(60);
-/// How long a command waits for another one in its folder: as long as one may run, and Docker may take to end it.
+/// How long a command waits for each one that is before it in its folder: as long as one may run, and Docker may take to end it.
 const TURN: Duration = Duration::from_secs(15 * 60);
 /// What the client of Docker needs to find its service. Nothing else of the environment is handed on, since it may hold keys.
 const ENV: &[&str] = &[
@@ -107,7 +107,7 @@ pub struct Engine {
     pub id: String,
     /// The number of the image, so that nobody can put another one in the place of its name.
     image: String,
-    pub has_bash: bool,
+    pub has_bash: AtomicBool,
     /// How many the service has. It refuses to give more.
     processors: f32,
     user: (u32, u32),
@@ -121,7 +121,7 @@ fn number() -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let mut h = std::hash::RandomState::new().build_hasher();
     h.write_u64(N.fetch_add(1, Ordering::Relaxed));
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
     format!("{now:x}-{:016x}", h.finish())
 }
 
@@ -186,7 +186,7 @@ fn texts(all: &[&str]) -> Vec<String> {
 }
 
 impl Engine {
-    pub async fn new(program: &str, own: &Path, image: &str) -> Result<Engine, String> {
+    pub async fn new(program: &str, own: &Path, image: &str) -> Result<Arc<Engine>, String> {
         let name: OsString = program.into();
         // Only this needs the service behind the program, in both of them.
         ask(&name, &texts(&["ps", "-q"])).await?;
@@ -217,7 +217,9 @@ impl Engine {
             Some(n @ 1..) => n as f32,
             _ => std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
         };
-        let mut engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash: false, processors, user, _lock: lock };
+        let has_bash = AtomicBool::new(false);
+        let engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash, processors, user, _lock: lock };
+        let engine = Arc::new(engine);
         engine.sweep().await;
         engine.try_out(image).await?;
         Ok(engine)
@@ -225,7 +227,7 @@ impl Engine {
 
     /// Whether the image has what the tools need, and whether this folder is what a container gets to see. It is not if the service
     /// runs on another computer.
-    async fn try_out(&mut self, image: &str) -> Result<(), String> {
+    async fn try_out(&self, image: &str) -> Result<(), String> {
         let test = self.own.join("try").join(&self.id);
         let io = |e: io::Error| format!("The folder for containers can't be used: {e}");
         std::fs::create_dir_all(&test).map_err(io)?;
@@ -251,7 +253,7 @@ impl Engine {
         if !missing.is_empty() {
             return Err(format!("The image {image} lacks {}, which the tools for files need. Use one that has them", missing.join(", ")));
         }
-        self.has_bash = lines.any(|l| l == "bash");
+        self.has_bash.store(lines.any(|l| l == "bash"), Ordering::Relaxed);
         Ok(())
     }
 
@@ -261,71 +263,104 @@ impl Engine {
         if self.user.0 != 0 { Ok(self.user) } else { Ok(owner(&std::fs::metadata(folder)?)) }
     }
 
-    /// Removes the containers of programs that ended without doing so, and looks at what their commands left.
-    pub async fn sweep(&self) {
-        let label = format!("label={PLACE}={}", self.place);
-        let Ok(all) = ask(&self.program, &texts(&["ps", "-a", "--format", "{{.Names}}", "--filter", &label])).await else { return };
-        let mut gone = true;
-        for one in all.lines() {
-            let of = format!("{{{{index .Config.Labels \"{PROGRAM}\"}}}}");
-            let Ok(of) = ask(&self.program, &texts(&["inspect", "--type", "container", "--format", &of, one])).await else { continue };
-            if self.is_over(&of) {
-                let (program, name) = (self.program.clone(), one.to_string());
-                gone &= tokio::task::spawn_blocking(move || remove(&program, &name)).await.is_ok_and(|r| r.is_ok());
-            }
-        }
-        // Only once nothing of them runs any more.
-        if gone {
-            let _ = self.look_after();
-        }
+    /// Removes the containers of programs that ended without doing so, and looks at what their commands left. Such a folder can be large
+    /// and the service slow, so this blocks no thread that others need.
+    pub async fn sweep(self: &Arc<Self>) {
+        let engine = self.clone();
+        // What fails here is tried again by the next one.
+        let _ = tokio::task::spawn_blocking(move || engine.sweep_now()).await;
     }
 
+    fn sweep_now(&self) -> io::Result<()> {
+        // One is enough. The folders stay taken until it is through, so nobody who works in them misses anything.
+        let sweeper = File::options().create(true).truncate(false).write(true).open(self.own.join("sweep"))?;
+        if sweeper.try_lock().is_err() {
+            return Ok(());
+        }
+        // What is there now. The notes come last, so that for each folder that is given back the notes about it are known. The containers
+        // come after them, so that none of these commands still runs unseen.
+        let over = |of: &str| -> io::Result<Vec<PathBuf>> {
+            let all = std::fs::read_dir(self.own.join(of))?.flatten();
+            Ok(all.filter(|e| self.is_over(program_of(&e.file_name().to_string_lossy()))).map(|e| e.path()).collect())
+        };
+        let (programs, busy, begun) = {
+            let _all = one_at_a_time(&self.own)?;
+            (over("programs")?, over("busy")?, over("begun")?)
+        };
+        let label = format!("label={PLACE}={}", self.place);
+        let mut gone = Ok(());
+        for one in self.say(&["ps", "-a", "--format", "{{.Names}}", "--filter", &label])?.lines() {
+            let of = format!("{{{{index .Config.Labels \"{PROGRAM}\"}}}}");
+            let of = match self.say(&["inspect", "--type", "container", "--format", &of, one]) {
+                Ok(of) => of,
+                // It can be gone by now.
+                Err(_) if self.say(&["ps", "-a", "-q", "--filter", &format!("name=^{one}$")])?.is_empty() => continue,
+                Err(e) => return Err(e),
+            };
+            let is_over = one_at_a_time(&self.own).map(|_all| self.is_over(of.trim()))?;
+            if is_over {
+                gone = gone.and(remove(&self.program, one));
+            }
+        }
+        gone?;
+        for file in begun {
+            // One that can't be read was cut off while it was written, before its command began.
+            if let Some(begun) = std::fs::read(&file).ok().and_then(|t| serde_json::from_slice::<Begun>(&t).ok()) {
+                let text = begun.finish(self.ended(&begun.container));
+                self.tell(Path::new(begun.folder()), &text)?;
+            }
+            std::fs::remove_file(file)?;
+        }
+        // Only now others may work in these folders.
+        for file in busy {
+            std::fs::remove_file(file)?;
+        }
+        for file in programs {
+            let _ = std::fs::remove_dir_all(self.own.join("try").join(file.file_name().unwrap_or_default()));
+            std::fs::remove_file(file)?;
+        }
+        Ok(())
+    }
+
+    /// What the client says to a short question. Blocks.
+    fn say(&self, args: &[&str]) -> io::Result<String> {
+        let out = out_by(&self.program, args, Instant::now() + PATIENCE / 3)?;
+        if !out.status.success() {
+            return Err(io::Error::other(String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into())
+    }
+
+    /// When this container ended, if the service still knows. It keeps only its last few hundred events, and none if it starts anew.
+    fn ended(&self, container: &str) -> Option<SystemTime> {
+        let of = format!("container={container}");
+        let only = ["--filter", &of, "--filter", "event=die", "--format", "{{.TimeNano}}"];
+        let said = self.say(&[&["events", "--since", "1", "--until", "0s"], &only[..]].concat());
+        let at = said.ok()?.lines().last()?.trim().parse().ok()?;
+        Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(at))
+    }
+
+    /// Only asked while the lock of all programs is held.
     fn is_over(&self, id: &str) -> bool {
         // An empty or strange name is none of ours, but the label of the place says that the container is.
         let is_name = !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         id != self.id && (!is_name || File::open(self.own.join("programs").join(id)).is_ok_and(|f| f.try_lock().is_ok()) || !self.own.join("programs").join(id).exists())
     }
 
-    /// Ends what the commands of such programs began, and tells the next worker.
-    fn look_after(&self) -> io::Result<()> {
-        let _all = one_at_a_time(&self.own)?;
-        for e in std::fs::read_dir(self.own.join("begun"))?.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if !self.is_over(name.split('.').next().unwrap_or_default()) {
-                continue;
-            }
-            // One that can't be read was cut off while it was written, before its command began.
-            if let Some(begun) = std::fs::read(e.path()).ok().and_then(|t| serde_json::from_slice::<Begun>(&t).ok()) {
-                self.note(begun.folder(), &begun.finish())?;
-            }
-            std::fs::remove_file(e.path())?;
-        }
-        // Only now others may work in these folders.
-        for e in std::fs::read_dir(self.own.join("busy"))?.flatten() {
-            if self.is_over(e.file_name().to_string_lossy().split('.').next().unwrap_or_default()) {
-                std::fs::remove_file(e.path())?;
-            }
-        }
-        for e in std::fs::read_dir(self.own.join("programs"))?.flatten() {
-            if self.is_over(&e.file_name().to_string_lossy()) {
-                let _ = std::fs::remove_dir_all(self.own.join("try").join(e.file_name()));
-                std::fs::remove_file(e.path())?;
-            }
-        }
-        Ok(())
-    }
-
     /// Waits until no other command runs in this folder, in one above it or in one below it, and no container is started for them.
     /// Else such a command could put a link in the place of a folder while Docker mounts it here, and so open any folder of this
-    /// computer, or do the same while files are put aside.
-    pub async fn turn(&self, folder: &Path) -> Result<Turn, String> {
-        let begun = Instant::now();
+    /// computer, or do the same while files are put aside. Who came first is first.
+    pub async fn turn(self: &Arc<Self>, folder: &Path) -> Result<Turn, String> {
+        let mine = self.line_up(folder).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
+        let (mut since, mut last) = (tokio::time::Instant::now(), None);
         loop {
-            let (mine, is_left) = self.take_turn(folder).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
-            if let Some(mine) = mine {
-                return Ok(mine);
+            let first = self.before(&mine, folder).map_err(|e| format!("Nothing was run, since nobody knows who else works in the folder: {e}"))?;
+            let Some((number, is_left)) = first else { return Ok(mine) };
+            // The time counts for each one before this, so that only one that does not end is an error.
+            if last.replace(number) != Some(number) {
+                since = tokio::time::Instant::now();
             }
-            if begun.elapsed() > TURN {
+            if since.elapsed() > TURN {
                 return Err("Another command still works in this folder, or its container could not be ended. Tell the user.".into());
             }
             if is_left {
@@ -335,19 +370,33 @@ impl Engine {
         }
     }
 
-    /// Also says whether a program that is gone has the turn. Its container may still run.
-    fn take_turn(&self, folder: &Path) -> io::Result<(Option<Turn>, bool)> {
+    /// Takes the last place in the line of those who want a folder for themselves.
+    fn line_up(&self, folder: &Path) -> io::Result<Turn> {
         let _all = one_at_a_time(&self.own)?;
+        let names = std::fs::read_dir(self.own.join("busy"))?.flatten().map(|e| place_in_line(&e.path()));
+        let number = names.max().unwrap_or_default() + 1;
+        let mine = Turn(self.own.join("busy").join(format!("{}.{number}", self.id)));
+        std::fs::write(&mine.0, folder.to_string_lossy().as_bytes())?;
+        Ok(mine)
+    }
+
+    /// The first one before this who wants the same folder, or one above or below it: the number, and whether the program is gone. Its
+    /// container may still run.
+    fn before(&self, mine: &Turn, folder: &Path) -> io::Result<Option<(u64, bool)>> {
+        let _all = one_at_a_time(&self.own)?;
+        let mut first = None;
         for e in std::fs::read_dir(self.own.join("busy"))?.flatten() {
+            let number = place_in_line(&e.path());
+            if number >= place_in_line(&mine.0) || first.as_ref().is_some_and(|(n, _)| *n < number) {
+                continue;
+            }
             // One whose turn ended just now is gone.
             let Ok(other) = std::fs::read_to_string(e.path()) else { continue };
             if folder.starts_with(&other) || Path::new(&other).starts_with(folder) {
-                return Ok((None, self.is_over(e.file_name().to_string_lossy().split('.').next().unwrap_or_default())));
+                first = Some((number, e.file_name()));
             }
         }
-        let mine = Turn(self.own.join("busy").join(format!("{}.{}", self.id, number())));
-        std::fs::write(&mine.0, folder.to_string_lossy().as_bytes())?;
-        Ok((Some(mine), false))
+        Ok(first.map(|(number, name)| (number, self.is_over(program_of(&name.to_string_lossy())))))
     }
 
     fn note(&self, folder: &str, text: &str) -> io::Result<PathBuf> {
@@ -431,7 +480,17 @@ impl Engine {
     }
 }
 
-/// The right to run a command in a folder.
+/// Which program a file is about, by its name.
+fn program_of(name: &str) -> &str {
+    name.split('.').next().unwrap_or_default()
+}
+
+/// Its place in the line, which only grows while anybody waits. A strange name comes first, so that nobody passes it.
+fn place_in_line(file: &Path) -> u64 {
+    file.extension().and_then(|n| n.to_str()?.parse().ok()).unwrap_or_default()
+}
+
+/// The right to run a command in a folder, or the place in the line for it.
 pub struct Turn(PathBuf);
 
 impl Drop for Turn {
@@ -450,7 +509,7 @@ fn one_at_a_time(own: &Path) -> io::Result<File> {
 /// A container that runs. When this is dropped, it is removed with all that runs in it.
 pub struct Live {
     program: OsString,
-    name: String,
+    pub name: String,
     user: (u32, u32),
     /// The process in there that keeps it.
     keeper: u32,
@@ -591,5 +650,79 @@ impl Drop for Live {
                 let _ = remove(&program, &name);
             }
         });
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// One without a service: its client is a program that says nothing.
+    fn engine(own: &Path) -> Arc<Engine> {
+        for folder in ["programs", "begun", "busy", "told"] {
+            std::fs::create_dir_all(own.join(folder)).unwrap();
+        }
+        let id = number();
+        let lock = File::create(own.join("programs").join(&id)).unwrap();
+        lock.lock().unwrap();
+        let (own, place, image, has_bash) = (own.into(), String::new(), String::new(), Default::default());
+        Arc::new(Engine { program: "true".into(), is_podman: false, own, place, id, image, has_bash, processors: 1.0, user: (0, 0), _lock: lock })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn who_came_first_is_first_and_only_one_that_does_not_end_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // As two programs.
+        let engines = [engine(dir.path()), engine(dir.path())];
+        let order = Mutex::new(vec![]);
+        let one = async |i: usize| {
+            tokio::time::sleep(Duration::from_secs(i as u64)).await;
+            let turn = engines[i % 2].turn(Path::new(["/task", "/task/sub"][i % 2])).await;
+            order.lock().unwrap().push((i, turn.as_ref().err().cloned()));
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            drop(turn);
+        };
+        tokio::join!(one(0), one(1), one(2), one(3));
+        assert_eq!(*order.lock().unwrap(), [(0, None), (1, None), (2, None), (3, None)]);
+        // Another folder waits for nobody, and nobody waits longer since others gave up before.
+        let _stuck = engines[0].turn(Path::new("/task")).await.unwrap();
+        engines[1].turn(Path::new("/other")).await.unwrap();
+        let start = tokio::time::Instant::now();
+        let (a, b) = tokio::join!(engines[0].turn(Path::new("/task")), engines[1].turn(Path::new("/task")));
+        assert!(a.is_err() && b.is_err() && start.elapsed() < TURN + Duration::from_secs(5), "{:?}", start.elapsed());
+    }
+
+    /// The runtime of the test has one thread, so what others see in the middle of it shows that they need not wait.
+    #[tokio::test]
+    async fn looking_after_ended_programs_stops_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let (own, task) = (dir.path().join("own"), dir.path().canonicalize().unwrap().join("task"));
+        let engine = engine(&own);
+        std::fs::create_dir(&task).unwrap();
+        let begun = serde_json::json!({"folder": task, "kept": [], "closed": [], "shut": [], "aside": [], "links": [], "container": "c",
+            "until": SystemTime::now()});
+        for i in 0..40 {
+            std::fs::write(own.join(format!("begun/12-ab.{i}")), begun.to_string()).unwrap();
+        }
+        std::fs::write(own.join("busy/12-ab.1"), task.to_str().unwrap()).unwrap();
+        let count = |of: &str| std::fs::read_dir(own.join(of)).unwrap().count();
+        let others = async {
+            let mut seen = 0;
+            while count("begun") > 0 {
+                engine.turn(Path::new("/other")).await.unwrap();
+                // Nobody gets the folder itself before all was done.
+                if count("told") > 0 && count("begun") > 0 {
+                    assert!(own.join("busy/12-ab.1").exists());
+                    seen += 1;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            seen
+        };
+        let ((), (), seen) = tokio::join!(engine.sweep(), engine.sweep(), others);
+        assert!(seen > 0, "all others stood still");
+        engine.turn(&task).await.unwrap();
+        engine.told(None, |all| assert!(all.len() == 40 && all[0].1.contains("cut off"), "{all:?}"));
+        assert_eq!(["begun", "busy"].map(count), [0, 0]);
     }
 }

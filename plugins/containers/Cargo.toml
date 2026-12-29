@@ -17,4 +17,4 @@ tokio = { version = "1.55.0", features = ["io-util", "macros", "process", "rt", 
 [dev-dependencies]
 misan-testkit = { path = "../../crates/testkit" }
 tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "test-util", "time"] }

@@ -204,7 +204,7 @@ impl ToolIn {
                     "context": {"type": "integer", "minimum": 0, "maximum": 20, "description": "Lines to show around each match"}}), &["pattern"]),
             ),
             Which::Run => {
-                let shell = if room.engine.has_bash { "Bash" } else { "sh" };
+                let shell = if room.engine.has_bash.load(std::sync::atomic::Ordering::Relaxed) { "Bash" } else { "sh" };
                 let network = if room.way.network { "It has a network." } else { "It has no network." };
                 Spec::new(
                     RUN,
