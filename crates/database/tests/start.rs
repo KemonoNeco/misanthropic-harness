@@ -45,6 +45,55 @@ fn a_start_without_the_password_says_so() {
     assert!(e.contains("The password of the database"), "{e}");
 }
 
+/// Without a password that fits, nobody could end it later.
+#[test]
+fn a_start_that_fails_since_the_password_does_not_fit_leaves_no_server_behind() {
+    let mut own = Own::new("wrong-password");
+    own.stop();
+    let file = own.folder.join("password");
+    let good = std::fs::read_to_string(&file).unwrap();
+    for wrong in ["", "0123456789"] {
+        std::fs::write(&file, wrong).unwrap();
+        let (is, e) = failure(own, &testing::folder());
+        own = is;
+        let left = own.pid();
+        if left.is_some() {
+            own.kill();
+        }
+        assert_eq!(left, None, "it still runs: {e}");
+        assert!(e.contains("password"), "{e}");
+    }
+    // One that somebody else uses stays.
+    std::fs::write(&file, good).unwrap();
+    own.start();
+    let (db, runs) = (Database::open(own.place()).unwrap(), own.pid());
+    std::fs::write(&file, "0123456789").unwrap();
+    let (own, _) = failure(own, &testing::folder());
+    assert_eq!(own.pid(), runs);
+    db.is_there().unwrap();
+    // Before the folder goes, else nobody could stop it any more.
+    drop(db);
+}
+
+/// PostgreSQL puts the folder into a line for a shell.
+#[test]
+fn a_folder_with_a_character_that_a_shell_would_replace_is_refused_and_nothing_runs() {
+    let mut own = Own::empty("characters");
+    let outer = own.folder.clone();
+    std::fs::create_dir(&outer).unwrap();
+    let names: &[(&str, &str)] =
+        if cfg!(windows) { &[("%OS%", "%")] } else { &[("`touch left`", "`"), ("$HOME", "$"), ("a\"b", "\""), ("a\\b", "\\")] };
+    for (name, c) in names {
+        own.folder = outer.join(name);
+        let e;
+        (own, e) = failure(own, &testing::folder());
+        assert!(!own.folder.join("left").exists(), "a command ran: {e}");
+        assert_eq!(std::fs::read_dir(&outer).unwrap().count(), 0, "{e}");
+        assert!(e.contains(&format!("the character {c} ")) && e.contains("another folder"), "{e}");
+    }
+    own.folder = outer;
+}
+
 #[test]
 fn a_server_that_refuses_its_settings_says_why() {
     let mut own = Own::new("settings");
@@ -289,7 +338,9 @@ mod unix {
         let bin = folder.join(version).join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
-        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        for open in [&bin.join(name), &bin, bin.parent().unwrap(), &folder] {
+            std::fs::set_permissions(open, PermissionsExt::from_mode(0o755)).unwrap();
+        }
         folder
     }
 
@@ -390,6 +441,24 @@ mod unix {
         drop(own);
     }
 
+    #[test]
+    fn a_server_starts_again_though_that_of_another_folder_has_its_old_number() {
+        let (mut own, other) = (Own::new("number-lost"), Own::new("number-taken"));
+        let number = other.pid().unwrap();
+        own.kill();
+        own.stop();
+        set_line(&own, 0, &number.to_string());
+        within(LIMIT, move || {
+            own.start();
+            // The end leaves the other one alone too.
+            own.kill();
+            set_line(&own, 0, &number.to_string());
+            own.stop();
+        });
+        assert_eq!(other.pid(), Some(number));
+        Database::open(other.place()).unwrap();
+    }
+
     /// Whoever has the account of the server can put a link where root writes.
     #[test]
     fn root_writes_through_no_link_in_the_folder() {
@@ -462,18 +531,55 @@ mod unix {
         let closed = testing::folder().join(format!("closed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&closed);
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&closed).unwrap();
-        let folder = closed.join("database");
-        let (e, told) = within(LIMIT, move || {
-            let told = Mutex::new(vec![]);
-            let e = Server::start(&folder, &|t| told.lock().unwrap().push(t.to_string())).err().unwrap();
-            (e.to_string(), told.into_inner().unwrap())
-        });
-        for part in ["root", "can't enter", "closed-", "another folder"] {
-            assert!(e.contains(part), "{part}: {e}");
-        }
-        assert!(told.is_empty(), "{told:?}");
-        // It still belongs to whoever has it now.
+        let refused = |folder: &str| {
+            let folder = closed.join(folder);
+            let (e, told) = within(LIMIT, move || {
+                let told = Mutex::new(vec![]);
+                let e = Server::start(&folder, &|t| told.lock().unwrap().push(t.to_string())).err().unwrap();
+                (e.to_string(), told.into_inner().unwrap())
+            });
+            for part in ["root", "can't enter", "closed-", "another folder"] {
+                assert!(e.contains(part), "{part}: {e}");
+            }
+            assert!(told.is_empty(), "{told:?}");
+        };
+        let files = |of: &Path| std::fs::read_dir(of).unwrap().count();
+        // Folders of root would be in the way of whoever runs it as another user then, as the error says.
+        refused("new/database");
+        assert_eq!(files(&closed), 0);
+        // One that is there still belongs to whoever has it now.
+        std::fs::create_dir(closed.join("database")).unwrap();
+        refused("database");
         assert_eq!(std::fs::metadata(closed.join("database")).unwrap().uid(), 0);
+        assert_eq!(files(&closed.join("database")), 0);
         std::fs::remove_dir_all(closed).unwrap();
+    }
+
+    #[test]
+    fn as_root_the_server_can_enter_new_folders() {
+        let mut own = Own::empty("outer");
+        let outer = own.folder.clone();
+        own.folder = outer.join("inner/database");
+        let own = within(LIMIT, move || {
+            Database::open(Place::own(own.another())).unwrap();
+            own
+        });
+        let rights = |f: &Path| std::fs::metadata(f).unwrap().mode() & 0o777;
+        assert_eq!(rights(&own.folder), 0o700);
+        // Nobody but the server needs to get to it if that runs as the user itself.
+        let most = if is_root() { 0o711 } else { 0o700 };
+        assert_eq!([&outer, &outer.join("inner")].map(|f| rights(f)), [most; 2]);
+        drop(own);
+        std::fs::remove_dir_all(outer).unwrap();
+    }
+
+    /// Hardened systems have such a umask for root.
+    #[test]
+    fn as_root_the_server_can_enter_new_folders_with_a_strict_umask() {
+        let mut c = Command::new("sh");
+        c.args(["-c", "umask 077 && exec \"$@\"", "sh"]).arg(std::env::current_exe().unwrap());
+        let done = c.args(["--exact", "unix::as_root_the_server_can_enter_new_folders"]).output().unwrap();
+        let said = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&done.stderr));
     }
 }

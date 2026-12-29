@@ -75,23 +75,37 @@ impl Server {
 
     /// With the program files in another folder, if they are there already.
     pub(crate) fn start_with(folder: &Path, programs: Option<&Path>, quick: bool, tell: &dyn Fn(&str)) -> Result<Server, Error> {
+        let wrong = |e: io::Error| other(&format!("The folder of the database, {}", folder.display()), e);
+        // What can be in the way is looked for before anything is made.
+        let real = real(folder).map_err(wrong)?;
+        if let Some(c) = replaced(&real, cfg!(windows)) {
+            return Err(Error::Other(format!(
+                "The database can't be in {}: PostgreSQL uses a shell, which would not take the character {c} in this name as \
+                 it is. Name another folder.",
+                real.display()
+            )));
+        }
+        #[cfg(unix)]
+        if let Some((user, group)) = instead_of_root(&real) {
+            can_enter(&real, user, group)?;
+            // The server's user has to get through those of root too, but needn't see what is in them.
+            files::make(real.parent().unwrap_or(&real), "066").map_err(wrong)?;
+        }
         let mut make = std::fs::DirBuilder::new();
         make.recursive(true);
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
-        let wrong = |e: io::Error| other(&format!("The folder of the database, {}", folder.display()), e);
         make.create(folder).map_err(wrong)?;
         let folder = plain(folder.canonicalize().map_err(wrong)?);
         // Before the lock, so that the lock is free when a start fails: the end of the server takes it again.
         let mut server;
         let _alone = alone(&folder)?;
+        let files = files::get(programs.unwrap_or(&folder), tell)?;
+        // Only now, so that the server's user can't lead root elsewhere while it unpacks.
         #[cfg(unix)]
         if let Some((user, group)) = instead_of_root(&folder) {
-            // Before it is given away, and before the download.
-            can_enter(folder.parent().unwrap_or(&folder), user, group)?;
             std::os::unix::fs::chown(&folder, Some(user), Some(group)).map_err(wrong)?;
         }
-        let files = files::get(programs.unwrap_or(&folder), tell)?;
         let in_use = to_lock(&folder.join("in-use")).map_err(wrong)?;
         server = Server { bin: files.join("bin"), password: String::new(), in_use, quick, folder };
         server.with_data(tell)?;
@@ -216,7 +230,7 @@ impl Server {
     fn run(&self) -> Result<(), Error> {
         let (start, log) = (Instant::now(), self.folder.join("messages"));
         let mut tries = 0;
-        let mut failed: Option<ExitStatus> = None;
+        let (mut started, mut failed) = (false, None::<ExitStatus>);
         loop {
             let fault = match self.answers() {
                 Ok(()) => return Ok(()),
@@ -234,6 +248,10 @@ impl Server {
                 let last: Vec<_> = last.into_iter().rev().collect();
                 let what = failed.map_or(fault, |status| status.to_string());
                 let hint = hint(&self.folder, cfg!(windows));
+                // One that this call started can still run, for example with another password. Elsewhere, `leave` finds that out.
+                if started && cfg!(windows) {
+                    let _ = self.stop();
+                }
                 return Err(Error::Other(format!("The database can't be started ({what}). {}{hint}", last.join(" | "))));
             }
             std::thread::sleep(Duration::from_millis(100) * tries);
@@ -252,21 +270,34 @@ impl Server {
             // The server keeps what it gets here, so waiting for the end of its output would never end.
             c.arg("-l").arg(&log).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
             failed = Some(c.status().map_err(wrong)?).filter(|s| !s.success());
+            started |= failed.is_none();
         }
+    }
+
+    /// The arguments of the process that has the number of our server now, and the rest of the file with that number. Only the
+    /// arguments say whether it is our server, since that of another folder can have the number too. The system may refuse to
+    /// tell in which folder it works.
+    fn process(&self) -> Option<(String, String)> {
+        let text = std::fs::read_to_string(self.data().join("postmaster.pid")).ok()?;
+        let (number, rest) = text.split_once('\n')?;
+        Some((arguments(number.trim().parse().ok()?)?, rest.into()))
+    }
+
+    fn is_ours(&self, arguments: &str) -> bool {
+        arguments.contains(&format!(" -D {} ", self.data().to_string_lossy()))
     }
 
     /// After a crash, the file still has the number of the server's process. If another program has that number by now, PostgreSQL
     /// takes it for a server that runs, and won't start. It takes no notice of the number of who starts it, and what else keeps
-    /// two servers apart stays in the file. Windows asks the process itself.
+    /// two servers apart stays in the file. On Windows it asks through a pipe that only programs of PostgreSQL have. So
+    /// there, only one of those can be in the way, and still is.
     fn free_number(&self) {
-        let file = self.data().join("postmaster.pid");
-        let Ok(text) = std::fs::read_to_string(&file) else { return };
-        let Some((number, rest)) = text.split_once('\n') else { return };
-        let Some((state, name)) = number.trim().parse().ok().and_then(process) else { return };
-        if state == 'Z' || !name.contains("postgres") {
+        let Some((arguments, rest)) = self.process() else { return };
+        if !self.is_ours(&arguments) {
             // With the rights of the server, not with those of root: the file could be a link by now.
             let mut c = self.as_server("sh");
-            c.args(["-c", "printf %s \"$1\" > \"$2\"", "sh", &format!("{}\n{rest}", std::process::id())]).arg(&file);
+            c.args(["-c", "printf %s \"$1\" > \"$2\"", "sh", &format!("{}\n{rest}", std::process::id())]);
+            c.arg(self.data().join("postmaster.pid"));
             let _ = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
     }
@@ -278,10 +309,15 @@ impl Server {
         if self.in_use.try_lock().is_err() {
             return Ok(());
         }
-        // If it was killed, its number can be that of another program by now, which would be ended instead.
-        if let Err(Fault::Other(_)) = self.answers() {
+        // If it was killed, its number can be that of another program by now, which would be ended instead. One that is there but
+        // refuses our password has nobody else to end it.
+        if matches!(self.answers(), Err(Fault::Other(_))) && !self.process().is_some_and(|(a, _)| self.is_ours(&a)) {
             return Ok(());
         }
+        self.stop()
+    }
+
+    fn stop(&self) -> io::Result<()> {
         let mut c = self.program("pg_ctl");
         c.args(["stop", "-w", "-t", "60", "-m", "fast", "-D"]).arg(self.data());
         c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|_| ())
@@ -324,26 +360,43 @@ fn hint(folder: &Path, is_windows: bool) -> String {
     )
 }
 
-/// The state and the name of the process with this number. On Linux, a thread has one too, and `ps` doesn't show it.
+/// The arguments of the process with this number, with spaces between them. One that has ended but still has its number has none.
+/// On Linux, a thread has a number too, and `ps` doesn't show it.
 #[cfg(target_os = "linux")]
-fn process(number: u32) -> Option<(char, String)> {
-    let read = |what: &str| Some(String::from_utf8_lossy(&std::fs::read(format!("/proc/{number}/{what}")).ok()?).into_owned());
-    // The state comes after the name, which is in brackets and can hold some itself.
-    Some((read("stat")?.rsplit_once(')')?.1.trim().chars().next()?, read("comm")?))
+fn arguments(number: u32) -> Option<String> {
+    Some(String::from_utf8_lossy(&std::fs::read(format!("/proc/{number}/cmdline")).ok()?).replace('\0', " "))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn process(number: u32) -> Option<(char, String)> {
-    // An option for each column, since all after the first `=` is the heading.
-    let said = Command::new("ps").args(["-ww", "-o", "stat=", "-o", "comm=", "-p", &number.to_string()]).output().ok()?;
-    let said = String::from_utf8_lossy(&said.stdout).into_owned();
-    let (state, name) = said.trim().split_once(' ')?;
-    Some((state.chars().next()?, name.into()))
+fn arguments(number: u32) -> Option<String> {
+    let said = Command::new("ps").args(["-ww", "-o", "args=", "-p", &number.to_string()]).output().ok()?;
+    Some(String::from_utf8_lossy(&said.stdout).into_owned()).filter(|_| said.status.success())
 }
 
 #[cfg(not(unix))]
-fn process(_: u32) -> Option<(char, String)> {
+fn arguments(_: u32) -> Option<String> {
     None
+}
+
+/// The real path of a folder that need not be there yet.
+fn real(folder: &Path) -> io::Result<PathBuf> {
+    let folder = std::path::absolute(folder)?;
+    let mut missing = vec![];
+    for around in folder.ancestors() {
+        match around.canonicalize() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => missing.extend(around.components().next_back()),
+            Err(e) => return Err(e),
+            Ok(there) => return Ok(plain(there).components().chain(missing.into_iter().rev()).collect()),
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+/// The first character of this path that a shell replaces even between double quotes. PostgreSQL puts the path between those,
+/// into a line for `sh` or `cmd`. It also writes the path into a file, as one line, so a line break is refused too.
+fn replaced(folder: &Path, is_windows: bool) -> Option<char> {
+    let all: &[char] = if is_windows { &['%', '"'] } else { &['$', '`', '"', '\\', '\n'] };
+    folder.to_string_lossy().chars().find(|c| all.contains(c))
 }
 
 /// Windows puts `\\?\` before a real path, which PostgreSQL doesn't understand.
@@ -368,8 +421,7 @@ fn instead_of_root(folder: &Path) -> Option<(u32, u32)> {
     if !is_root() {
         return None;
     }
-    let of = std::fs::metadata(folder).ok()?;
-    if of.uid() != 0 {
+    if let Some(of) = std::fs::metadata(folder).ok().filter(|of| of.uid() != 0) {
         return Some((of.uid(), of.gid()));
     }
     let all = std::fs::read_to_string("/etc/passwd").ok()?;
@@ -380,16 +432,17 @@ fn instead_of_root(folder: &Path) -> Option<(u32, u32)> {
     find("postgres").or_else(|| find("nobody"))
 }
 
-/// Whether this user can enter the folder, as the programs of PostgreSQL have to.
+/// Whether this user can enter the nearest folder that is there around that of the database. The programs of PostgreSQL have to.
 #[cfg(unix)]
-fn can_enter(folder: &Path, user: u32, group: u32) -> Result<(), Error> {
-    let done = Command::new("sh").args(["-c", ":"]).current_dir(folder).uid(user).gid(group).status();
+fn can_enter(database: &Path, user: u32, group: u32) -> Result<(), Error> {
+    let around = database.ancestors().skip(1).find(|f| f.exists()).unwrap_or(database);
+    let done = Command::new("sh").args(["-c", ":"]).current_dir(around).uid(user).gid(group).status();
     done.map(drop).map_err(|e| {
         Error::Other(format!(
             "The database can't be in {}: this program runs as root, which PostgreSQL refuses. So its server has to run as \
-             the user with the number {user}, who can't enter that folder ({e}). Name another folder, or don't run this \
-             program as root.",
-            folder.display()
+             the user with the number {user}, who can't enter {} ({e}). Name another folder, or don't run this program as root.",
+            database.display(),
+            around.display()
         ))
     })
 }
@@ -409,5 +462,29 @@ mod tests {
             assert_eq!(hint.contains(folder) && hint.contains("another folder"), has_one, "{hint}");
             assert_eq!(hint.is_empty(), !has_one);
         }
+    }
+
+    #[test]
+    fn what_a_shell_would_replace_is_found() {
+        for (folder, is_windows, found) in [
+            ("/home/me/it's (a) folder & more; 100%!", false, None),
+            ("/home/$me", false, Some('$')),
+            ("/home/`me`", false, Some('`')),
+            ("/home/\"me", false, Some('"')),
+            ("/home/me\\", false, Some('\\')),
+            ("/home/me\n", false, Some('\n')),
+            (r"C:\Users\it's (a) folder & $more ^`", true, None),
+            (r"C:\Users\%me%", true, Some('%')),
+        ] {
+            assert_eq!(replaced(Path::new(folder), is_windows), found, "{folder}");
+        }
+    }
+
+    #[test]
+    fn the_real_path_of_a_folder_that_is_not_there_yet_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = plain(dir.path().canonicalize().unwrap());
+        assert_eq!(real(&dir.path().join("a/b")).unwrap(), there.join("a").join("b"));
+        assert_eq!(real(dir.path()).unwrap(), there);
     }
 }
