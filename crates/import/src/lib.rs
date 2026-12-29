@@ -88,7 +88,7 @@ pub fn folders(sessions: &Path, database: Option<&Path>) -> io::Result<(PathBuf,
 fn lies_in(sessions: &Path) -> io::Result<Option<PathBuf>> {
     let around = sessions.parent().unwrap_or(sessions);
     match std::fs::read_to_string(sessions.join(WHERE)) {
-        Ok(text) => Ok(Some(around.join(text))),
+        Ok(text) => real(&around.join(text)).map(Some),
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         // Also one that broke off before it was noted.
         Err(_) => Ok(beside(sessions).ok().filter(|b| has_data(b))),

@@ -10,10 +10,11 @@ use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
+use misan_import::Opened;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const HELP: &str = "\
 misan --model NAME [options]
@@ -28,7 +29,11 @@ misan --model NAME [options]
   --claude          Claude through its own API, if built with the feature `claude`
   --project DIR     the folder to work in (default: this one)
   --allow RULE      calls to allow without asking, such as \"Bash(cargo test *)\". Can be repeated
-  --sessions DIR    save sessions in this folder, which must lie outside the project
+  --sessions DIR    save sessions in this folder, which must lie outside the project. Their database is a PostgreSQL server
+                    of this program, in the folder beside it with \"-database\" at the end of its name. The first start
+                    fetches it once, which are about 30 MB
+  --database DIR    put this database into another folder, such as when it can't be started there. Also outside the project,
+                    and remembered with the sessions
   --continue        go on with the newest session of this project
   --resume ID       go on with this session
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
@@ -53,6 +58,7 @@ struct Args {
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
+    database: Option<PathBuf>,
     record: Option<PathBuf>,
     stats: Option<PathBuf>,
     newest: bool,
@@ -61,6 +67,8 @@ struct Args {
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
+    /// The sessions, once for the whole program: its server ends with it.
+    opened: OnceLock<Opened>,
 }
 
 impl Args {
@@ -79,6 +87,7 @@ impl Args {
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
+                "--database" => a.database = Some(value()?.into()),
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
                 "--continue" => a.newest = true,
@@ -90,6 +99,9 @@ impl Args {
         }
         if a.sessions.is_none() && (a.newest || a.resume.is_some()) {
             return Err("To go on with a session, say with --sessions where they are.".into());
+        }
+        if a.sessions.is_none() && a.database.is_some() {
+            return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
@@ -156,6 +168,26 @@ impl Args {
         Ok(())
     }
 
+    /// The saved sessions in this folder. The first call can take a while and tell of it, so it comes before the window.
+    fn store(&self, folder: &Path, project: &Path) -> Result<Store, Failed> {
+        if let Some(all) = self.opened.get() {
+            return Ok(all.store.clone());
+        }
+        let (sessions, database) = misan_import::folders(folder, self.database.as_deref())?;
+        let project = misan_database::real(project)?;
+        // A session refuses that too, but only once a whole server is set up there.
+        if let Some(f) = [&sessions, &database].into_iter().find(|f| f.starts_with(&project)) {
+            return Err(format!("Saved sessions and their database must not lie in the project, but {} does.", display(f)).into());
+        }
+        let tell = |t: &str| eprintln!("{}", shown(t.into(), std::io::stderr()));
+        let all = misan_import::open(folder, self.database.as_deref(), &tell).map_err(|e| {
+            // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
+            let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
+            format!("{e}{more}")
+        })?;
+        Ok(self.opened.get_or_init(|| all).store.clone())
+    }
+
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(self.project.as_deref().unwrap_or(Path::new(".")))?;
@@ -174,7 +206,7 @@ impl Args {
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
         if let Some(folder) = &self.sessions {
-            let store = Store::open(folder)?;
+            let store = self.store(folder, config.settings.project())?;
             config.resume = resume.map(String::from);
             if newest && config.resume.is_none() {
                 let which = Which { project: Some(config.settings.project().into()), most: 1, ..Which::default() };
@@ -415,7 +447,7 @@ mod tests {
 
     #[test]
     fn another_session_is_new_or_the_one_that_was_chosen_whatever_the_options_said() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = misan_testkit::home();
         let at = |name: &str| {
             let path = dir.path().join(name);
             std::fs::create_dir_all(&path).unwrap();
@@ -506,6 +538,7 @@ mod tests {
         assert!(read(&["--model"]).is_err());
         assert!(read(&["--window", "many"]).is_err());
         assert!(read(&["--continue"]).is_err());
+        assert!(read(&["--database", "x"]).is_err() && read(&["--database", "x", "--sessions", "y"]).is_ok());
         assert!(read(&["--claude", "--url", "http://x"]).is_err());
         assert!(read(&["--effort", "max"]).is_err() && read(&["--effort", "max", "--claude"]).is_ok());
         let a = read(&["--model", "m", "--allow", "Read", "--allow", "Glob", "-p", "do it"]).unwrap();
