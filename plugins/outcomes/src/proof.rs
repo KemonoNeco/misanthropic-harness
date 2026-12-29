@@ -16,7 +16,7 @@
 use crate::log::{hash, now, private_folder, write_whole};
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Question, Why};
-use misan_harness::settings::{display, Settings};
+use misan_harness::settings::{as_rule, display, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, RandomState};
@@ -186,22 +186,6 @@ fn fold(path: &Path) -> PathBuf {
 fn overlap(a: &Path, b: &Path) -> bool {
     let (a, b) = (fold(a), fold(b));
     a.starts_with(&b) || b.starts_with(&a)
-}
-
-/// A path as a rule of the settings has it, in which nothing stands for something else.
-fn as_rule(path: &Path) -> String {
-    let one = |c: char| match c {
-        '*' | '?' | '[' | ']' | '{' | '}' => format!("[{c}]"),
-        // On Windows it is a slash by now.
-        '\\' => "\\\\".into(),
-        c => c.to_string(),
-    };
-    let text: String = display(path).chars().map(one).collect();
-    if cfg!(windows) {
-        text
-    } else {
-        format!("/{text}")
-    }
 }
 
 /// Keeps every tool from a path, or from what is in it.

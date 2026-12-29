@@ -274,6 +274,23 @@ fn parts<'a>(base: &'a str, rest: &'a str) -> Result<(Vec<&'a str>, usize), Stri
     Ok((all, own))
 }
 
+/// A whole path as a rule has it, in which nothing stands for something else. Outside Windows such a path begins with two
+/// slashes, since one alone counts from the project (see `path_patterns`).
+pub fn as_rule(path: &Path) -> String {
+    let one = |c: char| match c {
+        '*' | '?' | '[' | ']' | '{' | '}' => format!("[{c}]"),
+        // On Windows it is a slash by now.
+        '\\' => "\\\\".into(),
+        c => c.to_string(),
+    };
+    let text: String = display(path).chars().map(one).collect();
+    if cfg!(windows) {
+        text
+    } else {
+        format!("/{text}")
+    }
+}
+
 fn is_glob(text: &str) -> bool {
     text.contains(['*', '?', '[', '{'])
 }

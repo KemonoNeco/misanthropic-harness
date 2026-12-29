@@ -343,8 +343,7 @@ async fn work(mut c: Config, of: &Heartbeat, key: &str, how: How) -> Result<(), 
         c.off.push(Feature::Memory);
         c.settings = c.settings.allow("WebFetch").map_err(fatal)?;
         for path in &how.closed {
-            // These would stand for other names in a rule.
-            let path = misan_harness::settings::display(path).replace('[', "[[]").replace('{', "[{]");
+            let path = misan_harness::settings::as_rule(path);
             for rule in [format!("Read({path})"), format!("Read({path}/**)")] {
                 c.settings = c.settings.deny(&rule).map_err(fatal)?;
             }
