@@ -16,7 +16,7 @@ use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
-use crate::settings::{display, fold, Decision, Paths, Settings, Subject, Taken};
+use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::talk::Talk;
@@ -1215,7 +1215,7 @@ impl Guard {
         };
         // A command can also send a key without naming it, by the file it is in.
         let private = sent.is_some_and(has_secret) || (look.opens && look.sends_files);
-        let mut effects = self.effects(&plan);
+        let mut effects = self.effects(&plan, name == "PowerShell");
         if private {
             effects.push(XEffect::SharePrivateData);
         } else if look.opens {
@@ -1356,34 +1356,55 @@ impl Guard {
 
     /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
     /// command, so other agents go on meanwhile.
-    async fn look_at(&self, command: &str, dots: bool) -> Look {
+    async fn look_at(&self, command: &str, powershell: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let mut taken = Taken::by(&command);
-            taken.dots |= dots;
-            let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), taken);
-            let files = effects::files(&command);
-            let mut reading = (Decision::Unset, None);
-            if settings.hides_files("Read") {
-                let mut read = effects::read_files_of(&command, &files);
-                let (more, too_much) = settings.expand_in(&read, &bases, taken);
-                read.extend(more);
-                reading = settings.decide_reading_from(&read, &bases, taken.any_case);
-                too_many = too_many.or(too_much);
-                // It can't be told whether a rule is about one of them.
-                if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
-                    reading = (Decision::Ask, Some(word.clone()));
+            let rules = settings.hides_files("Read");
+            let see = |files: &[String], read: &[String], bases: &[PathBuf], mut too_many: Option<String>, taken: Taken| {
+                let mut reading = (Decision::Unset, None);
+                if rules {
+                    let (more, too_much) = settings.expand_in(read, bases, taken);
+                    reading = settings.decide_reading_from(&[read, &more].concat(), bases, taken);
+                    too_many = too_many.or(too_much);
+                    // It can't be told whether a rule is about one of them.
+                    if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
+                        reading = (Decision::Ask, Some(word.clone()));
+                    }
+                }
+                let opens = too_many.is_some()
+                    || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f, taken))
+                    || settings.holds_credentials_in(&bases[1..], files)
+                    || {
+                        let more = settings.expand_in(files, bases, taken).0;
+                        more.iter().any(|f| settings.holds_credentials(Path::new(f)))
+                            || settings.links_to_credentials(&[files, &more].concat(), bases, taken)
+                    };
+                (reading, opens)
+            };
+            let files = effects::files_by(&command);
+            let read = if rules { effects::read_files_by(&command, &files) } else { Default::default() };
+            let goes_to = effects::goes_to_by(&command);
+            let once = Taken::first(&command, powershell);
+            let (bases, too_many) = settings.starts_in(&goes_to.0, once);
+            let (mut reading, mut opens) = see(&files.0, &read.0, &bases, too_many, once);
+            opens = opens || settings.reads_keys_below(&command, &bases, once);
+            // Again with what other shells and programs make of it.
+            let again = Taken::again(&command, powershell);
+            let (all_bases, too_many) = settings.starts_in(&goes_to.1, again);
+            let same = all_bases == bases && again == Taken { again: true, ..once };
+            // Then only words that the first look didn't have, or not wholly.
+            let left = |first: &[String], all: &[String]| -> Vec<String> {
+                let new = all.iter().enumerate().filter(|(i, w)| !same || *i >= first.len() || more_in(w));
+                new.map(|(_, w)| w.clone()).collect()
+            };
+            let (more, more_read) = (left(&files.0, &files.1), left(&read.0, &read.1));
+            if !same || !more.is_empty() || !more_read.is_empty() {
+                let (also, also_opens) = see(&more, &more_read, &all_bases, too_many, again);
+                opens = opens || also_opens || (!same && settings.reads_keys_below(&command, &all_bases, again));
+                if also.0 == Decision::Deny && reading.0 != Decision::Deny || reading.0 == Decision::Unset {
+                    reading = also;
                 }
             }
-            let opens = too_many.is_some()
-                || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f, taken.any_case))
-                || settings.holds_credentials_in(&bases[1..], &files)
-                || {
-                    let more = settings.expand_in(&files, &bases, taken).0;
-                    more.iter().any(|f| settings.holds_credentials(Path::new(f)))
-                        || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
-                }
-                || settings.reads_keys_below(&command, &bases);
             Look { reading, opens, sends_files: opens && effects::sends_files(&command) }
         };
         match tokio::task::spawn_blocking(look).await {
@@ -1398,13 +1419,13 @@ impl Guard {
         self.shared.book().declined.get(&number).copied()
     }
 
-    fn effects(&self, plan: &Plan) -> Vec<XEffect> {
+    fn effects(&self, plan: &Plan, powershell: bool) -> Vec<XEffect> {
         let mut found = plan.effects.clone();
         found.extend(plan.shapes_self.is_some().then_some(XEffect::ShapeSelf));
         match &plan.access {
             Access::Shell(c) => {
                 found.extend(effects::of_command(c));
-                found.extend(self.settings.command_changes_agent(c));
+                found.extend(self.settings.command_changes_agent(c, powershell));
             }
             Access::Read(p) | Access::Change(p) | Access::Within(p) => {
                 if self.settings.any_sensitive(p) {
