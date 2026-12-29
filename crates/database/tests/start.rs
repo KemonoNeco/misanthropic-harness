@@ -125,7 +125,7 @@ fn a_program_that_runs_on_does_not_take_the_server_of_a_copy_for_its_own() {
     let mut copy = own.copy("has-port");
     copy.start();
     let db = Database::open(own.place()).unwrap();
-    own.kill();
+    own.kill_all();
     set_line(&own, 3, &copy.port().to_string());
     db.migrate("test", &["CREATE TABLE t(n BIGINT)"]).unwrap();
     assert_ne!(own.port(), copy.port());

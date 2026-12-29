@@ -75,8 +75,7 @@ impl Own {
 
     /// Ends the server at once, and copies its files as a power cut would leave them.
     pub fn kill_and_copy(&self, name: &str) -> Own {
-        let pid = self.pid().unwrap();
-        kill_all(pid);
+        self.kill_all();
         self.copy(name)
     }
 
@@ -118,6 +117,11 @@ impl Own {
     /// As in a crash.
     pub fn kill(&self) {
         kill(self.pid().unwrap());
+    }
+
+    /// The same with all of its processes. Else a line that is there already can go on for a moment.
+    pub fn kill_all(&self) {
+        kill_all(self.pid().unwrap());
     }
 
     /// The process of the server, if it runs.
