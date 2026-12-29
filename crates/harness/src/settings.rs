@@ -609,6 +609,17 @@ impl Settings {
         self.standing.push(end_of(path));
     }
 
+    /// Refuses to read what is in this folder, whatever else is allowed, and asks before a change to it as [`Settings::guard`] does.
+    pub fn close(&mut self, folder: &Path) -> Result<(), String> {
+        let folder = end_of(folder);
+        // Nothing in its name may stand for something else in a rule. On Unix, a full path starts with two slashes there.
+        let name = globset::escape(&display(&folder));
+        let rule = self.rule(&format!("Read({}{name}/**)", if cfg!(windows) { "" } else { "/" }), true)?;
+        self.deny.push(rule);
+        self.guard(&folder);
+        Ok(())
+    }
+
     /// What a change to this file means for the agent itself. With `holds`, a folder also counts for what is in it.
     fn on_agent(&self, path: &Path, holds: bool) -> Option<XEffect> {
         self.on_agent_in(path, holds, false)

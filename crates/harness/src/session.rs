@@ -361,10 +361,14 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     // What there is of the session already.
     if let Some(s) = &c.store {
         let project = c.settings.project().canonicalize()?;
-        if s.folder().starts_with(&project) {
-            return Err(wrong(format!("Saved sessions must not lie in the project, but {} does.", display(s.folder()))));
+        if let Some(f) = [Some(s.folder()), s.server()].into_iter().flatten().find(|f| f.starts_with(&project)) {
+            return Err(wrong(format!("Saved sessions must not lie in the project, but {} does.", display(f))));
         }
         c.settings.guard(s.folder());
+        // Its password opens all sessions, and its files hold them.
+        if let Some(folder) = s.server() {
+            c.settings.close(folder).map_err(wrong)?;
+        }
     }
     if let Some(folder) = &c.memory {
         memory::check(folder, c.settings.project())?;

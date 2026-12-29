@@ -77,6 +77,79 @@ fn a_start_that_fails_since_the_password_does_not_fit_leaves_no_server_behind() 
     drop(db);
 }
 
+/// A copy names the port of the original, and has its password.
+#[test]
+fn a_copied_folder_gets_a_server_and_data_of_its_own_while_the_original_runs() {
+    let mut own = Own::new("original");
+    let db = Database::open(own.place()).unwrap();
+    db.migrate("test", &["CREATE TABLE t(n BIGINT)", "INSERT INTO t VALUES (1)"]).unwrap();
+    testing::beside(&own.place(), "CHECKPOINT");
+    let runs = own.pid();
+    let mut copy = own.copy("copied");
+    copy.start();
+    assert_ne!(copy.pid(), runs);
+    let count = |own: &Own| testing::ask(&own.place(), "SELECT count(*)::text FROM misan.t").remove(0);
+    // It has what was there when it was made, and from then on, each has its own.
+    assert_eq!(count(&copy), "1");
+    testing::beside(&copy.place(), "INSERT INTO misan.t VALUES (2)");
+    testing::beside(&own.place(), "DELETE FROM misan.t");
+    assert_eq!((count(&own), count(&copy)), ("0".into(), "2".into()));
+    // The end of one leaves the other alone.
+    copy.stop();
+    assert_eq!((own.pid(), copy.pid()), (runs, None));
+    db.is_there().unwrap();
+    copy.start();
+    assert_eq!(count(&copy), "2");
+    drop(db);
+    own.stop();
+    assert_eq!(count(&copy), "2");
+}
+
+/// The end of a program that only failed to start on a copy.
+#[test]
+fn a_copy_that_can_not_start_does_not_stop_the_server_of_the_original() {
+    let own = Own::new("original-lives");
+    let copy = own.copy("copy-fails");
+    let file = copy.folder.join("data/postgresql.conf");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text + "\nwalnut = 1\n").unwrap();
+    let (_copy, e) = failure(copy, &testing::folder());
+    assert!(e.contains("\"walnut\""), "{e}");
+    Database::open(own.place()).unwrap().is_there().unwrap();
+}
+
+/// The line of a program that runs on is looked at too: by chance, the server of a copy can get the port that ours had.
+#[test]
+fn a_program_that_runs_on_does_not_take_the_server_of_a_copy_for_its_own() {
+    let own = Own::new("port-of-copy");
+    let mut copy = own.copy("has-port");
+    copy.start();
+    let db = Database::open(own.place()).unwrap();
+    own.kill();
+    set_line(&own, 3, &copy.port().to_string());
+    db.migrate("test", &["CREATE TABLE t(n BIGINT)"]).unwrap();
+    assert_ne!(own.port(), copy.port());
+    assert_eq!(testing::ask(&copy.place(), "SELECT to_regclass('misan.t') IS NULL || ''"), ["true"]);
+}
+
+/// Another PostgreSQL can have got the port after a crash. It says no to our password.
+#[test]
+fn a_server_starts_again_though_that_of_another_program_has_its_old_port() {
+    let (mut own, other) = (Own::new("port-lost"), Own::new("port-taken"));
+    own.kill();
+    own.stop();
+    set_line(&own, 3, &other.port().to_string());
+    let runs = other.pid();
+    let own = within(LIMIT, move || {
+        own.start();
+        own
+    });
+    assert_ne!(own.port(), other.port());
+    Database::open(own.place()).unwrap();
+    assert_eq!(other.pid(), runs);
+    Database::open(other.place()).unwrap();
+}
+
 /// PostgreSQL puts the folder into a line for a shell.
 #[test]
 fn a_folder_with_a_character_that_a_shell_would_replace_is_refused_and_nothing_runs() {
@@ -459,6 +532,119 @@ mod unix {
         });
         assert_eq!(other.pid(), Some(number));
         Database::open(other.place()).unwrap();
+    }
+
+    /// So does the folder look from another container that shares it: neither the number, nor the port, nor the shared memory of
+    /// the server means anything there.
+    fn as_from_another_container(own: &Own) {
+        let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
+        for (line, new) in [(0, "999999999"), (3, &free.to_string()), (6, "1 999999999")] {
+            set_line(own, line, new);
+        }
+    }
+
+    #[test]
+    fn data_that_a_server_works_on_out_of_sight_is_not_given_to_a_second_one() {
+        let own = Own::new("out-of-sight");
+        let db = Database::open(own.place()).unwrap();
+        db.migrate("test", &["CREATE TABLE t(n BIGINT)"]).unwrap();
+        let file = own.folder.join("data/postmaster.pid");
+        let good = std::fs::read_to_string(&file).unwrap();
+        for number in ["999999999".to_string(), std::process::id().to_string()] {
+            as_from_another_container(&own);
+            set_line(&own, 0, &number);
+            let seen = std::fs::read_to_string(&file).unwrap();
+            let folder = own.folder.clone();
+            let e = within(LIMIT, move || testing::start_in(&folder, &testing::folder())).unwrap_err().to_string();
+            assert!(e.contains("still in use") && e.contains("container"), "{e}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), seen);
+        }
+        std::fs::write(&file, good).unwrap();
+        db.work(|w| w.run("INSERT INTO t VALUES (1)", &[])).unwrap();
+        // Once it is gone, all is as after any crash.
+        own.kill();
+        Database::open(Place::own(own.another())).unwrap();
+    }
+
+    /// As if the last server was started elsewhere: `None` leaves the line as it is.
+    fn started_at(own: &Own, lines: [Option<&str>; 6]) {
+        let file = own.folder.join("started-on");
+        let text = std::fs::read_to_string(&file).unwrap();
+        let new: Vec<_> = text.lines().zip(lines).map(|(is, new)| new.unwrap_or(is)).collect();
+        std::fs::write(file, new.join("\n") + "\n").unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn after_a_crash_only_the_computer_that_ran_the_server_starts_it_again_by_itself() {
+        let mut own = Own::new("which-computer");
+        own.kill();
+        own.stop();
+        // Another one with the same folder can't see whether it still runs there.
+        started_at(&own, [None, Some("another boot"), Some("pid:[1]"), Some("another machine"), Some("walnut"), Some("1")]);
+        let number = std::fs::read_to_string(own.folder.join("data/postmaster.pid")).unwrap();
+        let (mut own, e) = failure(own, &testing::folder());
+        assert!(e.contains("(walnut)") && e.contains("another computer") && e.contains("started-on"), "{e}");
+        assert_eq!(std::fs::read_to_string(own.folder.join("data/postmaster.pid")).unwrap(), number);
+        // The user can say that it doesn't, as the error tells.
+        std::fs::remove_file(own.folder.join("started-on")).unwrap();
+        own.start();
+        own.kill();
+        own.stop();
+        // This one was started anew since.
+        started_at(&own, [None, Some("another boot"), None, None, None, Some("1")]);
+        own.start();
+        // One that ended as it should left nothing in doubt.
+        own.stop();
+        started_at(&own, [None, Some("another boot"), Some("pid:[1]"), Some("another machine"), Some("walnut"), Some("1")]);
+        own.start();
+    }
+
+    /// A full disk or a power cut can leave it so.
+    #[test]
+    fn a_server_starts_again_though_the_file_with_its_number_is_empty() {
+        let mut own = Own::new("empty-number");
+        own.kill();
+        own.stop();
+        std::fs::write(own.folder.join("data/postmaster.pid"), "").unwrap();
+        let own = within(LIMIT, move || {
+            own.start();
+            own
+        });
+        Database::open(own.place()).unwrap();
+    }
+
+    /// Others have that account too, and could read all of them.
+    #[test]
+    fn the_programs_of_the_server_get_only_the_variables_that_they_need() {
+        let mut own = Own::new("variables");
+        own.stop();
+        let programs = programs(&own, "pg_ctl", "env > variables; exit 1");
+        let mut c = Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "unix::starts_the_folder_of_another_test"]).env(FOLDER, &own.folder).env(PROGRAMS, &programs);
+        let done = c.env("MISAN_TEST_API_KEY", "walnut").env("PGDATA", "elsewhere").output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stdout));
+        let got = std::fs::read_to_string(own.folder.join("variables")).unwrap();
+        let mut names: Vec<_> = got.lines().filter_map(|l| l.split_once('=')).map(|(n, _)| n).collect();
+        // Those that a shell sets itself.
+        names.retain(|n| !["PWD", "OLDPWD", "SHLVL", "_"].contains(n));
+        for name in &names {
+            assert!(["LC_ALL", "PATH", "TMPDIR", "TZ", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"].contains(name), "{names:?}");
+        }
+        assert!(names.contains(&"PATH") && got.contains("LC_ALL=C"), "{got}");
+        std::fs::remove_dir_all(programs).unwrap();
+    }
+
+    const FOLDER: &str = "MISAN_TEST_FOLDER";
+    const PROGRAMS: &str = "MISAN_TEST_PROGRAMS";
+
+    /// Tests nothing. The test before starts it as a program with variables of its own.
+    #[test]
+    fn starts_the_folder_of_another_test() {
+        if let (Some(folder), Some(programs)) = (std::env::var_os(FOLDER), std::env::var_os(PROGRAMS)) {
+            let e = testing::start_in(Path::new(&folder), Path::new(&programs)).unwrap_err().to_string();
+            assert!(e.starts_with("The database can't be started"), "{e}");
+        }
     }
 
     /// Whoever has the account of the server can put a link where root writes.
