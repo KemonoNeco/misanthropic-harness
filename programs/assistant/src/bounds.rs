@@ -82,6 +82,7 @@ impl Entry {
             return Err(format!("{model} in {FILE} would send calls to {s}. If you want that, say so there with \"allowed\": true."));
         }
         let given = self.key_env.map(|name| {
+            crate::can_be_variable(&name, FILE)?;
             let k = key(&name)?;
             keys.push((name, k.clone()));
             Ok::<_, String>(k)

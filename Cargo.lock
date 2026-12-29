@@ -2153,6 +2153,7 @@ dependencies = [
  "misan-plugin-handover",
  "misan-plugin-heartbeat",
  "misan-plugin-outcomes",
+ "misan-plugin-search",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
  "misan-testkit",
@@ -2455,6 +2456,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "misan-plugin-search"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-testkit",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
 ]
 
 [[package]]
