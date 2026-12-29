@@ -8,9 +8,10 @@
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
 /// All tables that hold text of a task, and so are written anew after one was deleted.
-pub(crate) const TEXTS: [&str; 15] = [
+pub(crate) const TEXTS: [&str; 16] = [
     "goal_tasks", "goal_nodes", "goal_links", "goal_proofs", "goal_calls", "goal_evidence", "goal_results", "goal_things",
     "goal_about", "goal_frozen", "goal_limits", "goal_claims", "goal_events", "goal_seen", "goal_workers",
+    "goal_limit_files",
 ];
 
 pub(crate) const STEPS: &[&str] = &["
@@ -196,4 +197,19 @@ pub(crate) const STEPS: &[&str] = &["
             EXECUTE format('ALTER TABLE %I ALTER %I SET STATISTICS 0', t, c);
         END LOOP;
     END $$;
+", "
+    -- What is behind a limit. `path` is from the project folder if it lies in there, and `looked` says that its files are in the next table.
+    ALTER TABLE goal_limits ADD path TEXT NOT NULL DEFAULT '', ADD from_others BOOLEAN NOT NULL DEFAULT FALSE,
+        ADD folders TEXT[] NOT NULL DEFAULT '{}', ADD looked BOOLEAN NOT NULL DEFAULT FALSE, ADD UNIQUE(task, id);
+    -- The files below a limit as they were when someone last looked, since a command could change them all the same.
+    CREATE TABLE goal_limit_files(
+        task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE, of BIGINT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
+        FOREIGN KEY(task, of) REFERENCES goal_limits(task, id) ON DELETE CASCADE
+    );
+    -- A path can be longer than an index takes.
+    CREATE INDEX goal_limit_files_of ON goal_limit_files(of);
+    CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_limit_files FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
+    CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_limit_files FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+    ALTER TABLE goal_limits ALTER path SET STATISTICS 0, ALTER folders SET STATISTICS 0;
+    ALTER TABLE goal_limit_files ALTER path SET STATISTICS 0, ALTER hash SET STATISTICS 0;
 "];

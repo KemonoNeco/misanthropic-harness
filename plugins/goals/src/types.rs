@@ -92,6 +92,15 @@ words!(TaskState {
     Stopped = "stopped",
 });
 
+words!(LimitState {
+    /// The words for it are not the user's, so it only holds once the user says so.
+    Suggested = "suggested",
+    /// It holds.
+    On = "on",
+    /// The user doesn't want it. No agent can bring it back.
+    Dropped = "dropped",
+});
+
 impl TaskState {
     /// Whether the graph can't change any more, unless the user goes on with the task.
     pub fn has_ended(self) -> bool {
@@ -192,6 +201,10 @@ pub enum Role {
     Checks,
 }
 
+/// Is asked before a session gets a text that comes from these folders, and notes that it had to do with them from then on. An error, which
+/// says why for the model, keeps the text from it.
+pub type Shows = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
+
 /// Adds the guards of the program to a session that is to get text from these folders. An error keeps the work from this model.
 pub type Prepare = Arc<dyn Fn(Config, &[PathBuf]) -> Result<Config, String> + Send + Sync>;
 
@@ -239,12 +252,15 @@ pub struct NewNode {
     /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it adds
     /// what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
     pub things: Vec<Pointer>,
+    /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
+    /// that they looked at, with the checksums that the harness took, become things of this node.
+    pub calls: Vec<i64>,
 }
 
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
-        let (from_others, folders, session, links, things) = (false, vec![], None, vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things }
+        let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls }
     }
 }
 
@@ -340,10 +356,33 @@ pub struct Change {
     pub id: i64,
     /// Who did it, by the name that they opened the task with.
     pub who: String,
-    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`.
+    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About limits: `limit` and `changed`, if there is a
+    /// change where none may be. `suggested` is a proof that an agent has in mind.
     pub what: String,
     pub node: Option<NodeId>,
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].
     pub words: String,
     pub at: SystemTime,
+}
+
+/// A file or folder that nobody may change while the task is worked on, since the user said so in their own words.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Limit {
+    pub id: i64,
+    pub state: LimitState,
+    /// The words of the user that it is made from. As long as it is [suggested](LimitState::Suggested), those of an agent.
+    pub words: String,
+    /// From the project folder, or in full if it lies outside. An agent wrote it, so the next two are as in [`Words`].
+    pub path: String,
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
+    /// The deny rule that it stands for, as the user could have written it.
+    pub rule: String,
+}
+
+/// What an agent says when it believes that a goal is reached. It proves nothing: only the goal's own proof closes it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Claimed {
+    pub goal: NodeId,
+    pub words: Words,
 }

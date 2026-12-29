@@ -24,15 +24,15 @@ fn has_text(what: &str, text: &str) -> Result<(), Error> {
     if text.trim().is_empty() { wrong(format!("There is no text for {what}.")) } else { Ok(()) }
 }
 
-fn folders(all: &[PathBuf]) -> Result<Vec<String>, Error> {
+pub(crate) fn folders(all: &[PathBuf]) -> Result<Vec<String>, Error> {
     all.iter().map(|f| folder(f)).collect()
 }
 
 /// Words that were looked over, so that they can be saved within a step.
 pub(crate) struct Said {
     pub text: String,
-    from_others: bool,
-    folders: Vec<String>,
+    pub from_others: bool,
+    pub folders: Vec<String>,
 }
 
 impl Said {
@@ -149,7 +149,7 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     })
 }
 
-fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
+pub(crate) fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
     r.get::<_, Vec<String>>(at).into_iter().map(PathBuf::from).collect()
 }
 
@@ -267,6 +267,20 @@ impl View {
         })
     }
 
+    pub(crate) fn db(&self) -> &Database {
+        &self.db
+    }
+
+    pub fn id(&self) -> TaskId {
+        self.id
+    }
+
+    /// The saved tool calls that a node rests on, by their numbers.
+    pub fn evidence(&self, id: NodeId) -> Result<Vec<i64>, Error> {
+        let sql = "SELECT call FROM goal_evidence WHERE task = $1 AND node = $2 ORDER BY call";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0, &id.0]))?.iter().map(|r| r.get(0)).collect())
+    }
+
     pub fn node(&self, id: NodeId) -> Result<Option<Node>, Error> {
         Ok(self.db.look(|w| nodes(w, self.id, Some(id)))?.pop())
     }
@@ -334,6 +348,47 @@ impl Task {
             lock_graph(w, self.id())?;
             ready.save(w, self)
         })
+    }
+
+    /// Puts an item or a hint in the place of an open one of the same kind, which is dropped or withdrawn. The new one keeps what the old
+    /// one was a part of. A worker who has the old item loses it.
+    pub fn replace(&self, old: NodeId, new: &NewNode, why: impl Into<Words>) -> Result<NodeId, Error> {
+        let (ready, why) = (Ready::new(new)?, Said::new(why.into())?);
+        let gone = match new.kind {
+            Kind::Item => State::Dropped,
+            Kind::Hint => State::Withdrawn,
+            _ => return wrong("Only an item or a hint can take the place of another one."),
+        };
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            // Saved already, if the answer to it got lost. What others did with the old one since stays.
+            if !w.rows("SELECT 1 FROM goal_nodes WHERE task = $1 AND by = $2", &[&self.id().0, &new.by])?.is_empty() {
+                return ready.save(w, self);
+            }
+            let found = w.rows("SELECT kind, state FROM goal_nodes WHERE task = $1 AND id = $2", &[&self.id().0, &old.0])?;
+            let Some(was) = found.first() else { return no_node(self.id(), old) };
+            let is_over = matches!(State::of(was.get(1))?, State::Done | State::Dropped | State::Used | State::Withdrawn);
+            if was.get::<_, &str>(0) != new.kind.name() || is_over {
+                return wrong(format!("{old} is no {} that can still change.", new.kind));
+            }
+            let id = ready.save(w, self)?;
+            let sql = "INSERT INTO goal_links(task, from_id, to_id, what)
+                       SELECT task, $3, to_id, what FROM goal_links WHERE task = $1 AND from_id = $2 AND what IN ('part_of', 'about')
+                       ON CONFLICT DO NOTHING";
+            w.run(sql, &[&self.id().0, &old.0, &id.0])?;
+            connect(w, self.id(), id, What::Replaces, old)?;
+            claims::take_away(w, old, gone)?;
+            change(w, self, old, gone, &why)?;
+            Ok(id)
+        })
+    }
+
+    /// The last calls of this session that a fact can rest on, with their tool and what it was given. The newest comes first.
+    pub(crate) fn last_calls(&self, session: &str, most: i64) -> Result<Vec<(i64, String, String)>, Error> {
+        let sql = "SELECT c.id, c.tool, left(c.input, 100) FROM goal_calls c JOIN goal_tasks t ON t.id = c.task
+                   WHERE c.task = $1 AND c.session = $2 AND c.ran AND NOT c.error AND c.at >= t.began ORDER BY c.id DESC LIMIT $3";
+        let found = self.db().look(|w| w.rows(sql, &[&self.id().0, &clean(session), &most]))?;
+        Ok(found.iter().map(|r| (r.get(0), r.get(1), r.get(2))).collect())
     }
 
     /// Changes the state of a node. Not of a goal, which is up to its proof and the user ([`Task::drop_goal`]), and not to claimed,
@@ -574,6 +629,46 @@ fn connect(w: &mut Work, task: TaskId, from: NodeId, what: What, to: NodeId) -> 
     Ok(w.run(sql, &[&task.0, &from.0, &to.0, &what.name()])? > 0)
 }
 
+/// Says which saved calls a node rests on, and takes over what the harness saw of the files that they looked at. An answer of the model is
+/// no evidence, so it only counts what ran in this task, without an error, since the task began. False if all were there already.
+fn rests_on(w: &mut Work, task: TaskId, node: NodeId, calls: &[i64]) -> Result<bool, Error> {
+    if calls.is_empty() {
+        return Ok(false);
+    }
+    let sql = "SELECT n, c.id IS NULL, c.error, c.ran FROM unnest($2::bigint[]) n JOIN goal_tasks t ON t.id = $1
+               LEFT JOIN goal_calls c ON c.task = $1 AND c.id = n
+               WHERE c.id IS NULL OR c.error OR NOT c.ran OR t.began IS NULL OR c.at < t.began ORDER BY n LIMIT 1";
+    if let Some(r) = w.rows(sql, &[&task.0, &calls])?.first() {
+        let why = match (r.get(1), r.get::<_, Option<bool>>(2), r.get::<_, Option<bool>>(3)) {
+            (true, ..) => "is not in this task",
+            (_, _, Some(false)) => "did not run",
+            (_, Some(true), _) => "failed",
+            _ => "is from before the task began",
+        };
+        return wrong(format!("Call {} {why}, so nothing can rest on it.", r.get::<_, i64>(0)));
+    }
+    let sql = "INSERT INTO goal_evidence(task, node, call) SELECT DISTINCT $1::bigint, $2::bigint, n FROM unnest($3::bigint[]) n
+               ON CONFLICT DO NOTHING";
+    let is_new = w.run(sql, &[&task.0, &node.0, &calls])? > 0;
+    // Another worker may have made one of them, after reading what this one had not.
+    let sql = "UPDATE goal_nodes n SET from_others = n.from_others OR (SELECT bool_or(from_others) FROM goal_calls c
+                   WHERE c.task = $1 AND c.id = ANY($3)), folders = n.folders || ARRAY(SELECT DISTINCT f FROM goal_calls c, unnest(c.folders) f
+                   WHERE c.task = $1 AND c.id = ANY($3) AND f <> ALL(n.folders))
+               WHERE n.task = $1 AND n.id = $2";
+    w.run(sql, &[&task.0, &node.0, &calls])?;
+    // What the map can't hold as a name is still in the call itself.
+    let seen = "FROM goal_calls WHERE task = $1 AND id = ANY($2) AND octet_length(path) BETWEEN 1 AND 2000 AND path !~ '[[:cntrl:]]'";
+    let sql = format!("INSERT INTO goal_things(task, what, name) SELECT DISTINCT task, 'file', path {seen} ON CONFLICT DO NOTHING");
+    w.run(&sql, &[&task.0, &calls])?;
+    let sql = format!(
+        "INSERT INTO goal_about(task, node, thing, hash, call)
+         SELECT DISTINCT ON (t.id) t.task, $3::bigint, t.id, c.hash, c.id FROM (SELECT id, path, hash {seen}) c
+         JOIN goal_things t ON t.task = $1 AND t.what = 'file' AND t.name = c.path ORDER BY t.id, c.id DESC ON CONFLICT DO NOTHING"
+    );
+    w.run(&sql, &[&task.0, &calls, &node.0])?;
+    Ok(is_new)
+}
+
 /// A new node that was looked over, so that it can be saved within a step.
 pub(crate) struct Ready<'a> {
     new: &'a NewNode,
@@ -632,6 +727,7 @@ impl Ready<'_> {
         for (what, to) in &self.new.links {
             is_new |= connect(w, task, node, *what, *to)?;
         }
+        is_new |= rests_on(w, task, node, &self.new.calls)?;
         Ok(is_new)
     }
 }
