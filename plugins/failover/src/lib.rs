@@ -20,11 +20,12 @@
 //! the switch for local models only is against it. Both are looked at again before each switch, also back to the first one.
 //! What goes around each model, such as the clearance and the budget, belongs inside the order, so it still has the last word.
 //!
-//! **A refusal is no failure.** What the service rejects, or the budget, the clearance or the switch holds back, goes to nobody
-//! else: at the first model, whoever asked is told. At one that took over, the work waits for those before it.
+//! **A refusal is no failure.** What the service rejects goes to nobody else. If the budget, the clearance or the switch holds
+//! back the first model, whoever asked is told, and nobody takes over. Of those that took over, one that may not see the request
+//! is skipped, and one that the budget holds back stops it there, since those behind it may cost more.
 //!
-//! If none is left, the error is one that may pass, so the work waits and nothing is lost. Which service failed is only kept in
-//! memory.
+//! If none is left, the error is one that may pass, so the work waits and nothing is lost. Those that failed are asked again then,
+//! each in its turn. Which service failed is only kept in memory. An order of one model leaves its errors as they are.
 
 use futures::future::BoxFuture;
 use misan_harness::local::LocalOnly;
@@ -33,7 +34,7 @@ use misan_harness::plugin::{Events, Plugin, Registry};
 use serde_json::json;
 use std::cell::Cell;
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tokio::task;
@@ -45,6 +46,12 @@ const REST: Duration = Duration::from_secs(300);
 const LONGEST_REST: Duration = Duration::from_secs(3_600);
 /// A service that only wants this much time gets it, since going elsewhere costs more: the other one has nothing in its cache.
 const SHORT: Duration = Duration::from_secs(60);
+/// If there is no other, one that would only say the same again is asked this often, since the user may have paid by now.
+const LOOKS_AGAIN: Duration = Duration::from_secs(60);
+/// One that is given up after so long without a word counts as failed. Less than a reviewer waits, or its service could hang for
+/// ever. A model on this computer may have to be loaded first.
+const SILENCE: Duration = Duration::from_secs(90);
+const LOCAL_SILENCE: Duration = Duration::from_secs(300);
 /// So often in a row a service may be too busy before that counts as a failure.
 const BUSY: u32 = 3;
 /// A wait that a session keeps. A longer one would end its turn at once.
@@ -85,6 +92,8 @@ struct State {
     active: usize,
     /// The one that had the last request.
     last: usize,
+    /// Goes up with each request and each failure, to tell which came first.
+    count: u64,
 }
 
 #[derive(Clone, Default)]
@@ -93,6 +102,8 @@ struct Health {
     /// In a row.
     fails: u32,
     busy: u32,
+    /// When the last failure was counted. Requests that were on their way by then fail for the same reason, so they don't count.
+    counted: u64,
 }
 
 #[derive(Clone)]
@@ -112,8 +123,10 @@ enum Why {
     Lasting,
     /// It asked for the time.
     Asked,
+    /// It may not see the request, by what goes around it. Those behind it get the request.
+    Held,
     /// Something around it refused the request, such as the budget. Then none behind it gets the request either, who may cost
-    /// more.
+    /// more. The next request can be a smaller one.
     Refused,
 }
 
@@ -142,13 +155,48 @@ impl State {
             return Some(Pick { at: 0, fresh: true });
         }
         let refused = |i: &usize| self.rest(*i, now).is_some_and(|r| r.why == Why::Refused);
-        let within = || (0..self.health.len()).take_while(|i| !refused(i)).filter(|i| against[*i].is_none());
+        // Up to the first that refused, and with it.
+        let end = (0..self.health.len()).find(refused).map_or(self.health.len(), |i| i + 1);
+        let within = || (0..end).filter(|i| against[*i].is_none());
         if let Some(at) = within().find(|i| self.rest(*i, now).is_none()) {
             return Some(Pick { at, fresh: true });
         }
-        // Else each gets its turn, beginning with the one that failed longest ago.
-        let failed = within().filter_map(|i| self.rest(i, now).filter(|r| r.why == Why::Failed).map(|r| (r.since, i)));
+        // Else each gets its turn, beginning with the one that was asked longest ago. What was held back costs nothing to try.
+        let again = |r: &&Rest| match r.why {
+            Why::Failed | Why::Held | Why::Refused => true,
+            Why::Lasting => now >= r.since + LOOKS_AGAIN,
+            Why::Asked => false,
+        };
+        let failed = within().filter_map(|i| self.rest(i, now).filter(again).map(|r| (r.since, i)));
         failed.min().map(|(_, at)| Pick { at, fresh: false })
+    }
+
+    fn next(&mut self) -> u64 {
+        self.count += 1;
+        self.count
+    }
+
+    /// Lets one rest whose request failed. `began` is the count from when that request went out.
+    fn failed(&mut self, at: usize, began: u64, why: Why, asked: Option<Duration>, error: String) {
+        let (now, count) = (Instant::now(), self.next());
+        let health = &mut self.health[at];
+        if began < health.counted && health.rest.is_some() {
+            return;
+        }
+        health.counted = count;
+        // One that is asked while it rests, since there is no other, did not fail once more after it had its time.
+        if health.rest.as_ref().is_none_or(|r| r.until <= now || matches!(r.why, Why::Held | Why::Refused)) {
+            health.fails += 1;
+        }
+        let rest = REST.saturating_mul(1 << health.fails.saturating_sub(1).min(8)).min(LONGEST_REST);
+        let rest = if why == Why::Asked { asked.unwrap_or(rest).min(DAY) } else { rest };
+        health.rest = Some(Rest { why, since: now, until: now + rest, error });
+    }
+
+    /// How long until the first of those that asked for time can be asked.
+    fn wait(&self, against: &[Against], now: Instant) -> Option<Duration> {
+        let rests = (0..self.health.len()).filter(|i| against[*i].is_none()).filter_map(|i| self.rest(i, now));
+        rests.filter(|r| r.why == Why::Asked).map(|r| r.until - now).min()
     }
 }
 
@@ -160,12 +208,29 @@ thread_local! {
 /// A request on its way. Once it ends, also if it is dropped, those who ask for the name get that of the model that had it.
 /// Several agents can share an order, so each has to be told its own: they look right after the end, before anything else can
 /// run on the thread.
-struct Had<'a>(&'a Inner, usize);
+struct Had<'a> {
+    inner: &'a Inner,
+    at: usize,
+    began: u64,
+    since: Instant,
+    /// Whether nothing of a reply came yet.
+    silent: &'a AtomicBool,
+    /// Whether it still runs.
+    open: bool,
+}
 
 impl Drop for Had<'_> {
     fn drop(&mut self) {
-        self.0.state().last = self.1;
-        HAD.set(Some((self.0.id, task::try_id(), self.1)));
+        let mut state = self.inner.state();
+        state.last = self.at;
+        HAD.set(Some((self.inner.id, task::try_id(), self.at)));
+        // Whoever asked gave it up. Soon after the start, that says nothing about the service.
+        let limit = if self.inner.all[self.at].model.is_local() { LOCAL_SILENCE } else { SILENCE };
+        let took = self.since.elapsed();
+        if self.open && self.silent.load(Ordering::Relaxed) && took >= limit && self.inner.all.len() > 1 {
+            let why = format!("it was given up after {} seconds without a word", took.as_secs());
+            state.failed(self.at, self.began, Why::Failed, None, why);
+        }
     }
 }
 
@@ -178,9 +243,16 @@ fn cut(text: &str) -> String {
     format!("{} [...]", start.rfind(char::is_whitespace).map_or("", |i| &start[..i]))
 }
 
-/// Whether something around the model held the request back. Those say this, and what a service says stands behind its status.
-fn is_refusal(e: &ModelError) -> bool {
-    e.kind == ErrorKind::NotAllowed || (e.kind == ErrorKind::Rejected && e.message.starts_with("Nothing was sent"))
+/// Whether something around the model held the request back, and what that means for those behind it. Those say this, and what a
+/// service says stands behind its status. The clearance gives its reason after a comma. For anything else, such as the budget,
+/// nobody behind it is asked.
+fn held_back(e: &ModelError) -> Option<Why> {
+    match e.kind {
+        ErrorKind::NotAllowed => Some(Why::Held),
+        ErrorKind::Rejected if e.message.starts_with("Nothing was sent, since ") => Some(Why::Held),
+        ErrorKind::Rejected if e.message.starts_with("Nothing was sent") => Some(Why::Refused),
+        _ => None,
+    }
 }
 
 impl Inner {
@@ -273,46 +345,55 @@ impl Inner {
 
     fn none_left(&self, state: &State, against: &[Against], now: Instant) -> ModelError {
         // If one of them said when to come back, that is worth more than a guess.
-        let rests = (0..self.all.len()).filter(|i| against[*i].is_none()).filter_map(|i| state.rest(i, now));
-        let asked = rests.filter(|r| r.why == Why::Asked);
-        let wait = asked.map(|r| r.until - now).min().filter(|w| *w <= WAITED_FOR);
+        let wait = state.wait(against, now).filter(|w| *w <= WAITED_FOR);
         let text = format!("Nothing was sent, since no model of the order can be asked now. {}.", self.reasons(state, against, now));
         ModelError { retry_after: wait, unread: true, ..ModelError::new(ErrorKind::Service, text) }
     }
 
-    /// Notes what came of a request, and turns an error into one that says how to go on.
-    async fn ended(&self, at: usize, e: ModelError) -> ModelError {
+    /// Notes what came of a request, and turns an error into one that says how to go on. `began` is the count from its start.
+    async fn ended(&self, at: usize, began: u64, e: ModelError) -> ModelError {
+        // Without another, it is as if there was no order.
+        if self.all.len() == 1 {
+            return e;
+        }
         {
-            let now = Instant::now();
             let mut state = self.state();
+            let (as_chosen, count) = (state.is_as_chosen(), state.next());
             let health = &mut state.health[at];
-            let why = match e.kind {
-                _ if is_refusal(&e) && at > 0 => Why::Refused,
-                // The request is wrong, whoever gets it, or the user has to hear why the model of their choice was not asked.
-                ErrorKind::Rejected | ErrorKind::NotAllowed => return e,
-                ErrorKind::RateLimit => {
-                    health.busy += 1;
-                    match e.retry_after {
-                        Some(wait) if wait > SHORT => Why::Asked,
-                        _ if health.busy >= BUSY => Why::Failed,
-                        _ => return e,
+            let error = cut(&e.to_string());
+            match (held_back(&e), e.kind) {
+                // The user has to hear why the model of their choice was not asked.
+                (Some(Why::Refused), _) if at == 0 => return e,
+                (Some(_), _) if at == 0 && as_chosen => return e,
+                (Some(why), _) => {
+                    let now = Instant::now();
+                    health.rest = Some(Rest { why, since: now, until: now + REST, error });
+                }
+                // The request is wrong, whoever gets it.
+                (None, ErrorKind::Rejected | ErrorKind::NotAllowed) => return e,
+                (None, ErrorKind::RateLimit) => {
+                    if e.retry_after.is_some_and(|w| w > SHORT) {
+                        state.failed(at, began, Why::Asked, e.retry_after, error);
+                    } else {
+                        let mut from = began;
+                        if began > health.counted {
+                            (health.busy, health.counted) = (health.busy + 1, count);
+                            from = count;
+                        }
+                        if health.busy < BUSY {
+                            return e;
+                        }
+                        state.failed(at, from, Why::Failed, None, error);
                     }
                 }
-                ErrorKind::Auth | ErrorKind::Credit => Why::Lasting,
-                ErrorKind::Connection | ErrorKind::Service => Why::Failed,
-            };
-            let rest = REST.saturating_mul(1 << health.fails.min(8)).min(LONGEST_REST);
-            let rest = if why == Why::Asked { e.retry_after.unwrap_or(rest).min(DAY) } else { rest };
-            // Requests of several agents that were on their way together are one failure.
-            if health.rest.as_ref().is_none_or(|r| r.until <= now) {
-                health.fails += 1;
+                (None, ErrorKind::Auth | ErrorKind::Credit) => state.failed(at, began, Why::Lasting, None, error),
+                (None, ErrorKind::Connection | ErrorKind::Service) => state.failed(at, began, Why::Failed, None, error),
             }
-            health.rest = Some(Rest { why, since: now, until: now + rest, error: cut(&e.to_string()) });
         }
         let against = self.against().await;
         let (state, now) = (self.state(), Instant::now());
         // Nobody read it if it was held back or turned away.
-        let unread = e.unread || is_refusal(&e) || matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::RateLimit);
+        let unread = e.unread || held_back(&e).is_some() || matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::RateLimit);
         // One that does not pass would end the work, though another model or some time can help.
         let kind = if e.may_pass() { e.kind } else { ErrorKind::Service };
         match state.pick(&against, now) {
@@ -320,10 +401,15 @@ impl Inner {
                 let message = format!("{} The next one in the order is asked.", e.message);
                 ModelError { kind, message, retry_after: Some(Duration::ZERO), unread }
             }
-            _ if self.all.len() == 1 => ModelError { kind, unread, ..e },
-            _ => {
+            pick => {
+                // The wait that this one asked for is no reason to keep another waiting.
+                let retry_after = match pick {
+                    Some(next) if next.at == at => e.retry_after,
+                    Some(_) => None,
+                    None => state.wait(&against, now),
+                };
                 let message = format!("{} No other model can be asked now. {}.", e.message, self.reasons(&state, &against, now));
-                ModelError { kind, message, unread, retry_after: e.retry_after }
+                ModelError { kind, message, unread, retry_after }
             }
         }
     }
@@ -343,7 +429,7 @@ impl Order {
             let name = n.model.behind();
             return Err(format!("{name} does not say that it runs on this computer, so the order needs the name of its service."));
         }
-        let state = State { health: vec![Health::default(); all.len()], active: 0, last: 0 };
+        let state = State { health: vec![Health::default(); all.len()], active: 0, last: 0, count: 0 };
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);
         Ok(Order(Arc::new(Inner { id, all, may: Arc::new(may), state: Mutex::new(state), events: Mutex::default() })))
     }
@@ -376,17 +462,24 @@ impl Model for Order {
         Box::pin(async move {
             let inner = &*self.0;
             let at = inner.choose().await?;
-            let had = Had(inner, at);
+            let (silent, began) = (AtomicBool::new(true), inner.state().next());
+            let mut had = Had { inner, at, began, since: Instant::now(), silent: &silent, open: true };
             let model = inner.all[at].model.clone();
             // What let the request through to here spoke for the order. So each model of it is held to the switch once more.
             let model = LocalOnly::now().map_or(model.clone(), |l| l.model(model));
-            let result = model.reply(r, heard).await;
+            let mut hear = |t: &str| {
+                silent.store(false, Ordering::Relaxed);
+                heard(t);
+            };
+            let result = model.reply(r, &mut hear).await;
+            had.open = false;
             let result = match result {
                 Ok(reply) => {
-                    inner.state().health[at] = Health::default();
+                    let health = &mut inner.state().health[at];
+                    *health = Health { counted: health.counted, ..Health::default() };
                     Ok(reply)
                 }
-                Err(e) => Err(inner.ended(at, e).await),
+                Err(e) => Err(inner.ended(at, began, e).await),
             };
             drop(had);
             result
