@@ -32,6 +32,8 @@ pub struct Http {
     key: Option<String>,
     extra: serde_json::Map<String, Value>,
     window: Option<u64>,
+    /// What the service said, for when nobody set a window.
+    sizes: Sizes,
     /// How long a reply that has begun may go on without a new part of it.
     stall: Duration,
 }
@@ -120,7 +122,7 @@ impl Http {
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
         let (address, password) = without_password(&url);
-        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, stall: STALL }
+        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, sizes: Sizes::default(), stall: STALL }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -132,6 +134,12 @@ impl Http {
     /// conversation may grow too long for the model before it is summed up.
     pub fn window(mut self, tokens: u64) -> Http {
         self.window = Some(tokens);
+        self
+    }
+
+    /// Takes the window from these sizes unless one is set, also if they are only found later.
+    pub fn sizes(mut self, sizes: &Sizes) -> Http {
+        self.sizes = sizes.clone();
         self
     }
 
@@ -336,7 +344,7 @@ impl Model for Http {
     }
 
     fn window(&self) -> Option<u64> {
-        self.window
+        self.window.or_else(|| self.sizes.of(&self.model))
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {

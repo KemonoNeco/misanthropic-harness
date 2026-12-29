@@ -1,6 +1,7 @@
 //! The commands of `misan-engine`.
 
 use crate::bench::{self, Finding};
+use crate::computer::Computer;
 use crate::engine::{Bench, Tuned};
 use crate::home::{self, Home, Lock, Own};
 use crate::lab::{command, RealLab, Target, BUSY};
@@ -128,12 +129,21 @@ fn settings(servers: &[Box<dyn Server>]) -> String {
 }
 
 pub async fn run(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &mut Agrees<'_>, stop: watch::Receiver<bool>, show: &mut (dyn FnMut(&str) + Send)) -> Result<(), String> {
-    run_busy(args, servers, agrees, stop, show, BUSY).await
+    run_on(args, servers, agrees, stop, show, BUSY, None).await
 }
 
-/// The same, with how much something else may work meanwhile, in percent. For tests, which run beside each other.
+/// The same, with how much something else may work meanwhile, in percent, and as if on this computer. For tests, which run beside each
+/// other and anywhere.
 #[doc(hidden)]
-pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &mut Agrees<'_>, stop: watch::Receiver<bool>, show: &mut (dyn FnMut(&str) + Send), busy: u64) -> Result<(), String> {
+pub async fn run_on(
+    args: &[String],
+    servers: Vec<Box<dyn Server>>,
+    agrees: &mut Agrees<'_>,
+    stop: watch::Receiver<bool>,
+    show: &mut (dyn FnMut(&str) + Send),
+    busy: u64,
+    computer: Option<Computer>,
+) -> Result<(), String> {
     // Paths and what a server prints could hold characters that control the terminal.
     let mut show = |text: &str| show(&text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect::<String>());
     let mut a = parsed(args)?;
@@ -172,7 +182,10 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
         ["plan"] | ["apply", "plan" | "tune"] | ["bench"] | ["tune"] | ["recheck"] | ["start"] => {}
         _ => return Err(format!("This command takes other words.\n\n{HELP}")),
     }
-    let b = Bench::open(home, servers).await?;
+    let b = match computer {
+        Some(c) => Bench::open_on(home, servers, c).await?,
+        None => Bench::open(home, servers).await?,
+    };
     let variables = settings_of(b.server.as_ref());
     if !variables.is_empty() {
         let names: Vec<_> = variables.iter().map(|v| v.to_string_lossy()).collect();

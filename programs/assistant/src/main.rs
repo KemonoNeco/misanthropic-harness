@@ -499,12 +499,10 @@ fn start() -> Result<(), Failure> {
     let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
     others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
-    let model = if choices.url.is_some() {
+    // What works by itself only asks once something is due.
+    if matches!(args.what, What::Talk | What::Try(_)) {
         runtime.block_on(choices.find_size(key.as_deref()));
-        choices.model(None, key.as_deref())?
-    } else {
-        model
-    };
+    }
     if let What::Try(proof) = &args.what {
         let key = choices.key_env.as_deref().zip(key.as_deref());
         if let Some(text) = misan_assistant::trial::warns(&args.commands) {
@@ -542,6 +540,9 @@ fn start() -> Result<(), Failure> {
             return talk(assistant, choices, key, args.newest).await;
         }
         let Some(upkeep) = assistant.upkeep() else { return Ok(()) };
+        if upkeep.is_due().await {
+            choices.find_size(key.as_deref()).await;
+        }
         let looked = upkeep.run_due().await;
         for item in &looked.done {
             println!("Done: {} {}", item.job, item.key);
@@ -656,8 +657,11 @@ mod tests {
             s.write_all(b"HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n{\"data\":[{\"id\":\"a\",\"meta\":{\"n_ctx\":8192}}]}").await.unwrap();
         });
         let (_, _, c) = given(&["--model", "a", "--url", &url], Choices::default()).unwrap();
+        let before = c.model(None, None).unwrap();
+        assert_eq!(before.window(), None);
         c.find_size(None).await;
-        assert_eq!(c.model(None, None).unwrap().window(), Some(8192));
+        // Also for a model that was made before.
+        assert_eq!((before.window(), c.model(None, None).unwrap().window()), (Some(8192), Some(8192)));
         let home = tempfile::tempdir().unwrap();
         c.save(home.path()).unwrap();
         let again = Choices::read(home.path()).unwrap();

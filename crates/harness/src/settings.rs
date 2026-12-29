@@ -543,15 +543,19 @@ impl Settings {
         self.closing.push(file.into());
     }
 
-    /// The first of these files that is closed, see [`Settings::close`].
-    pub(crate) fn closed_by(&self, access: &Access) -> Option<PathBuf> {
+    /// The first of these files that is closed, see [`Settings::close`]. If a command is too much to look at as a whole, that is the
+    /// first one of all, since a yes would not open it either. `bash` says that Bash runs the command, and no other shell.
+    pub(crate) fn closed_by(&self, access: &Access, bash: bool) -> Option<PathBuf> {
         if self.closing.is_empty() {
             return None;
         }
         let closed = Closed::now(&self.closing);
         match access {
             Access::Change(paths) => paths.both().find_map(|p| closed.on(p, &Reach::Holds)),
-            Access::Shell(command) => self.command_hits(command, true, &|p, reach| closed.on(p, reach)).0.into_iter().next(),
+            Access::Shell(command) => {
+                let (hits, all_seen) = self.command_hits(effects::changes(command, bash), command, true, &|p, reach| closed.on(p, reach));
+                hits.into_iter().next().or_else(|| self.closing.first().filter(|_| !all_seen).cloned())
+            }
             _ => None,
         }
     }
@@ -606,7 +610,7 @@ impl Settings {
     /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
     /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let (mut found, all) = self.command_hits(command, false, &|p, reach| self.on_agent(p, !matches!(reach, Reach::Own)));
+        let (mut found, all) = self.command_hits(effects::changes(command, false), command, false, &|p, reach| self.on_agent(p, !matches!(reach, Reach::Own)));
         // What is too much to look at counts as a change.
         found.extend((!all).then_some(XEffect::WeakenOwnGuard));
         found
@@ -614,8 +618,8 @@ impl Settings {
 
     /// What `on` says about the files that a command may change, and whether all of them were looked at. With `doubt`, also about those
     /// that it only may delete or replace.
-    fn command_hits<T>(&self, command: &str, doubt: bool, on: &dyn Fn(&Path, &Reach) -> Option<T>) -> (Vec<T>, bool) {
-        let Changes { mut files, mut moved, wild, mut gets, doubt: all } = effects::changes(command);
+    fn command_hits<T>(&self, changes: Changes, command: &str, doubt: bool, on: &dyn Fn(&Path, &Reach) -> Option<T>) -> (Vec<T>, bool) {
+        let Changes { mut files, mut moved, wild, mut gets, doubt: all } = changes;
         let all = if doubt { all } else { vec![] };
         all.iter().for_each(|f| drop(gets.remove(f)));
         moved.extend(all.iter().cloned());

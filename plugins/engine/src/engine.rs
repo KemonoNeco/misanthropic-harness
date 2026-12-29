@@ -38,6 +38,14 @@ fn news(then: &Identity, now: &Identity) -> Vec<String> {
 impl Bench {
     /// Reads the settings and looks at the computer. The program is only asked for its version and its options.
     pub async fn open(home: Home, servers: Vec<Box<dyn Server>>) -> Result<Bench, String> {
+        // First what is wrong with the settings, since a look takes a while.
+        home.settings()?;
+        Bench::open_on(home, servers, Computer::look().await).await
+    }
+
+    /// The same as if on this computer, for tests.
+    #[doc(hidden)]
+    pub async fn open_on(home: Home, servers: Vec<Box<dyn Server>>, computer: Computer) -> Result<Bench, String> {
         let settings = home.settings()?;
         let own = &settings.own;
         let names = servers.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ");
@@ -55,7 +63,7 @@ impl Bench {
             Err(e) => return Err(format!("The model {} can't be read: {e}.", misan_harness::settings::display(&weights))),
         };
         let model = server.whole(&own.model, model);
-        let facts = Facts { computer: Computer::look().await, model, program };
+        let facts = Facts { computer, model, program };
         let now = home.now(&settings, &facts.program)?;
         Ok(Bench { home, server, settings, facts, now })
     }

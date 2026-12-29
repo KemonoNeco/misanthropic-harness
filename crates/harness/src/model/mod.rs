@@ -111,7 +111,7 @@ pub struct Reply {
     pub stop: Stop,
     pub usage: Usage,
     /// How fast it went, if the server says so.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<Speed>,
     /// How long until the first part of the reply arrived.
     pub first: Option<Duration>,

@@ -242,7 +242,7 @@ pub fn compare(a: &Finding, b: &Finding) -> Result<String, String> {
         differ.push(format!("More than one setting: {}", settings.join("; ")));
     }
     if !differ.is_empty() {
-        return Err(format!("These can't be compared, since more than one setting differs:\n{}", differ.join("\n")));
+        return Err(format!("These can't be compared, since more than the setting under test differs:\n{}", differ.join("\n")));
     }
     let (x, y) = (a.measured.speeds(), b.measured.speeds());
     let line = |what: &str, aim: Aim, unit: &str| {

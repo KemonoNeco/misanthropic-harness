@@ -1,7 +1,7 @@
 //! The commands with a real process that plays the server, and what an agent can't do.
 
 use misan_plugin_engine::bench::{compare, differences, requests, Finding, Identity, PASSES};
-use misan_plugin_engine::cli::{run_busy, HELP};
+use misan_plugin_engine::cli::{run_on, HELP};
 use misan_plugin_engine::computer::{Card, Computer};
 use misan_plugin_engine::engine::Bench;
 use misan_plugin_engine::gguf::Model;
@@ -19,6 +19,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// One without a card and with so little memory that a plan has something to set.
+fn computer() -> Computer {
+    Computer { cards: Some(vec![]), memory_mb: Some(15_919), cores: Some(4), threads: Some(8), fast_cores: None, system: "test".into() }
+}
 
 /// A home with settings, and a folder with a program and a model.
 struct World {
@@ -92,7 +97,7 @@ impl World {
         let mut said = String::new();
         let (_keep, stop) = tokio::sync::watch::channel(false);
         // Other tests keep the processor busy.
-        let r = run_busy(&args, servers::all(), &mut |_| yes, stop, &mut |t| said += &format!("{t}\n"), 1000).await;
+        let r = run_on(&args, servers::all(), &mut |_| yes, stop, &mut |t| said += &format!("{t}\n"), 1000, Some(computer())).await;
         r.map(|()| said)
     }
     async fn run(&self, args: &str) -> Result<String, String> {
@@ -205,7 +210,7 @@ fn results_are_only_compared_if_nothing_but_one_setting_differs() {
     ];
     for (what, change) in changes {
         let why = compare(&a, &found(change)).unwrap_err();
-        assert!(why.contains(&format!("{what}: ")), "{why}");
+        assert!(why.contains(&format!("{what}: ")) && !why.to_lowercase().contains("more than one setting"), "{why}");
     }
     // Two that are not known are not the same.
     let unknown = found(|i| i.context = None);
@@ -524,7 +529,7 @@ async fn a_server_that_the_system_ended_most_likely_ran_out_of_memory() {
 async fn a_tune_with_nothing_to_try_says_what_is_left() {
     let w = World::new();
     w.set(json!({}));
-    let mut b = Bench::open(Home::new(w.home()), servers::all()).await.unwrap();
+    let mut b = Bench::open_on(Home::new(w.home()), servers::all(), computer()).await.unwrap();
     b.facts.computer.cards = Some(vec![Card { name: "c".into(), memory_mb: 24_576, driver: "1".into() }]);
     let said = b.nothing_to_try(&[]).unwrap();
     for text in ["settings that can change answers", "The whole model is on the card", "misan-engine tune --also ubatch-size --also spec-type"] {

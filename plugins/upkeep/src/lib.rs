@@ -248,6 +248,23 @@ impl Upkeep {
         }
     }
 
+    /// Whether something is due that may be done now, for a program that has to prepare something first. It does nothing, and what
+    /// goes wrong here is told by [`run_due`](Upkeep::run_due).
+    pub async fn is_due(&self) -> bool {
+        let now = (self.0.clock)();
+        for job in &self.0.jobs {
+            let list = due(job, now.at).await.unwrap_or_default();
+            let may = self.0.files.change(|s| {
+                s.new_day(now);
+                list.iter().any(|d| s.may(job.name(), d, job.limits(), now).is_ok())
+            });
+            if may.unwrap_or(false) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Does what is due, the oldest first, within the limits of the day. Returns at once if the user waits for an answer or
     /// another program is at it.
     pub async fn run_due(&self) -> Looked {

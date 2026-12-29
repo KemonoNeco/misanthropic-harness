@@ -112,6 +112,19 @@ mod tests {
         }
     }
 
+    /// These would delete a whole drive if a test ran them, so only their text is looked at.
+    #[test]
+    fn a_backslash_before_a_semicolon_is_the_drive_in_powershell_alone() {
+        let drive = |c: &str, bash| super::changes(c, bash).moved.contains("\\");
+        for c in ["find . -exec rm {} \\;", "find . -exec mv {} b \\; ; ls", "rm -f x.log \\; ls"] {
+            assert!(!drive(c, true) && drive(c, false), "{c}");
+        }
+        // Bash hands these on as they are, or names the drive itself.
+        for c in ["powershell -Command 'Remove-Item -Recurse \\; ls'", "rm -r \\\\; ls", "rm -r '\\'; ls", "rm -r \\\\ ; ls"] {
+            assert!(drive(c, true) && drive(c, false), "{c}");
+        }
+    }
+
     #[test]
     fn windows_drops_dots_and_spaces_at_the_end_of_names() {
         let same = |p: &str, q: Option<&str>| assert_eq!(super::without_dots(p).as_deref(), q, "{p}");
@@ -141,7 +154,7 @@ const MOST_PLACES: usize = 16;
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
 /// The third holds those in which some shell or program may take `*`, `?` and `[` for wildcards.
 pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
-    let all = changes(text);
+    let all = changes(text, false);
     (all.files, all.moved, all.wild)
 }
 
@@ -161,7 +174,8 @@ pub(crate) struct Changes {
 /// With more names, a folder counts as a whole.
 const MOST_NAMES: usize = 64;
 
-pub(crate) fn changes(text: &str) -> Changes {
+/// With `bash`, no other shell reads the text itself, though it may hold scripts for others.
+pub(crate) fn changes(text: &str, bash: bool) -> Changes {
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
@@ -189,7 +203,12 @@ pub(crate) fn changes(text: &str) -> Changes {
         let (mut from_code, mut codes, mut others_read) = (Vec::new(), 0, true);
         // Whether a `cd` before went to a folder that is not known, and whether the last command only answers a question of the next.
         let (mut lost, mut answers) = (false, false);
-        for words in tokens(&text, escape) {
+        for mut words in tokens(&text, escape) {
+            // The end of an `-exec` is `\;` in Bash. Read as in PowerShell, that would name the whole drive.
+            words.retain(|t| !(bash && t.escapes));
+            if words.is_empty() {
+                continue;
+            }
             let plain: Vec<_> = words.iter().filter(|t| !t.file).map(|t| t.text.to_lowercase()).collect();
             let at = starts(&plain).max(1) - 1;
             let name = plain.get(at).map_or("", |w| program(w));
@@ -740,6 +759,8 @@ struct Token {
     piped: bool,
     /// After it, a list in braces or a command within this one begins, so the rest of this command is not known.
     cut: bool,
+    /// It is only the backslash of a `\;` that stands by itself, read as PowerShell does.
+    escapes: bool,
 }
 
 /// The simple commands in a text, with quotes resolved. `escape` is a backslash for Bash, a backtick for PowerShell. The
@@ -840,6 +861,9 @@ fn read(text: &str, escape: char, exact: bool) -> (Vec<Vec<Token>>, bool) {
                 _ => {}
             }
             last = c;
+            if let Some(w) = &mut word {
+                w.escapes = c == ';' && w.text == "\\" && text[..at].ends_with('\\') && !text[..at].ends_with("\\\\");
+            }
             words.extend(word.take());
             file = false;
             if c == '\n' {

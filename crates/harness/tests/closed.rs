@@ -113,7 +113,8 @@ async fn no_tool_for_files_opens_what_is_closed() {
 #[tokio::test]
 async fn a_folder_only_counts_for_what_gets_into_it() {
     let mut w = world();
-    let top = w.top.to_str().unwrap().to_string();
+    // Bash takes a backslash for an escape.
+    let top = w.top.to_str().unwrap().replace('\\', "/");
     for name in ["m.gguf", "new.gguf", "llama", "libnew.so", "a.txt", "b.txt", "new.tgz", "engine/server.json"] {
         w.rig.put(name, "x");
     }
@@ -124,7 +125,7 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         "cp m.* TOP/models", "cp m.ggu? TOP/models", "cp M.GGUF TOP/models", "cp * ..", "cp -r engine ..", "mv engine TOP", "cp -r engine TOP/", "cp llama TOP/server",
         "install -m755 llama TOP/server/", "cp libnew.so TOP/server", "cp *.so TOP/server/", "cp lib* TOP/server/", "ln -sf new.gguf TOP/models/m.gguf",
         "ln -sfn new.gguf TOP/models", "cp -T new.gguf TOP/models", "rsync -a ./ TOP/models/", "rsync --files-from=a.txt . TOP/models", "rsync -a host::models TOP/models",
-        "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf", "mv engine/server.json TOP/not-there/ && mv engine TOP", "cp m.gguf TOP/link/",
+        "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf", "mv engine/server.json TOP/not-there/ && mv engine TOP",
         "cp m.gguf TOP/project/../models/", "cd TOP && cp project/m.gguf models", "Copy-Item -Recurse -Container:0 . TOP/models",
         // Where the names come from elsewhere.
         "cp $X TOP/models", "cp \"$(realpath m.gguf)\" TOP/models", "mv \"$(ls *.gguf | head -1)\" TOP/models/", "cp $(ls *.gguf) TOP/models", "cp `ls *.gguf` TOP/models",
@@ -149,7 +150,9 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         "tar -xzf new.tgz -C TOP/models", "tar xf new.tgz -C TOP", "tar xf new.tgz -CTOP/models", "tar --extract -f new.tgz -C TOP/models", "unzip new.zip -d TOP/server", "unzip -o new.zip -dTOP/models",
         "tar xf new.tgz --directory=TOP/models", "sudo -u me tar xf new.tgz -C TOP/models", "7z x new.7z -oTOP/server", "Expand-Archive new.zip TOP/models",
     ];
-    for command in refused {
+    // The link is only made there.
+    let linked = cfg!(unix).then_some("cp m.gguf TOP/link/");
+    for command in refused.into_iter().chain(linked) {
         let command = command.replace("TOP", &top);
         assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
     }
@@ -202,6 +205,37 @@ async fn long_commands_are_judged_soon() {
         w.rig.user.will(Answer::No);
         let _ = w.rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
         assert!(began.elapsed().as_secs() < 5, "{:?} for {} bytes", began.elapsed(), command.len());
+    }
+}
+
+/// Past the limits for one command, what was not looked at may be what is closed, and a yes must not open that.
+#[tokio::test]
+async fn a_command_that_is_too_long_to_look_at_is_refused() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    for i in 0..200 {
+        std::fs::create_dir_all(w.rig.root.join(format!("d{i}"))).unwrap();
+    }
+    let many = (0..200).map(|i| format!("cd {top}/project/d{i}; ")).collect::<String>();
+    for end in ["cd TOP/engine; echo x > server.json", "cd TOP/models; rm m.gguf"] {
+        let end = end.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": end})).await, "{end}");
+        assert!(w.refuses("Bash", json!({"command": format!("{many}{end}")})).await, "{end}");
+    }
+    // One that changes nothing is not held back for its length.
+    assert!(!w.refuses("Bash", json!({"command": format!("{many}ls")})).await);
+}
+
+/// In Bash, `\;` is a word. PowerShell would take the backslash for the whole drive, but does not run this.
+#[tokio::test]
+async fn the_end_of_an_exec_is_not_the_whole_drive() {
+    let mut w = world();
+    w.rig.put("a.o", "x");
+    for command in [
+        "find . -name '*.none' -exec chmod +x {} \\;", "find . -name '*.none' -exec rm {} \\;", "find . -name '*.none' -exec mv {} b \\;",
+        "find . -name '*.none' -exec sed -i s/a/b/ {} \\;", "rm -f x.log \\; ls",
+    ] {
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
     }
 }
 

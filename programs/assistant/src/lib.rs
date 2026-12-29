@@ -189,17 +189,18 @@ impl Choices {
     pub fn model(&self, name: Option<&str>, key: Option<&str>) -> Result<Arc<dyn Model>, String> {
         let name = name.or(self.model.as_deref()).ok_or("Say with --model which model to use. The assistant remembers it.")?;
         let Some(url) = &self.url else { return claude(name, self.window, key) };
-        let mut model = Http::new(Api::ChatCompletions, url, name);
+        let mut model = Http::new(Api::ChatCompletions, url, name).sizes(&self.sizes);
         if let Some(key) = key {
             model = model.key(key);
         }
-        if let Some(tokens) = self.window.or_else(|| self.sizes.of(name)) {
+        if let Some(tokens) = self.window {
             model = model.window(tokens);
         }
         Ok(Arc::new(model))
     }
 
-    /// Asks the service how much the model can hold, unless the user said so.
+    /// Asks the service how much the model can hold, unless the user said so. The models made from these choices then know it, also
+    /// those that were made before.
     pub async fn find_size(&self, key: Option<&str>) {
         if let (Some(url), Some(name), None) = (&self.url, &self.model, self.window) {
             let service = Http::new(Api::ChatCompletions, url, name);

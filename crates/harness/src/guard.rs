@@ -1205,7 +1205,7 @@ impl Guard {
                  task needs it, tell the user."
             ));
         }
-        if let Some(file) = self.settings.closed_by(&plan.access) {
+        if let Some(file) = self.settings.closed_by(&plan.access, matches!(name, "Bash" | "Monitor")) {
             self.refuse(&[&call.name], false, call, &plan);
             return refused("closed", format!(
                 "This {name} call would change {}, or it can't be told that it doesn't. It belongs to what the user starts beside you, which no agent changes, also not \
