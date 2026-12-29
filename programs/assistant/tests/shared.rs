@@ -210,6 +210,41 @@ async fn of_programs_that_look_at_once_each_due_round_is_done_by_one() {
     assert_eq!(pid(home), None);
 }
 
+/// The server is killed while a program works, and another one gets the right to work first. For that one, the work of the first
+/// looks like that of a program that crashed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn after_the_server_was_killed_the_work_of_a_living_program_is_no_failure() {
+    use std::time::Duration;
+    let home = misan_testkit::home();
+    let home = home.path();
+    let (url, heard) = common::serves_after(Duration::from_secs(1));
+    let id = with_work(home, url).await;
+    let first = command(home, &["upkeep", "--due"]).spawn().unwrap();
+    while !heard.lock().unwrap().iter().any(|h| h.starts_with("POST")) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let signal = |how: &str| assert!(Command::new("kill").args([how, &first.id().to_string()]).status().unwrap().success());
+    // It sleeps for as long as the other one works, so that this is surely the faster one.
+    signal("-STOP");
+    testing::kill(pid(home).unwrap());
+    let (out, err) = text(&command(home, &["upkeep", "--due"]).output().unwrap());
+    signal("-CONT");
+    let late = text(&first.wait_with_output().unwrap());
+    assert!(late.1.contains("took over"), "{late:?}");
+    let mut said = format!("{out}{err}{}", late.0);
+    let state = || -> Value {
+        let base = Base::start(home, None, &[], &|_| ()).unwrap();
+        serde_json::from_str(&testing::ask(base.shared().place(), "SELECT data FROM misan.shared WHERE name = 'upkeep'")[0]).unwrap()
+    };
+    let is_fine = |s: Value| s["running"].is_null() && s["jobs"].as_object().unwrap().values().all(|j| j["trouble"] == json!({}));
+    assert!(is_fine(state()), "{said} {}", state());
+    // So nothing has to wait for the next try.
+    said += &run(home, &["upkeep", "--due"]);
+    assert!(said.contains(&format!("Done: review {id}")) && said.contains("masts") && !said.contains("Failed"), "{said}");
+    assert_eq!(run(home, &["upkeep", "--due"]), "");
+}
+
 /// Each file below a folder with its bytes.
 fn bytes(folder: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
     for e in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
