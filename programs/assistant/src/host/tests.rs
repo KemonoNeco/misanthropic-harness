@@ -100,6 +100,9 @@ impl Front for Place {
         Box::pin(async { Ok(()) })
     }
     fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
+        if self.0.closed.load(Ordering::SeqCst) {
+            return Box::pin(async { Err("no".into()) });
+        }
         lock(&self.0.reminded).push(format!("{thread} {who} {text}"));
         Box::pin(async { Ok(()) })
     }
@@ -812,6 +815,73 @@ async fn a_report_that_can_not_be_posted_is_written_once() {
     t.host.report().await;
     assert_eq!((lock(&t.front.posted).clone(), t.sent().len()), (vec!["All sorted!".to_string()], sent));
     assert!(t.host.heartbeat().unwrap().reports().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_report_is_told_as_it_is_if_the_owner_stops_its_telling() {
+    let t = at_work();
+    with_report(&t).await;
+    *lock(&t.front.direct) = Some(77);
+    t.replies([call("AskUserQuestion", json!({"questions": [{"question": "Which?", "header": "One", "options": [{"label": "A", "description": "a"}, {"label": "B", "description": "b"}], "multiSelect": false}]}))]);
+    let stops = async {
+        t.question().await;
+        assert!(t.host.stop(OWNER, 77));
+    };
+    tokio::join!(t.host.report(), stops);
+    let posted = lock(&t.front.posted).clone();
+    assert!(posted.len() == 1 && posted[0].contains("The notes are sorted."), "{posted:?}");
+}
+
+#[tokio::test]
+async fn a_reminder_that_is_long_overdue_is_tried_for_a_day_too() {
+    let t = test();
+    let due = "2100-01-01T00:00:00Z".parse().unwrap();
+    for text in ["Tea!", "Bread!"] {
+        t.replies([call("Remind", json!({"text": text, "in_minutes": 1})), Reply { text: "ok".into(), ..Reply::default() }]);
+        t.hear(OWNER, text).await;
+        t.front.closed.store(true, Ordering::SeqCst);
+        t.host.remind(due, false).await;
+        assert_eq!(t.host.reminders.due(due).len(), 1);
+        if text == "Tea!" {
+            t.front.closed.store(false, Ordering::SeqCst);
+            t.host.remind(due, false).await;
+            assert_eq!(*lock(&t.front.reminded), [format!("{THREAD} {OWNER} Tea!")]);
+        }
+    }
+    // One that never can be posted does not stay for ever.
+    for _ in 2..TRIES {
+        t.host.remind(due, false).await;
+    }
+    assert_eq!(t.host.reminders.due(due).len(), 1);
+    t.host.remind(due, false).await;
+    assert!(t.host.reminders.due(due).is_empty());
+}
+
+/// Drafts of an earlier review are told while the conversation is opened.
+#[tokio::test]
+async fn drafts_that_wait_are_shown_to_the_owner_alone() {
+    let t = at_work();
+    let learned = t.dir.path().join(format!("data/assistant-{OWNER}/agents/{AGENT}/learned"));
+    std::fs::create_dir_all(&learned).unwrap();
+    let draft = json!({"id": 1, "skill": false, "input": {"what": "self", "new": "Likes sloops."}, "evidence": "a talk", "session": "x", "others": true});
+    std::fs::write(learned.join("drafts.json"), json!({"last": 1, "all": [draft]}).to_string()).unwrap();
+    assert!(!t.hear(GUEST, "Hi").await.contains("sloops"));
+    // Until they can be told.
+    t.host.tell_owner().await;
+    assert!(lock(&t.front.posted).is_empty());
+    *lock(&t.front.direct) = Some(77);
+    t.host.tell_owner().await;
+    t.host.tell_owner().await;
+    let posted = lock(&t.front.posted).clone();
+    assert!(posted.len() == 1 && posted[0].contains("if you agree") && posted[0].contains("sloops"), "{posted:?}");
+    // The same news from each conversation that is open.
+    let room = t.host.room(THREAD);
+    let config = t.host.config(THREAD, room.known.clone(), &Arc::new(Bare), &Arc::new(AtomicBool::new(true)), None).unwrap().0;
+    for (plugin, text) in [("upkeep", "Given up"), ("upkeep", "Given up"), ("growth", "Learned here")] {
+        config.options.events.as_ref().unwrap().hear(&Event::Plugin { plugin: plugin.into(), text: text.into(), data: json!({}) });
+    }
+    t.host.tell_owner().await;
+    assert_eq!(lock(&t.front.posted)[1..], ["Given up"]);
 }
 
 #[tokio::test]

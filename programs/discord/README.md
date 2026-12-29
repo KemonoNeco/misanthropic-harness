@@ -35,7 +35,7 @@ only let people in the channel whom you would let near your computer, or leave o
 With `--work`, it is the [assistant that learns](../../README.md#an-assistant-that-learns): it has a character, skills and a memory, and goes over each conversation
 once it rested for half an hour. That holds for all conversations. A review reads all that was said, also by others and in messages that the bot fetched with a tool of an MCP server, so
 that the bot can learn how people talk there. What others wrote never counts as your word: with it, changes to its character and skills are drafts until
-you agree, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
+you agree, which it shows you in your direct messages, unless you start it with `--trust-reviews`: then they count at once, `!learned` lists them and `!undo-learned NUMBER` takes one back. Of the memories, only your profile can change, which needs your own words. If you said nothing there, nothing goes to memory. `--off PART` leaves out a part, such as `reviews`.
 
 ## It works by itself
 
@@ -147,7 +147,7 @@ With `--work`, it has tools for the servers that you are in, from [plugins/disco
 - Text files that people post are read, up to 30,000 characters. So are messages that they pass on, as text by others.
 - It can ask the owner a question with buttons, and the owner can answer in their own words. A no can have a reason, too.
 - It can post polls.
-- It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. A reminder posts
+- It sets reminders, also daily or weekly ones, and pings whoever asked. While the bot is not running they wait, and come once it is back. One that can't be posted is tried for a day. A reminder posts
   its text. With `--work`, it can also set itself a task for a time, such as each morning, and then works on it. Only you can have it do that. Tasks
   wait while the model is off. A reminder or task can be cancelled by whoever asked for it, and by you.
 

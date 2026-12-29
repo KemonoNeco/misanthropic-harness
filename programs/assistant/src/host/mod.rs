@@ -55,6 +55,8 @@ const IDLE: Duration = Duration::from_secs(30 * 60);
 const WORK_IDLE: Duration = Duration::from_secs(12 * 60 * 60);
 /// How long to leave the model alone if it could not take news.
 const LATER: Duration = Duration::from_secs(5 * 60);
+/// How often a reminder is tried that can't be posted, such as while there is no network. That is a day in which the computer runs.
+const TRIES: u64 = 24 * 60 * 60 / clock::REMINDERS.as_secs();
 
 /// How notices with messages by other people begin. Reviews find them by that.
 fn new_message(person: &str) -> String {
@@ -203,6 +205,14 @@ impl Unsent {
     }
 }
 
+/// News of plugins that only the owner is to read.
+#[derive(Default)]
+struct ForOwner {
+    waiting: Vec<String>,
+    /// All of them since the start. Some are told each time that a conversation is opened, and some in each that is open.
+    known: HashSet<String>,
+}
+
 /// A message, with its sender as they are named there.
 pub struct Said<'a, C> {
     pub by: u64,
@@ -237,6 +247,10 @@ pub struct Host<F: Front> {
     project: PathBuf,
     book: Mutex<Book>,
     rooms: Mutex<HashMap<u64, Arc<Room<F::Stage>>>>,
+    /// How often each reminder that is due could not be posted.
+    failed: Mutex<HashMap<u64, u64>>,
+    /// What plugins told while no message was answered. Others would read it in a channel.
+    for_owner: Arc<Mutex<ForOwner>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -314,7 +328,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), failed: Mutex::default(), for_owner: Arc::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -431,20 +445,42 @@ impl<F: Front> Host<F> {
         }
     }
 
+    /// Where only the owner reads. Asked again each time until it works, since some things are told nowhere else.
+    async fn direct(&self) -> Option<u64> {
+        if let Some(at) = self.direct.get() {
+            return Some(*at);
+        }
+        match self.front.direct().await {
+            Ok(at) => Some(*self.direct.get_or_init(|| at)),
+            Err(e) => {
+                eprintln!("The direct messages of the owner could not be opened: {e}");
+                None
+            }
+        }
+    }
+
+    /// Posts what plugins told while no message was answered, such as drafts that wait for a yes, in the owner's direct messages.
+    pub async fn tell_owner(&self) {
+        let all = lock(&self.for_owner).waiting.clone();
+        if all.is_empty() {
+            return;
+        }
+        let Some(at) = self.direct().await else { return };
+        match self.front.post(at, &all.join("\n\n")).await {
+            Ok(()) => drop(lock(&self.for_owner).waiting.drain(..all.len())),
+            Err(e) => eprintln!("Could not post in {at}: {e}"),
+        }
+    }
+
     /// Has the agent tell the owner what came of its work alone, in their direct messages.
     pub async fn report(&self) {
         let Some(h) = self.heartbeat() else { return };
         // One after the other, and what is written already goes first.
         let mut unsent = self.unsent.lock().await;
-        // Asked again each time until it works, since this is told nowhere else.
-        let at = match self.direct.get() {
-            Some(at) => *at,
-            None if !h.reports().is_ok_and(|r| !r.is_empty()) => return,
-            None => match self.front.direct().await {
-                Ok(at) => *self.direct.get_or_init(|| at),
-                Err(e) => return eprintln!("The direct messages of the owner could not be opened: {e}"),
-            },
-        };
+        if self.direct.get().is_none() && !h.reports().is_ok_and(|r| !r.is_empty()) {
+            return;
+        }
+        let Some(at) = self.direct().await else { return };
         if unsent.is_none() {
             let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
             if all.is_empty() {
@@ -504,7 +540,10 @@ impl<F: Front> Host<F> {
                 if !is_alone {
                     self.speaks(at, self.setup.owner);
                 }
-                ended.is_ok().then(|| answer(at, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended))
+                // Any other end, such as a stop, says nothing of the report.
+                let is_answer = matches!(ended, Ok(Ended::Answer(_)));
+                let said = ended.is_ok().then(|| answer(at, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended));
+                said.filter(|_| is_answer)
             }
             Err(_) => None,
         };
@@ -660,7 +699,8 @@ impl<F: Front> Host<F> {
         Ok((c, beside))
     }
 
-    fn config(&self, thread: u64, known: Knows, stage: &Arc<F::Stage>, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
+    /// `open` is set once the session is.
+    fn config(&self, thread: u64, known: Knows, stage: &Arc<F::Stage>, open: &Arc<AtomicBool>, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
         let (mut c, beside) = match self.assistant.as_ref().filter(|_| self.is_work(thread)) {
             Some(all) => self.work_config(thread, known, all, resume.as_deref()).map(|(c, b)| (c, Some(b)))?,
             None => (self.talk_config(thread)?, None),
@@ -668,10 +708,17 @@ impl<F: Front> Host<F> {
         c.resume = resume;
         let work = beside.is_some();
         self.setup.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
-        let stage = stage.clone();
+        let (stage, open, for_owner) = (stage.clone(), open.clone(), self.for_owner.clone());
         c.options.events = Some(Listener::new(move |e| match e {
             Event::NotSaved { why } => eprintln!("Thread {thread} could not be saved: {why}"),
             Event::Restarted { .. } => stage.void(),
+            // News from other conversations, or of the upkeep.
+            Event::Plugin { plugin, text, .. } if work && (!open.load(Ordering::SeqCst) || plugin == "upkeep") => {
+                let mut news = lock(&for_owner);
+                if news.known.insert(text.clone()) {
+                    news.waiting.push(text.clone());
+                }
+            }
             Event::Plugin { text, .. } if work => stage.tell(text),
             _ => {}
         }));
@@ -732,10 +779,12 @@ impl<F: Front> Host<F> {
         if resume.as_ref().is_some_and(|id| self.store.get(id).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
             resume = None;
         }
-        let (mut config, beside) = self.config(thread, known, &stage, resume)?;
+        let open = Arc::new(AtomicBool::new(false));
+        let (mut config, beside) = self.config(thread, known, &stage, &open, resume)?;
         config.plugins.extend([stage.plugin(), door.clone()]);
         let is_new = config.resume.is_none();
         let agent = session::start(config).await.map_err(|e| e.to_string())?;
+        open.store(true, Ordering::SeqCst);
         if is_new {
             self.change(thread, |t| t.session = Some(agent.address().session().into())).map_err(|e| e.to_string())?;
         }
@@ -920,7 +969,9 @@ impl<F: Front> Host<F> {
     /// Posts the reminders that are due. Gives those that are tasks, for [`Host::work_on`]. They wait while the model is `off`.
     pub async fn remind(&self, now: jiff::Timestamp, off: bool) -> Vec<Reminder> {
         let mut tasks = vec![];
-        for r in self.reminders.due(now) {
+        let due = self.reminders.due(now);
+        lock(&self.failed).retain(|id, _| due.iter().any(|r| r.id == *id));
+        for r in due {
             if r.task {
                 // It stays open until its turn begins, so that it is not lost if the bot stops before.
                 if !off && lock(&self.waiting).insert(r.id) {
@@ -930,10 +981,17 @@ impl<F: Front> Host<F> {
             }
             if let Err(e) = self.front.remind(r.thread, if r.who == 0 { self.setup.owner } else { r.who }, &r.text).await {
                 eprintln!("Reminder {} could not be posted: {e}", r.id);
-                // It is tried again for a day, such as while there is no network.
-                if now.duration_since(r.at).as_hours() < 24 {
+                // Counted from the first try and not from when it was due, since the computer can have slept since then.
+                let tries = {
+                    let mut failed = lock(&self.failed);
+                    let tries = failed.entry(r.id).or_default();
+                    *tries += 1;
+                    *tries
+                };
+                if tries < TRIES {
                     continue;
                 }
+                eprintln!("Reminder {} is given up: {}", r.id, r.text);
             }
             if let Err(e) = self.reminders.done(r.id, now) {
                 eprintln!("The reminders could not be saved: {e}");
