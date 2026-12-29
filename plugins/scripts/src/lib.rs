@@ -6,17 +6,20 @@
 //!
 //! In one way it can do less. A script can turn what it read into any other form, in which nobody would recognise it in a web
 //! address. So once it has looked at files or the history, it can't go to the web any more, and one that holds a key can't at all.
+//!
+//! Another plugin can run scripts with [`run`], also with more tools than these.
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::plugin::{Caller, Plugin, Registry};
-use misan_harness::tools::output::Keeper;
 use misan_harness::tools::workflow::script::{check_calls, run_calls, Call, Whose, PRINT_BYTES};
 use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -28,9 +31,12 @@ const TIME: Duration = Duration::from_secs(5 * 60);
 /// How much of what it gives back the model sees. The rest is in a file.
 const SHOWN: usize = 30_000;
 const ERROR_BYTES: usize = 2_000;
-/// The tools that a script can call. All of them only read.
-const LOOK: &[&str] = &["Read", "Glob", "Grep", "LSP", "HistorySearch", "HistoryRead"];
-const WEB: &[&str] = &["WebSearch", "WebFetch"];
+/// How much of each pretended call is told.
+const PRETENDED: usize = 500;
+/// The tools that a script can call. All of them only read, these on this computer.
+pub const LOOK: &[&str] = &["Read", "Glob", "Grep", "LSP", "HistorySearch", "HistoryRead"];
+/// And these on the web.
+pub const WEB: &[&str] = &["WebSearch", "WebFetch"];
 
 /// Adds the tool `ToolScript` for every agent.
 #[derive(Clone, Copy, Debug, Default)]
@@ -108,23 +114,41 @@ impl Tool for ToolScript {
         if a.script.len() > SCRIPT_BYTES {
             return Err(format!("The script is too long. The most is {SCRIPT_BYTES} bytes."));
         }
-        check_calls(&a.script).map_err(|e| shortened(&e, ERROR_BYTES))?;
+        check(&a.script)?;
         // By itself it touches nothing. The guard decides about each of its calls.
         Ok(Access::Own.into())
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (a, caller, keeper) = (Args::read(job.input()), job.caller(), job.keeper());
-        // The model never sees the keys of the environment, but a user can have written one in a message.
-        let in_args = |a: &Args| a.args.as_ref().is_some_and(|v| job.holds_key(&v.to_string()));
-        let has_key = a.as_ref().is_ok_and(|a| job.holds_key(&a.script) || in_args(a));
+        let a = Args::read(job.input());
         Box::pin(async move {
-            match (a, caller) {
-                (Ok(a), Some(caller)) => work(a, caller, keeper, has_key).await,
-                (Err(e), _) => Output::error(e),
-                (_, None) => Output::error("Only an agent can run a script, not another tool."),
+            match a {
+                Ok(a) => run(a.script, a.args, job, Rights::default()).await,
+                Err(e) => Output::error(e),
             }
         })
+    }
+}
+
+/// Says what is wrong with the syntax of a script, for the model. Nothing of it runs.
+pub fn check(script: &str) -> Result<(), String> {
+    check_calls(script).map_err(|e| shortened(&e, ERROR_BYTES))
+}
+
+/// What a script may ask for. None of it allows a call: the guard decides about each.
+pub struct Rights {
+    /// The tools that it can call. By default those that read.
+    pub tools: Vec<String>,
+    /// For a trial: calls of these tools don't run, and the script gets this text in place of a result.
+    pub pretend: HashMap<String, String>,
+    /// Set once the script knows something that it could send away in a form that nobody recognises: what it read, or a key that it
+    /// was given. The web tools are closed to it from then on. Commands are not, so whoever lets it run some has to look after them.
+    pub knows: Arc<AtomicBool>,
+}
+
+impl Default for Rights {
+    fn default() -> Rights {
+        Rights { tools: [LOOK, WEB].concat().iter().map(|t| t.to_string()).collect(), pretend: HashMap::new(), knows: Arc::default() }
     }
 }
 
@@ -151,24 +175,35 @@ impl Calls {
     }
 }
 
-/// Runs a script to its end, and puts together what the model gets.
-async fn work(a: Args, caller: Caller, keeper: Keeper, has_key: bool) -> Output {
+/// Runs a script to its end for the tool that was called with `job`, and puts together what the model gets. Each call that the
+/// script makes goes through the guard as one of the agent's own.
+pub async fn run(script: String, args: Option<Value>, job: Job, rights: Rights) -> Output {
+    let Some(caller) = job.caller() else {
+        return Output::error("Only an agent can run a script, not another tool.");
+    };
+    let keeper = job.keeper();
+    // The model never sees the keys of the environment, but a user can have written one in a message.
+    let has_key = job.holds_key(&script) || args.as_ref().is_some_and(|v| job.holds_key(&v.to_string()));
+    drop(job);
+    let Rights { tools, pretend, knows } = rights;
+    knows.fetch_or(has_key, Ordering::SeqCst);
     let calls = Calls { caller, whose: Arc::default() };
-    let mut has_looked = false;
+    let mut pretended = vec![];
     // The calls come here in the order in which the script makes them, so none overtakes the first look.
-    let ran = run_calls(a.script, a.args.map(|v| v.to_string()), (CALLS, TIME), |c| {
+    let ran = run_calls(script, args.map(|v| v.to_string()), (CALLS, TIME), |c| {
         let tool = c.tool.as_str();
-        let no = if LOOK.contains(&tool) {
-            has_looked = true;
+        let (looks, web) = (LOOK.contains(&tool), WEB.contains(&tool));
+        let instead = pretend.get(tool).cloned();
+        let no = if !tools.contains(&c.tool) {
+            Some(format!("A script can't call {tool}. It can call {}. Call other tools yourself.", tools.join(", ")))
+        } else if instead.is_some() || !web {
             None
-        } else if !WEB.contains(&tool) {
-            Some(format!("A script can't call {tool}. It can call {}. Call other tools yourself.", all()))
         } else if has_key {
             Some(format!(
                 "This script or its args holds a key or password, so it can't call {tool}: it could send the key in a form that \
                  nobody recognises. Leave the key out, or call {tool} yourself."
             ))
-        } else if has_looked {
+        } else if knows.load(Ordering::SeqCst) {
             Some(format!(
                 "This script already read files or the history, so it can't call {tool} any more: what it read could get out that \
                  way. Go to the web first, in a script of its own, or call {tool} yourself."
@@ -176,11 +211,29 @@ async fn work(a: Args, caller: Caller, keeper: Keeper, has_key: bool) -> Output 
         } else {
             None
         };
-        let calls = calls.clone();
+        let gives = match (no, instead) {
+            (Some(why), _) => Some(Err(why)),
+            (None, Some(text)) => {
+                pretended.push(shortened(&format!("{tool} {}", c.input), PRETENDED));
+                Some(Ok(text))
+            }
+            (None, None) => None,
+        };
+        if looks && gives.is_none() {
+            knows.store(true, Ordering::SeqCst);
+        }
+        let (calls, knows) = (calls.clone(), knows.clone());
         async move {
-            match no {
-                Some(why) => Err(why),
-                None => calls.make(c).await,
+            match gives {
+                Some(gives) => gives,
+                None => {
+                    let gave = calls.make(c).await;
+                    // Such as a command, whose output can be a file. The script only knows it now.
+                    if !web {
+                        knows.store(true, Ordering::SeqCst);
+                    }
+                    gave
+                }
             }
         }
     });
@@ -215,6 +268,10 @@ async fn work(a: Args, caller: Caller, keeper: Keeper, has_key: bool) -> Output 
         1 => "\n[1 call was not waited for, and was stopped.]".into(),
         n => format!("\n[{n} calls were not waited for, and were stopped.]"),
     };
+    if !pretended.is_empty() {
+        text += "\n[These calls did not run. The script got what this trial pretends:]";
+        pretended.iter().for_each(|c| text += &format!("\n{c}"));
+    }
     Output { error, ..Output::ok(whose.marks(text)) }
 }
 

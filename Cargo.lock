@@ -2472,6 +2472,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-own-tools"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-scripts",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-phrase-check"
 version = "0.1.0"
 dependencies = [
