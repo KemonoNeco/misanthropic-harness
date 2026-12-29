@@ -29,7 +29,7 @@ pub fn facts(server: &dyn Server, model: usize, card: u64, memory: u64) -> Facts
     let (name, mb, layers, context, token, experts) = MODELS[model];
     let cards = if card == 0 { vec![] } else { vec![Card { name: "Card".into(), memory_mb: card * GB, driver: "1".into() }] };
     Facts {
-        computer: Computer { cards: Some(cards), memory_mb: Some(memory * GB), cores: Some(8), threads: Some(16), system: "made up".into() },
+        computer: Computer { cards: Some(cards), memory_mb: Some(memory * GB), cores: Some(8), threads: Some(16), fast_cores: None, system: "made up".into() },
         model: Model { name: name.into(), bytes: mb * 1_048_576, layers: Some(layers), context: Some(context), token_bytes: Some(token), experts, ..Model::default() },
         program: program(server),
     }

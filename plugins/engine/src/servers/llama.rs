@@ -24,24 +24,36 @@ fn cards_mb(f: &Facts) -> Option<u64> {
     Some(f.computer.cards.as_ref()?.iter().map(|c| c.memory_mb.saturating_sub(BESIDES_MB)).sum())
 }
 
-/// Whether the processor works on a part of the model.
-fn on_processor(f: &Facts) -> Option<bool> {
-    let least = LEAST * f.model.token_bytes.unwrap_or(0);
-    cards_mb(f).map(|mb| (f.model.bytes + least) / MB > mb)
+/// How many tokens the conversation has that is reckoned with.
+fn size(f: &Facts, o: &Options) -> u64 {
+    tokens(&Llama, f, o).unwrap_or(LEAST)
 }
 
-fn context(f: &Facts) -> Choice {
-    let (Some(most), Some(token)) = (f.model.context, f.model.token_bytes.filter(|b| *b > 0)) else {
+/// How many bytes of the model and a conversation of so many tokens are not on the cards.
+fn beside(f: &Facts, o: &Options, tokens: u64) -> Option<u64> {
+    let (all, share) = (holds(&Llama, f, o, tokens), Llama.on_cards(f, o));
+    // If you keep all of it off the cards, it does not matter how large they are.
+    let room = if share == 0.0 { 0 } else { cards_mb(f)? * MB };
+    Some(all - ((all as f64 * share) as u64).min(room))
+}
+
+/// Whether the processor works on a part of the model.
+fn on_processor(f: &Facts, o: &Options, tokens: u64) -> Option<bool> {
+    // With these you keep a part there yourself. How large it is is not known.
+    let kept = ["cpu-moe", "n-cpu-moe", "n-cpu-ffn", "override-tensor"].iter().any(|option| f.program.value(option, o).is_some_and(|v| v != "0"));
+    if kept { Some(true) } else { beside(f, o, tokens).map(|bytes| bytes > 0) }
+}
+
+fn context(f: &Facts, o: &Options) -> Choice {
+    let (Some(most), Some(_)) = (f.model.context, f.model.token_bytes.filter(|b| *b > 0)) else {
         return Choice::leave("The model file does not say how much the model can hold.");
     };
-    let (Some(cards), Some(memory)) = (cards_mb(f), f.computer.memory_mb) else {
+    let (Some(slow), Some(memory)) = (on_processor(f, o, LEAST), f.computer.memory_mb) else {
         return Choice::leave("How much memory this computer has could not be found out.");
     };
-    let slow = on_processor(f).unwrap_or(true);
-    let (room, limit) = if slow { (cards + memory.saturating_sub(SYSTEM_MB), SLOW_MOST) } else { (cards, u64::MAX) };
-    let left = (room * MB).saturating_sub(f.model.bytes) / token;
+    let (room, limit) = if slow { (memory.saturating_sub(SYSTEM_MB) * MB, SLOW_MOST) } else { (0, u64::MAX) };
     let sizes = [262_144, 131_072, 65_536, SLOW_MOST, LEAST].into_iter().filter(|s| *s < most).chain([most]);
-    match sizes.filter(|s| *s <= left.min(limit).min(most)).max() {
+    match sizes.filter(|s| *s <= limit && beside(f, o, *s).is_some_and(|bytes| bytes <= room)).max() {
         Some(size) => {
             let place = if slow { "Part of the model is not on a card, so more would be slow to read." } else { "This is the most that fits on the card beside the model." };
             Choice::set(size, format!("{place} Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short."))
@@ -50,18 +62,21 @@ fn context(f: &Facts) -> Choice {
     }
 }
 
-fn prompts(f: &Facts) -> Choice {
-    match f.computer.memory_mb {
-        Some(mb) if mb / 4 < PROMPTS_MB => {
-            // An eighth, in whole gigabytes. What the system keeps for itself is missing from the total.
-            Choice::set(((mb + 4096) / 8192).max(1) * 1024, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, which is too much for a computer with {mb} MB."))
-        }
-        Some(_) => Choice::leave(format!("The {PROMPTS_MB} MB for earlier prompts are fine here. They bring a conversation back after a side task.")),
-        None => Choice::leave("How much memory this computer has could not be found out."),
+fn prompts(f: &Facts, o: &Options) -> Choice {
+    let Some(mb) = f.computer.memory_mb else { return Choice::leave("How much memory this computer has could not be found out.") };
+    // At most an eighth, in whole gigabytes. What the system keeps for itself is missing from the total.
+    let most = if mb / 4 < PROMPTS_MB { ((mb + 4096) / 8192).max(1) * 1024 } else { PROMPTS_MB };
+    // They grow after the start, so nothing would notice before that they don't fit beside what is not on a card.
+    let left = beside(f, o, size(f, o)).map_or(most, |bytes| mb.saturating_sub(SYSTEM_MB + bytes.div_ceil(MB)));
+    match most.min(left / 1024 * 1024) {
+        PROMPTS_MB => Choice::leave(format!("The {PROMPTS_MB} MB for earlier prompts are fine here. They bring a conversation back after a side task.")),
+        n if n == most => Choice::set(n, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, which is too much for a computer with {mb} MB.")),
+        0 => Choice::set(0, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the {mb} MB of this computer.")),
+        n => Choice::set(n, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, but the model, a conversation and the system leave only {left} MB of the {mb} MB of this computer.")),
     }
 }
 
-fn none(_: &Facts) -> Vec<String> {
+fn none(_: &Facts, _: &Options) -> Vec<String> {
     vec![]
 }
 
@@ -69,9 +84,15 @@ fn some(all: &[&str]) -> Vec<String> {
     all.iter().map(|v| v.to_string()).collect()
 }
 
-/// Only where the processor works on the model. `values` gets the cores, and the threads that they can work on at once.
-fn if_processor(f: &Facts, values: impl FnOnce(u64, u64) -> Vec<u64>) -> Vec<String> {
-    match (on_processor(f), f.computer.cores) {
+/// How many threads the server uses by itself. Where some cores are slower, it leaves those out.
+fn usual(f: &Facts) -> Option<u64> {
+    f.computer.fast_cores.or(f.computer.cores)
+}
+
+/// Only where the processor works on the model. `values` gets how many threads the server uses, and how many the processor can work on
+/// at once.
+fn if_processor(f: &Facts, o: &Options, values: impl FnOnce(u64, u64) -> Vec<u64>) -> Vec<String> {
+    match (on_processor(f, o, size(f, o)), usual(f)) {
         (Some(true), Some(cores)) => {
             let all = values(cores, f.computer.threads.unwrap_or(cores));
             all.into_iter().filter(|n| *n > 0).map(|n| n.to_string()).collect()
@@ -80,8 +101,8 @@ fn if_processor(f: &Facts, values: impl FnOnce(u64, u64) -> Vec<u64>) -> Vec<Str
     }
 }
 
-fn threads(f: &Facts) -> Choice {
-    if on_processor(f) == Some(false) { Choice::leave("The whole model is on the card, so the processor has little to do.") } else { Choice::Measure }
+fn threads(f: &Facts, o: &Options) -> Choice {
+    if on_processor(f, o, size(f, o)) == Some(false) { Choice::leave("The whole model is on the card, so the processor has little to do.") } else { Choice::Measure }
 }
 
 const REVIEW: &str = "2027-06-30";
@@ -117,7 +138,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Slots"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("By itself, the server keeps four that share all the room, so a side task does not push out the main one."),
+        choose: |_, _| Choice::leave("By itself, the server keeps four that share all the room, so a side task does not push out the main one."),
         tries: none,
     },
     Optimization {
@@ -128,7 +149,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Fit"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("By itself, the server puts as many on the card as fit, and moves the experts of a mixture first."),
+        choose: |_, _| Choice::leave("By itself, the server puts as many on the card as fit, and moves the experts of a mixture first."),
         tries: none,
     },
     Optimization {
@@ -140,7 +161,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         review: REVIEW,
         blocked_by: &[],
         choose: threads,
-        tries: |f| if_processor(f, |cores, _| vec![cores * 3 / 4, cores / 2]),
+        tries: |f, o| if_processor(f, o, |usual, _| vec![usual * 3 / 4, usual / 2]),
     },
     Optimization {
         option: "threads-batch",
@@ -151,8 +172,8 @@ const OPTIMIZATIONS: &[Optimization] = &[
         review: REVIEW,
         blocked_by: &[],
         choose: threads,
-        // Only where a core works on two at once are there more than the server uses by itself.
-        tries: |f| if_processor(f, |cores, threads| if threads > cores { vec![threads] } else { vec![] }),
+        // Only where a core works on two at once, or some are slower, are there more than the server uses by itself.
+        tries: |f, o| if_processor(f, o, |usual, threads| if threads > usual { vec![threads] } else { vec![] }),
     },
     Optimization {
         option: "ubatch-size",
@@ -162,9 +183,9 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Batch size"],
         review: REVIEW,
         blocked_by: &["batch-size"],
-        choose: |_| Choice::Measure,
+        choose: |_, _| Choice::Measure,
         // The server takes no more than `batch-size`, which is 2048.
-        tries: |_| some(&["1024", "2048"]),
+        tries: |_, _| some(&["1024", "2048"]),
     },
     Optimization {
         option: "spec-type",
@@ -174,9 +195,9 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Guessing ahead"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::Measure,
+        choose: |_, _| Choice::Measure,
         // A model without layers for it does not start with `draft-mtp`.
-        tries: |f| if f.model.guesses { some(&["ngram-mod", "draft-mtp"]) } else { some(&["ngram-mod"]) },
+        tries: |f, _| if f.model.guesses { some(&["ngram-mod", "draft-mtp"]) } else { some(&["ngram-mod"]) },
     },
     Optimization {
         option: "moe-cache-fit",
@@ -186,12 +207,16 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Experts"],
         review: REVIEW,
         blocked_by: &["n-cpu-moe", "cpu-moe", "override-tensor"],
-        choose: |f| match (f.model.experts, on_processor(f)) {
+        choose: |f, o| match (f.model.experts, on_processor(f, o, size(f, o))) {
             (false, _) => Choice::leave("The model is not a mixture of experts."),
             (true, Some(false)) => Choice::leave("All experts fit on the card."),
+            _ if Llama.on_cards(f, o) == 0.0 => Choice::leave("Your settings keep all of the model off the card."),
             _ => Choice::Measure,
         },
-        tries: |f| if f.model.experts && on_processor(f) == Some(true) && cards_mb(f) > Some(0) { some(&[""]) } else { vec![] },
+        tries: |f, o| {
+            let part = on_processor(f, o, size(f, o)) == Some(true) && Llama.on_cards(f, o) > 0.0 && cards_mb(f) > Some(0);
+            if f.model.experts && part { some(&[""]) } else { vec![] }
+        },
     },
     Optimization {
         option: "cache-type-k",
@@ -201,7 +226,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Less exact conversations"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room."),
+        choose: |_, _| Choice::leave("Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room."),
         tries: none,
     },
     Optimization {
@@ -212,7 +237,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Prompt cache"],
         review: REVIEW,
         blocked_by: &["no-cache-prompt"],
-        choose: |_| Choice::leave("The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations."),
+        choose: |_, _| Choice::leave("The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations."),
         tries: none,
     },
     Optimization {
@@ -223,7 +248,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Flash attention"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("By itself, the server uses it wherever it works."),
+        choose: |_, _| Choice::leave("By itself, the server uses it wherever it works."),
         tries: none,
     },
 ];
@@ -311,9 +336,9 @@ impl Server for Llama {
     }
 
     fn along(&self, option: &str, facts: &Facts) -> Options {
-        // `--threads` alone also says how many read, which is the number of cores otherwise.
-        let cores = facts.computer.cores.filter(|_| option == "threads");
-        cores.map(|n| ("threads-batch".into(), n.to_string())).into_iter().collect()
+        // `--threads` alone also says how many read, which is what the server uses by itself otherwise.
+        let usual = usual(facts).filter(|_| option == "threads");
+        usual.map(|n| ("threads-batch".into(), n.to_string())).into_iter().collect()
     }
 
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String> {
@@ -345,16 +370,38 @@ impl Server for Llama {
         Ok(text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from))
     }
 
-    fn share(&self, options: &Options) -> f64 {
+    fn held(&self, facts: &Facts, options: &Options) -> u64 {
+        // It reads single rows of a table from the disk if that is large. A build without this option can't.
+        const LARGE: u64 = 4 << 30;
+        let table = facts.model.table_bytes;
+        let left = match facts.program.value("lazy-mode", options) {
+            Some("on") => true,
+            Some("off") => false,
+            _ => table > LARGE && facts.program.has("lazy-mode"),
+        };
+        facts.model.bytes - if left { table } else { 0 }
+    }
+
+    fn on_cards(&self, facts: &Facts, options: &Options) -> f64 {
+        if facts.program.value("device", options) == Some("none") {
+            return 0.0;
+        }
+        // It can also be `auto` or `all`, and a negative number means one of the two.
+        let layers = facts.program.value("n-gpu-layers", options).and_then(|v| v.parse::<i64>().ok()).filter(|n| *n >= 0);
+        // The first layer only goes there if the number is higher than that of all layers, since the end of the model counts as one.
+        layers.map_or(1.0, |n| (n as f64 / facts.model.layers.map_or(1.0, |all| all as f64 + 1.0)).min(1.0))
+    }
+
+    fn share(&self, facts: &Facts, options: &Options) -> f64 {
         // With what comes along for each block of 32 numbers.
-        let of = |long: &str, short: &str| match options.get(long).or_else(|| options.get(short)).map(String::as_str) {
+        let of = |option: &str| match facts.program.value(option, options) {
             Some("f32") => 2.0,
             Some("q8_0") => 34.0 / 64.0,
             Some("q5_0" | "q5_1") => 24.0 / 64.0,
             Some("q4_0" | "q4_1" | "iq4_nl") => 20.0 / 64.0,
             _ => 1.0,
         };
-        (of("cache-type-k", "ctk") + of("cache-type-v", "ctv")) / 2.0
+        (of("cache-type-k") + of("cache-type-v")) / 2.0
     }
 
     fn no_memory(&self, printed: &str) -> bool {

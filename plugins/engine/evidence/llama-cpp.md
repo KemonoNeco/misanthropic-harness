@@ -10,7 +10,8 @@ layers off the card (`common/fit.cpp`). With `-c` given, the context stays as it
 tokens: the system prompt and the tools of this harness alone can take that much. So a plan sets the largest size that fits beside the model.
 
 What a token takes is the number of layers, times the heads for keys and values, times their length, times 2 bytes (`src/llama-kv-cache.cpp`). Models that
-look back only a part of the way take less, so the estimate is never too low for them.
+look back only a part of the way take less, so the estimate is never too low for them. Layers that keep a state of a fixed size instead of the conversation are
+left out, where the header of the model names them. With `--cache-type-k` and `--cache-type-v`, the numbers take less.
 
 On each card, 3 GB are left. `--fit` wants 1 GB to stay free (`common/common.h`, `fit_params_target`), and counts from what is free at the start
 (`common/fit.cpp`, `projected_free`). So what the desktop holds comes on top, for which 1 GB is taken, and 1 GB is for the work itself. Both are estimates. If they are
@@ -18,11 +19,21 @@ too low, `--fit` moves layers off the card, which costs far more speed than a sh
 
 Where part of the model runs on the processor, a plan sets at most 32768. That number is a judgement: reading is slower there, and nothing was measured.
 
+## Memory
+
+A model can bring a table with one row for each token (`per_layer_token_embd.weight`), of which a request only needs few rows. With `--lazy-mode`, the server reads
+them from the disk when they are needed. `auto` is the default and does so with a table above 4 GiB, `on` with any and `off` with none. So such a table does
+not count for the memory, unless this build of the server does not have the option.
+
 ## Prompt cache
 
 `--cache-ram` keeps earlier prompts in memory, up to 8192 MB by default (`common/common.h`, `common/arg.cpp`). When another request takes
 the slot, the state is saved there and brought back later. For a computer with 16 GB of memory that is half of it. A plan sets an eighth of the memory if
 8192 MB are more than a quarter.
+
+They fill the memory only after the start, so no start would show that they don't fit. A plan sets no more than what is left beside 4 GB for the system and what
+the model and a conversation take outside the card, in whole gigabytes. If less than one is left it sets 0, which turns them off. Then a side task makes the server
+read the conversation again, unless one of the other slots still holds it.
 
 `--cache-reuse` moves parts of the cache to another place in the prompt. The parts were worked out in another context, so answers can change. It is
 turned off for some models at load, and turns off the sharing of prompts between slots (`tools/server/server-context.cpp`). The harness keeps the start
@@ -42,15 +53,19 @@ for an agent with side tasks than any number.
 Without `--n-gpu-layers`, `--fit` works out how many layers go on the card, and moves the experts of a mixture off it before whole layers. If the user sets
 `--n-gpu-layers`, `--tensor-split`, `--n-cpu-moe` or a tensor override, it leaves the layers alone and only warns (`common/fit.cpp`).
 
+A plan reckons with the layers that you keep off the card. The last layers go there first, and the output counts as one more. So all of a model with 32 layers is only
+there with 33 or more (`src/llama-model.cpp`, `i_gpu_start`). A negative number, `auto` and `all` keep nothing off, and `--device none` keeps everything off. Each
+layer is taken to be as large as the others. With `--cpu-moe`, `--n-cpu-moe`, `--n-cpu-ffn` or `--override-tensor`, a part is off the card too, but how large it is is not known.
+
 ## Threads
 
 `--threads` is for writing and `--threads-batch` for reading. By default both use the number of real cores (`common/common.cpp`, `common_cpu_get_num_math`). On
-Linux, a processor of Intel with two kinds of cores is an exception: there only the fast ones count. Without `--threads-batch`, `--threads` is taken for reading
-too (`common/common.cpp`, `postprocess_cpu_params`). So when tuning tries another number for writing, it sets the number of cores for reading along with
-it, unless you set one.
+Linux, a processor of Intel with two kinds of cores is an exception: there only the fast ones count (`cpu_count_math_cpus`). The harness counts them the same way, from
+`/sys/devices/cpu_core/cpus`. Without `--threads-batch`, `--threads` is taken for reading too (`common/common.cpp`, `postprocess_cpu_params`). So when tuning tries another
+number for writing, it sets the number that the server would use for reading along with it, unless you set one.
 
 They only matter for the part of a model that runs on the processor. There, writing mostly waits for memory, and fewer threads can be faster. Reading
-mostly computes, and can gain from cores that work on two threads at once. So tuning tries as many as the processor has in all, if that is more than its cores.
+mostly computes, and can gain from cores that work on two threads at once. So tuning tries as many as the processor has in all, if that is more than the server uses.
 Which it is depends on the processor, so a plan sets neither.
 
 The threads share the same work, so the numbers that come out are meant to be the same.

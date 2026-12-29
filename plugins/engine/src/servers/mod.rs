@@ -5,7 +5,7 @@ pub mod llama;
 pub mod strata;
 
 use crate::computer::Computer;
-use crate::gguf::Model;
+use crate::gguf::{self, Model};
 use futures::future::BoxFuture;
 use misan_harness::env::Env;
 use misan_harness::model::http::Api;
@@ -37,6 +37,9 @@ pub struct Program {
     /// The options that it knows. Names that mean the same option stand together.
     pub options: Vec<Vec<String>>,
     pub given: Given,
+    /// All that this file sets, whoever chose it. What its setup chose is no wish of yours, so a plan and a tune may change it, but the
+    /// server gets it all the same.
+    pub written: Options,
 }
 
 /// What a file of the server itself was made to set, by hand or by a calibration of its own. A plan and a tune leave that as it is,
@@ -55,6 +58,12 @@ impl Program {
         a == b || self.options.iter().any(|all| all.iter().any(|n| n == a) && all.iter().any(|n| n == b))
     }
 
+    /// The same, but not if one of them turns on what the other turns off.
+    pub fn means(&self, a: &str, b: &str) -> bool {
+        let off = |name: &str| name.starts_with("no-");
+        off(a) == off(b) && self.same(a, b)
+    }
+
     pub fn has(&self, option: &str) -> bool {
         self.options.iter().flatten().any(|n| n == option)
     }
@@ -67,6 +76,12 @@ impl Program {
     /// The same for a file of the server itself. There is no value if the option was taken out there.
     pub fn in_file(&self, option: &str) -> Option<(&str, Option<&str>)> {
         self.given.options.iter().find(|(name, _)| self.same(name, option)).map(|(name, value)| (name.as_str(), value.as_deref()))
+    }
+
+    /// The value that the server gets for this option: that of `options`, or else that of its own file, whoever chose it there.
+    pub fn value<'a>(&'a self, option: &str, options: &'a Options) -> Option<&'a str> {
+        let value = |all| self.set(option, all).map(|(_, value)| value);
+        value(options).or_else(|| self.in_file(option).map_or_else(|| value(&self.written), |(_, value)| value))
     }
 }
 
@@ -130,10 +145,10 @@ pub struct Optimization {
     pub review: &'static str,
     /// Settings of the user that make this one useless or stand in its way.
     pub blocked_by: &'static [&'static str],
-    /// What a plan does with it without a measurement.
-    pub choose: fn(&Facts) -> Choice,
+    /// What a plan does with it without a measurement. It gets your settings too, with those that the plan chose before this one.
+    pub choose: fn(&Facts, &Options) -> Choice,
     /// What tuning tries, one after another.
-    pub tries: fn(&Facts) -> Vec<String>,
+    pub tries: fn(&Facts, &Options) -> Vec<String>,
 }
 
 /// A setting that is known to do harm. It is never chosen or tried.
@@ -145,8 +160,9 @@ pub struct Harm {
 }
 
 impl Harm {
-    pub fn is(&self, option: &str, value: &str) -> bool {
-        self.option == option && (self.values.is_empty() || self.values.contains(&value))
+    /// Whether this setting is meant, whichever name of the option was used.
+    pub fn is(&self, program: &Program, option: &str, value: &str) -> bool {
+        program.means(self.option, option) && (self.values.is_empty() || self.values.contains(&value))
     }
 }
 
@@ -169,6 +185,11 @@ pub trait Server: Send + Sync {
     /// The file with the weights. For a server that takes another file, that one names it.
     fn weights(&self, model: &Path) -> Result<PathBuf, String> {
         Ok(model.into())
+    }
+
+    /// All files that a result depends on, also those that are not held in memory.
+    fn files(&self, model: &Path) -> Result<Vec<PathBuf>, String> {
+        Ok(gguf::parts(&self.weights(model)?))
     }
 
     /// The option for how many tokens a conversation can have.
@@ -202,8 +223,19 @@ pub trait Server: Send + Sync {
         Ok(None)
     }
 
-    /// How much of [`Model::token_bytes`] a token takes with these settings, from 0 to 1.
-    fn share(&self, _options: &Options) -> f64 {
+    /// How many bytes of the model a start with these settings holds in memory. What it only reads from the disk now and then does not
+    /// count.
+    fn held(&self, facts: &Facts, _options: &Options) -> u64 {
+        facts.model.bytes
+    }
+
+    /// How much of the model and its conversations can be on the cards with these settings, from 0 to 1.
+    fn on_cards(&self, _facts: &Facts, _options: &Options) -> f64 {
+        1.0
+    }
+
+    /// How much of [`Model::token_bytes`] a token takes with these settings: 1 if it is all of it.
+    fn share(&self, _facts: &Facts, _options: &Options) -> f64 {
         1.0
     }
 
@@ -229,16 +261,25 @@ pub fn is_key(option: &str) -> bool {
     option.rsplit('-').next().is_some_and(|last| ["key", "token", "secret", "password", "hft"].contains(&last))
 }
 
+/// How many tokens a conversation can have, if the settings or a file of the server itself say so.
+pub fn tokens(server: &dyn Server, facts: &Facts, options: &Options) -> Option<u64> {
+    facts.program.value(server.context(), options)?.parse().ok().filter(|n| *n > 0)
+}
+
+/// What the model and a conversation of so many tokens hold with these settings, in bytes.
+pub(crate) fn holds(server: &dyn Server, facts: &Facts, options: &Options, tokens: u64) -> u64 {
+    let token = facts.model.token_bytes.unwrap_or(0) as f64 * server.share(facts, options);
+    server.held(facts, options) + (token * tokens as f64) as u64
+}
+
 /// How much memory a start needs, on the cards and beside them. `None` if the model does not say how large it is.
 pub fn need_mb(server: &dyn Server, facts: &Facts, options: &Options) -> Option<u64> {
     /// For the work itself.
     const WORK_MB: u64 = 512;
     /// A server that is not told how much to hold makes do with little if memory is short.
     const LITTLE: u64 = 4_096;
-    let set = facts.program.set(server.context(), options).map(|(_, v)| v).or_else(|| facts.program.in_file(server.context())?.1);
-    let tokens = set.and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(LITTLE);
-    let held = facts.model.token_bytes.unwrap_or(0) as f64 * tokens as f64 * server.share(options);
-    (facts.model.bytes > 0).then(|| (facts.model.bytes + held as u64) / 1_048_576 + WORK_MB)
+    let tokens = tokens(server, facts, options).unwrap_or(LITTLE);
+    (facts.model.bytes > 0).then(|| holds(server, facts, options, tokens) / 1_048_576 + WORK_MB)
 }
 
 /// The options in arguments: `--name value`, or only `--name` for a switch.

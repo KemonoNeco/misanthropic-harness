@@ -1006,8 +1006,11 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
 **Limits of what is built**
 - Q37: the Discord bot does not ask for the size if `--picked` lets another model take the place of the first, since that could hold less.
 - Q7, Q12: a setting whose start takes so long that no time is left to check it with what won before is left out, and the reason is shown.
-- Q11: what a server took is one sum for the cards and all other memory. If most of it is beside the card, a tune can wait up to 10 minutes for memory on the card that
-  it does not need.
+- Q11: what a server took is one sum for the cards and all other memory. If the server itself puts most of it beside the card, a tune can wait up to 10 minutes for memory
+  on the card that it does not need. Then the search ends, and it can wait as long once more before it checks what won. Layers that your settings keep off the card
+  are not waited for, but experts that they keep off it are, since their size is not known.
+- Q11: a server that something else ended with a kill counts as out of memory, which is only the most likely reason. Windows ends no program for that, so there only
+  what the server printed counts.
 - Q20: which engine Strata starts is asked with `strata doctor`, which was only read in its source.
 - Q22: if the power goes off while `server.json` is written and you then edit it, all that is in it counts as set by you, and `undo` refuses.
 - Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,

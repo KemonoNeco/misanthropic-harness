@@ -11,7 +11,7 @@ pub struct Strata;
 
 const REVIEW: &str = "2027-06-30";
 
-fn none(_: &Facts) -> Vec<String> {
+fn none(_: &Facts, _: &Options) -> Vec<String> {
     vec![]
 }
 
@@ -24,7 +24,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Context size"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("The setup of Strata chose it for this computer."),
+        choose: |_, _| Choice::leave("The setup of Strata chose it for this computer."),
         tries: none,
     },
     Optimization {
@@ -35,7 +35,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Conversations on disk"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::set(0, "By itself, Strata can write conversations to disk, with any keys in them."),
+        choose: |_, _| Choice::set(0, "By itself, Strata can write conversations to disk, with any keys in them."),
         tries: none,
     },
     Optimization {
@@ -46,8 +46,8 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Reading in larger parts"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::Measure,
-        tries: |f| {
+        choose: |_, _| Choice::Measure,
+        tries: |f, _| {
             let large = f.computer.cards.iter().flatten().any(|c| c.memory_mb >= 24_000);
             if large { vec!["auto:16384".into(), "auto:32768".into()] } else { vec![] }
         },
@@ -60,8 +60,8 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Guessing ahead"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::Measure,
-        tries: |_| vec!["3".into(), "4".into()],
+        choose: |_, _| Choice::Measure,
+        tries: |_, _| vec!["3".into(), "4".into()],
     },
 ];
 
@@ -125,7 +125,18 @@ fn set_there(config: &Value) -> Vec<Said> {
 }
 
 /// The options that say where the model is. They are no settings.
-const PATHS: [&str; 3] = ["--native", "--model", "--pack"];
+const PATHS: [&str; 4] = ["--native", "--model", "--pack", "--ple-gguf"];
+
+/// The file that one of these options names. As Strata does, this takes what was set there before what its setup chose.
+fn file(config: &Value, model: &Path, options: &[&str]) -> Option<PathBuf> {
+    let mut all = set_there(config).into_iter().flat_map(|(_, groups)| groups).chain(groups(&config["args"]));
+    let named = all.find(|g| g.len() > 1 && options.contains(&g[0].as_str()))?;
+    Some(folder(config, model).join(&named[1]))
+}
+
+fn joined(groups: Vec<Vec<String>>) -> String {
+    groups.iter().map(|g| g[1..].join(" ")).collect::<Vec<_>>().join(", ")
+}
 
 fn given(config: &Value) -> Given {
     let mut all = set_there(config);
@@ -134,8 +145,7 @@ fn given(config: &Value) -> Given {
     let more: Vec<_> = by_option(&config["args"]).into_iter().filter(|(option, _)| measured(option) && !all.iter().any(|(o, _)| o == option)).collect();
     all.extend(more);
     let all = all.into_iter().filter(|(option, _)| !PATHS.contains(&option.as_str()));
-    let value = |groups: Vec<Vec<String>>| groups.iter().map(|g| g[1..].join(" ")).collect::<Vec<_>>().join(", ");
-    let options = all.map(|(option, groups)| (option[2..].to_string(), Some(groups).filter(|g| !g.is_empty()).map(value)));
+    let options = all.map(|(option, groups)| (option[2..].to_string(), Some(groups).filter(|g| !g.is_empty()).map(joined)));
     Given { file: "run config", options: options.collect() }
 }
 
@@ -201,11 +211,17 @@ fn libraries(engine: &Path, config: &Value) -> Vec<PathBuf> {
     std::iter::once(own.clone()).chain(beside).chain(names(config)).filter(|d| d.is_absolute() && d.is_dir()).collect()
 }
 
+/// The option for the size of a conversation, as the engines for different models call it (`models.py`, `context_flags`). Each of these
+/// names will do in `server.json`, see [`Strata::arguments`].
+const CONTEXT: [&str; 4] = ["max-context", "max-ctx", "ctx", "context"];
+
 /// All names that look like options. The engine lists them in free text.
 fn options_in(help: &str) -> Vec<Vec<String>> {
     let words = help.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter_map(|w| w.strip_prefix("--"));
     let all: std::collections::BTreeSet<_> = words.map(|w| w.trim_end_matches('-')).filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase())).collect();
-    all.into_iter().map(|w| vec![w.to_string()]).collect()
+    let (context, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| CONTEXT.contains(w));
+    let context = context.first().map(|_| CONTEXT.map(String::from).to_vec());
+    rest.into_iter().map(|w| vec![w.to_string()]).chain(context).collect()
 }
 
 impl Server for Strata {
@@ -223,20 +239,48 @@ impl Server for Strata {
             let engine = engine(self, program, model, &own).await?;
             let options = options_in(&printed(self, &engine, &["--help"], &libraries(&engine, &own)).await?);
             let given = given(&own);
+            let written = by_option(&own["args"]).into_iter().map(|(option, groups)| (option[2..].to_string(), joined(groups))).collect();
             // Strata only starts the engine, and the run config says how. A result depends on both, and nothing else names them.
             let engine = tokio::task::spawn_blocking(move || crate::home::program(&engine)).await.map_err(|e| e.to_string())??;
             let build = format!("{build}, engine {}, run config {}", &engine.sha256[..12], &stands_for(own)[..12]);
-            Ok(Program { build, options, given })
+            Ok(Program { build, options, given, written })
         })
     }
 
     fn weights(&self, model: &Path) -> Result<PathBuf, String> {
         let config = config(model)?;
         // `--pack` is a folder with what Strata made from it.
-        let mut all = set_there(&config).into_iter().flat_map(|(_, groups)| groups).chain(groups(&config["args"]));
-        let named = all.find(|g| g.len() > 1 && ["--native", "--model"].contains(&g[0].as_str()));
-        let file = named.ok_or("The run config does not name the file of the model.")?.remove(1);
-        Ok(folder(&config, model).join(file))
+        file(&config, model, &["--native", "--model"]).ok_or("The run config does not name the file of the model.".into())
+    }
+
+    fn files(&self, model: &Path) -> Result<Vec<PathBuf>, String> {
+        let mut all = gguf::parts(&self.weights(model)?);
+        // The table can also lie in a file that is no part of the model.
+        let table = file(&config(model)?, model, &["--ple-gguf"]).filter(|f| !all.contains(f));
+        all.extend(table);
+        Ok(all)
+    }
+
+    fn held(&self, facts: &Facts, options: &Options) -> u64 {
+        let said = |option: &str| facts.program.value(option, options);
+        // It reads the table from the disk, or through a cache that the system takes back, unless it is told to keep it in memory.
+        let table = if matches!(said("ple-io"), Some("ram" | "anon")) { 0 } else { facts.model.table_bytes };
+        let all = facts.model.bytes - table;
+        // On a computer with little memory, the setup lets it read experts from the disk too. So many gigabytes of them stay in memory.
+        if let Some(gb) = said("resident-budget-gib").or_else(|| said("ram-experts-gb")).and_then(|v| v.parse::<f64>().ok()) {
+            return all.min((gb * 1_073_741_824.0) as u64);
+        }
+        // Or as many as there is room for, which can be none.
+        if ["mmap-experts", "ssd-experts", "resident-experts"].iter().any(|option| said(option).is_some()) { 0 } else { all }
+    }
+
+    fn share(&self, facts: &Facts, options: &Options) -> f64 {
+        // How exactly it is kept. The last stands for those with about four bits (`setup.py`, `UD_FIT_KV_BYTES`).
+        match facts.program.value("kv", options) {
+            None | Some("fp16" | "bf16") => 1.0,
+            Some("int8" | "fp8" | "k8v8" | "q8_0" | "auto") => 0.5,
+            Some(_) => 0.27,
+        }
     }
 
     fn context(&self) -> &'static str {
@@ -256,8 +300,14 @@ impl Server for Strata {
         config["cwd"] = json!(folder(&config, start.model));
         // For the same option, Strata takes these instead of those in `args`. What the run config was made to set stays among them, since
         // Strata treats that in another way than what its setup chose. Our settings replace it, as it takes the first of two at times.
-        let there = set_there(&config).into_iter().filter(|(option, _)| !start.options.contains_key(&option[2..])).flat_map(|(_, groups)| groups.concat());
-        let ours = start.options.iter().flat_map(|(name, value)| [Some(format!("--{name}")), Some(value.clone()).filter(|v| !v.is_empty())]).flatten();
+        let there = set_there(&config);
+        // The engine only knows the name for the size of a conversation that stands there.
+        let context = |name: &str| CONTEXT.contains(&name);
+        let called = there.iter().chain(&by_option(&config["args"])).map(|(option, _)| option[2..].to_string()).find(|name| context(name));
+        let named = |name: &String| called.as_ref().filter(|_| context(name)).unwrap_or(name).clone();
+        let ours: Options = start.options.iter().map(|(name, value)| (named(name), value.clone())).collect();
+        let there = there.into_iter().filter(|(option, _)| !ours.contains_key(&option[2..])).flat_map(|(_, groups)| groups.concat());
+        let ours = ours.iter().flat_map(|(name, value)| [Some(format!("--{name}")), Some(value.clone()).filter(|v| !v.is_empty())]).flatten();
         config["user_args"] = there.chain(ours).collect();
         // With this copy, Strata would look for changes in `args` again, which would win over our settings.
         config.as_object_mut().map(|all| all.remove("args_written"));
@@ -298,7 +348,11 @@ impl Server for Strata {
 
     fn no_memory(&self, printed: &str) -> bool {
         let lower = printed.to_lowercase();
-        let signs = ["out of memory", "expert cache: no room", "no vram is left", "too little free vram", "weight arena failed", "weight arena does not fit", "do not fit in this pc's memory", "bad_alloc"];
+        // The system ends its engine if memory runs out, and Strata itself goes on. This is what it says then (`engines.py`).
+        let signs = [
+            "killed by signal 9", "out of memory", "expert cache: no room", "no vram is left", "too little free vram", "weight arena failed",
+            "weight arena does not fit", "do not fit in this pc's memory", "bad_alloc",
+        ];
         lower.lines().any(|l| signs.iter().any(|s| l.contains(s)) && !l.contains("trying"))
     }
 }
@@ -328,6 +382,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&model).unwrap(), text);
         std::fs::write(&model, "{}").unwrap();
         assert!(Strata.weights(&model).is_err());
+    }
+
+    /// Q3 and Q20: a result depends on each file, also on a table that lies apart. That is no setting.
+    #[test]
+    fn all_files_of_a_model_are_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("strata-m.json");
+        let files = |args: Value| {
+            std::fs::write(&model, json!({"args": args, "args_written": []}).to_string()).unwrap();
+            assert!(given(&config(&model).unwrap()).options.is_empty());
+            Strata.files(&model).unwrap()
+        };
+        let at = |name: &str| dir.path().join(name);
+        let parts = [at("m-00001-of-00002.gguf"), at("m-00002-of-00002.gguf")];
+        assert_eq!(files(json!(["--native", "m-00001-of-00002.gguf"])), parts);
+        assert_eq!(files(json!(["--native", "m-00001-of-00002.gguf", "--ple-gguf", "m-00002-of-00002.gguf"])), parts);
+        assert_eq!(files(json!(["--native", "trunk.gguf", "--ple-gguf", "m-00002-of-00002.gguf"])), [at("trunk.gguf"), at("m-00002-of-00002.gguf")]);
     }
 
     /// Q15: what somebody or a calibration set in the run config is told, so that a plan can leave it alone. It was refused once.
@@ -477,6 +548,8 @@ mod tests {
         // After an update of Strata, the same run config starts another engine.
         w.write("components/strata-engine/2/libfast.so", "new");
         w.finds(json!({"name": "engine", "status": "ok", "path": engine("2")}));
+        // What only the setup chose is told apart from what somebody made different.
+        assert!(first.in_file("native").is_none() && first.value("native", &Options::new()) == Some("m"), "{first:?}");
         let second = w.ask().await.unwrap().build;
         assert!(second != first.build && second.split(", run").last() == first.build.split(", run").last(), "{second}");
     }
@@ -504,6 +577,37 @@ mod tests {
         w.write("bin/strata", "#!/bin/sh\necho strata 1.2\n");
         w.runs("component:strata-engine", r#""--spec", "4"]"#);
         assert!(w.ask().await.unwrap_err().contains("did not say which engine"));
+    }
+
+    /// Q11 and Q20: the setup writes the size of a conversation as the engine for the model calls it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_context_that_the_setup_wrote_counts_by_each_of_its_names() {
+        let w = Installed(tempfile::tempdir().unwrap());
+        w.finds(json!({"name": "engine", "status": "ok", "path": "engine/strata"}));
+        for name in ["max-context", "context", "ctx"] {
+            w.write("engine/strata", &format!("#!/bin/sh\necho usage: --native P --spec N --{name} N --context-file F\n"));
+            let args = format!(r#""--{name}", "131072"]"#);
+            w.runs("engine/strata", &format!(r#"{args}, "args_written": ["--native", "m", {args}"#));
+            let program = w.ask().await.unwrap();
+            assert!(program.given.options.is_empty() && !program.same("max-context", "context-file"), "{program:?}");
+            let facts = Facts { program, ..Facts::default() };
+            assert_eq!(tokens(&Strata, &facts, &Options::new()), Some(131_072), "{name}");
+            // Yours wins by any of them, and the engine gets it by the one that it knows.
+            let options = Options::from([("max-context".into(), "4096".into())]);
+            assert_eq!(tokens(&Strata, &facts, &options), Some(4096));
+            let model = w.model();
+            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: w.0.path() }).unwrap();
+            let copy: Value = serde_json::from_str(&std::fs::read_to_string(&all[2]).unwrap()).unwrap();
+            assert_eq!(copy["user_args"], json!([format!("--{name}"), "4096"]));
+        }
+    }
+
+    /// Q11: Strata goes on when the system ended its engine, and says so in these words.
+    #[test]
+    fn an_engine_that_the_system_ended_most_likely_ran_out_of_memory() {
+        assert!(Strata.no_memory("the engine stopped unexpectedly (killed by signal 9 (SIGKILL, Killed)): loading"));
+        assert!(!Strata.no_memory("the engine stopped unexpectedly (killed by signal 11 (SIGSEGV, Segmentation fault))"));
     }
 
     /// No variable changes the settings, but Strata has to find what is installed.

@@ -17,6 +17,23 @@ in that copy but no longer in `args` was taken out by hand (`terminal/strata_con
 A start gets a copy of the run config. What was set there stands in the `user_args` of the copy, before what `server.json` sets, and `args_written` is left out.
 With it, Strata would look for changes in `args` once more, and these would win over `server.json`.
 
+What only the setup wrote into `args` is not taken for a wish of yours, so a plan or a tune may change it. But it is what the engine gets. So it counts for the
+memory that a start needs, and for the context that a result names.
+
+## Memory
+
+Some models bring a table with one row for each token, in the second part of their file or in one of its own that `--ple-gguf` names (`docs/MODELS.md`). The engine leaves it
+on the disk and reads the rows that it needs, unless `--ple-io` is `ram` or `anon`. So it does not count for the memory. A result still depends on it, so its hash is
+part of the result.
+
+On a computer with little memory, the setup also lets the engine read experts from the disk (`terminal/setup.py`). With `--resident-budget-gib` or `--ram-experts-gb`, only as
+many gigabytes as that count. With `--mmap-experts`, `--ssd-experts` or `--resident-experts`, how much is held is not known, so none of the model counts. The number is
+too low then, but nothing is refused that would run. Strata can also choose such a mode by itself at a start, which the harness does not see.
+
+`--kv` says how exactly a conversation is kept. `int8` and what is like it takes half of the memory, and the smaller kinds about a quarter.
+
+If the system ends the engine because memory ran out, Strata itself goes on. It says "killed by signal 9" then (`terminal/serve/server_parts/engines.py`).
+
 ## The engine
 
 In normal use, `exe` in the run config is no path but `component:strata-engine`, or the name of another component for a model with an engine of its own
@@ -40,7 +57,8 @@ Requests carry the first key of `api_key` (`terminal/serve/server_parts/http_api
 
 ## Context size
 
-The setup of Strata works out the context for the card and writes it into the run config, as `--max-context`. A plan leaves that alone.
+The setup of Strata works out the context for the card and writes it into the run config, as `--max-context`. A plan leaves that alone. The engines for some models call
+it `--max-ctx`, `--ctx` or `--context` (`models.py`, `context_flags`). In `server.json` each of these names will do, and the engine gets the one that stands in the run config.
 
 ## Conversations on disk
 

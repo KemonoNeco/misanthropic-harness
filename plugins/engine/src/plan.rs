@@ -68,8 +68,7 @@ fn ruled_out(o: &Optimization, facts: &Facts, yours: &Options) -> Option<String>
         return Some("Nothing in the repository shows yet that it helps.".into());
     }
     // Whichever of its names was used. But one that turns an option on stands with the one that turns it off.
-    let off = |name: &str| name.starts_with("no-");
-    let blocks = |b: &str, name: &str| off(name) == off(b) && !facts.program.same(b, o.option);
+    let blocks = |b: &str, name: &str| facts.program.means(b, name) && !facts.program.same(b, o.option);
     o.blocked_by.iter().find_map(|b| {
         if let Some((name, value)) = facts.program.set(b, yours) {
             return blocks(b, name).then(|| format!("Your setting {} keeps it from being used.", shown(name, value)));
@@ -87,7 +86,7 @@ fn said_there(facts: &Facts, name: &str, value: Option<&str>) -> String {
 
 /// Why a plan and a tune leave this setting alone.
 fn stays(server: &dyn Server, facts: &Facts, name: &str, value: Option<&str>) -> String {
-    let harm = value.and_then(|v| harmful(server, name, v)).map(|why| format!(" But it does harm: {why}")).unwrap_or_default();
+    let harm = value.and_then(|v| harmful(server, facts, name, v)).map(|why| format!(" But it does harm: {why}")).unwrap_or_default();
     format!("{}, so it stays{}.{harm}", said_there(facts, name, value), if value.is_some() { "" } else { " out" })
 }
 
@@ -100,8 +99,8 @@ fn also_there(facts: &Facts, option: &str, yours: &str) -> String {
     }
 }
 
-fn harmful(server: &dyn Server, option: &str, value: &str) -> Option<&'static str> {
-    server.harms().iter().find(|h| h.is(option, value)).map(|h| h.why)
+fn harmful(server: &dyn Server, facts: &Facts, option: &str, value: &str) -> Option<&'static str> {
+    server.harms().iter().find(|h| h.is(&facts.program, option, value)).map(|h| h.why)
 }
 
 /// An option as people read it, without its value if that is a key.
@@ -113,31 +112,35 @@ pub fn shown(option: &str, value: &str) -> String {
     }
 }
 
-/// Why something that was tuned does not count any more. `None` if it still does: tuning would still try it, or it came along with a
-/// setting that is still there and that tuning would still try.
-fn outdated(server: &dyn Server, facts: &Facts, now: &Now, option: &str, value: &str) -> Option<String> {
+/// Why something that was tuned still counts: tuning would still try it, or it came along with a setting that is still there and that
+/// tuning would still try. The error says why it does not count any more. `set` is all that the server gets.
+fn tuned(server: &dyn Server, facts: &Facts, now: &Now, set: &Options, option: &str, value: &str) -> Result<String, String> {
     let p = &facts.program;
     let all = server.optimizations();
-    let tried = |o: &Optimization, value: &str| (o.tries)(facts).iter().any(|t| t == value);
+    let tried = |o: &Optimization, value: &str| (o.tries)(facts, set).iter().any(|t| t == value);
     if all.iter().any(|o| o.option == option && tried(o, value)) {
-        return None;
+        return Ok("Tuning found it faster on this computer, and you applied it.".into());
     }
     let Some(with) = all.iter().find(|o| server.along(o.option, facts).get(option).is_some_and(|v| v == value)) else {
-        return Some(format!("Tuning once found {} faster, but would not try it with this model and computer. ", shown(option, value)));
+        return Err(format!("Tuning once found {} faster, but would not try it with this model and computer. ", shown(option, value)));
     };
     // The other setting needs it with any value, whoever chose that. But a value that tuning found counts only as long as it would try it.
     let elsewhere = p.set(with.option, &now.yours).is_some() || p.in_file(with.option).is_some_and(|(_, v)| v.is_some());
     let counts = match p.set(with.option, &now.tuned) {
-        _ if elsewhere => !(with.tries)(facts).is_empty(),
+        _ if elsewhere => !(with.tries)(facts, set).is_empty(),
         Some((_, value)) => tried(with, value),
-        None => return Some(format!("It was only set along with {}, which is not set any more. ", with.option)),
+        None => return Err(format!("It was only set along with {}, which is not set any more. ", with.option)),
     };
-    (!counts).then(|| format!("It was only set along with {}, which tuning would not try with this model and computer. ", with.option))
+    if counts {
+        Ok(format!("It was set along with {}, so that nothing else changes with that.", with.option))
+    } else {
+        Err(format!("It was only set along with {}, which tuning would not try with this model and computer. ", with.option))
+    }
 }
 
 /// What a plan says about a setting that only a measurement can judge.
-fn to_measure(facts: &Facts, o: &Optimization) -> String {
-    let how = match (o.answers, (o.tries)(facts).is_empty()) {
+fn to_measure(facts: &Facts, set: &Options, o: &Optimization) -> String {
+    let how = match (o.answers, (o.tries)(facts, set).is_empty()) {
         (_, true) => "and no value is known that could be better on this one.".into(),
         (Answers::CanChange, _) => format!("and it can change answers. Tuning tries it with --also {}.", o.option),
         _ => "so tuning tries it.".into(),
@@ -151,10 +154,11 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
     for o in server.optimizations() {
         let mut line = |value: Option<&str>, state, why: String| plan.lines.push(Line { option: o.option.into(), value: value.map(String::from), state, why });
         let out = ruled_out(o, facts, yours);
-        let choice = (o.choose)(facts);
+        let choice = (o.choose)(facts, &plan.options);
         if let Some((name, value)) = facts.program.set(o.option, yours) {
             let why = match (&out, &choice) {
-                (None, Choice::Use { value: other, why }) if other != value || name != o.option => {
+                // The same value under another name is what the plan would choose.
+                (None, Choice::Use { value: other, why }) if other != value || !facts.program.means(name, o.option) => {
                     format!("You set {}, which keeps {} from being used. {why}", shown(name, value), shown(o.option, other))
                 }
                 _ => format!("You set {}.", shown(name, value)),
@@ -171,21 +175,20 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
             continue;
         }
         let found = facts.program.set(o.option, &now.tuned).map(|(_, value)| value);
-        let past = found.and_then(|v| outdated(server, facts, now, o.option, v));
-        let tuned = found.filter(|_| past.is_none());
-        let past = past.unwrap_or_default();
+        let tuned = found.map(|value| (value, tuned(server, facts, now, &plan.options, o.option, value)));
+        let past = tuned.as_ref().and_then(|(_, why)| why.clone().err()).unwrap_or_default();
         let choice = match (choice, tuned) {
-            (_, Some(value)) => Choice::set(value, "Tuning found it faster on this computer, and you applied it."),
-            (Choice::Use { value, .. }, None) if o.answers == Answers::CanChange => {
+            (_, Some((value, Ok(why)))) => Choice::set(value, why),
+            (Choice::Use { value, .. }, _) if o.answers == Answers::CanChange => {
                 Choice::leave(format!("{} could help, but it can change answers. Set it yourself if you agree with that.", shown(o.option, &value)))
             }
-            (choice, None) => choice,
+            (choice, _) => choice,
         };
         match (out, choice) {
             (Some(why), _) | (None, Choice::Leave { why }) => line(None, State::Declined, past + &why),
-            (None, Choice::Measure) => line(None, State::Declined, past + &to_measure(facts, o)),
-            (None, Choice::Use { value, .. }) if harmful(server, o.option, &value).is_some() => {
-                line(None, State::Declined, harmful(server, o.option, &value).unwrap_or_default().into());
+            (None, Choice::Measure) => line(None, State::Declined, past + &to_measure(facts, &plan.options, o)),
+            (None, Choice::Use { value, .. }) if harmful(server, facts, o.option, &value).is_some() => {
+                line(None, State::Declined, harmful(server, facts, o.option, &value).unwrap_or_default().into());
             }
             (None, Choice::Use { value, why }) => {
                 line(Some(&value), State::Chosen, past + &why);
@@ -195,7 +198,7 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
     }
     for (name, value) in yours {
         let known = server.optimizations().iter().any(|o| facts.program.same(o.option, name));
-        let harm = harmful(server, name, value);
+        let harm = harmful(server, facts, name, value);
         if known && harm.is_none() {
             continue;
         }
@@ -221,6 +224,8 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
 /// What tuning may try from these settings. `also` names the settings that can change answers and that you agreed to try.
 pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> Tries {
     let yours = &now.yours;
+    // The server is tuned with what the plan chose, too.
+    let set = &plan(server, facts, now).options;
     let mut tries = Tries::default();
     for o in server.optimizations() {
         let mut not = |value: Option<&str>, state, why: String| tries.not.push(Line { option: o.option.into(), value: value.map(String::from), state, why });
@@ -228,11 +233,11 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
             not(None, State::Declined, why);
             continue;
         }
-        let values = if o.aim == Aim::Nothing { vec![] } else { (o.tries)(facts) };
+        let values = if o.aim == Aim::Nothing { vec![] } else { (o.tries)(facts, set) };
         if values.is_empty() {
-            let why = match (o.choose)(facts) {
+            let why = match (o.choose)(facts, set) {
                 Choice::Use { why, .. } | Choice::Leave { why } => why,
-                Choice::Measure => to_measure(facts, o),
+                Choice::Measure => to_measure(facts, set, o),
             };
             not(None, State::Declined, format!("There is nothing to try. {why}"));
             continue;
@@ -259,9 +264,9 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
         };
         let with: Options = server.along(o.option, facts).into_iter().filter(|(name, _)| unset(name)).collect();
         for value in values {
-            if let Some(why) = harmful(server, o.option, &value) {
+            if let Some(why) = harmful(server, facts, o.option, &value) {
                 not(Some(&value), State::Declined, format!("It is known to do harm: {why}"));
-            } else if facts.program.set(o.option, &now.tuned).is_none_or(|(_, v)| v != value) {
+            } else if facts.program.value(o.option, &now.tuned) != Some(&value) {
                 tries.all.push(Try { option: o.option.into(), value, aim: o.aim, with: with.clone() });
             }
         }

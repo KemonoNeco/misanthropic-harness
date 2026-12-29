@@ -23,6 +23,10 @@ pub struct Computer {
     /// How many threads they can work on at once, with those that do two. Results from before it was noted don't have it.
     #[serde(default)]
     pub threads: Option<u64>,
+    /// How many of the cores are fast, where the system tells two kinds apart. Servers leave out the slow ones there, since the fast ones
+    /// would wait for them.
+    #[serde(default)]
+    pub fast_cores: Option<u64>,
     /// Such as `linux x86_64 6.18.44`.
     pub system: String,
 }
@@ -91,6 +95,8 @@ impl Computer {
             memory_mb: read("/proc/meminfo").and_then(|t| memory_in(&t, "MemTotal:")),
             cores: cores_in(&all).or(threads),
             threads: threads_in(&all).or(threads),
+            // It is only there if there are two kinds.
+            fast_cores: read("/sys/devices/cpu_core/cpus").and_then(|t| fast_in(&t)),
             system: format!("{kind} {}", known(version.trim())),
         }
     }
@@ -137,7 +143,7 @@ fn windows_in(text: &str, cards: Option<Vec<Card>>, kind: &str) -> Computer {
     let mut number = || all.next().and_then(|n| n.trim().parse::<u64>().ok()).filter(|n| *n > 0);
     let (memory, cores, threads) = (number(), number(), number());
     let version = all.next().map(str::trim).filter(|v| !v.is_empty()).unwrap_or("of a version that is not known");
-    Computer { cards, memory_mb: memory.map(|kb| kb / 1024), cores, threads, system: format!("{kind} {version}") }
+    Computer { cards, memory_mb: memory.map(|kb| kb / 1024), cores, threads, fast_cores: None, system: format!("{kind} {version}") }
 }
 
 /// The free memory of each card, and the work of the busiest, from lines such as `30123, 4`.
@@ -196,6 +202,23 @@ fn threads_in(text: &str) -> Option<u64> {
     Some(all.count() as u64).filter(|n| *n > 0)
 }
 
+/// How many fast cores there are, from the numbers of their threads, such as `0-15` or `0,2-5`. Two that follow each other count as one
+/// core, as they do for the servers.
+fn fast_in(text: &str) -> Option<u64> {
+    let mut all = std::collections::BTreeSet::new();
+    for part in text.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        all.extend(first.parse::<u64>().ok()?..=last.parse().ok()?);
+    }
+    let (mut count, mut next) = (0, 0);
+    for thread in all {
+        if thread >= next {
+            (count, next) = (count + 1, thread + 2);
+        }
+    }
+    Some(count)
+}
+
 /// How long all processors worked, and how long that is with the time in which they did nothing.
 fn times_in(text: &str) -> Option<(u64, u64)> {
     let all: Vec<u64> = text.lines().next()?.strip_prefix("cpu ")?.split_whitespace().map_while(|n| n.parse().ok()).collect();
@@ -219,6 +242,7 @@ mod tests {
         let two = "processor : 0\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor : 1\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor : 2\nphysical id\t: 0\ncore id\t\t: 1\n";
         assert_eq!((cores_in(two), cores_in("processor : 0\n")), (Some(2), None));
         assert_eq!((threads_in(two), threads_in("model name : x\n")), (Some(3), None));
+        assert_eq!((fast_in("0-15\n"), fast_in("0,2-5,8"), fast_in(""), fast_in("0-x")), (Some(8), Some(4), None, None));
         assert_eq!(times_in("cpu  10 0 10 70 10 0 0 0 0 0\ncpu0 1 1 1 1\n"), Some((20, 100)));
     }
 
@@ -243,7 +267,7 @@ mod tests {
     #[test]
     fn an_older_result_without_the_threads_can_be_read() {
         let old: Computer = serde_json::from_str(r#"{"cards": [], "memory_mb": 1, "cores": 2, "system": "x"}"#).unwrap();
-        assert_eq!((old.cores, old.threads), (Some(2), None));
+        assert_eq!((old.cores, old.threads, old.fast_cores), (Some(2), None, None));
     }
 
     #[test]

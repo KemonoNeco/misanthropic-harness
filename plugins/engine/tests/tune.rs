@@ -195,8 +195,13 @@ fn tries(all: &[(&str, &str, Aim)]) -> Tries {
 const FIVE: [(&str, &str, Aim); 5] =
     [("a", "1", Aim::Write), ("b", "1", Aim::Read), ("c", "1", Aim::Write), ("d", "1", Aim::Turn), ("e", "1", Aim::Read)];
 
+/// So much memory, all of which can be on the cards.
+fn need(mb: u64) -> Need {
+    Need { mb, on_cards: 1.0 }
+}
+
 fn run(pc: &mut Pc, effort: Effort, now: &Options, t: &Tries) -> Report {
-    futures::executor::block_on(tune(pc, effort, now, t, Some(20_000)))
+    futures::executor::block_on(tune(pc, effort, now, t, Some(need(20_000))))
 }
 
 /// Q6.
@@ -428,17 +433,17 @@ fn it_waits_for_memory_and_a_quiet_computer_and_ends_at_the_first_crash_for_lack
 /// Q11, when another program takes memory while it tunes.
 #[test]
 fn it_waits_when_memory_is_taken_between_two_starts() {
-    let went = |need, took, all: &[(u64, u64, Option<u64>)]| {
+    let went = |needed: Option<u64>, took, all: &[(u64, u64, Option<u64>)]| {
         let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
         pc.takes_mb = vec![took];
         pc.free_from = all.iter().map(|(at, free, card)| (Duration::from_secs(1000 + at), *free, *card)).collect();
-        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), need));
+        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), needed.map(need)));
         (r, pc)
     };
     // There is always enough beside the card.
     let card = |short| [(0, 90_000, Some(23_000)), (50, 67_000 + short, Some(short)), (400, 90_000, Some(23_000))];
     let all = [(0, 30_000, None), (50, 12_000, None), (400, 30_000, None)];
-    for (need, took, memory, why) in [
+    for (needed, took, memory, why) in [
         // What it took, 1 GB that it leaves free, and a little that comes and goes.
         (Some(20_000), 20_000, card(100), "21536 MB of memory on the graphics card are needed and only 100 MB are free"),
         (Some(9_000), 20_000, card(21_000), "21536 MB of memory on the graphics card are needed and only 21000 MB are free"),
@@ -454,7 +459,7 @@ fn it_waits_when_memory_is_taken_between_two_starts() {
         (Some(20_000), 0, all, "20000 MB of memory are needed and only 12000 MB are free"),
         (None, 0, all, "29488 MB of memory are needed and only 12000 MB are free"),
     ] {
-        let (r, pc) = went(need, took, &memory);
+        let (r, pc) = went(needed, took, &memory);
         assert!(pc.told.contains(&format!("Waiting: {why}.")), "{why}: {:?}", pc.told);
         assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 340), "{r}");
         assert!(pc.log.len() > 5 && pc.log.iter().all(|(_, at)| !(1050..1400).contains(&at.as_secs())));
@@ -464,7 +469,7 @@ fn it_waits_when_memory_is_taken_between_two_starts() {
     assert!(matches!(r.outcome, Outcome::Failed(_)) && r.not_tried[0].contains("on the graphics card are needed"), "{r}");
     assert!(pc.log.len() == 2 && r.waited == 600);
     // A little less, or still enough for all of it, or a card that was too small from the start, is no reason to wait.
-    for (need, took, memory) in [
+    for (needed, took, memory) in [
         (None, 20_000, [(0, 90_000, Some(23_000)), (50, 89_600, Some(22_600))]),
         (Some(20_000), 20_000, [(0, 90_000, Some(23_000)), (50, 88_600, Some(21_600))]),
         (Some(5_500), 6_000, [(0, 90_000, Some(23_000)), (50, 85_000, Some(18_000))]),
@@ -474,20 +479,66 @@ fn it_waits_when_memory_is_taken_between_two_starts() {
         // Beside the cards, other programs take and give back more than a little all the time.
         (Some(20_000), 0, [(0, 90_000, None), (50, 85_000, None)]),
     ] {
-        let (r, _) = went(need, took, &memory);
+        let (r, _) = went(needed, took, &memory);
         assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 0), "{r}");
     }
+}
+
+/// Q11: memory that does not come back is waited for once. The settings after that would only wait for the same.
+#[test]
+fn a_tune_waits_for_memory_in_vain_only_once() {
+    let taken = |from: u64, back: u64| {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        let at = |at: u64, card: u64| (Duration::from_secs(1000 + at), 67_000 + card, Some(card));
+        pc.free_from = vec![at(0, 23_000), at(from, 3_000), at(back, 23_000)];
+        let r = run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE));
+        (r, pc)
+    };
+    let why = "a 1: It waited for memory in vain, since 21536 MB of memory on the graphics card are needed and only 3000 MB are free.";
+    let (r, pc) = taken(10, 100_000);
+    assert!(matches!(r.outcome, Outcome::Failed(_)) && r.not_tried[0] == why, "{r}");
+    assert_eq!((r.waited, pc.log.len(), r.not_tried.len()), (600, 1, 5), "{r}");
+    assert!(r.not_tried[1..].iter().all(|n| n.ends_with("The search had ended.")), "{r}");
+    // What won before counts. It is checked once more, for which it waits again.
+    let (r, _) = taken(110, 1000);
+    assert_eq!((&r.outcome, &r.changes, r.not_tried.len()), (&Outcome::Faster, &options(&[("a", "1")]), 4), "{r}");
+    assert!((600..1000).contains(&r.waited), "{r}");
+    let (r, _) = taken(110, 100_000);
+    assert!(matches!(&r.outcome, Outcome::Failed(why) if why.contains("What won could not be checked once more")), "{r}");
+    assert_eq!(r.waited, 1200);
+}
+
+/// Q11: a server that keeps the model off the card needs the other memory, and no more of the card than others leave it.
+#[test]
+fn memory_on_a_card_that_the_settings_do_not_use_is_neither_counted_nor_waited_for() {
+    let went = |on_cards, all: [(u64, u64, u64); 2]| {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        pc.free_from = all.map(|(at, free, card)| (Duration::from_secs(1000 + at), free, Some(card))).to_vec();
+        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), Some(Need { mb: 20_000, on_cards })));
+        (r, pc)
+    };
+    // 23000 MB of it are on the card, and only 17000 MB beside it.
+    let (r, pc) = went(0.0, [(0, 40_000, 23_000), (50, 40_000, 23_000)]);
+    let why = "20000 MB of memory that these settings can use are needed and only 17000 MB are free.";
+    assert!(matches!(&r.outcome, Outcome::Failed(said) if said.contains(why)) && pc.log.is_empty(), "{r}");
+    // A quarter of it fits on the card, and the rest beside it.
+    assert_eq!(went(0.25, [(0, 40_000, 23_000), (50, 40_000, 23_000)]).0.outcome, Outcome::Faster);
+    // Somebody takes the card, which makes no difference unless the model was there.
+    let taken = [(0, 53_000, 23_000), (50, 33_000, 3_000)];
+    let (off, on) = (went(0.0, taken).0, went(1.0, taken).0);
+    assert_eq!((off.outcome, off.waited), (Outcome::Faster, 0));
+    assert_eq!(on.waited, 600);
 }
 
 /// Q11, for a server that fits itself to the card. It takes more than was worked out before, so on a card with less room it would
 /// give a shorter conversation, or put a part of the model on the processor.
 #[test]
 fn a_server_that_fits_itself_to_the_card_always_gets_the_same_room() {
-    for (need, fits, short) in [(9_000, (9_000, 100_000), 12_000), (20_000, (20_800, 20_800), 20_100)] {
+    for (needed, fits, short) in [(9_000, (9_000, 100_000), 12_000), (20_000, (20_800, 20_800), 20_100)] {
         let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
         let from = |at: u64, card: u64| (Duration::from_secs(1000 + at), 67_000 + card, Some(card));
         (pc.fits, pc.free_from) = (Some(fits), vec![from(0, 23_000), from(20, short), from(320, 23_000)]);
-        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), Some(need)));
+        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), Some(need(needed))));
         assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 290), "{r}");
     }
 }
@@ -664,7 +715,7 @@ fn a_recheck_that_could_not_measure_does_not_blame_the_settings() {
     let yours = options(&[("a", "1")]);
     let saved = |write| Measured { samples: vec![Speeds { read: 1000.0, write, turn: 100.0 }], memory_mb: Some(20_000), ..Measured::default() };
     let check = |mut pc: Pc, write| {
-        let r = futures::executor::block_on(recheck(&mut pc, &yours, &saved(write), Some(20_000)));
+        let r = futures::executor::block_on(recheck(&mut pc, &yours, &saved(write), Some(need(20_000))));
         (r.0, r.1.is_some(), pc.log.len())
     };
     let mut full = Pc::new(1);

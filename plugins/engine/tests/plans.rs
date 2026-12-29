@@ -98,6 +98,18 @@ fn a_setting_in_the_way_counts_by_all_of_its_names() {
     assert!(!plan(&Llama, &f, &yours(&[("no-cache-prompt", "")])).options.contains_key("cache-ram"));
 }
 
+/// Q15: the same value under another name is what the plan would set, so nothing is held back.
+#[test]
+fn what_you_set_by_another_name_is_not_said_to_hold_back_the_same_value() {
+    let mut f = facts(&Llama, 0, 16, 16);
+    for (long, short) in [("ctx-size", "c"), ("cache-ram", "cram")] {
+        f.program.options.iter_mut().filter(|o| o[0] == long).for_each(|o| o.push(short.into()));
+    }
+    let why = |all: &[(&str, &str)]| -> Vec<String> { plan(&Llama, &f, &yours(all)).lines.into_iter().filter(|l| l.state == State::Yours).map(|l| l.why).collect() };
+    assert_eq!(why(&[("c", "65536"), ("cram", "2048")]), ["You set c 65536.", "You set cram 2048."]);
+    assert!(why(&[("c", "9000")])[0].starts_with("You set c 9000, which keeps ctx-size 65536 from being used."));
+}
+
 /// Q3: a key is in no text that people pass on.
 #[test]
 fn a_plan_does_not_show_a_key() {
@@ -133,12 +145,24 @@ fn what_does_harm_is_never_chosen_or_tried_and_the_reason_is_shown() {
         let also: Vec<_> = server.optimizations().iter().map(|o| o.option.to_string()).collect();
         for (name, facts) in all_facts(server) {
             let t = tries(server, &facts, &Now::default(), &also);
-            assert!(!t.all.iter().any(|t| server.harms().iter().any(|h| h.is(&t.option, &t.value))), "{name}");
+            assert!(!t.all.iter().any(|t| server.harms().iter().any(|h| h.is(&facts.program, &t.option, &t.value))), "{name}");
             assert!(server.harms().iter().all(|h| t.not.iter().any(|l| l.option == h.option && l.why.contains(h.why))), "{name}");
             let p = plan(server, &facts, &Now::default());
-            assert!(!p.options.iter().any(|(o, v)| server.harms().iter().any(|h| h.is(o, v))), "{name}");
+            assert!(!p.options.iter().any(|(o, v)| server.harms().iter().any(|h| h.is(&facts.program, o, v))), "{name}");
         }
     }
+}
+
+/// Q10: the reason is shown whichever name of the option you use, but not for one that turns the harm off.
+#[test]
+fn what_does_harm_is_known_by_all_of_its_names() {
+    let mut f = facts(&Llama, 0, 16, 16);
+    f.program.options.retain(|o| !["cache-disk", "agent", "no-cache-prompt"].contains(&o[0].as_str()));
+    let names = [&["cdisk", "cache-disk"][..], &["ag", "agent", "no-ag", "no-agent"], &["cache-prompt", "no-cache-prompt"]];
+    f.program.options.extend(names.map(|all| all.iter().map(|n| n.to_string()).collect()));
+    let harm = |name: &str| plan(&Llama, &f, &yours(&[(name, "")])).lines.iter().any(|l| l.option == name && l.why.contains("does harm"));
+    assert!(["cdisk", "cache-disk", "ag", "agent", "no-cache-prompt"].iter().all(|n| harm(n)));
+    assert!(!["no-ag", "no-agent", "cache-prompt"].iter().any(|n| harm(n)));
 }
 
 /// A server whose list has something wrong with each entry.
@@ -152,8 +176,8 @@ const NOTHING: Optimization = Optimization {
     evidence: &["x"],
     review: "",
     blocked_by: &[],
-    choose: |_| Choice::set(1, "It is good."),
-    tries: |_| vec!["1".into(), "2".into()],
+    choose: |_, _| Choice::set(1, "It is good."),
+    tries: |_, _| vec!["1".into(), "2".into()],
 };
 
 impl Server for Careless {
@@ -231,6 +255,9 @@ fn what_tuning_would_not_try_any_more_does_not_count() {
     let threads = tuned(&[("threads", "6"), ("threads-batch", "8")]);
     let p = plan(&Llama, &facts(&Llama, 2, 16, 32), &threads);
     assert_eq!((&p.options["threads"], &p.options["threads-batch"]), (&"6".to_string(), &"8".to_string()));
+    // Q14: only the first of the two was compared with something.
+    assert_eq!(why(&p, "threads"), "Tuning found it faster on this computer, and you applied it.");
+    assert_eq!(why(&p, "threads-batch"), "It was set along with threads, so that nothing else changes with that.");
     let p = plan(&Llama, &facts(&Llama, 2, 48, 32), &threads);
     assert!(!p.options.contains_key("threads") && !p.options.contains_key("threads-batch"), "{p}");
     // It only came along with the other one, so it goes with it.
@@ -325,6 +352,165 @@ fn a_setting_in_a_file_of_the_server_counts_for_the_others() {
     let large = given(first.clone(), &[("ctx-size", Some("40000"))]);
     assert_eq!(need(&large, &[]), need(&first, &[("ctx-size", "40000")]));
     assert!(need(&large, &[]) > need(&first, &[]) && need(&large, &[("ctx-size", "4096")]) == need(&first, &[]));
+    // Also if only the setup of the server chose it, unless somebody took it out or set another one there since.
+    let mut chosen = first.clone();
+    chosen.program.written = options(&[("ctx-size", "40000")]);
+    assert_eq!(need(&chosen, &[]), need(&large, &[]));
+    assert!(need(&chosen, &[("ctx-size", "4096")]) == need(&first, &[]) && need(&given(chosen.clone(), &[("ctx-size", None)]), &[]) == need(&first, &[]));
+    assert_eq!(need(&given(chosen, &[("ctx-size", Some("50000"))]), &[]), need(&first, &[("ctx-size", "50000")]));
+}
+
+/// Q15: what only the setup of a server chose is no wish of yours. Tuning may change it, but need not try what is there already.
+#[test]
+fn what_the_setup_of_a_server_chose_is_free_to_change() {
+    let mut f = facts(&Strata, 0, 24, 32);
+    f.program.written = options(&[("spec", "4"), ("conversation-spill-mib", "100")]);
+    let p = plan(&Strata, &f, &Now::default());
+    assert_eq!(p.options, options(&[("conversation-spill-mib", "0")]), "{p}");
+    let all: Vec<_> = tries(&Strata, &f, &Now::default(), &["spec".into()]).all.into_iter().map(|t| t.value).collect();
+    assert_eq!(all, ["3"]);
+}
+
+const MB: u64 = 1_048_576;
+
+/// Q11: a table that stays on the disk needs no memory. Which one does depends on the server and its settings.
+#[test]
+fn a_part_of_the_model_that_stays_on_the_disk_needs_no_memory() {
+    let need = |server: &dyn Server, f: &Facts, own: &[(&str, &str)]| servers::need_mb(server, f, &options(own)).unwrap();
+    // The sizes of a real one.
+    let mut f = facts(&Strata, 0, 12, 48);
+    (f.model.bytes, f.model.table_bytes, f.model.token_bytes) = (66_423_878_624, 28_800_138_400, Some(26_624));
+    let rest = (66_423_878_624 - 28_800_138_400) / MB;
+    let about = |mb: u64, model: u64| (model + 512..model + 700).contains(&mb);
+    assert!(about(need(&Strata, &f, &[]), rest), "{}", need(&Strata, &f, &[]));
+    assert!(about(need(&Strata, &f, &[("ple-io", "mmap")]), rest));
+    // It is held if you or the setup say so.
+    f.program.written = options(&[("ple-io", "ram")]);
+    assert!(about(need(&Strata, &f, &[]), 66_423_878_624 / MB) && about(need(&Strata, &f, &[("ple-io", "direct")]), rest));
+    // Where the setup made it read experts from the disk too, only those count that it keeps.
+    f.program.written = options(&[("resident-budget-gib", "20")]);
+    assert!(about(need(&Strata, &f, &[]), 20 * 1024) && about(need(&Strata, &f, &[("resident-budget-gib", "900")]), rest));
+    f.program.written = options(&[("mmap-experts", "")]);
+    assert!(about(need(&Strata, &f, &[]), 0));
+
+    let mut f = Facts { program: facts(&Llama, 0, 12, 48).program, ..f };
+    assert!(about(need(&Llama, &f, &[]), 66_423_878_624 / MB), "this build can't leave it there");
+    f.program.options.push(vec!["lzm".into(), "lazy-mode".into()]);
+    assert!(about(need(&Llama, &f, &[]), rest) && about(need(&Llama, &f, &[("lzm", "off")]), 66_423_878_624 / MB));
+    // By itself, it only does that with a large one.
+    f.model.table_bytes = 3 << 30;
+    assert!(about(need(&Llama, &f, &[]), 66_423_878_624 / MB) && about(need(&Llama, &f, &[("lazy-mode", "on")]), 66_423_878_624 / MB - 3072));
+}
+
+/// Q11: the setup of a server can choose how exactly a conversation is kept.
+#[test]
+fn a_conversation_that_is_kept_less_exactly_needs_less_memory() {
+    let mut f = facts(&Strata, 0, 24, 32);
+    let need = |f: &Facts, own: &[(&str, &str)]| servers::need_mb(&Strata, f, &options(own)).unwrap() - 4_693 - 512;
+    f.program.written = options(&[("max-context", "32768"), ("kv", "int8")]);
+    assert_eq!((need(&f, &[]), need(&f, &[("kv", "fp16")])), (2048, 4096));
+    assert!(need(&f, &[("kv", "q4_0")]) < 1200);
+}
+
+/// What a plan leaves for the system and all other programs, and what the server keeps of earlier prompts unless it is told otherwise.
+const SYSTEM_MB: u64 = 4_096;
+const PROMPTS_MB: u64 = 8_192;
+
+/// Q14: earlier prompts only fill the memory after the start, so no start would show that they don't fit.
+#[test]
+fn earlier_prompts_only_get_what_the_model_and_a_conversation_leave() {
+    let left = |f: &Facts, own: &[(&str, &str)]| {
+        let p = plan(&Llama, f, &yours(own));
+        let size: u64 = p.options.get("ctx-size").map_or(16_384, |v| v.parse().unwrap());
+        let held = f.model.bytes / MB + size * f.model.token_bytes.unwrap() / MB;
+        let cards: u64 = f.computer.cards.iter().flatten().map(|c| c.memory_mb - 3072).sum();
+        let keeps = p.options.get("cache-ram").map_or(PROMPTS_MB, |v| v.parse().unwrap());
+        (f.computer.memory_mb.unwrap().saturating_sub(SYSTEM_MB + held.saturating_sub(cards)), keeps, p)
+    };
+    for (name, f) in all_facts(&Llama).iter().filter(|(_, f)| f.model.bytes > 0) {
+        let (left, keeps, p) = left(f, &[]);
+        assert!(keeps <= left, "{name}: {left} MB are left\n{p}");
+        // No more than a computer of this size had before, and all of it where there is room.
+        assert!(keeps <= f.computer.memory_mb.unwrap() / 4 && (left < PROMPTS_MB || keeps >= 2048), "{name}: {left} MB are left\n{p}");
+    }
+    // This one was said to be fine once, with 34438 MB in use on a computer with 32768 MB.
+    let f = facts(&Llama, 2, 0, 32);
+    let (_, keeps, p) = left(&f, &[]);
+    let why = "but the model, a conversation and the system leave only 2426 MB of the 32768 MB of this computer.";
+    assert!(p.options["ctx-size"] == "16384" && keeps == 2048 && p.to_string().contains(why), "{p}");
+    // A longer conversation of yours leaves less.
+    let (_, keeps, p) = left(&f, &[("ctx-size", "30000")]);
+    assert!(keeps == 0 && p.to_string().contains("leave less than 1024 MB of the 32768 MB"), "{p}");
+    assert_eq!(left(&f, &[("ctx-size", "4096")]).1, 5120);
+}
+
+/// Q11, Q14 and Q15: what you keep off the card is not there, whichever way you say it.
+#[test]
+fn layers_that_you_keep_off_the_card_are_not_counted_as_on_it() {
+    let mut f = facts(&Llama, 0, 24, 16);
+    f.program.options.iter_mut().filter(|o| o[0] == "n-gpu-layers").for_each(|o| o.extend(["ngl".into(), "gpu-layers".into()]));
+    f.program.options.extend([vec!["dev".into(), "device".into()], vec!["n-cpu-ffn".into()]]);
+    let none = facts(&Llama, 0, 0, 16);
+    let without = plan(&Llama, &none, &Now::default()).options;
+    let size = |p: &misan_plugin_engine::plan::Plan| p.options["ctx-size"].clone();
+    let threads = |f: &Facts, now: &Now| tries(&Llama, f, now, &[]).all.into_iter().filter(|t| t.option.starts_with("threads")).count();
+    // By any of its names, and also if a file of the server says it, whoever chose it there.
+    let mut written = f.clone();
+    written.program.written = options(&[("n-gpu-layers", "0")]);
+    let cases = [
+        (f.clone(), &[("n-gpu-layers", "0")][..]),
+        (f.clone(), &[("ngl", "0")]),
+        (f.clone(), &[("gpu-layers", "0")]),
+        (f.clone(), &[("dev", "none")]),
+        (given(f.clone(), &[("ngl", Some("0"))]), &[]),
+        (written, &[]),
+    ];
+    for (f, own) in &cases {
+        let now = yours(own);
+        let p = plan(&Llama, f, &now);
+        let chosen: Options = p.options.iter().filter(|(n, _)| !now.yours.contains_key(*n)).map(|(n, v)| (n.clone(), v.clone())).collect();
+        assert_eq!(chosen, without, "{p}");
+        assert!(!p.to_string().contains("fits on the card") && !p.to_string().contains("The whole model is on the card"), "{p}");
+        assert_eq!(threads(f, &now), 3);
+        assert_eq!(Llama.on_cards(f, &now.yours), 0.0);
+    }
+    // All of it fits, unless you keep a part off. The end of the model counts as a layer, so with 32 the first one stays off.
+    for (own, all) in [("20", false), ("32", false), ("33", true), ("999", true), ("-1", true), ("auto", true), ("all", true)] {
+        let now = yours(&[("ngl", own)]);
+        let p = plan(&Llama, &f, &now);
+        assert_eq!((size(&p) == "131072", threads(&f, &now) == 0), (all, all), "{own}: {p}");
+        assert_eq!(Llama.on_cards(&f, &now.yours) == 1.0, all);
+    }
+    assert!((Llama.on_cards(&f, &options(&[("ngl", "11")])) - 1.0 / 3.0).abs() < 1e-9);
+    // With 11 of 33, no more than a third of the model and its conversation is there, although there is room for more.
+    let mut large = facts(&Llama, 3, 48, 32);
+    large.model.layers = Some(32);
+    large.program = f.program.clone();
+    assert!(plan(&Llama, &large, &Now::default()).options.contains_key("ctx-size"));
+    let p = plan(&Llama, &large, &yours(&[("ngl", "11")]));
+    assert!(!p.options.contains_key("ctx-size") && p.to_string().contains("don't fit into the memory"), "{p}");
+
+    // A mixture has nothing to keep on a card that you keep free, and one whose experts you keep off is not all on the card.
+    let mut mixture = facts(&Llama, 1, 12, 32);
+    mixture.program = f.program.clone();
+    mixture.program.options.extend([vec!["cmoe".into(), "cpu-moe".into()], vec!["ncmoe".into(), "n-cpu-moe".into()]]);
+    let fit = |now: &Now| tries(&Llama, &mixture, now, &["moe-cache-fit".into()]).all.iter().any(|t| t.option == "moe-cache-fit");
+    assert!(fit(&Now::default()) && fit(&yours(&[("ngl", "20")])) && !fit(&yours(&[("ngl", "0")])));
+    assert!(plan(&Llama, &mixture, &yours(&[("ngl", "0")])).to_string().contains("Your settings keep all of the model off the card."));
+    mixture.computer.cards.iter_mut().flatten().for_each(|c| c.memory_mb = 48 * 1024);
+    for (own, off) in [(&[][..], false), (&[("cmoe", "")], true), (&[("ncmoe", "5")], true), (&[("ncmoe", "0")], false), (&[("n-cpu-ffn", "2")], true)] {
+        assert_eq!(threads(&mixture, &yours(own)) > 0, off, "{own:?}");
+    }
+}
+
+/// Q14: the size of a conversation that you set decides whether all of the model still fits on the card.
+#[test]
+fn a_long_conversation_of_yours_can_push_a_part_of_the_model_off_the_card() {
+    let f = facts(&Llama, 0, 16, 32);
+    let threads = |own: &[(&str, &str)]| tries(&Llama, &f, &yours(own), &[]).all.iter().any(|t| t.option == "threads");
+    assert!(!threads(&[]) && threads(&[("ctx-size", "131072")]));
+    // Kept less exactly, it takes half of that, and twice as much fits for a plan too.
+    assert!(!threads(&[("ctx-size", "120000"), ("cache-type-k", "q4_0"), ("cache-type-v", "q4_0")]));
 }
 
 /// Q6: with fewer threads that write, as many as before still read, unless somebody said how many.
@@ -355,6 +541,16 @@ fn reading_is_tried_with_all_threads_of_the_processor_if_there_are_more_than_cor
     // Some of the cores do two at once, the others don't.
     assert_eq!(read(24, Some(32)), ["32"]);
     assert!(read(8, Some(8)).is_empty() && read(8, None).is_empty());
+}
+
+/// Q6: where some cores are slow, the server leaves them out by itself, for reading as well.
+#[test]
+fn slow_cores_do_not_count_for_the_threads_that_the_server_uses_by_itself() {
+    let mut f = facts(&Llama, 2, 16, 32);
+    (f.computer.cores, f.computer.threads, f.computer.fast_cores) = (Some(24), Some(32), Some(8));
+    let t = tries(&Llama, &f, &Now::default(), &[]).all;
+    let all: Vec<_> = t.iter().map(|t| (t.option.as_str(), t.value.as_str(), t.with.get("threads-batch").map(String::as_str))).collect();
+    assert_eq!(all, [("threads", "6", Some("8")), ("threads", "4", Some("8")), ("threads-batch", "32", None)]);
 }
 
 /// Q17: what `--fit` wants to see free is free, also with a desktop on the card.

@@ -408,6 +408,26 @@ async fn a_tune_ends_when_the_server_runs_out_of_memory() {
     assert!(w.run("apply tune").await.unwrap_err().contains("nothing faster"));
 }
 
+/// Q11: Linux ends a server without a word if memory runs out, while it loads or later.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_the_system_ended_most_likely_ran_out_of_memory() {
+    for when in ["killed_while_loading_with", "killed_with"] {
+        let w = World::new();
+        w.set(json!({"ubatch-size": 1024}));
+        w.behaves(json!({when: ["ubatch-size"]}));
+        let why = w.run("bench").await.unwrap_err();
+        for part in ["The server ran out of memory.", "SIGKILL", "most likely the system, since memory ran out"] {
+            assert!(why.contains(part), "{when}: {part} is not in {why}");
+        }
+        w.set(json!({}));
+        let said = w.run("tune --also ubatch-size --also spec-type").await.unwrap_or_default();
+        // The first try of a larger batch was the last start.
+        let tried: Vec<_> = w.starts().into_iter().skip(1).filter(|s| s.contains("ubatch-size")).collect();
+        assert!(tried.len() == 1 && w.starts().last() == tried.last() && !w.starts().iter().any(|s| s.contains("spec-type")), "{when}: {said}");
+    }
+}
+
 /// Q9 and Q13: a tune that has nothing to try says why, and what it could try after a yes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tune_with_nothing_to_try_says_what_is_left() {

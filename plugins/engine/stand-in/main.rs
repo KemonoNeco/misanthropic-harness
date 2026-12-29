@@ -34,6 +34,13 @@ struct Machine {
     /// Whether it says how much came from its cache.
     tells_cached: bool,
     dies: bool,
+    /// The system ends it at the first request.
+    killed: bool,
+}
+
+/// Ends it as Linux ends a program once memory runs out: at once, and without a word.
+fn end_as_the_system_does() {
+    let _ = std::process::Command::new("kill").args(["-9", &std::process::id().to_string()]).status();
 }
 
 impl Machine {
@@ -85,6 +92,9 @@ fn answer(to: &mut TcpStream, machine: &mut Machine) -> std::io::Result<()> {
         "/health" => ("application/json", json!({"status": "ok"}).to_string()),
         "/v1/models" => ("application/json", json!({"data": [{"id": "stand-in", "meta": {"n_ctx": context}}]}).to_string()),
         _ => {
+            if machine.killed {
+                end_as_the_system_does();
+            }
             if machine.dies {
                 eprintln!("ggml_backend_cuda_buffer_type_alloc_buffer: cudaMalloc failed: out of memory");
                 std::process::exit(1);
@@ -123,11 +133,15 @@ fn main() {
         println!("{text}");
     }
     let without_memory = |list: &Value| list.as_array().into_iter().flatten().filter_map(Value::as_str).any(|o| of(o).is_some());
+    if without_memory(&behaves["killed_while_loading_with"]) {
+        end_as_the_system_does();
+    }
     let mut machine = Machine {
         speed: behaves["speed"].as_f64().unwrap_or(1.0),
         context: behaves["context"].as_u64(),
         tells_cached: behaves["tells_cached"].as_bool().unwrap_or(true),
         dies: without_memory(&behaves["no_memory_with"]),
+        killed: without_memory(&behaves["killed_with"]),
         seen: vec![],
         options: options.clone(),
     };

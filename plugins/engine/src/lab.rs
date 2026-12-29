@@ -10,7 +10,7 @@ use misan_harness::tools::shell::kill;
 use process_wrap::tokio::*;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -33,6 +33,16 @@ pub struct Target {
     pub program: PathBuf,
     pub model: PathBuf,
     pub port: u16,
+}
+
+/// Whether something ended it that a program can't resist. Linux does that to one that takes much memory once that runs out. Then nothing
+/// is printed. A shell that started the server gives the number on, with 128 added.
+fn killed(status: &ExitStatus) -> bool {
+    #[cfg(unix)]
+    let signal = std::os::unix::process::ExitStatusExt::signal(status);
+    #[cfg(not(unix))]
+    let signal = None::<i32>;
+    signal == Some(9) || (cfg!(unix) && status.code() == Some(128 + 9))
 }
 
 /// Kills the server with everything that it started when this is dropped.
@@ -136,11 +146,12 @@ impl<'a> RealLab<'a> {
         self
     }
 
-    fn free(&self, now: &Now) -> Option<u64> {
+    /// How much memory is free, in all and on the cards.
+    fn free(&self, now: &Now) -> (Option<u64>, Option<u64>) {
         let cards = self.computer.cards.as_ref().filter(|c| !c.is_empty());
         // If the driver does not say what is free, all of it is taken to be. Then only the rest can stop a start.
-        let on_cards = now.card_free_mb().or_else(|| Some(cards?.iter().map(|c| c.memory_mb).sum())).unwrap_or(0);
-        Some(now.memory_free_mb? + on_cards)
+        let on_cards = now.card_free_mb().or_else(|| Some(cards?.iter().map(|c| c.memory_mb).sum()));
+        (now.memory_free_mb.map(|mb| mb + on_cards.unwrap_or(0)), on_cards)
     }
 
     async fn started(&self, options: &Options, printed: &Printed) -> Result<(Running, Option<String>), Broke> {
@@ -162,10 +173,14 @@ impl<'a> RealLab<'a> {
         Ok((Running(child), key))
     }
 
-    /// Why it ended or did not answer.
-    fn why(&self, printed: &Printed, what: &str) -> Broke {
-        let text = format!("{what} The last that it printed:\n{}", printed.last_lines());
-        if self.server.no_memory(&printed.text()) { Broke::NoMemory(text) } else { Broke::Failed(text) }
+    /// Why it did not answer, and how it ended if it did. It is only asked while nobody here has ended the server.
+    fn why(&self, printed: &Printed, what: &str, ended: Option<std::io::Result<ExitStatus>>) -> Broke {
+        let killed = ended.as_ref().is_some_and(|e| e.as_ref().is_ok_and(killed));
+        let how = ended.map(|e| format!(" The server ended with {}.", e.map_or("an error".into(), |s| s.to_string()))).unwrap_or_default();
+        let likely = if killed { " Something else ended it, most likely the system, since memory ran out." } else { "" };
+        let text = format!("{what}{how}{likely} The last that it printed:\n{}", printed.last_lines());
+        let text = text.trim_start().to_string();
+        if killed || self.server.no_memory(&printed.text()) { Broke::NoMemory(text) } else { Broke::Failed(text) }
     }
 
     async fn run(&self, child: &mut Running, key: Option<&str>, printed: &Printed) -> Result<Measured, Broke> {
@@ -173,7 +188,7 @@ impl<'a> RealLab<'a> {
             let status = child.0.inner_mut().wait().await;
             // What it printed last can still be on its way.
             tokio::time::sleep(Duration::from_millis(200)).await;
-            self.why(printed, &format!("The server ended with {}.", status.map_or("an error".into(), |s| s.to_string())))
+            self.why(printed, "", Some(status))
         };
         let ready = async {
             while !self.server.ready(self.target.port).await {
@@ -194,8 +209,8 @@ impl<'a> RealLab<'a> {
             got = bench::run(self.server, self.target.port, key) => match got {
                 Ok(m) => Ok(m),
                 Err(why) => {
-                    let gone = tokio::time::timeout(Duration::from_secs(2), child.0.inner_mut().wait()).await.is_ok();
-                    Err(self.why(printed, &format!("{why}{}", if gone { " The server has ended." } else { "" })))
+                    let ended = tokio::time::timeout(Duration::from_secs(2), child.0.inner_mut().wait()).await.ok();
+                    Err(self.why(printed, &why, ended))
                 }
             },
         }
@@ -220,7 +235,7 @@ impl<'a> RealLab<'a> {
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let took = self.free(&before).zip(self.free(&during)).map(|(before, during)| before.saturating_sub(during));
+        let took = self.free(&before).0.zip(self.free(&during).0).map(|(before, during)| before.saturating_sub(during));
         // Without a word of the driver, only a part of it is known.
         let whole = before.cards_free_mb.is_some() || self.computer.cards.as_ref().is_some_and(Vec::is_empty);
         result.map(|m| Measured { memory_mb: took.filter(|mb| whole && *mb > 0), ..m })
@@ -238,7 +253,8 @@ impl Lab for RealLab<'_> {
             let busy = |what: &str, percent: Option<u64>| percent.filter(|p| *p > self.busy).map(|p| format!("the {what} is at {p}%"));
             let taken = taken(self.computer.cards.as_deref(), now.cards_free_mb.as_deref());
             let busy = busy("graphics card", now.card_percent).or(taken).or(busy("processor", now.processor_percent));
-            Look { busy, free_mb: self.free(&now), card_free_mb: now.card_free_mb() }
+            let (free_mb, card_free_mb) = self.free(&now);
+            Look { busy, free_mb, card_free_mb }
         })
     }
 
@@ -271,6 +287,20 @@ mod tests {
         assert!(after(&[card(8)], &[2_500]).is_none() && after(&[card(24)], &[4_000]).is_none());
         // Without a card, or a word of its driver, there is nothing to say.
         assert!(taken(Some(&[]), None).is_none() && taken(None, Some(&[1])).is_none() && taken(Some(&[card(8)]), None).is_none());
+    }
+
+    /// Q11: a card that does not say what is free is taken to be free, and known to be a card.
+    #[test]
+    fn what_is_free_on_the_cards_is_told_apart_also_if_the_driver_does_not_say_it() {
+        let target = Target { program: "p".into(), model: "m".into(), port: 1 };
+        let cards = vec![Card { name: "Card".into(), memory_mb: 8_192, driver: "1".into() }];
+        let server = crate::servers::all().remove(0);
+        let lab = |cards| RealLab::new(server.as_ref(), target.clone(), Computer { cards, ..Computer::default() }, "s".into(), watch::channel(false).1);
+        let now = Now { memory_free_mb: Some(1_000), ..Now::default() };
+        let said = Now { cards_free_mb: Some(vec![5_000]), ..now.clone() };
+        assert_eq!(lab(Some(cards.clone())).free(&now), (Some(9_192), Some(8_192)));
+        assert_eq!(lab(Some(cards)).free(&said), (Some(6_000), Some(5_000)));
+        assert_eq!((lab(Some(vec![])).free(&now), lab(None).free(&now)), ((Some(1_000), None), (Some(1_000), None)));
     }
 
     /// Q11: beside large empty cards, a full one is a small part of all memory.

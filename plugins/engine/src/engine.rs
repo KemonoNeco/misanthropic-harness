@@ -5,8 +5,8 @@ use crate::computer::Computer;
 use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
 use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries};
-use crate::servers::{need_mb, Aim, Answers, Facts, Options, Program, Server};
-use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Outcome, Recheck, Report};
+use crate::servers::{need_mb, tokens, Aim, Answers, Facts, Options, Server};
+use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Need, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -91,20 +91,19 @@ impl Bench {
         Ok(std::iter::once(first.to_string()).chain(why).chain(last).collect::<Vec<_>>().join("\n"))
     }
 
-    fn need(&self, options: &Options) -> Option<u64> {
-        need_mb(self.server.as_ref(), &self.facts, options)
+    fn need(&self, options: &Options) -> Option<Need> {
+        let server = self.server.as_ref();
+        Some(Need { mb: need_mb(server, &self.facts, options)?, on_cards: server.on_cards(&self.facts, options) })
     }
 
     /// What a result with these settings depends on. The context is only known once the server ran with them.
     pub async fn identity(&self, options: &Options, context: Option<u64>) -> Result<Identity, String> {
         let own = self.settings.own.clone();
-        let weights = gguf::parts(&self.server.weights(&own.model)?);
+        let files = self.server.files(&own.model)?;
         let folder = self.home.folder.clone();
         // Reading a large file takes a while.
-        let hashes = tokio::task::spawn_blocking(move || Ok::<_, String>((home::program(&own.program)?, Home::new(folder).model(&weights)?)));
+        let hashes = tokio::task::spawn_blocking(move || Ok::<_, String>((home::program(&own.program)?, Home::new(folder).model(&files)?)));
         let (program, model) = hashes.await.map_err(|e| e.to_string())??;
-        let of = |p: &Program| p.set(self.server.context(), options).map(|(_, v)| v).or_else(|| p.in_file(self.server.context())?.1).and_then(|v| v.parse().ok());
-        let set = of(&self.facts.program).filter(|n| *n > 0);
         Ok(Identity {
             server: self.server.name().into(),
             build: self.facts.program.build.clone(),
@@ -112,7 +111,7 @@ impl Bench {
             model,
             computer: self.facts.computer.clone(),
             options: options.clone(),
-            context: context.or(set),
+            context: context.or(tokens(self.server.as_ref(), &self.facts, options)),
             requests: NAME.into(),
             requests_sha256: requests_hash(self.server.as_ref()),
         })
@@ -124,10 +123,13 @@ impl Bench {
         if let Some(why) = look.busy {
             return Err(format!("The computer is too busy to measure: {why}."));
         }
-        match (self.need(options), look.free_mb) {
-            (_, None) => return Err("How much memory is free could not be found out, so nothing was started.".into()),
-            (Some(need), Some(free)) if free < need => return Err(format!("The server needs about {need} MB of memory, and only {free} MB are free. Nothing was started.")),
-            _ => {}
+        if look.free_mb.is_none() {
+            return Err("How much memory is free could not be found out, so nothing was started.".into());
+        }
+        let need = self.need(options);
+        if let Some((mb, free)) = need.and_then(|n| Some((n.mb, look.free_for(n.mb, n.on_cards).filter(|free| *free < n.mb)?))) {
+            let rest = if Some(free) < look.free_mb { " that it can use with these settings" } else { "" };
+            return Err(format!("The server needs about {mb} MB of memory, and only {free} MB are free{rest}. Nothing was started."));
         }
         lab.measure(options, LONGEST).await.map_err(|b| match b {
             Broke::NoMemory(why) => format!("The server ran out of memory. {why}"),
