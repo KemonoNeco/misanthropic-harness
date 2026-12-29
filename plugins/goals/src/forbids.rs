@@ -1,1 +1,321 @@
-//! Makes rules of what the user forbade in the task. Not built yet.
+//! What the user forbids for a task, such as "Don't touch src/api". An agent finds it in their words, and it becomes a deny rule.
+//!
+//! - It holds at once, since it can only restrict: from the start in each new session ([`Held::register`]), and from the next change on
+//!   in one that runs already. If the words are not the user's, it is only a suggestion.
+//! - Only the user drops it ([`Task::drop_limit`]), and no agent brings it back then.
+//! - A command doesn't say all that it changes. So the files are compared afterwards too ([`Task::look_over`]).
+
+use crate::graph::{paths, Said};
+use crate::{clean, lock_graph, note, wrong, Error, Limit, LimitState, Task, View, Words};
+use misan_database::{Row, Work};
+use misan_harness::plugin::{Look, Registry};
+use misan_harness::settings::{as_rule, display};
+use misan_harness::tools::{Access, Paths};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+/// The most that a task can have, so that no agent fills it with them.
+const MOST: i64 = 50;
+/// The most files below one that are compared.
+const FILES: usize = 100_000;
+/// The most changes that are named in the event for the user.
+const NAMED: usize = 100;
+/// Stands in place of a checksum, which has 64 signs.
+const UNREAD: &str = "unread";
+const TOO_MANY: &str = "too many";
+
+/// The path of a limit as it is kept, and its rule. Within the project it counts from there, so it also holds in a copy of the project.
+pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), String> {
+    let given = given.trim();
+    if given.is_empty() || given.chars().any(char::is_control) {
+        return Err("Say in `path` which file or folder nobody may change.".into());
+    }
+    let home = given.strip_prefix("~/").and_then(|rest| Some(display(&std::env::home_dir()?.join(rest))));
+    let real = Paths::of(project, [home.as_deref().unwrap_or(given)])?.real().first().cloned().unwrap_or_default();
+    if given.contains(['*', '?', '[', '{']) && !real.exists() {
+        return Err(format!("There is no {given}. Name one file or folder that is there, without a pattern. For several, make a call for each."));
+    }
+    if real.to_str().is_none() {
+        return Err(format!("The name {given} can't be kept."));
+    }
+    // A slash in front of a path in a rule stands for the project folder, and two for the root.
+    Ok(match real.strip_prefix(project) {
+        Ok(p) if p.as_os_str().is_empty() => (".".into(), "Edit(/**)".into()),
+        Ok(p) => (display(p), format!("Edit({}/**)", as_rule(p))),
+        Err(_) if real.parent().is_none() => (display(&real), format!("Edit({}**)", as_rule(&real))),
+        Err(_) => (display(&real), format!("Edit({}/**)", as_rule(&real))),
+    })
+}
+
+/// Whether one of these texts has the words of the quote in a row. Case and signs don't count.
+pub(crate) fn is_quote<'a>(quote: &str, mut texts: impl Iterator<Item = &'a str>) -> bool {
+    let words = |t: &str| -> Vec<String> {
+        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let quote = words(quote);
+    !quote.is_empty() && texts.any(|t| words(t).windows(quote.len()).any(|w| w == quote))
+}
+
+fn hex(sum: impl AsRef<[u8]>) -> String {
+    sum.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The SHA-256 of a file.
+fn sum(path: &Path) -> io::Result<String> {
+    let (mut file, mut all, mut part) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 64 * 1024]);
+    loop {
+        match file.read(&mut part)? {
+            0 => return Ok(hex(all.finalize())),
+            n => all.update(&part[..n]),
+        }
+    }
+}
+
+/// The checksum of each file at or below a path, by its path from there, which is empty for the path itself. A link is not followed, and
+/// what it says counts. What can't be read is in it as [`UNREAD`].
+fn sums(root: &Path) -> BTreeMap<String, String> {
+    let (mut found, mut left) = (BTreeMap::new(), vec![root.to_path_buf()]);
+    // A link on the way to it would show other files.
+    if let Ok(other) = root.canonicalize().map_err(drop).and_then(|r| if r == root { Err(()) } else { Ok(r) }) {
+        found.insert(String::new(), format!("leads to {}", clean(&display(&other))));
+    }
+    while let Some(at) = left.pop() {
+        let name = clean(&display(at.strip_prefix(root).unwrap_or(&at)));
+        let unread = |name: &String, found: &mut BTreeMap<_, _>| drop(found.insert(name.clone(), UNREAD.into()));
+        match at.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => unread(&name, &mut found),
+            Ok(m) if m.is_dir() => match std::fs::read_dir(&at) {
+                Ok(list) => list.for_each(|e| match e {
+                    Ok(e) => left.push(e.path()),
+                    Err(_) => unread(&name, &mut found),
+                }),
+                Err(_) => unread(&name, &mut found),
+            },
+            Ok(_) if found.len() >= FILES => {
+                found.insert(String::new(), TOO_MANY.into());
+                return found;
+            }
+            // It would wait for whoever writes to a pipe.
+            Ok(m) if m.is_file() => drop(found.insert(name, sum(&at).unwrap_or_else(|_| UNREAD.into()))),
+            Ok(m) if m.is_symlink() => {
+                let to = std::fs::read_link(&at).map_or(UNREAD.into(), |to| format!("link to {}", clean(&display(&to))));
+                found.insert(name, to);
+            }
+            Ok(_) => drop(found.insert(name, "neither file nor folder".into())),
+        }
+    }
+    found
+}
+
+/// What is different, a line for each file.
+fn differences(limit: &str, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let whole = |p: &String| if p.is_empty() { limit.to_string() } else if limit == "." { p.clone() } else { format!("{limit}/{p}") };
+    let mut told = vec![];
+    for (p, sum) in now {
+        let was = old.map(|o| o.get(p));
+        let how = match (sum.as_str(), was) {
+            (TOO_MANY, _) => format!("has more than {FILES} files, so not all of them were compared"),
+            (UNREAD, _) => "can't be read, so nobody knows whether it changed".into(),
+            (_, None) => continue,
+            (_, Some(Some(s))) if s == sum => continue,
+            (_, Some(Some(_))) => "was changed".into(),
+            (_, Some(None)) => "is new".into(),
+        };
+        told.push(format!("{} {how}", whole(p)));
+    }
+    let gone = old.into_iter().flatten().filter(|(p, s)| !now.contains_key(*p) && *s != TOO_MANY);
+    told.extend(gone.map(|(p, _)| format!("{} is gone", whole(p))));
+    told
+}
+
+fn limits(w: &mut Work, view: &View, one: Option<i64>) -> Result<Vec<Limit>, Error> {
+    let sql = "SELECT id, state, words, path, from_others, folders, rule FROM goal_limits
+               WHERE task = $1 AND ($2::bigint IS NULL OR id = $2) ORDER BY id";
+    let limit = |r: &Row| {
+        let (id, state, words, path) = (r.get(0), LimitState::of(r.get(1))?, r.get(2), r.get(3));
+        Ok(Limit { id, state, words, path, from_others: r.get(4), folders: paths(r, 5), rule: r.get(6) })
+    };
+    w.rows(sql, &[&view.id().0, &one])?.iter().map(limit).collect()
+}
+
+impl View {
+    /// What may not be changed while the task is worked on, also what was only suggested and what the user dropped.
+    pub fn limits(&self) -> Result<Vec<Limit>, Error> {
+        self.db().look(|w| limits(w, self, None))
+    }
+
+    /// Those that hold.
+    pub(crate) fn in_force(&self) -> Result<Vec<Limit>, Error> {
+        Ok(self.limits()?.into_iter().filter(|l| l.state == LimitState::On).collect())
+    }
+}
+
+impl Task {
+    /// Keeps a limit that an agent found. It holds at once if the words are the user's. One that is there already stays as it is, apart from
+    /// a suggestion that turns out to be the user's word.
+    pub(crate) fn add_limit(&self, words: Words, is_users: bool, path: &str, rule: &str) -> Result<Limit, Error> {
+        let (said, by) = (Said::new(words)?, hex(Sha256::digest(path)));
+        let state = if is_users { LimitState::On } else { LimitState::Suggested };
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            let found = w.rows("SELECT id, state FROM goal_limits WHERE task = $1 AND by = $2", &[&self.id().0, &by])?;
+            let id: i64 = match found.first().map(|r| Ok::<_, Error>((r.get(0), LimitState::of(r.get(1))?))).transpose()? {
+                Some((id, LimitState::Suggested)) if is_users => {
+                    let sql = "UPDATE goal_limits SET state = 'on', words = $2, from_others = $3, folders = $4 WHERE id = $1";
+                    w.run(sql, &[&id, &said.text, &said.from_others, &said.folders])?;
+                    id
+                }
+                Some((id, _)) => return Ok(limits(w, self.view(), Some(id))?.remove(0)),
+                None => {
+                    let all: i64 = w.rows("SELECT count(*) FROM goal_limits WHERE task = $1", &[&self.id().0])?[0].get(0);
+                    if all >= MOST {
+                        return wrong(format!("There are {MOST} limits already, and that is the most. The user can drop some."));
+                    }
+                    let sql = "INSERT INTO goal_limits(task, by, words, rule, state, path, from_others, folders)
+                               VALUES($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id";
+                    let added = w.rows(sql, &[&self.id().0, &by, &said.text, &rule, &state.name(), &path, &said.from_others, &said.folders])?;
+                    added[0].get(0)
+                }
+            };
+            note(w, self.id(), self.who(), "limit", None, &format!("{rule} ({state}): {}", said.text))?;
+            Ok(limits(w, self.view(), Some(id))?.remove(0))
+        })
+    }
+
+    /// The user wants this limit, such as one that an agent only suggested. Programs call it for them, and no tool of a model may lead here.
+    pub fn hold_limit(&self, id: i64) -> Result<(), Error> {
+        self.set_limit(id, LimitState::On)
+    }
+
+    /// The user doesn't want this limit any more. Programs call it for them, and no tool of a model may lead here. A session that runs
+    /// already keeps to it until it ends.
+    pub fn drop_limit(&self, id: i64) -> Result<(), Error> {
+        self.set_limit(id, LimitState::Dropped)
+    }
+
+    fn set_limit(&self, id: i64, state: LimitState) -> Result<(), Error> {
+        self.once(|w| {
+            lock_graph(w, self.id())?;
+            let Some(old) = limits(w, self.view(), Some(id))?.pop() else { return wrong(format!("There is no limit {id} in task {}.", self.id())) };
+            if old.state == state {
+                return Ok(());
+            }
+            // What the files were before is of no use later.
+            w.run("DELETE FROM goal_limit_files WHERE task = $1 AND of = $2", &[&self.id().0, &id])?;
+            w.run("UPDATE goal_limits SET state = $2, looked = FALSE WHERE id = $1", &[&id, &state.name()])?;
+            note(w, self.id(), self.who(), "limit", None, &format!("{} ({state})", old.rule))
+        })
+    }
+
+    /// Compares what may not be changed with how it was when this was last asked, and says what is different, a line for each file. The user
+    /// has to hear of it, and it is kept in a change of the task too. It can't tell who did it: the user may have changed the file. The first
+    /// look at a limit only keeps how things are, and setting it from a tool does that too.
+    ///
+    /// Ask before and after each item, and before the task ends. It reads all files below the limits.
+    pub fn look_over(&self, project: &Path) -> Result<Vec<String>, Error> {
+        self.compare(project, false)
+    }
+
+    /// Keeps how the files below new limits are, for a later [`Task::look_over`]. Those that were looked at are left to that.
+    pub(crate) fn first_look(&self, project: &Path) -> Result<(), Error> {
+        self.compare(project, true).map(|_| ())
+    }
+
+    fn compare(&self, project: &Path, only_new: bool) -> Result<Vec<String>, Error> {
+        let state = self.view().info()?.state;
+        if state.has_ended() {
+            return wrong(format!("Task {} has ended ({state}), so nothing in it can change.", self.id()));
+        }
+        let project = project.canonicalize().map_err(|e| Error::Other(format!("Can't look at {}: {e}", display(project))))?;
+        let mut all = vec![];
+        let sql = "SELECT id FROM goal_limits WHERE task = $1 AND state = 'on' AND NOT (looked AND $2)";
+        let wanted = self.db().look(|w| w.rows(sql, &[&self.id().0, &only_new]))?;
+        let wanted: Vec<i64> = wanted.iter().map(|r| r.get(0)).collect();
+        for limit in self.view().in_force()?.into_iter().filter(|l| wanted.contains(&l.id)) {
+            let root = if limit.path == "." { project.clone() } else { project.join(&limit.path) };
+            let now = sums(&root);
+            // Outside of the step, so that it is still known if the step was saved and is only done again since the answer got lost.
+            let mut told = vec![];
+            self.once(|w| {
+                lock_graph(w, self.id())?;
+                let sql = "SELECT looked FROM goal_limits WHERE task = $1 AND id = $2 AND state = 'on'";
+                let Some(looked) = w.rows(sql, &[&self.id().0, &limit.id])?.first().map(|r| r.get::<_, bool>(0)) else { return Ok(()) };
+                let old = w.rows("SELECT path, hash FROM goal_limit_files WHERE task = $1 AND of = $2", &[&self.id().0, &limit.id])?;
+                let old: BTreeMap<String, String> = old.iter().map(|r| (r.get(0), r.get(1))).collect();
+                told = differences(&limit.path, looked.then_some(&old), &now);
+                if !looked || old != now {
+                    w.run("DELETE FROM goal_limit_files WHERE task = $1 AND of = $2", &[&self.id().0, &limit.id])?;
+                    let (names, sums): (Vec<&str>, Vec<&str>) = now.iter().map(|(p, s)| (p.as_str(), s.as_str())).unzip();
+                    let sql = "INSERT INTO goal_limit_files(task, of, path, hash) SELECT $1, $2, * FROM unnest($3::text[], $4::text[])";
+                    w.run(sql, &[&self.id().0, &limit.id, &names, &sums])?;
+                    w.run("UPDATE goal_limits SET looked = TRUE WHERE id = $1", &[&limit.id])?;
+                }
+                if told.is_empty() {
+                    return Ok(());
+                }
+                let more = told.len().saturating_sub(NAMED);
+                let more = if more > 0 { format!("\nand {more} more") } else { String::new() };
+                let words = told[..told.len().min(NAMED)].join("\n") + &more;
+                note(w, self.id(), self.who(), "changed", None, &words)
+            })?;
+            all.extend(told);
+        }
+        Ok(all)
+    }
+}
+
+/// The limits that a session keeps to.
+#[derive(Clone)]
+pub(crate) struct Held {
+    view: View,
+    /// Their paths. None goes away while the session runs.
+    now: Arc<Mutex<Vec<String>>>,
+}
+
+impl Held {
+    pub fn new(view: &View) -> Held {
+        Held { view: view.clone(), now: Arc::default() }
+    }
+
+    /// Adds the rules of now. Those of later come through [`Held::against`].
+    pub fn register(&self, to: &mut Registry) -> io::Result<()> {
+        for limit in self.load().map_err(io::Error::other)? {
+            to.deny(&limit.rule);
+        }
+        let held = self.clone();
+        to.rule(move |look| held.against(look.access, look));
+        Ok(())
+    }
+
+    /// Asks the database, since another agent may have set one meanwhile.
+    pub fn load(&self) -> Result<Vec<Limit>, Error> {
+        let all = self.view.in_force()?;
+        let mut now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        for l in &all {
+            if !now.contains(&l.path) {
+                now.push(l.path.clone());
+            }
+        }
+        Ok(all)
+    }
+
+    /// Why this change may not be, as far as is known now.
+    pub fn against(&self, access: &Access, look: &Look) -> Option<String> {
+        let (Access::Change(files) | Access::Within(files)) = access else { return None };
+        self.hits(files.real(), look.project)
+    }
+
+    pub fn hits(&self, files: &[PathBuf], project: &Path) -> Option<String> {
+        let now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
+        let hit = now.iter().find(|limit| {
+            // What can't be looked at now is no reason to let a change through.
+            let there = Paths::of(project, [limit.as_str()]);
+            there.map_or(true, |there| there.real().iter().any(|t| files.iter().any(|f| f.starts_with(t))))
+        })?;
+        Some(format!("the user said that nobody may change {hit} in this task"))
+    }
+}

@@ -36,6 +36,7 @@ pub use claims::{Claim, Worker};
 pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use queue::Running;
+pub use tools::Tools;
 pub use types::*;
 
 use misan_database::{Database, Work};
