@@ -3,10 +3,12 @@
 //! Whoever runs a task has its name locked for as long as the program lives. So a task that is said to run, but isn't locked,
 //! was left behind by a crash.
 
+use crate::calls::{beside, changed, tell};
 use crate::graph::Task;
 use crate::types::*;
 use crate::{lock, wrong, Error, Goals, View};
 use misan_database::Held;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Whoever starts or pauses tasks has this name locked, so that they do it one after the other.
@@ -118,11 +120,20 @@ impl Goals {
             let id = TaskId(r.get(0));
             let Some(held) = self.db.hold(&name(id))? else { continue };
             let task = Task::new(View::new(&self.db, id), "program");
+            // A check that ran then can have changed files, and only the program would have said so.
+            const WHY: &str = "The program that worked on it is gone, and what it ran last can have changed files.";
+            let project = PathBuf::from(task.view().info()?.project);
+            let project = project.canonicalize().unwrap_or(project);
+            // The others first, since nobody comes back for them once this one is paused.
+            tell(&task, beside(&task, &[&project], &[])?, WHY, changed)?;
             self.db.work(|w| {
                 alone.check(w)?;
                 held.check(w)?;
                 match lock(w, id)? {
-                    TaskState::Running => task.become_(w, TaskState::Paused, "The program that ran it is gone."),
+                    TaskState::Running => {
+                        changed(w, &task, WHY)?;
+                        task.become_(w, TaskState::Paused, "The program that ran it is gone.")
+                    }
                     _ => Ok(()),
                 }
             })?;

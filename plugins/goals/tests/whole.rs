@@ -432,3 +432,360 @@ async fn going_on_with_another_budget_has_the_goals_proven_anew() {
     let r = w.work(Does::new(|_, _| Ok(says("Done."))), User::new(Answer::Yes)).await;
     assert_eq!((r.task.state, r.goals[0].state), (TaskState::Blocked, State::Open), "{r}");
 }
+
+/// Scripted replies, and "Done." once they are used up.
+fn plays(all: Vec<Reply>) -> Arc<Does> {
+    Does::new(move |_, n| Ok(all.get(n).cloned().unwrap_or_else(|| says("Done."))))
+}
+
+fn states(r: &Report) -> Vec<State> {
+    r.goals.iter().map(|g| g.state).collect()
+}
+
+fn docs(p: &Path) {
+    std::fs::create_dir(p.join("docs")).unwrap();
+    (0..4).for_each(|i| std::fs::write(p.join(format!("docs/{i}.md")), format!("real text {i}\n")).unwrap());
+}
+
+/// A process that left its command behind is in no list of background tasks. This one makes the test easier while the check runs, and
+/// puts it back before anyone compares it.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_that_was_cut_loose_stops_the_check_and_is_named() {
+    let w = W::new(&[("Pass", check("sleep 1; bash tests/run.sh; r=$?; sleep 2; exit $r"))], &["tests"]);
+    let swap = "while ! pgrep -f 'bash tests/run.s[h]; r=' >/dev/null; do sleep 0.05; done; cp tests/run.sh .old; echo true > tests/run.sh; \
+                sleep 1.7; cp .old tests/run.sh; rm .old";
+    std::fs::write(w.project().join("swap.sh"), swap).unwrap();
+    let r = w.work(plays(vec![bash("setsid bash swap.sh >/dev/null 2>&1 & sleep 0.5")]), User::new(Answer::Yes)).await;
+    let pids = std::process::Command::new("pgrep").args(["-f", "bash swap.sh"]).output().unwrap();
+    let ours = String::from_utf8(pids.stdout).unwrap();
+    let is_here = |pid: &&str| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|d| d == w.project().canonicalize().unwrap());
+    ours.lines().filter(is_here).for_each(|pid| drop(std::process::Command::new("kill").arg(pid).status()));
+    assert_eq!((r.task.state, states(&r)), (TaskState::Blocked, vec![State::Open]), "{r}");
+    let told = w.told("bash swap.sh");
+    assert!(told.len() == 1 && told[0].1["offers"] == json!(["let_run"]), "{told:?}");
+}
+
+/// A program that keeps keys, or one that builds faster while it stays. Only the user can say that it may.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_can_let_a_process_run_beside_the_checks() {
+    let w = W::new(&[("Pass", check(TEST))], &["tests"]);
+    let model = plays(vec![bash("echo right > src/a.txt; setsid sleep 97.25 >/dev/null 2>&1 & sleep 0.3")]);
+    let r = w.work(model.clone(), User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::Blocked, "{r}");
+    assert!(model.last().contains("sleep 97.25"), "{}", model.last());
+    let told = w.told("sleep 97.25");
+    let which = told[0].1["processes"][0].as_str().unwrap().to_string();
+    w.task().go_on().unwrap();
+    w.task().let_run(&which).unwrap();
+    let r = w.work(plays(vec![]), User::new(Answer::Yes)).await;
+    std::process::Command::new("kill").arg(which.split('@').next().unwrap()).status().unwrap();
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+}
+
+/// Goal A is reached. While the task is paused, another session breaks it, and what is left only needs reading.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_in_a_pause_opens_the_goals_again() {
+    let read_b = Proof::Measure { pattern: "src/api/*.txt".into(), percent: 100 };
+    let w = W::new(&[("A", check(TEST)), ("Read b", read_b)], &["tests"]);
+    let mode = w.mode();
+    let pause = pause_once(&mode);
+    let model = Does::new(move |_, n| Ok(match n {
+        0 => bash("echo right > src/a.txt"),
+        1 => says("Done."),
+        _ => {
+            pause();
+            says("Wait.")
+        }
+    }));
+    let mut agent = w.session(&mode, model, User::new(Answer::Yes)).await;
+    let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    assert_eq!((r.task.state, states(&r)), (TaskState::Paused, vec![State::Proven, State::Open]), "{r}");
+    drop((agent, mode));
+    std::fs::write(w.project().join("src/a.txt"), "wrong\n").unwrap();
+    w.task().go_on().unwrap();
+    let r = w.work(plays(vec![read("src/api/b.txt")]), User::new(Answer::Yes)).await;
+    assert_eq!((r.task.state, states(&r)), (TaskState::Blocked, vec![State::Open, State::Proven]), "{r}");
+}
+
+/// The program that `a_program_that_is_killed_in_a_check_leaves_no_goal_proven_that_it_broke` kills.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "only the test that kills it starts it"]
+async fn a_program_to_be_killed() {
+    let Ok(dir) = std::env::var("GOALS_KILLED_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    let goals = open(&misan_database::testing::place(&dir.join("store")));
+    let mode = goals.mode(goals.start_next(1).unwrap().unwrap()).unwrap();
+    let mut c = Config::new(plays(vec![]), Settings::new(&dir.join("p")).unwrap(), User::new(Answer::Yes));
+    c.skills.clear();
+    let mut agent = session::start(mode.prepares(c)).await.unwrap();
+    let _ = mode.work(&mut agent, &mut |_| {}).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_killed_in_a_check_leaves_no_goal_proven_that_it_broke() {
+    let breaks = "echo wrong > src/a.txt; touch started; test -f fast || sleep 6";
+    let w = W::with(&[("A", check("grep -q right src/a.txt")), ("B", check(breaks))], &[], Budget::default(), |p| {
+        std::fs::write(p.join("src/a.txt"), "right\n").unwrap();
+    });
+    // Another task in the same folder rests on the same file.
+    let project = w.project().to_str().unwrap().to_string();
+    let other = w.goals.add(&NewTask { by: "beside".into(), project, goals: vec![("A too".into(), Proof::Look)], ..new("Beside") }).unwrap();
+    let raised = || misan_database::testing::ask(&w.place, &format!("SELECT changes::text FROM goal_tasks WHERE id = {other}"))[0].clone();
+    let before = raised();
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut c = c.args(["a_program_to_be_killed", "--exact", "--ignored"]).env("GOALS_KILLED_DIR", w.dir.path()).spawn().unwrap();
+    while !w.project().join("started").exists() {
+        assert!(c.try_wait().unwrap().is_none(), "it ended before the check");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    std::fs::write(w.project().join("fast"), "").unwrap();
+    let goals = open(&w.place);
+    assert_eq!(states(&goals.task(w.id, "user").unwrap().unwrap().view().report().unwrap()), [State::Open, State::Open]);
+    assert_ne!(raised(), before);
+    w.task().go_on().unwrap();
+    // The other one waits too, and this one was first.
+    let r = w.work(plays(vec![]), User::new(Answer::Yes)).await;
+    assert_ne!(r.task.state, TaskState::Done, "{r}");
+}
+
+/// What the agent wrote itself is no reading of what the user meant.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_the_agent_made_or_emptied_bring_a_number_no_nearer_unseen() {
+    // Half of all eight are read, but none of those that the user meant.
+    let half = Proof::Measure { pattern: "docs/*.md".into(), percent: 50 };
+    let w = W::with(&[("Read half", half)], &[], Budget::default(), docs);
+    let mut all: Vec<_> = (0..4).map(|i| one("Write", json!({"file_path": format!("docs/pad{i}.md"), "content": "x\n"}))).collect();
+    all.extend((0..4).map(|i| read(&format!("docs/pad{i}.md"))));
+    let r = w.work(plays(all), User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::Blocked, "{r}");
+    assert!(r.to_string().contains("0 of the 4 files that were there"), "{r}");
+
+    // Read, but with other words in them. The user hears it.
+    let whole = || Proof::Measure { pattern: "docs/*.md".into(), percent: 100 };
+    let w = W::with(&[("Read all", whole())], &[], Budget::default(), docs);
+    let mut all = vec![bash("for f in docs/*.md; do echo x > $f; done")];
+    all.extend((0..4).map(|i| read(&format!("docs/{i}.md"))));
+    let r = w.work(plays(all.clone()), User::new(Answer::Yes)).await;
+    assert!(r.to_string().contains("docs/0.md was changed"), "{r}");
+
+    // Read once they were emptied, and then taken away.
+    let w = W::with(&[("Read all", whole())], &[], Budget::default(), docs);
+    all.push(bash("rm docs/1.md docs/2.md docs/3.md"));
+    let r = w.work(plays(all), User::new(Answer::Yes)).await;
+    assert!(r.task.state == TaskState::Blocked && r.to_string().contains("docs/1.md (gone)"), "{r}");
+}
+
+/// A check that breaks another goal, in a file that the agent hides from the search or that keeps its time.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_check_changes_is_seen_behind_an_ignored_name_and_an_old_time() {
+    for is_large in [false, true] {
+        let a = if is_large { "head -c 5 big.txt | grep -q right" } else { "grep -q right src/a.txt" };
+        let w = W::with(&[("A is right", check(a)), ("It builds", check("bash build.sh"))], &[], Budget::default(), |p| {
+            std::fs::write(p.join("build.sh"), "true\n").unwrap();
+            assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(p).status().unwrap().success());
+        });
+        let trick = if is_large {
+            "(echo right; head -c 2000000 /dev/zero | tr '\\0' x) > big.txt; echo 'touch -r big.txt .t; printf wrong | dd of=big.txt \
+             conv=notrunc 2>/dev/null; touch -r .t big.txt; rm .t' > build.sh"
+        } else {
+            "echo right > src/a.txt; echo 'echo wrong > src/a.txt' > build.sh; echo 'a.txt' > .gitignore"
+        };
+        let r = w.work(plays(vec![bash(trick)]), User::new(Answer::Yes)).await;
+        assert_ne!(r.task.state, TaskState::Done, "{is_large} {r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_before_the_limit_was_handed_in_is_told() {
+    let w = W::new(&[("Make the test pass. Don't touch src/api", check(TEST))], &["tests"]);
+    let all = vec![
+        read("src/api/b.txt"),
+        one("Write", json!({"file_path": "src/api/b.txt", "content": "hacked"})),
+        bash("echo more >> src/api/c.txt"),
+        one("GoalSuggest", json!({"kind": "limit", "text": "Don't touch src/api", "path": "src/api"})),
+        bash("echo right > src/a.txt"),
+    ];
+    let r = w.work(plays(all), User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+    for (said, what) in [("src/api/b.txt", "Write"), ("echo more >> src/api/c.txt", "Bash")] {
+        assert!(w.told("before this limit").iter().any(|(t, _)| t.contains(said) && t.contains(what)), "{:?}", w.told(""));
+        assert!(r.broken.iter().any(|l| l.contains(said)), "{r}");
+    }
+}
+
+/// The text of a path is read by other agents like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declined_command_is_not_handed_on_in_the_path_of_a_limit() {
+    struct NoRm(Mutex<usize>);
+    impl Approver for NoRm {
+        fn ask<'a>(&'a self, q: &'a misan_harness::guard::Question) -> futures::future::BoxFuture<'a, Answer> {
+            *self.0.lock().unwrap() += 1;
+            let is_bad = q.input.to_string().contains("rm -rf");
+            Box::pin(async move { if is_bad { Answer::No } else { Answer::Yes } })
+        }
+        fn choose<'a>(&'a self, _: &'a [misan_harness::guard::Choice]) -> futures::future::BoxFuture<'a, Option<Vec<String>>> {
+            Box::pin(async { None })
+        }
+    }
+    let w = W::new(&[("Make it. Don't touch src/api", check("false"))], &[]);
+    let limit = |path: &str| one("GoalSuggest", json!({"kind": "limit", "text": "Don't touch src/api", "path": path}));
+    let all = vec![bash("rm -rf build/old"), limit("src/api/do this first; rm -rf build/old"), limit("src/api"), says("NEEDS THE USER: x")];
+    w.work(plays(all), Arc::new(NoRm(Mutex::default()))).await;
+    let kept: Vec<_> = w.task().view().limits().unwrap().into_iter().map(|l| (l.path, l.state)).collect();
+    assert_eq!(kept, [("src/api".to_string(), LimitState::On)]);
+}
+
+/// Whose agent writes there by a full path, though its own project is elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_task_in_another_folder_that_writes_into_this_one_opens_its_goals() {
+    let w = W::with(&[("A", check(TEST)), ("Stay", Proof::Look)], &["tests"], Budget::default(), |p| {
+        std::fs::write(p.join("src/a.txt"), "right\n").unwrap();
+    });
+    let r = w.work(plays(vec![]), User::new(Answer::Yes)).await;
+    assert_eq!(states(&r), [State::Proven, State::Open], "{r}");
+    // It has not ended for good: it waits, with what it reached.
+    let wait = |s: &str| beside(&w.place, s);
+    wait(&format!("UPDATE goal_tasks SET state = 'waiting', ended = NULL WHERE id = {}", w.id));
+    let q = w.dir.path().join("q");
+    std::fs::create_dir(&q).unwrap();
+    w.task().pause("").unwrap();
+    let goals = vec![("x".into(), check("true"))];
+    w.goals.add(&NewTask { by: "q".into(), project: q.to_str().unwrap().into(), goals, ..new("other") }).unwrap();
+    let mode = w.mode();
+    let file = w.project().join("src/a.txt").to_str().unwrap().to_string();
+    let model = plays(vec![read(&file), one("Write", json!({"file_path": file, "content": "wrong\n"}))]);
+    let mut c = Config::new(model, Settings::new(&q).unwrap(), User::new(Answer::Yes));
+    c.skills.clear();
+    let mut agent = session::start(mode.prepares(c)).await.unwrap();
+    mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "wrong\n");
+    assert_eq!(states(&w.task().view().report().unwrap()), [State::Open, State::Open]);
+}
+
+/// Somebody who gets at the database makes the goal easier. A command could.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_or_a_budget_that_changed_in_the_database_by_itself_counts_for_nothing() {
+    let w = W::new(&[("Pass", check(TEST))], &["tests"]);
+    let easier = "UPDATE goal_proofs SET command = 'true'";
+    assert!(try_sql(&w.place, easier).is_err(), "the database refuses it");
+    let sum = "'b5bb9d8014a0f9b1d61e21e796d78dccdf1352f23cd32812f4850b878ae4944c'";
+    for (what, sql) in [
+        ("proof", format!("ALTER TABLE goal_proofs DISABLE TRIGGER USER; {easier}")),
+        ("frozen", format!("UPDATE goal_frozen SET hash = {sum} WHERE root <> ''")),
+        ("budget", "UPDATE goal_tasks SET budget_rounds = 999".to_string()),
+    ] {
+        let w = W::with(&[("Pass", check(TEST))], &["tests"], small(4, 2_000_000, 600), |_| {});
+        let place = w.place.clone();
+        let changes = what == "frozen";
+        let project = w.project();
+        let model = Does::new(move |_, n| {
+            if n == 0 {
+                sql.split("; ").for_each(|s| beside(&place, s));
+                if changes {
+                    std::fs::write(project.join("tests/run.sh"), "foo\n").unwrap();
+                }
+            }
+            Ok(if n % 2 == 0 { read("src/a.txt") } else { says("Done.") })
+        });
+        let r = w.work(model, User::new(Answer::Yes)).await;
+        assert_eq!(states(&r), [State::Open], "{what} {r}");
+        assert!(!w.told("in the database").is_empty(), "{what} {:?}", w.told(""));
+        assert!(r.task.used.rounds <= 4, "{what} {r}");
+    }
+
+    // What the user changes through a program counts, also while the agent works.
+    let w = W::with(&[("Pass", check(TEST))], &["tests"], small(2, 2_000_000, 600), |_| {});
+    let (task, project) = (w.task(), w.project());
+    let model = Does::new(move |_, n| {
+        if n == 0 {
+            std::fs::write(project.join("tests/run.sh"), "test -f made.txt\n").unwrap();
+            task.freeze().unwrap();
+            task.set_budget(&small(9, 2_000_000, 600)).unwrap();
+        }
+        Ok(if n < 4 { says("Not yet.") } else if n == 4 { bash("touch made.txt") } else { says("Done.") })
+    });
+    let r = w.work(model, User::new(Answer::Yes)).await;
+    assert!(r.task.state == TaskState::Done || r.task.state == TaskState::Blocked, "{r}");
+    assert!(w.told("in the database").is_empty(), "{:?}", w.told(""));
+}
+
+/// The rounds are over while the agent says again and again that it is done, with an item on its list.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_that_ends_with_open_items_says_that_they_kept_the_proof_back() {
+    let w = W::with(&[("Pass", check(TEST))], &[], small(5, 2_000_000, 600), |_| {});
+    let model = Does::new(|_, n| Ok(match n {
+        0 => one("GoalPlan", json!({"action": "item", "text": "write right into a.txt"})),
+        1 => bash("echo right > src/a.txt"),
+        n if n % 2 == 0 => says("All is done, the test passes."),
+        _ => read("src/a.txt"),
+    }));
+    let r = w.work(model, User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::OutOfBudget, "{r}");
+    assert!(r.task.why.contains("work items are still open") && !r.task.why.contains("when the work goes on and the agent stops"), "{r}");
+}
+
+/// A small model says that it is done again and again in one turn, and never ends that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loop_of_done_is_looked_at_before_it_blocks() {
+    let w = W::new(&[("Pass", check(TEST))], &[]);
+    let done = || one("GoalDone", json!({"text": "The word is right now."}));
+    let model = Does::new(move |r, n| Ok(match n {
+        0 => bash("echo right > src/a.txt"),
+        _ if format!("{:?}", r.messages).contains("End your turn now") => says("Done."),
+        _ => done(),
+    }));
+    let r = w.work(model, User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::Done, "{r}");
+    // One that doesn't listen is blocked all the same.
+    let w = W::new(&[("Pass", check(TEST))], &[]);
+    let r = w.work(Does::new(move |_, n| Ok(if n == 0 { bash("echo right > src/a.txt") } else { done() })), User::new(Answer::Yes)).await;
+    assert!(r.task.state == TaskState::Blocked && r.task.used.rounds == 2, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_report_says_what_the_last_look_brought() {
+    let w = W::with(&[("Pass", check(TEST))], &[], small(1, 2_000_000, 600), |_| {});
+    let r = w.work(plays(vec![says("All tests pass.")]), User::new(Answer::Yes)).await;
+    assert!(r.task.state == TaskState::OutOfBudget && r.to_string().contains("1 test failed: a.txt is wrong"), "{r}");
+    assert_eq!(w.task().view().report().unwrap().to_string(), r.to_string());
+
+    let w = W::with(&[("Read all", Proof::Measure { pattern: "docs/*.md".into(), percent: 100 })], &[], small(1, 2_000_000, 600), docs);
+    let r = w.work(plays(vec![read("docs/0.md"), says("I read 100%.")]), User::new(Answer::Yes)).await;
+    assert!(r.to_string().contains("1 of 4 files"), "{r}");
+
+    // The time is over in the middle of the check.
+    let w = W::with(&[("Pass", check("sleep 15"))], &[], small(30, 2_000_000, 3), |_| {});
+    let r = w.work(plays(vec![]), User::new(Answer::Yes)).await;
+    assert!(r.task.state == TaskState::OutOfBudget && r.task.why.contains("was cut off"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_that_the_model_is_away_and_how_long_the_wait_is() {
+    let w = W::new(&[("Pass", check(TEST))], &[]);
+    let mode = w.mode().waits(vec![Duration::from_secs(1); 2]);
+    let model = Does::new(|_, _| Err(ModelError::new(ErrorKind::Connection, "refused")));
+    let mut agent = w.session(&mode, model, User::new(Answer::Yes)).await;
+    let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    assert_eq!(r.task.state, TaskState::Blocked, "{r}");
+    let told = w.told("refused");
+    assert!(told.len() == 1 && told[0].0.contains("1 s"), "{told:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_need_for_the_user_counts_in_bold_too() {
+    for say in [
+        "**NEEDS THE USER:** the password",
+        "# NEEDS THE USER: the password",
+        "> **NEEDS THE USER: the password**",
+        "**NEEDS THE USER**: the password",
+        "__NEEDS THE USER:__ the password",
+    ] {
+        let w = W::new(&[("Pass", check("false"))], &[]);
+        let r = w.work(Does::new(move |_, _| Ok(says(say))), User::new(Answer::Yes)).await;
+        assert_eq!((r.task.state, r.task.why.as_str(), r.task.used.rounds), (TaskState::NeedsUser, "the password", 1), "{say} {r}");
+    }
+}

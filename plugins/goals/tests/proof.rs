@@ -546,7 +546,7 @@ async fn a_stop_in_the_check_proves_nothing_and_leaves_nothing_behind() {
     let settings = misan_harness::settings::Settings::new(&p.project()).unwrap().allow("Bash").unwrap();
     let mut c = Config::new(model, settings, std::sync::Arc::new(Nobody));
     c.skills.clear();
-    c.plugins.push(std::sync::Arc::new(p.goals.proofs(p.id).unwrap()));
+    c.plugins.push(std::sync::Arc::new(Watches(p.goals.clone(), p.id)));
     let mut agent = session::start(c).await.unwrap();
     let (steer, begun) = (agent.steer(), p.project().join("begun"));
     tokio::spawn(async move {

@@ -51,6 +51,8 @@ struct Begun {
     path: Option<PathBuf>,
     /// Of the file, before it is read.
     sum: Option<String>,
+    /// What it changes, which can be the files of a task in another folder.
+    files: Vec<PathBuf>,
 }
 
 /// A call that the harness makes for a proof. It saves that itself.
@@ -68,6 +70,8 @@ struct Now {
     checks: Vec<Check>,
     folders: BTreeSet<PathBuf>,
     others: bool,
+    /// All that the session named to change so far.
+    touched: BTreeSet<PathBuf>,
 }
 
 /// What one session does for its task.
@@ -202,6 +206,27 @@ impl Saved<'_> {
     }
 }
 
+/// The other tasks that somebody may still work on in one of these folders, or in one above or below it, or that one of these files is in.
+pub(crate) fn beside(task: &Task, folders: &[&Path], files: &[PathBuf]) -> Result<Vec<Task>, Error> {
+    let sql = "SELECT id, project FROM goal_tasks WHERE id <> $1 AND state IN ('waiting', 'running', 'paused') ORDER BY id";
+    let rows = task.db().look(|w| w.rows(sql, &[&task.id().0]))?;
+    let is_here = |r: &&Row| {
+        let given = PathBuf::from(r.get::<_, &str>(1));
+        let there = given.canonicalize().unwrap_or(given);
+        folders.iter().any(|p| there.starts_with(p) || p.starts_with(&there)) || files.iter().any(|f| f.starts_with(&there))
+    };
+    Ok(rows.iter().filter(is_here).map(|r| Task::new(View::new(task.db(), TaskId(r.get(0))), task.who())).collect())
+}
+
+/// Does this to each of these tasks that has not ended. Each in a step of its own, so that two sessions never wait for each other in a circle.
+pub(crate) fn tell(task: &Task, others: Vec<Task>, why: &str, step: fn(&mut Work, &Task, &str) -> Result<(), Error>) -> Result<(), Error> {
+    for other in others {
+        let why = format!("{why} It was for task {}.", task.id());
+        other.once(|w| if lock(w, other.id())?.has_ended() { Ok(()) } else { step(w, &other, &why) })?;
+    }
+    Ok(())
+}
+
 /// Notes that files may have changed. What a check or a count had shown before is open again.
 pub(crate) fn changed(w: &mut Work, task: &Task, why: &str) -> Result<(), Error> {
     count_change(w, task, why, false, None)
@@ -270,30 +295,14 @@ impl Seen {
         self.owed.store(true, Ordering::SeqCst);
     }
 
-    /// The other tasks that somebody may still work on in the folder of this one, or in one above or below it.
-    pub fn beside(&self) -> Result<Vec<Task>, Error> {
-        let sql = "SELECT id, project FROM goal_tasks WHERE id <> $1 AND state IN ('waiting', 'running', 'paused') ORDER BY id";
-        let rows = self.task.db().look(|w| w.rows(sql, &[&self.task.id().0]))?;
-        let is_here = |r: &&Row| {
-            let given = PathBuf::from(r.get::<_, &str>(1));
-            let there = given.canonicalize().unwrap_or(given);
-            [&self.project, self.settings.project()].iter().any(|p| there.starts_with(p) || p.starts_with(&there))
-        };
-        Ok(rows.iter().filter(is_here).map(|r| Task::new(View::new(self.task.db(), TaskId(r.get(0))), self.task.who())).collect())
-    }
-
-    /// Opens the goals of those tasks too. Each in a step of its own, so that two sessions never wait for each other in a circle.
-    pub fn tells_others(&self, why: &str, step: fn(&mut Work, &Task, &str) -> Result<(), Error>) -> Result<(), Error> {
-        for other in self.beside()? {
-            let why = format!("{why} It was for task {}.", self.task.id());
-            other.once(|w| if lock(w, other.id())?.has_ended() { Ok(()) } else { step(w, &other, &why) })?;
-        }
-        Ok(())
+    /// The other tasks that somebody may still work on in the folder of this one, or in one above or below it, or where these files are.
+    pub fn beside(&self, files: &[PathBuf]) -> Result<Vec<Task>, Error> {
+        beside(&self.task, &[&self.project, self.settings.project()], files)
     }
 
     /// A check of this task changed files, and its own goals know it already.
     pub fn check_changed(&self, why: &str) -> Result<(), Error> {
-        let told = self.tells_others(why, |w, task, why| changed_by_check(w, task, why, None));
+        let told = tell(&self.task, self.beside(&[])?, why, |w, task, why| changed_by_check(w, task, why, None));
         if told.is_err() {
             self.owes();
         }
@@ -303,15 +312,16 @@ impl Seen {
     /// Saves that files may have changed, if that is still to be done. No proof can be looked for before.
     pub fn settle(&self) -> Result<(), Error> {
         if self.owed.load(Ordering::SeqCst) {
-            self.note_change("A call may have changed files, and that could not be saved at once.")?;
+            let files: Vec<_> = self.now().touched.iter().cloned().collect();
+            self.note_change("A call may have changed files, and that could not be saved at once.", &files)?;
         }
         Ok(())
     }
 
-    fn note_change(&self, why: &str) -> Result<(), Error> {
+    fn note_change(&self, why: &str, files: &[PathBuf]) -> Result<(), Error> {
         self.owed.store(true, Ordering::SeqCst);
         self.task.once(|w| if lock(w, self.task.id())?.has_ended() { Ok(()) } else { changed(w, &self.task, why) })?;
-        self.tells_others(why, changed)?;
+        tell(&self.task, self.beside(files)?, why, changed)?;
         self.owed.store(false, Ordering::SeqCst);
         Ok(())
     }
@@ -350,7 +360,8 @@ impl Seen {
             call.insert(w, &self.task, &self.session).map(|_| ())
         })?;
         if changes {
-            self.tells_others(&opened(tool), changed)?;
+            let files = begun.as_ref().map_or(&[][..], |b| &b.files);
+            tell(&self.task, self.beside(files)?, &opened(tool), changed)?;
             self.owed.store(false, Ordering::SeqCst);
         }
         Ok(())
@@ -387,6 +398,12 @@ impl Hooks for Sees {
             Access::Shell(c) => named(c, call.project),
             _ => real.iter().map(|p| folder_of(p)).collect(),
         };
+        let files = match call.access {
+            // The folders that its text names. It may change something there.
+            Access::Shell(_) => folders.clone(),
+            Access::Change(_) | Access::Within(_) => real.to_vec(),
+            _ => vec![],
+        };
         {
             let mut now = self.0.now();
             if let Some(c) = now.checks.iter_mut().find(is_this) {
@@ -397,15 +414,16 @@ impl Hooks for Sees {
             now.checks.retain(|c| c.agent != call.agent.id);
             now.others |= call.leaves || matches!(call.access, Access::Web(_) | Access::Outside);
             now.folders.extend(folders);
+            now.touched.extend(files.iter().cloned());
         }
-        let mut begun = Begun { agent: call.agent.id, tool: call.tool.into(), input: call.input.clone(), does, path, sum: None };
+        let mut begun = Begun { agent: call.agent.id, tool: call.tool.into(), input: call.input.clone(), does, path, sum: None, files };
         let seen = self.0.clone();
         Box::pin(async move {
             let look = move || {
                 match does {
                     // Said first, so that no goal stands as proven while it runs, or after a crash.
                     Does::MayChange => {
-                        let said = seen.note_change(&opened(&begun.tool));
+                        let said = seen.note_change(&opened(&begun.tool), &begun.files);
                         said.map_err(|e| format!("It can't be saved that it may change files: {e}"))?;
                     }
                     Does::Reads => begun.sum = begun.path.as_deref().filter(|p| is_readable(p)).and_then(|p| sum(p).ok()),

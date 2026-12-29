@@ -30,6 +30,7 @@ use crate::types::*;
 use crate::{note, Error, Goals, Report, Running, Task, Tools};
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Ended, WRAP_UP};
+use misan_harness::loops;
 use misan_harness::model::{Message, Model, ModelError};
 use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then, Told, Who, CARRIED_BYTES};
 use misan_harness::review::Review;
@@ -68,6 +69,8 @@ const USER_THINKS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const LOOKS: Duration = Duration::from_secs(5);
 /// With this the agent says that it can't go on without the user.
 const NEEDS: &str = "NEEDS THE USER:";
+/// The same without its last sign, which can stand behind stars.
+const NEEDS_IT: &str = "NEEDS THE USER";
 /// The tool with which an agent says that a goal is reached.
 const DONE: &str = "GoalDone";
 /// The longest wait for a command in the background, once the agent has nothing else to do. It is no longer than a quarter of the
@@ -82,6 +85,9 @@ const SUGGEST: &str = "GoalSuggest";
 /// What the user hears if the last work can have reached the goal without anyone looking.
 const UNLOOKED: &str = "The proof was not looked at after the last work, so the goal may be reached already. It is looked at \
                         when the work goes on and the agent stops.";
+/// The same if a look had begun.
+const CUT_OFF: &str = "The last look at the proof was cut off, so the goal may be reached already. It is looked at again when the work goes on \
+                       and the agent stops.";
 
 /// What came of a look at the goals.
 #[derive(Clone, Debug, PartialEq)]
@@ -127,6 +133,9 @@ struct Seen {
     did: bool,
     /// Something may have changed since the round began.
     acted: bool,
+    /// The agent said so in a turn that the loop guard ended, so it still has to be looked at. And whether it was told to end its turn for that.
+    claims: bool,
+    was_told_to_end: bool,
     /// Why nobody looked at the proof in this round, if that has a reason that the agent should know.
     skipped: String,
     /// Something may have changed, and no look came to its end since.
@@ -245,6 +254,17 @@ fn without_times(text: &str) -> String {
             && matches!(&w[number.len()..], "s" | "ms" | "us" | "ns" | "sec" | "secs" | "seconds" | "min" | "µs")
     };
     text.split_whitespace().filter(|w| !is_time(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// What the agent needs from the user, if it says so. Small models like to write it in bold, as a heading or as a quote.
+fn needs(answer: &str) -> Option<&str> {
+    let is_mark = |c: char| c.is_whitespace() || matches!(c, '*' | '_' | '#' | '>');
+    let marks = ['*', '_'];
+    let rest = answer.trim_start_matches(is_mark).strip_prefix(NEEDS_IT)?.trim_start_matches(marks).strip_prefix(':')?;
+    let rest = rest.trim_start_matches(marks).trim();
+    // The end of what began before it.
+    let is_open = |mark: &str| rest.ends_with(mark) && rest.matches(mark).count() % 2 == 1;
+    Some(["**", "__"].iter().find(|m| is_open(m)).map_or(rest, |m| rest[..rest.len() - m.len()].trim_end()))
 }
 
 fn end_of(text: &str, most: usize) -> &str {
@@ -552,11 +572,21 @@ impl Inner {
             }
             let (id, path, words) = (l.id, in_one_line(&l.path), short(&in_one_line(&l.words), WHY));
             let (text, offers) = match l.state {
-                LimitState::On => (
+                LimitState::On => {
+                    let (me, limit) = (self.clone(), l.clone());
+                    let project = locked(&self.place).as_ref().map(|p| p.settings.project().to_path_buf()).unwrap_or_default();
+                    let before = match aside(move || me.task().changed_before(&limit, &project)).await {
+                        Ok(all) if all.is_empty() => String::new(),
+                        Ok(all) => {
+                            let more = if all.len() > FILES { format!("\nand {} more", all.len() - FILES) } else { String::new() };
+                            format!("\nBut the agent worked there already:\n{}{more}", all[..all.len().min(FILES)].join("\n"))
+                        }
+                        Err(e) => format!("\nWhether the agent changed something there already could not be looked up: {e}"),
+                    };
                     // It says nothing of whose words these are, since the user can have let one hold that an agent suggested.
-                    format!("Nobody may change {path} in this task from now on: \"{words}\". You can drop this limit ({id})."),
-                    vec!["drop_limit"],
-                ),
+                    let text = format!("Nobody may change {path} in this task from now on: \"{words}\". You can drop this limit ({id}).{before}");
+                    (text, vec!["drop_limit"])
+                }
                 _ => (
                     format!(
                         "An agent suggests that nobody may change {path} in this task: \"{words}\". It doesn't hold unless you say so. \
@@ -635,7 +665,17 @@ impl Inner {
             Some(Wish::Pause) => return Next::Leave,
             None => {}
         }
+        self.tells_of_budget();
         if self.meter.is_used_up() { self.no_more() } else { Next::GoOn }
+    }
+
+    /// Tells the user if somebody changed the budget past the program.
+    fn tells_of_budget(&self) {
+        if self.meter.was_changed() {
+            let text = "The budget was changed in the database while the agent worked, and not by you. A command can have done it. It was put back, \
+                        so look at what the agent ran.";
+            self.tells_user(text, json!({}));
+        }
     }
 
     /// The budget is used up. There is one wrap-up for each budget, also over a restart.
@@ -728,6 +768,11 @@ impl Inner {
         }
         Ok(match ended {
             Ok(Ended::Stopped) => Next::End(End::Stopped),
+            // The agent only repeats that it is done, so its turn never came to the look at the proof. Once, it is told how.
+            Ok(Ended::EndedBy { plugin, .. }) if plugin == loops::NAME && self.ends_for_a_look() => self.goes_on(
+                "You said that the goal is reached, and its proof is looked at once your turn ends. End your turn now, so that the proof is \
+                 looked at, and make no other call.\n",
+            ),
             // Another plugin or the loop guard.
             Ok(Ended::EndedBy { plugin, why }) => self.blocked(&format!("The plugin {plugin} ended the work: {why}")),
             Ok(Ended::Refused(why)) => {
@@ -750,8 +795,16 @@ impl Inner {
                         s.away += 1;
                         s.away
                     };
-                    match locked(&self.waits).get(tries - 1).copied() {
-                        Some(wait) => Next::Again(wait),
+                    let wait = locked(&self.waits).get(tries - 1).copied();
+                    match wait {
+                        Some(wait) => {
+                            if tries == 1 {
+                                let (why, wait) = (self.reason(&e.to_string()), in_words(wait));
+                                let text = format!("The model can't be asked, so the goal waits. It is tried again in {wait}. {why}");
+                                self.tells_user(&text, json!({}));
+                            }
+                            Next::Again(wait)
+                        }
                         None => self.blocked(&format!("The model can't be asked. {e}")),
                     }
                 }
@@ -769,10 +822,19 @@ impl Inner {
         tools.map_or_else(|| locked(&self.seen).says_done, |t| t.claimed().is_some())
     }
 
+    /// Whether the agent said that a goal is reached, in a turn that was ended before anyone looked. Only once until there is a look.
+    fn ends_for_a_look(&self) -> bool {
+        let claims = self.claims_done();
+        let mut s = locked(&self.seen);
+        let is_first = claims && !std::mem::replace(&mut s.was_told_to_end, true);
+        s.claims |= is_first;
+        is_first
+    }
+
     /// Whether the agent has nothing to do but to wait for something that it started in the background, and that still runs. Then
     /// neither a failed check nor an idle round says that it is stuck.
     fn waits_for_news(&self, answer: &str) -> bool {
-        if answer.trim_start().starts_with(NEEDS) || !self.jobs().is_some_and(|j| !j.running().is_empty()) {
+        if needs(answer).is_some() || !self.jobs().is_some_and(|j| !j.running().is_empty()) {
             return false;
         }
         let s = locked(&self.seen);
@@ -828,7 +890,7 @@ impl Inner {
             }
             (s.looked.take(), s.did, s.skipped.clone())
         };
-        if let Some(needs) = answer.trim_start().strip_prefix(NEEDS) {
+        if let Some(needs) = needs(answer) {
             let asked = if missed.is_empty() { String::new() } else { format!("\nNobody answered:\n{missed}") };
             return Next::End(End::NeedsUser(format!("{}{asked}", self.reason(needs))));
         }
@@ -1005,16 +1067,23 @@ impl Inner {
         let said = short(&self.hide(said.unwrap_or_default()), SAID);
         // What nobody may change is compared before it ends or pauses. A task that somebody else has now is left alone.
         let saved = self.meter.save().await;
+        self.tells_of_budget();
         if !matches!(saved, Err(ref e) if !matches!(e, Error::Away(_) | Error::Busy(_))) {
             self.looks_over().await;
         }
+        let kept_back = self.kept_back().await.ok().flatten();
         let more = {
             let s = locked(&self.seen);
             match end {
-                Some(End::OutOfBudget) if s.is_unlooked => UNLOOKED,
+                Some(End::OutOfBudget) if s.is_looking => CUT_OFF.into(),
+                // More budget alone would not help then.
+                Some(End::OutOfBudget) if s.is_unlooked && let Some(why) = kept_back => {
+                    format!("{why} So the goal may be reached already. When the work goes on, the agent has to close them first.")
+                }
+                Some(End::OutOfBudget) if s.is_unlooked => UNLOOKED.into(),
                 // Else the reason says it.
-                Some(End::Blocked(_)) if s.is_unlooked && s.skipped.is_empty() => UNLOOKED,
-                _ => "",
+                Some(End::Blocked(_)) if s.is_unlooked && s.skipped.is_empty() => UNLOOKED.into(),
+                _ => String::new(),
             }
         };
         let (me, wish, runs) = (self.clone(), *locked(&self.wish), self.commands());
@@ -1044,7 +1113,7 @@ impl Inner {
                     })?;
                 }
                 let done = match end {
-                    Some(end) => me.run.end_with(&end, more),
+                    Some(end) => me.run.end_with(&end, &more),
                     None if wish == Some(Wish::Pause) => task.pause(""),
                     None => Ok(()),
                 };
@@ -1058,10 +1127,13 @@ impl Inner {
         Ok(Report { runs, ..report })
     }
 
-    /// What is left on the agent's own list. If that is nothing, its answer means that it is done.
-    async fn open_items(self: &Arc<Self>) -> Result<Vec<NodeId>, Error> {
+    /// Why it is too early to look at the proof, if something is left on the agent's own list. Else its answer means that it is done.
+    async fn kept_back(self: &Arc<Self>) -> Result<Option<String>, Error> {
         let me = self.clone();
-        aside(move || me.task().view().open_items()).await
+        let open = aside(move || me.task().view().open_items()).await?;
+        let more = if open.len() > ITEMS { format!(" and {} more", open.len() - ITEMS) } else { String::new() };
+        let some = open.iter().take(ITEMS).map(NodeId::to_string).collect::<Vec<_>>().join(", ");
+        Ok((!open.is_empty()).then(|| format!("The proof was not looked at, since work items are still open: {some}{more}.")))
     }
 }
 
@@ -1155,30 +1227,32 @@ impl Hooks for Watch {
     fn turn_ending<'a>(&'a self, turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
         Box::pin(async move {
             let me = &self.0;
-            if turn.agent.name.is_some() || turn.answer.trim_start().starts_with(NEEDS) {
+            if turn.agent.name.is_some() || needs(turn.answer).is_some() {
                 return None;
             }
-            if !me.claims_done() {
+            let claims = me.claims_done();
+            if !(std::mem::take(&mut locked(&me.seen).claims) || claims) {
                 // Their news bring the agent back.
                 if me.helpers_work() {
                     return None;
                 }
-                let open = match me.open_items().await {
-                    Ok(open) => open,
+                match me.kept_back().await {
+                    Ok(None) => {}
+                    Ok(Some(why)) => {
+                        locked(&me.seen).skipped = why;
+                        return None;
+                    }
                     // That is not the same as none.
                     Err(e) => {
                         locked(&me.seen).looked = Some(Looked::Unknown(format!("Which work items are still open is not known. {e}")));
                         return None;
                     }
-                };
-                if !open.is_empty() {
-                    let more = if open.len() > ITEMS { format!(" and {} more", open.len() - ITEMS) } else { String::new() };
-                    let some = open.iter().take(ITEMS).map(NodeId::to_string).collect::<Vec<_>>().join(", ");
-                    locked(&me.seen).skipped = format!("The proof was not looked at, since work items are still open: {some}{more}.");
-                    return None;
                 }
             }
-            locked(&me.seen).is_looking = true;
+            {
+                let mut s = locked(&me.seen);
+                (s.is_looking, s.was_told_to_end) = (true, false);
+            }
             let limit = me.meter.clock.worked().saturating_add(me.look);
             let looked = tokio::select! {
                 looked = self.1.looks(me.task(), turn) => Some(looked),

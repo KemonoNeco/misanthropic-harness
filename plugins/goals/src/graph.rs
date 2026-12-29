@@ -167,11 +167,13 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
                        VALUES($1, $2, $3, $4, $5, $6, $7, $8)";
             w.run(sql, &[&id.0, &node, &kind, &tool, &command, &time, &pattern, &percent])?;
             // The files that a number is about, so that none can be hidden later.
+            let (names, sums): (Vec<&str>, Vec<Option<&str>>) = about[n].iter().map(|(n, s)| (n.as_str(), s.as_deref())).unzip();
             let sql = "INSERT INTO goal_things(task, what, name) SELECT $1, 'file', * FROM unnest($2::text[]) ON CONFLICT DO NOTHING";
-            w.run(sql, &[&id.0, &about[n]])?;
-            let sql = "INSERT INTO goal_about(task, node, thing) SELECT task, $3, id FROM goal_things
-                       WHERE task = $1 AND what = 'file' AND name = ANY($2)";
-            w.run(sql, &[&id.0, &about[n], &node])?;
+            w.run(sql, &[&id.0, &names])?;
+            let sql = "INSERT INTO goal_about(task, node, thing, hash) SELECT t.task, $4, t.id, f.hash
+                       FROM unnest($2::text[], $3::text[]) f(name, hash) JOIN goal_things t ON t.name = f.name
+                       WHERE t.task = $1 AND t.what = 'file'";
+            w.run(sql, &[&id.0, &names, &sums, &node])?;
         }
         sums.insert(w, id)?;
         note(w, id, "user", "added", None, &sums.say())?;
@@ -216,7 +218,7 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
 }
 
 /// The nodes of a task, or this one if it is there.
-fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, Error> {
+pub(crate) fn nodes(w: &mut Work, task: TaskId, one: Option<NodeId>) -> Result<Vec<Node>, Error> {
     let sql = "SELECT n.id, n.kind, n.state, n.text, n.why, n.from_others, n.folders, n.session, n.made, n.changed,
                    p.kind, p.tool, p.command, p.seconds, p.pattern, p.percent
                FROM goal_nodes n LEFT JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
@@ -348,8 +350,9 @@ impl View {
     }
 }
 
-/// Why goals are open again once a task goes on after its end.
+/// Why goals are open again once a task goes on after its end or a pause, in which nobody noted what changed.
 const ENDED: &str = "The task had ended, and files may have changed since.";
+const PAUSED: &str = "The task was paused, and files may have changed since.";
 
 /// The name that says what it is for in a later task.
 pub type Earlier = View;
@@ -572,8 +575,7 @@ impl Task {
             TaskState::Waiting | TaskState::Running => Ok(()),
             old => {
                 self.become_(w, TaskState::Waiting, "")?;
-                // Nothing was noted in it since it ended.
-                if old.has_ended() { changed(w, self, ENDED) } else { Ok(()) }
+                changed(w, self, if old.has_ended() { ENDED } else { PAUSED })
             }
         })
     }
@@ -599,7 +601,11 @@ impl Task {
             if waits.is_some() {
                 note(w, self.id(), &self.who, TaskState::Waiting.name(), None, "")?;
             }
-            if state.has_ended() { changed(w, self, ENDED) } else { Ok(()) }
+            match state {
+                TaskState::Waiting | TaskState::Running => Ok(()),
+                TaskState::Paused => changed(w, self, PAUSED),
+                _ => changed(w, self, ENDED),
+            }
         })
     }
 
@@ -611,6 +617,8 @@ impl Task {
                        state = coalesce($5, state), why = CASE WHEN $5 IS NULL THEN why ELSE '' END,
                        ended = CASE WHEN $5 IS NULL THEN ended END WHERE id = $1";
         w.run(sql, &[&self.id().0, &rounds, &tokens, &time, &state.map(TaskState::name)])?;
+        // As it is kept, so that it can be told from one that nobody said.
+        let b = Budget { time: Duration::from_secs(time.unsigned_abs()), ..*b };
         note(w, self.id(), &self.who, "budget", None, &b.to_string())
     }
 

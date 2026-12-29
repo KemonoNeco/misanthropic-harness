@@ -8,7 +8,9 @@
 
 use crate::graph::{paths, Said};
 use crate::claims::may_write;
-use crate::{clean, lock_graph, note, wrong, Claim, Error, Limit, LimitState, Task, View, Words};
+use crate::frozen::in_one_line;
+use crate::meter::short;
+use crate::{clean, lock_graph, note, wrong, Call, Claim, Error, Limit, LimitState, Task, View, Words};
 use misan_database::{Row, Work};
 use misan_harness::effects::{changed_files, goes_to};
 use misan_harness::plugin::{Look, Registry};
@@ -26,7 +28,9 @@ const MOST: i64 = 50;
 pub(crate) const FILES: usize = 100_000;
 /// The most changes that are named in the event for the user.
 const NAMED: usize = 100;
-/// Stands in place of a checksum, which has 64 signs.
+/// Bytes of a command that is named to them.
+const COMMAND: usize = 300;
+/// Stands in place of a checksum, which begins with 64 signs.
 pub(crate) const UNREAD: &str = "unread";
 pub(crate) const TOO_MANY: &str = "too many";
 
@@ -132,6 +136,18 @@ pub(crate) fn sum(path: &Path) -> io::Result<String> {
     }
 }
 
+/// The same, and who may run it: a test that can't be started is no test any more, though it still says the same.
+pub(crate) fn sum_and_mode(path: &Path) -> io::Result<String> {
+    let sum = sum(path)?;
+    #[cfg(unix)]
+    {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&path.metadata()?.permissions()) & 0o111;
+        Ok(format!("{sum} {mode:o}"))
+    }
+    #[cfg(not(unix))]
+    Ok(sum)
+}
+
 /// The checksum of each file at or below a path, by its path from there, which is empty for the path itself. A link is not followed, and
 /// what it says counts. What can't be read is in it as [`UNREAD`].
 pub(crate) fn sums(root: &Path) -> BTreeMap<String, String> {
@@ -163,7 +179,7 @@ pub(crate) fn sums_and_links(root: &Path) -> (BTreeMap<String, String>, Vec<Path
                 return (found, links);
             }
             // It would wait for whoever writes to a pipe.
-            Ok(m) if m.is_file() => drop(found.insert(name, sum(&at).unwrap_or_else(|_| UNREAD.into()))),
+            Ok(m) if m.is_file() => drop(found.insert(name, sum_and_mode(&at).unwrap_or_else(|_| UNREAD.into()))),
             Ok(m) if m.is_symlink() => {
                 let to = std::fs::read_link(&at).map_or(UNREAD.into(), |to| format!("link to {}", clean(&display(&to))));
                 found.insert(name, to);
@@ -308,6 +324,40 @@ impl Task {
         let mut all = vec![];
         let done = self.compare(project, false, &mut all);
         (all, done)
+    }
+
+    /// What calls of this task may have changed there, a line for each. For a limit that is new, since its words were there from the start.
+    pub(crate) fn changed_before(&self, limit: &Limit, project: &Path) -> Result<Vec<String>, Error> {
+        let held = Held { view: self.view().clone(), now: Arc::new(Mutex::new(vec![limit.path.clone()])) };
+        let (root, last) = (project.join(&limit.path), "before this limit was known");
+        let one = |c: Call| {
+            if c.tool == "Read" || c.by_harness || !c.ran {
+                return None;
+            }
+            if let Some(path) = c.path.filter(|_| !c.error) {
+                return project.join(&path).starts_with(&root).then(|| format!("{path} was changed by the {} call {}, {last}", c.tool, c.id));
+            }
+            // One that failed can have changed something first.
+            let input: serde_json::Value = serde_json::from_str(&c.input).ok()?;
+            let command = input["command"].as_str()?;
+            held.named(command, project)?;
+            Some(format!("The {} call {} may have changed something there, {last}: {}", c.tool, c.id, short(command, COMMAND)))
+        };
+        Ok(self.view().calls(0)?.into_iter().filter_map(one).map(|l| in_one_line(&l)).collect())
+    }
+
+    /// The same, kept in a change of the task, so that the report has it.
+    pub(crate) fn keep_changed_before(&self, limit: &Limit, project: &Path) -> Result<(), Error> {
+        let known = self.view().broken_limits()?;
+        let mut all = self.changed_before(limit, project)?;
+        all.retain(|l| !known.contains(l));
+        let more = all.len().saturating_sub(NAMED);
+        all.truncate(NAMED);
+        if all.is_empty() {
+            return Ok(());
+        }
+        let more = if more > 0 { format!("\nand {more} more") } else { String::new() };
+        self.once(|w| note(w, self.id(), self.who(), "changed", None, &format!("{}{more}", all.join("\n"))))
     }
 
     /// Keeps how the files below new limits are, for a later [`Task::look_over`]. Those that were looked at are left to that.

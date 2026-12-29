@@ -62,7 +62,7 @@ impl Background {
         if let Err(e) = sink.open(&format!("task-{id}")).await {
             return Output::error(format!("Did not start: no file for the output could be made: {e}."));
         }
-        let mut process = match program.start(command, job.settings()) {
+        let mut process = match program.start(command, job) {
             Ok(p) => p,
             Err(e) => return Output::error(e),
         };
@@ -404,7 +404,7 @@ impl Tool for Monitor {
         let (program, jobs, notices) = (self.program.clone(), self.jobs.clone(), self.notices.clone());
         Box::pin(async move {
             let Ok(a) = args::<WatchArgs>("Monitor", job.input()) else { return Output::error("Wrong arguments.") };
-            let mut process = match program.start(&a.command, job.settings()) {
+            let mut process = match program.start(&a.command, &job) {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };

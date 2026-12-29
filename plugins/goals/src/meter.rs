@@ -53,12 +53,17 @@ pub fn wrap_up_most(budget: &Budget) -> Duration {
 pub(crate) struct Kept {
     pub state: TaskState,
     pub budget: Budget,
+    /// The budget was another one in the database, and nobody said so. It is put back.
+    pub was_changed: bool,
 }
 
 impl Running {
     /// Saves what was used, and whether the wrap-up was given. The numbers are whole sums, so saying it twice changes nothing.
     /// Of a task that has ended, nothing can change any more. Fails if the task isn't ours.
-    pub(crate) fn spend(&self, used: &Budget, wrapped: bool) -> Result<Kept, Error> {
+    ///
+    /// `ours` is the budget as it was known last. Each change by the user is noted, so one that isn't was made past the program, such as by a
+    /// command that gets at the database.
+    pub(crate) fn spend(&self, used: &Budget, wrapped: bool, ours: &Budget) -> Result<Kept, Error> {
         let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         self.task().db().work(|w| {
             self.held.check(w)?;
@@ -74,7 +79,16 @@ impl Running {
                 tokens: r.get::<_, i64>(1).unsigned_abs(),
                 time: Duration::from_secs(r.get::<_, i64>(2).unsigned_abs()),
             };
-            Ok(Kept { state, budget })
+            let sql = "SELECT words FROM goal_events WHERE task = $1 AND what = 'budget' ORDER BY id DESC LIMIT 1";
+            let is_said = |r: &misan_database::Row| r.get::<_, &str>(0) == budget.to_string();
+            if budget == *ours || w.rows(sql, &[&self.task().id().0])?.first().is_some_and(is_said) {
+                return Ok(Kept { state, budget, was_changed: false });
+            }
+            if !state.has_ended() {
+                let sql = "UPDATE goal_tasks SET budget_rounds = $2, budget_tokens = $3, budget_seconds = $4 WHERE id = $1";
+                w.run(sql, &[&self.task().id().0, &i64::from(ours.rounds), &whole(ours.tokens), &seconds(ours.time)])?;
+            }
+            Ok(Kept { state, budget: *ours, was_changed: true })
         })
     }
 }
@@ -219,6 +233,8 @@ pub(crate) struct Meter {
     /// Saves are written one after another, each with what is so then. So no older number follows a newer one.
     saving: Mutex<()>,
     freed: Notify,
+    /// Somebody changed the budget past the program, and the user hasn't heard of it.
+    was_changed: AtomicBool,
 }
 
 impl Meter {
@@ -236,7 +252,7 @@ impl Meter {
             ratio: 1.0,
             is_used_up: false,
         };
-        Meter { run, clock: Clock::default(), now: Mutex::new(now), saving: Mutex::default(), freed: Notify::new() }
+        Meter { run, clock: Clock::default(), now: Mutex::new(now), saving: Mutex::default(), freed: Notify::new(), was_changed: AtomicBool::new(false) }
     }
 
     /// One more session works on the task. All of them share the budget.
@@ -279,6 +295,11 @@ impl Meter {
         Budget { rounds: now.rounds, tokens: now.tokens(), time: now.before.time + self.clock.worked() }
     }
 
+    /// Whether somebody changed the budget past the program since this was asked last.
+    pub fn was_changed(&self) -> bool {
+        self.was_changed.swap(false, Ordering::SeqCst)
+    }
+
     /// Whether nothing more can be done but to wrap up. A request can have found no room though a few tokens are left.
     pub fn is_used_up(&self) -> bool {
         let used = self.used();
@@ -300,14 +321,15 @@ impl Meter {
         let me = self.clone();
         let save = move || {
             let _alone = locked(&me.saving);
-            let (mut used, (wrapped, foreseen)) = (me.used(), {
+            let (mut used, (wrapped, foreseen, ours)) = (me.used(), {
                 let now = locked(&me.now);
-                (now.wrapped, now.foreseen)
+                (now.wrapped, now.foreseen, now.budget)
             });
             used.tokens = used.tokens.saturating_add(foreseen);
-            let kept = me.run.spend(&used, wrapped);
+            let kept = me.run.spend(&used, wrapped, &ours);
             match &kept {
                 Ok(k) => {
+                    me.was_changed.fetch_or(k.was_changed, Ordering::SeqCst);
                     let mut now = locked(&me.now);
                     // More was allowed meanwhile.
                     now.is_used_up &= k.budget.tokens <= now.budget.tokens;

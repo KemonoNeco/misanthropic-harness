@@ -200,3 +200,17 @@ async fn a_check_that_writes_new_files_into_what_is_frozen_is_told_to_the_user()
     p.run([says("done")], YES).await;
     assert_eq!(p.states(), [State::Proven]);
 }
+
+/// A test that can't be started is no test any more, though it still says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frozen_file_that_can_not_be_run_any_more_was_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Proving::new(&[check("for t in tests/*; do test ! -x $t || $t || exit 1; done")], &["tests"], |d| {
+        std::fs::create_dir(d.join("tests")).unwrap();
+        std::fs::write(d.join("tests/check"), "#!/bin/bash\ngrep -q right src.txt\n").unwrap();
+        std::fs::set_permissions(d.join("tests/check"), PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(d.join("src.txt"), "wrong").unwrap();
+    });
+    p.run([bash("chmod -x tests/check"), says("done"), says("done"), says("done")], YES).await;
+    assert_eq!((p.states(), p.task().view().changed_frozen().unwrap()), (vec![State::Open], vec!["tests/check was changed".to_string()]));
+}

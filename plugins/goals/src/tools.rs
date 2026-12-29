@@ -596,13 +596,18 @@ impl Tool for GoalTool {
         &self.spec
     }
 
-    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
         let hands_over = match self.which.ask(input)? {
             // Other agents read all of these, so none may hold what this one may not do.
             Ask::Plan(a) => Some(format!("{}\n{}", a.text, a.why)),
             Ask::Note(a) => Some(a.text),
             Ask::Done(a) => Some(a.text),
             Ask::Withdraw(a) => Some(a.why),
+            // A limit is read by the others too. A path that is there names only what is kept from change, which hands on nothing.
+            Ask::Suggest(a) if matches!(a.kind, Wish::Limit) => {
+                let path = a.path.filter(|p| project.join(p).symlink_metadata().is_err()).unwrap_or_default();
+                Some(format!("{}\n{path}", a.text))
+            }
             // These are for the user.
             Ask::Suggest(_) | Ask::Look(_) => None,
         };
@@ -855,6 +860,7 @@ impl Tools {
                 self.held.load().map_err(say)?;
                 // How it is now, so that a command that changes it is noticed. It is told where that is looked at.
                 let kept = self.task.first_look(project);
+                let kept = kept.and_then(|()| self.task.keep_changed_before(&limit, project));
                 let but = kept.err().map(|e| format!(" But how it is now could not be kept: {e}")).unwrap_or_default();
                 let missing = !project.join(&limit.path).exists();
                 let none = if missing { " Nothing is there so far, so look whether the path is right." } else { "" };

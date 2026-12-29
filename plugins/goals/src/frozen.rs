@@ -4,8 +4,8 @@
 //! after each check. What looks like a test and isn't frozen is only told to the user.
 
 use crate::calls::changed;
-use crate::forbids::{differences, place, sum, sums, sums_and_links, FILES, TOO_MANY, UNREAD};
-use crate::{lock_graph, wrong, Error, Task, View};
+use crate::forbids::{differences, place, sum_and_mode, sum_of, sums, sums_and_links, FILES, TOO_MANY, UNREAD};
+use crate::{lock_graph, note, wrong, Error, Task, View};
 use misan_database::Work;
 use misan_harness::plugin::{Look, Registry};
 use misan_harness::settings::{display, Settings};
@@ -138,7 +138,7 @@ fn tests(project: &Path, frozen: &[PathBuf]) -> Option<BTreeMap<String, String>>
     }
     for path in all.into_iter().take(WATCHED) {
         let name = crate::calls::name_of(settings.project(), &path);
-        found.insert(name, sum(&path).unwrap_or_else(|_| UNREAD.into()));
+        found.insert(name, sum_and_mode(&path).unwrap_or_else(|_| UNREAD.into()));
     }
     Some(found)
 }
@@ -171,6 +171,18 @@ pub(crate) fn register(project: &Path, frozen: &[PathBuf], to: &mut Registry) {
 }
 
 impl View {
+    /// One checksum of all that is frozen, and the number of the last time that the user froze it anew.
+    pub(crate) fn frozen_sum(&self) -> Result<(String, i64), Error> {
+        let sql = "SELECT root, path, hash FROM goal_frozen WHERE task = $1 AND root <> '' ORDER BY root COLLATE \"C\", path COLLATE \"C\"";
+        let last = "SELECT coalesce(max(id), 0) FROM goal_events WHERE task = $1 AND what = 'frozen'";
+        let (roots, rows, froze) = self.db().look(|w| {
+            let roots: Vec<String> = w.rows("SELECT frozen FROM goal_tasks WHERE id = $1", &[&self.id().0])?[0].get(0);
+            Ok::<_, Error>((roots, w.rows(sql, &[&self.id().0])?, w.rows(last, &[&self.id().0])?[0].get(0)))
+        })?;
+        let rows = rows.iter().flat_map(|r| (0..3).map(|i| r.get::<_, String>(i)));
+        Ok((sum_of(&roots.into_iter().chain(rows).collect::<Vec<_>>().join("\n")), froze))
+    }
+
     /// The checksums that were kept, by what was frozen.
     fn kept(&self) -> Result<BTreeMap<String, BTreeMap<String, String>>, Error> {
         let rows = self.db().look(|w| w.rows("SELECT root, path, hash FROM goal_frozen WHERE task = $1", &[&self.id().0]))?;
@@ -236,6 +248,7 @@ impl Task {
             lock_graph(w, self.id())?;
             w.run("DELETE FROM goal_frozen WHERE task = $1 AND root <> ''", &[&self.id().0])?;
             now.insert(w, self.id())?;
+            note(w, self.id(), self.who(), "frozen", None, &now.say())?;
             changed(w, self, "The user froze the files anew.")
         })
     }

@@ -3,7 +3,7 @@
 //! The database itself refuses what no program may do, whatever goes wrong in one:
 //! - a state that a kind of node doesn't have,
 //! - a link or evidence that leads to another task, since each names its task beside the node,
-//! - any change to the graph of a task that has ended.
+//! - any change to the graph of a task that has ended, and to the proof of a goal.
 //!
 //! Nothing is kept of the values of columns with text (`SET STATISTICS 0`), since it would stay when they are deleted.
 
@@ -199,6 +199,12 @@ pub(crate) const STEPS: &[&str] = &["
         RETURN NEW;
     END $$;
     CREATE TRIGGER goal_stays BEFORE UPDATE ON goal_tasks FOR EACH ROW EXECUTE FUNCTION goal_task_stays();
+    -- The user sets a proof with a new task, so whoever changes one is somebody else.
+    CREATE FUNCTION goal_proof_stays() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE EXCEPTION 'The proof of a goal never changes' USING ERRCODE = 'MG001';
+    END $$;
+    CREATE TRIGGER goal_proof_stays BEFORE UPDATE ON goal_proofs FOR EACH ROW EXECUTE FUNCTION goal_proof_stays();
     DO $$ DECLARE
         t TEXT;
         c TEXT;

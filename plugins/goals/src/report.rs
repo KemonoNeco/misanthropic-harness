@@ -3,13 +3,18 @@
 
 use crate::frozen::in_one_line;
 use crate::meter::short;
+use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, View};
+use std::collections::HashMap;
 use std::fmt;
 
 /// Bytes of a goal, and of what the agent said last.
 const GOAL: usize = 1_000;
 const SAID: usize = 6_000;
+/// Bytes of what a look said, and of its end by which it is known again in another text.
+const LOOK: usize = 1_500;
+const SAME: usize = 200;
 /// Files that are named under each heading.
 const FILES: usize = 100;
 
@@ -19,6 +24,9 @@ pub struct Report {
     pub task: TaskInfo,
     /// The goals of the task.
     pub goals: Vec<Node>,
+    /// What the last look at a goal brought, such as the end of what its check said: for each that is open, and for each that is proven by a
+    /// number.
+    pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
     /// What the agent said last. It is its own word: only a goal that is proven is reached.
@@ -38,6 +46,13 @@ pub struct Report {
 }
 
 impl View {
+    /// What the last look at each goal said.
+    fn last_looks(&self) -> Result<HashMap<i64, String>, Error> {
+        let sql = "SELECT DISTINCT ON (p.node) p.node, r.said FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                   WHERE r.task = $1 AND r.said <> '' ORDER BY p.node, r.id DESC";
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
     /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
     /// proven, and when the work has ended.
     pub fn report(&self) -> Result<Report, Error> {
@@ -45,8 +60,17 @@ impl View {
         let mut last = self.last_words()?;
         let of = |kind| graph.nodes.iter().filter(move |n: &&Node| n.kind == kind);
         let all = of(Kind::Item).filter(|n| n.state != State::Dropped).count();
+        let is_told = |n: &&Node| n.state == State::Open || (n.state == State::Proven && matches!(n.proof, Some(Proof::Measure { .. })));
+        // How the task stands is of use without it too.
+        let mut looks = self.last_looks().map_err(|e| format!("What it brought can't be read: {e}"));
+        let mut look = |n: &Node| match &mut looks {
+            Ok(all) => all.remove(&n.id.0),
+            Err(why) => Some(why.clone()),
+        };
+        let looks = of(Kind::Goal).filter(is_told).filter_map(|n| Some((n.id, look(n)?))).collect();
         Ok(Report {
             goals: of(Kind::Goal).cloned().collect(),
+            looks,
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
@@ -103,6 +127,13 @@ impl fmt::Display for Report {
             writeln!(f, "- [{mark}] {}", short(g.text.trim(), GOAL))?;
             if let Some(p) = &g.proof {
                 writeln!(f, "  Proven when {}", proof(p))?;
+            }
+            if let Some((_, said)) = self.looks.iter().find(|(id, _)| *id == g.id) {
+                let end = &said[said.ceil_char_boundary(said.len().saturating_sub(SAME))..];
+                // Why the task ended can say it already.
+                if !t.why.contains(end.trim()) {
+                    writeln!(f, "  The last look at it: {}", without_middle(said.trim(), LOOK))?;
+                }
             }
         }
         if self.items.1 > 0 {
