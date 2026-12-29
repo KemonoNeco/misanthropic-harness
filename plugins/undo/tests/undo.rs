@@ -97,6 +97,26 @@ fn what_was_changed_since_stays_unless_the_user_wants_it() {
 }
 
 #[test]
+fn a_file_where_a_folder_was_keeps_nothing_else_from_coming_back() {
+    let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let root = dir.path().canonicalize().unwrap();
+    let (a, b) = (root.join("a.txt"), root.join("notes/b.txt"));
+    std::fs::create_dir(root.join("notes")).unwrap();
+    std::fs::write(&a, "a").unwrap();
+    std::fs::write(&b, "b").unwrap();
+    let store = Store::open(kept.path()).unwrap();
+    let watched = store.watch("x", std::slice::from_ref(&root), never).unwrap();
+    std::fs::write(&a, "a2").unwrap();
+    std::fs::write(&b, "b2").unwrap();
+    let step: Step = watched.done().unwrap().unwrap();
+    std::fs::remove_dir_all(root.join("notes")).unwrap();
+    std::fs::write(root.join("notes"), "by the user").unwrap();
+    let back = store.back(step.id, None, false).unwrap();
+    assert!(back.done == [a.clone()] && back.left[0].0 == b, "{:?} {:?}", back.done, back.left);
+    assert_eq!((std::fs::read_to_string(&a).unwrap().as_str(), std::fs::read_to_string(root.join("notes")).unwrap().as_str()), ("a", "by the user"));
+}
+
+#[test]
 fn nothing_is_kept_of_a_script_that_changed_nothing_or_of_a_folder_that_is_too_large() {
     let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let root = dir.path().canonicalize().unwrap();

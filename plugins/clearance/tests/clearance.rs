@@ -381,6 +381,11 @@ async fn private_content_and_the_network_together_ask_whatever_is_allowed() {
 #[tokio::test]
 async fn each_usual_way_to_the_network_asks_once_something_private_was_read() {
     let w = World::new();
+    // Without this program, a commit is refused before anybody is asked.
+    let git_ai = std::process::Command::new("git-ai").arg("--version").output().is_ok_and(|o| o.status.success());
+    let is_refused = |command: &str, asked: &[String], sent: &str| {
+        !git_ai && command.contains("git commit") && asked.is_empty() && sent.contains("git-ai")
+    };
     let ways = include_str!("../../../crates/harness/src/effects/ways.txt").replace("\r\n", "\n");
     for way in ways.trim_end().split("\n\n") {
         let local = model("local", vec![w.read(), calls(&[("Bash", json!({"command": way}))])]);
@@ -388,15 +393,18 @@ async fn each_usual_way_to_the_network_asks_once_something_private_was_read() {
         c.settings = c.settings.ask("Bash").unwrap();
         say(&mut w.start(c, false).await, "go").await.unwrap();
         let asked = w.asked();
-        assert!(asked.len() == 1 && asked[0].contains("knows what is in"), "{way}: {asked:?}");
+        let is_asked = asked.len() == 1 && asked[0].contains("knows what is in");
+        assert!(is_asked || is_refused(way, &asked, &local.sent()), "{way}: {asked:?}");
     }
     // The same way of asking, for what stays here.
-    let local = model("local", vec![w.read(), calls(&[("Bash", json!({"command": "git commit -m 'git push'"}))])]);
+    let stays = "git commit -m 'git push'";
+    let local = model("local", vec![w.read(), calls(&[("Bash", json!({"command": stays}))])]);
     let mut c = w.config(&local);
     c.settings = c.settings.ask("Bash").unwrap();
     say(&mut w.start(c, false).await, "go").await.unwrap();
     let asked = w.asked();
-    assert!(asked.len() == 1 && !asked[0].contains("knows what is in"), "{asked:?}");
+    let is_asked = asked.len() == 1 && !asked[0].contains("knows what is in");
+    assert!(is_asked || is_refused(stays, &asked, &local.sent()), "{asked:?}");
 }
 
 #[test]

@@ -29,7 +29,8 @@ impl State {
     pub fn of(path: &Path) -> io::Result<State> {
         let m = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(State::None),
+            // Outside Windows, a path below something that is a file now gives the second one.
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => return Ok(State::None),
             Err(e) => return Err(e),
         };
         if !m.is_dir() && !m.is_file() {

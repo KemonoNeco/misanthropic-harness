@@ -1356,7 +1356,7 @@ impl Guard {
     async fn look_at(&self, command: &str, dots: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let (dots, deep) = (dots || command.contains("dotglob"), recurses(&command));
+            let (dots, deep) = (dots || command.contains("dotglob") || effects::has_powershell(&command), recurses(&command));
             let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), dots, deep);
             let files = effects::files(&command);
             let mut reading = (Decision::Unset, None);

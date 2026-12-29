@@ -42,7 +42,32 @@ pub fn files(text: &str) -> Vec<String> {
         let also: Vec<_> = found.iter().filter_map(|f| without_dots(f)).collect();
         found.extend(also);
     }
+    also_with_slashes(&text, &mut found);
     unique(found)
+}
+
+/// Whether a command may start PowerShell, whichever tool runs it.
+pub(crate) fn has_powershell(text: &str) -> bool {
+    let text = text.to_lowercase();
+    text.contains("pwsh") || text.contains("powershell")
+}
+
+/// Whether it may start a program that takes a backslash for a slash and names in any letter case, outside Windows too:
+/// PowerShell, or a program of Windows under WSL.
+pub(crate) fn like_windows(text: &str) -> bool {
+    has_powershell(text) || text.to_lowercase().contains(".exe")
+}
+
+/// Adds each path as PowerShell opens it. It takes `\` for `/` on every system, while everything else takes it for a part of
+/// a name, except on Windows.
+fn also_with_slashes<C: Extend<String>>(text: &str, found: &mut C)
+where
+    for<'a> &'a C: IntoIterator<Item = &'a String>,
+{
+    if !cfg!(windows) && like_windows(text) {
+        let also: Vec<_> = (&*found).into_iter().filter(|f| f.contains('\\')).map(|f| f.replace('\\', "/")).collect();
+        found.extend(also);
+    }
 }
 
 /// Programs that read `host:path` as a place on another computer.
@@ -131,6 +156,7 @@ pub fn read_files(text: &str) -> Vec<String> {
 pub(crate) fn read_files_of(text: &str, files: &[String]) -> Vec<String> {
     let mut found: Vec<_> = files.iter().filter(|f| is_path(f)).cloned().collect();
     plain_files(&homes(text), 0, &mut HashMap::new(), &mut found);
+    also_with_slashes(text, &mut found);
     unique(found)
 }
 
@@ -263,6 +289,9 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
             wild.extend(from_code);
         }
     }
+    also_with_slashes(&text, &mut found);
+    also_with_slashes(&text, &mut moved);
+    also_with_slashes(&text, &mut wild);
     (unique(found), moved, wild)
 }
 
@@ -457,6 +486,10 @@ pub fn goes_to(text: &str) -> Vec<Vec<String>> {
         go(&text, escape, false, 0, &mut found);
         found
     }).into();
+    if !cfg!(windows) && like_windows(&text) {
+        let also: Vec<Vec<String>> = ways.iter().map(|w| w.iter().map(|f| f.replace('\\', "/")).collect()).collect();
+        ways.extend(also);
+    }
     ways.dedup();
     ways
 }
@@ -517,8 +550,11 @@ fn is_path(word: &str) -> bool {
     word.contains(['/', '\\', '.', '~'])
 }
 
-/// The text with each way to name the home folder as `~`, such as `$HOME`, `${env:USERPROFILE}` and `%USERPROFILE%`.
+/// The text with each way to name the home folder as `~`, such as `$HOME`, `${env:USERPROFILE}`, `%USERPROFILE%` and
+/// `~name`. The folders that Bash calls `~+`, `~-` and `~1` are ones that the command is or was in, so they become `.`.
 fn homes(text: &str) -> String {
+    let text = tildes(text);
+    let text = text.as_str();
     let (mut all, mut rest) = (String::with_capacity(text.len()), text);
     while let Some(at) = rest.find(['$', '%']) {
         let len = home_at(&rest[at..]);
@@ -527,6 +563,27 @@ fn homes(text: &str) -> String {
         rest = &rest[at + len.unwrap_or(1)..];
     }
     all + rest
+}
+
+fn tildes(text: &str) -> String {
+    let own = std::env::home_dir().and_then(|h| Some(h.file_name()?.to_str()?.to_string()));
+    let login = ["USER", "LOGNAME", "USERNAME"].into_iter().filter_map(|n| std::env::var(n).ok());
+    let own: Vec<String> = own.into_iter().chain(login).filter(|n| !n.is_empty()).collect();
+    let (mut all, mut from) = (String::with_capacity(text.len()), 0);
+    for (at, _) in text.match_indices('~') {
+        // Only at the start of a word. A short name such as PROGRA~1 has it elsewhere.
+        if at < from || text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '\\' | '.' | '-' | '_' | '~')) {
+            continue;
+        }
+        let rest = &text[at + 1..];
+        let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))).unwrap_or(rest.len())];
+        let was_in = !name.is_empty() && name.strip_prefix(['+', '-']).unwrap_or(name).chars().all(|c| c.is_ascii_digit());
+        let put = if was_in { "." } else if own.iter().any(|o| o == name) { "~" } else { continue };
+        all += &text[from..at];
+        all += put;
+        from = at + 1 + name.len();
+    }
+    all + &text[from..]
 }
 
 /// How long the variable for the home folder is that this text begins with.

@@ -360,7 +360,8 @@ async fn shell(r: &mut Rig, tool: &str, command: &str) -> misan_harness::tools::
 async fn shells_run_in_the_project_and_report_the_exit_code() {
     let mut r = Rig::new();
     r.put("here.txt", "x");
-    for (tool, list, fail) in [("Bash", "ls", "echo no >&2; exit 3"), ("PowerShell", "ls -Name", "exit 3")] {
+    let all = [("Bash", "ls", "echo no >&2; exit 3"), ("PowerShell", "ls -Name", "exit 3")];
+    for (tool, list, fail) in all.into_iter().filter(|(tool, ..)| cfg!(windows) || *tool == "Bash") {
         let out = shell(&mut r, tool, list).await;
         assert!(!out.error && out.text.contains("here.txt"), "{tool}: {}", out.text);
         let out = shell(&mut r, tool, fail).await;
@@ -372,7 +373,9 @@ async fn shells_run_in_the_project_and_report_the_exit_code() {
 async fn shells_keep_quotes_and_other_alphabets() {
     let mut r = Rig::new();
     assert_eq!(shell(&mut r, "Bash", "printf '%s' \"a 'b' \\\"c\\\" é日\"").await.text, "a 'b' \"c\" é日");
-    assert_eq!(shell(&mut r, "PowerShell", "Write-Output \"a 'b' é日\"").await.text.trim(), "a 'b' é日");
+    if cfg!(windows) {
+        assert_eq!(shell(&mut r, "PowerShell", "Write-Output \"a 'b' é日\"").await.text.trim(), "a 'b' é日");
+    }
 }
 
 #[tokio::test]
@@ -449,6 +452,11 @@ async fn bash_gets_exactly_the_text_that_was_approved() {
     let mut r = Rig::with(|s| s.allow("Bash").unwrap());
     r.put("s.sh", "echo one");
     r.put("t.sh", "echo two");
+    #[cfg(unix)]
+    for name in ["s.sh", "t.sh"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.root.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let mut run = async |c: &str| r.call("Bash", json!({ "command": c })).await.unwrap().text;
     assert_eq!(run(". ./s.sh\n. ./t.sh").await, "one\ntwo\n");
     assert_eq!(run("./s.sh\n./t.sh").await, "one\ntwo\n");

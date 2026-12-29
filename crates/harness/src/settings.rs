@@ -25,6 +25,8 @@ struct Rule {
     tool: GlobMatcher,
     name: String,
     pattern: Option<GlobSet>,
+    /// The same for commands, in any letter case.
+    loose: GlobSet,
     /// The folder that a pattern for paths starts from, before anything that can vary.
     fixed: PathBuf,
     /// The same, and where links lead it. A pattern for paths only fits below one of them.
@@ -644,6 +646,7 @@ impl Settings {
         let is_path = name != "Bash" && KNOWN.contains(&name);
         let (mut fixed, mut roots) = (PathBuf::new(), vec![]);
         let mut set = GlobSetBuilder::new();
+        let mut loose = GlobSetBuilder::new();
         match inner {
             None => {}
             Some(p) if is_path => {
@@ -666,11 +669,13 @@ impl Settings {
                 let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
                 for g in [Some(p), alone].into_iter().flatten() {
                     set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
+                    loose.add(cased(&g.to_lowercase(), false, true)?.glob().clone());
                 }
             }
         }
         let pattern = inner.map(|_| set.build().map_err(|e| format!("rule {text:?}: {e}"))).transpose()?;
-        Ok(Rule { text: text.into(), tool: glob(name, false)?, name: name.into(), pattern, fixed, roots, not_in: None })
+        let loose = loose.build().map_err(|e| format!("rule {text:?}: {e}"))?;
+        Ok(Rule { text: text.into(), tool: glob(name, false)?, name: name.into(), pattern, loose, fixed, roots, not_in: None })
     }
 
     /// The patterns for one path in a rule, and the folder they start from. With `follow`, also where that folder leads
@@ -778,7 +783,7 @@ impl Settings {
             _ => None,
         });
         let matches = |r: &Rule| match (&r.pattern, on) {
-            (Some(p), Subject::Command(_)) => spelled.as_ref().is_some_and(|s| s.matches(p)),
+            (Some(p), Subject::Command(_)) => spelled.as_ref().is_some_and(|s| s.matches(p, &r.loose)),
             _ => matches_any(r, on),
         };
         let any = |rules: &[Rule]| {
@@ -1233,6 +1238,8 @@ struct Spelled {
     texts: Vec<String>,
     /// Whether these are all. A very long command has too many, and every rule then counts as matching it.
     all: bool,
+    /// Whether a program in it takes names in any letter case, also outside Windows.
+    any_case: bool,
 }
 
 impl Spelled {
@@ -1241,11 +1248,11 @@ impl Spelled {
         let split = read.split([';', '|', '&', '\n', '\r', '`', '(', ')', '{', '}']);
         let (plain, all) = effects::plainly(command);
         let texts = std::iter::once(command).chain(split.map(str::trim)).chain(plain.iter().map(String::as_str)).map(fold);
-        Self { texts: texts.collect(), all }
+        Self { texts: texts.collect(), all, any_case: effects::like_windows(command) }
     }
 
-    fn matches(&self, pattern: &GlobSet) -> bool {
-        !self.all || self.texts.iter().any(|t| pattern.is_match(t))
+    fn matches(&self, pattern: &GlobSet, loose: &GlobSet) -> bool {
+        !self.all || self.texts.iter().any(|t| pattern.is_match(t) || (self.any_case && loose.is_match(t.to_lowercase())))
     }
 }
 
@@ -1253,7 +1260,7 @@ fn matches_any(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => ps.both().any(|x| matches_path(r, &fold(&display(x)))),
-        Subject::Command(c) => Spelled::new(c).matches(p),
+        Subject::Command(c) => Spelled::new(c).matches(p, &r.loose),
         Subject::Host(h) => p.is_match(fold(h)),
         Subject::Nothing => false,
     }
