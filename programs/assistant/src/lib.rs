@@ -75,9 +75,9 @@ pub struct Choices {
     /// What the service says that its models can hold. It is asked again at each start.
     #[serde(skip)]
     pub sizes: Sizes,
-    /// The lists in the database know what is cleared here. It is not written there again, since the user can have closed one of the
-    /// folders in another program by then.
-    #[serde(skip)]
+    /// The database has the lists of what is cleared, so `cleared` is a copy, and only what the lists have counts. Without this, a
+    /// folder that was taken back would be cleared again by a copy that nobody could change any more.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
 }
 
@@ -146,8 +146,11 @@ impl Choices {
         Ok(file)
     }
 
-    /// Adds the folders that were cleared for its service in whatever way.
+    /// Puts in the folders that were cleared for its service in whatever way.
     pub fn join(&mut self, base: &Base) -> io::Result<()> {
+        if self.shared {
+            self.cleared.clear();
+        }
         self.cleared.extend(self.cleared_before(base)?);
         self.cleared.sort();
         self.cleared.dedup();

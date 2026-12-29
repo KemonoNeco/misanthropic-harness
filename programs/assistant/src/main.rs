@@ -110,10 +110,12 @@ struct Args {
     commands: Vec<String>,
 }
 
+type Change = Box<dyn Fn(&mut Choices)>;
+
 /// What the options change in the choices.
 #[derive(Default)]
 struct Changes {
-    remembered: Vec<Box<dyn Fn(&mut Choices)>>,
+    remembered: Vec<Change>,
     /// Folders to clear, or to take back with how that was written. In their order. They are about the service that is chosen in the
     /// end.
     clearing: Vec<(PathBuf, Option<PathBuf>)>,
@@ -492,6 +494,8 @@ fn start() -> Result<(), Failure> {
     }
     if !needs {
         choices = choose(&before, &changes, |_| Ok(vec![]))?;
+        // The file has the list as long as no database has one, also if that was there and is gone.
+        choices.shared &= has_lists(&home, &args)?;
         if choices != before {
             choices.save(&home)?;
         }

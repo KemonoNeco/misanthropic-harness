@@ -51,7 +51,7 @@ fn pid(home: &Path) -> Option<u32> {
 /// The folders in the home with a database, but for the files of the program that the test put there.
 fn databases(home: &Path) -> Vec<PathBuf> {
     let all = std::fs::read_dir(home).into_iter().flatten().map(|e| e.unwrap().path());
-    all.filter(|p| p.to_string_lossy().contains("database") && (p.join("data").exists() || p.is_file())).collect()
+    all.filter(|p| p.file_name().unwrap().to_string_lossy().contains("database") && (p.join("data").exists() || p.is_file())).collect()
 }
 
 /// Reads one file in each turn, and then says so.
@@ -106,6 +106,57 @@ async fn two_programs_share_clearance_and_upkeep() {
     let left = run(home, &["clear"]);
     assert!(!left.contains(name), "{left}");
     assert_eq!(pid(home), None, "the last program stops the server");
+}
+
+/// Each writes the same file and the same lists.
+#[test]
+fn what_programs_clear_at_once_is_all_kept_and_another_service_gets_none_of_it() {
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let home = home.path();
+    let dirs: Vec<_> = (0..4).map(|n| folder.path().canonicalize().unwrap().join(format!("folder-{n}"))).collect();
+    dirs.iter().for_each(|d| std::fs::create_dir(d).unwrap());
+    let is_there = |list: &str| -> Vec<bool> { dirs.iter().map(|d| list.contains(d.to_str().unwrap())).collect() };
+    let far = ["--model", "m", "--url", "https://far.example/v1"];
+    // As long as there is no database, the file has it.
+    run(home, &[&["clear"], &far[..], &["--clear", dirs[0].to_str().unwrap()]].concat());
+    assert!(databases(home).is_empty());
+    // The file only has the folders of one service. Those of the other must not get lost, nor go to this one.
+    run(home, &["stats", "--model", "m", "--url", "https://other.example/v1"]);
+    let list = run(home, &["clear"]);
+    assert!(is_there(&list)[0] && !list.contains("other.example"), "{list}");
+    run(home, &[&["stats"], &far[..]].concat());
+    let all: Vec<_> = dirs[1..].iter().map(|d| command(home, &["stats", "--clear", d.to_str().unwrap()]).spawn().unwrap()).collect();
+    for program in all {
+        let done = program.wait_with_output().unwrap();
+        assert!(done.status.success(), "{}", text(&done).1);
+    }
+    assert_eq!(is_there(&run(home, &["clear"])), [true; 4]);
+    assert_eq!(Choices::read(home).unwrap().cleared.len(), 4);
+    let list = run(home, &["clear"]);
+    assert!(!list.contains("other.example"), "{list}");
+}
+
+/// A program that still has the folder in its choices must not clear it anew when it begins another conversation.
+#[test]
+fn a_folder_that_was_taken_back_does_not_come_back_from_the_choices_of_an_open_program() {
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let dir = folder.path().canonicalize().unwrap();
+    let base = Base::start(home.path(), None, &[], &|_| ()).unwrap();
+    let mut c = Choices { url: Some("https://far.example/v1".into()), model: Some("m".into()), cleared: vec![dir.clone()], ..Choices::default() };
+    c.share(&base).unwrap();
+    run(home.path(), &["unclear", "far.example", dir.to_str().unwrap()]);
+    let is_cleared = || Choices::lists(&base).unwrap().cleared().unwrap().values().any(|all| all.contains(&dir));
+    c.clearance(&base).unwrap().unwrap();
+    assert!(!is_cleared());
+    // Nor from the file, which still has it if the program that took it back was stopped halfway.
+    c.save(home.path()).unwrap();
+    run(home.path(), &["stats", "--clear", home.path().to_str().unwrap()]);
+    assert!(!is_cleared() && !Choices::read(home.path()).unwrap().cleared.contains(&dir));
+    // One that was cleared for the service in the other way can be taken back in this one.
+    run(home.path(), &["clear", "far.example", dir.to_str().unwrap()]);
+    assert!(is_cleared());
+    run(home.path(), &["stats", "--unclear", dir.to_str().unwrap()]);
+    assert!(!is_cleared());
 }
 
 /// Something to go over, and a task whose time has come.
