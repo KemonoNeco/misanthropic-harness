@@ -419,7 +419,9 @@ Calls that were cut off with a reply that was too long are named too (`a_model_w
 
 **Test coverage**: 525 tests pass on 2026-12-22, on Windows. On Linux on 2026-12-23, with the base half of the next phase, 637 and
 5 examples in the documentation pass and 13 fail; the changes of that day were not run on Windows. On 2026-12-29 each failure on Linux got a
-[reason](#tests-that-failed-on-linux) and was dealt with. A few tests with a time limit can also fail if all suites run at the same moment. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
+[reason](#tests-that-failed-on-linux) and was dealt with. With PostgreSQL, 1,496 of 1,497 pass there, without a network, and 13 are left out. The other one,
+`recording_takes_less_than_five_milliseconds_of_a_turn`, has a time limit and fails at random, on `master` before this too (7 of 30 runs). A few others with a
+time limit can also fail if all suites run at the same moment. On 2026-12-21, when there were 415, they ran 96.0% of the lines of both crates (LLVM source-based coverage, with
 the `claude` feature). The lowest are `vocab.rs`, a plain list of names (62%), and `claude.rs` (92%). `tools/desktop.rs`, the
 real screen, mouse and keyboard, is not part of this: reading the screen was tried once by hand, clicking and typing never.
 
