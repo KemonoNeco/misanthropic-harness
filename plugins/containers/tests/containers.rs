@@ -919,6 +919,8 @@ async fn a_folder_that_can_not_be_listed_hides_nothing() {
         c = Command::new(program);
         c.uid(1234).gid(socket.gid()).env("HOME", dir.path()).current_dir(dir.path());
     }
+    // The file with the certificates may lie in a folder that only root can open.
+    c.env_remove("SSL_CERT_FILE");
     c.args(["--exact", "helper_that_is_not_root", "--ignored", "--nocapture"]).env("MISAN_NOT_ROOT", dir.path());
     let out = c.output().unwrap();
     assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
