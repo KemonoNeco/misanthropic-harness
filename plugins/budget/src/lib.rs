@@ -168,6 +168,10 @@ impl Model for Paid {
         Some(self.window)
     }
 
+    fn is_local(&self) -> bool {
+        self.model.is_local()
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(self.send(r, heard))
     }

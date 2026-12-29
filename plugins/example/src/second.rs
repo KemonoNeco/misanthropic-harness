@@ -19,7 +19,7 @@ impl Reviewer for Both {
         Box::pin(async move {
             match self.first.review(case).await {
                 Some(Verdict::Allow) => self.second.review(case).await,
-                // A block, or no verdict, after which the user is asked.
+                // A block, or no verdict or one that leaves it to the user, who is asked then.
                 other => other,
             }
         })

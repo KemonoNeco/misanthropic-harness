@@ -51,7 +51,7 @@ fn reviewed(r: &Running) -> Vec<Reviewed> {
 /// F2.
 #[tokio::test]
 async fn a_second_reviewer_changes_and_delays_nothing_whatever_it_does() {
-    for first in [Does::Allow, Does::Block] {
+    for first in [Does::Allow, Does::Block, Does::Ask] {
         let rig = Rig::new();
         let mut alone = with(&rig, first.clone(), None).await;
         let end = alone.say("Say hello", [echo("hello"), echo("there")]).await;
@@ -59,12 +59,12 @@ async fn a_second_reviewer_changes_and_delays_nothing_whatever_it_does() {
         let start = Instant::now();
         alone.say("Say it again", [echo("again")]).await;
         let usual = start.elapsed();
-        for second in [Does::Allow, Does::Block, Does::Fail, Does::Panic, Does::Hang, Does::HangHard] {
+        for second in [Does::Allow, Does::Block, Does::Ask, Does::Fail, Does::Panic, Does::Hang, Does::HangHard] {
             let judge = Judge::new("second", second.clone());
             let mut s = with(&rig, first.clone(), Some(judge.clone())).await;
             assert_eq!(s.say("Say hello", [echo("hello"), echo("there")]).await, end);
             assert_eq!(results(&s), plain);
-            if matches!(second, Does::Allow | Does::Block) {
+            if matches!(second, Does::Allow | Does::Block | Does::Ask) {
                 // Both have to be done, or there is no place for the next one.
                 reviewed(&s);
             }
@@ -80,6 +80,7 @@ async fn a_second_reviewer_changes_and_delays_nothing_whatever_it_does() {
             let fits = |o: &Opinion| match second {
                 Does::Allow => *o == Opinion::Allow,
                 Does::Block => matches!(o, Opinion::Block(why) if why == "it looks odd"),
+                Does::Ask => matches!(o, Opinion::Ask(why) if why == "is it wanted?"),
                 Does::Fail | Does::Panic | Does::Hang => matches!(o, Opinion::Failed(_) | Opinion::TooMany),
                 Does::HangHard => matches!(o, Opinion::Asked | Opinion::TooMany),
             };
