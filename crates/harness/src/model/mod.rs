@@ -169,7 +169,8 @@ pub enum ErrorKind {
     Rejected,
     Connection,
     Service,
-    /// The user does not want this model to be asked, see [`LocalOnly`]. Nothing was sent.
+    /// The user does not want this model to be asked, see [`LocalOnly`], or not about this. Nothing was sent, so it says nothing about
+    /// the request itself.
     NotAllowed,
 }
 

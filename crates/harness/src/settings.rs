@@ -534,17 +534,12 @@ impl Settings {
     /// The whole path of a folder that the user could grant with [`Granted::add`], or why it can't be one.
     pub fn may_grant(&self, folder: &Path) -> Result<PathBuf, String> {
         // Before anything touches it, since only looking can send the user's sign-in to another computer.
-        let far = |p: &Path| {
-            let text = p.to_string_lossy();
-            let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
-            cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
-        };
-        if far(folder) || leads_away(folder, 40) {
+        if is_elsewhere(folder) {
             return Err(format!("{} is on another computer.", display(folder)));
         }
         let real = folder.canonicalize().map_err(|e| format!("{} can't be opened: {e}.", display(folder)))?;
         // Such as a drive letter for a share. It could also be a share of this computer, which hides where it leads.
-        if far(&real) {
+        if is_far(&real) {
             return Err(format!("{} is on another computer.", display(folder)));
         }
         let shown = display(&real);
@@ -1547,6 +1542,19 @@ pub fn native(path: &Path) -> PathBuf {
 fn is_network(text: &str) -> bool {
     let b = text.as_bytes();
     b.len() >= 2 && b[..2].iter().all(|c| matches!(c, b'/' | b'\\')) && !text.starts_with(r"\\?\")
+}
+
+/// The same for a whole path, which can have the prefix that Windows adds.
+fn is_far(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
+    cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
+}
+
+/// Whether a full path is on another computer, or a link on the way leads there. Found out without opening anything there, so ask
+/// this before you open a path that the user has not agreed to.
+pub fn is_elsewhere(path: &Path) -> bool {
+    is_far(path) || leads_away(path, 40)
 }
 
 /// Whether a link on the way leads to another computer. Only opening such a path can send the user's sign-in there.
