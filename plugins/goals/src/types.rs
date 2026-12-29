@@ -1,0 +1,289 @@
+//! What tasks and their graphs consist of.
+
+use misan_database::Error;
+use std::fmt::Display;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+macro_rules! words {
+    ($(#[$of_all:meta])* $name:ident { $($(#[$of_one:meta])* $one:ident = $word:literal,)* }) => {
+        $(#[$of_all])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($(#[$of_one])* $one,)* }
+
+        impl $name {
+            pub const ALL: &[$name] = &[$($name::$one,)*];
+
+            /// The word that stands for it in the database.
+            pub fn name(self) -> &'static str {
+                match self { $($name::$one => $word,)* }
+            }
+
+            /// Nothing is guessed for a word that only a later version of this program knows.
+            pub(crate) fn of(word: &str) -> Result<$name, Error> {
+                let is = Self::ALL.iter().find(|a| a.name() == word);
+                is.copied().ok_or_else(|| Error::Other(format!("The database has something unknown in the goals: {word}")))
+            }
+        }
+
+        impl Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str(self.name())
+            }
+        }
+    };
+}
+
+words!(Kind {
+    /// What the user wants. Each has a [`Proof`].
+    Goal = "goal",
+    /// A piece of work, for one worker.
+    Item = "item",
+    /// Something that was found.
+    Fact = "fact",
+    /// Something that the user or the planner wants others to heed.
+    Hint = "hint",
+    /// Stands for older nodes in an overview. They stay.
+    Digest = "digest",
+});
+
+words!(/// What a node can be in. Which of them its kind can have is up to the database.
+State {
+    Open = "open",
+    /// The harness found the goal proven.
+    Proven = "proven",
+    Dropped = "dropped",
+    /// A worker is at it.
+    Claimed = "claimed",
+    /// Handed in, but not looked at yet.
+    Reported = "reported",
+    Done = "done",
+    Blocked = "blocked",
+    OutOfSteps = "out_of_steps",
+    Stopped = "stopped",
+    /// Looked at and found right.
+    Counts = "counts",
+    TurnedDown = "turned_down",
+    Withdrawn = "withdrawn",
+    Used = "used",
+    Kept = "kept",
+});
+
+words!(/// What a link from one node to another says.
+What {
+    PartOf = "part_of",
+    Supports = "supports",
+    About = "about",
+    Replaces = "replaces",
+    Digests = "digests",
+});
+
+words!(TaskState {
+    Waiting = "waiting",
+    Running = "running",
+    Paused = "paused",
+    Done = "done",
+    Blocked = "blocked",
+    NeedsUser = "needs_user",
+    OutOfBudget = "out_of_budget",
+    Stopped = "stopped",
+});
+
+impl TaskState {
+    /// Whether the graph can't change any more, unless the user goes on with the task.
+    pub fn has_ended(self) -> bool {
+        !matches!(self, TaskState::Waiting | TaskState::Running | TaskState::Paused)
+    }
+}
+
+/// How a task ends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum End {
+    /// Each goal is proven, or the user dropped it.
+    Done,
+    /// With the reason.
+    Blocked(String),
+    /// With what the user is asked for.
+    NeedsUser(String),
+    OutOfBudget,
+    Stopped,
+}
+
+/// How a worker leaves an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    Done,
+    /// Somebody still has to look at it.
+    Reported,
+    Blocked,
+    OutOfSteps,
+    Stopped,
+    /// Given back, since nothing is wrong with the item, such as when the service of the model is away.
+    Open,
+}
+
+macro_rules! ids {
+    ($($(#[$of:meta])* $name:ident,)*) => {$(
+        $(#[$of])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        pub struct $name(pub i64);
+
+        impl Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+    )*};
+}
+ids! {
+    /// Tasks that were added earlier have lower numbers. None is used again.
+    TaskId,
+    NodeId,
+}
+
+/// How a goal is proven. The user says so when they set it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Proof {
+    /// This command, with this tool, has to end without an error within this time. Kept in whole seconds.
+    Check { tool: String, command: String, time: Duration },
+    /// This share of the files that fit the pattern has to be checked.
+    Measure { pattern: String, percent: u8 },
+    /// The user looks.
+    Look,
+}
+
+/// What a task may use. Kept in whole seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Budget {
+    pub rounds: u32,
+    pub tokens: u64,
+    pub time: Duration,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewTask {
+    /// Any short mark that the caller makes for this one task. Adding it again under the same mark adds nothing, so whoever is
+    /// not sure whether it was saved can just say it again.
+    pub by: String,
+    pub project: String,
+    pub title: String,
+    pub goals: Vec<(String, Proof)>,
+    pub budget: Budget,
+    /// The earlier tasks that this one can read.
+    pub reads: Vec<TaskId>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewNode {
+    /// As in [`NewTask::by`], but only for this task.
+    pub by: String,
+    /// All but a goal, which only comes with a new task.
+    pub kind: Kind,
+    /// Saved as it is, so take out keys before.
+    pub text: String,
+    /// Whether a part of it may come from others, such as from a web page. Then no model may take it for the word of the user.
+    pub from_others: bool,
+    /// The folders that whoever wrote it had read from. A model whose service may not see one of them must not get the text.
+    pub folders: Vec<PathBuf>,
+    /// The saved session that it was written in.
+    pub session: Option<String>,
+    /// From this node to others of the same task.
+    pub links: Vec<(What, NodeId)>,
+}
+
+impl NewNode {
+    pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
+        let (from_others, folders, session, links) = (false, vec![], None, vec![]);
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links }
+    }
+}
+
+/// Something that a goal is about, such as a file, a page or a service. It says where that is, and never what is in it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pointer {
+    /// In a word, such as `file` or `page`.
+    pub what: String,
+    /// A path or an address, up to 2,000 bytes in one line.
+    pub name: String,
+    /// The SHA-256 of the version that was looked at, in small hexadecimal letters. Nothing if it wasn't looked at.
+    pub sum: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TaskInfo {
+    pub id: TaskId,
+    pub project: String,
+    pub title: String,
+    pub state: TaskState,
+    /// Why it is in this state, if there is something to say.
+    pub why: String,
+    pub budget: Budget,
+    pub reads: Vec<TaskId>,
+    pub made: SystemTime,
+    pub began: Option<SystemTime>,
+    pub ended: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Node {
+    pub id: NodeId,
+    pub kind: Kind,
+    pub state: State,
+    pub text: String,
+    /// Why it is in this state, if there is something to say.
+    pub why: String,
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
+    pub session: Option<String>,
+    pub made: SystemTime,
+    pub changed: SystemTime,
+    /// Of a goal.
+    pub proof: Option<Proof>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub from: NodeId,
+    pub what: What,
+    pub to: NodeId,
+}
+
+/// Something that the task is about, with the nodes that deal with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thing {
+    pub what: String,
+    pub name: String,
+    /// Each with the checksum of the version that was looked at, if it was.
+    pub by: Vec<(NodeId, Option<String>)>,
+}
+
+/// All of a task at one moment, the oldest first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Graph {
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    pub things: Vec<Thing>,
+}
+
+impl Graph {
+    /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since doesn't
+    /// count, nor what was looked at in another version.
+    pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
+        let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
+        let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
+        thing.by.iter().any(|(node, sum)| sum.as_deref() == Some(now) && still_counts(*node))
+    }
+}
+
+/// A change in a task. The numbers grow in the order in which the changes were saved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Change {
+    pub id: i64,
+    /// Who did it, by the name that they opened the task with.
+    pub who: String,
+    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`.
+    pub what: String,
+    pub node: Option<NodeId>,
+    pub words: String,
+    pub at: SystemTime,
+}

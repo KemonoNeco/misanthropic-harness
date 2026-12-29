@@ -1,0 +1,17 @@
+[package]
+name = "misan-plugin-goals"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Keeps the goals of the user in a graph, with the work for them, what was found, and a queue of tasks."
+
+[dependencies]
+getrandom = "0.4.4"
+misan-database = { path = "../../crates/database" }
+
+[dev-dependencies]
+misan-database = { path = "../../crates/database", features = ["testing"] }
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"

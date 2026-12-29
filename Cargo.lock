@@ -2357,6 +2357,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-goals"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.4.4",
+ "misan-database",
+ "tempfile",
+]
+
+[[package]]
 name = "misan-plugin-gpu-pause"
 version = "0.1.0"
 dependencies = [
