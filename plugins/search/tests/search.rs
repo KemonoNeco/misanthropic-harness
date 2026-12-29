@@ -6,7 +6,6 @@ use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::record::Recorder;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::Store;
 use misan_harness::tools::web::{Hit, Search};
 use misan_plugin_search::Service;
 use misan_testkit::{calls, says, Kit};
@@ -165,7 +164,7 @@ impl Approver for Yes {
 fn config(at: &Path, model: Arc<Script>, service: Service) -> Config {
     std::fs::create_dir_all(at.join("project")).unwrap();
     let mut c = Config::new(model, Settings::new(&at.join("project")).unwrap(), Arc::new(Yes));
-    c.store = Some(Store::open(&at.join("sessions")).unwrap());
+    c.store = Some(misan_testkit::store(&at.join("sessions")));
     c.memory = Some(at.join("memory"));
     c.record = Recorder::to(&at.join("record")).unwrap();
     service.offer(&mut c);

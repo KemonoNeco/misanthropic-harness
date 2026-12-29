@@ -358,7 +358,7 @@ async fn a_turn_dropped_while_the_judge_thinks_runs_nothing_later() {
     let config = |does: Vec<_>, judge: Option<_>, resume: bool| {
         let mut c = p.config(Arc::new(Fake { replies: Mutex::new(does), ..Fake::default() }), None);
         c.review = Some(Review::By(Arc::new(Judging(judge, Mutex::default()))));
-        let s = Store::open(&store).unwrap();
+        let s = misan_harness::store::Store::in_database(&store, misan_database::testing::place(&store)).unwrap();
         c.resume = resume.then(|| s.list(&Which::default()).unwrap()[0].id.clone());
         c.store = Some(s);
         c

@@ -171,14 +171,14 @@ async fn every_request_has_the_context_size_the_longest_reply_and_the_keep_alive
     ask(&m, &user("b"), Some(500)).await.0.unwrap();
     ask(&m, &user("c"), Some(9_000)).await.0.unwrap();
     let folders = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
-    let mut agent = session(Arc::new(m), folders[0].path(), |c| c.store = Some(Store::open(folders[1].path()).unwrap())).await;
+    let mut agent = session(Arc::new(m), folders[0].path(), |c| c.store = Some(Store::in_database(folders[1].path(), misan_database::testing::place(folders[1].path())).unwrap())).await;
     assert_eq!(agent.say("d", &mut |_| {}).await.unwrap(), Ended::Answer("Hi.".into()));
     let id = agent.address().session().to_string();
     drop(agent);
     // Nobody chose anything: the harness does, and says it each time too.
     let plain = Arc::new(Ollama::new(&s.url, "m"));
     let mut agent = session(plain.clone(), folders[0].path(), |c| {
-        c.store = Some(Store::open(folders[1].path()).unwrap());
+        c.store = Some(Store::in_database(folders[1].path(), misan_database::testing::place(folders[1].path())).unwrap());
         c.resume = Some(id);
     }).await;
     agent.say("e", &mut |_| {}).await.unwrap();
@@ -516,7 +516,7 @@ async fn opencodes_gateway_gets_one_id_for_each_session_and_no_other_service_get
     for (n, go_on) in [(0, false), (1, true), (2, false), (3, false)] {
         let before = gateway.all().len();
         let mut agent = session(shared.clone(), folders[0].path(), |c| {
-            c.store = (n < 3).then(|| Store::open(folders[1].path()).unwrap());
+            c.store = (n < 3).then(|| Store::in_database(folders[1].path(), misan_database::testing::place(folders[1].path())).unwrap());
             c.resume = resume.take().filter(|_| go_on);
         }).await;
         agent.say("one", &mut |_| {}).await.unwrap();
@@ -536,7 +536,7 @@ async fn opencodes_gateway_gets_one_id_for_each_session_and_no_other_service_get
 
     // One that goes over an earlier session, as those that learn from it do, is no part of that.
     let agent = session(shared, folders[0].path(), |c| {
-        c.store = Some(Store::open(folders[1].path()).unwrap());
+        c.store = Some(Store::in_database(folders[1].path(), misan_database::testing::place(folders[1].path())).unwrap());
         c.over = saved.first().cloned();
     }).await;
     agent.hears_first("What was there to learn?".into()).go_on(&mut |_| {}).await.unwrap();

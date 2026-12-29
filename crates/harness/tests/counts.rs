@@ -57,7 +57,7 @@ async fn the_counts_are_right() {
         c.review = Some(Review::By(judge));
         c.summaries = Some(Summaries { model: sums, fall_back: false });
         c.record = Recorder::to(&at("log")).unwrap();
-        c.store = Some(Store::open(&at("sessions")).unwrap());
+        c.store = Some(Store::in_database(&at("sessions"), misan_database::testing::place(&at("sessions"))).unwrap());
         c.options.retries = Retries { waits: vec![Duration::ZERO], in_turn: 1 };
         c
     };
