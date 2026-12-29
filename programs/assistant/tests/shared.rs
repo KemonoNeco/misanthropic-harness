@@ -70,7 +70,8 @@ impl Model for Reads {
     }
 }
 
-/// 1.7. This test is one program, and the others are started from here.
+/// The clearance of 1.11. This test is one program, and the others are started from here. For the upkeep, see
+/// [`of_programs_that_look_at_once_each_due_round_is_done_by_one`].
 #[tokio::test(flavor = "multi_thread")]
 async fn two_programs_share_clearance_and_upkeep() {
     let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
@@ -95,12 +96,12 @@ async fn two_programs_share_clearance_and_upkeep() {
     // Another program takes the folder back, and the next call here is held to it.
     let left = run(home, &["unclear", "far.example", name]);
     assert!(!left.contains(name), "{left}");
-    let _ = agent.say("two", &mut |_| {}).await;
-    assert!(!sent().contains("It says GARNET!"));
-    // Also when the server was killed. This asks again or says no, but never goes on without an answer.
+    let e = agent.say("two", &mut |_| {}).await.unwrap_err().to_string();
+    assert!(e.contains("you have not cleared that for far.example") && sent().is_empty(), "{e}");
+    // What was taken back stays so after a crash of the server. The clearance has a test for a database that doesn't answer.
     testing::kill(pid(home).unwrap());
-    let _ = agent.say("three", &mut |_| {}).await;
-    assert!(!sent().contains("It says TOPAZ!"));
+    let e = agent.say("three", &mut |_| {}).await.unwrap_err().to_string();
+    assert!(e.contains("you have not cleared that for far.example") && sent().is_empty(), "{e}");
     drop((agent, a, base));
     // Nor does the folder come back with the next start, which has a server again.
     let left = run(home, &["clear"]);
@@ -184,7 +185,7 @@ fn begun(heard: &Mutex<Vec<String>>, what: &str) -> usize {
     heard.lock().unwrap().iter().filter(|h| h.starts_with("POST") && h.contains(what) && !h.contains("\"role\":\"tool\"")).count()
 }
 
-/// 1.7. What is due is done by one of the programs that start at the same moment, and once.
+/// The upkeep of 1.11. What is due is done by one of the programs that start at the same moment, and once.
 #[tokio::test(flavor = "multi_thread")]
 async fn of_programs_that_look_at_once_each_due_round_is_done_by_one() {
     let home = misan_testkit::home();
@@ -216,7 +217,7 @@ fn bytes(folder: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
     }
 }
 
-/// 1.8 and 1.11, as somebody meets it who had the version before.
+/// 1.8, as somebody meets it who had the version before.
 #[test]
 fn the_first_start_takes_over_all_that_the_version_before_kept_and_leaves_its_files() {
     let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
