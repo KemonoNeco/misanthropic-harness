@@ -411,3 +411,25 @@ fn the_goals_lie_in_the_database_of_the_conversations() {
     let _store = misan_harness::store::Store::in_database(&dir.path().join("sessions"), place.clone()).unwrap();
     assert_eq!(open(&place).tasks().unwrap()[0].id, id);
 }
+
+#[test]
+fn a_fact_that_is_withdrawn_already_opens_no_goal_that_was_proven_since() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let task = goals.task(goals.add(&new("a")).unwrap(), "planner").unwrap().unwrap();
+    let goal = task.view().graph().unwrap().nodes[0].id;
+    let fact = task.add(&NewNode { links: vec![(What::Supports, goal)], ..node("f", Kind::Fact, "f") }).unwrap();
+    let prove = || try_sql(&place, "UPDATE goal_nodes SET state = 'proven' WHERE kind = 'goal'").unwrap();
+    let state = || task.view().node(goal).unwrap().unwrap().state;
+    prove();
+    task.set(fact, State::TurnedDown, "wrong").unwrap();
+    assert_eq!(state(), State::Open);
+    // Another check closed it, without this fact.
+    prove();
+    task.set(fact, State::Withdrawn, "wrong, and here is why").unwrap();
+    assert_eq!(state(), State::Proven);
+    // One that counts again and is withdrawn again does open it.
+    task.set(fact, State::Counts, "").unwrap();
+    task.set(fact, State::Withdrawn, "wrong after all").unwrap();
+    assert_eq!(state(), State::Open);
+}

@@ -23,7 +23,9 @@ fn the_database_refuses_each_state_that_a_kind_can_not_have() {
     let mut states: Vec<&str> = State::ALL.iter().map(|s| s.name()).collect();
     // Every state of the table is known here, and the other way round.
     let mut all: Vec<&str> = MAY.iter().flat_map(|(_, s)| s.iter().copied()).collect();
-    (states.sort_unstable(), all.sort_unstable(), all.dedup());
+    states.sort_unstable();
+    all.sort_unstable();
+    all.dedup();
     assert_eq!(states, all);
     // And what no kind has.
     states.extend(["", "OPEN", "open ", "unknown"]);

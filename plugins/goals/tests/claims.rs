@@ -264,3 +264,29 @@ fn a_claim_that_was_changed_beside_us_does_no_harm() {
     let all: HashMap<_, _> = run.task().view().graph().unwrap().nodes.iter().map(|n| (n.id, n.state)).collect();
     assert_eq!(all[&items[0]], State::Done);
 }
+
+#[test]
+fn a_task_that_was_stopped_goes_on_in_the_saved_session_of_its_item() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 1);
+    let id = run.task().id();
+    let claim = run.task().worker("a").unwrap().take(LONG).unwrap().unwrap();
+    claim.begin("session-a").unwrap();
+    run.end(&End::Stopped).unwrap();
+    drop(run);
+    // After a restart. Nobody gets work before the user says so.
+    let goals = open(&place);
+    assert!(goals.start_next(1).unwrap().is_none());
+    let task = goals.task(id, "user").unwrap().unwrap();
+    let worker = task.worker("b").unwrap();
+    assert!(worker.take(LONG).unwrap().is_none());
+    task.go_on().unwrap();
+    assert!(worker.take(LONG).unwrap().is_none());
+    let _run = goals.start_next(1).unwrap().unwrap();
+    let next = worker.take(LONG).unwrap().unwrap();
+    assert_eq!((next.item(), next.session()), (items[0], Some("session-a")));
+    // The old one is not in it any more.
+    assert!(!claim.renew(LONG).unwrap());
+    assert!(matches!(claim.end(Left::Done, ""), Err(Error::Taken(_))));
+}

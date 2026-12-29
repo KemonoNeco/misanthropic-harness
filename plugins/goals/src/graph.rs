@@ -333,7 +333,7 @@ impl Task {
         }
         self.db().work(|w| {
             lock_graph(w, self.id())?;
-            let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6
+            let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
                        FROM goal_nodes WHERE task = $1 AND id = $2";
             let found = w.rows(sql, &[&self.id().0, &id.0, &state.name(), &why.text, &why.from_others, &why.folders])?;
             let Some(old) = found.first() else { return no_node(self.id(), id) };
@@ -345,7 +345,9 @@ impl Task {
             }
             change(w, self, id, state, &why)?;
             claims::take_away(w, id, state)?;
-            if !matches!(state, State::Withdrawn | State::TurnedDown) {
+            // A goal that was proven after the fact was gone doesn't rest on it.
+            let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
+            if !is_gone(state) || is_gone(State::of(old.get(2))?) {
                 return Ok(());
             }
             // Over all that it led to, such as an item that is a part of the goal.
