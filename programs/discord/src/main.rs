@@ -352,7 +352,11 @@ fn start() -> Result<(), Failed> {
     // Before there are other threads, which could read the variables at the same time.
     let token = take(args.token_env.as_deref().unwrap_or("DISCORD_TOKEN"))?;
     let key = args.key_env.as_deref().map(take).transpose()?;
-    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args, token, key))
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let done = runtime.block_on(run(args, token, key));
+    // A conversation takes ten seconds at most to save its last step. A database that doesn't answer holds up the end no longer.
+    runtime.shutdown_timeout(Duration::from_secs(15));
+    done
 }
 
 fn main() -> ExitCode {

@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::MutexGuard;
 use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const OWNER: u64 = 1;
 const GUEST: u64 = 2;
@@ -453,14 +454,24 @@ async fn what_was_said_before_is_by_others_and_text_files_are_read() {
     assert!(!own);
 }
 
+/// From here on, time only passes where the test waits. Not from the start of a test: this doesn't know of the threads that ask the
+/// database, so hours would go by while a conversation begins.
+fn no_time_passes(asked: &AtomicBool) {
+    if !asked.swap(true, Relaxed) {
+        tokio::time::pause();
+    }
+}
+
 /// Answers after a while, in pieces.
-struct Slow;
+#[derive(Default)]
+struct Slow(AtomicBool);
 
 impl Model for Slow {
     fn name(&self) -> &str {
         "slow"
     }
     fn reply<'a>(&'a self, _: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.0);
         Box::pin(async move {
             heard("The first part");
             tokio::time::sleep(Duration::from_secs(4)).await;
@@ -471,9 +482,9 @@ impl Model for Slow {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_answer_is_shown_while_it_grows() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow::default()));
     assert_eq!(t.hear(OWNER, "Go").await, "The first part and the second");
     tokio::time::sleep(Duration::from_secs(1)).await;
     let drafts = lock(&t.channel.drafts).clone();
@@ -741,13 +752,14 @@ async fn a_real_model_reviews_saved_conversations() {
 }
 
 /// Loads for a moment, as a server does that just started.
-struct Loads(Mutex<u32>, Arc<Scripted>);
+struct Loads(Mutex<u32>, Arc<Scripted>, AtomicBool);
 
 impl Model for Loads {
     fn name(&self) -> &str {
         "loads"
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.2);
         let mut left = lock(&self.0);
         if *left > 0 {
             *left -= 1;
@@ -757,9 +769,9 @@ impl Model for Loads {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn it_waits_for_a_model_that_loads_and_says_so() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default())));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default(), AtomicBool::default())));
     let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
     assert_eq!(t.rooms.hear(THREAD, said).await.0, "done");
     assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
@@ -777,6 +789,7 @@ impl Model for GivesWay {
         *asked += 1;
         assert!(!self.1.is_on(), "It was asked while the card was busy.");
         if *asked == 1 {
+            tokio::time::pause();
             heard(self.3);
             self.1.set(Some("game.exe".into()));
         }
@@ -787,7 +800,7 @@ impl Model for GivesWay {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn work_that_a_game_cut_off_goes_on_after_it() {
     for text in ["", "The answer is"] {
         let pause = Pause::default();
@@ -802,6 +815,7 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
             pause.set(None);
         };
         assert_eq!(tokio::join!(t.rooms.hear(THREAD, said), hours).0.0, "done");
+        tokio::time::resume();
     }
 }
 
