@@ -205,8 +205,13 @@ fn recorder(folder: &Path, settings: &mut Settings) -> Result<Recorder, Failed> 
     // Before it is made. What there is of it already can be a link into the project.
     let there = folder.ancestors().find_map(|a| Some((a, a.canonicalize().ok()?)));
     let real = there.map_or(folder.clone(), |(a, real)| real.join(folder.strip_prefix(a).unwrap_or(Path::new(""))));
-    if real.starts_with(settings.project().canonicalize()?) {
+    let project = settings.project().canonicalize()?;
+    if real.starts_with(&project) {
         return Err(format!("The record must not lie in the project, but {} does.", display(&folder)).into());
+    }
+    // Then each change in the project would count as one to the record.
+    if project.starts_with(&real) {
+        return Err(format!("The project lies in {}. The record needs a folder of its own, such as {}.", display(&folder), display(&folder.join("record"))).into());
     }
     settings.guard(&real);
     Ok(Recorder::to(&real)?)
@@ -438,6 +443,11 @@ mod tests {
         for inside in ["project", "project/log", "project/new/log"] {
             let Err(e) = with(inside).config(None, false) else { panic!("{inside} was taken") };
             assert!(e.to_string().contains("must not lie in the project"), "{e}");
+        }
+        // Around the project, all changes in it would count as changes to the record.
+        for around in ["project/..", "../"] {
+            let Err(e) = with(around).config(None, false) else { panic!("{around} was taken") };
+            assert!(e.to_string().contains("needs a folder of its own"), "{e}");
         }
         assert_eq!(std::fs::read_dir(at("project")).unwrap().count(), 0);
         drop(read(&["--model", "m", "--project", &at("project")]).unwrap().config(None, false).unwrap());

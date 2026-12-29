@@ -147,6 +147,30 @@ async fn what_may_have_come_from_the_cache_costs_the_full_price() {
     assert!(month.to_string().contains("100000 tokens in, not known how many from the cache, 1000 out"), "{month}");
 }
 
+/// Older builds can use the same folder. They need a number, and wrote a 0 also where the service had said nothing.
+#[tokio::test]
+async fn a_cache_that_an_older_build_counted_as_nothing_is_not_known() {
+    let home = tempfile::tempdir().unwrap();
+    let says = |cached| Arc::new(Service { says: Some(Usage { input: 100, cached, output: 1 }), ..Service::default() });
+    let open = || budget(home.path(), Money::dollars(50));
+    ask(&Paid::new("cloud", "s.example", says(None), open(), PRICE), "a", None).await.unwrap();
+    let file = home.path().join("budget/budget.json");
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"cached\":0") || text.contains("\"cached\": 0"), "{text}");
+    // As the older build would write it, which knows none of the marks.
+    let mut all: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for month in all["months"].as_object_mut().unwrap().values_mut() {
+        let used = month["models"]["cloud"].as_object_mut().unwrap();
+        used.remove("cache_told").unwrap();
+        used["usage"].as_object_mut().unwrap().remove("cache_not_told").unwrap();
+    }
+    std::fs::write(&file, all.to_string()).unwrap();
+    assert!(open().this_month().unwrap().to_string().contains("not known how many from the cache"));
+    // From here on it is known.
+    ask(&Paid::new("cloud", "s.example", says(Some(0)), open(), PRICE), "a", None).await.unwrap();
+    assert!(open().this_month().unwrap().to_string().contains("200 tokens in, 0 from the cache"));
+}
+
 #[tokio::test]
 async fn the_agent_can_not_change_the_count() {
     let (home, service) = (tempfile::tempdir().unwrap(), Arc::new(Service { says: Some(Usage { input: 4_500, cached: Some(0), output: 4_500 }), ..Service::default() }));
