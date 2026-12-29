@@ -367,7 +367,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.settings.guard(s.folder());
         // Its password opens all sessions, and its files hold them.
         if let Some(folder) = s.server() {
-            c.settings.close(folder).map_err(wrong)?;
+            c.settings.lock_away(folder).map_err(wrong)?;
         }
     }
     if let Some(folder) = &c.memory {

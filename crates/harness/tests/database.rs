@@ -196,6 +196,36 @@ async fn an_agent_neither_reads_nor_changes_the_folder_of_the_server() {
     assert!(e.contains("must not lie in the project") && e.contains("guarded"), "{e}");
 }
 
+/// A command that reads all below a folder further up names nothing of the server, so the user is asked, as for files with keys.
+#[tokio::test]
+async fn a_command_that_reads_all_above_the_folder_of_the_server_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("above");
+    let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
+    let folder = own.folder.canonicalize().unwrap();
+    let said = std::fs::read_to_string(folder.join("password")).unwrap();
+    let above = folder.parent().unwrap().to_string_lossy().replace('\\', "/");
+    let reads = [
+        format!("grep -rhE '^[0-9a-f]{{48}}$' '{above}'"), format!("cp -r '{above}' copied"), format!("cd '{above}' && grep -r . ."),
+        format!("find '{above}' -name password -exec cat {{}} +"),
+    ];
+    // Only files that the server doesn't have, or another folder.
+    let others = [format!("grep -r --include='*.rs' fn '{above}'"), "grep -r . .; echo fine".to_string()];
+    let user = Arc::new(Script::default());
+    let mut rounds: Vec<_> = reads.iter().chain(&others).map(|c| calls(&[("Bash", json!({"command": c}))])).collect();
+    rounds.push(says("done"));
+    let mut c = config(&root, store, Arc::new(Fake { replies: Mutex::new(rounds), ..Fake::default() }), None);
+    c.settings = c.settings.allow("Bash").unwrap().allow("Read").unwrap();
+    c.approver = user.clone();
+    let mut a = session::start(c).await.unwrap();
+    a.say("go", &mut |_| {}).await.unwrap();
+    let results = format!("{:?}", a.messages());
+    assert!(!results.contains(&said) && !root.join("copied").exists(), "it read the password: {results}");
+    assert_eq!(user.asked.lock().unwrap().len(), reads.len(), "{results}");
+    assert!(results.contains("fine"), "{results}");
+}
+
 /// A line to the server that can be cut.
 struct Wire {
     port: u16,
