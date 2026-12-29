@@ -50,6 +50,11 @@ fn with_locked<T>(place: &Place, table: &str, how: &str, sql: &str, then: impl F
     })
 }
 
+/// Else whoever reads from now on keeps the clean-up waiting, since a test beside this one was still writing.
+fn until_older_steps_ended(place: &Place) {
+    until(|| ask(place, "SELECT 'no' FROM misan.deletions WHERE at >= pg_snapshot_xmin(pg_current_snapshot())").is_empty());
+}
+
 /// In PL/pgSQL: waits until somebody waits for this table.
 fn awaited(table: &str) -> String {
     format!("WHILE NOT EXISTS({}) LOOP PERFORM pg_sleep(0.02); END LOOP;", waiting(table))
@@ -155,6 +160,39 @@ fn a_name_is_held_once_though_an_answer_got_lost_while_it_was_taken() {
     let held = one.hold("session b").unwrap().expect("nobody else has it");
     is_held_once(&one, &two, "session b", held);
     assert!(between.swallow.lock().unwrap().is_none());
+}
+
+#[test]
+fn our_own_dead_line_keeps_nothing_locked() {
+    let own = Own::new("dead");
+    let between = Between::new(own.port());
+    let one = Database::open(Place::named(&own.address(between.port)).unwrap()).unwrap();
+    let two = Database::open(own.place()).unwrap();
+    one.migrate("test", &["CREATE TABLE t(n BIGINT)", "INSERT INTO t VALUES(0)"]).unwrap();
+    // The first try changed the row, and the server still waits for what comes next. No name is held.
+    between.swallow("SELECT 'walnut'");
+    let start = Instant::now();
+    one.work(|w| w.run("UPDATE t SET n = n + 1", &[]).and_then(|_| w.batch("SELECT 'walnut'"))).unwrap();
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    assert_eq!(count(&two, "SELECT n FROM t"), 1);
+    // The name could not be given back.
+    let held = one.hold("session a").unwrap().unwrap();
+    between.swallow("DELETE FROM holders");
+    drop(held);
+    one.is_there().unwrap();
+    until(|| two.hold("session a").unwrap().is_some());
+}
+
+#[test]
+fn a_program_goes_on_after_another_one_changed_a_table_that_it_reads() {
+    let (_dir, place) = place();
+    let (one, two) = (Database::open(place.clone()).unwrap(), Database::open(place).unwrap());
+    let steps = ["CREATE TABLE t(n BIGINT); INSERT INTO t VALUES(1)", "ALTER TABLE t ADD m BIGINT"];
+    one.migrate("test", &steps[..1]).unwrap();
+    let columns = || one.look(|w| w.rows("SELECT * FROM t", &[])).unwrap()[0].len();
+    assert_eq!(columns(), 1);
+    two.migrate("test", &steps).unwrap();
+    assert_eq!(columns(), 2);
 }
 
 #[test]
@@ -265,6 +303,7 @@ fn many_clean_ups_write_a_table_anew_once_and_forget_no_deletion() {
     let all: Vec<_> = (0..3).map(|_| Database::open(place.clone()).unwrap()).collect();
     all[0].migrate("test", &[COUNTED]).unwrap();
     all[0].work(|w| w.deleted_from(&["t"])).unwrap();
+    until_older_steps_ended(&place);
     // The first one has to wait for a reader, so the others come while it is at work.
     let reader = format!("{} PERFORM pg_sleep(1);", awaited("t"));
     with_locked(&place, "t", "ACCESS SHARE", &reader, || {
@@ -289,6 +328,7 @@ fn a_program_ends_though_its_clean_up_waits_for_that_of_another() {
     let (one, two) = (Database::open(place.clone()).unwrap(), Database::open(place.clone()).unwrap());
     one.migrate("test", &["CREATE TABLE t(n BIGINT)", "CREATE SEQUENCE told"]).unwrap();
     one.work(|w| w.deleted_from(&["t"])).unwrap();
+    until_older_steps_ended(&place);
     // Is there until the end is told, or for a minute.
     let reader = "FOR i IN 1..600 LOOP EXIT WHEN (SELECT is_called FROM misan.told); PERFORM pg_sleep(0.1); END LOOP;";
     let took = with_locked(&place, "t", "ACCESS SHARE", reader, || {

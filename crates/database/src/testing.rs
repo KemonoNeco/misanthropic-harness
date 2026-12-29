@@ -234,7 +234,9 @@ pub fn copy(from: &Place, to: &Place) {
     let get = |client: &Client, sql: &str| -> Vec<String> {
         wait(client.query(sql, &[]), MOST).unwrap().unwrap().iter().map(|r| r.get(0)).collect()
     };
-    let tables = "SELECT tablename::text FROM pg_tables WHERE schemaname = 'misan' ORDER BY tablename";
+    // Not the parts of a table that is split, since it has their rows too.
+    let tables = "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p')
+                  AND NOT relispartition ORDER BY relname";
     run(&from, "BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
     for table in get(&from, tables) {
         let rows = get(&from, &format!("SELECT coalesce(json_agg(t), '[]')::text FROM misan.{table} t")).remove(0);
@@ -245,7 +247,8 @@ pub fn copy(from: &Place, to: &Place) {
     // Numbers go on after those that are there.
     let columns = "SELECT format('SELECT setval(%L, (SELECT coalesce(max(%I), 0) + 1 FROM misan.%I), false)::text',
                           pg_get_serial_sequence('misan.' || table_name, column_name), column_name, table_name)
-                   FROM information_schema.columns WHERE table_schema = 'misan' AND is_identity = 'YES'";
+                   FROM information_schema.columns WHERE table_schema = 'misan'
+                   AND pg_get_serial_sequence('misan.' || table_name, column_name) IS NOT NULL";
     for sql in get(&to, columns) {
         get(&to, &sql);
     }

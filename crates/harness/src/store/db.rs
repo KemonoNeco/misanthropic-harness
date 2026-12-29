@@ -222,7 +222,7 @@ impl Step<'_, '_> {
     }
 
     /// Lets the search find an event by these words.
-    pub fn index(&mut self, event: i64, text: &str) -> Result<(), Wrong> {
+    pub fn index(&mut self, session: &str, event: i64, text: &str) -> Result<(), Wrong> {
         if !self.is_postgres() {
             return self.run("INSERT INTO words(rowid, text) VALUES($1, $2)", values![event, text]).map(|_| ());
         }
@@ -230,18 +230,18 @@ impl Step<'_, '_> {
         for (n, found) in parts.iter().enumerate() {
             // The whole text only once.
             let text = (n == 0).then_some(text);
-            let sql = "INSERT INTO words(event, part, text, found) VALUES($1, $2, $3, $4::text::tsvector)";
-            self.run(sql, values![event, n as i64, text, found])?;
+            let sql = "INSERT INTO words(session, event, part, text, found) VALUES($1, $2, $3, $4, $5::text::tsvector)";
+            self.run(sql, values![session, event, n as i64, text, found])?;
         }
         if parts.is_empty() {
-            self.run("INSERT INTO words(event, part, text, found) VALUES($1, 0, $2, '')", values![event, text])?;
+            self.run("INSERT INTO words(session, event, part, text, found) VALUES($1, $2, 0, $3, '')", values![session, event, text])?;
         }
         Ok(())
     }
 
-    /// The column of `words` with the number of the event.
-    pub fn event(&self) -> &'static str {
-        if self.is_postgres() { "event" } else { "rowid" }
+    /// How to ask whether a line of `words` belongs to the event `e`. With its session, only one part of the table is looked at.
+    pub fn of_event(&self, words: &str) -> String {
+        if self.is_postgres() { format!("{words}.event = e.id AND {words}.session = e.session") } else { format!("{words}.rowid = e.id") }
     }
 
     /// The places of these words, the best first. `which` limits them to some events `e` in sessions `s`, with its values from
@@ -266,20 +266,20 @@ impl Step<'_, '_> {
             return Ok(vec![]);
         }
         // Rare words say more than common ones.
-        let sql = "SELECT (SELECT count(*) FROM words WHERE found @@ q::tsquery)::float8, (SELECT greatest(reltuples, 1)::float8
-                   FROM pg_class WHERE oid = 'words'::regclass) FROM unnest($1::text[]) WITH ORDINALITY t(q, n) ORDER BY n";
+        let sql = "SELECT (SELECT count(*) FROM words WHERE found @@ q::tsquery)::float8, (SELECT greatest(sum(greatest(reltuples, 0)), 1)::float8
+                   FROM pg_class WHERE oid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'words'::regclass)) FROM unnest($1::text[]) WITH ORDINALITY t(q, n) ORDER BY n";
         let counts = w.rows(sql, &[&queries])?.iter().map(|r| (r.get(0), r.get(1))).collect::<Vec<(f64, f64)>>();
         let weights: Vec<f64> = counts.iter().map(|(n, all)| (1.0 + (all.max(*n) - n + 0.5) / (n + 0.5)).ln()).collect();
         // The words may be in different parts of a long text.
-        let one = |n: usize| format!("SELECT DISTINCT event FROM words WHERE found @@ ($1::text[])[{n}]::tsquery");
+        let one = |n: usize| format!("SELECT DISTINCT session, event FROM words WHERE found @@ ($1::text[])[{n}]::tsquery");
         let held = (1..=queries.len()).map(one).collect::<Vec<_>>().join(if every { " INTERSECT " } else { " UNION " });
         let sql = format!(
             "WITH f AS MATERIALIZED ({held})
-             SELECT {of}, (SELECT text FROM words WHERE event = e.id AND part = 0)
-             FROM f JOIN events e ON e.id = f.event JOIN sessions s ON s.id = e.session WHERE {which}
+             SELECT {of}, (SELECT text FROM words WHERE event = e.id AND session = e.session AND part = 0)
+             FROM f JOIN events e ON e.id = f.event AND e.session = f.session JOIN sessions s ON s.id = e.session WHERE {which}
              ORDER BY (SELECT sum(best) FROM (SELECT weight * max(ts_rank(w.found, q::tsquery, 1)) AS best
                        FROM words w, unnest($1::text[], $2::float8[]) WITH ORDINALITY t(q, weight, n)
-                       WHERE w.event = e.id GROUP BY n, weight) r) DESC, e.id DESC LIMIT $3"
+                       WHERE w.event = e.id AND w.session = e.session GROUP BY n, weight) r) DESC, e.id DESC LIMIT $3"
         );
         let most = most as i64;
         let values: Vec<_> = values.iter().map(for_postgres).collect();

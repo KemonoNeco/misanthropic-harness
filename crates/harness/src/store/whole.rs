@@ -54,9 +54,9 @@ fn read(t: &mut Step, id: &str) -> Result<Option<Whole>, Wrong> {
     let Some(session) = t.row(&format!("SELECT {COLUMNS} FROM sessions WHERE id = $1"), values![id], session)? else { return Ok(None) };
     let first = if t.is_postgres() { "AND w.part = 0" } else { "" };
     let sql = format!(
-        "SELECT e.id, e.at, e.agent, e.kind, e.data, w.text FROM events e LEFT JOIN words w ON w.{} = e.id {first}
+        "SELECT e.id, e.at, e.agent, e.kind, e.data, w.text FROM events e LEFT JOIN words w ON {} {first}
          WHERE e.session = $1 ORDER BY e.id",
-        t.event()
+        t.of_event("w")
     );
     let part = |r: &Row| {
         Ok(Part { id: r.number(0)?, at: r.number(1)?, agent: r.text(2)?, kind: r.text(3)?, data: r.text(4)?, words: r.maybe(5)? })
@@ -111,7 +111,7 @@ impl Store {
                 let sql = "INSERT INTO events(id, session, agent, at, kind, data) VALUES($1, $2, $3, $4, $5, $6)";
                 t.run(sql, values![e.id, &s.id, &e.agent, e.at, &e.kind, &e.data])?;
                 if let Some(words) = &e.words {
-                    t.index(e.id, words)?;
+                    t.index(&s.id, e.id, words)?;
                 }
             }
             for (key, data) in &whole.states {

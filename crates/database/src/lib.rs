@@ -178,6 +178,8 @@ struct Inner {
     /// By this, the server knows our line from those of other programs.
     name: String,
     link: Mutex<Option<Link>>,
+    /// Whether there was a line before.
+    had: AtomicBool,
     held: Mutex<HashMap<String, Arc<Hold>>>,
     cleaning: Mutex<Vec<Cleaning>>,
 }
@@ -241,10 +243,10 @@ impl Work<'_> {
 
     /// Say this with a deletion. Then [`Database::clean_up`] takes the text out of the files of these tables, also after a
     /// crash: PostgreSQL only marks what is deleted.
-    pub fn deleted_from(&mut self, tables: &[&str]) -> Result<(), Error> {
+    pub fn deleted_from(&mut self, tables: &[impl AsRef<str>]) -> Result<(), Error> {
         for table in tables {
             let sql = "INSERT INTO deletions VALUES($1, pg_current_xact_id()) ON CONFLICT (of) DO UPDATE SET at = excluded.at";
-            self.run(sql, &[table])?;
+            self.run(sql, &[&table.as_ref()])?;
         }
         Ok(())
     }
@@ -254,6 +256,10 @@ impl Work<'_> {
 /// 57P03).
 fn broke(e: &tokio_postgres::Error) -> bool {
     if let Some(d) = e.as_db_error() {
+        // Another program changed the tables, and the statement was read before that. On a new line it is read again.
+        if d.routine() == Some("RevalidateCachedQuery") {
+            return true;
+        }
         return d.code().code().starts_with("57P") || d.code().code().starts_with("08");
     }
     let mut why = std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source());
@@ -296,7 +302,7 @@ impl Database {
 
     fn on(place: Place) -> Database {
         let name = format!("misan {}", random());
-        Database(Arc::new(Inner { place, name, link: Mutex::new(None), held: Mutex::default(), cleaning: Mutex::default() }))
+        Database(Arc::new(Inner { place, name, link: Mutex::new(None), had: false.into(), held: Mutex::default(), cleaning: Mutex::default() }))
     }
 
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use
@@ -554,7 +560,12 @@ impl Inner {
     fn connected<'a>(&self, line: &'a mut Option<Link>) -> Result<&'a mut Link, Error> {
         if line.as_ref().is_none_or(|l| l.client.is_closed()) {
             *line = None;
-            let limits = format!("-c statement_timeout={0}s -c lock_timeout=30s -c idle_in_transaction_session_timeout={0}s", ANSWER.as_secs());
+            // With a plan for each use, a statement only opens the parts of a table that it needs.
+            let limits = format!(
+                "-c statement_timeout={0}s -c lock_timeout=30s -c idle_in_transaction_session_timeout={0}s \
+                 -c plan_cache_mode=force_custom_plan",
+                ANSWER.as_secs()
+            );
             let client = self.place.connect(&self.name, &limits, None)?;
             self.hold_again(&client)?;
             *line = Some(Link { client, known: HashMap::new() });
@@ -564,17 +575,17 @@ impl Inner {
 
     /// Takes back on a new line what was locked on the old one, before anything else is done.
     fn hold_again(&self, client: &Client) -> Result<(), Error> {
-        let held: Vec<_> = locked(&self.held).iter().map(|(n, h)| (n.clone(), h.clone())).collect();
-        let held: Vec<_> = held.into_iter().filter(|(_, h)| h.taken.load(Ordering::SeqCst) && !h.lost.load(Ordering::SeqCst)).collect();
-        if held.is_empty() {
+        if !self.had.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        let held: Vec<_> = locked(&self.held).iter().map(|(n, h)| (n.clone(), h.clone())).collect();
+        let held: Vec<_> = held.into_iter().filter(|(_, h)| h.taken.load(Ordering::SeqCst) && !h.lost.load(Ordering::SeqCst)).collect();
         let ask = |sql: &str, values: Values| match answered(wait(client.query(sql, values), MOST)) {
             // Without the locks there is no line either.
             Err(Error::Refused(why)) => Err(Error::Away(why)),
             done => done,
         };
-        // The server may not have noticed yet that our old line is gone.
+        // The server may not have noticed yet that our old line is gone. It could still have a row or a name locked.
         let sql = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()";
         ask(sql, &[&self.name])?;
         let start = Instant::now();
