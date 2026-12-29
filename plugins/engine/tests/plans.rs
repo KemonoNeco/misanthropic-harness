@@ -3,7 +3,7 @@
 mod saved;
 
 use misan_plugin_engine::plan::{plan, tries, Now, State};
-use misan_plugin_engine::servers::{self, llama::Llama, Aim, Answers, Choice, Facts, Harm, Optimization, Options, Program, Server, Start};
+use misan_plugin_engine::servers::{self, llama::Llama, strata::Strata, Aim, Answers, Choice, Facts, Given, Harm, Optimization, Options, Program, Server, Start};
 use saved::{all_facts, facts};
 use std::ffi::OsString;
 use std::path::Path;
@@ -116,7 +116,7 @@ fn an_option_that_the_build_does_not_have_is_declined() {
     for server in servers::all() {
         let server = server.as_ref();
         for (name, mut facts) in all_facts(server) {
-            facts.program = Program { build: "old".into(), options: vec![vec!["port".into()]] };
+            facts.program = Program { build: "old".into(), options: vec![vec!["port".into()]], ..Program::default() };
             let p = plan(server, &facts, &Now::default());
             assert!(p.options.is_empty() && p.lines.iter().all(|l| l.state == State::Declined && l.why.contains("does not have it")), "{name}: {p}");
             let also: Vec<_> = server.optimizations().iter().map(|o| o.option.to_string()).collect();
@@ -194,7 +194,7 @@ impl Server for Careless {
 /// Q10, Q13 and Q18, also if a list is wrong.
 #[test]
 fn a_mistake_in_a_list_does_not_set_anything() {
-    let facts = Facts { program: Program { build: "1".into(), options: ["good", "unproven", "harmful", "changing"].map(|o| vec![o.into()]).to_vec() }, ..Facts::default() };
+    let facts = Facts { program: Program { build: "1".into(), options: ["good", "unproven", "harmful", "changing"].map(|o| vec![o.into()]).to_vec(), ..Program::default() }, ..Facts::default() };
     let p = plan(&Careless, &facts, &Now::default());
     assert_eq!(p.options, options(&[("good", "1")]));
     let t = tries(&Careless, &facts, &Now::default(), &["unproven".into(), "harmful".into()]);
@@ -236,6 +236,95 @@ fn what_tuning_would_not_try_any_more_does_not_count() {
     // It only came along with the other one, so it goes with it.
     let p = plan(&Llama, &facts(&Llama, 2, 16, 32), &tuned(&[("threads-batch", "8")]));
     assert!(!p.options.contains_key("threads-batch"), "{p}");
+}
+
+/// Q24: what came along with a setting is needed as long as that one is set at all, whoever chose its value.
+#[test]
+fn what_came_along_stays_when_you_change_the_setting_that_it_came_with() {
+    let f = facts(&Llama, 2, 16, 32);
+    let edited = Now { yours: options(&[("threads", "5")]), tuned: options(&[("threads-batch", "8")]), ..Now::default() };
+    let p = plan(&Llama, &f, &edited);
+    assert_eq!(p.options.get("threads-batch").map(String::as_str), Some("8"), "{p}");
+    // By any of its names.
+    let p = plan(&Llama, &f, &Now { yours: options(&[("t", "5")]), ..edited.clone() });
+    assert_eq!(p.options.get("threads-batch"), None, "the made up build knows no short names: {p}");
+    let mut short = f.clone();
+    short.program.options.iter_mut().filter(|o| o[0] == "threads").for_each(|o| o.push("t".into()));
+    let p = plan(&Llama, &short, &Now { yours: options(&[("t", "5")]), ..edited.clone() });
+    assert_eq!(p.options.get("threads-batch").map(String::as_str), Some("8"), "{p}");
+    // On a larger card, the processor has nothing to do, so it does not count there.
+    let larger = plan(&Llama, &facts(&Llama, 2, 48, 32), &edited);
+    assert!(!larger.options.contains_key("threads-batch") && larger.to_string().contains("only set along with threads, which tuning would not try"), "{larger}");
+    // Without the other one, that is the reason, and not that it was once faster.
+    let alone = plan(&Llama, &f, &Now { yours: Options::new(), ..edited });
+    assert!(alone.to_string().contains("only set along with threads, which is not set any more"), "{alone}");
+}
+
+/// Facts with what a file of the server itself was made to set.
+fn given(mut facts: Facts, all: &[(&str, Option<&str>)]) -> Facts {
+    facts.program.given = Given { file: "run config", options: all.iter().map(|(n, v)| (n.to_string(), v.map(String::from))).collect() };
+    facts
+}
+
+/// Q15: what the server itself was made to set is shown, and neither replaced nor tried.
+#[test]
+fn what_a_file_of_the_server_sets_stays_and_is_shown() {
+    let there = [("spec", Some("4")), ("conversation-spill-mib", None), ("lookup-chain", Some("3")), ("kv-grow", Some("")), ("hf-token", Some("abc-1"))];
+    let f = given(facts(&Strata, 0, 24, 32), &there);
+    // Not even if it was tuned before.
+    let tuned = Now { tuned: options(&[("spec", "3")]), ..Now::default() };
+    let p = plan(&Strata, &f, &tuned);
+    assert_eq!(p.options, Options::new(), "{p}");
+    let text = p.to_string();
+    for part in [
+        "given   spec 4: The run config sets spec 4, so it stays.\n",
+        "given   conversation-spill-mib: conversation-spill-mib was taken out of the run config, so it stays out.\n",
+        "given   lookup-chain 3: The run config sets lookup-chain 3, so it stays. But it does harm: ",
+        "given   kv-grow: The run config sets kv-grow, so it stays.",
+        "given   hf-token (hidden): The run config sets hf-token (hidden), so it stays.",
+    ] {
+        assert!(text.contains(part), "{part} is not in\n{text}");
+    }
+    let t = tries(&Strata, &f, &tuned, &["spec".into(), "prefill".into()]);
+    assert!(t.all.iter().all(|t| t.option == "prefill") && !t.all.is_empty());
+    assert!(t.not.iter().any(|l| l.option == "spec" && l.state == State::Given && l.why == "The run config sets spec 4, so nothing else is tried."));
+}
+
+/// Q15: what you set in `server.json` is nearer to you than a file that the server wrote.
+#[test]
+fn your_setting_wins_over_the_one_in_a_file_of_the_server_and_the_plan_says_that_it_stands_in_both() {
+    let f = given(facts(&Strata, 0, 24, 32), &[("spec", Some("4")), ("kv-grow", None), ("prefill", Some("auto"))]);
+    let p = plan(&Strata, &f, &yours(&[("spec", "3"), ("kv-grow", ""), ("prefill", "auto")]));
+    assert_eq!((p.options["spec"].as_str(), p.options["prefill"].as_str(), p.options["kv-grow"].as_str()), ("3", "auto", ""));
+    let why = |option: &str| p.lines.iter().filter(|l| l.option == option).map(|l| (l.state, l.why.as_str())).collect::<Vec<_>>();
+    assert_eq!(why("spec"), [(State::Yours, "You set spec 3. The run config sets spec 4, but yours wins.")]);
+    assert_eq!(why("prefill"), [(State::Yours, "You set prefill auto. The run config sets it too.")]);
+    let [(State::Yours, said)] = why("kv-grow")[..] else { panic!("{p}") };
+    assert!(said.ends_with(" kv-grow was taken out of the run config, but yours wins."), "{said}");
+}
+
+/// Q14 and Q15: a setting in a file of the server counts for all others as one of yours does.
+#[test]
+fn a_setting_in_a_file_of_the_server_counts_for_the_others() {
+    let first = facts(&Llama, 2, 16, 32);
+    let batch = options(&[("threads-batch", "8")]);
+    let with = |f: &Facts| tries(&Llama, f, &Now::default(), &[]).all.into_iter().find(|t| t.option == "threads").unwrap().with;
+    assert_eq!((with(&first), with(&given(first.clone(), &[("threads-batch", Some("5"))]))), (batch.clone(), Options::new()));
+    // What came along with a setting stays with it here as well.
+    let tuned = Now { tuned: batch, ..Now::default() };
+    assert!(plan(&Llama, &given(first.clone(), &[("threads", Some("5"))]), &tuned).options.contains_key("threads-batch"));
+    assert!(!plan(&Llama, &given(first.clone(), &[("threads", None)]), &tuned).options.contains_key("threads-batch"));
+    // One that rules another one out does so from there, but not once it was taken out.
+    let mut f = first.clone();
+    f.program.options.push(vec!["no-cache-prompt".into()]);
+    let cache = |f: &Facts| plan(&Llama, f, &Now::default()).lines.into_iter().find(|l| l.option == "cache-ram").unwrap();
+    assert_eq!(cache(&given(f.clone(), &[("no-cache-prompt", Some(""))])).why, "The setting no-cache-prompt in the run config keeps it from being used.");
+    assert_eq!(cache(&given(f.clone(), &[("no-cache-prompt", None)])), cache(&f));
+    // The memory for a start depends on the context, wherever it is set.
+    let need = |f: &Facts, own: &[(&str, &str)]| servers::need_mb(&Llama, f, &options(own)).unwrap();
+    let large = given(first.clone(), &[("ctx-size", Some("40000"))]);
+    assert_eq!(need(&large, &[]), need(&first, &[("ctx-size", "40000")]));
+    assert!(need(&large, &[]) > need(&first, &[]) && need(&large, &[("ctx-size", "4096")]) == need(&first, &[]));
 }
 
 /// Q6: with fewer threads that write, as many as before still read, unless somebody said how many.

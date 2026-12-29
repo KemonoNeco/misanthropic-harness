@@ -91,31 +91,59 @@ fn text(value: &Value) -> String {
     value.as_str().map_or_else(|| value.to_string(), String::from)
 }
 
-/// The options that the user set in the run config, as Strata tells them from those of its setup: all in `user_args`, and what is
-/// not the same in `args` as in the copy that the setup kept of them.
-fn by_hand(config: &Value) -> Vec<String> {
-    let written = config["args_written"].is_array().then(|| groups(&config["args_written"]));
-    let edited = groups(&config["args"]).into_iter().filter(|g| written.as_ref().is_some_and(|w| !w.contains(g)));
-    let all: std::collections::BTreeSet<_> = groups(&config["user_args"]).into_iter().chain(edited).map(|g| g[0].clone()).collect();
-    all.into_iter().collect()
+/// An option with all groups that it begins. Some can stand there more than once.
+type Said = (String, Vec<Vec<String>>);
+
+fn by_option(list: &Value) -> Vec<Said> {
+    let mut all: Vec<Said> = vec![];
+    for group in groups(list).into_iter().filter(|g| g[0].starts_with("--")) {
+        match all.iter_mut().find(|(option, _)| *option == group[0]) {
+            Some((_, has)) => has.push(group),
+            None => all.push((group[0].clone(), vec![group])),
+        }
+    }
+    all
 }
 
-/// The run config as it was written by the setup of Strata. With settings that the user made there it is refused, since they would
-/// be seen in no plan and no result, and a plan could replace them without a word.
+/// What the run config was made to set, as Strata tells it from what its setup chose (`user_args.py`, `capture`): all in `user_args`,
+/// and over that what is not the same in `args` as in `args_written`, the copy that the setup kept of them. An option that was taken
+/// out of `args` since then has nothing.
+fn set_there(config: &Value) -> Vec<Said> {
+    let (mut all, now, written) = (by_option(&config["user_args"]), by_option(&config["args"]), by_option(&config["args_written"]));
+    if !config["args_written"].is_array() {
+        return all;
+    }
+    for (option, groups) in now.iter().filter(|one| !written.contains(one)) {
+        all.retain(|(o, _)| o != option);
+        all.push((option.clone(), groups.clone()));
+    }
+    for (option, _) in written.iter().filter(|(option, _)| !now.iter().any(|(o, _)| o == option)) {
+        all.retain(|(o, _)| o != option);
+        all.push((option.clone(), vec![]));
+    }
+    all
+}
+
+/// The options that say where the model is. They are no settings.
+const PATHS: [&str; 3] = ["--native", "--model", "--pack"];
+
+fn given(config: &Value) -> Given {
+    let mut all = set_there(config);
+    // One of the two ways to calibrate brings the copy up to date, and notes here what it chose.
+    let measured = |option: &str| config["calibrated"]["settings"].get(option).is_some();
+    let more: Vec<_> = by_option(&config["args"]).into_iter().filter(|(option, _)| measured(option) && !all.iter().any(|(o, _)| o == option)).collect();
+    all.extend(more);
+    let all = all.into_iter().filter(|(option, _)| !PATHS.contains(&option.as_str()));
+    let value = |groups: Vec<Vec<String>>| groups.iter().map(|g| g[1..].join(" ")).collect::<Vec<_>>().join(", ");
+    let options = all.map(|(option, groups)| (option[2..].to_string(), Some(groups).filter(|g| !g.is_empty()).map(value)));
+    Given { file: "run config", options: options.collect() }
+}
+
 fn config(model: &Path) -> Result<Value, String> {
     let shown = display(model);
     let text = std::fs::read_to_string(model).map_err(|e| format!("The run config {shown} can't be read: {e}."))?;
     let config: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("The run config {shown} is not valid: {e}."))?;
-    if !config["args"].is_array() {
-        return Err(format!("{shown} is no run config of Strata, since it has no \"args\"."));
-    }
-    match by_hand(&config)[..] {
-        [] => Ok(config),
-        ref all => Err(format!(
-            "You set {} in the run config {shown}, which no plan or result would show. Move that to the options in server.json, and take it out of \"args\" and \"user_args\" there.",
-            all.join(", ")
-        )),
-    }
+    if config["args"].is_array() { Ok(config) } else { Err(format!("{shown} is no run config of Strata, since it has no \"args\".")) }
 }
 
 /// The folder from which the engine starts and sees all paths.
@@ -129,6 +157,48 @@ fn stands_for(mut config: Value) -> String {
         all.retain(|name, _| !["api_key", "api_keys", "telemetry_read_key", "port"].contains(&name.as_str()));
     }
     hex(Sha256::digest(config.to_string()))
+}
+
+/// The engine that a start with this run config takes. Its setup writes no path but `component:strata-engine`, or the name of another
+/// component for some models. Which engine that is depends on what is installed, on the cards and on the run config. So Strata is
+/// asked, which looks for it here as it does at a start.
+async fn engine(server: &dyn Server, program: &Path, model: &Path, config: &Value) -> Result<PathBuf, String> {
+    let (shown, exe) = (display(model), text(&config["exe"]));
+    if exe.rsplit(['/', '\\']).next().is_some_and(|name| name.trim_end_matches(".exe") == "strata-q4-lite") {
+        // A start would write a new run config first, and take the main engine.
+        let how = format!("strata models move-to-main --config \"{shown}\"");
+        return Err(format!("Strata has no engine for the run config {shown} any more. Move the model to the main engine first: {how}"));
+    }
+    let path = model.to_str().ok_or("The path of the run config has characters that Strata can't be given.")?;
+    let out = asked(server, program, &["doctor", "--profile", path, "--output", "json"], &[]).await?;
+    // It ends with an error if anything at all is missing. Only the engine matters here, a start says the rest.
+    let said = String::from_utf8_lossy(&out.stdout);
+    let said = said.find('{').and_then(|at| serde_json::Deserializer::from_str(&said[at..]).into_iter::<Value>().next()?.ok()).unwrap_or_default();
+    let parts = said["report"]["components"].as_array();
+    let found = parts.and_then(|all| all.iter().find(|c| c["name"] == "engine"));
+    let why = found.map_or(&said["error"]["message"], |f| &f["reason"]).as_str();
+    let why = why.map(|w| format!(" It says: {}.", w.trim_end_matches('.'))).unwrap_or_default();
+    match found.and_then(|f| Some((f["path"].as_str()?, f["status"] == "ok"))) {
+        Some((engine, true)) => Ok(folder(config, model).join(engine)),
+        Some((_, false)) if exe.starts_with("component:") => {
+            let get = if exe == "component:strata-engine" { "strata update" } else { "strata launch" };
+            let how = format!("Get it with \"{get}\" or in the app of Strata. This shows what is installed: strata components engine");
+            Err(format!("Strata has no engine that works here for the run config {shown}, which wants {exe}.{why} {how}"))
+        }
+        Some((engine, false)) => Err(format!("The engine {engine} of the run config {shown} can't be started.{why}")),
+        None => Err(format!("Strata did not say which engine it would start for the run config {shown}.{why}")),
+    }
+}
+
+/// The folders where the engine finds its libraries, as Strata puts them first for a start: its own, those that its package names,
+/// and those of the run config.
+fn libraries(engine: &Path, config: &Value) -> Vec<PathBuf> {
+    let own = engine.parent().map(PathBuf::from).unwrap_or_default();
+    let package = std::fs::read_to_string(own.join("BUILD.json")).unwrap_or_default();
+    let package: Value = serde_json::from_str(package.trim_start_matches('\u{feff}')).unwrap_or_default();
+    let names = |from: &Value| from["lib_dirs"].as_array().into_iter().flatten().filter_map(|d| d.as_str().map(PathBuf::from)).collect::<Vec<_>>();
+    let beside = names(&package).into_iter().map(|d| own.join(d));
+    std::iter::once(own.clone()).chain(beside).chain(names(config)).filter(|d| d.is_absolute() && d.is_dir()).collect()
 }
 
 /// All names that look like options. The engine lists them in free text.
@@ -146,31 +216,25 @@ impl Server for Strata {
     fn ask<'a>(&'a self, program: &'a Path, model: &'a Path) -> BoxFuture<'a, Result<Program, String>> {
         Box::pin(async move {
             let own = config(model)?;
-            let version = printed(self, program, &["--version"]).await?;
+            let version = printed(self, program, &["--version"], &[]).await?;
             // It names the folder that it lies in after the version.
             let build = version.lines().find(|l| l.starts_with("strata ")).map(|l| l.split(" at ").next().unwrap_or(l).trim_end_matches([';', ' ']).to_string());
             let build = build.ok_or("The server did not say which version it is. Is this strata?")?;
-            let path = model.to_str().ok_or("The path of the run config has characters that Strata can't be given.")?;
-            // Works out what would run, without starting it.
-            let plan = printed(self, program, &["serve", "--config", path, "--plan", "--output", "json"]).await?;
-            let plan = plan.find('{').and_then(|at| serde_json::Deserializer::from_str(&plan[at..]).into_iter::<Value>().next()?.ok());
-            let engine = plan.as_ref().and_then(|p| p["plan"]["engine_exe"].as_str()).ok_or("Strata did not say which engine it would start.")?;
-            if engine.starts_with("component:") {
-                return Err(format!("The run config {} leaves it to Strata which engine starts, so no result could name it. Write the path of the engine into \"exe\".", display(model)));
-            }
-            let engine = folder(&own, model).join(engine);
-            let options = options_in(&printed(self, &engine, &["--help"]).await?);
+            let engine = engine(self, program, model, &own).await?;
+            let options = options_in(&printed(self, &engine, &["--help"], &libraries(&engine, &own)).await?);
+            let given = given(&own);
             // Strata only starts the engine, and the run config says how. A result depends on both, and nothing else names them.
             let engine = tokio::task::spawn_blocking(move || crate::home::program(&engine)).await.map_err(|e| e.to_string())??;
             let build = format!("{build}, engine {}, run config {}", &engine.sha256[..12], &stands_for(own)[..12]);
-            Ok(Program { build, options })
+            Ok(Program { build, options, given })
         })
     }
 
     fn weights(&self, model: &Path) -> Result<PathBuf, String> {
         let config = config(model)?;
         // `--pack` is a folder with what Strata made from it.
-        let named = groups(&config["args"]).into_iter().find(|g| g.len() > 1 && ["--native", "--model"].contains(&g[0].as_str()));
+        let mut all = set_there(&config).into_iter().flat_map(|(_, groups)| groups).chain(groups(&config["args"]));
+        let named = all.find(|g| g.len() > 1 && ["--native", "--model"].contains(&g[0].as_str()));
         let file = named.ok_or("The run config does not name the file of the model.")?.remove(1);
         Ok(folder(&config, model).join(file))
     }
@@ -190,10 +254,12 @@ impl Server for Strata {
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String> {
         let mut config = config(start.model)?;
         config["cwd"] = json!(folder(&config, start.model));
-        // For the same option, Strata takes these instead of those in `args`.
-        let options = start.options.iter().flat_map(|(name, value)| [Some(format!("--{name}")), Some(value.clone()).filter(|v| !v.is_empty())]);
-        config["user_args"] = options.flatten().collect();
-        // With this copy, Strata would take out of `user_args` what was once taken out of `args`.
+        // For the same option, Strata takes these instead of those in `args`. What the run config was made to set stays among them, since
+        // Strata treats that in another way than what its setup chose. Our settings replace it, as it takes the first of two at times.
+        let there = set_there(&config).into_iter().filter(|(option, _)| !start.options.contains_key(&option[2..])).flat_map(|(_, groups)| groups.concat());
+        let ours = start.options.iter().flat_map(|(name, value)| [Some(format!("--{name}")), Some(value.clone()).filter(|v| !v.is_empty())]).flatten();
+        config["user_args"] = there.chain(ours).collect();
+        // With this copy, Strata would look for changes in `args` again, which would win over our settings.
         config.as_object_mut().map(|all| all.remove("args_written"));
         let copy = start.scratch.join("strata.json");
         let mut file = std::fs::OpenOptions::new();
@@ -207,8 +273,8 @@ impl Server for Strata {
     }
 
     fn is_setting(&self, variable: &str) -> bool {
-        // This one says which Python to use.
-        variable.starts_with("STRATA_") && variable != "STRATA_PYTHON"
+        // These say which Python to use, and where the engines are installed.
+        variable.starts_with("STRATA_") && !["STRATA_PYTHON", "STRATA_COMPONENTS_DIR"].contains(&variable)
     }
 
     fn ready(&self, port: u16) -> BoxFuture<'_, bool> {
@@ -264,28 +330,59 @@ mod tests {
         assert!(Strata.weights(&model).is_err());
     }
 
-    /// Q15: what the user set in the run config is neither replaced nor passed over.
+    /// Q15: what somebody or a calibration set in the run config is told, so that a plan can leave it alone. It was refused once.
     #[test]
-    fn a_run_config_with_settings_of_the_user_is_refused_by_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let model = dir.path().join("strata-m.json");
+    fn what_a_run_config_was_made_to_set_is_told_by_name() {
         let args = json!(["--native", "m.gguf", "--spec", "4", "--vram-reserve-mib", 700]);
-        let why = |config: Value| {
-            std::fs::write(&model, config.to_string()).unwrap();
-            Strata.weights(&model).err().unwrap_or_default()
+        let there = |config: Value| -> Vec<String> {
+            let given = given(&config);
+            assert_eq!(given.file, "run config");
+            given.options.iter().map(|(option, value)| format!("{option}={}", value.as_deref().unwrap_or("taken out"))).collect()
         };
         // As the setup writes them, also from before it kept a copy.
         for fine in [json!({"args": args}), json!({"args": args, "args_written": args}), json!({"args": args, "args_written": args, "user_args": []})] {
-            assert_eq!(why(fine), "");
+            assert!(there(fine).is_empty());
         }
-        let said = why(json!({"args": args, "args_written": args, "user_args": ["--spec", "2", "--conversation-spill-mib", "4096"]}));
-        assert!(said.contains("You set --conversation-spill-mib, --spec in the run config") && said.contains("server.json"), "{said}");
-        // Changed or added in `args` by hand.
-        let edited = json!(["--native", "m.gguf", "--spec", "2", "--vram-reserve-mib", 700, "--kv-grow"]);
-        let said = why(json!({"args": edited, "args_written": args}));
-        assert!(said.contains("You set --kv-grow, --spec in the run config"), "{said}");
-        let options = Options::new();
-        assert!(Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: dir.path() }).is_err());
+        let own = json!(["--spec", "2", "--control-vector-layer-range", "4", 44, "--kv-grow", "--loop-adapter", "a", "--loop-adapter", "b"]);
+        let own = json!({"args": args, "args_written": args, "user_args": own});
+        assert_eq!(there(own), ["control-vector-layer-range=4 44", "kv-grow=", "loop-adapter=a, b", "spec=2"]);
+        // Changed, added and taken out in `args`, by hand or by a calibration. That is newer than what stands in `user_args`.
+        let edited = json!(["--native", "m.gguf", "--spec", "2", "--kv-grow"]);
+        let edited = json!({"args": edited, "args_written": args, "user_args": ["--spec", "3", "--vram-reserve-mib", "0"]});
+        assert_eq!(there(edited), ["kv-grow=", "spec=2", "vram-reserve-mib=taken out"]);
+        // This calibration brought the copy up to date.
+        let calibrated = json!({"settings": {"--spec": "4"}});
+        assert_eq!(there(json!({"args": args, "args_written": args, "calibrated": calibrated})), ["spec=4"]);
+        // Where the model is is no setting.
+        let moved = json!(["--native", "n.gguf", "--spec", "4", "--vram-reserve-mib", 700, "--pack", "p"]);
+        assert!(there(json!({"args": moved, "args_written": args, "user_args": ["--model", "o.gguf"]})).is_empty());
+    }
+
+    /// Q15: a start is the same as without the harness, but for what stands in `server.json`.
+    #[test]
+    fn what_a_run_config_was_made_to_set_is_passed_on_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("strata-m.json");
+        let copy = |config: Value, options: &[(&str, &str)]| -> Value {
+            std::fs::write(&model, config.to_string()).unwrap();
+            let options = options.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: dir.path() }).unwrap();
+            serde_json::from_str(&std::fs::read_to_string(&all[2]).unwrap()).unwrap()
+        };
+        let written = json!(["--native", "m.gguf", "--spec", "4", "--mtp"]);
+        // The path was corrected, one option was changed, one was added, and one was taken out.
+        let args = json!(["--native", "n.gguf", "--spec", "2", "--kv-grow"]);
+        let config = json!({"args": args, "args_written": written, "user_args": ["--control-vector-layer-range", "4", "44", "--mtp"]});
+        let own = ["--control-vector-layer-range", "4", "44", "--native", "n.gguf", "--spec", "2", "--kv-grow"];
+        let same = copy(config.clone(), &[]);
+        assert_eq!((&same["user_args"], &same["args"], &same["args_written"]), (&json!(own), &args, &Value::Null));
+        assert_eq!(Strata.weights(&model).unwrap(), dir.path().join("n.gguf"));
+        // What stands in server.json wins, and Strata finds no second value for it.
+        let more = copy(config, &[("prefill", "auto"), ("spec", "3")]);
+        assert_eq!(more["user_args"], json!([&own[..5], &["--kv-grow", "--prefill", "auto", "--spec", "3"]].concat()));
+        // `user_args` win for the model too.
+        copy(json!({"args": args, "user_args": ["--native", "o.gguf"]}), &[]);
+        assert_eq!(Strata.weights(&model).unwrap(), dir.path().join("o.gguf"));
     }
 
     #[test]
@@ -302,44 +399,118 @@ mod tests {
         assert_eq!(key(r#", "api_keys": {"mine": {"max_concurrent": 1}}"#).as_deref(), Some("mine"));
     }
 
+    /// A folder with a stand-in for Strata, which says that `doctor` found `engine`, and with a run config that names `exe`.
+    #[cfg(unix)]
+    struct Installed(tempfile::TempDir);
+
+    #[cfg(unix)]
+    impl Installed {
+        fn write(&self, name: &str, text: &str) {
+            let path = self.0.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        /// It ends with an error, as Strata does if anything at all is missing.
+        fn finds(&self, engine: Value) {
+            let said = json!({"schema_version": 1, "ok": false, "report": {"ok": false, "components": [{"name": "runtime", "status": "missing"}, engine]}});
+            let doctor = format!("[ \"$*\" = \"doctor --profile {} --output json\" ] && echo '{said}' && exit 5", self.model().display());
+            self.write("bin/strata", &format!("#!/bin/sh\n{doctor}\n[ \"$*\" = --version ] && echo \"strata 1.2 at $0\"\n"));
+        }
+        fn runs(&self, exe: &str, more: &str) {
+            self.write("strata-m.json", &format!(r#"{{"exe": "{exe}", "args": ["--native", "m", {more}}}"#));
+        }
+        fn model(&self) -> PathBuf {
+            self.0.path().join("strata-m.json")
+        }
+        async fn ask(&self) -> Result<Program, String> {
+            Strata.ask(&self.0.path().join("bin/strata"), &self.model()).await
+        }
+    }
+
     /// Q3, Q4 and Q20: what Strata starts and how is a part of the build, which every result names.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_build_changes_with_the_engine_and_the_run_config() {
-        let dir = tempfile::tempdir().unwrap();
-        let write = |name: &str, text: &str| {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.path().join(name);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, text).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-            path
-        };
-        let plan = r#"{"ok": true, "plan": {"engine_exe": "engine/strata"}}"#;
-        let strata = write("bin/strata", &format!("#!/bin/sh\n[ $1 = serve ] && echo '{plan}' || echo \"strata 1.2 at $0\"\n"));
-        write("engine/strata", "#!/bin/sh\necho usage: --native P --spec N\n");
-        let run = |more: &str| write("strata-m.json", &format!(r#"{{"exe": "engine/strata", "args": ["--native", "m", {more}}}"#));
+        let w = Installed(tempfile::tempdir().unwrap());
+        w.finds(json!({"name": "engine", "status": "ok", "path": "engine/strata"}));
+        w.write("engine/strata", "#!/bin/sh\necho usage: --native P --spec N\n");
         let build = async || {
-            let p = Strata.ask(&strata, &dir.path().join("strata-m.json")).await.unwrap();
+            let p = w.ask().await.unwrap();
             assert!(p.has("spec"));
             p.build
         };
-        run(r#""--spec", "4"], "port": 1, "api_key": "a""#);
+        w.runs("engine/strata", r#""--spec", "4"], "port": 1, "api_key": "a""#);
         let first = build().await;
         assert!(first.starts_with("strata 1.2, engine ") && first.contains(", run config ") && first.len() < 70, "{first}");
         // Neither the port nor a key makes a difference to the speed.
-        run(r#""--spec", "4"], "port": 2, "api_key": "b""#);
+        w.runs("engine/strata", r#""--spec", "4"], "port": 2, "api_key": "b""#);
         assert_eq!(build().await, first);
-        run(r#""--spec", "0"]"#);
+        w.runs("engine/strata", r#""--spec", "0"]"#);
         let other = build().await;
         assert!(other != first && other.split(", run").next() == first.split(", run").next(), "{other}");
-        write("engine/libfast.so", "new");
+        w.write("engine/libfast.so", "new");
         let newer = build().await;
         assert!(newer != other && newer.split(", run").last() == other.split(", run").last(), "{newer}");
-        // Strata would look for one itself, which can be another one tomorrow.
-        let plan = plan.replace("engine/strata", "component:strata-engine");
-        write("bin/strata", &format!("#!/bin/sh\n[ $1 = serve ] && echo '{plan}' || echo \"strata 1.2 at $0\"\n"));
-        assert!(Strata.ask(&strata, &dir.path().join("strata-m.json")).await.unwrap_err().contains("Write the path of the engine"));
+    }
+
+    /// Q3 and Q20: the setup of Strata only names a component. The engine that this means today is a part of the build.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_engine_of_a_component_is_the_one_that_strata_finds() {
+        let w = Installed(tempfile::tempdir().unwrap());
+        let engine = |version: &str| w.0.path().join(format!("components/strata-engine/{version}/strata"));
+        for version in ["1", "2"] {
+            // It only runs with the libraries beside it and those that its package and the run config name. On a Mac, no shell sees that.
+            let found = format!("Darwin* | *strata-engine/{version}:*/{version}/rocm:*/cuda*");
+            let program = format!("#!/bin/sh\ncase $(uname)$LD_LIBRARY_PATH in {found}) echo usage: --native P --spec N ;; *) exit 127 ;; esac\n");
+            w.write(&format!("components/strata-engine/{version}/strata"), &program);
+            w.write(&format!("components/strata-engine/{version}/BUILD.json"), r#"{"lib_dirs": ["rocm", "gone"]}"#);
+            w.write(&format!("components/strata-engine/{version}/rocm/libhip.so"), version);
+        }
+        w.write("cuda/libcudart.so", "");
+        let more = format!(r#""--spec", "4"], "args_written": ["--native", "m", "--spec", "3"], "lib_dirs": ["{}"]"#, w.0.path().join("cuda").display());
+        w.runs("component:strata-engine", &more);
+        w.finds(json!({"name": "engine", "status": "ok", "path": engine("1")}));
+        let first = w.ask().await.unwrap();
+        assert!(first.has("spec") && first.in_file("spec") == Some(("spec", Some("4"))), "{first:?}");
+        // After an update of Strata, the same run config starts another engine.
+        w.write("components/strata-engine/2/libfast.so", "new");
+        w.finds(json!({"name": "engine", "status": "ok", "path": engine("2")}));
+        let second = w.ask().await.unwrap().build;
+        assert!(second != first.build && second.split(", run").last() == first.build.split(", run").last(), "{second}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_engine_that_is_not_installed_is_said_with_what_to_do() {
+        let w = Installed(tempfile::tempdir().unwrap());
+        let path = "component:strata-engine (no engine for this PC)";
+        w.finds(json!({"name": "engine", "status": "missing", "path": path, "reason": "strata: its hash is not right"}));
+        for (exe, get) in [("component:strata-engine", "strata update"), ("component:strata-hy4", "strata launch")] {
+            w.runs(exe, r#""--spec", "4"]"#);
+            let why = w.ask().await.unwrap_err();
+            assert!([exe, get, "its hash is not right", "strata components engine"].iter().all(|part| why.contains(part)), "{why}");
+        }
+        // A path is wrong in the run config itself.
+        w.finds(json!({"name": "engine", "status": "missing", "path": "/gone/strata"}));
+        w.runs("/gone/strata", r#""--spec", "4"]"#);
+        let why = w.ask().await.unwrap_err();
+        assert!(why.contains("The engine /gone/strata of the run config") && !why.contains("strata update"), "{why}");
+        // To ask for this one would make Strata write another run config.
+        w.runs("component:strata-q4-lite/strata-q4-lite", r#""--spec", "4"]"#);
+        assert!(w.ask().await.unwrap_err().contains("strata models move-to-main --config"));
+        // An old Strata, or one that is broken.
+        w.write("bin/strata", "#!/bin/sh\necho strata 1.2\n");
+        w.runs("component:strata-engine", r#""--spec", "4"]"#);
+        assert!(w.ask().await.unwrap_err().contains("did not say which engine"));
+    }
+
+    /// No variable changes the settings, but Strata has to find what is installed.
+    #[test]
+    fn a_variable_that_says_where_something_is_reaches_strata() {
+        assert!(["STRATA_API_KEY", "STRATA_DF2_HEAD"].iter().all(|v| Strata.is_setting(v)));
+        assert!(!["STRATA_PYTHON", "STRATA_COMPONENTS_DIR", "PATH"].iter().any(|v| Strata.is_setting(v)));
     }
 
     #[test]

@@ -10,6 +10,8 @@ pub enum State {
     Chosen,
     /// You set it, so the plan leaves it as it is.
     Yours,
+    /// A file of the server itself sets it, which the plan leaves as it is too.
+    Given,
     /// It stays as the server has it.
     Declined,
 }
@@ -67,11 +69,35 @@ fn ruled_out(o: &Optimization, facts: &Facts, yours: &Options) -> Option<String>
     }
     // Whichever of its names was used. But one that turns an option on stands with the one that turns it off.
     let off = |name: &str| name.starts_with("no-");
-    let blocks = |b: &&&str| facts.program.set(b, yours).is_some_and(|(name, _)| off(name) == off(b)) && !facts.program.same(b, o.option);
-    if let Some((name, value)) = o.blocked_by.iter().find(blocks).and_then(|b| facts.program.set(b, yours)) {
-        return Some(format!("Your setting {} keeps it from being used.", shown(name, value)));
+    let blocks = |b: &str, name: &str| off(name) == off(b) && !facts.program.same(b, o.option);
+    o.blocked_by.iter().find_map(|b| {
+        if let Some((name, value)) = facts.program.set(b, yours) {
+            return blocks(b, name).then(|| format!("Your setting {} keeps it from being used.", shown(name, value)));
+        }
+        let (name, value) = facts.program.in_file(b).and_then(|(name, value)| Some((name, value?)))?;
+        blocks(b, name).then(|| format!("The setting {} in the {} keeps it from being used.", shown(name, value), facts.program.given.file))
+    })
+}
+
+/// What a file of the server itself says about an option, as the start of a sentence.
+fn said_there(facts: &Facts, name: &str, value: Option<&str>) -> String {
+    let file = facts.program.given.file;
+    value.map_or_else(|| format!("{name} was taken out of the {file}"), |v| format!("The {file} sets {}", shown(name, v)))
+}
+
+/// Why a plan and a tune leave this setting alone.
+fn stays(server: &dyn Server, facts: &Facts, name: &str, value: Option<&str>) -> String {
+    let harm = value.and_then(|v| harmful(server, name, v)).map(|why| format!(" But it does harm: {why}")).unwrap_or_default();
+    format!("{}, so it stays{}.{harm}", said_there(facts, name, value), if value.is_some() { "" } else { " out" })
+}
+
+/// What to add where a setting of the user also stands in a file of the server, which it wins over.
+fn also_there(facts: &Facts, option: &str, yours: &str) -> String {
+    match facts.program.in_file(option) {
+        Some((_, Some(value))) if value == yours => format!(" The {} sets it too.", facts.program.given.file),
+        Some((name, value)) => format!(" {}, but yours wins.", said_there(facts, name, value)),
+        None => String::new(),
     }
-    None
 }
 
 fn harmful(server: &dyn Server, option: &str, value: &str) -> Option<&'static str> {
@@ -87,14 +113,26 @@ pub fn shown(option: &str, value: &str) -> String {
     }
 }
 
-/// Whether tuning would still try what it found, by itself or along with something else that it found. If not, that was for
-/// another model or computer.
-fn still_tried(server: &dyn Server, facts: &Facts, tuned: &Options, option: &str, value: &str) -> bool {
-    server.optimizations().iter().any(|o| {
-        let Some((_, found)) = facts.program.set(o.option, tuned) else { return false };
-        let tried = (o.tries)(facts).iter().any(|t| t == found);
-        tried && (o.option == option || server.along(o.option, facts).get(option).is_some_and(|v| v == value))
-    })
+/// Why something that was tuned does not count any more. `None` if it still does: tuning would still try it, or it came along with a
+/// setting that is still there and that tuning would still try.
+fn outdated(server: &dyn Server, facts: &Facts, now: &Now, option: &str, value: &str) -> Option<String> {
+    let p = &facts.program;
+    let all = server.optimizations();
+    let tried = |o: &Optimization, value: &str| (o.tries)(facts).iter().any(|t| t == value);
+    if all.iter().any(|o| o.option == option && tried(o, value)) {
+        return None;
+    }
+    let Some(with) = all.iter().find(|o| server.along(o.option, facts).get(option).is_some_and(|v| v == value)) else {
+        return Some(format!("Tuning once found {} faster, but would not try it with this model and computer. ", shown(option, value)));
+    };
+    // The other setting needs it with any value, whoever chose that. But a value that tuning found counts only as long as it would try it.
+    let elsewhere = p.set(with.option, &now.yours).is_some() || p.in_file(with.option).is_some_and(|(_, v)| v.is_some());
+    let counts = match p.set(with.option, &now.tuned) {
+        _ if elsewhere => !(with.tries)(facts).is_empty(),
+        Some((_, value)) => tried(with, value),
+        None => return Some(format!("It was only set along with {}, which is not set any more. ", with.option)),
+    };
+    (!counts).then(|| format!("It was only set along with {}, which tuning would not try with this model and computer. ", with.option))
 }
 
 pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
@@ -111,7 +149,11 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
                 }
                 _ => format!("You set {}.", shown(name, value)),
             };
-            line(Some(value), State::Yours, why);
+            line(Some(value), State::Yours, why + &also_there(facts, o.option, value));
+            continue;
+        }
+        if let Some((name, value)) = facts.program.in_file(o.option) {
+            line(value, State::Given, stays(server, facts, name, value));
             continue;
         }
         if now.taken_out.iter().any(|t| facts.program.same(t, o.option)) {
@@ -119,11 +161,9 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
             continue;
         }
         let found = facts.program.set(o.option, &now.tuned).map(|(_, value)| value);
-        let tuned = found.filter(|v| still_tried(server, facts, &now.tuned, o.option, v));
-        let past = match found {
-            Some(v) if tuned.is_none() => format!("Tuning once found {} faster, but would not try it with this model and computer. ", shown(o.option, v)),
-            _ => String::new(),
-        };
+        let past = found.and_then(|v| outdated(server, facts, now, o.option, v));
+        let tuned = found.filter(|_| past.is_none());
+        let past = past.unwrap_or_default();
         let choice = match (choice, tuned) {
             (_, Some(value)) => Choice::set(value, "Tuning found it faster on this computer, and you applied it."),
             (Choice::Use { value, .. }, None) if o.answers == Answers::CanChange => {
@@ -153,7 +193,16 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
             None if !facts.program.has(name) => "You set it, but this build of the server does not have it, so the server will not start.".into(),
             None => "You set it.".into(),
         };
-        plan.lines.push(Line { option: name.clone(), value: Some(value.clone()), state: State::Yours, why });
+        // The line above says it already for a setting that the harness knows.
+        let also = if known { String::new() } else { also_there(facts, name, value) };
+        plan.lines.push(Line { option: name.clone(), value: Some(value.clone()), state: State::Yours, why: why + &also });
+    }
+    for (name, value) in &facts.program.given.options {
+        let known = server.optimizations().iter().any(|o| facts.program.same(o.option, name));
+        if !known && facts.program.set(name, yours).is_none() {
+            let why = stays(server, facts, name, value.as_deref());
+            plan.lines.push(Line { option: name.clone(), value: value.clone(), state: State::Given, why });
+        }
     }
     plan
 }
@@ -180,6 +229,10 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
             not(Some(value), State::Yours, format!("You set {}, so nothing else is tried.", shown(name, value)));
             continue;
         }
+        if let Some((name, value)) = facts.program.in_file(o.option) {
+            not(value, State::Given, format!("{}, so nothing else is tried.", said_there(facts, name, value)));
+            continue;
+        }
         if now.taken_out.iter().any(|t| facts.program.same(t, o.option)) {
             not(None, State::Declined, "You took it out after it was set, so it is not tried again.".into());
             continue;
@@ -189,7 +242,7 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
             continue;
         }
         let unset = |name: &str| {
-            let set = [yours, &now.tuned].iter().any(|all| facts.program.set(name, all).is_some());
+            let set = [yours, &now.tuned].iter().any(|all| facts.program.set(name, all).is_some()) || facts.program.in_file(name).is_some();
             facts.program.has(name) && !set && !now.taken_out.iter().any(|t| facts.program.same(t, name))
         };
         let with: Options = server.along(o.option, facts).into_iter().filter(|(name, _)| unset(name)).collect();
@@ -213,6 +266,7 @@ impl fmt::Display for Line {
         let state = match self.state {
             State::Chosen => "chosen",
             State::Yours => "yours",
+            State::Given => "given",
             State::Declined => "left",
         };
         write!(f, "{state:7} {}: {}", shown(&self.option, self.value.as_deref().unwrap_or_default()), self.why)

@@ -14,6 +14,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Output;
 
 /// Settings by their long names without the dashes, such as `ctx-size`. A switch has an empty value.
 pub type Options = BTreeMap<String, String>;
@@ -35,6 +36,17 @@ pub struct Program {
     pub build: String,
     /// The options that it knows. Names that mean the same option stand together.
     pub options: Vec<Vec<String>>,
+    pub given: Given,
+}
+
+/// What a file of the server itself was made to set, by hand or by a calibration of its own. A plan and a tune leave that as it is,
+/// but what the user sets in `server.json` wins.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Given {
+    /// What people call the file, such as `run config`.
+    pub file: &'static str,
+    /// With an empty value for a switch, and without any for an option that was taken out there.
+    pub options: BTreeMap<String, Option<String>>,
 }
 
 impl Program {
@@ -50,6 +62,11 @@ impl Program {
     /// The name and the value under which this option is set, whichever of its names was used.
     pub fn set<'a>(&self, option: &str, options: &'a Options) -> Option<(&'a str, &'a str)> {
         options.iter().find(|(name, _)| self.same(name, option)).map(|(name, value)| (name.as_str(), value.as_str()))
+    }
+
+    /// The same for a file of the server itself. There is no value if the option was taken out there.
+    pub fn in_file(&self, option: &str) -> Option<(&str, Option<&str>)> {
+        self.given.options.iter().find(|(name, _)| self.same(name, option)).map(|(name, value)| (name.as_str(), value.as_deref()))
     }
 }
 
@@ -216,7 +233,8 @@ pub fn need_mb(server: &dyn Server, facts: &Facts, options: &Options) -> Option<
     const WORK_MB: u64 = 512;
     /// A server that is not told how much to hold makes do with little if memory is short.
     const LITTLE: u64 = 4_096;
-    let tokens = facts.program.set(server.context(), options).and_then(|(_, v)| v.parse().ok()).filter(|n| *n > 0).unwrap_or(LITTLE);
+    let set = facts.program.set(server.context(), options).map(|(_, v)| v).or_else(|| facts.program.in_file(server.context())?.1);
+    let tokens = set.and_then(|v| v.parse().ok()).filter(|n| *n > 0).unwrap_or(LITTLE);
     let held = facts.model.token_bytes.unwrap_or(0) as f64 * tokens as f64 * server.share(options);
     (facts.model.bytes > 0).then(|| (facts.model.bytes + held as u64) / 1_048_576 + WORK_MB)
 }
@@ -226,9 +244,13 @@ pub(crate) fn written(options: &Options) -> Vec<OsString> {
     options.iter().flat_map(|(name, value)| [Some(format!("--{name}").into()), (!value.is_empty()).then(|| value.into())]).flatten().collect()
 }
 
+fn variables() -> std::env::VarsOs {
+    std::env::vars_os()
+}
+
 /// The variables of this program that would change the settings of the server.
 pub fn settings_of(server: &dyn Server) -> Vec<OsString> {
-    std::env::vars_os().map(|(name, _)| name).filter(|name| name.to_str().is_some_and(|n| server.is_setting(n))).collect()
+    variables().map(|(name, _)| name).filter(|name| name.to_str().is_some_and(|n| server.is_setting(n))).collect()
 }
 
 /// Keeps a program of the server apart from the user who starts it. Their keys are none of its business, variables would change its
@@ -258,18 +280,31 @@ pub(crate) async fn answers(url: &str, fits: impl Fn(&str) -> bool) -> bool {
     answer.status() == 200 && answer.text().await.is_ok_and(|t| fits(&t))
 }
 
-/// Runs the program with arguments that only make it print something.
-pub(crate) async fn printed(server: &dyn Server, program: &Path, arguments: &[&str]) -> Result<String, String> {
+/// Runs the program with arguments that only make it print something. It finds its libraries in the folders `libraries` first.
+pub(crate) async fn asked(server: &dyn Server, program: &Path, arguments: &[&str], libraries: &[PathBuf]) -> Result<Output, String> {
     let shown = display(program);
     let mut ask = tokio::process::Command::new(native(program));
     ask.args(arguments).stdin(std::process::Stdio::null()).kill_on_drop(true);
     apart(server, program, &mut ask);
+    if !libraries.is_empty() {
+        let name = if cfg!(windows) { "PATH" } else if cfg!(target_os = "macos") { "DYLD_LIBRARY_PATH" } else { "LD_LIBRARY_PATH" };
+        let before = variables().find(|(n, _)| n.to_str().is_some_and(|n| if cfg!(windows) { n.eq_ignore_ascii_case(name) } else { n == name }));
+        let before: Vec<_> = before.iter().flat_map(|(_, all)| std::env::split_paths(all)).collect();
+        if let Ok(all) = std::env::join_paths(libraries.iter().chain(&before)) {
+            ask.env(name, all);
+        }
+    }
     #[cfg(windows)]
     ask.creation_flags(0x0800_0000); // no console window
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), ask.output()).await;
-    let out = out.map_err(|_| format!("{shown} did not say anything about itself in a minute."))?.map_err(|e| format!("{shown} can't be started: {e}."))?;
+    out.map_err(|_| format!("{shown} did not say anything about itself in a minute."))?.map_err(|e| format!("{shown} can't be started: {e}."))
+}
+
+/// All that it printed, if it ended well.
+pub(crate) async fn printed(server: &dyn Server, program: &Path, arguments: &[&str], libraries: &[PathBuf]) -> Result<String, String> {
+    let out = asked(server, program, arguments, libraries).await?;
     if !out.status.success() {
-        return Err(format!("{shown} {} ended with {}.", arguments.join(" "), out.status));
+        return Err(format!("{} {} ended with {}.", display(program), arguments.join(" "), out.status));
     }
     // Some builds print it as an error, some do not.
     Ok(format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))

@@ -84,16 +84,22 @@ pub fn command(server: &dyn Server, target: &Target, options: &Options, scratch:
     }))
 }
 
-/// Says so if much of the memory of the cards is taken before a start. A server that finds too little there puts a part of the model
-/// beside the card, where it is far slower, and nothing in the result would tell.
+/// Says so if much of the memory of a card is taken before a start. A server that finds too little there puts a part of the model
+/// beside the card, where it is far slower, and nothing in the result would tell. Each card counts by itself, since a full one is
+/// easily missed beside empty ones.
 ///
 /// What an own server held is free again by then, since [`RealLab::measured`] waits for that. If it takes even longer, this makes
 /// the next start wait too.
-fn taken(cards: Option<&[Card]>, free_mb: Option<u64>) -> Option<String> {
-    let all: u64 = cards?.iter().map(|c| c.memory_mb).sum();
-    let taken = all.checked_sub(free_mb?)?;
-    let much = taken > DESKTOP_MB.max(all / 4);
-    much.then(|| format!("{taken} of the {all} MB on the graphics card are taken, for example by a model server that still runs"))
+fn taken(cards: Option<&[Card]>, free_mb: Option<&[u64]>) -> Option<String> {
+    let cards = cards?;
+    let free = free_mb.filter(|f| f.len() == cards.len())?;
+    let (at, card, taken) = cards.iter().zip(free).enumerate().find_map(|(i, (card, free))| {
+        let taken = card.memory_mb.checked_sub(*free)?;
+        (taken > DESKTOP_MB.max(card.memory_mb / 4)).then_some((i, card, taken))
+    })?;
+    // Numbered as the driver does it, since two cards can have the same name.
+    let which = if cards.len() > 1 { format!("graphics card {at} ({})", card.name) } else { "the graphics card".into() };
+    Some(format!("{taken} of the {} MB on {which} are taken, for example by a model server that still runs", card.memory_mb))
 }
 
 /// Ends when the user wants to stop, and never if nobody can say so any more.
@@ -133,7 +139,7 @@ impl<'a> RealLab<'a> {
     fn free(&self, now: &Now) -> Option<u64> {
         let cards = self.computer.cards.as_ref().filter(|c| !c.is_empty());
         // If the driver does not say what is free, all of it is taken to be. Then only the rest can stop a start.
-        let on_cards = now.card_free_mb.or_else(|| Some(cards?.iter().map(|c| c.memory_mb).sum())).unwrap_or(0);
+        let on_cards = now.card_free_mb().or_else(|| Some(cards?.iter().map(|c| c.memory_mb).sum())).unwrap_or(0);
         Some(now.memory_free_mb? + on_cards)
     }
 
@@ -209,14 +215,14 @@ impl<'a> RealLab<'a> {
         let settles = Instant::now();
         while settles.elapsed() < SETTLE {
             let now = Now::look().await;
-            if now.card_free_mb.zip(before.card_free_mb).is_none_or(|(now, before)| now + 256 >= before) {
+            if now.card_free_mb().zip(before.card_free_mb()).is_none_or(|(now, before)| now + 256 >= before) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
         let took = self.free(&before).zip(self.free(&during)).map(|(before, during)| before.saturating_sub(during));
         // Without a word of the driver, only a part of it is known.
-        let whole = before.card_free_mb.is_some() || self.computer.cards.as_ref().is_some_and(Vec::is_empty);
+        let whole = before.cards_free_mb.is_some() || self.computer.cards.as_ref().is_some_and(Vec::is_empty);
         result.map(|m| Measured { memory_mb: took.filter(|mb| whole && *mb > 0), ..m })
     }
 }
@@ -230,9 +236,9 @@ impl Lab for RealLab<'_> {
         Box::pin(async move {
             let now = Now::look().await;
             let busy = |what: &str, percent: Option<u64>| percent.filter(|p| *p > self.busy).map(|p| format!("the {what} is at {p}%"));
-            let taken = taken(self.computer.cards.as_deref(), now.card_free_mb);
+            let taken = taken(self.computer.cards.as_deref(), now.cards_free_mb.as_deref());
             let busy = busy("graphics card", now.card_percent).or(taken).or(busy("processor", now.processor_percent));
-            Look { busy, free_mb: self.free(&now), card_free_mb: now.card_free_mb }
+            Look { busy, free_mb: self.free(&now), card_free_mb: now.card_free_mb() }
         })
     }
 
@@ -258,12 +264,26 @@ mod tests {
     #[test]
     fn a_card_that_something_else_fills_is_busy_and_one_with_a_desktop_is_not() {
         let card = |gb: u64| Card { name: "Card".into(), memory_mb: gb * 1024, driver: "1".into() };
-        let after = |cards: &[Card], held: u64| taken(Some(cards), Some(cards.iter().map(|c| c.memory_mb).sum::<u64>() - held));
-        assert_eq!(after(&[card(24)], 20_000).unwrap(), "20000 of the 24576 MB on the graphics card are taken, for example by a model server that still runs");
-        assert!(after(&[card(8)], 4_000).is_some() && after(&[card(24), card(24)], 20_000).is_some());
+        let after = |cards: &[Card], held: &[u64]| taken(Some(cards), Some(&cards.iter().zip(held).map(|(c, h)| c.memory_mb - h).collect::<Vec<_>>()));
+        assert_eq!(after(&[card(24)], &[20_000]).unwrap(), "20000 of the 24576 MB on the graphics card are taken, for example by a model server that still runs");
+        assert!(after(&[card(8)], &[4_000]).is_some() && after(&[card(24), card(24)], &[20_000, 0]).is_some());
         // Screens, a browser and what the driver keeps.
-        assert!(after(&[card(8)], 2_500).is_none() && after(&[card(24)], 4_000).is_none());
+        assert!(after(&[card(8)], &[2_500]).is_none() && after(&[card(24)], &[4_000]).is_none());
         // Without a card, or a word of its driver, there is nothing to say.
-        assert!(taken(Some(&[]), None).is_none() && taken(None, Some(1)).is_none() && taken(Some(&[card(8)]), None).is_none());
+        assert!(taken(Some(&[]), None).is_none() && taken(None, Some(&[1])).is_none() && taken(Some(&[card(8)]), None).is_none());
+    }
+
+    /// Q11: beside large empty cards, a full one is a small part of all memory.
+    #[test]
+    fn each_of_several_cards_is_looked_at_and_the_full_one_is_named() {
+        let card = |name: &str, gb: u64| Card { name: name.into(), memory_mb: gb * 1024, driver: "1".into() };
+        let cards = [card("Large", 24), card("Small", 8), card("Large", 24)];
+        let after = |held: [u64; 3]| taken(Some(&cards), Some(&[24_576 - held[0], 8_192 - held[1], 24_576 - held[2]]));
+        assert_eq!(after([0, 7_000, 0]).unwrap(), "7000 of the 8192 MB on graphics card 1 (Small) are taken, for example by a model server that still runs");
+        assert!(after([0, 0, 20_000]).unwrap().contains("on graphics card 2 (Large)"));
+        // A desktop on each of them is no other program that works.
+        assert!(after([4_000, 2_500, 4_000]).is_none());
+        // Which number belongs to which card is not known if there are more or fewer.
+        assert!(taken(Some(&cards), Some(&[0, 0])).is_none());
     }
 }

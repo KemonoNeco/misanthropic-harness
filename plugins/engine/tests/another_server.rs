@@ -17,7 +17,7 @@ impl Server for Quill {
         "quill"
     }
     fn ask<'a>(&'a self, _: &'a Path, _: &'a Path) -> BoxFuture<'a, Result<Program, String>> {
-        Box::pin(async { Ok(Program { build: "quill 7".into(), options: ["room", "lanes", "spool"].map(|o| vec![o.into()]).to_vec() }) })
+        Box::pin(async { Ok(Program { build: "quill 7".into(), options: ["room", "lanes", "spool"].map(|o| vec![o.into()]).to_vec(), ..Program::default() }) })
     }
     fn context(&self) -> &'static str {
         "room"

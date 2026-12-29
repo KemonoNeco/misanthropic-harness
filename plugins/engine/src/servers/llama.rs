@@ -287,16 +287,16 @@ impl Server for Llama {
 
     fn ask<'a>(&'a self, program: &'a Path, _: &'a Path) -> BoxFuture<'a, Result<Program, String>> {
         Box::pin(async move {
-            let version = printed(self, program, &["--version"]).await?;
+            let version = printed(self, program, &["--version"], &[]).await?;
             if let Some(file) = self.read_too(&version) {
                 return Err(also_reads(&file));
             }
             let build = build_in(&version).ok_or("The server did not say which version it is.")?;
-            let options = options_in(&printed(self, program, &["--help"]).await?);
+            let options = options_in(&printed(self, program, &["--help"], &[]).await?);
             if !options.iter().flatten().any(|n| n == "ctx-size") {
                 return Err("The server did not say which options it has. Is this llama-server?".into());
             }
-            Ok(Program { build, options })
+            Ok(Program { build, options, ..Program::default() })
         })
     }
 
@@ -390,7 +390,7 @@ mod tests {
             --draft, --draft-n, --draft-max N       the argument has been removed. use --spec-draft-n-max or\n\
             --spec-ngram-size-n-and-a-long-name-of-it N\n                                        the argument has been removed. use the respective\n\
             --context-shift, --no-context-shift     whether to use context shift\n";
-        let p = Program { build: String::new(), options: options_in(help) };
+        let p = Program { options: options_in(help), ..Program::default() };
         let names: Vec<_> = p.options.iter().map(|n| n.join(" ")).collect();
         assert_eq!(names, ["h help usage", "kvo kv-offload nkvo no-kv-offload", "ot override-tensor", "c ctx-size", "cpu-strict", "spec-type", "context-shift no-context-shift"]);
         assert!(p.has("ctx-size") && p.same("c", "ctx-size") && !p.has("draft-max") && !p.has("other-option"));

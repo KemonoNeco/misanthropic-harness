@@ -73,15 +73,29 @@ fn a_server_that_is_asked_about_itself_sees_no_project_and_no_keys() {
     }
 }
 
-/// Q11: with a card that something else fills, nothing starts, and the amount is said.
-#[test]
-fn nothing_starts_while_the_card_is_taken() {
+/// What is said when a measurement is asked for with this driver of the cards. Nothing may start.
+fn refused(driver: &str) -> String {
     let w = World::new();
-    w.program("bin/nvidia-smi", DRIVER);
+    w.program("bin/nvidia-smi", driver);
     let paths = std::env::split_paths(&std::env::var_os("PATH").unwrap()).collect::<Vec<_>>();
     let path = std::env::join_paths(std::iter::once(w.path("bin")).chain(paths)).unwrap();
     let out = w.command("bench").env("PATH", path).output().unwrap();
-    let said = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success() && said.contains("too busy to measure: 20000 of the 24576 MB on the graphics card are taken"), "{out:?}");
+    assert!(!out.status.success(), "{out:?}");
+    // It was only asked for its version and its options.
     assert_eq!(w.seen().len(), 2);
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+/// Q11: with a card that something else fills, nothing starts, and the amount is said.
+#[test]
+fn nothing_starts_while_the_card_is_taken() {
+    let said = refused(DRIVER);
+    assert!(said.contains("too busy to measure: 20000 of the 24576 MB on the graphics card are taken"), "{said}");
+}
+
+/// Q11: the full one is less than a quarter of all memory here.
+#[test]
+fn nothing_starts_while_one_of_two_cards_is_taken() {
+    let said = refused(&DRIVER.replace("'4576, 3'", "'24576, 0'; echo '1192, 3'").replace("1.0'", "1.0'; echo 'Small, 8192, 1.0'"));
+    assert!(said.contains("too busy to measure: 7000 of the 8192 MB on graphics card 1 (Small) are taken"), "{said}");
 }
