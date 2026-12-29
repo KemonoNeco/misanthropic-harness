@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// The most that a task can have, so that no agent fills it with them.
 const MOST: i64 = 50;
 /// The most files below one that are compared.
-const FILES: usize = 100_000;
+pub(crate) const FILES: usize = 100_000;
 /// The most changes that are named in the event for the user.
 const NAMED: usize = 100;
 /// Stands in place of a checksum, which has 64 signs.
-const UNREAD: &str = "unread";
-const TOO_MANY: &str = "too many";
+pub(crate) const UNREAD: &str = "unread";
+pub(crate) const TOO_MANY: &str = "too many";
 
 /// The path of a limit as it is kept, and its rule. Within the project it counts from there, so it also holds in a copy of the project.
 pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), String> {
@@ -122,7 +122,7 @@ pub(crate) fn sum_of(text: &str) -> String {
 }
 
 /// The SHA-256 of a file.
-fn sum(path: &Path) -> io::Result<String> {
+pub(crate) fn sum(path: &Path) -> io::Result<String> {
     let (mut file, mut all, mut part) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 64 * 1024]);
     loop {
         match file.read(&mut part)? {
@@ -134,8 +134,13 @@ fn sum(path: &Path) -> io::Result<String> {
 
 /// The checksum of each file at or below a path, by its path from there, which is empty for the path itself. A link is not followed, and
 /// what it says counts. What can't be read is in it as [`UNREAD`].
-fn sums(root: &Path) -> BTreeMap<String, String> {
-    let (mut found, mut left) = (BTreeMap::new(), vec![root.to_path_buf()]);
+pub(crate) fn sums(root: &Path) -> BTreeMap<String, String> {
+    sums_and_links(root).0
+}
+
+/// The same, with the links that it met.
+pub(crate) fn sums_and_links(root: &Path) -> (BTreeMap<String, String>, Vec<PathBuf>) {
+    let (mut found, mut left, mut links) = (BTreeMap::new(), vec![root.to_path_buf()], vec![]);
     // A link on the way to it would show other files.
     if let Ok(other) = root.canonicalize().map_err(drop).and_then(|r| if r == root { Err(()) } else { Ok(r) }) {
         found.insert(String::new(), format!("leads to {}", clean(&display(&other))));
@@ -155,25 +160,27 @@ fn sums(root: &Path) -> BTreeMap<String, String> {
             },
             Ok(_) if found.len() >= FILES => {
                 found.insert(String::new(), TOO_MANY.into());
-                return found;
+                return (found, links);
             }
             // It would wait for whoever writes to a pipe.
             Ok(m) if m.is_file() => drop(found.insert(name, sum(&at).unwrap_or_else(|_| UNREAD.into()))),
             Ok(m) if m.is_symlink() => {
                 let to = std::fs::read_link(&at).map_or(UNREAD.into(), |to| format!("link to {}", clean(&display(&to))));
                 found.insert(name, to);
+                links.push(at);
             }
             Ok(_) => drop(found.insert(name, "neither file nor folder".into())),
         }
     }
-    found
+    (found, links)
 }
 
-/// What is different, a line for each file. `root` is where the files are.
-fn differences(limit: &str, root: &Path, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+/// What is different, a line for each file. After two slashes, a name says where a link leads. `root` is where the files are.
+pub(crate) fn differences(limit: &str, root: &Path, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
     let is_cut = |all: &BTreeMap<String, String>| all.get("").is_some_and(|s| s == TOO_MANY);
     let (old_cut, now_cut) = (old.is_some_and(is_cut), is_cut(now));
-    let whole = |p: &String| if p.is_empty() { limit.to_string() } else if limit == "." { p.clone() } else { format!("{limit}/{p}") };
+    let below = |p: &str| if p.is_empty() { limit.to_string() } else if limit == "." { p.into() } else { format!("{limit}/{p}") };
+    let whole = |p: &String| p.split_once("//").map_or_else(|| below(p), |(link, to)| format!("{} -> {to}", below(link)));
     let mut told = vec![];
     for (p, sum) in now {
         let was = old.map(|o| o.get(p));
@@ -192,7 +199,7 @@ fn differences(limit: &str, root: &Path, old: Option<&BTreeMap<String, String>>,
         told.push(format!("{} {how}", whole(p)));
     }
     // The same for one that isn't among those of now. Whether it is there can still be asked.
-    let is_there = |p: &str| now_cut && root.join(p).symlink_metadata().is_ok();
+    let is_there = |p: &str| now_cut && (p.contains("//") || root.join(p).symlink_metadata().is_ok());
     let gone = old.into_iter().flatten().filter(|(p, s)| !now.contains_key(*p) && *s != TOO_MANY && !is_there(p));
     told.extend(gone.map(|(p, _)| format!("{} is gone", whole(p))));
     told

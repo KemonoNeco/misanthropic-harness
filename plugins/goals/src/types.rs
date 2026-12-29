@@ -386,3 +386,39 @@ pub struct Claimed {
     pub goal: NodeId,
     pub words: Words,
 }
+
+/// A tool call in this task, as the harness saw it. Long texts are cut in the middle, and keys are taken out,
+/// but for the command of a check, which stands there as the user gave it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Call {
+    pub id: i64,
+    pub session: String,
+    pub tool: String,
+    pub input: String,
+    pub output: String,
+    pub error: bool,
+    /// False if it was refused, by whomever.
+    pub ran: bool,
+    /// A tool made it, and the model did not see the output.
+    pub inner: bool,
+    /// The harness made it to see whether this goal is reached.
+    pub by_harness: bool,
+    pub goal: Option<NodeId>,
+    /// The file that it was about, if it was one. From the project folder if it lies in there.
+    pub path: Option<String>,
+    /// The two as in [`Words`], of the input and the output.
+    pub from_others: bool,
+    pub folders: Vec<PathBuf>,
+    pub at: SystemTime,
+}
+
+/// One look at whether a goal is reached.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Try {
+    pub passed: bool,
+    /// What came of it. A part of it can be the output of a command.
+    pub said: String,
+    /// The call of the harness, for a check.
+    pub call: Option<i64>,
+    pub at: SystemTime,
+}

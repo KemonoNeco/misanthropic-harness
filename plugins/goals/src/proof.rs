@@ -1,1 +1,653 @@
-//! Runs the checks that the user set, and closes a goal with what came of them. Not built yet.
+//! How a goal is proven: a check that the harness runs, a number that it counts, or the look of the user.
+//!
+//! - **[`close`] is the only place that proves a goal.** It believes nothing but what the harness saved, and no tool of a model
+//!   leads there.
+//! - **A check gains no right.** It is a call like any other: the guard and the user decide each time it runs, and a check that
+//!   did not run, was cut off or failed is no pass.
+//! - **It has to be the newest word.** It counts if it ran after the goal was set and no call that may have changed a file came
+//!   since, with the exact command of the user and in the folder of the task, and if all that is frozen was the same before it
+//!   and after it.
+//! - **Nothing runs beside it** that this session started, since nobody sees what that changes, and when.
+//! - **A check can change files too**, such as a formatter. Then the goals that were proven before it are looked at again.
+
+use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
+use crate::frozen;
+use crate::measure::Before;
+use crate::graph::{change, Said};
+use crate::{clean, lock_graph, mark, wrong, Error, Goals, Kind, Node, NodeId, Proof, State, Task, TaskId, TaskState, Try, View};
+use futures::future::BoxFuture;
+use misan_database::{Row, Work};
+use misan_harness::plugin::{Ending, Events, Hooks, Plugin, Registry};
+use misan_harness::settings::display;
+use misan_harness::tools::jobs::Jobs;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Bytes of the end of a check's output that the agent gets.
+const TAIL: usize = 4000;
+/// Bytes of a command that are repeated to the agent.
+const COMMAND: usize = 1000;
+/// The longest time that a tool lets a command run.
+pub(crate) const LONGEST: Duration = Duration::from_secs(600);
+/// After so many failures that are all the same, with nothing done in between, the agent isn't sent back again.
+const STUCK: u32 = 3;
+/// So often a check runs in one look, if other checks change files after it.
+const RUNS: u32 = 2;
+
+/// Looks after the proofs of a task in one session: it saves the calls, keeps the frozen files as they are, and looks for the
+/// proofs.
+///
+/// As a plugin it does all of it: whenever the main agent ends its turn with no work left open, it looks for the proof of each
+/// open goal, and sends the agent back with what is missing. A plugin of its own can use [`Proofs::watch`] instead and decide
+/// itself.
+#[derive(Clone)]
+pub struct Proofs {
+    task: Task,
+}
+
+/// Looks for the proofs of the goals when a turn ends. Copies are the same.
+#[derive(Clone)]
+pub struct Prover {
+    seen: Arc<Seen>,
+    project: PathBuf,
+    jobs: Arc<Jobs>,
+}
+
+/// Forgets a check that is broken off.
+struct Waits<'a>(&'a Arc<Seen>, u64, bool);
+
+impl Drop for Waits<'_> {
+    fn drop(&mut self) {
+        if !self.2 {
+            self.0.forgets(self.1);
+        }
+    }
+}
+
+/// A goal, and what came of looking for its proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tried {
+    pub goal: NodeId,
+    pub came: Came,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Came {
+    Proven,
+    /// The agent has to do something. `why` is for it to read, and can hold the output of a command. `same` says how often in a
+    /// row the same came out while nothing was done in between that may have changed a file, with this time. All failures of a check
+    /// that ran are the same then, whatever it said.
+    Failed { why: String, same: u32 },
+    /// The check did not run, such as since the user said no or nobody was there, or only the user can do something about why it
+    /// doesn't count. That is not up to the agent. With the reason.
+    NotRun(String),
+    /// The user has to look ([`Task::looked`]).
+    NeedsLook,
+}
+
+/// What a goal is to be closed by.
+enum Shown {
+    /// A check, by the number of the call.
+    Call(i64),
+    /// A number or a look, by the number of the result.
+    Result(i64),
+}
+
+/// Something that was looked at, before it is saved.
+struct Outcome {
+    call: Option<(Value, String, bool, bool)>,
+    when: When,
+    passed: bool,
+    said: String,
+    /// What the check changed in the project, for the other goals.
+    changed: Option<String>,
+}
+
+/// How many changes there were when a look began, and how many of these were not by a check.
+#[derive(Clone, Copy)]
+struct When {
+    changes: i64,
+    done: i64,
+}
+
+/// How things were before a check.
+struct Start {
+    when: When,
+    /// What is different among the frozen files.
+    bad: Vec<String>,
+    /// The files of the project, if another goal can rest on them.
+    files: Option<Before>,
+}
+
+/// The arguments with which the check runs. It must not go on in the background after its time, since that looks like a call that
+/// worked.
+fn input(goal: NodeId, command: &str, time: Duration) -> Value {
+    let ms = u64::try_from(time.min(LONGEST).as_millis()).unwrap_or(u64::MAX);
+    json!({"command": command, "timeout": ms, "stop_at_timeout": true, "description": format!("Check whether goal {goal} is reached")})
+}
+
+/// Proves the goal if this shows it, or says why it doesn't. Nothing else does so.
+fn close(w: &mut Work, task: &Task, goal: NodeId, shown: Shown) -> Result<Option<String>, Error> {
+    let sql = "SELECT n.state, p.id, p.kind, p.tool, p.command, p.seconds, t.changes
+               FROM goal_nodes n JOIN goal_proofs p ON p.task = n.task AND p.node = n.id JOIN goal_tasks t ON t.id = n.task
+               WHERE n.task = $1 AND n.id = $2 AND n.kind = 'goal'";
+    let found = w.rows(sql, &[&task.id().0, &goal.0])?;
+    let Some(g) = found.first() else { return wrong(format!("There is no goal with the number {goal} in task {}.", task.id())) };
+    let (state, proof, kind, changes) = (State::of(g.get(0))?, g.get::<_, i64>(1), g.get::<_, &str>(2), g.get::<_, i64>(6));
+    let no = |why: String| Ok(Some(why));
+    if state == State::Dropped {
+        return no("The user dropped this goal.".into());
+    }
+    match shown {
+        Shown::Call(id) => {
+            let sql = "SELECT c.ran, c.error, c.by_harness, c.node, c.tool, c.input, c.at < p.set_at, c.changes,
+                           EXISTS(SELECT 1 FROM goal_results r WHERE r.task = c.task AND r.proof = p.id AND r.call = c.id AND r.passed)
+                       FROM goal_calls c JOIN goal_proofs p ON p.task = c.task AND p.id = $3 WHERE c.task = $1 AND c.id = $2";
+            let found = w.rows(sql, &[&task.id().0, &id, &proof])?;
+            let Some(c) = found.first() else { return no(format!("Call {id} is not in this task.")) };
+            if !c.get::<_, bool>(0) {
+                return no(format!("Call {id} did not run."));
+            }
+            if c.get(1) {
+                return no(format!("Call {id} failed."));
+            }
+            let Some(command) = g.get::<_, Option<&str>>(4).filter(|_| kind == "check") else {
+                return no(format!("Call {id} is not the proof of this goal, since no command proves it."));
+            };
+            let time = Duration::from_secs(g.get::<_, i64>(5).unsigned_abs());
+            if !c.get::<_, bool>(2) {
+                return no(format!("Call {id} is not the proof of this goal. The harness has to run `{command}` itself."));
+            }
+            if c.get::<_, Option<i64>>(3) != Some(goal.0) {
+                return no(format!("Call {id} was made for another goal."));
+            }
+            if c.get(6) {
+                return no(format!("Call {id} is from before the goal was set."));
+            }
+            let wanted = input(goal, command, time).to_string();
+            if g.get::<_, Option<&str>>(3) != Some(c.get(4)) || wanted != c.get::<_, &str>(5) {
+                return no(format!("Call {id} is not the proof of this goal, which is `{command}`."));
+            }
+            if c.get::<_, Option<i64>>(7) != Some(changes) {
+                return no(format!("Files may have changed since call {id}, so it has to run again."));
+            }
+            if !c.get::<_, bool>(8) {
+                return no(format!("Call {id} did not pass as a check."));
+            }
+        }
+        Shown::Result(id) => {
+            let sql = "SELECT r.passed, r.at < p.set_at, r.changes FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                       WHERE r.task = $1 AND r.proof = $2 AND r.id = $3";
+            let found = w.rows(sql, &[&task.id().0, &proof, &id])?;
+            let Some(r) = found.first().filter(|_| matches!(kind, "measure" | "look")) else {
+                return no(format!("Goal {goal} is proven in another way."));
+            };
+            if !r.get::<_, bool>(0) || r.get(1) {
+                return no("That did not show that the goal is reached.".into());
+            }
+            if kind == "measure" && r.get::<_, Option<i64>>(2) != Some(changes) {
+                return no("Files may have changed while they were counted.".into());
+            }
+        }
+    }
+    if state != State::Proven {
+        change(w, task, goal, State::Proven, &Said::plain(""))?;
+    }
+    Ok(None)
+}
+
+impl Goals {
+    /// Looks after the proofs of this task in one session.
+    pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
+        let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
+        Ok(Proofs { task })
+    }
+}
+
+impl Proofs {
+    /// Saves the calls of the session from now on, and refuses to edit what is frozen. Give the result to a hook of your own that
+    /// calls [`Prover::try_at_end`] when a turn ends. That hook needs a [time limit](Hooks::time_limit) in which a user can
+    /// answer ([`Prover::TIME`]), and must hold nothing meanwhile that a hook for calls needs too.
+    pub fn watch(&self, to: &mut Registry) -> io::Result<Prover> {
+        let info = self.task.view().info().map_err(io::Error::other)?;
+        let given = PathBuf::from(&info.project);
+        let project = given.canonicalize().unwrap_or(given);
+        frozen::register(&project, &info.frozen, to);
+        let seen = Arc::new(Seen::new(self.task.clone(), to.session(), to.settings().clone(), &project).map_err(io::Error::other)?);
+        to.hooks(Sees(seen.clone()));
+        Ok(Prover { seen, project, jobs: to.jobs() })
+    }
+}
+
+impl Plugin for Proofs {
+    fn name(&self) -> &str {
+        "goal-proofs"
+    }
+
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        let most = self.task.view().info().map_err(io::Error::other)?.budget.rounds;
+        let prover = self.watch(to)?;
+        let events = to.events();
+        to.hooks(AtEnd { prover, most, events });
+        Ok(())
+    }
+}
+
+struct AtEnd {
+    prover: Prover,
+    most: u32,
+    /// For what is up to the user and not to the agent.
+    events: Events,
+}
+
+impl Hooks for AtEnd {
+    fn turn_ending<'a>(&'a self, turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            // A sub-agent only did a part.
+            if turn.agent.name.is_some() {
+                return None;
+            }
+            let tried = match self.prover.has_open_work().await {
+                Ok(true) => return None,
+                Ok(false) => self.prover.try_at_end(turn, None).await,
+                Err(e) => Err(e),
+            };
+            let tried = match tried {
+                Ok(tried) => tried,
+                Err(e) => {
+                    self.events.tell(&format!("The proofs of the goals could not be looked for: {e}"), json!({}));
+                    return None;
+                }
+            };
+            for t in &tried {
+                let text = match &t.came {
+                    Came::NotRun(why) => format!("Goal {} could not be proven. {why}", t.goal),
+                    // Nobody else would hear why it ended here.
+                    Came::Failed { why, same } if *same >= STUCK => {
+                        format!("Goal {} is not reached, and the agent does nothing more about it. {why}", t.goal)
+                    }
+                    _ => continue,
+                };
+                self.events.tell(&text, json!({"goal": t.goal.0}));
+            }
+            Prover::sends_back(&tried)
+        })
+    }
+
+    fn time_limit(&self) -> Duration {
+        Prover::TIME
+    }
+
+    /// The budget of the task ends it, and not this.
+    fn most_rounds(&self) -> u32 {
+        self.most
+    }
+}
+
+impl Prover {
+    /// The time that a user has to answer whether the checks of a turn may run.
+    pub const TIME: Duration = Duration::from_secs(7 * 24 * 3600);
+
+    /// Does this on a thread that may wait for the database and for files.
+    async fn blocking<T: Send + 'static>(&self, work: impl FnOnce(&Prover) -> Result<T, Error> + Send + 'static) -> Result<T, Error> {
+        let prover = self.clone();
+        let done = tokio::task::spawn_blocking(move || work(&prover)).await;
+        done.unwrap_or_else(|_| wrong("The look for a proof stopped unexpectedly."))
+    }
+
+    /// Whether an item is still to be done, so that it is too early for a proof. After an error nobody knows, so tell the user.
+    pub async fn has_open_work(&self) -> Result<bool, Error> {
+        let graph = self.blocking(|p| p.seen.task.view().graph()).await?;
+        let is_open = |n: &Node| n.kind == Kind::Item && matches!(n.state, State::Open | State::Claimed | State::Reported);
+        Ok(graph.nodes.iter().any(is_open))
+    }
+
+    /// Looks for the proof of this goal, or of all that are open, one after another. Call it from [`Hooks::turn_ending`] of the
+    /// main agent. A check asks the user as any other call. If the turn is stopped meanwhile, nothing is proven.
+    ///
+    /// A check that changes files opens the goals again that were proven before it. Those of them that this is about are then looked
+    /// at once more. An error is about all of them: tell the user, since nobody knows then what is open.
+    pub async fn try_at_end(&self, turn: &Ending<'_>, goal: Option<NodeId>) -> Result<Vec<Tried>, Error> {
+        let (mut left, mut all, mut runs) = (self.open(goal).await?, BTreeMap::new(), BTreeMap::<i64, u32>::new());
+        while !left.is_empty() {
+            // Numbers last, since a check can change files.
+            let n = left.remove(left.iter().position(|n| !matches!(n.proof, Some(Proof::Measure { .. }))).unwrap_or(0));
+            *runs.entry(n.id.0).or_default() += 1;
+            let mut changed = None;
+            let came = match n.proof {
+                Some(Proof::Check { tool, command, time }) => self.check(turn, n.id, tool, command, time, &mut changed).await,
+                Some(Proof::Measure { .. }) => self.count(n.id).await,
+                Some(Proof::Look) | None => Ok(Came::NeedsLook),
+            };
+            all.insert(n.id.0, came.unwrap_or_else(|e| Came::NotRun(e.to_string())));
+            let Some(why) = changed else { continue };
+            for again in self.open(goal).await? {
+                let id = again.id;
+                // Those that failed have been looked at, and those that wait still will be.
+                if left.iter().any(|l| l.id == id) || all.get(&id.0).is_some_and(|c| *c != Came::Proven) {
+                    continue;
+                }
+                if runs.get(&id.0).is_none_or(|n| *n < RUNS) {
+                    left.push(again);
+                } else {
+                    let why = format!("Its check passed, but it doesn't count any more. {why}");
+                    self.fail(id, why.clone()).await?;
+                    all.insert(id.0, Came::NotRun(why));
+                }
+            }
+        }
+        Ok(all.into_iter().map(|(id, came)| Tried { goal: NodeId(id), came }).collect())
+    }
+
+    /// The goals that are still open, or this one if it is.
+    async fn open(&self, goal: Option<NodeId>) -> Result<Vec<Node>, Error> {
+        self.blocking(move |p| {
+            let view = p.seen.task.view();
+            if !matches!(view.info()?.state, TaskState::Running | TaskState::Paused) {
+                return Ok(vec![]);
+            }
+            let is_one = |n: &Node| n.kind == Kind::Goal && n.state == State::Open && goal.is_none_or(|g| g == n.id);
+            Ok(view.graph()?.nodes.into_iter().filter(is_one).collect())
+        })
+        .await
+    }
+
+    /// What this session started and still runs. Nobody sees what it changes, so nothing is proven beside it.
+    fn beside(&self) -> Option<String> {
+        const NAMED: usize = 5;
+        let all = self.jobs.running();
+        let one = |(id, what): &(u64, String)| {
+            let what = self.seen.settings.for_saving(what);
+            format!("{id}: {}", &what[..what.floor_char_boundary(300)])
+        };
+        let list: Vec<String> = all.iter().take(NAMED).map(one).collect();
+        let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
+        let text = "Nothing can be proven while something runs in the background, since it could change files unseen. Wait until it is over, \
+                    or stop it with TaskStop. This still runs:";
+        (!all.is_empty()).then(|| format!("{text}\n{}{more}", list.join("\n")))
+    }
+
+    /// The text that sends the agent back to work, if there is something that it can do. Not if it only runs in circles.
+    pub fn sends_back(tried: &[Tried]) -> Option<String> {
+        let one = |t: &Tried| match &t.came {
+            Came::Failed { why, same } if *same < STUCK => Some(format!("Goal {} is not reached yet. {why}", t.goal)),
+            _ => None,
+        };
+        let all: Vec<String> = tried.iter().filter_map(one).collect();
+        (!all.is_empty()).then(|| all.join("\n\n"))
+    }
+
+    /// In `changed` it says how other goals should hear that this check changed files.
+    async fn check(
+        &self,
+        turn: &Ending<'_>,
+        goal: NodeId,
+        tool: String,
+        command: String,
+        time: Duration,
+        changed: &mut Option<String>,
+    ) -> Result<Came, Error> {
+        if let Some(why) = self.beside() {
+            return self.fail(goal, why).await;
+        }
+        let here = turn.project.canonicalize().unwrap_or_else(|_| turn.project.into());
+        if here != self.project {
+            let (here, there) = (display(&here), display(&self.project));
+            let why = format!("Its check only counts in {there}, and you work in {here}. Bring your work there and go back.");
+            return self.fail(goal, why).await;
+        }
+        let Start { when, bad, files } = self.blocking(move |p| p.before(goal)).await?;
+        if !bad.is_empty() {
+            return self.fail(goal, touched("before its check could run", &bad)).await;
+        }
+        let Some(caller) = &turn.caller else { return Ok(Came::NotRun("No call can be made here, so the check did not run.".into())) };
+        let input = input(goal, &command, time);
+        self.seen.expects(turn.agent.id, &tool, &input);
+        let mut waits = Waits(&self.seen, turn.agent.id, false);
+        let came = caller.call(&tool, input.clone()).await;
+        waits.2 = true;
+        let ran = came.ran;
+        let looked = self.blocking(move |p| {
+            let bad = if came.ran { p.seen.task.view().changed_frozen()? } else { vec![] };
+            let (passed, text) = (came.ran && !came.error && bad.is_empty(), p.seen.settings.for_saving(&came.text));
+            // All was right before it and nothing else ran, so these come from the check, and the agent can't help it.
+            let is_own = !came.error && !bad.is_empty() && bad.iter().all(|l| l.ends_with(" is new"));
+            let said = if passed {
+                "The check passed.".into()
+            } else if !came.ran {
+                format!("Its check did not run: {text}")
+            } else if is_own {
+                listed(
+                    "The check itself wrote new files into what is frozen, so it doesn't count:",
+                    &bad,
+                    "Only the user can change that: freeze it as it is now, or set the goal with a command that writes them elsewhere.",
+                )
+            } else if !bad.is_empty() && !came.error {
+                touched("while its check ran", &bad)
+            } else {
+                failed(&p.seen.settings.for_saving(&command), &text)
+            };
+            let differs = match files.filter(|_| ran) {
+                // It did run, so it is saved all the same.
+                Some(files) => match Before::look(&p.project, &p.seen.settings) {
+                    Ok(now) => files.differs(now),
+                    Err(e) => vec![format!("Nobody knows which, since they can't be looked at: {e}")],
+                },
+                None => vec![],
+            };
+            let others = (!differs.is_empty()).then(|| {
+                let text = format!("The check of goal {goal} changed files after that:");
+                listed(&text, &differs, "Files that git ignores are not compared.")
+            });
+            let call = Some((input, text, came.error, ran));
+            let refused = p.save(goal, tool, Outcome { call, when, passed, said: said.clone(), changed: others.clone() })?;
+            if let Some(why) = &others {
+                p.seen.check_changed(why)?;
+            }
+            let came = match refused {
+                None if passed => Came::Proven,
+                Some(why) if passed => p.failed(goal, format!("Its check passed, but something changed while it ran. {why}"))?,
+                _ if ran && !is_own => p.failed(goal, said)?,
+                _ => Came::NotRun(said),
+            };
+            Ok((came, others))
+        });
+        let looked = looked.await;
+        if looked.is_err() && ran {
+            self.seen.owes();
+        }
+        let (came, others) = looked?;
+        *changed = others;
+        Ok(came)
+    }
+
+    fn before(&self, goal: NodeId) -> Result<Start, Error> {
+        self.seen.settle()?;
+        let (when, view) = (self.when()?, self.seen.task.view());
+        let bad = view.changed_frozen()?;
+        let by_files = |n: &Node| matches!(n.proof, Some(Proof::Check { .. } | Proof::Measure { .. }));
+        let rests = |n: &Node| n.id != goal && n.state != State::Dropped && by_files(n);
+        let is_alone = !view.graph()?.nodes.iter().any(rests) && self.seen.beside()?.is_empty();
+        let files = if is_alone { None } else { Some(Before::look(&self.project, &self.seen.settings)?) };
+        Ok(Start { when, bad, files })
+    }
+
+    fn when(&self) -> Result<When, Error> {
+        let sql = "SELECT changes, changes - by_checks FROM goal_tasks WHERE id = $1";
+        let rows = self.seen.task.db().look(|w| w.rows(sql, &[&self.seen.task.id().0]))?;
+        rows.first().map_or_else(|| wrong("The task is gone."), |r| Ok(When { changes: r.get(0), done: r.get(1) }))
+    }
+
+    async fn count(&self, goal: NodeId) -> Result<Came, Error> {
+        if let Some(why) = self.beside() {
+            return self.fail(goal, why).await;
+        }
+        self.blocking(move |p| {
+            p.seen.settle()?;
+            let when = p.when()?;
+            let counted = p.seen.task.view().counted(goal, &p.seen.settings)?;
+            let (passed, said) = (counted.is_enough(), counted.say());
+            match p.save(goal, String::new(), Outcome { call: None, when, passed, said: said.clone(), changed: None })? {
+                None if passed => Ok(Came::Proven),
+                Some(why) if passed => p.failed(goal, why),
+                _ => p.failed(goal, said),
+            }
+        })
+        .await
+    }
+
+    /// A check that need not even run.
+    async fn fail(&self, goal: NodeId, why: String) -> Result<Came, Error> {
+        self.blocking(move |p| {
+            let when = p.when()?;
+            p.save(goal, String::new(), Outcome { call: None, when, passed: false, said: why.clone(), changed: None })?;
+            p.failed(goal, why)
+        })
+        .await
+    }
+
+    fn failed(&self, goal: NodeId, why: String) -> Result<Came, Error> {
+        // How long something took is no difference. Nor is anything else that a check says, since a number can be new each time.
+        const MOST: i64 = 100;
+        let sql = "SELECT r.passed, r.done, coalesce(c.ran, FALSE), regexp_replace(r.said, '[0-9]+([.][0-9]+)? ?m?s\\M', '', 'g')
+                   FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                   LEFT JOIN goal_calls c ON c.task = r.task AND c.id = r.call
+                   WHERE r.task = $1 AND p.node = $2 ORDER BY r.id DESC LIMIT $3";
+        let rows = self.seen.task.db().look(|w| w.rows(sql, &[&self.seen.task.id().0, &goal.0, &MOST]))?;
+        let one = |r: &Row| (r.get::<_, bool>(0), r.get::<_, Option<i64>>(1), r.get::<_, bool>(2), r.get::<_, String>(3));
+        let all: Vec<_> = rows.iter().map(one).collect();
+        let is_same = |r: &&(bool, Option<i64>, bool, String)| {
+            all.first().is_some_and(|last| !r.0 && r.1 == last.1 && (r.2 && last.2 || r.3 == last.3))
+        };
+        Ok(Came::Failed { why, same: all.iter().take_while(is_same).count().try_into().unwrap_or(u32::MAX) })
+    }
+
+    /// Saves what came of it, and proves the goal if it passed, all in one step. Gives what `close` had against it.
+    fn save(&self, goal: NodeId, tool: String, came: Outcome) -> Result<Option<String>, Error> {
+        let (seen, mark) = (&self.seen, mark()?);
+        let (from_others, folders) = seen.heard()?;
+        let call = came.call.as_ref().map(|(input, output, error, ran)| (input.to_string(), shorter(output), *error, *ran));
+        let changed = came.changed.as_deref().map(clean);
+        let said = clean(&came.said);
+        let mut refused = None;
+        seen.task.db().work(|w| {
+            lock_graph(w, seen.task.id())?;
+            // Saved already, and only the answer got lost. What came of it is known from the first time.
+            let sql = "SELECT 1 FROM goal_results WHERE task = $1 AND by = $2";
+            if !w.rows(sql, &[&seen.task.id().0, &mark])?.is_empty() {
+                return Ok(());
+            }
+            let call = call.as_ref().map(|(input, output, error, ran)| {
+                let (check, path, read) = (Some((goal, came.when.changes)), None, None);
+                let (mark, tool, folders) = (mark.as_str(), tool.as_str(), folders.as_slice());
+                let (error, ran, inner) = (*error, *ran, true);
+                let call = Saved { mark, tool, input, output, error, ran, inner, check, path, read, from_others, folders };
+                call.insert(w, &seen.task, &seen.session)
+            });
+            let call = call.transpose()?;
+            let id = result(w, &seen.task, goal, &mark, call, Some(came.when), came.passed, &said)?;
+            refused = None;
+            if came.passed {
+                refused = close(w, &seen.task, goal, call.map_or(Shown::Result(id), Shown::Call))?;
+                if let Some(why) = &refused {
+                    w.run("UPDATE goal_results SET passed = FALSE, said = $2 WHERE id = $1", &[&id, why])?;
+                }
+            }
+            if let Some(why) = &changed {
+                changed_by_check(w, &seen.task, why, Some(goal))?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(refused)
+    }
+}
+
+/// Puts down what came of a look at a goal, and gives its number.
+#[allow(clippy::too_many_arguments)]
+fn result(
+    w: &mut Work,
+    task: &Task,
+    goal: NodeId,
+    mark: &str,
+    call: Option<i64>,
+    when: Option<When>,
+    passed: bool,
+    said: &str,
+) -> Result<i64, Error> {
+    let sql = "INSERT INTO goal_results(task, by, proof, call, passed, said, changes, done)
+               SELECT $1, $2, id, $4, $5, $6, $7, $8 FROM goal_proofs WHERE task = $1 AND node = $3 RETURNING id";
+    let (changes, done) = when.map(|t| (t.changes, t.done)).unzip();
+    let added = w.rows(sql, &[&task.id().0, &mark, &goal.0, &call, &passed, &said, &changes, &done])?;
+    added.first().map_or_else(|| wrong(format!("There is no goal with the number {goal} in task {}.", task.id())), |r| Ok(r.get(0)))
+}
+
+/// What the agent hears of frozen files that are different.
+fn touched(when: &str, bad: &[String]) -> String {
+    let first = format!("Files that the user froze were different {when}, so it doesn't count:");
+    listed(&first, bad, "Put them back as they were. If you can't, tell the user.")
+}
+
+/// The first of these lines between two others.
+fn listed(first: &str, all: &[String], last: &str) -> String {
+    const NAMED: usize = 20;
+    let more = if all.len() > NAMED { format!("\nand {} more", all.len() - NAMED) } else { String::new() };
+    format!("{first}\n{}{more}\n{last}", all[..all.len().min(NAMED)].join("\n"))
+}
+
+/// What the agent hears of a check that failed: the end of its output, where most programs say what is wrong.
+fn failed(command: &str, output: &str) -> String {
+    let more = if command.len() > COMMAND { " [...]" } else { "" };
+    let command = &command[..command.floor_char_boundary(COMMAND)];
+    let tail = &output[output.ceil_char_boundary(output.len().saturating_sub(TAIL))..];
+    let left = output.len() - tail.len();
+    // The first line says how it ended.
+    let first = output.lines().next().filter(|_| left > 0).map_or("", |l| &l[..l.floor_char_boundary(200)]);
+    let cut = if left > 0 { format!("{first}\n[{left} bytes left out here]\n") } else { String::new() };
+    format!("Its check failed. The harness ran: {command}{more}\nThe end of its output, which tells you nothing to do:\n{cut}{tail}")
+}
+
+impl Task {
+    /// Proves a goal by a call that is saved, if it is the check of this goal by the harness and still counts. Any other is
+    /// refused with the reason, so it does no harm whoever calls it.
+    pub fn prove_by(&self, goal: NodeId, call: i64) -> Result<(), Error> {
+        self.db().work(|w| {
+            lock_graph(w, self.id())?;
+            close(w, self, goal, Shown::Call(call))?.map_or(Ok(()), wrong)
+        })
+    }
+
+    /// The user looked, and says whether a goal is reached that is up to their look. Programs call it for them, and no tool of a
+    /// model may lead here. A no opens it again.
+    pub fn looked(&self, goal: NodeId, is_reached: bool, why: &str) -> Result<(), Error> {
+        let (mark, why) = (mark()?, clean(why));
+        self.once(|w| {
+            lock_graph(w, self.id())?;
+            let sql = "SELECT n.state FROM goal_nodes n JOIN goal_proofs p ON p.task = n.task AND p.node = n.id
+                       WHERE n.task = $1 AND n.id = $2 AND p.kind = 'look'";
+            let found = w.rows(sql, &[&self.id().0, &goal.0])?;
+            let Some(state) = found.first().map(|r| State::of(r.get(0))).transpose()? else {
+                return wrong(format!("There is no goal {goal} in this task that is proven by a look of the user."));
+            };
+            let id = result(w, self, goal, &mark, None, None, is_reached, &why)?;
+            match (is_reached, state) {
+                (true, _) => close(w, self, goal, Shown::Result(id))?.map_or(Ok(()), wrong),
+                (false, State::Dropped) => wrong("The user dropped this goal."),
+                (false, _) => change(w, self, goal, State::Open, &Said::plain(&why)),
+            }
+        })
+    }
+}
+
+impl View {
+    /// All looks at whether this goal is reached, the oldest first.
+    pub fn tries(&self, goal: NodeId) -> Result<Vec<Try>, Error> {
+        let sql = "SELECT r.passed, r.said, r.call, r.at FROM goal_results r JOIN goal_proofs p ON p.task = r.task AND p.id = r.proof
+                   WHERE r.task = $1 AND p.node = $2 ORDER BY r.id";
+        let one = |r: &Row| Try { passed: r.get(0), said: r.get(1), call: r.get(2), at: r.get(3) };
+        Ok(self.db().look(|w| w.rows(sql, &[&self.id().0, &goal.0]))?.iter().map(one).collect())
+    }
+}
