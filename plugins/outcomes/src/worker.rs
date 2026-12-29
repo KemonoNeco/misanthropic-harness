@@ -3,7 +3,7 @@
 
 use crate::commands::{passed, Check};
 use crate::judge;
-use crate::log::{is_gone, now, By, Clean, Judged, Line, Log, Pointer, Reviewed, Signal, Task, Understood};
+use crate::log::{now, By, Clean, Judged, Line, Log, Pointer, Reviewed, Signal, Task, Understood};
 use crate::words::{guess, kind, Did, Said};
 use misan_harness::model::{Model, Usage};
 use misan_harness::store::Store;
@@ -539,7 +539,7 @@ impl Drop for Worker {
     /// A session that was deleted while the last things were written must leave nothing behind.
     fn drop(&mut self) {
         if let Some(store) = &self.a.store {
-            if is_gone(store, &self.a.session).unwrap_or(false) {
+            if store.was_deleted(&self.a.session).unwrap_or(false) {
                 let _ = self.a.log.forget(&self.a.session);
             }
         }

@@ -98,15 +98,26 @@ pub struct Setup {
     pub pause: Pause,
 }
 
+type Begin = fn(&Path, Option<&Path>, &[&Path], &dyn Fn(&str)) -> io::Result<Base>;
+
 impl Setup {
     /// Starts the database that [`Host::open`] needs, or joins one that runs. The first time that takes a while, and `tell` hears of
     /// it.
     pub fn start(&self, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        self.begin(Base::start, tell)
+    }
+
+    /// The same if the owner said that it goes on with this database, whatever it had so far ([`Base::accept`]).
+    pub fn accept(&self, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        self.begin(Base::accept, tell)
+    }
+
+    fn begin(&self, how: Begin, tell: &dyn Fn(&str)) -> io::Result<Base> {
         // What can't work is told before anything is fetched.
         self.work_in()?;
         let projects: Vec<_> = self.work.iter().chain(&self.project).map(PathBuf::as_path).collect();
         let database = self.database.as_ref().map(|d| d.join(self.name()));
-        Base::start(&self.home(), database.as_deref(), &projects, tell)
+        how(&self.home(), database.as_deref(), &projects, tell)
     }
 
     /// Where the conversations are saved. With a folder for work, each owner has their own, so that nobody gets to know what another

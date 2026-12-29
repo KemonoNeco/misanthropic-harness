@@ -65,6 +65,8 @@ misan-discord --owner ID --model NAME [options]
   --data DIR        where conversations are saved (default: .misan-discord in your home folder). Their database is a PostgreSQL server
                     of this program, which the first start fetches once (about 30 MB)
   --database DIR    where that lies, if it can't be started beside the conversations. It is remembered with them
+  --accept-database goes on with a database that is not the one that was there so far, and only does that. Then the service has to be
+                    cleared anew for what the assistant knows, with misan-assistant
   -h, --help        this text";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
@@ -104,6 +106,7 @@ struct Args {
     efforts: Vec<String>,
     data: Option<PathBuf>,
     database: Option<PathBuf>,
+    accept_database: bool,
     help: bool,
 }
 
@@ -163,6 +166,7 @@ impl Args {
                 "--choice" => a.choices.push(value()?),
                 "--data" => a.data = Some(value()?.into()),
                 "--database" => a.database = Some(value()?.into()),
+                "--accept-database" => a.accept_database = true,
                 "-h" | "--help" => a.help = true,
                 _ => return Err(format!("There is no option {name}. --help shows them all.")),
             }
@@ -312,10 +316,15 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
     let setup = Setup { owner, model, data, database: args.database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
     // Before the bot is there for anyone, since the first time takes a while.
-    let base = setup.start(&|t| eprintln!("{t}")).map_err(|e| match e.kind() {
+    let tell = |t: &str| eprintln!("{t}");
+    let base = if args.accept_database { setup.accept(&tell) } else { setup.start(&tell) }.map_err(|e| match e.kind() {
         std::io::ErrorKind::Other => format!("{e} (--database puts the database into another folder)"),
         _ => e.to_string(),
     })?;
+    // Said once, it must not hold for whatever comes later, as it would if the option stayed where the bot is started.
+    if args.accept_database {
+        return Ok(());
+    }
     let rooms = Arc::new(Rooms::open(setup, Arc::new(discord), &base)?);
     // While the model is off, nothing begins by itself.
     let (host, off) = (rooms.clone(), args.switch.clone());

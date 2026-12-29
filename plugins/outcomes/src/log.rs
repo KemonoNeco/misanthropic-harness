@@ -3,6 +3,9 @@
 //!
 //! Of what was said, only the numbers of messages in the store are kept. The calls that a second reviewer judged are kept
 //! themselves, without keys. If a session is deleted from the store, its file goes too, see [`Log::tidy`].
+//!
+//! Earlier versions keep theirs in another folder beside it, which is read too. They don't know the sessions in PostgreSQL, take them
+//! for deleted, and would remove what is kept of them.
 
 use crate::words::{Kind, Said};
 use misan_harness::env::Hidden;
@@ -11,7 +14,7 @@ use misan_harness::settings::{display, Settings};
 use misan_harness::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -401,7 +404,9 @@ pub struct Log {
     folder: PathBuf,
 }
 
-const SESSIONS: &str = "sessions";
+const SESSIONS: &str = "conversations";
+/// Where earlier versions write.
+const OLD: &str = "sessions";
 
 impl Log {
     /// Opens the folder, or makes it.
@@ -414,12 +419,13 @@ impl Log {
         &self.folder
     }
 
-    fn file(&self, session: &str) -> io::Result<PathBuf> {
+    /// The file of an earlier version, and ours, which goes on after it.
+    fn files(&self, session: &str) -> io::Result<[PathBuf; 2]> {
         // An id names a file, so it must not lead out of the folder.
         if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("{session:?} is no id of a session.")));
         }
-        Ok(self.folder.join(SESSIONS).join(format!("{session}.jsonl")))
+        Ok([OLD, SESSIONS].map(|f| self.folder.join(f).join(format!("{session}.jsonl"))))
     }
 
     pub(crate) fn write(&self, session: &str, lines: &[Line]) -> io::Result<()> {
@@ -430,7 +436,8 @@ impl Log {
         options.create(true).read(true).append(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(self.file(session)?)?;
+        let [_, ours] = self.files(session)?;
+        let mut file = options.open(ours)?;
         let (mut text, mut last) = (vec![], *b"\n");
         if file.seek(SeekFrom::End(-1)).is_ok() {
             file.read_exact(&mut last)?;
@@ -449,36 +456,43 @@ impl Log {
     /// What is known of one session. Nothing yet is no error.
     pub fn session(&self, id: &str) -> io::Result<Session> {
         let mut s = Session { id: id.into(), ..Session::default() };
-        let bytes = match std::fs::read(self.file(id)?) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(s),
-            bytes => bytes?,
-        };
-        for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-            match serde_json::from_slice(line) {
-                Ok(line) => s.add(line),
-                Err(_) => s.unreadable += 1,
+        for file in self.files(id)? {
+            let bytes = match std::fs::read(file) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                bytes => bytes?,
+            };
+            for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                match serde_json::from_slice(line) {
+                    Ok(line) => s.add(line),
+                    Err(_) => s.unreadable += 1,
+                }
             }
         }
         Ok(s)
     }
 
     pub(crate) fn forget(&self, session: &str) -> io::Result<()> {
-        remove(&self.file(session)?)
+        self.files(session)?.iter().try_for_each(|f| remove(f))
     }
 
     fn ids(&self) -> io::Result<Vec<String>> {
-        let mut all = vec![];
-        for file in std::fs::read_dir(self.folder.join(SESSIONS))? {
-            let path = file?.path();
-            if path.extension().is_some_and(|e| e == "jsonl") {
-                all.extend(path.file_stem().and_then(|s| s.to_str()).map(String::from));
+        let mut all = BTreeSet::new();
+        for folder in [OLD, SESSIONS] {
+            let files = match std::fs::read_dir(self.folder.join(folder)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                files => files?,
+            };
+            for file in files {
+                let path = file?.path();
+                if path.extension().is_some_and(|e| e == "jsonl") {
+                    all.extend(path.file_stem().and_then(|s| s.to_str()).map(String::from));
+                }
             }
         }
-        all.sort();
-        Ok(all)
+        Ok(all.into_iter().collect())
     }
 
-    /// Every session, oldest first. What belongs to a session that the store no longer has goes first.
+    /// Every session, oldest first. What belongs to a session that was deleted in the store goes first.
     pub fn sessions(&self, store: &Store) -> io::Result<Vec<Session>> {
         self.tidy(store)?;
         self.all()
@@ -489,15 +503,16 @@ impl Log {
         self.ids()?.iter().map(|id| self.session(id)).collect()
     }
 
-    /// Deletes what is kept of sessions that are not in the store, with their cases in the queue. Returns how many. As long as
-    /// sessions of an earlier version still have to be taken over, nothing is deleted.
+    /// Deletes what is kept of sessions that were deleted in the store, with their cases in the queue. Returns how many. Those that
+    /// the store never had stay, since they can be in another database. As long as sessions of an earlier version still have to be
+    /// taken over, nothing is deleted.
     pub fn tidy(&self, store: &Store) -> io::Result<usize> {
         if old_ones_wait(store)? {
             return Ok(0);
         }
         let mut gone = 0;
         for id in self.ids()? {
-            if is_gone(store, &id)? {
+            if store.was_deleted(&id)? {
                 self.forget(&id)?;
                 gone += 1;
             }
@@ -509,7 +524,7 @@ impl Log {
     /// The pointers to every answer that was corrected and then right, for a program that trains on them. Look them up with
     /// [`Store::talk`].
     pub fn corrections(&self, store: &Store) -> io::Result<Vec<Pointer>> {
-        let all = self.sessions(store)?;
+        let all = here(self.sessions(store)?, store)?;
         Ok(all.into_iter().flat_map(|s| s.corrections.into_values()).filter(|p| p.right.is_some()).collect())
     }
 }
@@ -526,12 +541,14 @@ pub fn old_ones_wait(store: &Store) -> io::Result<bool> {
     Ok(!store.kept_for_all()?.get("taken over").is_some_and(|all| all.contains_key(&name)))
 }
 
-pub(crate) fn is_gone(store: &Store, session: &str) -> io::Result<bool> {
-    match store.get(session) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(e),
-    }
+/// Those whose conversation is in the store.
+pub(crate) fn here(all: Vec<Session>, store: &Store) -> io::Result<Vec<Session>> {
+    let one = |s: Session| match store.get(&s.id) {
+        Ok(_) => Some(Ok(s)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => Some(Err(e)),
+    };
+    all.into_iter().filter_map(one).collect()
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
@@ -591,7 +608,7 @@ mod tests {
         let log = Log::open(dir.path()).unwrap();
         let one = |n| Line::Task(Task { n, ..Task::default() });
         log.write("a", &[one(1)]).unwrap();
-        let file = log.file("a").unwrap();
+        let [_, file] = log.files("a").unwrap();
         let mut text = std::fs::read(&file).unwrap();
         text.extend(b"{\"line\":\"ta");
         std::fs::write(&file, text).unwrap();

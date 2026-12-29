@@ -29,6 +29,9 @@ pub(crate) struct Book {
     /// The old file when it was last looked at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old: Option<Box<Book>>,
+    /// They have what the program itself kept, see [`Clearance::begin`].
+    #[serde(default)]
+    begun: bool,
 }
 
 /// The lists of one home. Several programs can use them at once.
@@ -158,6 +161,31 @@ impl Clearance {
             Err(e) => self.read()?.into_iter().find(|f| within(f, folder) && within(folder, f)).ok_or(e)?,
         };
         self.change(|b| b.cleared.entry(service.into()).or_default().insert(folder.clone())).map(|_| ())
+    }
+
+    /// Clears folders that a program kept elsewhere before there were these lists. Only once for them all: after that, only what they
+    /// say counts, since an earlier version can write its own list anew with a folder that was taken back here.
+    pub fn begin(&self, service: Option<&str>, folders: &[PathBuf]) -> io::Result<()> {
+        if self.load()?.begun {
+            return Ok(());
+        }
+        let real: Vec<_> = folders.iter().map(|f| f.canonicalize().unwrap_or_else(|_| f.clone())).collect();
+        self.change(|b| {
+            if let (Some(service), false) = (service, std::mem::replace(&mut b.begun, true)) {
+                b.cleared.entry(service.into()).or_default().extend(real.iter().cloned());
+            }
+        })
+    }
+
+    /// For lists that are not those of this home, or old ones. No folder counts as cleared then, for any service. What the home holds can
+    /// come from anywhere, so all of the home counts as read, until the user clears that.
+    pub fn start_over(&self, home: &Path) -> io::Result<()> {
+        let home = home.canonicalize()?;
+        self.change(|b| {
+            b.cleared.clear();
+            b.read.insert(home.clone());
+            b.begun = true;
+        })
     }
 
     /// Lets a service see what is in these folders, and in no others that it may have seen before.
