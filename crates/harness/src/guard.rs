@@ -16,7 +16,7 @@ use crate::model::{Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
 use crate::record::{ms, By, Decided, Entry, Recorder};
-use crate::settings::{display, fold, recurses, Decision, Paths, Settings, Subject};
+use crate::settings::{display, fold, Decision, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
 use crate::talk::Talk;
@@ -1356,15 +1356,16 @@ impl Guard {
     async fn look_at(&self, command: &str, dots: bool) -> Look {
         let (settings, command) = (self.settings.clone(), command.to_string());
         let look = move || {
-            let (dots, deep) = (dots || command.contains("dotglob") || effects::has_powershell(&command), recurses(&command));
-            let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), dots, deep);
+            let mut taken = Taken::by(&command);
+            taken.dots |= dots;
+            let (bases, mut too_many) = settings.starts_in(&effects::goes_to(&command), taken);
             let files = effects::files(&command);
             let mut reading = (Decision::Unset, None);
             if settings.hides_files("Read") {
                 let mut read = effects::read_files_of(&command, &files);
-                let (more, too_much) = settings.expand_in(&read, &bases, dots, deep);
+                let (more, too_much) = settings.expand_in(&read, &bases, taken);
                 read.extend(more);
-                reading = settings.decide_reading_from(&read, &bases);
+                reading = settings.decide_reading_from(&read, &bases, taken.any_case);
                 too_many = too_many.or(too_much);
                 // It can't be told whether a rule is about one of them.
                 if let (Decision::Unset, Some(word)) = (&reading.0, &too_many) {
@@ -1372,10 +1373,10 @@ impl Guard {
                 }
             }
             let opens = too_many.is_some()
-                || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f))
+                || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f, taken.any_case))
                 || settings.holds_credentials_in(&bases[1..], &files)
                 || {
-                    let more = settings.expand_in(&files, &bases, dots, deep).0;
+                    let more = settings.expand_in(&files, &bases, taken).0;
                     more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                         || settings.links_to_credentials(&[files.as_slice(), &more].concat(), &bases)
                 }

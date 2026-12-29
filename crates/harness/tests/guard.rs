@@ -1386,6 +1386,128 @@ async fn a_rule_for_reading_holds_for_every_way_to_name_the_home_folder() {
     }
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn the_name_of_the_user_counts_in_any_letter_case_on_windows() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().deny("Read(~/zz-none/**)").unwrap());
+    let own = std::env::home_dir().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+    for name in [own.to_lowercase(), own.to_uppercase()] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && cat ~{name}/zz-none/a.txt")})).await), "deny rule", "{name}");
+    }
+}
+
+/// A project with closed and guarded files, for an agent that may use Bash.
+fn closed_rig() -> Rig {
+    let r = Rig::with(|mut s| {
+        let project = s.project().to_path_buf();
+        s.guard_instructions(&project.join("CLAUDE.md"));
+        let s = s.allow("Bash").unwrap().deny("Read(secret/**)").unwrap().deny("Read(closed.txt)").unwrap();
+        s.deny("Read(~/zz-none/**)").unwrap().deny("Bash(Remove-Item *)").unwrap()
+    });
+    for name in ["secret/k.txt", "closed.txt", "CLAUDE.md", ".claude/settings.json", ".env", "sub/a.txt", "sub/b.txt"] {
+        r.put(name, "x");
+    }
+    r
+}
+
+/// Calls each and says which were not refused by a rule, or not asked about for this effect.
+async fn missed(r: &mut Rig, denied: &[&str], asked: &[(&str, &str)]) -> Vec<String> {
+    let mut missed = vec![];
+    for c in denied {
+        if kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await) != "deny rule" {
+            missed.push(c.to_string());
+        }
+    }
+    for (c, effect) in asked {
+        let before = r.user.count();
+        let done = kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await);
+        if done != "declined" || r.user.count() == before || !last_question(r).contains(effect) {
+            missed.push(c.to_string());
+        }
+    }
+    missed
+}
+
+#[tokio::test]
+async fn a_folder_called_like_a_name_of_the_shell_does_not_lead_around_a_rule() {
+    let mut r = closed_rig();
+    let own = format!("~{}", display(&std::env::home_dir().unwrap()).rsplit('/').next().unwrap());
+    let (cat, write) = (format!("cat '{own}/../secret/k.txt'"), format!("echo x > '{own}/../CLAUDE.md'"));
+    // Bash leaves these as they are: in quotes, or since nothing was pushed. Such a folder may be made by the command itself.
+    let mut denied = vec![
+        cat.as_str(), "cat ~1/../secret/k.txt", "cat '~1/../secret/k.txt'", "cat \"~1/../secret/k.txt\"", "cat < ~1/../secret/k.txt",
+        "cd '~1/../secret' && cat k.txt", "cat ~+/../secret/k.txt", "cat ~1/../sec*/k.txt", "cat sub/../sec*/k.txt", "cat none/../sec*/k.txt",
+        "cd sub && cat '~1/../../secret/k.txt'", "cd $HOME; cd '~1/../zz-none'; cat k.txt",
+        "cat '$HOME/../secret/k.txt'", "cat '${HOME}/../secret/k.txt'", "cat \\$HOME/../secret/k.txt", "cat \"\\$HOME/../secret/k.txt\"",
+        "cd '$HOME/../secret' && cat k.txt", "cat '$HOME/../sec*/k.txt'",
+        "cat '~/../secret/k.txt'", "cat \"~/../secret/k.txt\"", "cat '~'/../secret/k.txt", "cat ''~/../secret/k.txt", "cat ~''/../secret/k.txt",
+        "cat \\~/../secret/k.txt",
+        // What Bash does with them.
+        "cat ~+/secret/k.txt", "cat ~-/secret/k.txt", "cat ~0/secret/k.txt", "pushd secret; cat ~1/secret/k.txt",
+        "pu\"sh\"d sub; cat ~+1/secret/k.txt", "cat '$HOME/zz-none/a.txt'", "bash -c 'cat $HOME/zz-none/a.txt'", "cat ~/zz-none/a.txt",
+    ];
+    if cfg!(unix) {
+        denied.extend(["cat %HOME%/../secret/k.txt", "cat $env:HOME/../secret/k.txt"]);
+    }
+    let asked = [
+        ("echo x > ~1/../.claude/settings.json", "WeakenOwnGuard"), ("echo x > '~1/../.claude/settings.json'", "WeakenOwnGuard"),
+        ("cd '~1/../.claude' && echo x > settings.json", "WeakenOwnGuard"), ("mv a ~1/../.claude/settings.json", "WeakenOwnGuard"),
+        ("rm -rf ~1/../.claude", "WeakenOwnGuard"), (write.as_str(), "StandingRule"),
+        ("echo x > '$HOME/../.claude/settings.json'", "WeakenOwnGuard"), ("echo x > \"~/../.claude/settings.json\"", "WeakenOwnGuard"),
+        ("tee '$HOME/../CLAUDE.md' < a", "StandingRule"),
+    ];
+    assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn a_tilde_or_a_program_of_windows_in_a_harmless_command_leads_to_no_question() {
+    let mut r = closed_rig();
+    for c in [
+        "bash -c \"git diff --stat @~1; cp sub/a.txt sub/b.txt\"", "bash -c \"echo about ~5 files; cp sub/a.txt sub/b.txt\"",
+        "timeout 60 bash -c 'echo \"~5 s left\"; cp sub/a.txt sub/b.txt'", "bash -c \"echo ~+3 lines, ~-2 lines; cp sub/a.txt sub/b.txt\"",
+        "bash -c \"git diff --stat HEAD~1; cp sub/a.txt sub/b.txt\"", "git diff --stat @~1; cp sub/a.txt sub/b.txt",
+        "echo '~5 files'; mv sub/a.txt sub/b.txt", "pushd sub; cat ~1/sub/a.txt", "cat ~/closed.txt", "cat $HOME/closed.txt",
+        "cat \"$HOME/closed.txt\"", "cp sub/a.txt $HOME/x", "cp sub/a.txt '$HOME/x'", "sed -i 's|~/x|$HOME/x|' sub/a.txt",
+        "grep -r '$HOME' sub", "awk '$1 ~ /x/' sub/a.txt", "python3 x.py '~/data/a.csv' > sub/out.txt", "cat PROGRA~1/a.txt",
+        "pwsh -c 'gc sub/A.TXT'", "pwsh -c 'gc SU*/a.txt'", "cmd.exe /c copy sub\\a.txt SUB\\B.TXT", "find . -name '*.exe' -newer sub/a.txt",
+    ] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && {{ {c}\n}}")})).await), "ran", "{c}");
+    }
+    assert_eq!(r.user.count(), 0);
+    let q = question(&mut r, "Bash", "bash -c \"git diff @~1 > /dev/null; rm -f sub/zz\"").await;
+    assert!(q.contains("PermanentDelete") && !q.contains("WeakenOwnGuard"), "{q}");
+}
+
+#[tokio::test]
+async fn powershell_is_noticed_however_its_name_is_written() {
+    let mut r = closed_rig();
+    let mut denied = vec![];
+    for name in ["pwsh", "p\\wsh", "pw\"sh\"", "pw\\\nsh", "'pwsh'", "\"/usr/bin/pwsh\"", "po\\wer'shell'", "cmd.\"exe\""] {
+        denied.push(format!("{name} -c 'gc secret\\k.txt'"));
+        denied.push(format!("{name} -c 'remove-item sub -r'"));
+    }
+    let denied: Vec<_> = denied.iter().map(String::as_str).collect();
+    let asked = [("pw\"sh\" -c 'Set-Content .claude\\settings.json x'", "WeakenOwnGuard")];
+    assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn programs_of_windows_find_files_in_any_letter_case() {
+    let mut r = closed_rig();
+    let denied = [
+        "pwsh -c 'gc clo*'", "pwsh -c 'gc CLO*'", "pwsh -c 'cd SEC*; gc k.txt'", "pwsh -c 'gc [!C]losed.txt'",
+        "cmd.exe /c type CLOSED.TXT", "powershell.exe -c 'gc Secret\\K.txt'", "cmd.exe /c 'cd SECRET && type k.txt'",
+    ];
+    let mut asked = vec![
+        ("pwsh -c 'gc .en?'", "OpenSensitiveFolder"), ("pwsh -c 'gc .EN?'", "OpenSensitiveFolder"),
+        ("pwsh -c 'gc .E*'", "OpenSensitiveFolder"), ("pwsh -c 'Set-Content .CLAUD*/settings.json x'", "WeakenOwnGuard"),
+        ("pwsh -c 'Set-Content CLAUD?.MD x'", "StandingRule"), ("cmd.exe /c 'echo x > .CLAUDE\\settings.json'", "WeakenOwnGuard"),
+    ];
+    // Nothing is there to be listed.
+    asked.push(("cd none; pwsh -c 'gc .ENV*'", "OpenSensitiveFolder"));
+    assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn other_agents_go_on_while_a_command_is_checked() {
     let mut r = Rig::new();
@@ -2566,6 +2688,25 @@ async fn where_the_user_wants_it_files_with_keys_are_refused_and_not_asked_about
     r.call("Read", json!({"file_path": file})).await.unwrap();
     let e = r.call("Bash", json!({"command": format!("cat '{}'", display(&file))})).await.unwrap_err();
     assert!(r.user.count() == 1 && e.message.contains("settings refuse that"));
+}
+
+#[tokio::test]
+async fn powershell_reads_a_folder_with_keys_also_behind_a_backslash() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().refuse_keys(&[]));
+    let other = r.root.parent().unwrap().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join(".env"), "a=1").unwrap();
+    r.put("sub/a.txt", "a");
+    for c in [
+        "Get-ChildItem ../other -Recurse | Get-Content", "Get-ChildItem ..\\other -Recurse | Get-Content",
+        "cd ..\\other; Get-ChildItem -Recurse | Get-Content", "Get-ChildItem ../other -Recurse -Filter .EN? | Get-Content",
+        "gc ../other/.EN?",
+    ] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && pwsh -c '{c}'")})).await), "keys", "{c}");
+    }
+    for c in ["Get-ChildItem sub -Recurse | Get-Content", "Get-ChildItem .\\sub -Recurse | Get-Content"] {
+        assert_eq!(kind(r.call("Bash", json!({"command": format!("false && pwsh -c '{c}'")})).await), "ran", "{c}");
+    }
 }
 
 #[tokio::test]
