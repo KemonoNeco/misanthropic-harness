@@ -6,7 +6,7 @@ use crate::reads::{sure_part, whole_folders, Runs};
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -551,7 +551,7 @@ impl Settings {
         let closed = Closed::now(&self.closing);
         match access {
             Access::Change(paths) => paths.both().find_map(|p| closed.on(p, &Reach::Holds)),
-            Access::Shell(command) => self.command_hits(command, &|p, reach| closed.on(p, reach)).0.into_iter().next(),
+            Access::Shell(command) => self.command_hits(command, true, &|p, reach| closed.on(p, reach)).0.into_iter().next(),
             _ => None,
         }
     }
@@ -606,15 +606,20 @@ impl Settings {
     /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
     /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let (mut found, all) = self.command_hits(command, &|p, reach| self.on_agent(p, matches!(reach, Reach::Holds | Reach::Gets(_, true))));
+        let (mut found, all) = self.command_hits(command, false, &|p, reach| self.on_agent(p, !matches!(reach, Reach::Own)));
         // What is too much to look at counts as a change.
         found.extend((!all).then_some(XEffect::WeakenOwnGuard));
         found
     }
 
-    /// What `on` says about the files that a command may change, and whether all of them were looked at.
-    fn command_hits<T>(&self, command: &str, on: &dyn Fn(&Path, &Reach) -> Option<T>) -> (Vec<T>, bool) {
-        let Changes { mut files, mut moved, wild, gets } = effects::changes(command);
+    /// What `on` says about the files that a command may change, and whether all of them were looked at. With `doubt`, also about those
+    /// that it only may delete or replace.
+    fn command_hits<T>(&self, command: &str, doubt: bool, on: &dyn Fn(&Path, &Reach) -> Option<T>) -> (Vec<T>, bool) {
+        let Changes { mut files, mut moved, wild, mut gets, doubt: all } = effects::changes(command);
+        let all = if doubt { all } else { vec![] };
+        all.iter().for_each(|f| drop(gets.remove(f)));
+        moved.extend(all.iter().cloned());
+        files.extend(all.iter().cloned());
         if files.is_empty() {
             return (vec![], true);
         }
@@ -625,7 +630,10 @@ impl Settings {
         // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
         // take those. The `{}` where find puts a name is no wildcard of the command, so it is left out here.
         let written = command.contains("{}").then(|| effects::changed_files(&command.replace("{}", "\u{fffc}")));
-        let (words, moves, wild) = written.unwrap_or_else(|| (files.clone(), moved.clone(), wild));
+        let (mut words, mut moves, mut wild) = written.unwrap_or_else(|| (files.clone(), moved.clone(), wild));
+        words.extend(all.iter().cloned());
+        moves.extend(all.iter().cloned());
+        wild.extend(all);
         let (mut entries, mut listed) = (MOST_ENTRIES, Listed::new());
         for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
             let Some(all) = self.matching(&bases, word, (true, deep), &mut entries, &mut listed) else {
@@ -646,7 +654,7 @@ impl Settings {
         let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
         for file in &files {
             let reach = match gets.get(file) {
-                Some(names) => Reach::Gets(names, moved.contains(file)),
+                Some(names) => Reach::Gets(names),
                 None if moved.contains(file) => Reach::Holds,
                 None => Reach::Own,
             };
@@ -1524,8 +1532,8 @@ enum Reach<'a> {
     Own,
     /// All that is in it, too.
     Holds,
-    /// Things with these names get into it if it is a folder that is there. Otherwise, whether it is replaced as a whole.
-    Gets(&'a HashSet<String>, bool),
+    /// The same, but if it is a folder that is there already, only what has these names in it.
+    Gets(&'a [String]),
 }
 
 /// What [`Settings::close`] closes, as the files say it now.
@@ -1571,16 +1579,18 @@ impl Closed {
         let hit = is_own || match reach {
             Reach::Own => false,
             Reach::Holds => holds(),
-            Reach::Gets(names, _) if holds() && path.is_dir() => {
+            Reach::Gets(names) if path.is_dir() => holds() && {
                 let next: Vec<_> = self.paths.iter().filter_map(|p| p.strip_prefix(own).ok()?.iter().next()?.to_str()).collect();
-                names.iter().map(|n| fold(n)).any(|name| {
-                    let fits = cased(&name, false, cfg!(windows)).ok();
+                names.iter().any(|name| {
+                    // Some file systems take no account of letter case.
+                    let fits = has_wildcard(name).then(|| cased(name, false, true).ok()).flatten();
                     // With a wildcard at the end, it can be a library, too.
                     let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
-                    next.iter().any(|n| *n == name || fits.as_ref().is_some_and(|f| f.is_match(n))) || (is_beside(own) && (any_end || is_library(Path::new(&name))))
+                    next.iter().any(|n| n.eq_ignore_ascii_case(name) || fits.as_ref().is_some_and(|f| f.is_match(n)))
+                        || (is_beside(own) && (any_end || is_library(Path::new(name))))
                 })
-            }
-            Reach::Gets(_, whole) => *whole && holds(),
+            },
+            Reach::Gets(_) => holds(),
         };
         hit.then(|| path.into())
     }

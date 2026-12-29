@@ -109,7 +109,7 @@ async fn no_tool_for_files_opens_what_is_closed() {
     }
 }
 
-/// A folder with something closed in it still gets other files, however a program is told where to put them.
+/// A folder with something closed in it still gets other files, but only from a command that leaves no doubt about their names.
 #[tokio::test]
 async fn a_folder_only_counts_for_what_gets_into_it() {
     let mut w = world();
@@ -121,27 +121,72 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
     std::os::unix::fs::symlink(w.top.join("models"), w.top.join("link")).unwrap();
     let refused = [
         "mv m.gguf TOP/models/", "mv m.gguf TOP/models", "cp new.gguf m.gguf TOP/models", "cp -t TOP/models m.gguf", "sudo cp ./m.gguf TOP/models/", "cp *.gguf TOP/models",
-        "cp m.* TOP/models", "cp m.ggu? TOP/models", "cp * ..", "cp -r engine ..", "mv engine TOP", "cp -r engine TOP/", "cp llama TOP/server", "install -m755 llama TOP/server/",
-        "cp libnew.so TOP/server", "cp *.so TOP/server/", "cp lib* TOP/server/", "ln -sf new.gguf TOP/models/m.gguf", "ln -sfn new.gguf TOP/models", "cp -T new.gguf TOP/models",
-        "rsync -a ./ TOP/models/", "rsync --files-from=a.txt . TOP/models", "cp $X TOP/models", "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf",
-        "mv engine/server.json TOP/not-there/ && mv engine TOP", "scp host:m.gguf TOP/models/", "wget -P TOP/models https://example.com/a/m.gguf", "tar -xzf new.tgz -C TOP/models",
-        "tar xf new.tgz -C TOP", "unzip new.zip -d TOP/server", "7z x new.7z -oTOP/server TOP/server", "fetch --to TOP/models m.gguf", "cd TOP && cp project/m.gguf models",
-        "cp m.gguf TOP/link/", "cp m.gguf TOP/project/../models/",
+        "cp m.* TOP/models", "cp m.ggu? TOP/models", "cp M.GGUF TOP/models", "cp * ..", "cp -r engine ..", "mv engine TOP", "cp -r engine TOP/", "cp llama TOP/server",
+        "install -m755 llama TOP/server/", "cp libnew.so TOP/server", "cp *.so TOP/server/", "cp lib* TOP/server/", "ln -sf new.gguf TOP/models/m.gguf",
+        "ln -sfn new.gguf TOP/models", "cp -T new.gguf TOP/models", "rsync -a ./ TOP/models/", "rsync --files-from=a.txt . TOP/models", "rsync -a host::models TOP/models",
+        "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf", "mv engine/server.json TOP/not-there/ && mv engine TOP", "cp m.gguf TOP/link/",
+        "cp m.gguf TOP/project/../models/", "cd TOP && cp project/m.gguf models", "Copy-Item -Recurse -Container:0 . TOP/models",
+        // Where the names come from elsewhere.
+        "cp $X TOP/models", "cp \"$(realpath m.gguf)\" TOP/models", "mv \"$(ls *.gguf | head -1)\" TOP/models/", "cp $(ls *.gguf) TOP/models", "cp `ls *.gguf` TOP/models",
+        "cp {m,new}.gguf TOP/models/", "cp -t TOP/models a.txt {m,new}.gguf", "cp -t TOP/models a.txt <(cat m.gguf)", "cp *[[:alpha:]].gguf TOP/models", "cp m.gg[[:alpha:]]f TOP/models",
+        "ls *.gguf | xargs cp -t TOP/models 2>&1 | tail -1", "ls *.gguf | xargs cp -t TOP/models -S .bak", "ls *.gguf | xargs -I F cp F TOP/models", "ls *.gguf | xargs -I{} cp {} TOP/models",
+        "find TOP/models -name '*.gguf' | xargs rm", "ls TOP/models/*.gguf | xargs rm -f", "find TOP/models -type f | while read f; do rm \"$f\"; done",
+        "Get-ChildItem TOP/models -Recurse | Remove-Item", "D=TOP/models; rm -rf $D", "D=TOP/models; cp m.gguf $D/", "cd TOP/models && rm \"$PWD/m.gguf\"",
+        // What stands after the folder is no target.
+        "cp m.gguf TOP/models 2>/dev/null", "cp m.gguf TOP/models/ 2>&1 | tail -1", "cp -r engine TOP 1>/dev/null 2>&1", "install m.gguf TOP/models -m 644", "cp m.gguf TOP/models -S .bak",
+        "rsync -a --delete ./ TOP/models/ --exclude '*.tmp'", "Copy-Item m.gguf TOP/models -ErrorAction Stop",
+        // An archive can hold any names.
+        "tar -xzf new.tgz -C TOP/models", "tar xf new.tgz -C TOP", "tar xf new.tgz -CTOP/models", "tar --extract -f new.tgz -C TOP/models", "unzip new.zip -d TOP/server", "unzip -o new.zip -dTOP/models",
+        "7z x new.7z -oTOP/server", "Expand-Archive new.zip TOP/models",
     ];
     for command in refused {
         let command = command.replace("TOP", &top);
         assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
     }
-    // These run, so they only touch the folders of this test, and the ones for the network end at an option.
+    // These run, so they only touch the folders of this test.
     let open = [
-        "mv new.gguf TOP/models/", "cp new.gguf TOP/models", "cp -t TOP/models new.gguf", "env cp new.gguf TOP/models/", "install -m755 a.txt TOP/server/", "cp *.txt TOP/server/", "cp *.txt ..",
-        "cp -r engine TOP/models", "cp a.txt b.txt TOP", "mv a.txt ..", "rsync -a new.gguf TOP/models/", "scp -Z host:new.gguf TOP/models/", "wget --version -P TOP/models https://example.com/a/new.gguf",
-        "tar -czf new.tgz -C TOP models/new.gguf", "tar -xzf new.tgz", "tar -xzf new.tgz -C .", "ln -s TOP/models/other.gguf .", "fetch --to TOP/models new.gguf", "make -C TOP/server install",
-        "cp m.gguf TOP/server/", "mv TOP/models/other.gguf .",
+        "mv new.gguf TOP/models/", "cp a.txt TOP/models 2>/dev/null", "cp -t TOP/models a.txt", "env cp a.txt TOP/models/", "install -m755 a.txt TOP/server/", "cp *.txt TOP/server/", "cp *.txt ..",
+        "cp -r engine TOP/models", "cp a.txt b.txt TOP", "mv a.txt ..", "rsync -a a.txt TOP/models/", "ln -s TOP/models/other.gguf .", "mv TOP/models/other.gguf .",
+        "for f in *.txt; do mv \"$f\" \"$f.bak\"; done", "rm -f $(ls *.bak)", "tar -xzf new.tgz -C .", "cp m.gguf TOP/server/",
     ];
     for command in open {
         let command = command.replace("TOP", &top);
         assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// Everyday work in the folder of the server and beside the model, where names of folders on the way to them stand in the command.
+#[tokio::test]
+async fn work_around_what_is_closed_goes_on() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for command in [
+        "cmake -S TOP -B TOP/server", "cd TOP && cmake -B server -S .", "docker build -t x TOP", "make -C TOP server", "cd TOP && find . -name '*.cpp' -exec wc -l {} +", "find TOP/models -type f -exec ls -lh {} \\;",
+        "df -h TOP TOP/models", "du -sh TOP TOP/server", "cd TOP && du -sh . models", "mkdir -p TOP/server", "tar czf b.tgz --exclude=.git TOP/server", "tar -czf b.tgz --exclude='*.gguf' TOP/models",
+        "tar czf b.tgz -C TOP models", "wget --version -P TOP/models 'https://example.com/new.gguf?download=true'", "git -C TOP grep server", "git -C TOP log -- server", "grep -rn 2 TOP/models > a.txt 2>&1",
+    ] {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// A command can be made as long as someone likes, and all else waits while it is judged.
+#[tokio::test]
+async fn long_commands_are_judged_soon() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    let many = |n: usize, text: &dyn Fn(usize) -> String| (0..n).map(text).collect::<Vec<_>>();
+    let to = many(300, &|i| format!("{top}/{}models", "./".repeat(i % 30))).join(",");
+    let commands = [
+        format!("cp {} {to}", many(900, &|i| format!("n{i}")).join(" ")),
+        many(200, &|i| format!("cp {} {top}/{}models", many(60, &|n| format!("n{n}*")).join(" "), "./".repeat(i % 30))).join("; "),
+    ];
+    for command in commands {
+        let began = std::time::Instant::now();
+        // The user says no to what is not refused, so nothing runs.
+        w.rig.user.will(Answer::No);
+        let _ = w.rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
+        assert!(began.elapsed().as_secs() < 5, "{:?} for {} bytes", began.elapsed(), command.len());
     }
 }
 
