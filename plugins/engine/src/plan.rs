@@ -1,7 +1,7 @@
 //! Works out which settings a server should have on this computer, with a reason for each. It only computes: it starts
 //! nothing, reads nothing and changes nothing.
 
-use crate::servers::{Aim, Answers, Choice, Facts, Optimization, Options, Server};
+use crate::servers::{is_key, Aim, Answers, Choice, Facts, Optimization, Options, Server, HIDDEN};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -65,7 +65,9 @@ fn ruled_out(o: &Optimization, facts: &Facts, yours: &Options) -> Option<String>
     if o.evidence.is_empty() {
         return Some("Nothing in the repository shows yet that it helps.".into());
     }
-    let blocks = |b: &&&str| facts.program.set(b, yours).is_some_and(|(name, _)| name == **b) && !facts.program.same(b, o.option);
+    // Whichever of its names was used. But one that turns an option on stands with the one that turns it off.
+    let off = |name: &str| name.starts_with("no-");
+    let blocks = |b: &&&str| facts.program.set(b, yours).is_some_and(|(name, _)| off(name) == off(b)) && !facts.program.same(b, o.option);
     if let Some((name, value)) = o.blocked_by.iter().find(blocks).and_then(|b| facts.program.set(b, yours)) {
         return Some(format!("Your setting {} keeps it from being used.", shown(name, value)));
     }
@@ -76,8 +78,23 @@ fn harmful(server: &dyn Server, option: &str, value: &str) -> Option<&'static st
     server.harms().iter().find(|h| h.is(option, value)).map(|h| h.why)
 }
 
+/// An option as people read it, without its value if that is a key.
 pub fn shown(option: &str, value: &str) -> String {
-    if value.is_empty() { option.into() } else { format!("{option} {value}") }
+    match value {
+        "" => option.into(),
+        _ if is_key(option) => format!("{option} {HIDDEN}"),
+        _ => format!("{option} {value}"),
+    }
+}
+
+/// Whether tuning would still try what it found, by itself or along with something else that it found. If not, that was for
+/// another model or computer.
+fn still_tried(server: &dyn Server, facts: &Facts, tuned: &Options, option: &str, value: &str) -> bool {
+    server.optimizations().iter().any(|o| {
+        let Some((_, found)) = facts.program.set(o.option, tuned) else { return false };
+        let tried = (o.tries)(facts).iter().any(|t| t == found);
+        tried && (o.option == option || server.along(o.option, facts).get(option).is_some_and(|v| v == value))
+    })
 }
 
 pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
@@ -101,21 +118,26 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
             line(None, State::Declined, "You took it out after it was set, so it stays out.".into());
             continue;
         }
-        let tuned = facts.program.set(o.option, &now.tuned).map(|(_, value)| Choice::set(value, "Tuning found it faster on this computer, and you applied it."));
+        let found = facts.program.set(o.option, &now.tuned).map(|(_, value)| value);
+        let tuned = found.filter(|v| still_tried(server, facts, &now.tuned, o.option, v));
+        let past = match found {
+            Some(v) if tuned.is_none() => format!("Tuning once found {} faster, but would not try it with this model and computer. ", shown(o.option, v)),
+            _ => String::new(),
+        };
         let choice = match (choice, tuned) {
-            (_, Some(tuned)) => tuned,
+            (_, Some(value)) => Choice::set(value, "Tuning found it faster on this computer, and you applied it."),
             (Choice::Use { value, .. }, None) if o.answers == Answers::CanChange => {
                 Choice::leave(format!("{} could help, but it can change answers. Set it yourself if you agree with that.", shown(o.option, &value)))
             }
             (choice, None) => choice,
         };
         match (out, choice) {
-            (Some(why), _) | (None, Choice::Leave { why }) => line(None, State::Declined, why),
+            (Some(why), _) | (None, Choice::Leave { why }) => line(None, State::Declined, past + &why),
             (None, Choice::Use { value, .. }) if harmful(server, o.option, &value).is_some() => {
                 line(None, State::Declined, harmful(server, o.option, &value).unwrap_or_default().into());
             }
             (None, Choice::Use { value, why }) => {
-                line(Some(&value), State::Chosen, why);
+                line(Some(&value), State::Chosen, past + &why);
                 plan.options.insert(o.option.into(), value);
             }
         }
@@ -166,11 +188,16 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
             not(None, State::Declined, format!("It can change answers, so it is only tried if you agree with --also {}.", o.option));
             continue;
         }
+        let unset = |name: &str| {
+            let set = [yours, &now.tuned].iter().any(|all| facts.program.set(name, all).is_some());
+            facts.program.has(name) && !set && !now.taken_out.iter().any(|t| facts.program.same(t, name))
+        };
+        let with: Options = server.along(o.option, facts).into_iter().filter(|(name, _)| unset(name)).collect();
         for value in values {
             if let Some(why) = harmful(server, o.option, &value) {
                 not(Some(&value), State::Declined, format!("It is known to do harm: {why}"));
             } else if facts.program.set(o.option, &now.tuned).is_none_or(|(_, v)| v != value) {
-                tries.all.push(Try { option: o.option.into(), value, aim: o.aim, with: Options::new() });
+                tries.all.push(Try { option: o.option.into(), value, aim: o.aim, with: with.clone() });
             }
         }
     }

@@ -5,9 +5,10 @@ use super::*;
 
 pub struct Llama;
 
-/// What the server and the desktop need on a card besides the model and its conversations: the 1 GB that `--fit` leaves free,
-/// and about as much for the work itself.
-const BESIDES_MB: u64 = 2_048;
+/// What has to be left on a card besides the model and its conversations. `--fit` wants to see 1 GB free, and moves layers off the
+/// card otherwise. It counts from what is free then, so what the desktop holds comes on top, and so does the memory for the work
+/// itself. Each of those is taken to be about as much.
+const BESIDES_MB: u64 = 3_072;
 /// What the system and other programs need beside the cards.
 const SYSTEM_MB: u64 = 4_096;
 /// An agent hardly gets anything done with less.
@@ -70,10 +71,13 @@ fn some(all: &[&str]) -> Vec<String> {
     all.iter().map(|v| v.to_string()).collect()
 }
 
-/// Only where the processor works on the model.
-fn if_processor(f: &Facts, values: impl FnOnce(u64) -> Vec<u64>) -> Vec<String> {
+/// Only where the processor works on the model. `values` gets the cores, and the threads that they can work on at once.
+fn if_processor(f: &Facts, values: impl FnOnce(u64, u64) -> Vec<u64>) -> Vec<String> {
     match (on_processor(f), f.computer.cores) {
-        (Some(true), Some(cores)) => values(cores).into_iter().filter(|n| *n > 0).map(|n| n.to_string()).collect(),
+        (Some(true), Some(cores)) => {
+            let all = values(cores, f.computer.threads.unwrap_or(cores));
+            all.into_iter().filter(|n| *n > 0).map(|n| n.to_string()).collect()
+        }
         _ => vec![],
     }
 }
@@ -131,14 +135,14 @@ const OPTIMIZATIONS: &[Optimization] = &[
     },
     Optimization {
         option: "threads",
-        what: "How many threads of the processor write.",
+        what: "How many threads of the processor write. Without threads-batch, as many read.",
         answers: Answers::Same,
         aim: Aim::Write,
         evidence: &["evidence/llama-cpp.md#Threads"],
         review: REVIEW,
         blocked_by: &[],
         choose: threads,
-        tries: |f| if_processor(f, |cores| vec![cores * 3 / 4, cores / 2]),
+        tries: |f| if_processor(f, |cores, _| vec![cores * 3 / 4, cores / 2]),
     },
     Optimization {
         option: "threads-batch",
@@ -149,7 +153,8 @@ const OPTIMIZATIONS: &[Optimization] = &[
         review: REVIEW,
         blocked_by: &[],
         choose: threads,
-        tries: |f| if_processor(f, |cores| vec![cores * 2]),
+        // Only where a core works on two at once are there more than the server uses by itself.
+        tries: |f| if_processor(f, |cores, threads| if threads > cores { vec![threads] } else { vec![] }),
     },
     Optimization {
         option: "ubatch-size",
@@ -307,6 +312,12 @@ impl Server for Llama {
         HARMS
     }
 
+    fn along(&self, option: &str, facts: &Facts) -> Options {
+        // `--threads` alone also says how many read, which is the number of cores otherwise.
+        let cores = facts.computer.cores.filter(|_| option == "threads");
+        cores.map(|n| ("threads-batch".into(), n.to_string())).into_iter().collect()
+    }
+
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String> {
         let mut all: Vec<OsString> = vec!["--model".into(), start.model.into(), "--port".into(), start.port.to_string().into()];
         all.extend(written(start.options));
@@ -327,6 +338,10 @@ impl Server for Llama {
     }
 
     fn key(&self, _: &Path, options: &Options) -> Result<Option<String>, String> {
+        // It can name several, and each of them will do.
+        if let Some(key) = options.get("api-key").and_then(|all| all.split(',').find(|k| !k.is_empty())) {
+            return Ok(Some(key.into()));
+        }
         let Some(file) = options.get("api-key-file") else { return Ok(None) };
         let text = std::fs::read_to_string(file).map_err(|e| format!("The file with the key for the server can't be read: {e}."))?;
         Ok(text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from))
@@ -395,6 +410,21 @@ mod tests {
         for no in ["ggml_vulkan: Failed to allocate pinned memory", "error: invalid argument: --nope", "compute buffer allocation failed, retrying without pipeline parallelism"] {
             assert!(!Llama.no_memory(no), "{no}");
         }
+    }
+
+    #[test]
+    fn requests_carry_a_key_that_the_server_takes() {
+        let key = |all: &[(&str, &str)]| Llama.key(Path::new("m.gguf"), &all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect());
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keys");
+        std::fs::write(&file, "# mine\n\nfrom-file\nanother\n").unwrap();
+        let file = file.to_str().unwrap();
+        assert_eq!(key(&[("api-key", ",one,two")]).unwrap().as_deref(), Some("one"));
+        assert_eq!(key(&[("api-key-file", file)]).unwrap().as_deref(), Some("from-file"));
+        assert_eq!(key(&[("api-key", "one"), ("api-key-file", file)]).unwrap().as_deref(), Some("one"));
+        assert_eq!(key(&[("api-key", ""), ("api-key-file", file)]).unwrap().as_deref(), Some("from-file"));
+        assert_eq!(key(&[]).unwrap(), None);
+        assert!(key(&[("api-key-file", "/nowhere/keys")]).is_err());
     }
 
     #[test]

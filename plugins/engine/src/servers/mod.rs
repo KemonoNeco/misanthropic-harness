@@ -7,7 +7,9 @@ pub mod strata;
 use crate::computer::Computer;
 use crate::gguf::Model;
 use futures::future::BoxFuture;
+use misan_harness::env::Env;
 use misan_harness::model::http::Api;
+use misan_harness::settings::{display, native};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -157,6 +159,11 @@ pub trait Server: Send + Sync {
 
     fn harms(&self) -> &'static [Harm];
 
+    /// What tuning has to set along with this option, so that nothing else changes with it.
+    fn along(&self, _option: &str, _facts: &Facts) -> Options {
+        Options::new()
+    }
+
     /// The arguments that start it.
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String>;
 
@@ -194,6 +201,15 @@ pub trait Server: Send + Sync {
     }
 }
 
+/// Stands where a key was.
+pub const HIDDEN: &str = "(hidden)";
+
+/// Whether the value of this option is a key, which belongs in no message and no result. The path of a file with keys is none.
+pub fn is_key(option: &str) -> bool {
+    // The last one is short for `hf-token`.
+    option.rsplit('-').next().is_some_and(|last| ["key", "token", "secret", "password", "hft"].contains(&last))
+}
+
 /// How much memory a start needs, on the cards and beside them. `None` if the model does not say how large it is.
 pub fn need_mb(server: &dyn Server, facts: &Facts, options: &Options) -> Option<u64> {
     /// For the work itself.
@@ -215,6 +231,20 @@ pub fn settings_of(server: &dyn Server) -> Vec<OsString> {
     std::env::vars_os().map(|(name, _)| name).filter(|name| name.to_str().is_some_and(|n| server.is_setting(n))).collect()
 }
 
+/// Keeps a program of the server apart from the user who starts it. Their keys are none of its business, variables would change its
+/// settings without a trace in a result, and the folder where they happen to be can hold libraries of a project.
+pub(crate) fn apart(server: &dyn Server, program: &Path, start: &mut tokio::process::Command) {
+    for name in Env::default().left_out(&[]) {
+        start.env_remove(name);
+    }
+    for name in settings_of(server) {
+        start.env_remove(name);
+    }
+    if let Some(folder) = program.parent().filter(|f| !f.as_os_str().is_empty()) {
+        start.current_dir(native(folder));
+    }
+}
+
 /// Why nothing can be done as long as the server takes settings from another file too.
 pub(crate) fn also_reads(file: &str) -> String {
     format!("The server also takes settings from {file}, which no plan or result would show. Move them to server.json and take them out there.")
@@ -228,14 +258,12 @@ pub(crate) async fn answers(url: &str, fits: impl Fn(&str) -> bool) -> bool {
     answer.status() == 200 && answer.text().await.is_ok_and(|t| fits(&t))
 }
 
-/// Runs the program with arguments that only make it print something, and without the variables that would change its settings.
+/// Runs the program with arguments that only make it print something.
 pub(crate) async fn printed(server: &dyn Server, program: &Path, arguments: &[&str]) -> Result<String, String> {
-    let shown = misan_harness::settings::display(program);
-    let mut ask = tokio::process::Command::new(program);
+    let shown = display(program);
+    let mut ask = tokio::process::Command::new(native(program));
     ask.args(arguments).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    settings_of(server).iter().for_each(|name| {
-        ask.env_remove(name);
-    });
+    apart(server, program, &mut ask);
     #[cfg(windows)]
     ask.creation_flags(0x0800_0000); // no console window
     let out = tokio::time::timeout(std::time::Duration::from_secs(60), ask.output()).await;

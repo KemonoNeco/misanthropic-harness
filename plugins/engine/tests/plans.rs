@@ -83,6 +83,33 @@ fn your_own_settings_win_and_the_plan_says_what_they_hold_back() {
     assert!(t.all.iter().all(|t| t.option != "ubatch-size") && t.not.iter().any(|l| l.why.contains("You set ubatch-size 256")));
 }
 
+/// Q15: a setting that stands in the way does so under each of its names, but not where it says the opposite.
+#[test]
+fn a_setting_in_the_way_counts_by_all_of_its_names() {
+    let mut f = facts(&Llama, 0, 16, 16);
+    f.program.options.retain(|o| o[0] != "no-cache-prompt");
+    f.program.options.extend([vec!["b".into(), "batch-size".into()], vec!["cache-prompt".into(), "no-cache-prompt".into()]]);
+    for name in ["b", "batch-size"] {
+        let t = tries(&Llama, &f, &yours(&[(name, "512")]), &["ubatch-size".into()]);
+        assert!(t.all.iter().all(|t| t.option != "ubatch-size"), "{name}");
+        assert!(t.not.iter().any(|l| l.option == "ubatch-size" && l.why.contains(&format!("Your setting {name} 512 keeps it from being used"))), "{name}");
+    }
+    assert!(plan(&Llama, &f, &yours(&[("cache-prompt", "")])).options.contains_key("cache-ram"));
+    assert!(!plan(&Llama, &f, &yours(&[("no-cache-prompt", "")])).options.contains_key("cache-ram"));
+}
+
+/// Q3: a key is in no text that people pass on.
+#[test]
+fn a_plan_does_not_show_a_key() {
+    let mut f = facts(&Llama, 0, 16, 16);
+    f.program.options.extend([vec!["api-key".into()], vec!["api-key-file".into()], vec!["hft".into(), "hf-token".into()]]);
+    let p = plan(&Llama, &f, &yours(&[("api-key", "abc-1"), ("hft", "abc-2"), ("api-key-file", "/my/keys")]));
+    let text = p.to_string();
+    assert!(!text.contains("abc") && text.contains("api-key (hidden)") && text.contains("hft (hidden)") && text.contains("/my/keys"), "{text}");
+    // The server gets it all the same.
+    assert_eq!(p.options["api-key"], "abc-1");
+}
+
 /// Q16.
 #[test]
 fn an_option_that_the_build_does_not_have_is_declined() {
@@ -184,6 +211,72 @@ fn a_plan_keeps_what_was_tuned_and_leaves_out_what_you_took_out() {
     let p = plan(&Llama, &f, &now);
     assert_eq!(p.options, options(&[("ctx-size", "65536"), ("ubatch-size", "2048")]));
     assert!(p.lines.iter().any(|l| l.option == "cache-ram" && l.why.contains("You took it out")));
+}
+
+/// Q24: what was tuned for another model or computer goes, and the plan says so.
+#[test]
+fn what_tuning_would_not_try_any_more_does_not_count() {
+    let mut f = facts(&Llama, 0, 16, 16);
+    let tuned = |all: &[(&str, &str)]| Now { tuned: options(all), ..Now::default() };
+    // The server does not start with this if the model has no layers for it.
+    let guessed = tuned(&[("spec-type", "draft-mtp")]);
+    f.model.guesses = true;
+    assert_eq!(plan(&Llama, &f, &guessed).options["spec-type"], "draft-mtp");
+    f.model.guesses = false;
+    let p = plan(&Llama, &f, &guessed);
+    assert!(!p.options.contains_key("spec-type"));
+    let why = |p: &misan_plugin_engine::plan::Plan, option: &str| p.lines.iter().find(|l| l.option == option).unwrap().why.clone();
+    assert!(why(&p, "spec-type").starts_with("Tuning once found spec-type draft-mtp faster, but would not try it with this model and computer."), "{p}");
+    // Half of the model was beside the card. On a larger card, the processor has nothing to do.
+    let threads = tuned(&[("threads", "6"), ("threads-batch", "8")]);
+    let p = plan(&Llama, &facts(&Llama, 2, 16, 32), &threads);
+    assert_eq!((&p.options["threads"], &p.options["threads-batch"]), (&"6".to_string(), &"8".to_string()));
+    let p = plan(&Llama, &facts(&Llama, 2, 48, 32), &threads);
+    assert!(!p.options.contains_key("threads") && !p.options.contains_key("threads-batch"), "{p}");
+    // It only came along with the other one, so it goes with it.
+    let p = plan(&Llama, &facts(&Llama, 2, 16, 32), &tuned(&[("threads-batch", "8")]));
+    assert!(!p.options.contains_key("threads-batch"), "{p}");
+}
+
+/// Q6: with fewer threads that write, as many as before still read, unless somebody said how many.
+#[test]
+fn the_threads_that_read_stay_as_they_are_while_those_that_write_change() {
+    let f = facts(&Llama, 2, 16, 32);
+    let with = |now: &Now| -> Vec<Options> { tries(&Llama, &f, now, &[]).all.into_iter().filter(|t| t.option == "threads").map(|t| t.with).collect() };
+    let eight = options(&[("threads-batch", "8")]);
+    assert_eq!(with(&Now::default()), [eight.clone(), eight]);
+    let nothing = [Options::new(), Options::new()];
+    assert_eq!(with(&yours(&[("threads-batch", "5")])), nothing);
+    assert_eq!(with(&Now { tuned: options(&[("threads-batch", "16")]), ..Now::default() }), nothing);
+    assert_eq!(with(&Now { taken_out: vec!["threads-batch".into()], ..Now::default() }), nothing);
+    let mut old = f.clone();
+    old.program.options.retain(|o| o[0] != "threads-batch");
+    assert!(tries(&Llama, &old, &Now::default(), &[]).all.iter().all(|t| t.with.is_empty()));
+}
+
+/// Q6: more threads than cores only make sense where a core works on two at once.
+#[test]
+fn reading_is_tried_with_all_threads_of_the_processor_if_there_are_more_than_cores() {
+    let mut f = facts(&Llama, 2, 16, 32);
+    let mut read = |cores, threads| -> Vec<String> {
+        (f.computer.cores, f.computer.threads) = (Some(cores), threads);
+        tries(&Llama, &f, &Now::default(), &[]).all.into_iter().filter(|t| t.option == "threads-batch").map(|t| t.value).collect()
+    };
+    assert_eq!(read(8, Some(16)), ["16"]);
+    // Some of the cores do two at once, the others don't.
+    assert_eq!(read(24, Some(32)), ["32"]);
+    assert!(read(8, Some(8)).is_empty() && read(8, None).is_empty());
+}
+
+/// Q17: what `--fit` wants to see free is free, also with a desktop on the card.
+#[test]
+fn a_context_leaves_room_for_the_desktop() {
+    let mut f = facts(&Llama, 0, 16, 32);
+    f.model.bytes = 6_144 * 1_048_576;
+    let size: u64 = plan(&Llama, &f, &Now::default()).options["ctx-size"].parse().unwrap();
+    let held = 6_144 + size * f.model.token_bytes.unwrap() / 1_048_576;
+    // 1 GB each for the desktop and the work, and 1 GB that stays free.
+    assert!(size >= 32_768 && held + 3 * 1024 <= 16 * 1024, "{size} tokens and the model take {held} MB");
 }
 
 /// Q18 and Q32.

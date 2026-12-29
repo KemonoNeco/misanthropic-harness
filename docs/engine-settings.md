@@ -14,7 +14,7 @@ A plan only sets what can't change answers. Tuning tries the others only if you 
 | `cache-ram` | How much memory is used to keep earlier prompts, so that they need not be read again. | no | [Prompt cache](../plugins/engine/evidence/llama-cpp.md#prompt-cache) | 2027-06-30 |
 | `parallel` | How many conversations are kept at once. | no | [Slots](../plugins/engine/evidence/llama-cpp.md#slots) | 2027-06-30 |
 | `n-gpu-layers` | How many layers of the model are on the card. | yes | [Fit](../plugins/engine/evidence/llama-cpp.md#fit) | 2027-06-30 |
-| `threads` | How many threads of the processor write. | no | [Threads](../plugins/engine/evidence/llama-cpp.md#threads) | 2027-06-30 |
+| `threads` | How many threads of the processor write. Without threads-batch, as many read. | no | [Threads](../plugins/engine/evidence/llama-cpp.md#threads) | 2027-06-30 |
 | `threads-batch` | How many threads of the processor read. | no | [Threads](../plugins/engine/evidence/llama-cpp.md#threads) | 2027-06-30 |
 | `ubatch-size` | How many tokens of a prompt are read in one go. It takes more memory on the card. | yes | [Batch size](../plugins/engine/evidence/llama-cpp.md#batch-size) | 2027-06-30 |
 | `spec-type` | Guesses the next words and checks many at once. It helps most where a model repeats what it read, as in edits. | yes | [Guessing ahead](../plugins/engine/evidence/llama-cpp.md#guessing-ahead) | 2027-06-30 |

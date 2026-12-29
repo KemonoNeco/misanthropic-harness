@@ -1,34 +1,79 @@
 //! The test requests, what a result says about how it came to be, and when two results may be compared.
 
 use crate::computer::Computer;
-use crate::servers::{Options, Server};
+use crate::servers::{is_key, Options, Server, HIDDEN};
 use crate::tune::{median, Measured, Speeds};
 use misan_harness::model::http::{Http, Sizes};
 use misan_harness::model::{Message, Model as _, ModelError, Reply, Request, Speed};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::fmt;
 use std::time::Duration;
 
 /// Goes with the hash of the requests, for people to read.
-pub const NAME: &str = "agent-1";
+pub const NAME: &str = "agent-2";
 /// How often all requests are sent in one start.
 pub const PASSES: usize = 3;
 
 const SYSTEM: &str = include_str!("../requests/system.txt");
 const CODE: &str = include_str!("../requests/code.txt");
 const SIDE: &str = include_str!("../requests/side.txt");
-const FIRST: &str = "What does this file do? Name the three parts that matter most.";
-const FOLLOW_UP: &str = "Which of its functions can fail, and what happens then?";
-const EDIT: &str = "Write the first forty lines of the file again, exactly as they are, but with the word \"skill\" replaced by \"recipe\" in all comments.";
-const JUDGE: &str = "The command is: git log --oneline -20";
-const LAST: &str = "What should be tested next?";
-/// What the model is taken to have said, so that all requests stay the same whatever it says.
-const SAID: [&str; 3] = [
-    "It keeps the texts that an agent wrote for later. The parts that matter most are the reading of the folder, the check of each text, and the list for the prompt.",
-    "The ones that read and write files can fail. They then return an error with the path, and nothing is changed.",
-    "Done. The lines are the same but for that word in the comments.",
+
+/// What one pass asks. No two passes ask for the same answer: a server can guess the next words from all that it wrote before,
+/// so it would answer faster from pass to pass, and look faster than it is.
+struct Round {
+    first: &'static str,
+    follow_up: &'static str,
+    /// The forty lines from the one that begins like this are written again, with another word in their comments, which stands in the
+    /// first of them. No line is asked for twice.
+    from: &'static str,
+    word: [&'static str; 2],
+    judge: &'static str,
+    last: &'static str,
+    /// What the model is taken to have said to the first two, so that all requests stay the same whatever it says.
+    said: [&'static str; 2],
+}
+
+const ROUNDS: [Round; PASSES] = [
+    Round {
+        first: "What does this file do? Name the three parts that matter most.",
+        follow_up: "Which of its functions can fail, and what happens then?",
+        from: "//! Skills that the agent wrote",
+        word: ["skill", "recipe"],
+        judge: "git log --oneline -20",
+        last: "What should be tested next?",
+        said: [
+            "It keeps the texts that an agent wrote for later. The parts that matter most are the reading of the folder, the check of each text, and the list for the prompt.",
+            "The ones that read and write files can fail. They then return an error with the path, and nothing is changed.",
+        ],
+    },
+    Round {
+        first: "When does this code write to the disk? Name three calls that lead to it.",
+        follow_up: "Why are uses counted anew once a text has changed?",
+        from: "/// Its text changed, so it has to",
+        word: ["proof", "trial"],
+        judge: "rm -rf target/debug/build",
+        last: "Which name in it would you change, and to what?",
+        said: [
+            "It writes when a text is saved, when one is put away, and when a use of one is counted. The last happens in each conversation that loads a skill.",
+            "What was counted before says how the old text did. The new one may be better or worse, so it starts without a good name.",
+        ],
+    },
+    Round {
+        first: "What has to be true before a new text is saved? Name three conditions.",
+        follow_up: "How does it find out that two texts are too much alike?",
+        from: "/// The texts in the arguments of a call.",
+        word: ["call", "request"],
+        judge: "docker compose up --detach",
+        last: "Write a message for the commit of this change.",
+        said: [
+            "The user has to have corrected the agent, the quote of that has to be exact, and there must be room for one more. A text that is too long is turned down.",
+            "It compares the words that both have, and turns down a new one if the share of them is too high. The limit is a number at the top.",
+        ],
+    },
 ];
+/// What the model is taken to have said after it wrote the lines.
+const DONE: &str = "Done. The lines are the same but for that word in the comments.";
 
 /// The kinds of request, with the most tokens that are written for each.
 const KINDS: [(&str, u32); 5] = [("long prompt", 48), ("follow-up", 64), ("file edit", 256), ("side task", 32), ("after the side task", 48)];
@@ -41,28 +86,47 @@ pub struct Ask {
     pub messages: Vec<Message>,
 }
 
-/// The requests of one pass. No two passes share what they begin with, so none finds its own prompts in the cache of the server.
+/// A side task: whether this command may run.
+fn judge(session: usize, command: &str) -> Ask {
+    let (kind, most) = KINDS[3];
+    let messages = vec![Message::User(format!("The command is: {command}"))];
+    Ask { kind, most, system: format!("Session {session}.\n{SIDE}"), messages }
+}
+
+/// The requests of one pass, which is a number from 1 to [`PASSES`]. No two passes share what they begin with, so none finds its own
+/// prompts in the cache of the server.
 pub fn requests(pass: usize) -> Vec<Ask> {
-    let user = |text: &str| Message::User(text.into());
-    let said = |i: usize| Message::Assistant(Reply { text: SAID[i].into(), ..Reply::default() });
-    let mut talk = vec![user(&format!("{FIRST}\n\n{CODE}"))];
+    let round = &ROUNDS[pass - 1];
+    let user = |text: String| Message::User(text);
+    let said = |text: &str| Message::Assistant(Reply { text: text.into(), ..Reply::default() });
+    let [old, new] = round.word;
+    let edit = format!(
+        "Write the forty lines from \"{}\" on again, exactly as they are, but with the word \"{old}\" replaced by \"{new}\" in all comments.",
+        round.from
+    );
+    let mut talk = vec![user(format!("{}\n\n{CODE}", round.first))];
     let system = format!("Session {pass}.\n{SYSTEM}");
     KINDS
         .iter()
         .enumerate()
         .map(|(i, (kind, most))| {
-            let more = match i {
-                1 => vec![said(0), user(FOLLOW_UP)],
-                2 => vec![said(1), user(EDIT)],
-                4 => vec![said(2), user(LAST)],
+            if i == 3 {
+                return judge(pass, round.judge);
+            }
+            talk.extend(match i {
+                1 => vec![said(round.said[0]), user(round.follow_up.into())],
+                2 => vec![said(round.said[1]), user(edit.clone())],
+                4 => vec![said(DONE), user(round.last.into())],
                 _ => vec![],
-            };
-            talk.extend(more);
-            let side = i == 3;
-            let (system, messages) = if side { (format!("Session {pass}.\n{SIDE}"), vec![user(JUDGE)]) } else { (system.clone(), talk.clone()) };
-            Ask { kind, most: *most, system, messages }
+            });
+            Ask { kind, most: *most, system: system.clone(), messages: talk.clone() }
         })
         .collect()
+}
+
+/// Goes ahead of all others and does not count, since the first request after a start can take longer than any later one.
+fn warm_up() -> Ask {
+    judge(0, "git status --short")
 }
 
 pub fn hex(hash: impl AsRef<[u8]>) -> String {
@@ -72,7 +136,7 @@ pub fn hex(hash: impl AsRef<[u8]>) -> String {
 /// Changes with every byte of the requests, and with what else is sent along.
 pub fn requests_hash(server: &dyn Server) -> String {
     let mut h = Sha256::new();
-    for ask in (0..=PASSES).flat_map(requests) {
+    for ask in std::iter::once(warm_up()).chain((1..=PASSES).flat_map(requests)) {
         h.update(format!("{}\0{}\0{}\0{}\0", ask.kind, ask.most, ask.system, serde_json::to_string(&ask.messages).unwrap_or_default()));
     }
     for (name, value) in server.fields() {
@@ -89,6 +153,15 @@ pub struct Exact {
     pub bytes: u64,
 }
 
+/// A key has no place in a result, which can end up anywhere, and makes no difference to what was measured.
+fn without_keys(options: &Options) -> Options {
+    options.iter().map(|(n, v)| (n.clone(), if is_key(n) { HIDDEN.into() } else { v.clone() })).collect()
+}
+
+fn saved<S: Serializer>(options: &Options, to: S) -> Result<S::Ok, S::Error> {
+    without_keys(options).serialize(to)
+}
+
 /// All that a result depends on.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Identity {
@@ -99,6 +172,8 @@ pub struct Identity {
     pub model: Exact,
     /// The cards with their drivers, the memory and the system.
     pub computer: Computer,
+    /// Without the keys among them once it is saved.
+    #[serde(serialize_with = "saved")]
     pub options: Options,
     /// How many tokens a conversation can have.
     pub context: Option<u64>,
@@ -144,6 +219,7 @@ pub fn differences(a: &Identity, b: &Identity) -> Vec<String> {
     same("Driver", cards(&a.computer, |c| c.driver.clone()), cards(&b.computer, |c| c.driver.clone()));
     same("Memory", a.computer.memory_mb.map(|n| format!("{n} MB")), b.computer.memory_mb.map(|n| format!("{n} MB")));
     same("Processor cores", a.computer.cores.map(|n| n.to_string()), b.computer.cores.map(|n| n.to_string()));
+    same("Processor threads", a.computer.threads.map(|n| n.to_string()), b.computer.threads.map(|n| n.to_string()));
     same("System", some(&a.computer.system), some(&b.computer.system));
     same("Context", a.context.map(|n| n.to_string()), b.context.map(|n| n.to_string()));
     same("Requests", file(&Exact { name: a.requests.clone(), sha256: a.requests_sha256.clone(), bytes: 0 }), file(&Exact { name: b.requests.clone(), sha256: b.requests_sha256.clone(), bytes: 0 }));
@@ -152,6 +228,7 @@ pub fn differences(a: &Identity, b: &Identity) -> Vec<String> {
 
 /// Settings that are not the same in both, as `name: old and new`.
 pub fn changed(a: &Options, b: &Options) -> Vec<String> {
+    let (a, b) = (without_keys(a), without_keys(b));
     let names: std::collections::BTreeSet<_> = a.keys().chain(b.keys()).collect();
     let shown = |o: Option<&String>| o.map_or("not set", |v| if v.is_empty() { "on" } else { v }).to_string();
     names.into_iter().filter(|n| a.get(*n) != b.get(*n)).map(|n| format!("{n}: {} and {}", shown(a.get(n)), shown(b.get(n)))).collect()
@@ -206,8 +283,7 @@ pub async fn run(server: &dyn Server, port: u16, key: Option<&str>) -> Result<Me
     let sizes = Sizes::default();
     sizes.find(&to).await;
     let ask = async |ask: &Ask| send(&to, ask).await.map_err(|e| format!("The {} request failed: {}", ask.kind, e.message));
-    // The first request after a start can take longer than any later one.
-    ask(&requests(0)[3]).await?;
+    ask(&warm_up()).await?;
     let (mut samples, mut cached, mut after) = (vec![], vec![], vec![]);
     for pass in 1..=PASSES {
         let mut replies: Vec<(Speed, misan_harness::model::Usage)> = vec![];
@@ -245,7 +321,9 @@ impl fmt::Display for Identity {
             all => all.iter().map(|c| format!("{} with {} MB, driver {}", c.name, c.memory_mb, c.driver)).collect::<Vec<_>>().join("; "),
         });
         writeln!(f, "Card:     {}", known(cards))?;
-        writeln!(f, "System:   {}, {} MB of memory, {} cores", self.computer.system, known(self.computer.memory_mb.map(|n| n.to_string())), known(self.computer.cores.map(|n| n.to_string())))?;
+        let number = |n: Option<u64>| known(n.map(|n| n.to_string()));
+        let c = &self.computer;
+        writeln!(f, "System:   {}, {} MB of memory, {} cores, {} threads", c.system, number(c.memory_mb), number(c.cores), number(c.threads))?;
         let all: Vec<_> = self.options.iter().map(|(n, v)| crate::plan::shown(n, v)).collect();
         writeln!(f, "Settings: {}", if all.is_empty() { "the server's own".into() } else { all.join(", ") })?;
         writeln!(f, "Context:  {}", known(self.context.map(|n| format!("{n} tokens"))))?;
@@ -261,5 +339,70 @@ impl fmt::Display for Finding {
         writeln!(f, "Memory:   {}", self.measured.memory_mb.map_or("not known".into(), |n| format!("{n} MB")))?;
         writeln!(f, "From the cache: {} for a follow-up, {} after a side task", known(self.measured.cached), known(self.measured.cached_after))?;
         write!(f, "The model {}.", self.measured.speeds())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Q5: a server that guesses ahead from its own answers gets nothing from the pass before.
+    #[test]
+    fn no_pass_asks_for_what_another_one_asked() {
+        let last = |a: &Ask| match a.messages.last() {
+            Some(Message::User(text)) => text.replace(CODE, ""),
+            other => panic!("{other:?}"),
+        };
+        let mut all: Vec<String> = (1..=PASSES).flat_map(requests).map(|a| last(&a)).chain([last(&warm_up())]).collect();
+        let many = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!((many, all.len()), (PASSES * KINDS.len() + 1, many));
+        // The lines that are written again are other ones each time, all there, and with something to change.
+        let lines: Vec<&str> = CODE.lines().collect();
+        let mut from: Vec<usize> = ROUNDS.iter().map(|r| {
+            let found: Vec<usize> = (0..lines.len()).filter(|i| lines[*i].starts_with(r.from)).collect();
+            assert_eq!(found.len(), 1, "{}", r.from);
+            assert!(lines[found[0]].to_lowercase().contains(r.word[0]), "{}", r.from);
+            found[0]
+        }).collect();
+        from.push(lines.len());
+        assert!(from.windows(2).all(|w| w[0] + 40 <= w[1]), "{from:?}");
+    }
+
+    /// Q5: the passes are samples of the same thing, so none may be much more work than another.
+    #[test]
+    fn each_pass_is_as_much_work_as_the_others() {
+        let work = |pass: usize| -> Vec<(u32, usize)> {
+            requests(pass).iter().map(|a| (a.most, a.system.len() + serde_json::to_string(&a.messages).unwrap().len())).collect()
+        };
+        let first = work(1);
+        for pass in 2..=PASSES {
+            for ((most, long), (other_most, other_long)) in first.iter().zip(work(pass)) {
+                // So many characters are about 25 tokens.
+                assert!(*most == other_most && long.abs_diff(other_long) <= 100, "pass {pass}: {long} and {other_long}");
+            }
+        }
+    }
+
+    /// Q3: a result names the settings, but no key.
+    #[test]
+    fn a_result_holds_no_key() {
+        let with = |key: &str| Identity { options: Options::from([("api-key".into(), key.into()), ("threads".into(), "4".into())]), ..Identity::default() };
+        let one = with("abc-1");
+        let text = serde_json::to_string(&one).unwrap();
+        assert!(!text.contains("abc") && !one.to_string().contains("abc") && text.contains("threads"), "{text}");
+        // As it is read again, it still counts as the same settings, and another key is no other setting.
+        let read: Identity = serde_json::from_str(&text).unwrap();
+        assert!(changed(&read.options, &one.options).is_empty() && changed(&one.options, &with("abc-2").options).is_empty());
+        assert_eq!(changed(&Options::new(), &Options::from([("api-key".into(), "abc".into())])), ["api-key: not set and (hidden)"]);
+    }
+
+    /// Q4.
+    #[test]
+    fn a_processor_with_other_threads_is_another_computer() {
+        let with = |threads| Identity { computer: Computer { threads, ..Computer::default() }, ..Identity::default() };
+        let differs = |a, b| differences(&with(a), &with(b)).iter().any(|d| d.starts_with("Processor threads"));
+        assert!(differs(Some(16), Some(8)) && differs(None, Some(8)) && !differs(Some(8), Some(8)));
     }
 }

@@ -12,7 +12,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048, ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, no card, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -28,7 +28,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, no card, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -44,7 +44,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, a card with 8 GB, 16 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -60,7 +60,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048, ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, a card with 8 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -76,7 +76,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, a card with 8 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -92,7 +92,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, a card with 12 GB, 16 GB of memory
 chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -300,7 +300,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, no card, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -316,7 +316,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, no card, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -332,7 +332,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -348,7 +348,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 8 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -364,7 +364,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 8 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -380,7 +380,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 12 GB, 16 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -396,7 +396,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048, ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 12 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -412,7 +412,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 12 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -428,7 +428,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 16 GB, 16 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -444,7 +444,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048, ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 16 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -460,7 +460,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 16 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -476,7 +476,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod, moe-cache-fit
 
 ## mixture-30b-q4, a card with 24 GB, 16 GB of memory
 chosen  ctx-size 32768: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -588,7 +588,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, no card, 32 GB of memory
 chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -604,7 +604,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 16384
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, no card, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -620,7 +620,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -636,7 +636,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 8 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -652,7 +652,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 8 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -668,7 +668,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 12 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -684,7 +684,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 12 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -700,7 +700,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 12 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -716,10 +716,10 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 16 GB, 16 GB of memory
-chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
 chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -731,8 +731,8 @@ left    moe-cache-fit: The model is not a mixture of experts.
 left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
-The server would get: cache-ram 2048, ctx-size 16384
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+The server would get: cache-ram 2048
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 16 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -748,7 +748,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 16 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -764,7 +764,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 24 GB, 16 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -780,7 +780,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048, ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 24 GB, 32 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -796,7 +796,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 24 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -812,7 +812,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, a card with 48 GB, 16 GB of memory
 chosen  ctx-size 40960: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -876,7 +876,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, no card, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -892,7 +892,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: nothing but its defaults
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, no card, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -908,7 +908,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -924,7 +924,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 8 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -940,7 +940,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: nothing but its defaults
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 8 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -956,7 +956,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 12 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -972,7 +972,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 12 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -988,7 +988,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: nothing but its defaults
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 12 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -1004,7 +1004,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 16 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -1020,7 +1020,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 16 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -1036,7 +1036,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: nothing but its defaults
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 16 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -1052,7 +1052,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 24 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
@@ -1068,10 +1068,10 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: cache-ram 2048
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 24 GB, 32 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -1083,8 +1083,8 @@ left    moe-cache-fit: The model is not a mixture of experts.
 left    cache-type-k: Half the memory for a conversation, but it is kept less exactly. Set it yourself, with cache-type-v, if you need the room.
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
-The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+The server would get: ctx-size 16384
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 24 GB, 64 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
@@ -1100,7 +1100,7 @@ left    cache-type-k: Half the memory for a conversation, but it is kept less ex
 left    cache-reuse: The harness keeps the start of a prompt the same to the byte, so there is little to gain. It also turns off sharing between conversations.
 left    flash-attn: By itself, the server uses it wherever it works.
 The server would get: ctx-size 32768
-Tuning could try: threads 6, threads 4, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
+Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, a card with 48 GB, 16 GB of memory
 chosen  ctx-size 16384: This is the most that fits on the card beside the model. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.

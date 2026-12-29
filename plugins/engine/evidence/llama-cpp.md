@@ -10,8 +10,11 @@ layers off the card (`common/fit.cpp`). With `-c` given, the context stays as it
 tokens: the system prompt and the tools of this harness alone can take that much. So a plan sets the largest size that fits beside the model.
 
 What a token takes is the number of layers, times the heads for keys and values, times their length, times 2 bytes (`src/llama-kv-cache.cpp`). Models that
-look back only a part of the way take less, so the estimate is never too low for them. 1 GB stays free, as `--fit` wants it too
-(`common/common.h`, `fit_params_target`), and 1 GB is for the work itself. The second is an estimate.
+look back only a part of the way take less, so the estimate is never too low for them.
+
+On each card, 3 GB are left. `--fit` wants 1 GB to stay free (`common/common.h`, `fit_params_target`), and counts from what is free at the start
+(`common/fit.cpp`, `projected_free`). So what the desktop holds comes on top, for which 1 GB is taken, and 1 GB is for the work itself. Both are estimates. If they are
+too low, `--fit` moves layers off the card, which costs far more speed than a shorter conversation.
 
 Where part of the model runs on the processor, a plan sets at most 32768. That number is a judgement: reading is slower there, and nothing was measured.
 
@@ -41,9 +44,14 @@ Without `--n-gpu-layers`, `--fit` works out how many layers go on the card, and 
 
 ## Threads
 
-`--threads` is for writing and `--threads-batch` for reading. By default both use the number of real cores (`common/common.cpp`, `common_cpu_get_num_math`). They
-only matter for the part of a model that runs on the processor. There, writing mostly waits for memory, and fewer threads can be faster. Reading
-mostly computes, and can gain from both threads of each core. Which it is depends on the processor, so it is only tried by tuning.
+`--threads` is for writing and `--threads-batch` for reading. By default both use the number of real cores (`common/common.cpp`, `common_cpu_get_num_math`). On
+Linux, a processor of Intel with two kinds of cores is an exception: there only the fast ones count. Without `--threads-batch`, `--threads` is taken for reading
+too (`common/common.cpp`, `postprocess_cpu_params`). So when tuning tries another number for writing, it sets the number of cores for reading along with
+it, unless you set one.
+
+They only matter for the part of a model that runs on the processor. There, writing mostly waits for memory, and fewer threads can be faster. Reading
+mostly computes, and can gain from cores that work on two threads at once. So tuning tries as many as the processor has in all, if that is more than its cores.
+Which it is depends on the processor, so a plan sets neither.
 
 The threads share the same work, so the numbers that come out are meant to be the same.
 

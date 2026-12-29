@@ -1,11 +1,10 @@
 //! Starts the real server on this computer, measures it and ends it.
 
 use crate::bench;
-use crate::computer::{Computer, Now};
-use crate::servers::{also_reads, settings_of, Options, Server, Start};
+use crate::computer::{Card, Computer, Now};
+use crate::servers::{also_reads, apart, Options, Server, Start};
 use crate::tune::{Broke, Lab, Look, Measured};
 use futures::future::BoxFuture;
-use misan_harness::env::Env;
 use misan_harness::settings::{display, native};
 use misan_harness::tools::shell::kill;
 use process_wrap::tokio::*;
@@ -19,6 +18,8 @@ use tokio::sync::watch;
 
 /// More use of a card or the processor than this means that something else works.
 pub const BUSY: u64 = 25;
+/// A desktop with its programs hardly holds more than this on a card.
+const DESKTOP_MB: u64 = 3_072;
 /// How much of what the server prints is kept, to say why it ended.
 const PRINTED: usize = 256 * 1024;
 /// How long the memory of a card may take to be free again after a server ended.
@@ -79,18 +80,20 @@ pub fn command(server: &dyn Server, target: &Target, options: &Options, scratch:
     let arguments = server.arguments(&Start { model: &target.model, port: target.port, options, scratch })?;
     Ok(CommandWrap::with_new(native(&target.program), |c| {
         c.args(arguments).stdin(Stdio::null());
-        // Its keys are none of the server's business, and variables would change its settings without a trace in the result.
-        for name in Env::default().left_out(&[]) {
-            c.env_remove(name);
-        }
-        for name in settings_of(server) {
-            c.env_remove(name);
-        }
-        // Not the folder where the user happens to be, which can hold libraries of a project.
-        if let Some(folder) = target.program.parent() {
-            c.current_dir(native(folder));
-        }
+        apart(server, &target.program, c);
     }))
+}
+
+/// Says so if much of the memory of the cards is taken before a start. A server that finds too little there puts a part of the model
+/// beside the card, where it is far slower, and nothing in the result would tell.
+///
+/// What an own server held is free again by then, since [`RealLab::measured`] waits for that. If it takes even longer, this makes
+/// the next start wait too.
+fn taken(cards: Option<&[Card]>, free_mb: Option<u64>) -> Option<String> {
+    let all: u64 = cards?.iter().map(|c| c.memory_mb).sum();
+    let taken = all.checked_sub(free_mb?)?;
+    let much = taken > DESKTOP_MB.max(all / 4);
+    much.then(|| format!("{taken} of the {all} MB on the graphics card are taken, for example by a model server that still runs"))
 }
 
 /// Ends when the user wants to stop, and never if nobody can say so any more.
@@ -227,7 +230,9 @@ impl Lab for RealLab<'_> {
         Box::pin(async move {
             let now = Now::look().await;
             let busy = |what: &str, percent: Option<u64>| percent.filter(|p| *p > self.busy).map(|p| format!("the {what} is at {p}%"));
-            Look { busy: busy("graphics card", now.card_percent).or(busy("processor", now.processor_percent)), free_mb: self.free(&now), card_free_mb: now.card_free_mb }
+            let taken = taken(self.computer.cards.as_deref(), now.card_free_mb);
+            let busy = busy("graphics card", now.card_percent).or(taken).or(busy("processor", now.processor_percent));
+            Look { busy, free_mb: self.free(&now), card_free_mb: now.card_free_mb }
         })
     }
 
@@ -242,5 +247,23 @@ impl Lab for RealLab<'_> {
 
     fn tell(&mut self, text: &str) {
         (self.tell.get_mut().unwrap_or_else(PoisonError::into_inner))(text)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Q11.
+    #[test]
+    fn a_card_that_something_else_fills_is_busy_and_one_with_a_desktop_is_not() {
+        let card = |gb: u64| Card { name: "Card".into(), memory_mb: gb * 1024, driver: "1".into() };
+        let after = |cards: &[Card], held: u64| taken(Some(cards), Some(cards.iter().map(|c| c.memory_mb).sum::<u64>() - held));
+        assert_eq!(after(&[card(24)], 20_000).unwrap(), "20000 of the 24576 MB on the graphics card are taken, for example by a model server that still runs");
+        assert!(after(&[card(8)], 4_000).is_some() && after(&[card(24), card(24)], 20_000).is_some());
+        // Screens, a browser and what the driver keeps.
+        assert!(after(&[card(8)], 2_500).is_none() && after(&[card(24)], 4_000).is_none());
+        // Without a card, or a word of its driver, there is nothing to say.
+        assert!(taken(Some(&[]), None).is_none() && taken(None, Some(1)).is_none() && taken(Some(&[card(8)]), None).is_none());
     }
 }

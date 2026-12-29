@@ -155,7 +155,7 @@ fn the_requests_are_a_long_prompt_a_follow_up_an_edit_and_a_side_task() {
 
 fn found(change: impl Fn(&mut Identity)) -> Finding {
     let text = json!({"server": "s", "build": "1", "program": {"name": "p", "sha256": "a".repeat(64), "bytes": 1}, "model": {"name": "m", "sha256": "b".repeat(64), "bytes": 1},
-        "computer": {"cards": [{"name": "c", "memory_mb": 1, "driver": "d"}], "memory_mb": 1, "cores": 1, "system": "x"}, "options": {"a": "1"}, "context": 9,
+        "computer": {"cards": [{"name": "c", "memory_mb": 1, "driver": "d"}], "memory_mb": 1, "cores": 1, "threads": 1, "system": "x"}, "options": {"a": "1"}, "context": 9,
         "requests": "r", "requests_sha256": "c".repeat(64)});
     let mut identity: Identity = serde_json::from_value(text).unwrap();
     change(&mut identity);

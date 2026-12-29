@@ -3,7 +3,7 @@
 
 use misan_plugin_engine::computer::{Card, Computer};
 use misan_plugin_engine::gguf::Model;
-use misan_plugin_engine::plan::{plan, tries, Now};
+use misan_plugin_engine::plan::{plan, shown, tries, Now};
 use misan_plugin_engine::servers::{self, Answers, Facts, Program, Server};
 use std::path::{Path, PathBuf};
 
@@ -29,7 +29,7 @@ pub fn facts(server: &dyn Server, model: usize, card: u64, memory: u64) -> Facts
     let (name, mb, layers, context, token, experts) = MODELS[model];
     let cards = if card == 0 { vec![] } else { vec![Card { name: "Card".into(), memory_mb: card * GB, driver: "1".into() }] };
     Facts {
-        computer: Computer { cards: Some(cards), memory_mb: Some(memory * GB), cores: Some(8), system: "made up".into() },
+        computer: Computer { cards: Some(cards), memory_mb: Some(memory * GB), cores: Some(8), threads: Some(16), system: "made up".into() },
         model: Model { name: name.into(), bytes: mb * 1_048_576, layers: Some(layers), context: Some(context), token_bytes: Some(token), experts, ..Model::default() },
         program: program(server),
     }
@@ -61,7 +61,10 @@ pub fn files() -> Vec<(PathBuf, String)> {
             let nothing = Now::default();
             // What every setting that can change answers would be, if the user agreed to all of them.
             let also: Vec<_> = server.optimizations().iter().map(|o| o.option.to_string()).collect();
-            let tries: Vec<_> = tries(server, &facts, &nothing, &also).all.iter().map(|t| format!("{} {}", t.option, t.value).trim().to_string()).collect();
+            let tries: Vec<_> = tries(server, &facts, &nothing, &also).all.iter().map(|t| {
+                let with: String = t.with.iter().map(|(name, value)| format!(" with {}", shown(name, value))).collect();
+                shown(&t.option, &t.value) + &with
+            }).collect();
             let tries = if tries.is_empty() { "nothing".into() } else { tries.join(", ") };
             text += &format!("## {name}\n{}\nTuning could try: {tries}\n\n", plan(server, &facts, &nothing));
         }
