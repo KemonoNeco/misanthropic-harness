@@ -366,33 +366,42 @@ async fn a_database_that_hangs_holds_up_no_message_and_stops_the_job() {
     assert_eq!((&state["running"], &state["jobs"]["look-back"]["trouble"]), (&json!(null), &json!({})));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn a_program_that_lost_the_right_to_work_stops_and_counts_nothing() {
     let p = Place::new();
     p.folder.add("a", START);
-    let job = Arc::new(made(&p.folder, PLENTY, |_| (Duration::from_secs(60), Ok(()))));
+    // It looks at nothing until the other program is done with its look.
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let job = Arc::new(made(&p.folder, PLENTY, move |_| {
+        wait.lock().unwrap().recv().unwrap();
+        (Duration::from_secs(60), Ok(()))
+    }));
     let other = p.open(vec![Arc::new(made(&p.folder, PLENTY, quick))]);
     let upkeep = p.open(vec![job.clone()]);
-    let (first, second) = tokio::join!(upkeep.run_due(), async {
-        until(&job, 1).await;
-        // All lines break, and another program is faster than this one.
-        let lines = "datname = current_database() AND application_name LIKE 'misan %'";
-        let end = format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {lines}");
-        testing::beside(&testing::place(&p.state()), &end);
-        p.held("work", 0);
-        loop {
-            let looked = other.run_due().await;
-            if !looked.elsewhere {
-                return looked;
-            }
+    let first = tokio::spawn(async move { upkeep.run_due().await });
+    until(&job, 1).await;
+    // All lines break, and another program is faster than this one.
+    let lines = "datname = current_database() AND application_name LIKE 'misan %'";
+    let end = format!("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE {lines}");
+    testing::beside(&testing::place(&p.state()), &end);
+    p.held("work", 0);
+    let second = loop {
+        let looked = other.run_due().await;
+        if !looked.elsewhere {
+            break looked;
         }
-    });
-    assert!(first.done.is_empty() && first.problems.iter().any(|w| w.contains("took over")), "{first:?}");
+    };
+    let saved = || serde_json::from_str::<serde_json::Value>(&p.saved()).unwrap()["jobs"]["look-back"].clone();
     // For the other one, it looks as if the first one had crashed.
     assert_eq!(second.waiting, [(item("a"), Waits::Failed)]);
-    let state: serde_json::Value = serde_json::from_str(&p.saved()).unwrap();
-    assert_eq!((&state["jobs"]["look-back"]["runs"], &state["running"]), (&json!(1), &json!(null)));
-    assert_eq!(state["jobs"]["look-back"]["trouble"]["a"]["failures"], 1);
+    assert_eq!((&saved()["runs"], &saved()["trouble"]["a"]["failures"]), (&json!(1), &json!(1)));
+    go.send(()).unwrap();
+    let first = first.await.unwrap();
+    assert!(first.done.is_empty() && first.problems.iter().any(|w| w.contains("took over")), "{first:?}");
+    // It was alive all the time, and says so once it stopped. Only what it spent counts.
+    assert_eq!(saved(), json!({"runs": 0, "tokens": 50, "trouble": {}, "unchecked": null}));
+    assert_eq!(keys(&other.run_due().await.done), ["a"]);
 }
 
 /// A job that takes a minute, in a program that stays open.
