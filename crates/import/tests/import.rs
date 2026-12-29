@@ -264,6 +264,21 @@ fn pages(db: &Connection) -> Vec<(usize, String, String)> {
     q.query_map([], row).unwrap().map(Result::unwrap).collect()
 }
 
+/// An empty store in a database that was in use before, with its numbers from the start. That is quicker than a new one for each
+/// damaged page.
+fn emptied(folder: &Path) -> Store {
+    let new = store(folder);
+    let all = "DO $$ DECLARE t REGCLASS; BEGIN
+                 FOR t IN SELECT oid FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p')
+                     AND NOT relispartition AND relname <> 'versions'
+                 LOOP EXECUTE 'DELETE FROM ' || t; END LOOP;
+                 PERFORM setval(pg_get_serial_sequence('events', 'id'), 1, false);
+               END $$";
+    testing::beside(&testing::place(folder), all);
+    assert!(new.list(&Which::default()).unwrap().is_empty() && new.kept_for_all().unwrap().is_empty());
+    new
+}
+
 /// Copies an old store to another folder, with these pages filled with this.
 fn damaged(from: &Path, to: &Path, pages: &[usize], with: u8) {
     let mut bytes = std::fs::read(from.join(FILE)).unwrap();
@@ -280,10 +295,9 @@ fn a_damaged_page_costs_only_what_is_on_it() {
     let pages = pages(&small(&sound));
     // What arrives of a file with these pages damaged. Nothing if it isn't noted as done.
     let taken = |bad: &[usize]| -> (Option<BTreeMap<String, Whole>>, String) {
+        let new = emptied(&dir.path().join("new"));
         let dir = tempfile::tempdir_in(dir.path()).unwrap();
         damaged(&sound, dir.path(), bad, 0xff);
-        // The new one is SQLite here too, which is quicker. It can't have the same name.
-        let new = Store::open(&dir.path().join("new")).unwrap();
         let told = Mutex::new(vec![]);
         let done = take_over(dir.path(), &new, &|t| told.lock().unwrap().push(t.to_string()));
         let all = new.list(&Which::default()).unwrap().into_iter().map(|s| (s.id.clone(), new.whole(&s.id).unwrap()));
@@ -344,9 +358,9 @@ fn a_session_with_zeros_in_place_of_its_text_does_not_count_as_whole() {
     let sound = dir.path().join("sound");
     let pages = pages(&small(&sound));
     let taken = |bad: &[usize]| {
+        let new = emptied(&dir.path().join("new"));
         let dir = tempfile::tempdir_in(dir.path()).unwrap();
         damaged(&sound, dir.path(), bad, 0);
-        let new = Store::open(&dir.path().join("new")).unwrap();
         let told = Mutex::new(vec![]);
         let done = take_over(dir.path(), &new, &|t| told.lock().unwrap().push(t.to_string()));
         let all = new.list(&Which::default()).unwrap().into_iter().map(|s| (s.id.clone(), new.whole(&s.id).unwrap()));
@@ -580,19 +594,31 @@ fn what_an_earlier_version_saves_after_the_import_is_taken_over_too_or_named() {
     assert_eq!((taken.map(|t| t.sessions), new.whole("s01").unwrap().events.len()), (Some(1), 13), "{text}");
 }
 
-/// As long as the harness can still make one.
+/// Those that the last version with SQLite had in its source.
+const LAST: [&str; 4] = [
+    "CREATE TABLE events( id INTEGER PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, \
+     data TEXT NOT NULL )",
+    "CREATE TABLE sessions( id TEXT PRIMARY KEY, parent TEXT, agent TEXT, project TEXT NOT NULL, name TEXT, created INTEGER NOT NULL, \
+     updated INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0, first TEXT ) WITHOUT ROWID",
+    "CREATE TABLE state(session TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(session, key)) WITHOUT ROWID",
+    "CREATE VIRTUAL TABLE words USING fts5(text)",
+];
+
+/// Both those that the tests here make by hand and those of a file that the old version itself made.
 #[test]
 fn the_tables_here_are_those_of_the_old_version() {
     let dir = tempfile::tempdir().unwrap();
-    let (by_hand, by_harness) = (dir.path().join("a"), dir.path().join("b"));
-    drop((old(&by_hand), Store::open(&by_harness).unwrap()));
-    let tables = |folder: &Path| -> Vec<String> {
+    let (by_hand, by_old) = (dir.path().join("a"), dir.path().join("b"));
+    drop(old(&by_hand));
+    std::fs::create_dir(&by_old).unwrap();
+    std::fs::write(by_old.join(FILE), include_bytes!("old-sessions.db")).unwrap();
+    for folder in [by_hand, by_old] {
         let db = Connection::open(folder.join(FILE)).unwrap();
         let mut q = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'words_%' ORDER BY name").unwrap();
         let all: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
-        all.iter().map(|sql| sql.split_whitespace().collect::<Vec<_>>().join(" ")).collect()
-    };
-    assert_eq!((tables(&by_hand).len(), tables(&by_hand)), (4, tables(&by_harness)));
+        let all: Vec<_> = all.iter().map(|sql| sql.split_whitespace().collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(all, LAST, "{}", folder.display());
+    }
 }
 
 #[test]
