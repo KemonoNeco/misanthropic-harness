@@ -9,10 +9,12 @@ use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, 
 use misan_harness::settings::Settings;
 use misan_plugin_growth::Reviews;
 use misan_harness::tools::mcp::Server;
+use misan_harness::tools::{Access, Tool};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::sync::MutexGuard;
 use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const OWNER: u64 = 1;
 const GUEST: u64 = 2;
@@ -121,6 +123,11 @@ struct Test {
     rooms: Rooms,
 }
 
+/// The database of the conversations in this home. Whoever asks again gets the same.
+fn base_of(home: &std::path::Path) -> misan_assistant::Base {
+    misan_assistant::Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 fn open(dir: tempfile::TempDir, owner: u64) -> Test {
     open_with(dir, owner, |_, _| {})
 }
@@ -139,6 +146,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
+        database: None,
         project: Some(project),
         work: None,
         mcp: vec![],
@@ -154,7 +162,8 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
     change(&mut setup, &mut discord);
     discord.pause = setup.pause.clone();
     discord.check().unwrap();
-    let rooms = Rooms::open(setup, Arc::new(discord)).unwrap();
+    let home = if setup.work.is_some() { setup.data.join(format!("assistant-{owner}")) } else { setup.data.clone() };
+    let rooms = Rooms::open(setup, Arc::new(discord), &base_of(&home)).unwrap();
     Test { dir, model, channel, desk, rooms }
 }
 
@@ -446,14 +455,24 @@ async fn what_was_said_before_is_by_others_and_text_files_are_read() {
     assert!(!own);
 }
 
+/// From here on, time only passes where the test waits. Not from the start of a test: this doesn't know of the threads that ask the
+/// database, so hours would go by while a conversation begins.
+fn no_time_passes(asked: &AtomicBool) {
+    if !asked.swap(true, Relaxed) {
+        tokio::time::pause();
+    }
+}
+
 /// Answers after a while, in pieces.
-struct Slow;
+#[derive(Default)]
+struct Slow(AtomicBool);
 
 impl Model for Slow {
     fn name(&self) -> &str {
         "slow"
     }
     fn reply<'a>(&'a self, _: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.0);
         Box::pin(async move {
             heard("The first part");
             tokio::time::sleep(Duration::from_secs(4)).await;
@@ -464,9 +483,9 @@ impl Model for Slow {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn a_slow_answer_is_shown_while_it_grows() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Slow::default()));
     assert_eq!(t.hear(OWNER, "Go").await, "The first part and the second");
     tokio::time::sleep(Duration::from_secs(1)).await;
     let drafts = lock(&t.channel.drafts).clone();
@@ -550,6 +569,17 @@ async fn it_posts_a_poll() {
     t.replies([call("SendPoll", json!({"question": "Tea?", "answers": ["Yes", "No"]}))]);
     t.hear(OWNER, "Ask them").await;
     assert!(lock(&t.channel.sent)[0].contains("Tea?"), "{:?}", t.result());
+}
+
+/// So that none is posted while the agent may only save what it has.
+#[test]
+fn what_posts_is_no_state_of_its_own() {
+    let channel: Arc<dyn Channel> = Arc::new(Fake::default());
+    let mut tools: Vec<Box<dyn Tool>> = vec![Box::new(crate::poll::PollTool::new(1, &Arc::default(), &channel))];
+    tools.extend(crate::media::tools(1, &Arc::default(), &channel, Some(Path::new("media")), false).into_iter().map(|t| Box::new(t) as Box<dyn Tool>));
+    let input = json!({"question": "Tea?", "answers": ["Yes", "No"], "emoji": "x", "name": "x", "number": 1});
+    let own = tools.iter().filter(|t| matches!(t.plan(&input, Path::new("/")).unwrap().access, Access::Own));
+    assert_eq!(own.map(|t| t.spec().name.clone()).collect::<Vec<_>>(), ["ViewMedia", "ListMedia"]);
 }
 
 #[tokio::test]
@@ -655,7 +685,7 @@ async fn a_real_model_has_agents_judges_and_learns() {
 
     let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
     let how = Reviews { rest: Duration::ZERO, others: true, ..Reviews::default() };
-    let later = Assistant::open(&home, choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
+    let later = Assistant::open(&base_of(&home), choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
     // An open conversation counts as busy for a minute after its last answer.
     drop(t.rooms);
     // It looks at how long a conversation rested in whole seconds.
@@ -734,13 +764,14 @@ async fn a_real_model_reviews_saved_conversations() {
 }
 
 /// Loads for a moment, as a server does that just started.
-struct Loads(Mutex<u32>, Arc<Scripted>);
+struct Loads(Mutex<u32>, Arc<Scripted>, AtomicBool);
 
 impl Model for Loads {
     fn name(&self) -> &str {
         "loads"
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        no_time_passes(&self.2);
         let mut left = lock(&self.0);
         if *left > 0 {
             *left -= 1;
@@ -750,9 +781,9 @@ impl Model for Loads {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn it_waits_for_a_model_that_loads_and_says_so() {
-    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default())));
+    let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| s.model = Arc::new(Loads(Mutex::new(100), Arc::default(), AtomicBool::default())));
     let said = Said { show: Show::Steps, ..said(OWNER, "are you back") };
     assert_eq!(t.rooms.hear(THREAD, said).await.0, "done");
     assert!(lock(&t.channel.drafts)[0].contains("the model is loading"), "{:?}", lock(&t.channel.drafts));
@@ -770,6 +801,7 @@ impl Model for GivesWay {
         *asked += 1;
         assert!(!self.1.is_on(), "It was asked while the card was busy.");
         if *asked == 1 {
+            tokio::time::pause();
             heard(self.3);
             self.1.set(Some("game.exe".into()));
         }
@@ -780,7 +812,7 @@ impl Model for GivesWay {
     }
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn work_that_a_game_cut_off_goes_on_after_it() {
     for text in ["", "The answer is"] {
         let pause = Pause::default();
@@ -788,6 +820,11 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
         let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| (s.model, s.pause) = (model.clone(), pause.clone()));
         let said = Said { show: Show::Steps, ..said(OWNER, "what is it") };
         let hours = async {
+            // The clock doesn't wait for the start of the session, which has a thread of its own.
+            while !pause.is_on() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::thread::yield_now();
+            }
             tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
             assert_eq!(*lock(&model.0), 1);
             assert!(lock(&t.channel.drafts).last().unwrap().contains("graphics card is busy"), "{:?}", lock(&t.channel.drafts));
@@ -795,6 +832,7 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
             pause.set(None);
         };
         assert_eq!(tokio::join!(t.rooms.hear(THREAD, said), hours).0.0, "done");
+        tokio::time::resume();
     }
 }
 
@@ -875,7 +913,8 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     const DIRECT: u64 = 77;
     let (t, guild) = with_servers();
     // As another program with the same home would leave it.
-    let beat = Heartbeat::open(&t.dir.path().join(format!("data/assistant-{OWNER}/heartbeat")), Rhythm::default()).unwrap();
+    let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
+    let beat = Heartbeat::open(base_of(&home).shared(), &home.join("heartbeat"), Rhythm::default()).unwrap();
     let model: Arc<dyn Model> = t.model.clone();
     let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
     done.text = String::new();

@@ -6,18 +6,20 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{ModelError, Reply, Speed, Stop};
+use crate::model::{Asker, ErrorKind, ModelError, Reply, Speed, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -72,6 +74,13 @@ pub enum Entry {
         saw: Option<String>,
         took_ms: f64,
     },
+    /// A call that went on in the background failed there. Its own entry is older, and only says that it was started.
+    FailedLater { name: String, error: String },
+}
+
+/// What a request says that nobody waited for any more, such as when the user stops a turn or a time limit is over.
+pub(crate) fn stopped() -> ModelError {
+    ModelError::new(ErrorKind::Connection, "It was stopped before the reply was there.")
 }
 
 /// What a request to a model was for.
@@ -142,6 +151,7 @@ impl Entry {
                 speed: _, about: _, attempt: _,
             } => [model, said, stop].into_iter().for_each(text),
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
+            Entry::FailedLater { name, error } => [name, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
                 [name, output].into_iter().for_each(text);
                 hide_in(input, hide);
@@ -161,9 +171,20 @@ impl Entry {
     }
 }
 
+/// Which side of a cut a text is on.
+pub(crate) enum Side {
+    Before,
+    After,
+}
+
 /// Leaves out what stands right before and after a cut in a text and can be a part of a key: a word, or lines of a private key.
 /// Without the rest of it, nothing would recognise that as one.
-fn without_halves(text: String) -> String {
+pub(crate) fn without_halves(text: String) -> String {
+    halves(text, &|_, word, _| if word.len() < 8 { 0 } else { word.len() })
+}
+
+/// The same, but `half` says how many bytes beside a cut go. It gets all of the text on that side, and the word at the cut.
+pub(crate) fn halves(text: String, half: &dyn Fn(&str, &str, Side) -> usize) -> String {
     const CUT: &str = " bytes were left out here]";
     const HALF: &str = "[a part of a word]";
     let of_key = |c: char| c.is_ascii_alphanumeric() || "+/=_-.:".contains(c);
@@ -174,9 +195,12 @@ fn without_halves(text: String) -> String {
         let (before, after) = left.split_at(at + CUT.len());
         let mark = before[..at].rfind('[').filter(|m| before[m + 1..at].bytes().all(|b| b.is_ascii_digit())).unwrap_or(at);
         let mark = breaks.iter().find_map(|b| before[..mark].strip_suffix(b)).map_or(mark, str::len);
-        let start = before[..mark].trim_end_matches(of_key);
-        all += start;
-        all += if mark - start.len() < 8 { &before[start.len()..mark] } else { HALF };
+        let start = before[..mark].trim_end_matches(of_key).len();
+        let gone = half(&before[..mark], &before[start..mark], Side::Before);
+        all += &before[..mark - gone];
+        if gone > 0 {
+            all += HALF;
+        }
         all += &before[mark..];
         let line = breaks.iter().find_map(|b| after.strip_prefix(b)).unwrap_or(after);
         all += &after[..after.len() - line.len()];
@@ -187,7 +211,7 @@ fn without_halves(text: String) -> String {
             is_private && lines.chars().all(in_lines) && !lines.contains("-----BEGIN ")
         });
         let word = line.len() - line.trim_start_matches(of_key).len();
-        let gone = key.map_or(0, |(lines, _)| lines.len()).max(if word < 8 { 0 } else { word });
+        let gone = key.map_or(0, |(lines, _)| lines.len()).max(half(line, &line[..word], Side::After));
         if gone > 0 {
             all += HALF;
         }
@@ -252,7 +276,7 @@ pub fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-fn now() -> u64 {
+pub(crate) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
@@ -345,6 +369,77 @@ impl Drop for Recorder {
     }
 }
 
+/// Where a reviewer's model is counted when the session doesn't ask it itself, and as what. It does not keep the record open, so what
+/// is answered after the end of the session is missing in it.
+#[derive(Clone)]
+pub struct Counts {
+    record: Weak<Recorder>,
+    role: Arc<str>,
+}
+
+tokio::task_local! {
+    /// Whether the request that runs now is in the record already.
+    static COUNTED: Cell<bool>;
+}
+
+impl fmt::Debug for Counts {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Counts({})", self.role)
+    }
+}
+
+impl Counts {
+    pub(crate) fn of(record: &Arc<Recorder>, role: &str) -> Counts {
+        Counts { record: Arc::downgrade(record), role: role.into() }
+    }
+
+    pub(crate) fn named(self, role: &str) -> Counts {
+        Counts { role: role.into(), ..self }
+    }
+
+    /// The request that runs now is written down by whoever says this.
+    pub(crate) fn is_done() {
+        let _ = COUNTED.try_with(|c| c.set(true));
+    }
+
+    /// Does this one request to the model with this name, and writes down what it took, if it runs for a session and nobody else
+    /// does that.
+    pub(crate) async fn one(model: String, ask: impl Future<Output = Result<Reply, ModelError>>) -> Result<Reply, ModelError> {
+        let Some(to) = Asker::now().and_then(|a| a.counts) else { return ask.await };
+        let start = Instant::now();
+        let asked = async {
+            let mut open = Open(Some(|reply: &Result<Reply, ModelError>| {
+                if let Some(record) = to.record.upgrade().filter(|_| !COUNTED.with(Cell::get)) {
+                    record.write_for(Some(&to.role), || Entry::reply(&model, About::Helper, 1, reply, start.elapsed()));
+                }
+            }));
+            let reply = ask.await;
+            open.ends(&reply);
+            reply
+        };
+        COUNTED.scope(Cell::new(false), asked).await
+    }
+}
+
+/// A request on its way. If it is dropped before it ends, it counts as failed: it took tokens, and nobody knows how many.
+pub(crate) struct Open<F: FnMut(&Result<Reply, ModelError>)>(pub Option<F>);
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Open<F> {
+    pub fn ends(&mut self, how: &Result<Reply, ModelError>) {
+        if let Some(mut told) = self.0.take() {
+            told(how);
+        }
+    }
+}
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Drop for Open<F> {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            self.ends(&Err(stopped()));
+        }
+    }
+}
+
 /// Times in milliseconds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Times {
@@ -361,10 +456,51 @@ impl Times {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSummary {
     pub time: Times,
+    /// Calls that failed, also those that did so later in the background.
     pub errors: usize,
+    /// Calls that did not run, such as those that were declined or blocked.
+    pub not_run: usize,
+}
+
+/// The tokens that one role took.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tokens {
+    pub replies: usize,
+    pub input: u64,
+    /// What of the input came from the cache, as far as services said so.
+    pub cached: u64,
+    pub output: u64,
+    /// Replies whose service did not count, so that their tokens are missing here.
+    pub uncounted: usize,
+}
+
+impl Tokens {
+    fn add(&mut self, input: u64, cached: Option<u64>, output: u64) {
+        self.replies += 1;
+        self.input += input;
+        self.cached += cached.unwrap_or(0);
+        self.output += output;
+        // No request is without input.
+        self.uncounted += (input == 0) as usize;
+    }
+}
+
+impl fmt::Display for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{} in, ", self.input)?;
+        if self.cached > 0 {
+            write!(f, "{} of them from the cache, ", self.cached)?;
+        }
+        write!(f, "{} out", self.output)?;
+        match self.uncounted {
+            0 => Ok(()),
+            1 => write!(f, ", and 1 reply whose service did not count"),
+            n => write!(f, ", and {n} replies whose service did not count"),
+        }
+    }
 }
 
 /// How one model did at one kind of work.
@@ -441,7 +577,7 @@ impl fmt::Display for Work {
 }
 
 /// Figures over all sessions in a folder.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Summary {
     pub replies: Times,
     pub first: Times,
@@ -450,6 +586,9 @@ pub struct Summary {
     pub output_tokens: u64,
     /// By model, and by what it worked at: `talk`, `summaries`, `sub-agents` or the name of a side task.
     pub work: BTreeMap<(String, String), Work>,
+    /// The tokens by role, whatever model it had: the same names as in `work`. Together they are the three figures above.
+    pub roles: BTreeMap<String, Tokens>,
+    /// Requests that failed, or were stopped before the reply was there.
     pub model_errors: usize,
     /// How often a conversation was summed up to make room.
     pub compactions: usize,
@@ -493,13 +632,14 @@ impl Summary {
                     Entry::Reply { model, refused, input, cached, output, first_ms, took_ms, speed, about, attempt, .. } => {
                         // Before there were attempts, 0 was also written when the service did not say.
                         let cached = cached.filter(|n| *n > 0 || attempt.is_some());
-                        let at = match (about, line.agent) {
+                        let at: String = match (about, line.agent) {
                             (Some(About::Summary), _) => "summaries".into(),
                             (Some(About::Helper), Some(name)) => name.to_string(),
                             (_, None) => "talk".into(),
                             (Some(About::Talk), Some(_)) => "sub-agents".into(),
                             (None, Some(_)) => "sub-agents and side tasks".into(),
                         };
+                        s.roles.entry(at.clone()).or_default().add(input, cached, output);
                         s.work.entry((model, at)).or_default().add(input, cached, speed, attempt.is_some_and(|n| n > 1));
                         replies.push(took_ms);
                         first.extend(first_ms);
@@ -513,7 +653,11 @@ impl Summary {
                         s.tools.entry(name.clone()).or_default().errors += error as usize;
                         tools.entry(name).or_default().push(took_ms);
                     }
-                    Entry::Refusal { why, .. } => *s.refusals.entry(why).or_default() += 1,
+                    Entry::FailedLater { name, .. } => s.tools.entry(name).or_default().errors += 1,
+                    Entry::Refusal { name, why, .. } => {
+                        s.tools.entry(name).or_default().not_run += 1;
+                        *s.refusals.entry(why).or_default() += 1;
+                    }
                     Entry::Decision { by: By::Reviewer, decided, .. } => *s.reviews.entry(decided).or_default() += 1,
                     Entry::Decision { by: By::User, .. } => {}
                 }
@@ -527,7 +671,50 @@ impl Summary {
     }
 }
 
-/// How fast the models were and what came from the cache.
+/// The tokens of each role, and how often each tool ran and failed.
+pub struct Used<'a>(&'a Summary);
+
+impl Summary {
+    /// Only these counts, for a report that has more to say.
+    pub fn used(&self) -> Used<'_> {
+        Used(self)
+    }
+}
+
+impl fmt::Display for Used<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let s = self.0;
+        if !s.roles.is_empty() {
+            write!(f, "\nTokens by role:")?;
+            let mut all = Tokens::default();
+            for (role, t) in &s.roles {
+                write!(f, "\n  {role}: {t}")?;
+                all = Tokens {
+                    replies: all.replies + t.replies,
+                    input: all.input + t.input,
+                    cached: all.cached + t.cached,
+                    output: all.output + t.output,
+                    uncounted: all.uncounted + t.uncounted,
+                };
+            }
+            write!(f, "\n  all: {all}")?;
+        }
+        if !s.tools.is_empty() {
+            write!(f, "\nTools:")?;
+        }
+        for (name, t) in &s.tools {
+            write!(f, "\n  {name}: {} {}", t.time.count, if t.time.count == 1 { "call" } else { "calls" })?;
+            for (n, what) in [(t.errors, "failed"), (t.not_run, "not run")] {
+                if n > 0 {
+                    write!(f, ", {n} {what}")?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How fast the models were and what came from the cache, the tokens of each role, and how often each tool ran and failed.
 impl fmt::Display for Summary {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         if self.work.is_empty() {
@@ -541,8 +728,9 @@ impl fmt::Display for Summary {
             }
             write!(f, "\n  {at}: {work}")?;
         }
+        write!(f, "{}", self.used())?;
         if self.model_errors > 0 {
-            write!(f, "\nRequests that failed: {}", self.model_errors)?;
+            write!(f, "\nRequests that failed: {}, with those that were stopped. No service said what they took", self.model_errors)?;
         }
         if self.compactions > 0 {
             write!(f, "\nConversations summed up: {}", self.compactions)?;

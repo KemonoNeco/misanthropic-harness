@@ -34,9 +34,9 @@ pub struct Computer {
 /// What the computer does right now.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Now {
-    /// What is free on each card, in the order of [`Computer::cards`], and how much the busiest of them has to do in percent.
+    /// What is free on each card, in the order of [`Computer::cards`], and how much each of them has to do in percent.
     pub cards_free_mb: Option<Vec<u64>>,
-    pub card_percent: Option<u64>,
+    pub cards_percent: Option<Vec<u64>>,
     pub memory_free_mb: Option<u64>,
     pub processor_percent: Option<u64>,
 }
@@ -105,7 +105,7 @@ impl Computer {
 impl Now {
     pub async fn look() -> Now {
         let nvidia = run("nvidia-smi", &["--query-gpu=memory.free,utilization.gpu", "--format=csv,noheader,nounits"]).await;
-        let (cards_free_mb, card_percent) = nvidia.as_deref().and_then(card_now).unzip();
+        let (cards_free_mb, cards_percent) = nvidia.as_deref().and_then(card_now).unzip();
         let (memory_free_mb, processor_percent) = if cfg!(windows) {
             let all = windows(WINDOWS_NOW).await.unwrap_or_default();
             let mut all = all.split_whitespace().map(|n| n.parse().ok());
@@ -117,7 +117,7 @@ impl Now {
             let percent = before.zip(stat()).and_then(|((busy, all), (busy2, all2))| ((busy2.checked_sub(busy)?) * 100).checked_div(all2.checked_sub(all)?));
             (std::fs::read_to_string("/proc/meminfo").ok().and_then(|t| memory_in(&t, "MemAvailable:")), percent)
         };
-        Now { cards_free_mb, card_percent, memory_free_mb, processor_percent }
+        Now { cards_free_mb, cards_percent, memory_free_mb, processor_percent }
     }
 
     /// What is free on all cards together.
@@ -146,14 +146,13 @@ fn windows_in(text: &str, cards: Option<Vec<Card>>, kind: &str) -> Computer {
     Computer { cards, memory_mb: memory.map(|kb| kb / 1024), cores, threads, fast_cores: None, system: format!("{kind} {version}") }
 }
 
-/// The free memory of each card, and the work of the busiest, from lines such as `30123, 4`.
-fn card_now(text: &str) -> Option<(Vec<u64>, u64)> {
+/// The free memory and the work of each card, from lines such as `30123, 4`.
+fn card_now(text: &str) -> Option<(Vec<u64>, Vec<u64>)> {
     let all = text.lines().filter(|l| !l.trim().is_empty()).map(|l| {
         let (free, percent) = l.split_once(',')?;
         Some((free.trim().parse().ok()?, percent.trim().parse().ok()?))
     }).collect::<Option<Vec<(u64, u64)>>>()?;
-    let most = all.iter().map(|(_, percent)| *percent).max()?;
-    Some((all.into_iter().map(|(free, _)| free).collect(), most))
+    (!all.is_empty()).then(|| all.into_iter().unzip())
 }
 
 /// Cards without a driver of NVIDIA. `None` if one says nothing about its memory, as those that share the memory of the computer.
@@ -237,7 +236,7 @@ mod tests {
         assert_eq!(cards[1].name, "A, B");
         // A driver that does not know something says so in words.
         assert_eq!(cards_in("Some card, [N/A], 591.44", 1), None);
-        assert_eq!((card_now("30123, 4\n1000, 90\n"), card_now("[N/A], 1"), card_now("")), (Some((vec![30_123, 1000], 90)), None, None));
+        assert_eq!((card_now("30123, 4\n1000, 90\n"), card_now("[N/A], 1"), card_now("")), (Some((vec![30_123, 1000], vec![4, 90])), None, None));
         assert_eq!(memory_in("MemTotal:       16301232 kB\nMemFree: 1 kB\n", "MemTotal:"), Some(15_919));
         let two = "processor : 0\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor : 1\nphysical id\t: 0\ncore id\t\t: 0\n\nprocessor : 2\nphysical id\t: 0\ncore id\t\t: 1\n";
         assert_eq!((cores_in(two), cores_in("processor : 0\n")), (Some(2), None));

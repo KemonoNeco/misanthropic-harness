@@ -1,17 +1,19 @@
 use futures::future::BoxFuture;
+use misan_database::testing::{self, Own};
+use misan_database::Database;
 use misan_harness::agent::{Agent, Summaries};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Settings};
-use misan_harness::store::Store;
 use misan_plugin_clearance::Clearance;
 use misan_testkit::{calls, says};
 use serde_json::json;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const SECRET: &str = "PRIVATE-7391";
 
@@ -58,6 +60,12 @@ impl Approver for User {
     }
 }
 
+/// The lists of this folder, on a line of its own each time, like another program.
+fn open(dir: &Path) -> std::io::Result<Clearance> {
+    let db = Database::open(testing::place(dir)).unwrap();
+    Clearance::open(&db, "clearance", Some(&dir.join("lists")), &[dir.join("store")])
+}
+
 struct World {
     dir: tempfile::TempDir,
     clearance: Clearance,
@@ -72,7 +80,7 @@ impl World {
             std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
         std::fs::write(dir.path().join("private/a.txt"), SECRET).unwrap();
-        let clearance = Clearance::open(&dir.path().join("lists"), &[dir.path().join("store")]).unwrap();
+        let clearance = open(dir.path()).unwrap();
         clearance.allow("cloud", &dir.path().join("project")).unwrap();
         World { dir, clearance, user: Arc::default() }
     }
@@ -256,7 +264,7 @@ async fn an_agent_with_a_model_elsewhere_gets_nothing_either() {
 #[tokio::test]
 async fn what_was_learned_there_does_not_reach_a_model_elsewhere_later() {
     let w = World::new();
-    let store = Store::open(&w.at("store").join("sessions")).unwrap();
+    let store = misan_testkit::store(&w.at("store").join("sessions"));
     let with = |m: &Arc<Scripted>| {
         let mut c = w.config(m);
         (c.store, c.memory) = (Some(store.clone()), Some(w.at("store").join("memory")));
@@ -407,10 +415,175 @@ async fn each_usual_way_to_the_network_asks_once_something_private_was_read() {
     assert!(is_asked || is_refused(stays, &asked, &local.sent()), "{asked:?}");
 }
 
-#[test]
-fn a_list_that_can_not_be_read_clears_nothing() {
+fn damage(w: &World) {
+    testing::beside(&testing::place(w.dir.path()), "UPDATE misan.shared SET data = '{' WHERE name = 'clearance'");
+}
+
+#[tokio::test]
+async fn a_list_that_can_not_be_read_clears_nothing() {
     let w = World::new();
-    std::fs::write(w.dir.path().join("lists/book.json"), "{").unwrap();
+    let cloud = model("cloud", vec![w.read()]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    damage(&w);
     assert!(w.clearance.missing("cloud", &w.at("project"), false).is_err());
-    assert!(Clearance::open(Path::new(&w.dir.path().join("lists")), &[]).is_err());
+    assert!(open(w.dir.path()).is_err());
+    let e = say(&mut agent, "go").await.unwrap_err();
+    assert!(e.contains("Nothing was sent") && cloud.sent().is_empty(), "{e}");
+}
+
+#[test]
+fn an_old_list_that_can_not_be_read_clears_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("lists/book.json");
+    std::fs::create_dir(dir.path().join("lists")).unwrap();
+    std::fs::write(&file, "{").unwrap();
+    let e = open(dir.path()).err().unwrap().to_string();
+    assert!(e.contains("book.json") && e.contains("moved away"), "{e}");
+    std::fs::rename(&file, dir.path().join("lists/seen")).unwrap();
+    let clearance = open(dir.path()).unwrap();
+    clearance.allow("cloud", dir.path()).unwrap();
+    // Nor does one that is damaged later.
+    std::fs::write(&file, "{").unwrap();
+    assert!(clearance.missing("cloud", dir.path(), false).is_err() && open(dir.path()).is_err());
+}
+
+/// Writes the lists as an earlier version did.
+fn old(dir: &Path, cleared: &[&Path], read: &[&Path]) -> String {
+    let text = serde_json::to_string_pretty(&json!({"cleared": {"cloud": cleared}, "read": read})).unwrap();
+    std::fs::create_dir_all(dir.join("lists")).unwrap();
+    std::fs::write(dir.join("lists/book.json"), &text).unwrap();
+    text
+}
+
+#[test]
+fn the_old_lists_are_taken_over_once_and_what_an_earlier_version_does_later_only_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().canonicalize().unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|n| home.join(n));
+    [&a, &b, &c].into_iter().for_each(|f| std::fs::create_dir(f).unwrap());
+    let text = old(&home, &[&a, &b], &[&a]);
+    let clearance = open(&home).unwrap();
+    let cleared = |c: &Clearance| c.cleared().unwrap().remove("cloud").into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!((cleared(&clearance), clearance.read().unwrap().into_iter().collect::<Vec<_>>()), (vec![a.clone(), b.clone()], vec![a.clone()]));
+    assert_eq!(std::fs::read_to_string(home.join("lists/book.json")).unwrap(), text);
+    assert_eq!(std::fs::read_dir(home.join("lists")).unwrap().count(), 1, "something was added to the old folder");
+    // What is closed here stays closed, though the old file still has it.
+    clearance.take_back("cloud", &a).unwrap();
+    assert_eq!(cleared(&open(&home).unwrap()), std::slice::from_ref(&b));
+
+    // It read in `c`, closed `b`, and cleared `c`. The first two count at once, the last one doesn't.
+    old(&home, &[&a, &c], &[&a, &c]);
+    for list in [&clearance, &open(&home).unwrap()] {
+        assert!(cleared(list).is_empty(), "{:?}", cleared(list));
+        assert_eq!(list.withheld("cloud").unwrap(), [a.clone(), c.clone()]);
+    }
+    // The user clears it here, and the old file changes nothing about that.
+    clearance.allow("cloud", &b).unwrap();
+    assert_eq!(cleared(&open(&home).unwrap()), std::slice::from_ref(&b));
+    // What it read stays known without the file.
+    std::fs::remove_file(home.join("lists/book.json")).unwrap();
+    assert_eq!(open(&home).unwrap().read().unwrap().len(), 2);
+}
+
+#[test]
+fn an_earlier_version_that_is_at_the_old_lists_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    old(dir.path(), &[dir.path()], &[]);
+    let lock = std::fs::File::create(dir.path().join("lists/lock")).unwrap();
+    lock.lock().unwrap();
+    assert!(open(dir.path()).err().unwrap().to_string().contains("does not finish"));
+    std::thread::scope(|s| {
+        let all = s.spawn(|| open(dir.path()).unwrap().cleared().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        old(dir.path(), &[], &[]);
+        drop(lock);
+        assert!(all.join().unwrap()["cloud"].is_empty());
+    });
+}
+
+/// A part of 1.11. The rest, with two whole programs, is a test of the assistant.
+#[tokio::test]
+async fn a_folder_that_another_program_closes_is_closed_at_the_next_call() {
+    let w = World::new();
+    w.clearance.allow("cloud", &w.at("private")).unwrap();
+    let cloud = model("cloud", vec![w.read()]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    say(&mut agent, "go").await.unwrap();
+    assert!(w.asked().is_empty() && cloud.sent().contains(SECRET));
+    cloud.sent.lock().unwrap().clear();
+    assert!(open(w.dir.path()).unwrap().take_back("cloud", &w.at("private")).unwrap());
+    let e = say(&mut agent, "and now?").await.unwrap_err();
+    assert!(e.contains("not cleared") && cloud.sent().is_empty(), "{e}");
+}
+
+#[tokio::test]
+async fn without_the_database_nothing_goes_out_and_no_call_runs() {
+    let own = Own::new("clearance-gone");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("project")).unwrap();
+    let project = dir.path().join("project").canonicalize().unwrap();
+    std::fs::write(dir.path().join("a.txt"), SECRET).unwrap();
+    let clearance = Clearance::open(&Database::open(own.place()).unwrap(), "clearance", None, &[]).unwrap();
+    clearance.allow("cloud", &project).unwrap();
+    let read = calls(&[("Read", json!({"file_path": display(&dir.path().canonicalize().unwrap().join("a.txt"))}))]);
+    let (cloud, local) = (model("cloud", vec![]), model("local", vec![read]));
+    let user = Arc::new(User::default());
+    let mut agents = vec![];
+    for m in [&cloud, &local] {
+        let mut c = Config::new(m.clone(), Settings::new(&project).unwrap(), user.clone());
+        c.skills.clear();
+        agents.push(session::start(clearance.session(false).guards(c, service)).await.unwrap());
+    }
+    // It can't be started again without its files.
+    let away = own.folder.with_extension("away");
+    own.kill();
+    std::fs::rename(own.folder.join("data"), &away).unwrap();
+    // The process that has our line still answers for a moment.
+    while clearance.read().is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let e = say(&mut agents[0], "go").await.unwrap_err();
+    assert!(e.contains("Nothing was sent") && cloud.sent().is_empty(), "{e}");
+    // The model on this computer goes on, but nothing is read that can't be noted.
+    say(&mut agents[1], "go").await.unwrap();
+    assert!(!local.sent().contains(SECRET), "{}", local.sent());
+    // And on without a restart.
+    std::fs::rename(&away, own.folder.join("data")).unwrap();
+    say(&mut agents[0], "go").await.unwrap();
+    assert!(!cloud.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_slow_database_holds_up_no_question_for_long() {
+    let w = World::new();
+    let cloud = model("cloud", vec![w.read()]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    // Asks the session itself, as the guard does, while somebody has the table for 9 seconds.
+    let place = testing::place(w.dir.path());
+    let session = w.clearance.session(false);
+    let slow = std::thread::spawn(move || {
+        testing::beside(&place, "BEGIN; LOCK TABLE misan.shared IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(9); COMMIT");
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let since = Instant::now();
+    assert!(!session.may_see("cloud"));
+    assert!(since.elapsed() < Duration::from_secs(8), "{:?}", since.elapsed());
+    // A request waits for the answer instead.
+    say(&mut agent, "go").await.unwrap();
+    slow.join().unwrap();
+    assert!(w.asked().len() == 1 && !cloud.sent().contains(SECRET));
+}
+
+#[tokio::test]
+async fn the_agent_can_not_clear_a_folder_itself() {
+    let w = World::new();
+    let server = testing::place(w.dir.path()).folder().unwrap().join("password");
+    let (secret, list) = (std::fs::read_to_string(&server).unwrap(), w.at("lists/book.json"));
+    let write = calls(&[("Write", json!({"file_path": display(&list), "content": "{}"}))]);
+    let local = model("local", vec![calls(&[("Read", json!({"file_path": display(&server)}))]), write]);
+    // The first is refused whatever the user says, and the second asks.
+    let mut agent = w.start(w.config(&local), false).await;
+    say(&mut agent, "go").await.unwrap();
+    assert!(!results(&agent).contains(secret.trim()) && !list.exists(), "{}", results(&agent));
+    assert_eq!(w.asked().len(), 1);
 }

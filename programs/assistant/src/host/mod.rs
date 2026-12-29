@@ -17,7 +17,7 @@ mod remind;
 pub use front::{Front, Show, Speaker, Stage};
 pub use remind::{Every, Reminder, Reminders};
 
-use crate::{Assistant, Choices, AGENT};
+use crate::{Assistant, Base, Choices, AGENT};
 use auto::{Auto, Calls, Hears, Judged, Known, Knows};
 use futures::future::{BoxFuture, FutureExt};
 use line::Shared;
@@ -25,6 +25,7 @@ use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener};
 use misan_harness::features::Feature;
 use misan_harness::model::{ErrorKind, Message, Model, ModelError};
 use misan_harness::plugin::{Plugin, Registry};
+use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::steer::{Steer, When};
@@ -73,6 +74,8 @@ pub struct Setup {
     pub model: Arc<dyn Model>,
     /// Holds the saved sessions. It must not lie in `project`.
     pub data: PathBuf,
+    /// Another folder for the databases of the sessions, which else lie beside them. It is remembered, so once is enough.
+    pub database: Option<PathBuf>,
     /// The folder that the agent can read, for everyone who talks with it.
     pub project: Option<PathBuf>,
     /// The folder that the agent works in, with all tools of the harness. Its instructions say to do so for the owner alone. Without a
@@ -94,6 +97,37 @@ pub struct Setup {
     pub efforts: Vec<String>,
     /// While it is on, no request goes to the model. They wait, and go on after it.
     pub pause: Pause,
+}
+
+impl Setup {
+    /// Starts the database that [`Host::open`] needs, or joins one that runs. The first time that takes a while, and `tell` hears of
+    /// it.
+    pub fn start(&self, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        // What can't work is told before anything is fetched.
+        self.work_in()?;
+        let projects: Vec<_> = self.work.iter().chain(&self.project).map(PathBuf::as_path).collect();
+        let database = self.database.as_ref().map(|d| d.join(self.name()));
+        Base::start(&self.home(), database.as_deref(), &projects, tell)
+    }
+
+    /// Where the conversations are saved. With a folder for work, each owner has their own, so that nobody gets to know what another
+    /// one said.
+    fn home(&self) -> PathBuf {
+        if self.work.is_some() { self.data.join(self.name()) } else { self.data.clone() }
+    }
+
+    /// The same for the database: two of these must never share one.
+    fn name(&self) -> String {
+        if self.work.is_some() { format!("assistant-{}", self.owner) } else { "talk".into() }
+    }
+
+    fn work_in(&self) -> io::Result<Option<PathBuf>> {
+        let work = self.work.as_ref().map(|w| w.canonicalize()).transpose()?;
+        if work.as_ref().is_some_and(|w| !w.is_dir()) {
+            return Err(io::Error::other("The place to work in must be a folder."));
+        }
+        Ok(work)
+    }
 }
 
 /// Whether a tool of an MCP server reads messages, by its name, such as `mcp__chat__read_messages`.
@@ -228,7 +262,9 @@ pub struct Host<F: Front> {
     direct: OnceLock<u64>,
     unsent: tokio::sync::Mutex<Option<Unsent>>,
     /// It only knows what belongs to the conversation that it made last.
-    making: Mutex<()>,
+    making: Arc<Mutex<()>>,
+    /// What it last said of trouble with keeping requests to models.
+    told: Mutex<Option<String>>,
     auto: Arc<AtomicBool>,
     work: Option<PathBuf>,
     reminders: Arc<Reminders>,
@@ -243,16 +279,22 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Does what asks the database on a thread for that. It can take a while, and other conversations go on meanwhile.
+async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(io::Error::other)
+}
+
 fn book_in(data: &Path) -> PathBuf {
     data.join("threads.json")
 }
 
 impl<F: Front> Host<F> {
-    pub fn open(setup: Setup, front: Arc<F>) -> io::Result<Host<F>> {
+    /// `base` is what [`Setup::start`] gave.
+    pub fn open(setup: Setup, front: Arc<F>, base: &Base) -> io::Result<Host<F>> {
         std::fs::create_dir_all(&setup.data)?;
-        let work = setup.work.as_ref().map(|w| w.canonicalize()).transpose()?;
-        if work.as_ref().is_some_and(|w| !w.is_dir()) {
-            return Err(io::Error::other("The place to work in must be a folder."));
+        let work = setup.work_in()?;
+        if base.home() != setup.home() {
+            return Err(io::Error::other(format!("This is the database of {}, not of {}.", base.home().display(), setup.home().display())));
         }
         let reminders = Arc::new(Reminders::open(setup.data.join("reminders.json"))?);
         let project = match &setup.project {
@@ -275,18 +317,13 @@ impl<F: Front> Host<F> {
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
                 let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
-                // Each owner has their own, so that nobody gets to know what another one said.
-                let home = setup.data.join(format!("assistant-{}", setup.owner));
-                let all = Assistant::open(&home, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                let all = Assistant::open(base, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
             }
             None => None,
         };
-        let store = match &assistant {
-            Some(a) => a.store().clone(),
-            None => Store::open(&setup.data.join("sessions"))?,
-        };
+        let store = base.store().clone();
         let mut book: Book = match std::fs::read(book_in(&setup.data)) {
             Ok(b) => serde_json::from_slice(&b)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Book::default(),
@@ -314,7 +351,7 @@ impl<F: Front> Host<F> {
         }
         // This tells the reports itself, in the direct messages of the owner alone. Others would read them in a channel.
         assistant.iter().filter_map(|a| a.heartbeat()).for_each(|h| h.delivers());
-        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
+        Ok(Host { front, direct: OnceLock::new(), unsent: Default::default(), auto: Arc::new(AtomicBool::new(book.auto)), assistant, making: Arc::default(), told: Mutex::default(), work, free, store, reminders, waiting: Mutex::default(), project, book: Mutex::new(book), rooms: Mutex::default(), setup })
     }
 
     /// Whether the bot made this thread in one of these channels, and so answers in it.
@@ -352,6 +389,16 @@ impl<F: Front> Host<F> {
     fn which(&self, thread: u64) -> Which {
         let folder = self.work.as_ref().filter(|_| self.is_work(thread)).unwrap_or(&self.project);
         Which { project: Some(folder.clone()), ..Which::default() }
+    }
+
+    /// Says once what went wrong with keeping requests to models, and again when there is more of it.
+    pub(super) fn tell_of_requests(&self) {
+        let trouble = self.assistant.as_ref().and_then(|a| a.requests()).and_then(Requests::trouble);
+        let mut told = lock(&self.told);
+        if *told != trouble {
+            trouble.iter().for_each(|t| eprintln!("{t}"));
+            *told = trouble;
+        }
     }
 
     /// Goes over conversations that ended, to learn from them, and tidies up. Returns at once if nothing is due or the owner waits. Says
@@ -433,20 +480,24 @@ impl<F: Front> Host<F> {
 
     /// Has the agent tell the owner what came of its work alone, in their direct messages.
     pub async fn report(&self) {
-        let Some(h) = self.heartbeat() else { return };
+        let Some(h) = self.heartbeat().cloned() else { return };
+        let reports = async || {
+            let h = h.clone();
+            aside(move || h.reports()).await.unwrap_or_else(|e| Err(e.to_string()))
+        };
         // One after the other, and what is written already goes first.
         let mut unsent = self.unsent.lock().await;
         // Asked again each time until it works, since this is told nowhere else.
         let at = match self.direct.get() {
             Some(at) => *at,
-            None if !h.reports().is_ok_and(|r| !r.is_empty()) => return,
+            None if !reports().await.is_ok_and(|r| !r.is_empty()) => return,
             None => match self.front.direct().await {
                 Ok(at) => *self.direct.get_or_init(|| at),
                 Err(e) => return eprintln!("The direct messages of the owner could not be opened: {e}"),
             },
         };
         if unsent.is_none() {
-            let all = h.reports().unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
+            let all = reports().await.unwrap_or_else(|e| { eprintln!("Reports: {e}"); vec![] });
             if all.is_empty() {
                 return;
             }
@@ -466,7 +517,8 @@ impl<F: Front> Host<F> {
             u.text = None;
         }
         // If this fails, only this is done again.
-        match h.told(&u.ids) {
+        let ids = u.ids.clone();
+        match aside(move || h.told(&ids)).await.unwrap_or_else(|e| Err(e.to_string())) {
             Ok(()) => *unsent = None,
             Err(e) => {
                 eprintln!("Reports: {e}");
@@ -627,11 +679,13 @@ impl<F: Front> Host<F> {
     }
 
     /// The whole harness, as the window in the terminal has it, for the owner.
-    fn work_config(&self, thread: u64, known: Knows, all: &Assistant, resume: Option<&str>) -> Result<(Config, Arc<dyn Beside>), String> {
-        let one = lock(&self.making);
-        let mut c = all.conversation(resume)?;
-        let beside = all.beside();
-        drop(one);
+    async fn work_config(&self, thread: u64, known: Knows, all: &Assistant, resume: Option<String>) -> Result<(Config, Arc<dyn Beside>), String> {
+        let (making, of) = (self.making.clone(), all.clone());
+        let make = move || {
+            let _one = lock(&making);
+            of.conversation(resume.as_deref()).map(|c| (c, of.beside()))
+        };
+        let (mut c, beside) = aside(make).await.map_err(|e| e.to_string())??;
         for rule in self.setup.allow.iter().map(String::as_str).chain(self.front.posting().iter().copied()) {
             c.settings = c.settings.allow(rule)?;
         }
@@ -658,12 +712,14 @@ impl<F: Front> Host<F> {
         Ok((c, beside))
     }
 
-    fn config(&self, thread: u64, known: Knows, stage: &Arc<F::Stage>, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
+    async fn config(&self, thread: u64, known: Knows, stage: &Arc<F::Stage>, resume: Option<String>) -> Result<(Config, Option<Arc<dyn Beside>>), String> {
         let (mut c, beside) = match self.assistant.as_ref().filter(|_| self.is_work(thread)) {
-            Some(all) => self.work_config(thread, known, all, resume.as_deref()).map(|(c, b)| (c, Some(b)))?,
+            Some(all) => self.work_config(thread, known, all, resume.clone()).await.map(|(c, b)| (c, Some(b)))?,
             None => (self.talk_config(thread)?, None),
         };
         c.resume = resume;
+        // Also those of threads with others, once the owner turned it on.
+        c.requests = self.assistant.as_ref().and_then(|a| a.requests()).cloned();
         let work = beside.is_some();
         self.setup.keys.iter().for_each(|(name, key)| c.settings.hide_key(name, key));
         let stage = stage.clone();
@@ -727,10 +783,12 @@ impl<F: Front> Host<F> {
         let door = Arc::new(Door { others: OnceLock::new(), reminds: Mutex::new(reminds.into()), owner, known: known.clone(), only_look });
         let mut resume = lock(&self.book).threads.get(&thread).and_then(|t| t.session.clone());
         // One is only in the store once its first message is saved, which can fail after its id was kept here.
-        if resume.as_ref().is_some_and(|id| self.store.get(id).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)) {
-            resume = None;
+        if let Some(id) = resume.clone() {
+            let store = self.store.clone();
+            let is_gone = aside(move || store.get(&id).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)).await;
+            resume = resume.filter(|_| !is_gone.is_ok_and(|gone| gone));
         }
-        let (mut config, beside) = self.config(thread, known, &stage, resume)?;
+        let (mut config, beside) = self.config(thread, known, &stage, resume).await?;
         config.plugins.extend([stage.plugin(), door.clone()]);
         let is_new = config.resume.is_none();
         let agent = session::start(config).await.map_err(|e| e.to_string())?;
@@ -807,7 +865,8 @@ impl<F: Front> Host<F> {
             // What they allowed before a restart still holds.
             let (session, speaker) = lock(&self.book).threads.get(&thread).map_or((None, 0), |t| (t.session.clone(), t.speaker));
             lock(&room.known).speaker = speaker;
-            if let Some(talk) = session.and_then(|id| self.store.talk(&id).ok()) {
+            let store = self.store.clone();
+            if let Ok(Some(talk)) = aside(move || session.and_then(|id| store.talk(&id).ok())).await {
                 let mut known = lock(&room.known);
                 known.said.clear();
                 talk.parts().iter().for_each(|p| if let What::User(t) = &p.what { known.say(t) });
@@ -831,9 +890,11 @@ impl<F: Front> Host<F> {
             ("rename", _) if rest.is_empty() => return "Say which name.".into(),
             ("rename", Some(id)) => {
                 let name = line(rest, 80);
-                return self.store.rename(id, Some(&name)).map_or_else(failed, |()| format!("This conversation is now called {name}."));
+                let (store, id, new) = (self.store.clone(), id.clone(), name.clone());
+                let done = aside(move || store.rename(&id, Some(&new))).await.and_then(|done| done);
+                return done.map_or_else(failed, |()| format!("This conversation is now called {name}."));
             }
-            ("resume", _) if rest.is_empty() => return self.saved(thread).unwrap_or_else(failed),
+            ("resume", _) if rest.is_empty() => return self.saved(thread).await.unwrap_or_else(failed),
             ("rename" | "branch" | "compact" | "continue" | "undo", None) => return "Nothing was said here yet.".into(),
             _ => {}
         }
@@ -850,11 +911,12 @@ impl<F: Front> Host<F> {
         match (name, session) {
             ("clear", _) => return leave(None).map_or_else(failed, |()| format!("This thread begins anew. {} finds the conversation from before.", self.front.command("resume"))),
             ("branch", Some(id)) => {
-                let done = self.store.branch(&id).and_then(|copy| leave(Some(copy)));
+                let (store, of) = (self.store.clone(), id.clone());
+                let done = aside(move || store.branch(&of)).await.and_then(|copy| leave(Some(copy?)));
                 return done.map_or_else(failed, |()| format!("This is a copy from here on. The conversation from before is `{id}`."));
             }
             ("resume", _) => {
-                let id = match self.saved_as(thread, rest) {
+                let id = match self.saved_as(thread, rest).await {
                     Ok(Ok(id)) => id,
                     Ok(Err(why)) => return why,
                     Err(e) => return failed(e),
@@ -1023,9 +1085,14 @@ impl<F: Front> Host<F> {
         lock(&self.book).threads.iter().find(|(_, t)| t.session.as_deref() == Some(id)).map(|(at, _)| *at)
     }
 
+    async fn list(&self, which: Which) -> io::Result<Vec<misan_harness::store::Session>> {
+        let store = self.store.clone();
+        aside(move || store.list(&which)).await?
+    }
+
     /// The newest conversations, for the owner to choose from.
-    fn saved(&self, thread: u64) -> io::Result<String> {
-        let all = self.store.list(&Which { most: 10, ..self.which(thread) })?;
+    async fn saved(&self, thread: u64) -> io::Result<String> {
+        let all = self.list(Which { most: 10, ..self.which(thread) }).await?;
         if all.is_empty() {
             return Ok("Nothing is saved yet.".into());
         }
@@ -1038,8 +1105,8 @@ impl<F: Front> Host<F> {
     }
 
     /// The one conversation whose id begins like this, if it can go on in another thread.
-    fn saved_as(&self, thread: u64, id: &str) -> io::Result<Result<String, String>> {
-        let all = self.store.list(&self.which(thread))?;
+    async fn saved_as(&self, thread: u64, id: &str) -> io::Result<Result<String, String>> {
+        let all = self.list(self.which(thread)).await?;
         let mut fit = all.into_iter().filter(|s| s.id.starts_with(id));
         Ok(match (fit.next(), fit.next()) {
             (Some(s), None) => match self.home_of(&s.id) {

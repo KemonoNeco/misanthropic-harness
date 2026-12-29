@@ -4,7 +4,7 @@ use crate::bench::{self, Finding};
 use crate::computer::Computer;
 use crate::engine::{Bench, Tuned};
 use crate::home::{self, Home, Lock, Own};
-use crate::lab::{command, RealLab, Target, BUSY};
+use crate::lab::{command, RealLab, Running, Target, BUSY};
 use crate::servers::{settings_of, Options, Server};
 use crate::tune::{Effort, Outcome, Recheck};
 use misan_harness::settings::display;
@@ -132,6 +132,26 @@ pub async fn run(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &mut Ag
     run_on(args, servers, agrees, stop, show, BUSY, None).await
 }
 
+/// A text for the terminal. Paths and what a server prints could hold characters that control it. And whoever named a folder has to name
+/// it again in each command that is suggested, since that would work on the usual folder otherwise.
+fn shown(text: &str, home: Option<&str>) -> String {
+    const ON_A_FOLDER: &[&str] = &["setup", "plan", "apply", "bench", "tune", "recheck", "undo", "start"];
+    let clean = |text: &str| text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect::<String>();
+    let Some(home) = home.map(clean) else { return clean(text) };
+    let home = if home.contains(|c: char| c.is_whitespace() || "&()'$;\\".contains(c)) { format!("\"{home}\"") } else { home };
+    const PROGRAM: &str = "misan-engine ";
+    let mut parts = text.split(PROGRAM);
+    let mut all = clean(parts.next().unwrap_or_default());
+    for part in parts {
+        all += PROGRAM;
+        if ON_A_FOLDER.contains(&part.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default()) {
+            all += &format!("--home {home} ");
+        }
+        all += &clean(part);
+    }
+    all
+}
+
 /// The same, with how much something else may work meanwhile, in percent, and as if on this computer. For tests, which run beside each
 /// other and anywhere.
 #[doc(hidden)]
@@ -144,8 +164,21 @@ pub async fn run_on(
     busy: u64,
     computer: Option<Computer>,
 ) -> Result<(), String> {
-    // Paths and what a server prints could hold characters that control the terminal.
-    let mut show = |text: &str| show(&text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).collect::<String>());
+    let home = parsed(args).ok().and_then(|a| a.home).map(|h| h.to_string_lossy().into_owned());
+    let shown = |text: &str| shown(text, home.as_deref());
+    let (mut show, mut agrees) = (|text: &str| show(&shown(text)), |question: &str| agrees(&shown(question)));
+    done(args, servers, &mut agrees, stop, &mut show, busy, computer).await.map_err(|why| shown(&why))
+}
+
+async fn done(
+    args: &[String],
+    servers: Vec<Box<dyn Server>>,
+    agrees: &mut Agrees<'_>,
+    stop: watch::Receiver<bool>,
+    show: &mut (dyn FnMut(&str) + Send),
+    busy: u64,
+    computer: Option<Computer>,
+) -> Result<(), String> {
     let mut a = parsed(args)?;
     let words: Vec<_> = std::mem::take(&mut a.words);
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
@@ -198,10 +231,11 @@ pub async fn run_on(
         return Ok(());
     }
     if words == ["start"] {
-        return start(&b, &target, &mut show).await;
+        return start(&b, &target, show).await;
     }
+    let unused = b.server.unused(&b.facts, &own.options);
     let mut lab = RealLab::new(b.server.as_ref(), target, b.facts.computer.clone(), b.home.file("run"), stop);
-    lab.busy = busy;
+    (lab.busy, lab.unused) = (busy, unused);
     match words[..] {
         ["bench"] => {
             let (found, path) = b.bench(&mut lab).await?;
@@ -209,7 +243,7 @@ pub async fn run_on(
         }
         ["tune"] => {
             let effort = if a.thorough { Effort::THOROUGH } else { Effort::QUICK };
-            let mut lab = lab.telling(&mut show);
+            let mut lab = lab.telling(&mut *show);
             let Tuned { report, .. } = b.tune(&mut lab, effort, &a.also).await?;
             drop(lab);
             show(&report.to_string());
@@ -278,14 +312,20 @@ async fn start(b: &Bench, target: &Target, show: &mut (dyn FnMut(&str) + Send)) 
     // Where another command measures, this server would slow it down or take its port. Once it runs, `undo` works beside it.
     let lock = b.home.lock()?;
     if let Some(all) = b.updated().await?.filter(|all| !all.is_empty()) {
-        show(&format!("This changed since your settings were measured. See whether they are still as fast with: misan-engine recheck\n{}", all.join("\n")));
+        let what = match b.is_measured() {
+            true => "This changed since your settings were measured. See whether they are still as fast with: misan-engine recheck",
+            // Then nothing can be compared, but another program or model is still worth a look.
+            false => "This changed since settings were measured last. You also edited them since then.",
+        };
+        show(&format!("{what}\n{}", all.join("\n")));
     }
     let (scratch, used) = scratch(&b.home, target.port)?;
     let ended = async {
         let mut wrap = command(b.server.as_ref(), target, &b.settings.own.options, &scratch)?;
-        let mut child = wrap.command_mut().spawn().map_err(|e| format!("{} can't be started: {e}.", display(&target.program)))?;
+        // It ends with this program, also if something else than its own end or Ctrl+C ends that.
+        let mut child = Running(wrap.spawn().map_err(|e| format!("{} can't be started: {e}.", display(&target.program)))?);
         drop(lock);
-        child.wait().await.map_err(|e| format!("The server was lost track of: {e}."))
+        child.0.wait().await.map_err(|e| format!("The server was lost track of: {e}."))
     }.await;
     // First the lock, since Windows may not delete a file that is open.
     drop(used);
@@ -297,6 +337,17 @@ async fn start(b: &Bench, target: &Target, show: &mut (dyn FnMut(&str) + Send)) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_shown_controls_no_terminal_and_names_your_folder_again() {
+        assert_eq!(shown("a\u{1b}[2Jb\tc\n", None), "a[2Jb\tc\n");
+        let said = "Set. To take it back: misan-engine undo\nOr misan-engine tune --also x. Another misan-engine command";
+        assert_eq!(shown(said, None), said);
+        let with = |home: &str| shown(said, Some(home));
+        assert_eq!(with("/e"), "Set. To take it back: misan-engine --home /e undo\nOr misan-engine --home /e tune --also x. Another misan-engine command");
+        assert!(with("/my \u{1b}e").contains("misan-engine --home \"/my e\" undo"));
+        assert_eq!(shown(HELP, Some("/e")), HELP);
+    }
 
     /// Q25: only the usual folder is closed to agents, so whoever takes another one has to know that.
     #[test]

@@ -161,7 +161,7 @@ impl Front for Discord {
     fn shape(&self, thread: u64, work: bool, mut c: Config) -> Result<Config, String> {
         if !work {
             c.options.system = self.system(SYSTEM);
-            let own = ["ViewMedia", "ListMedia", "SendPoll"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
+            let own = ["ViewMedia", "ListMedia"].into_iter().chain(POSTING).filter(|t| *t != "SendMedia" || self.media.is_some());
             c.tools.get_or_insert_default().extend(own.map(String::from));
             return Ok(c);
         }

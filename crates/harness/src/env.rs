@@ -117,6 +117,11 @@ impl Env {
     }
 }
 
+/// Whether this can be hidden in any text. One that is short, or a plain word, would take other text with it.
+pub(crate) fn can_be_hidden(value: &str) -> bool {
+    value.len() >= SHORTEST && (value.len() >= PLAIN_WORD || !value.chars().all(|c| c.is_ascii_lowercase()))
+}
+
 /// What stands where a key was.
 fn mark(name: &str) -> String {
     format!("[hidden: {name}]")
@@ -151,7 +156,7 @@ impl Hidden {
     /// One that is short, or a plain word, would take other text with it and stays.
     fn add_one(&self, name: &str, value: &str) {
         let value = value.trim();
-        if value.len() < SHORTEST || (value.len() < PLAIN_WORD && value.chars().all(|c| c.is_ascii_lowercase())) {
+        if !can_be_hidden(value) {
             return;
         }
         let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
@@ -171,6 +176,23 @@ impl Hidden {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    /// Whether nobody else has this list any more, so that nothing can be added to it.
+    pub(crate) fn is_left(&self) -> bool {
+        Arc::strong_count(&self.0) == 1
+    }
+
+    /// Takes over what the other hides and this does not yet.
+    pub(crate) fn joins(&self, other: &Hidden) {
+        let new = other.0.read().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut all = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        for (name, value) in new {
+            if !all.iter().any(|(_, v)| *v == value) {
+                all.push((name, value));
+            }
+        }
+        all.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    }
+
     /// What `hide` can put in place of a key.
     pub(crate) fn marks(&self) -> Vec<String> {
         self.0.read().unwrap_or_else(PoisonError::into_inner).iter().map(|(name, _)| mark(name)).collect()
@@ -185,11 +207,22 @@ impl Hidden {
     }
 
     /// How many bytes at the end may be the start of a key.
-    fn begun(&self, text: &str) -> usize {
+    pub(crate) fn begun(&self, text: &str) -> usize {
         let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
         let part = |value: &str| {
             let most = text.len().min(value.len() - 1);
             (1..=most).rev().find(|n| value.is_char_boundary(*n) && text.ends_with(&value[..*n])).unwrap_or(0)
+        };
+        all.iter().map(|(_, v)| part(v)).max().unwrap_or(0)
+    }
+
+    /// How many bytes at the start may be the end of a key.
+    pub(crate) fn ended(&self, text: &str) -> usize {
+        let all = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let part = |value: &str| {
+            let most = text.len().min(value.len() - 1);
+            let fits = |n: &usize| value.is_char_boundary(value.len() - n) && text.starts_with(&value[value.len() - n..]);
+            (1..=most).rev().find(fits).unwrap_or(0)
         };
         all.iter().map(|(_, v)| part(v)).max().unwrap_or(0)
     }

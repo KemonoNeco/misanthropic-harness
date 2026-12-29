@@ -419,7 +419,7 @@ async fn the_smallest_terminals_break_nothing() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_window_closes_while_the_agent_works_and_the_session_can_go_on() {
     let (dir, _, mut c) = config(vec![Does::Hangs("I think")]);
-    let store = misan_harness::store::Store::open(&dir.path().join("sessions")).unwrap();
+    let store = misan_testkit::store(&dir.path().join("sessions"));
     c.store = Some(store.clone());
     let ready = begin(c, None).await.unwrap();
     let (press, keys) = unbounded_channel();
@@ -560,7 +560,7 @@ async fn a_held_ctrl_c_stops_the_agent_but_leaves_the_window() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_in_which_nothing_was_said_has_no_id_to_go_on_with() {
     let (dir, _, mut c) = config(vec![]);
-    c.store = Some(misan_harness::store::Store::open(&dir.path().join("sessions")).unwrap());
+    c.store = Some(misan_testkit::store(&dir.path().join("sessions")));
     let ready = begin(c, None).await.unwrap();
     let (press, keys) = unbounded_channel();
     press.send(key(KeyCode::Char('d'), KeyModifiers::CONTROL)).unwrap();
@@ -584,7 +584,7 @@ impl Program for Maker {
         let mut config = Config::new(self.model.clone(), settings, Arc::new(Never));
         config.skills.clear();
         config.options.retries = Retries::none();
-        config.store = Some(misan_harness::store::Store::open(&self.dir.join("sessions")).unwrap());
+        config.store = Some(misan_testkit::store(&self.dir.join("sessions")));
         config.resume = resume.map(String::from);
         Ok(config)
     }

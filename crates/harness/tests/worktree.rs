@@ -1,12 +1,14 @@
 //! Worktrees: what is kept safe, and that the guard and the tools always agree on the folder.
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use misan_harness::agent::Agent;
 use misan_harness::guard::Answer;
 use misan_harness::model::{Message, ToolResult};
 use misan_harness::session::{start, Config};
 use misan_harness::settings::{display, Settings};
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -527,7 +529,7 @@ async fn a_saved_session_does_not_wait_for_a_worktree_that_a_dropped_turn_still_
         let mut c = Config::new(s.model.clone(), Settings::new(s.dir.path()).unwrap(), s.user.clone());
         c.skills.clear();
         c.hold_back.clear();
-        c.store = Some(Store::open(&marks.path().join("store")).unwrap());
+        c.store = Some(stores::open(&marks.path().join("store")));
         c.resume = resume;
         c
     };
@@ -551,14 +553,11 @@ async fn a_saved_session_does_not_wait_for_a_worktree_that_a_dropped_turn_still_
 
     // Once it is made, it is saved, also if no step follows.
     std::fs::write(&go, "").unwrap();
-    let saved = || {
-        let db = rusqlite::Connection::open(marks.path().join("store/sessions.db")).unwrap();
-        db.query_row("SELECT data FROM state WHERE key = 'worktree'", [], |r| r.get::<_, String>(0)).unwrap()
-    };
+    let saved = || stores::ask(&marks.path().join("store"), "SELECT data FROM misan.state WHERE key = 'worktree'");
     until(|| saved() != "null").await;
     assert_eq!(saved(), json!(s.tree()).to_string());
     assert!(s.turn(vec![enter()]).await[0].text.contains("already"));
-    let store = Store::open(&marks.path().join("store")).unwrap();
+    let store = stores::open(&marks.path().join("store"));
     let id = store.list(&Which::default()).unwrap()[0].id.clone();
     s.agent = start(config(&s, None)).await.unwrap();
     s.agent = start(config(&s, Some(id))).await.unwrap();

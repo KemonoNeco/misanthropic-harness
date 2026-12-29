@@ -3,13 +3,15 @@
 use std::path::{Path, PathBuf};
 
 /// What an agent does here depends on these. The version of the crates stays the same while they are being written.
-const MEASURED: [&str; 7] = [
+const MEASURED: [&str; 9] = [
     "../../plugins/growth/Cargo.toml",
     "../../plugins/growth/src",
     "../../crates/harness/Cargo.toml",
     "../../crates/harness/src",
     "../../crates/gate/Cargo.toml",
     "../../crates/gate/src",
+    "../../crates/database/Cargo.toml",
+    "../../crates/database/src",
     "Cargo.lock",
 ];
 

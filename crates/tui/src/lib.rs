@@ -23,6 +23,7 @@ mod ask;
 mod command;
 mod link;
 mod menu;
+pub mod requests;
 mod terminal;
 mod text;
 mod view;

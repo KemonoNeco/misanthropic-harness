@@ -102,7 +102,7 @@ impl World {
         self.learned().journal()
     }
     pub fn store(&self) -> Store {
-        Store::open(&self.dir.path().join("sessions")).unwrap()
+        misan_testkit::store(&self.dir.path().join("sessions"))
     }
     pub fn ids(&self) -> Vec<String> {
         self.store().list(&Which::default()).unwrap().into_iter().map(|s| s.id).collect()

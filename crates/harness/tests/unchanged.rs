@@ -1,10 +1,12 @@
 //! What a session sends to the model and leaves on the disk is the same with a plugin that adds nothing as without any, in all
 //! kinds of set-ups. Without plugins it is also the same as before the base had anything for agents that learn: `before` holds that
 //! state, written by this file from commit 6fdd090. Since then, on purpose: what came from the cache is not known instead of 0 where the
-//! service did not say, a reply has a speed, and the record says what each request was for and which try it was.
+//! service did not say, a reply has a speed, and the record says what each request was for and which try it was. The sessions are in
+//! PostgreSQL instead of a file, with the same in them.
 
 mod common;
 use common::*;
+use misan_database::{testing, Place};
 use misan_harness::features::Feature;
 use misan_harness::guard::Answer;
 use misan_harness::plugin::{Plugin, Registry};
@@ -13,6 +15,7 @@ use misan_harness::settings::Settings;
 use misan_harness::store::Store;
 use serde_json::json;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// How many set-ups there are.
@@ -56,8 +59,8 @@ fn masked(mut text: String) -> String {
     text
 }
 
-/// The prompt, the tools and the messages of one set-up, and the files that there are after it.
-async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, Vec<String>) {
+/// The prompt, the tools and the messages of one set-up, the files that there are after it, and what is in its store.
+async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, Vec<String>, String) {
     // So that the prompt names some on every computer. Set once, before any prompt is made.
     static KEY: std::sync::Once = std::sync::Once::new();
     KEY.call_once(|| std::env::set_var("MISAN_UNCHANGED_API_KEY", "not-a-real-key-8f3a1c"));
@@ -98,7 +101,10 @@ async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, 
     if [2, 5, 6, 7, 9, 10].contains(&i) { (c.agents, c.agent) = (Some(root.join("agents")), Some("ada".into())); }
     if [3, 5, 7, 11].contains(&i) { c.skills = vec![root.join("skills")]; }
     if [4, 5, 7, 13].contains(&i) { c.memory = Some(root.join("memory")); }
-    if [6, 7, 12, 13].contains(&i) { c.store = Some(Store::open(&root.join("store")).unwrap()); }
+    // The folder is a new one each time, and so has to be the database.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let place = [6, 7, 12, 13].contains(&i).then(|| testing::place(&root.join(format!("database {}", COUNT.fetch_add(1, Relaxed)))));
+    c.store = place.clone().map(|place| Store::in_database(&root.join("store"), place).unwrap());
     if i == 8 { c.layered = false; }
     if i == 10 { c.off = vec![Feature::Tasks, Feature::Memory]; }
     c.plugins = plugins;
@@ -112,7 +118,26 @@ async fn sent(root: &Path, i: usize, plugins: Vec<Arc<dyn Plugin>>) -> (String, 
     let mut all = vec![];
     files(root, root, &mut all);
     let text = masked(sent.lock().unwrap().clone());
-    (text, all)
+    (text, all, place.map(|p| saved(&p)).unwrap_or_default())
+}
+
+/// What is in the store.
+fn saved(place: &Place) -> String {
+    let mut out = String::new();
+    // All but the times and the project, which is a folder. Of a table that is split, its parts don't count.
+    let all = [
+        "SELECT concat_ws(' | ', id, coalesce(parent, '-'), coalesce(agent, '-'), coalesce(name, '-'), archived::int, messages, first)
+         FROM misan.sessions",
+        "SELECT concat_ws(' | ', session, agent, kind, data) FROM misan.events ORDER BY id",
+        "SELECT concat_ws(' | ', session, key, data) FROM misan.state ORDER BY key COLLATE \"C\"",
+        "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p', 'i', 'I')
+         AND NOT relispartition ORDER BY relname COLLATE \"C\"",
+    ];
+    for sql in all {
+        testing::ask(place, sql).iter().for_each(|l| out += &format!("{l}\n"));
+    }
+    let id = testing::ask(place, "SELECT id FROM misan.sessions").remove(0);
+    out.replace(&id, "ID")
 }
 
 #[tokio::test]
@@ -122,7 +147,8 @@ async fn a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file() {
     let mut seen = vec![];
     for i in 0..ALL {
         let (without, with) = (sent(&root, i, vec![]).await, sent(&root, i, vec![Arc::new(Nothing)]).await);
-        assert_eq!(without, with, "set-up {i}");
+        // The store has more with a plugin: what the user said beside their messages.
+        assert_eq!((&without.0, &without.1), (&with.0, &with.1), "set-up {i}");
         seen.push(without.0);
     }
     // The set-ups differ, so this compares something.
@@ -131,8 +157,8 @@ async fn a_plugin_that_adds_nothing_changes_no_prompt_no_tool_and_no_file() {
     assert!(seen.len() >= 12, "{}", seen.len());
 }
 
-/// Compares with the files in `before`. Their texts are those of Windows with Git Bash.
-#[cfg(windows)]
+/// Compares with the files in `before`. Their texts are those of Windows with Git Bash, but what a session leaves behind is the same
+/// on every system.
 mod before {
     use super::*;
     use futures::future::BoxFuture;
@@ -162,31 +188,13 @@ mod before {
         lines.collect::<Vec<_>>().join("\n")
     }
 
-    /// What is in the store, if there is one.
-    fn saved(root: &Path) -> String {
-        let file = root.join("store/sessions.db");
-        if !file.exists() { return String::new(); }
-        let db = rusqlite::Connection::open(file).unwrap();
-        let mut out = String::new();
-        // All but the times and the project, which is a folder.
-        let all = [
-            "SELECT concat_ws(' | ', id, ifnull(parent, '-'), ifnull(agent, '-'), ifnull(name, '-'), archived, messages, first) FROM sessions",
-            "SELECT concat_ws(' | ', session, agent, kind, data) FROM events ORDER BY id",
-            "SELECT concat_ws(' | ', session, key, data) FROM state ORDER BY key",
-            "SELECT name FROM sqlite_master ORDER BY name",
-        ];
-        for sql in all {
-            let mut q = db.prepare(sql).unwrap();
-            q.query_map([], |r| r.get::<_, String>(0)).unwrap().for_each(|l| out += &(l.unwrap() + "\n"));
-        }
-        let id: String = db.query_row("SELECT id FROM sessions", [], |r| r.get(0)).unwrap();
-        out.replace(&id, "ID")
-    }
-
     /// The memories as they are on the disk, without the days and the number of the session.
     fn memories(dir: &Path) -> String {
         let mut out = String::new();
-        for path in std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path()) {
+        // By their names, as Windows gives them.
+        let mut all: Vec<_> = std::fs::read_dir(dir).into_iter().flatten().map(|e| e.unwrap().path()).collect();
+        all.sort();
+        for path in all {
             if path.is_dir() {
                 out += &memories(&path);
             } else {
@@ -207,8 +215,8 @@ mod before {
         let root = dir.path().canonicalize().unwrap().join("root");
         let mut all = vec![];
         for i in 0..ALL {
-            let (text, files) = sent(&root, i, vec![]).await;
-            all.push((format!("{i}.txt"), plain(&format!("{text}--\n{}\n{}", files.join("\n"), saved(&root) + &memories(&root.join("memory"))), &root)));
+            let (text, files, saved) = sent(&root, i, vec![]).await;
+            all.push((format!("{i}.txt"), plain(&format!("{text}--\n{}\n{}", files.join("\n"), saved + &memories(&root.join("memory"))), &root)));
         }
         all.push(("record.txt".into(), record(&root).await));
         all
@@ -217,6 +225,7 @@ mod before {
     /// Writes the files anew. They were made by putting this file into an archive of commit 6fdd090 and starting this there. If the
     /// base changes on purpose what it sends, start it here, and look at each difference in the files before you keep it.
     /// Leave the decisions out of `record.txt`, which are looked at by themselves.
+    #[cfg(windows)]
     #[tokio::test]
     #[ignore = "writes the files that the others compare with"]
     async fn write_what_there_is_now() {
@@ -232,6 +241,21 @@ mod before {
         std::fs::read_to_string(folder().join(name)).unwrap().replace("\r\n", "\n")
     }
 
+    /// The files, the rows of the store and the memories, without the prompt.
+    #[tokio::test]
+    async fn what_a_session_leaves_behind_is_as_before_on_every_system() {
+        let left = |text: &str| {
+            let (_, left) = text.rsplit_once("\n--\n").unwrap();
+            left.lines().filter(|l| !l.starts_with("ID | prompt | {\"text\":\"You ")).map(String::from).collect::<Vec<_>>()
+        };
+        let all = all().await;
+        for (name, now) in all.iter().filter(|(name, _)| name != "record.txt") {
+            assert_eq!(left(now), left(&from_before(name)), "{name}");
+        }
+        assert_eq!(all.iter().filter(|(_, now)| now.contains("ID |  | message | {\"User\":\"go\"}")).count(), 4, "those with a store");
+    }
+
+    #[cfg(windows)]
     #[tokio::test]
     async fn without_plugins_all_is_sent_and_kept_as_before_there_was_any_learning() {
         let all = all().await;
@@ -245,6 +269,7 @@ mod before {
         }
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn the_record_only_gained_what_the_reviewer_and_the_user_decided() {
         let dir = tempfile::tempdir().unwrap();

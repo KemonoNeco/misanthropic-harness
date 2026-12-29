@@ -1,5 +1,7 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::*;
 use misan_harness::retry::{Patient, Retries};
@@ -669,6 +671,26 @@ async fn openai_is_asked_for_what_only_it_takes() {
     assert!(got[6].1.get("max_completion_tokens").is_none());
 }
 
+/// The conversation and the key of a model on this computer would go to the proxy otherwise.
+#[tokio::test]
+async fn a_model_on_this_computer_is_asked_without_a_proxy() {
+    const INSIDE: &str = "MISAN_TEST_PAST_PROXY";
+    let hi = [Message::User("hi".into())];
+    if let Ok(url) = std::env::var(INSIDE) {
+        ask(&Http::new(Api::ChatCompletions, &url, "m"), &hi).await.0.unwrap();
+        return;
+    }
+    let (here, proxy) = (server(vec![(200, CHAT_OK.into())]).await, server(vec![(200, CHAT_OK.into())]).await);
+    let through = proxy.url.trim_end_matches("/v1").to_string();
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "a_model_on_this_computer_is_asked_without_a_proxy"]).env(INSIDE, &here.url);
+    child.env("http_proxy", &through).env("HTTP_PROXY", &through);
+    child.env_remove("no_proxy").env_remove("NO_PROXY").env_remove("REQUEST_METHOD");
+    let out = child.output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!((here.got.lock().unwrap().len(), proxy.got.lock().unwrap().len()), (1, 0));
+}
+
 #[test]
 fn a_reply_saved_before_it_said_whether_the_window_was_full_can_be_read() {
     let mut old = serde_json::to_value(Reply { text: "a".into(), ..Reply::default() }).unwrap();
@@ -1051,7 +1073,7 @@ mod claude {
     /// The same for a whole session that loads a tool, goes on after a restart and is summed up.
     #[tokio::test]
     async fn a_loaded_tool_stays_where_it_came_in_until_the_conversation_is_summed_up() {
-        use misan_harness::store::{Store, Which};
+        use misan_harness::store::Which;
         use misan_harness::{session, settings::Settings};
         let (dir, saved) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let api = MockHttpClient::new();
@@ -1060,7 +1082,7 @@ mod claude {
             let settings = Settings::new(dir.path()).unwrap();
             let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
             config.skills.clear();
-            config.store = Some(Store::open(saved.path()).unwrap());
+            config.store = Some(super::stores::open(saved.path()));
             config.resume = resume;
             session::start(config)
         };
@@ -1070,7 +1092,7 @@ mod claude {
         let mut agent = start(None).await.unwrap();
         agent.say("go", &mut |_| {}).await.unwrap();
         drop(agent);
-        let id = Store::open(saved.path()).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+        let id = super::stores::open(saved.path()).list(&Which::default()).unwrap()[0].id.clone();
         let mut agent = start(Some(id)).await.unwrap();
         api.push_events(reply("two", "end_turn"));
         agent.say("go on", &mut |_| {}).await.unwrap();

@@ -3,7 +3,7 @@
 //!
 //! The first run fetches PostgreSQL. After that, no network is needed.
 
-use crate::{link, wait, Error, Place, Server, MOST};
+use crate::{files, link, wait, Error, Place, Server, MOST};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -75,8 +75,7 @@ impl Own {
 
     /// Ends the server at once, and copies its files as a power cut would leave them.
     pub fn kill_and_copy(&self, name: &str) -> Own {
-        let pid = self.pid().unwrap();
-        kill_all(pid);
+        self.kill();
         self.copy(name)
     }
 
@@ -115,9 +114,9 @@ impl Own {
         format!("postgresql://{}:{password}@127.0.0.1:{port}/postgres", config.get_user().unwrap())
     }
 
-    /// As in a crash.
+    /// As in a crash, with all of its processes. Else a line that is there already can go on for a moment.
     pub fn kill(&self) {
-        kill(self.pid().unwrap());
+        kill_all(self.pid().unwrap());
     }
 
     /// The process of the server, if it runs.
@@ -174,6 +173,29 @@ fn copy_folder(from: &Path, to: &Path) {
         let to = to.join(e.file_name());
         if e.path().is_dir() { copy_folder(&e.path(), &to) } else { std::fs::copy(e.path(), to).map(|_| ()).unwrap() }
     }
+}
+
+/// Puts the program files into this folder too, so that a program that a test starts there fetches nothing.
+pub fn bring_programs(to: &Path) -> std::io::Result<()> {
+    // Has them.
+    let _server = server();
+    bring(&folder().join(files::name()), &to.join(files::name()))
+}
+
+fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
+    // As root, the server runs as another user, who has to get to them.
+    files::make(to, files::OPEN)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let to = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            bring(&e.path(), &to)?;
+        } else if cfg!(windows) || std::fs::hard_link(e.path(), &to).is_err() {
+            // A link takes no space. But Windows doesn't delete one of a program that runs, be it by another name.
+            std::fs::copy(e.path(), to)?;
+        }
+    }
+    Ok(())
 }
 
 fn client(server: &Server) -> Client {

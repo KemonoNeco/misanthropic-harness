@@ -3,6 +3,7 @@
 //! its [own interface](super::ollama), which shares how a service is reached and how its stream is read.
 
 use super::*;
+use crate::requests::{address, in_query, Note};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
 use reqwest::header::HeaderName;
@@ -39,9 +40,9 @@ pub(super) struct Service {
     pub client: reqwest::Client,
     /// Where it takes a conversation.
     pub url: String,
-    /// The address as messages name it, without user name and password.
+    /// The address as messages name it, without user name, password and what stands behind a question mark.
     address: String,
-    /// The password in the address, in the forms a service could repeat it.
+    /// The password in the address and what may be a key in its query, in the forms a service could repeat them.
     password: Vec<String>,
     pub key: Option<String>,
     /// The header that tells the service which requests belong together, and what it says outside of a session.
@@ -78,7 +79,7 @@ pub(super) trait Parts: Send {
 const OPENCODE: (&str, HeaderName) = ("opencode.ai", HeaderName::from_static("x-opencode-session"));
 
 /// How long a reply may pause, unless the program says otherwise.
-const STALL: Duration = Duration::from_secs(120);
+pub(super) const STALL: Duration = Duration::from_secs(120);
 /// How long until it begins. A local model may read a long prompt for minutes before its first word.
 pub(super) const START: Duration = Duration::from_secs(600);
 /// How long a service gets to list its models.
@@ -153,9 +154,8 @@ impl Http {
     /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
     pub fn new(api: Api, base: &str, model: &str) -> Http {
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
-        let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
-        let service = Service::new(url);
+        let service = Service::new(base.trim_end_matches('/'), path);
         Http { service, stall: STALL, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
     }
 
@@ -271,13 +271,22 @@ fn outside() -> String {
 }
 
 impl Service {
-    pub fn new(url: String) -> Service {
-        let client = reqwest::Client::builder()
+    /// `path` comes after the address, also if that has a query.
+    pub fn new(base: &str, path: &str) -> Service {
+        let url = format!("{base}/{path}");
+        // What goes to a model on this computer is nothing for a proxy, which would get the conversation and the key.
+        let is_here = Url::parse(&url).is_ok_and(|u| u.host_str().is_some_and(crate::guard::is_here));
+        let client = reqwest::Client::builder();
+        let client = if is_here { client.no_proxy() } else { client }
             .connect_timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the HTTP client has fixed settings");
-        let (address, password) = without_password(&url);
+        let (shown, mut password) = without_password(&url);
+        password.extend(in_query(base).into_iter().chain(in_query(&url)));
+        // The longest first, since one can be a part of another.
+        password.sort_by_key(|p| std::cmp::Reverse(p.len()));
+        let address = if shown.contains('?') { address(&shown) } else { shown };
         let (host, header) = OPENCODE;
         let is_it = Url::parse(&url).is_ok_and(|u| u.host_str() == Some(host));
         Service { client, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
@@ -285,7 +294,7 @@ impl Service {
 
     /// A short answer in JSON. `what` names it for an error. Whoever asks says how long it may take, since nothing here ends it.
     pub async fn json(&self, q: reqwest::RequestBuilder, what: &str) -> Result<Value, ModelError> {
-        let r = self.checked(q).await?;
+        let r = self.checked(q, None).await?;
         let body = self.whole(r).await?;
         serde_json::from_slice(&body).or_else(|_| self.fail(ErrorKind::Service, format!("The service sent {what} that is not JSON.")))
     }
@@ -354,8 +363,8 @@ impl Service {
     }
 
     /// Sends the request once.
-    async fn send(&self, body: &Value, most: Duration) -> Result<reqwest::Response, ModelError> {
-        let send = self.checked(self.client.post(&self.url).json(body));
+    async fn send(&self, body: &Value, most: Duration, note: &Note) -> Result<reqwest::Response, ModelError> {
+        let send = self.checked(self.client.post(&self.url).json(body), Some(note));
         tokio::time::timeout(most, send).await.unwrap_or_else(|_| self.never_began(most))
     }
 
@@ -370,9 +379,17 @@ impl Service {
         q
     }
 
-    /// Sends it with the key, and takes an answer only if it says that all is well.
-    async fn checked(&self, q: reqwest::RequestBuilder) -> Result<reqwest::Response, ModelError> {
-        match self.with_headers(q).send().await {
+    /// Sends it with the key, and takes an answer only if it says that all is well. `note` gets what goes out.
+    async fn checked(&self, q: reqwest::RequestBuilder, note: Option<&Note>) -> Result<reqwest::Response, ModelError> {
+        let q = match self.with_headers(q).build() {
+            Ok(q) => q,
+            Err(e) => return self.fail(ErrorKind::Connection, e.to_string()),
+        };
+        if let Some(note) = note {
+            let body = q.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
+            note.sent(q.method().as_str(), q.url().as_str(), q.headers(), body, self.secrets());
+        }
+        match self.client.execute(q).await {
             Ok(r) if r.status().is_success() => Ok(r),
             Ok(r) => {
                 let status = r.status();
@@ -382,17 +399,23 @@ impl Service {
                 let kind = if says_no_pictures(&text) { ErrorKind::Rejected } else { kind(status) };
                 self.fail(kind, text).map_err(|e| ModelError { retry_after, ..e })
             }
-            Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
-            Err(e) => self.fail(ErrorKind::Connection, e.to_string()),
+            Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {}", self.address, e.without_url())),
+            // The library would name the address with all that is in it.
+            Err(e) => self.fail(ErrorKind::Connection, format!("{}: {}", self.address, e.without_url())),
         }
     }
+
     /// Sends the request once, and gives the events of the answer to `parts`. Returns how long the first part took, and how fast
     /// the server says that it was.
     pub async fn stream(
-        &self, body: &Value, silence: Silence, parts: &mut dyn Parts, heard: &mut Heard<'_>,
+        &self, body: &Value, silence: Silence, parts: &mut dyn Parts, heard: &mut Heard<'_>, note: &Note,
     ) -> Result<(Option<Duration>, Option<Speed>), ModelError> {
         let start = Instant::now();
-        let mut response = self.send(body, silence.before).await?;
+        let mut response = self.send(body, silence.before, note).await?;
+        let mut heard = |t: &str| {
+            note.hears(t);
+            heard(t);
+        };
         let mut events = Events { in_lines: parts.in_lines(), ..Events::default() };
         let mut first = None;
         let mut speed = None;
@@ -446,7 +469,7 @@ impl Service {
                 if last && !(v["response"].is_object() || v["response"].is_null()) {
                     return self.fail(ErrorKind::Service, "The service sent a final event that can't be read.");
                 }
-                parts.event(v, heard);
+                parts.event(v, &mut heard);
                 if last {
                     break 'reply;
                 }
@@ -518,23 +541,23 @@ impl Model for Http {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        Box::pin(async move {
+        Box::pin(Note::keeps(&self.model, async move |note| {
             let (body, silence) = (self.body(&r), Silence { before: START.max(self.stall), between: self.stall });
             let ((first, speed), reply) = match self.api {
                 Api::Responses => {
                     let mut parts = responses::State::default();
-                    (self.service.stream(&body, silence, &mut parts, heard).await?, parts.finish(&self.model))
+                    (self.service.stream(&body, silence, &mut parts, heard, note).await?, parts.finish(&self.model))
                 }
                 Api::ChatCompletions => {
                     let mut parts = chat::State::default();
-                    (self.service.stream(&body, silence, &mut parts, heard).await?, parts.finish(&self.model))
+                    (self.service.stream(&body, silence, &mut parts, heard, note).await?, parts.finish(&self.model))
                 }
             };
             match reply {
                 Some(r) => Ok(Reply { first, speed, ..r }),
                 None => self.service.fail(ErrorKind::Connection, "The reply ended before it was complete."),
             }
-        })
+        }))
     }
 }
 

@@ -2141,7 +2141,9 @@ dependencies = [
  "anthropic",
  "futures",
  "jiff",
+ "misan-database",
  "misan-harness",
+ "misan-import",
  "misan-plugin-budget",
  "misan-plugin-clearance",
  "misan-plugin-engine",
@@ -2158,7 +2160,6 @@ dependencies = [
  "misan-plugin-upkeep",
  "misan-testkit",
  "misan-tui",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2189,11 +2190,13 @@ dependencies = [
  "futures",
  "jiff",
  "misan-assistant",
+ "misan-database",
  "misan-harness",
  "misan-plugin-discord-server",
  "misan-plugin-gpu-pause",
  "misan-plugin-growth",
  "misan-plugin-heartbeat",
+ "misan-testkit",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -2234,7 +2237,6 @@ dependencies = [
  "reqwest 0.13.5",
  "rmcp",
  "rquickjs",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2253,6 +2255,7 @@ version = "0.1.0"
 dependencies = [
  "misan-database",
  "misan-harness",
+ "misan-testkit",
  "rusqlite",
  "serde_json",
  "sha2 0.11.3",
@@ -2264,10 +2267,12 @@ name = "misan-plugin-budget"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "misan-testkit",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "tokio",
 ]
@@ -2277,6 +2282,22 @@ name = "misan-plugin-clearance"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "misan-plugin-containers"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "globset",
+ "misan-gate",
  "misan-harness",
  "misan-testkit",
  "serde",
@@ -2404,6 +2425,7 @@ name = "misan-plugin-handover"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "misan-plugin-clearance",
  "misan-testkit",
@@ -2419,6 +2441,7 @@ name = "misan-plugin-heartbeat"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "misan-testkit",
  "serde",
@@ -2448,7 +2471,9 @@ name = "misan-plugin-outcomes"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
+ "misan-testkit",
  "serde",
  "serde_json",
  "tempfile",
@@ -2499,6 +2524,7 @@ name = "misan-plugin-upkeep"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "misan-testkit",
  "reqwest 0.13.5",
@@ -2513,6 +2539,7 @@ name = "misan-testkit"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "serde_json",
  "tempfile",
@@ -2526,7 +2553,10 @@ dependencies = [
  "anthropic",
  "crossterm",
  "futures",
+ "misan-database",
  "misan-harness",
+ "misan-import",
+ "misan-testkit",
  "ratatui",
  "ratatui-textarea",
  "serde_json",

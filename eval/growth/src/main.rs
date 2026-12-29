@@ -34,15 +34,16 @@ Options:
   --cases <n>            Only the first n cases of each kind, to try it out
   --minutes <n>          The most time for one answer with all its calls. Default: 15
   --worlds <folder>      Where the temporary folders go
+  --programs <folder>    Where PostgreSQL is, or goes the first time (30 MB). Default: beside this program
   --given-skill          C2 with skills written by hand
   --drafts               Changes by a review wait as drafts
   --run-code             Allows E1 to run code that the model wrote, without a sandbox
   --python <program>     The Python for that. Default: python";
 
 const FLAGS: [&str; 5] = ["--responses", "--no-seed", "--given-skill", "--drafts", "--run-code"];
-const VALUES: [&str; 14] = [
+const VALUES: [&str; 15] = [
     "--out", "--url", "--model", "--key-env", "--judge-url", "--judge-model", "--judge-key-env", "--temperature", "--seed", "--window",
-    "--cases", "--minutes", "--worlds", "--python",
+    "--cases", "--minutes", "--worlds", "--programs", "--python",
 ];
 
 struct Args(HashMap<String, String>);
@@ -134,10 +135,12 @@ fn open(m: &Measure, args: &Args) -> Res<Run> {
         data: m.stamp(),
         version: VERSION.into(),
     };
+    let usual = Limits::default();
     let limits = Limits {
         cases: args.number("--cases")?,
         answer: Duration::from_secs(60 * args.number::<u64>("--minutes")?.unwrap_or(15)),
-        worlds: args.0.get("--worlds").map_or_else(std::env::temp_dir, PathBuf::from),
+        worlds: args.0.get("--worlds").map_or(usual.worlds, PathBuf::from),
+        programs: args.0.get("--programs").map_or(usual.programs, PathBuf::from),
         python: args.has("--run-code").then(|| args.text("--python", "python")),
     };
     std::fs::create_dir_all(&limits.worlds).map_err(|e| format!("{}: {e}", limits.worlds.display()))?;

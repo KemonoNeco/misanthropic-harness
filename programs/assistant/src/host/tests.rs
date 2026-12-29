@@ -184,6 +184,15 @@ struct Test {
     host: Arc<Host<Place>>,
 }
 
+/// The database of these conversations. Whoever asks again gets the same.
+fn base(setup: &Setup) -> Base {
+    base_of(&setup.home())
+}
+
+fn base_of(home: &Path) -> Base {
+    Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 fn open(dir: tempfile::TempDir, owner: u64) -> Test {
     open_with(dir, owner, |_| {})
 }
@@ -202,6 +211,7 @@ fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl Fn
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
+        database: None,
         project: Some(project),
         work: None,
         mcp: vec![],
@@ -214,7 +224,8 @@ fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl Fn
         pause: Pause::default(),
     };
     change(&mut setup);
-    let host = Arc::new(Host::open(setup, Arc::new(Place(front.clone()))).unwrap());
+    let base = base(&setup);
+    let host = Arc::new(Host::open(setup, Arc::new(Place(front.clone())), &base).unwrap());
     Test { dir, model, front, host }
 }
 
@@ -789,7 +800,8 @@ fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the
 /// Leaves a report, as another program with the same home would.
 async fn with_report(t: &Test) {
     use misan_plugin_heartbeat::{round, Heartbeat, Rhythm, OWN};
-    let beat = Heartbeat::open(&t.dir.path().join(format!("data/assistant-{OWNER}/heartbeat")), Rhythm::default()).unwrap();
+    let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
+    let beat = Heartbeat::open(base_of(&home).shared(), &home.join("heartbeat"), Rhythm::default()).unwrap();
     t.replies([call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted."}))]);
     let config = Config::new(t.model.clone(), Settings::new(&t.dir.path().join("work")).unwrap(), Arc::new(Asks(t.front.clone())));
     let how = round::How { steps: 5, tokens: 100_000, ..Default::default() };

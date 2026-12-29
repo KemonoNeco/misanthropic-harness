@@ -15,7 +15,8 @@ use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
 use crate::origin::{self, Foreign};
 use crate::plugin::{hooks, Caller, Incoming, Look as Seen, Say, Who};
-use crate::record::{ms, By, Decided, Entry, Recorder};
+use crate::record::{ms, By, Counts, Decided, Entry, Recorder};
+use crate::requests::Requests;
 use crate::settings::{display, fold, more_in, Decision, Paths, Settings, Subject, Taken};
 use crate::tools::output::{is_of_connector, is_outside, names_connector, names_outside, Folder, Keeper};
 use crate::steer::Sender;
@@ -176,6 +177,10 @@ pub struct Shared {
     session: String,
     /// What the connections to models know it by. A session that goes over another has the id of that one, but asks for itself.
     asks_as: Option<Arc<str>>,
+    /// Where its requests to models are kept.
+    requests: Option<Requests>,
+    /// Where a reviewer that brings its own model is counted.
+    counts: Option<Counts>,
     book: Mutex<Book>,
 }
 
@@ -276,13 +281,17 @@ impl Shared {
         Shared { asks_as: Some(session.as_str().into()), session, outputs, ..Shared::default() }
     }
 
+    pub(crate) fn keeping(self, requests: Option<Requests>, counts: Counts) -> Shared {
+        Shared { requests, counts: Some(counts), ..self }
+    }
+
     pub(crate) fn asking_as(self, id: String) -> Shared {
         Shared { asks_as: Some(id.into()), ..self }
     }
 
     /// How requests to a model are sent.
     pub(crate) fn asker(&self, urgent: bool) -> Asker {
-        Asker { session: self.asks_as.clone(), urgent }
+        Asker { session: self.asks_as.clone(), urgent, requests: self.requests.clone(), counts: self.counts.clone() }
     }
 
     /// The id of the session.

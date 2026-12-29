@@ -1,5 +1,5 @@
-//! How the search in PostgreSQL splits texts into words: runs of letters and numbers, without regard to case and accents, as
-//! SQLite does it. PostgreSQL's own way takes `src/store.rs` for one word, which nobody finds by `store`.
+//! How the search in PostgreSQL splits texts into words: runs of letters and numbers, without regard to case and accents.
+//! PostgreSQL's own way takes `src/store.rs` for one word, which nobody finds by `store`.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -19,6 +19,9 @@ const PIECE: usize = 1_000;
 /// A piece that is cut has words from before the cut in the next part too, so that what follows each other stays together in one. If
 /// they hold one word more often than this, there are fewer of them, and so many are not found in their order.
 const AGAIN: usize = 100;
+/// How many parts more a text gets at most because pieces without a space are cut. Beyond that, it is data, such as a large table. The
+/// words of it count, but no longer all of their order.
+const MORE: usize = 100;
 
 /// The words of a text, each with its place.
 fn split(text: &str) -> Vec<(Range<usize>, String)> {
@@ -55,7 +58,12 @@ impl<'a> Part<'a> {
     fn add(&mut self, word: &'a str) {
         self.places += 1;
         self.bytes += word.len() + 5;
-        self.words.entry(word).or_default().push(self.places);
+        let at = self.words.entry(word).or_default();
+        if self.places <= PLACES.1 && at.len() < OF_ONE.1 {
+            at.push(self.places);
+        } else if at.is_empty() {
+            at.push(PLACES.1 + 1);
+        }
     }
 
     fn has(&self, word: &str) -> usize {
@@ -86,7 +94,7 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
     let words = split(text);
     let (mut parts, mut part) = (Vec::<Part>::new(), Part::default());
     // Where the piece without a space began, and whether this part goes on with one that was cut.
-    let (mut piece, mut goes_on, mut end) = (0, false, 0);
+    let (mut piece, mut goes_on, mut end, mut more) = (0, false, 0, 0);
     for (i, (range, word)) in words.iter().enumerate() {
         // At a space if there is one, since what stands between spaces is looked for as a whole.
         let is_new = text[end..range.start].contains(char::is_whitespace);
@@ -94,10 +102,9 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
         if is_new {
             piece = i;
         }
-        let is_full = |of: fn((usize, usize)) -> usize| {
-            part.places >= of(PLACES) || part.bytes >= of(BYTES) || part.has(word) >= of(OF_ONE)
-        };
-        if is_new && is_full(|n| n.0) || is_full(|n| n.1) {
+        let is_full = |of: fn((usize, usize)) -> usize| part.places >= of(PLACES) || part.has(word) >= of(OF_ONE);
+        let is_large = |of: fn((usize, usize)) -> usize| part.bytes >= of(BYTES);
+        if is_new && (is_full(|n| n.0) || is_large(|n| n.0)) || is_large(|n| n.1) || more < MORE && is_full(|n| n.1) {
             let (mut again, mut from) = (Part::default(), i);
             while from > piece && i - from < PIECE && again.has(&words[from - 1].1) < AGAIN && again.bytes < BYTES.0 / 2 {
                 from -= 1;
@@ -105,7 +112,9 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
             }
             let mut next = Part::default();
             words[from..i].iter().for_each(|(_, w)| next.add(w));
+            let before = parts.len();
             keep(&mut parts, std::mem::replace(&mut part, next), goes_on);
+            more += if is_new { 0 } else { parts.len() - before };
             goes_on = from < i;
         }
         part.add(word);
@@ -119,7 +128,6 @@ pub(super) fn vectors(text: &str) -> Vec<String> {
 /// One thing that is looked for: a word, or several that have to follow each other as in `store.rs`.
 #[derive(Clone, Debug)]
 pub(crate) struct Term {
-    text: String,
     words: Vec<String>,
     /// Longer words count too.
     begins: bool,
@@ -127,15 +135,10 @@ pub(crate) struct Term {
 
 impl Term {
     pub fn new(text: &str, begins: bool) -> Term {
-        Term { text: text.into(), words: split(text).into_iter().map(|(_, w)| w).collect(), begins }
+        Term { words: split(text).into_iter().map(|(_, w)| w).collect(), begins }
     }
 
-    /// For SQLite. In quotes, so that nothing is taken for a command of the search.
-    pub(super) fn quoted(&self) -> String {
-        format!("\"{}\"{}", self.text.replace('"', "\"\""), if self.begins { "*" } else { "" })
-    }
-
-    /// For PostgreSQL. Nothing if there is no word in it.
+    /// As PostgreSQL takes it. Nothing if there is no word in it.
     pub(super) fn query(&self) -> Option<String> {
         let all = self.words.iter().take(PIECE).map(|w| format!("'{w}'")).collect::<Vec<_>>().join(" <-> ");
         (!self.words.is_empty()).then(|| format!("({all}{})", if self.begins && self.words.len() <= PIECE { ":*" } else { "" }))
@@ -189,21 +192,29 @@ mod tests {
         split(text).into_iter().map(|(_, w)| w).collect()
     }
 
+    /// The words that SQLite made of these, noted from this test while the sessions were still kept there. It leaves some accents, so
+    /// those are taken off here.
     #[test]
     fn words_are_split_as_sqlite_splits_them() {
-        let db = rusqlite::Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE VIRTUAL TABLE t USING fts5(x); CREATE VIRTUAL TABLE v USING fts5vocab(t, instance)").unwrap();
-        let texts = [
-            "src/store.rs:42 C:\\Users\\me --no-verify snake_case CamelCase a.b.c",
-            "Über Größe naïve Crème brûlée ÅNGSTRÖM Ærø Łódź İstanbul",
-            "Привет мир Ёлка Ελληνικά 東京都 テスト 한국어 x² ½ 3.14 1,000",
-            "don't it's 'quoted' \"double\" <tag> & * ( ) | ! :* e\u{301}cole \u{0}nul",
+        let texts: [(&str, &[&str]); 4] = [
+            (
+                "src/store.rs:42 C:\\Users\\me --no-verify snake_case CamelCase a.b.c",
+                &["src", "store", "rs", "42", "c", "users", "me", "no", "verify", "snake", "case", "camelcase", "a", "b", "c"],
+            ),
+            (
+                "Über Größe naïve Crème brûlée ÅNGSTRÖM Ærø Łódź İstanbul",
+                &["uber", "große", "naive", "creme", "brulee", "angstrom", "ærø", "łodz", "istanbul"],
+            ),
+            (
+                "Привет мир Ёлка Ελληνικά 東京都 テスト 한국어 x² ½ 3.14 1,000",
+                &["привет", "мир", "ёлка", "ελληνικά", "東京都", "テスト", "한국어", "x²", "½", "3", "14", "1", "000"],
+            ),
+            (
+                "don't it's 'quoted' \"double\" <tag> & * ( ) | ! :* e\u{301}cole \u{0}nul",
+                &["don", "t", "it", "s", "quoted", "double", "tag", "ecole", "nul"],
+            ),
         ];
-        for text in texts {
-            db.execute_batch("DELETE FROM t").unwrap();
-            db.execute("INSERT INTO t VALUES(?1)", [text]).unwrap();
-            let mut q = db.prepare("SELECT term FROM v ORDER BY offset").unwrap();
-            let theirs: Vec<String> = q.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        for (text, theirs) in texts {
             let theirs: Vec<String> = theirs.iter().map(|w| words(w).concat()).collect();
             assert_eq!(words(text), theirs, "{text}");
         }
@@ -256,6 +267,9 @@ mod tests {
         for i in (100..4_999).step_by(97) {
             assert!(follow(&z, &format!("0,{i},0;0,0,{},0", i + 1)), "{i}");
         }
+        // A large table gets not many more parts than it has to.
+        let table = (0..200_000).map(|i| format!("0,0,{},0;", i % 5_000)).collect::<String>();
+        assert!(vectors(&table).len() < 120, "{}", vectors(&table).len());
         for parts in [m, l, z] {
             let places = |p: &String| p.split([':', ',']).filter_map(|n| n.split(' ').next()?.parse::<usize>().ok()).max();
             assert!(parts.len() < 200 && parts.iter().all(|p| p.len() < 1_000_000 && places(p) < Some(16_384)), "{}", parts.len());

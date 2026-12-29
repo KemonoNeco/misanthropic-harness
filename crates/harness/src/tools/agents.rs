@@ -49,14 +49,19 @@ struct Member {
     steer: Option<Steer>,
 }
 
-pub(super) fn report(end: Result<Ended, crate::model::ModelError>) -> (String, bool) {
+/// What the agent's turn came to, for whoever gave it the task, and whether that is an error.
+pub(super) fn report(end: Result<Ended, crate::model::ModelError>, agent: &Agent) -> (String, bool) {
     match end {
         Ok(Ended::Answer(t)) => (t, false),
         Ok(Ended::Refused(why)) => (stopped("this agent's last reply", &why), true),
         Ok(Ended::EndedBy { plugin, why }) => (format!("The plugin {plugin} ended its turn: {why}"), true),
         Ok(Ended::Stopped) => ("Its turn was stopped.".into(), true),
         Ok(Ended::CutOff) => ("Its answer was too long and got cut off. Ask for less at a time.".into(), true),
-        Ok(Ended::StepLimit) => ("It reached its limit of steps before it was done.".into(), true),
+        Ok(Ended::StepLimit) => {
+            let has = agent.last_words();
+            let has = if has.is_empty() { String::new() } else { format!(" What it has:\n{has}") };
+            (format!("It reached its limit of steps or time before it was done.{has}"), true)
+        }
         Err(e) => (format!("It stopped on an error. {e}"), true),
     }
 }
@@ -139,7 +144,7 @@ impl Team {
         let mut end = agent.start_on(&text, &mut |_| {}).await;
         let (mut answers, mut failed) = (String::new(), false);
         loop {
-            let (answer, error) = report(end);
+            let (answer, error) = report(end, &agent);
             let empty = answer.trim().is_empty();
             answers += if empty { "It ended without a report. Ask it with SendMessage." } else { &answer };
             failed |= error || empty;
@@ -157,8 +162,8 @@ impl Team {
         }
     }
 
-    /// Lets an agent work in the background. A notice brings its answer.
-    fn send_off(self: &Arc<Team>, name: String, agent: Agent, text: String) -> u64 {
+    /// Lets an agent work in the background for a call of this tool. A notice brings its answer.
+    fn send_off(self: &Arc<Team>, tool: &'static str, name: String, agent: Agent, text: String) -> u64 {
         let id = self.jobs.number();
         if let Some(m) = self.members().all.get_mut(&name) {
             m.job = Some(id);
@@ -167,8 +172,11 @@ impl Team {
         self.jobs.start(id, format!("agent {name}"), async move {
             let at = At { name: name.clone(), job: Some(id) };
             let mut lost = Lost(Some((at.clone(), team.clone())));
-            let (text, error) = team.work(at, agent, text).await;
+            let (text, error) = team.clone().work(at, agent, text).await;
             lost.0 = None;
+            if error {
+                team.jobs.failed(tool, &text);
+            }
             let how = if error { "did not finish" } else { "is done" };
             notices.send(format!("Agent {name} (task {id}) {how}. Its report:\n{text}"));
         });
@@ -299,7 +307,7 @@ impl Tool for AgentTool {
                 m.steer = Some(agent.steer());
             }
             if a.run_in_background {
-                let id = team.send_off(name.clone(), agent, a.prompt);
+                let id = team.send_off("Agent", name.clone(), agent, a.prompt);
                 let text = format!("Agent {name} works in the background as task {id}. A notice will bring its report.");
                 return Output { started: vec![id], ..Output::ok(text) };
             }
@@ -388,7 +396,7 @@ impl Tool for SendMessage {
                     }
                 }
             };
-            let id = team.send_off(a.to.clone(), agent, a.message);
+            let id = team.send_off("SendMessage", a.to.clone(), agent, a.message);
             Output { started: vec![id], ..Output::ok(format!("{} goes on as task {id}.{place}", a.to)) }
         })
     }

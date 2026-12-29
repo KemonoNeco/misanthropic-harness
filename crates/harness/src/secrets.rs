@@ -75,6 +75,13 @@ pub(crate) fn is_key(word: &str) -> bool {
     PREFIXES.iter().any(long) || (aws && word.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
 }
 
+/// Whether a word can be the start or the end of a key, as far as its form says. Names and words of a language seldom have digits
+/// among their letters, and keys nearly always do.
+pub(crate) fn can_be_part(word: &str) -> bool {
+    let of_key = |w: &str| w.len() >= 8 && has_digit(w) && w.contains(|c: char| c.is_ascii_alphabetic());
+    word.split(|c| !in_word(c)).any(|w| of_key(w) || PREFIXES.iter().any(|p| w.len() >= 8 && w.starts_with(p)))
+}
+
 /// The keys in a run of words with dots and colons between them that are made of several of these words.
 fn of_parts(run: &str) -> Vec<&str> {
     let mut found = vec![];

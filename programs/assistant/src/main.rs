@@ -3,20 +3,25 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
-use misan_assistant::{search, Assistant, Choices, Part};
+use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
 use misan_harness::model::http::{Api, Http};
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::record::Summary;
+use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
-use misan_plugin_clearance::Clearance;
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
 use misan_tui::{Beside, Program};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long the end of the program waits for work beside it. A conversation takes ten seconds at most to save its last step.
+const ENDS: Duration = Duration::from_secs(15);
 
 const HELP: &str = "\
 misan-assistant [options]          talk with your assistant
@@ -25,7 +30,11 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
-misan-assistant stats              how fast the models were, and how much came from their cache
+misan-assistant stats              how fast the models were, how much came from their cache, the tokens of each role, and how often
+                                   each tool ran and failed
+misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
+                                   turns that on for so many days (default: 7), and off turns it off, both from the next
+                                   start. Keys are left out, but all else is in there. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
                                    service to search the web with: see programs/assistant/src/search.rs
@@ -66,6 +75,9 @@ It remembers these, so you give them once:
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
                     puts it. Off at first
 
+  --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
+                    this program, which the first start fetches once (about 30 MB)
+
 For this time:
   --home DIR        where the assistant keeps everything (default: .misan-assistant in your own folder)
   --project DIR     the folder to work in (default: one of its own)
@@ -84,6 +96,8 @@ enum What {
     Report,
     Stats,
     Costs,
+    /// To turn it on for so many days, or off. Nothing only shows it.
+    Requests(Option<Option<u16>>),
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     /// The one to forget, or nothing to see them all.
@@ -96,6 +110,7 @@ enum What {
 struct Args {
     what: What,
     home: Option<PathBuf>,
+    database: Option<PathBuf>,
     project: Option<PathBuf>,
     newest: bool,
     help: bool,
@@ -103,12 +118,23 @@ struct Args {
     commands: Vec<String>,
 }
 
-/// Reads the options. Those that are remembered go into `choices` at the end, which the home has to give first.
-fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>) -> Result<(Args, PathBuf, Choices), Failure> {
-    let mut args = Args::default();
-    let mut remembered: Vec<Box<dyn FnOnce(&mut Choices)>> = vec![];
-    // In their order. They are about the service that is chosen in the end.
-    let mut clearing: Vec<(PathBuf, Option<PathBuf>)> = vec![];
+type Change = Box<dyn Fn(&mut Choices)>;
+
+/// What the options change in the choices.
+#[derive(Default)]
+struct Changes {
+    remembered: Vec<Change>,
+    /// Folders to clear, or to take back with how that was written. In their order. They are about the service that is chosen in the
+    /// end.
+    clearing: Vec<(PathBuf, Option<PathBuf>)>,
+    trusts: bool,
+    names_key: bool,
+}
+
+/// Reads the options. Needs neither the choices nor the database, so that this works whatever is wrong with those.
+fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
+    let (mut args, mut changes) = (Args::default(), Changes::default());
+    let Changes { remembered, clearing, trusts, names_key } = &mut changes;
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -143,6 +169,18 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                 None => None,
             });
         }
+        Some("requests") => {
+            from.next();
+            args.what = What::Requests(match from.next_if(|w| !w.starts_with('-')).as_deref() {
+                None => None,
+                Some("off") => Some(None),
+                Some("on") => Some(Some(match from.next_if(|w| !w.starts_with('-')) {
+                    Some(days) => misan_tui::requests::days(&days)?,
+                    None => requests::DAYS,
+                })),
+                Some(_) => return Err("After requests comes on, with a number of days, or off.".into()),
+            });
+        }
         Some("costs") => {
             from.next();
             args.what = What::Costs;
@@ -166,10 +204,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             Part::ALL.iter().find(|(n, _)| *n == name).map(|(_, p)| *p).ok_or(format!("There is no part {name} to switch."))
         };
         match name.as_str() {
-            "--model" => { let v = value()?; remembered.push(Box::new(|c| c.model = Some(v))) }
-            "--url" => { let v = address(value()?)?; remembered.push(Box::new(|c| c.url = Some(v))) }
+            "--model" => { let v = value()?; remembered.push(Box::new(move |c| c.model = Some(v.clone()))) }
+            "--url" => { let v = address(value()?)?; remembered.push(Box::new(move |c| c.url = Some(v.clone()))) }
             "--claude" => remembered.push(Box::new(|c| c.url = None)),
-            "--key-env" => { let v = value()?; remembered.push(Box::new(|c| c.key_env = Some(v))) }
+            "--key-env" => { let v = value()?; *names_key = true; remembered.push(Box::new(move |c| c.key_env = Some(v.clone()))) }
             "--window" => {
                 let v = value()?.parse().map_err(|_| "--window needs a number of tokens.")?;
                 remembered.push(Box::new(move |c| c.window = Some(v)));
@@ -189,17 +227,17 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--folder" => {
                 let v = value()?;
                 let v = std::fs::canonicalize(&v).map_err(|e| format!("{v}: {e}"))?;
-                remembered.push(Box::new(|c| if !c.working.contains(&v) { c.working.push(v) }));
+                remembered.push(Box::new(move |c| if !c.working.contains(&v) { c.working.push(v.clone()) }));
             }
             "--unfolder" => {
                 let v = std::path::absolute(value()?)?;
                 let whole = std::fs::canonicalize(&v).unwrap_or_else(|_| v.clone());
                 remembered.push(Box::new(move |c| c.working.retain(|f| *f != whole && !is_same(f, &v))));
             }
-            "--key-file" => { let v = std::path::absolute(value()?)?; remembered.push(Box::new(|c| if !c.key_files.contains(&v) { c.key_files.push(v) })) }
+            "--key-file" => { let v = std::path::absolute(value()?)?; remembered.push(Box::new(move |c| if !c.key_files.contains(&v) { c.key_files.push(v.clone()) })) }
             "--no-key-files" => remembered.push(Box::new(|c| c.key_files.clear())),
             "--distrust-reviews" => remembered.push(Box::new(|c| c.passed = false)),
-            "--trust-reviews" => remembered.push(Box::new(|c| c.passed = true)),
+            "--trust-reviews" => { *trusts = true; remembered.push(Box::new(|c| c.passed = true)) }
             "--off" => { let p = part(value()?)?; remembered.push(Box::new(move |c| if !c.off.contains(&p) { c.off.push(p) })) }
             "--quiet" => {
                 let text = value()?;
@@ -215,9 +253,10 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
                     "on" => Some(misan_plugin_handover::find().ok_or("Claude Code was not found. Install it, or say where it is with --handover PATH.")?),
                     path => Some(std::path::absolute(path)?).filter(|p| p.is_file()).map(Some).ok_or(format!("There is no program at {path}."))?,
                 };
-                remembered.push(Box::new(|c| c.handover = claude));
+                remembered.push(Box::new(move |c| c.handover = claude.clone()));
             }
             "--home" => args.home = Some(value()?.into()),
+            "--database" => args.database = Some(std::path::absolute(value()?)?),
             "--project" => {
                 let folder = PathBuf::from(value()?);
                 if folder.exists() && !folder.is_dir() {
@@ -228,7 +267,7 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -238,15 +277,34 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
         Some(h) => std::path::absolute(h)?,
         None => std::env::home_dir().ok_or("Say with --home where the assistant should keep everything.")?.join(".misan-assistant"),
     };
-    let mut chosen = if args.help { Choices::default() } else { choices(&home)? };
-    let before = chosen.clone();
-    remembered.into_iter().for_each(|set| set(&mut chosen));
+    Ok((args, home, changes))
+}
+
+/// The choices with these changes, but for what is cleared.
+fn changed(before: &Choices, changes: &Changes) -> Choices {
+    let mut chosen = before.clone();
+    changes.remembered.iter().for_each(|set| set(&mut chosen));
+    // A model that was trusted is not the one that comes after it.
+    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
+        chosen.passed = false;
+    }
+    // The key of one service is not for another.
+    if chosen.url != before.url && !changes.names_key {
+        chosen.key_env = None;
+    }
+    chosen
+}
+
+/// The choices with all changes. `lists` gives what was cleared up to now for the service of the choices that it gets.
+fn choose(before: &Choices, changes: &Changes, lists: impl FnOnce(&Choices) -> std::io::Result<Vec<PathBuf>>) -> Result<Choices, Failure> {
+    let mut chosen = changed(before, changes);
     // What one service may see is not for another.
     if chosen.service() != before.service() {
-        chosen.cleared = chosen.cleared_before(&home)?;
+        chosen.cleared = lists(&chosen)?;
     }
+    let clearing = &changes.clearing;
     let had = chosen.cleared.clone();
-    for (whole, given) in &clearing {
+    for (whole, given) in clearing {
         match given {
             Some(given) => chosen.cleared.retain(|f| f != whole && !is_same(f, given)),
             None if chosen.cleared.contains(whole) => {}
@@ -267,15 +325,23 @@ fn read(all: &[String], choices: impl FnOnce(&Path) -> std::io::Result<Choices>)
             return Err(format!("{} is not cleared.", given.display()).into());
         }
     }
-    // A model that was trusted is not the one that comes after it.
-    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !all.iter().any(|a| a == "--trust-reviews") {
-        chosen.passed = false;
-    }
-    // The key of one service is not for another.
-    if chosen.url != before.url && !all.iter().any(|a| a == "--key-env") {
-        chosen.key_env = None;
-    }
-    Ok((args, home, chosen))
+    Ok(chosen)
+}
+
+/// Whether two of them are the same but for what is cleared, of which the file alone doesn't know all.
+fn is_same_but_cleared(a: &Choices, b: &Choices) -> bool {
+    *a == Choices { cleared: a.cleared.clone(), shared: a.shared, sizes: a.sizes.clone(), ..b.clone() }
+}
+
+/// Starts the database, and tells the user in the terminal what that does.
+fn database(home: &Path, args: &Args) -> Result<Base, Failure> {
+    let projects: Vec<_> = args.project.iter().map(PathBuf::as_path).collect();
+    let tell = |t: &str| eprintln!("{}", misan_tui::clean(t));
+    Base::start(home, args.database.as_deref(), &projects, &tell).map_err(|e| {
+        // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
+        let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
+        format!("{e}{more}").into()
+    })
 }
 
 /// The address of a service, if it can be one.
@@ -347,6 +413,13 @@ fn agrees(question: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// How fast the models were and what came from their cache. What goes over conversations later has a record of its own.
+fn stats(home: &Path) -> std::io::Result<String> {
+    let read = |folder: PathBuf| if folder.is_dir() { Summary::read(&folder) } else { Ok(Summary::default()) };
+    let (all, later) = (read(home.join("record"))?, read(home.join("record").join("review"))?);
+    Ok(if later.work.is_empty() && later.model_errors == 0 { all.to_string() } else { format!("{all}\n\nReviews and tidying up:\n{later}") })
+}
+
 /// Has the user clear what a conversation with a model elsewhere needs. They can also do without what was learned.
 fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Failure> {
     let (own, learned) = assistant.missing(resume)?;
@@ -398,53 +471,143 @@ async fn talk(assistant: Assistant, choices: Choices, key: Option<String>, newes
     Ok(())
 }
 
+/// Whether this needs the database, to end with these choices.
+fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, changes: &Changes) -> Result<bool, Failure> {
+    let (was, is) = (before.service(), chosen.service());
+    // What is cleared changes for all programs, or is that of another service now. Without a database, the file has it all, but only
+    // for one service.
+    let lists = || match has_lists(home, args)? {
+        true => Ok::<_, Failure>(is.is_some() && (was != is || !changes.clearing.is_empty())),
+        false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
+    };
+    Ok(match args.what {
+        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) => true,
+        // Only a service has to be cleared for what it gets.
+        What::Try(_) => (is.is_some() && !chosen.off.contains(&Part::Clearance)) || lists()?,
+        What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
+        What::Costs => cloud::has_old_count(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
+        What::Clear(None) => has_lists(home, args)? || lists()?,
+        What::Hourly(_) | What::Stats | What::Rules(_) | What::Requests(_) | What::Finish(_) => lists()?,
+    })
+}
+
+/// Whether anything can be cleared that the file with the choices doesn't know.
+fn has_lists(home: &Path, args: &Args) -> Result<bool, Failure> {
+    Ok(home.join("clearance/book.json").exists() || Base::is_there(home, args.database.as_deref())?)
+}
+
 fn start() -> Result<(), Failure> {
     let all: Vec<_> = std::env::args().skip(1).collect();
-    let (args, home, choices) = read(&all, Choices::read)?;
+    let (args, home, changes) = read(&all)?;
     if args.help {
         println!("{HELP}");
         return Ok(());
     }
+    let alone = Choices::alone(&home)?;
     let before = Choices::read(&home)?;
+    let mut choices = changed(&before, &changes);
+    let needs = needs_database(&home, &args, &before, &choices, &changes)?;
+    if !needs && args.database.is_some() {
+        return Err("This needs no database, so --database would do nothing. Give it when you talk with the assistant.".into());
+    }
+    if args.what == What::Due && !Base::is_there(&home, args.database.as_deref())? {
+        // Nobody would see what the set-up tells, nor why it takes a while.
+        let at = args.home.as_ref().map(|h| format!(" --home \"{}\"", h.display())).unwrap_or_default();
+        return Err(format!("The assistant has no database yet. Start it once by hand, which sets that up: misan-assistant{at}").into());
+    }
     // Else each later start would fail for it, too.
     if let Some(name) = choices.key_env.as_ref().filter(|n| before.key_env.as_ref() != Some(n) && std::env::var_os(n).is_none()) {
         return Err(format!("The variable {name} is not set, so nothing was remembered.").into());
     }
-    choices.save(&home)?;
+    if !needs {
+        choices = choose(&before, &changes, |_| Ok(vec![]))?;
+        // The file has the list as long as no database has one, also if that was there and is gone.
+        choices.shared &= has_lists(&home, &args)?;
+        if choices != before {
+            choices.save(&home)?;
+        }
+        drop(alone);
+        tell_new(&before, &choices);
+        return without_database(&args, &home, &choices);
+    }
+    // The database can take a while to start.
+    drop(alone);
+    // Before there are other threads or the server, which must not get the keys either.
+    let is_changed = !is_same_but_cleared(&before, &choices) || !changes.clearing.is_empty();
+    let forgets = |e: Failure| if is_changed { format!("{e}\nNothing was remembered, so give the options again.").into() } else { e };
+    let keys = match args.what {
+        What::Talk | What::Due | What::Retry | What::Try(_) => Some(Keys::take(&home, &choices).map_err(forgets)?),
+        _ => None,
+    };
+    let base = database(&home, &args).map_err(forgets)?;
+    if !is_changed && matches!(args.what, What::Report | What::Costs) {
+        // They only look, so a list that can't be read is not in their way.
+        return with_database(&args, &base, &choices);
+    }
+    let chosen = remember(&base, &changes)?;
+    if !is_same_but_cleared(&choices, &chosen) {
+        return Err("Another program changed the choices while this one started. Start again.".into());
+    }
+    choices = chosen;
+    tell_new(&before, &choices);
     let is_new = (&before.model, &before.url, &before.key_env) != (&choices.model, &choices.url, &choices.key_env);
+    match keys {
+        Some(keys) => with_model(args, &base, choices, keys, is_new),
+        None => with_database(&args, &base, &choices),
+    }
+}
+
+/// Makes the changes and saves them, with what is cleared for all programs.
+fn remember(base: &Base, changes: &Changes) -> Result<Choices, Failure> {
+    let _alone = Choices::alone(base.home())?;
+    let mut now = Choices::read(base.home())?;
+    now.join(base)?;
+    // Also what only the file had up to now, since that can be the list of another service next.
+    now.share(base)?;
+    let mut chosen = choose(&now, changes, |c| c.cleared_before(base))?;
+    chosen.share(base)?;
+    chosen.save(base.home())?;
+    Ok(chosen)
+}
+
+fn tell_new(before: &Choices, choices: &Choices) {
     if before.is_local() && !choices.is_local() {
         println!("The new model is not on this computer. Its service sees a folder, and what was learned there, only once you clear it.");
     }
-    match args.what {
-        What::Hourly(on) => {
-            let task = misan_assistant::hourly(&std::env::current_exe()?, &home)?;
-            if on { task.turn_on()? } else { task.turn_off()? }
-            println!("{}", if on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
-            return Ok(());
-        }
-        What::Report => {
-            let store = misan_harness::store::Store::open(&home.join("sessions"))?;
-            let report = Report::read(&Log::open(&home.join("outcomes"))?, Some(&store), Some(&home.join("record")))?;
-            println!("{}", misan_tui::clean(&report.to_string()));
-            return Ok(());
-        }
-        What::Stats => {
-            let folder = home.join("record");
-            let figures = if folder.is_dir() { Summary::read(&folder)? } else { Summary::default() };
-            println!("{}", misan_tui::clean(&figures.to_string()));
-            return Ok(());
-        }
-        What::Finish(proof) => {
-            println!("{}", misan_tui::clean(&misan_assistant::trial::finish(&home, &proof)?));
-            return Ok(());
-        }
-        _ => {}
+}
+
+fn report(home: &Path, base: Option<&Base>) -> Result<(), Failure> {
+    let report = Report::read(&Log::open(&home.join("outcomes"))?, base.map(Base::store), Some(&home.join("record")))?;
+    println!("{}", misan_tui::clean(&report.to_string()));
+    Ok(())
+}
+
+fn show_cleared(all: BTreeMap<String, BTreeSet<PathBuf>>) {
+    for (service, folders) in all.into_iter().filter(|(_, all)| !all.is_empty()) {
+        println!("{service} may see:");
+        folders.iter().for_each(|f| println!("  {}", misan_harness::settings::display(f)));
     }
+}
+
+/// What is there in files alone.
+fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), Failure> {
     match &args.what {
-        What::Costs => {
-            println!("{}", misan_tui::clean(&cloud::costs(&home, offset())?));
-            return Ok(());
+        What::Hourly(on) => {
+            let task = misan_assistant::hourly(&std::env::current_exe()?, home)?;
+            if *on { task.turn_on()? } else { task.turn_off()? }
+            println!("{}", if *on { "Windows now starts it once an hour." } else { "Windows does not start it any more." });
         }
+        What::Report => report(home, None)?,
+        What::Costs => println!("{}", misan_tui::clean(&cloud::costs(home, None, offset())?)),
+        What::Clear(_) => show_cleared(choices.service().map(|s| (s, choices.cleared.iter().cloned().collect())).into_iter().collect()),
+        What::Stats => println!("{}", misan_tui::clean(&stats(home)?)),
+        What::Requests(to) => {
+            if let Some(days) = to {
+                requests::set(home, *days)?;
+            }
+            println!("{}", misan_tui::clean(&requests::status(home)?));
+        }
+        What::Finish(proof) => println!("{}", misan_tui::clean(&misan_assistant::trial::finish(home, proof)?)),
         What::Rules(forget) => {
             let habits = Habits::open(&home.join("habits"))?;
             if let Some(rule) = forget {
@@ -454,79 +617,125 @@ fn start() -> Result<(), Failure> {
             }
             let all = habits.rules()?;
             println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")) });
-            return Ok(());
+        }
+        What::Try(proof) => try_proof(proof, args.commands.clone(), choices, Keys::take(home, choices)?, home, None)?,
+        What::Talk | What::Due | What::Retry => return Err("This needs the database.".into()),
+    }
+    Ok(())
+}
+
+/// What shows or changes something in the database, and needs no model.
+fn with_database(args: &Args, base: &Base, choices: &Choices) -> Result<(), Failure> {
+    match &args.what {
+        What::Report => report(base.home(), Some(base)),
+        What::Costs => {
+            println!("{}", misan_tui::clean(&cloud::costs(base.home(), Some(base), offset())?));
+            Ok(())
         }
         What::Clear(which) => {
-            let clearance = Clearance::open(&home.join("clearance"), std::slice::from_ref(&home))?;
+            let clearance = Choices::lists(base)?;
             match which {
                 Some((service, folder, true)) => clearance.allow(service, folder)?,
                 Some((service, folder, false)) => {
+                    let _alone = Choices::alone(base.home())?;
                     if !clearance.take_back(service, folder)? {
                         return Err(format!("{} is not cleared for {service} by itself.", folder.display()).into());
                     }
                     // Else the next start would clear it again.
-                    if choices.service().as_ref() == Some(service) {
-                        let mut left = choices.clone();
-                        left.cleared = left.cleared_before(&home)?;
-                        left.save(&home)?;
+                    let mut left = Choices::read(base.home())?;
+                    if left.service().as_ref() == Some(service) {
+                        left.cleared = left.cleared_before(base)?;
+                        left.save(base.home())?;
                     }
                 }
                 _ => {}
             }
-            for (service, folders) in clearance.cleared()?.into_iter().filter(|(_, all)| !all.is_empty()) {
-                println!("{service} may see:");
-                folders.iter().for_each(|f| println!("  {}", misan_harness::settings::display(f)));
-            }
-            return Ok(());
+            show_cleared(clearance.cleared()?);
+            Ok(())
         }
-        _ => {}
+        // The database was only needed for what the options changed.
+        _ => without_database(args, base.home(), choices),
     }
-    // Without the name, since somebody may have put the key itself there.
-    let variable = |file| move |name: &str| std::env::var(name).map_err(|_| format!("The variable that key_env in {file} names is not set."));
-    let cloud = Cloud::read(&home, variable("cloud.json"))?;
-    let reviewers = Reviewers::read(&home, variable("reviewers.json"))?;
-    // Without the key it only can't search, which is no reason not to start.
-    let (search, key_of_search) = search::read(&home, |name| std::env::var(name).ok())?.unzip();
+}
+
+/// The keys of all models, which are in the environment no more, and what is set up with them.
+struct Keys {
+    key: Option<String>,
+    model: Arc<dyn Model>,
+    cloud: Option<Cloud>,
+    reviewers: Option<Reviewers>,
+    search: Option<misan_plugin_search::Service>,
+}
+
+impl Keys {
+    fn take(home: &Path, choices: &Choices) -> Result<Keys, Failure> {
+        // Without the name, since somebody may have put the key itself there.
+        let variable = |file| move |name: &str| std::env::var(name).map_err(|_| format!("The variable that key_env in {file} names is not set."));
+        let cloud = Cloud::read(home, variable("cloud.json"))?;
+        let reviewers = Reviewers::read(home, variable("reviewers.json"))?;
+        // Without the key it only can't search, which is no reason not to start.
+        let (search, key_of_search) = search::read(home, |name| std::env::var(name).ok())?.unzip();
+        // Before there are other threads. The commands of the agent must not get the keys.
+        let key = match &choices.key_env {
+            Some(name) => {
+                let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
+                std::env::remove_var(name);
+                Some(key)
+            }
+            None => None,
+        };
+        // Before those of the others are gone, since it can be the same one.
+        let model = choices.model(None, key.as_deref())?;
+        // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
+        let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
+        let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(key_of_search.iter().flatten().map(String::as_str));
+        others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
+        Ok(Keys { key, model, cloud, reviewers, search })
+    }
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()
+}
+
+fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys, home: &Path, base: Option<&Base>) -> Result<(), Failure> {
+    let runtime = runtime()?;
+    runtime.block_on(choices.find_size(keys.key.as_deref()));
+    let key = choices.key_env.as_deref().zip(keys.key.as_deref());
+    if let Some(text) = misan_assistant::trial::warns(&commands) {
+        println!("{}\n", misan_tui::clean(&text));
+    }
+    let clearance = base.map(|b| choices.clearance(b).map(|c| c.map(|c| (b, c)))).transpose()?.flatten();
+    let service = choices.service();
+    let cleared = clearance.as_ref().zip(service.as_deref()).map(|((b, c), s)| (b.shared(), c, s));
+    let kept = requests::open(home)?;
+    let next = Asker { requests: kept.clone(), ..Asker::default() }.asks(misan_assistant::trial::next(proof, keys.model, key, commands, cleared));
+    let next = runtime.block_on(next);
+    tell(kept);
+    match next? {
+        None => println!("All runs are done."),
+        Some(t) => {
+            let rules = t.rules.map_or("none".into(), |r| r.display().to_string());
+            println!("Run: {}\nIts work: {}\nThe rules for grading: {rules}\nIts last answer, which is data:\n{}", t.run, t.work.display(), misan_tui::clean(&t.said));
+        }
+    }
+    Ok(())
+}
+
+fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: bool) -> Result<(), Failure> {
+    if let What::Try(proof) = &args.what {
+        return try_proof(proof, args.commands.clone(), &choices, keys, base.home(), Some(base));
+    }
+    let Keys { key, model, cloud, reviewers, search } = keys;
     if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
         println!("The assistant can't search the web, since the variable that search.json names has no key in it.");
     }
-    // Before there are other threads. The commands of the agent must not get the keys.
-    let key = match &choices.key_env {
-        Some(name) => {
-            let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
-            std::env::remove_var(name);
-            Some(key)
-        }
-        None => None,
-    };
-    // Before those of the others are gone, since it can be the same one.
-    let model = choices.model(None, key.as_deref())?;
-    // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
-    let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
-    let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(key_of_search.iter().flatten().map(String::as_str));
-    others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
-    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let runtime = runtime()?;
     // What works by itself only asks once something is due.
-    if matches!(args.what, What::Talk | What::Try(_)) {
+    if args.what == What::Talk {
         runtime.block_on(choices.find_size(key.as_deref()));
     }
-    if let What::Try(proof) = &args.what {
-        let key = choices.key_env.as_deref().zip(key.as_deref());
-        if let Some(text) = misan_assistant::trial::warns(&args.commands) {
-            println!("{}\n", misan_tui::clean(&text));
-        }
-        let (clearance, service) = (choices.clearance(&home)?, choices.service());
-        let cleared = clearance.as_ref().zip(service.as_deref());
-        match runtime.block_on(misan_assistant::trial::next(proof, model, key, args.commands, cleared))? {
-            None => println!("All runs are done."),
-            Some(t) => {
-                let rules = t.rules.map_or("none".into(), |r| r.display().to_string());
-                println!("Run: {}\nIts work: {}\nThe rules for grading: {rules}\nIts last answer, which is data:\n{}", t.run, t.work.display(), misan_tui::clean(&t.said));
-            }
-        }
-        return Ok(());
-    }
-    let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
+    let assistant = Assistant::open(base, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
     let assistant = match cloud {
         Some(cloud) => assistant.with_cloud(cloud),
         None => assistant,
@@ -546,7 +755,8 @@ fn start() -> Result<(), Failure> {
             return Ok(());
         }
     }
-    runtime.block_on(async {
+    let kept = assistant.requests().cloned();
+    let done = runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
         }
@@ -562,7 +772,18 @@ fn start() -> Result<(), Failure> {
             println!("Failed: {} {}: {}", item.job, item.key, misan_tui::clean(why));
         }
         if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
-    })
+    });
+    // What still waits for a database that doesn't answer is not waited for much longer than for the last step of a conversation.
+    runtime.shutdown_timeout(ENDS);
+    tell(kept);
+    done
+}
+
+/// Says what went wrong with keeping requests to models, once all is written.
+fn tell(kept: Option<Requests>) {
+    if let Some(what) = kept.and_then(|k| k.trouble()) {
+        eprintln!("{}", misan_tui::clean(&what));
+    }
 }
 
 /// Minutes east of UTC.
@@ -585,7 +806,9 @@ mod tests {
     use super::*;
 
     fn given(all: &[&str], before: Choices) -> Result<(Args, PathBuf, Choices), Failure> {
-        read(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>(), |_| Ok(before))
+        let (args, home, changes) = read(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
+        let chosen = choose(&before, &changes, |_| Ok(vec![]))?;
+        Ok((args, home, chosen))
     }
 
     #[test]
@@ -602,8 +825,9 @@ mod tests {
     async fn the_window_shows_what_was_learned_and_takes_it_back() {
         use misan_plugin_growth::learned::{By, Learned, Why, SELF};
         let home = tempfile::tempdir().unwrap();
+        let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
-        let window = |c: &Choices| Window(Assistant::open(home.path(), c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None);
+        let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None);
         let w = window(&c);
         assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["learned", "undo-learned"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
@@ -686,15 +910,34 @@ mod tests {
     }
 
     #[test]
+    fn the_figures_hold_what_went_over_conversations_later_too() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(stats(home.path()).unwrap(), "There are no replies in the record.");
+        let line = |folder: &str, model: &str| {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = format!(r#"{{"at":1,"kind":"reply","model":"{model}","text":"","calls":0,"stop":"Done","refused":false,"input":10,"cached":5,"output":1,"first_ms":null,"took_ms":1,"about":"talk","attempt":1}}"#);
+            std::fs::write(folder.join("a.jsonl"), line + "\n").unwrap();
+        };
+        line("record", "one");
+        assert!(!stats(home.path()).unwrap().contains("Reviews"));
+        line("record/review", "two");
+        let all = stats(home.path()).unwrap();
+        let (talk, later) = all.split_once("\n\nReviews and tidying up:\n").unwrap();
+        assert!(talk.starts_with("one\n  talk: 1 reply") && later.starts_with("two\n  talk: 1 reply"), "{all}");
+    }
+
+    #[test]
     fn what_one_service_may_see_stays_with_it_whatever_else_is_said() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("notes");
         std::fs::create_dir(&folder).unwrap();
         let (home, name) = (dir.path().join("home"), folder.to_str().unwrap());
+        let base = Base::at(&home, misan_database::testing::place(&home.join("sessions"))).unwrap();
         let start = |more: &[&str]| {
             let all: Vec<_> = more.iter().chain(&["--home", home.to_str().unwrap()]).map(|a| a.to_string()).collect();
-            let c = read(&all, Choices::read).map(|(_, _, c)| c).map_err(|e| e.to_string())?;
-            c.save(&home).unwrap();
+            let (_, _, changes) = read(&all).map_err(|e| e.to_string())?;
+            let c = remember(&base, &changes).map_err(|e| e.to_string())?;
             Ok::<_, String>(c.cleared.len())
         };
         let other = "https://other.example/v1";

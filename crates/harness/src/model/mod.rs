@@ -5,6 +5,8 @@ pub mod claude;
 pub mod http;
 pub mod ollama;
 
+use crate::record::Counts;
+use crate::requests::Requests;
 use crate::tools::{Image, Spec};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -59,10 +61,35 @@ pub enum Stop {
 /// `input` counts all input tokens, and `cached` the part of them that was read from a cache. `None` if the service did not
 /// say, which is not the same as nothing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(from = "SavedUsage", into = "SavedUsage")]
 pub struct Usage {
     pub input: u64,
     pub cached: Option<u64>,
     pub output: u64,
+}
+
+/// How it stands in a file. Builds from before `cached` could be not known take nothing but a number there, and two builds can use
+/// the same folder. So a 0 with a mark beside it, which they pass over, stands for what the service did not say.
+#[derive(Deserialize, Serialize)]
+struct SavedUsage {
+    input: u64,
+    #[serde(default)]
+    cached: Option<u64>,
+    output: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    cache_not_told: bool,
+}
+
+impl From<SavedUsage> for Usage {
+    fn from(s: SavedUsage) -> Usage {
+        Usage { input: s.input, cached: s.cached.filter(|_| !s.cache_not_told), output: s.output }
+    }
+}
+
+impl From<Usage> for SavedUsage {
+    fn from(u: Usage) -> SavedUsage {
+        SavedUsage { input: u.input, cached: Some(u.cached.unwrap_or(0)), output: u.output, cache_not_told: u.cached.is_none() }
+    }
 }
 
 /// What the server itself measured while it made a reply. Nothing here comes from the clock of the harness, whose times also
@@ -206,14 +233,29 @@ pub struct Asker {
     pub session: Option<Arc<str>>,
     /// Someone waits for the reply, so it goes before work that can wait.
     pub urgent: bool,
+    /// Where the request is kept as it goes out, if the user wants that.
+    pub requests: Option<Requests>,
+    /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
+    pub counts: Option<Counts>,
 }
 
 impl Asker {
-    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent. What it starts as
-    /// tasks of their own does not count.
+    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent, and its
+    /// requests are kept where those of that work are. What it starts as tasks of their own does not count.
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
-        self.urgent |= Asker::now().is_some_and(|a| a.urgent);
+        if let Some(outer) = Asker::now() {
+            self.urgent |= outer.urgent;
+            self.requests = self.requests.or(outer.requests);
+            self.counts = self.counts.or(outer.counts);
+        }
         ASKER.scope(self, work).await
+    }
+
+    /// For work that starts beside this and may go on after it, and that nobody waits for, such as a second reviewer. Its requests
+    /// are kept where those of this work are, and count under this name.
+    pub fn beside(role: &str) -> Asker {
+        let now = Asker::now().unwrap_or_default();
+        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), ..Asker::default() }
     }
 
     pub fn now() -> Option<Asker> {
@@ -309,6 +351,26 @@ fn same<'a>(r: &'a Reply, format: &str, model: &str) -> Option<&'a Value> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Two builds can use one folder, and the older one stops at anything but a number.
+    #[test]
+    fn a_cache_that_is_not_known_is_saved_so_that_older_builds_can_read_it() {
+        #[derive(Deserialize)]
+        struct Older {
+            cached: u64,
+        }
+        for cached in [None, Some(0), Some(7)] {
+            let usage = Usage { input: 9, cached, output: 1 };
+            let text = serde_json::to_string(&usage).unwrap();
+            assert_eq!(serde_json::from_str::<Older>(&text).unwrap().cached, cached.unwrap_or(0));
+            assert_eq!(serde_json::from_str::<Usage>(&text).unwrap(), usage);
+        }
+        // As builds in between wrote it.
+        let read = |text: &str| serde_json::from_str::<Usage>(text).unwrap().cached;
+        assert_eq!((read(r#"{"input":9,"cached":null,"output":1}"#), read(r#"{"input":9,"cached":3,"output":1}"#)), (None, Some(3)));
+    }
+
     #[test]
     fn what_servers_say_of_pictures_is_known() {
         // llama-server, Ollama, LM Studio and vLLM.

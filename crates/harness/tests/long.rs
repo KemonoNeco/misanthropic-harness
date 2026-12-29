@@ -1,6 +1,8 @@
 //! Replies that break off, and conversations that outgrow the model.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Compacting, Ended, Event, Listener, Options, Summaries};
@@ -10,7 +12,7 @@ use misan_harness::plugin::{Hooks, Plugin, Registry, Who};
 use misan_harness::retry::Retries;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use serde_json::{json, Value};
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -304,7 +306,7 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     let by = helper.clone();
     let mut s = set(main.clone(), |c| {
         c.summaries = Some(Summaries { model: by, fall_back: false });
-        c.store = Some(Store::open(store.path()).unwrap());
+        c.store = Some(stores::open(store.path()));
     })
     .await;
     let path = s.dir.path().join("a.txt");
@@ -319,7 +321,7 @@ async fn a_rejection_that_a_shorter_conversation_does_not_cure_changes_nothing_a
     // Nor was it saved that way.
     let Set { agent, dir, .. } = s;
     drop(agent);
-    let saved = Store::open(store.path()).unwrap();
+    let saved = stores::open(store.path());
     let mut c = Config::new(main.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
     c.skills.clear();
     c.resume = Some(saved.list(&Which::default()).unwrap()[0].id.clone());
@@ -345,7 +347,7 @@ async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
     });
     let mut s = set(model.clone(), |c| {
         c.options = Options { compact_at: Some(4_000), events: c.options.events.take(), ..no_retries() };
-        c.store = Some(Store::open(store.path()).unwrap());
+        c.store = Some(stores::open(store.path()));
     })
     .await;
     let holds_it = |sent: &str| {
@@ -364,7 +366,7 @@ async fn an_earlier_summary_outlives_summaries_that_fail_and_a_restart() {
 
     let Set { agent, dir, .. } = s;
     drop(agent);
-    let saved = Store::open(store.path()).unwrap();
+    let saved = stores::open(store.path());
     let mut c = Config::new(model.clone(), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
     c.skills.clear();
     c.options = Options { compact_at: Some(4_000), ..no_retries() };

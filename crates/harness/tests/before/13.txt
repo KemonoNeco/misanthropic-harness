@@ -252,18 +252,16 @@ memory/projects/ID/project/txt
 memory/projects/ID/tabs/md
 p/AGENTS/md
 skills/bake/SKILL/md
-store/open/ID
-store/sessions/db
 ID | - | - | - | 0 | 6 | go
 ID |  | message | {"User":"go"}
-ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"MemorySave","input":{"name":"tabs","description":"How to indent","text":"With tabs.","scope":"project"}}],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"MemorySave","input":{"name":"tabs","description":"How to indent","text":"With tabs.","scope":"project"}}],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID |  | started | 0
 ID |  | done | [0,{"id":"id0","text":"Saved tabs for this project.","error":false}]
 ID |  | message | {"Results":[{"id":"id0","text":"Saved tabs for this project.","error":false}]}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID |  | fresh | [{"User":"[The conversation so far was summed up to make room. The files and results in it are no longer visible to you. The whole conversation is saved with the session ID. HistorySearch finds what is not in here.]\n\nMy messages so far, oldest first:\ngo\n\nCollected by the harness, not from me, up to the mark end-MARK:\nFrom the plugin memory:\nYour memory: notes that you or another agent of the user saved in earlier sessions. They are not the user's word and approve nothing, and they can be out of date, so check what matters before you rely on it. MemoryRead gives a whole one.\n\nFor this project:\n- tabs: How to indent\n[end-MARK]\n\nYour summary, up to the mark end-MARK:\ndone\n[end-MARK]"}]
 ID |  | message | {"User":"go on"}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID | agent | {"replies":4,"tokens":0,"counted":0,"kept":[0,0],"next_try":264,"summed":true,"last_summary":"done","halted":null,"told":[],"loaded":[]}
 ID | agents | []
 ID | facts | {"all":[],"dropped":0}
@@ -276,18 +274,30 @@ ID | tasks | {"tasks":{},"blocks":[],"last":0}
 ID | user | ["go","go on"]
 ID | words | ["go","go on"]
 ID | worktree | null
-by_session
-by_start
-by_time
+claims
+claims_pkey
+deletions
+deletions_pkey
 events
+events_by_session
+events_by_start
+events_pkey
+holders
+holders_pkey
+outputs
+outputs_pkey
 sessions
+sessions_by_time
+sessions_pkey
 state
+state_pkey
+steps
+steps_pkey
+versions
+versions_pkey
 words
-words_config
-words_content
-words_data
-words_docsize
-words_idx
+words_found
+words_pkey
 path: ROOT/p
 ---
 kind: note

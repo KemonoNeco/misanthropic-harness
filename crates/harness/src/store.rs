@@ -1,8 +1,8 @@
 //! Saves sessions as they happen, so that they can go on after the program ended, in whatever way.
 //!
-//! All sessions of a store are in one database: SQLite, or PostgreSQL, which takes its place. Each step is written before the
-//! next begins, and one that breaks off in the middle leaves nothing behind. Saved sessions hold what was said and read, so
-//! only the user's account can read the files, and they never lie in the project folder.
+//! All sessions of a store are in one PostgreSQL database. Each step is written before the next begins, and one that breaks off in
+//! the middle leaves nothing behind. Saved sessions hold what was said and read, so only the user's account can read the files, and
+//! they never lie in the project folder.
 
 pub(crate) mod db;
 mod whole;
@@ -18,62 +18,37 @@ use crate::origin::{of_notice, of_result};
 use crate::record::hide_in;
 use crate::secrets::{self, has_secret};
 use crate::talk::Talk;
-use crate::tools::output::{private_file, private_folder};
+use crate::tools::output::private_folder;
 use crate::tools::cut;
 use db::{values, Db, Row, Step, Wrong};
-use misan_database::{lock_until, Database, Held, Place, Work};
-use rusqlite::{Connection, ErrorCode, TransactionBehavior};
+use misan_database::{Database, Held, Place, Work};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions, TryLockError};
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 pub use whole::{Arrived, Part, Room, Whole};
 pub(crate) use words::Term;
 
-/// The version of the tables. A store of a later one is not opened.
-const VERSION: i64 = 1;
 /// What the list shows of a session's first message.
 const FIRST: usize = 200;
-/// How long to wait while another process writes.
+/// How long a step waits while another program has what it needs.
 const BUSY: Duration = Duration::from_secs(5);
-/// How long async work may be held up to save something. What takes longer is saved beside it. Until that worked, only a moment is
-/// tried, so that an outage holds it up once.
-const SOON: Duration = Duration::from_millis(700);
-const MOMENT: Duration = Duration::from_millis(50);
-/// After this time without an answer, the user hears of it.
+/// How long async work is held up at most until something is saved. What takes longer goes on beside it.
+const SOON: Duration = Duration::from_millis(300);
+/// After this time without an answer, the user hears of it. The end of a program waits no longer than this either.
 const LATE: Duration = Duration::from_secs(10);
 /// How long to wait before looking again whether something can be saved, at first and at most.
 pub(crate) const PAUSE: Duration = Duration::from_millis(250);
 pub(crate) const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
-const TABLES: &str = "
-    CREATE TABLE sessions(
-        id TEXT PRIMARY KEY, parent TEXT, agent TEXT, project TEXT NOT NULL, name TEXT, created INTEGER NOT NULL,
-        updated INTEGER NOT NULL, archived INTEGER NOT NULL DEFAULT 0, messages INTEGER NOT NULL DEFAULT 0, first TEXT
-    ) WITHOUT ROWID;
-    CREATE INDEX by_time ON sessions(archived, updated);
-    CREATE TABLE events(
-        id INTEGER PRIMARY KEY, session TEXT NOT NULL, agent TEXT NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL,
-        data TEXT NOT NULL
-    );
-    CREATE INDEX by_session ON events(session, agent, id);
-    CREATE INDEX by_start ON events(session, agent, id) WHERE kind = 'fresh';
-    CREATE TABLE state(session TEXT, key TEXT, data TEXT NOT NULL, PRIMARY KEY(session, key)) WITHOUT ROWID;
-    CREATE VIRTUAL TABLE words USING fts5(text);
-    INSERT INTO words(words, rank) VALUES('secure-delete', 1);
-    PRAGMA user_version = 1;
-";
-
-/// The same for PostgreSQL. Each entry is a step that was once in use, so changes come as new ones. Nothing is kept there of
-/// the values of columns with text, since it would stay when they are deleted.
+/// The tables. Each entry is a step that was once in use, so changes come as new ones. PostgreSQL takes no samples of
+/// columns with text, since those would stay when the text is deleted.
 ///
 /// The large tables are split by session, so that a deletion only has to write the parts anew where that session was. The
 /// others can go on meanwhile.
@@ -163,7 +138,11 @@ pub struct Found {
 struct Inner {
     folder: PathBuf,
     db: Db,
+    open: Mutex<HashMap<String, There>>,
 }
+
+/// Whether the agent of a session that this program opened is there, and whether the session is still open.
+type There = (Weak<()>, Weak<()>);
 
 /// The saved sessions of a folder. Copies share it, and other processes can use the same folder at the same time.
 #[derive(Clone)]
@@ -172,8 +151,8 @@ pub struct Store(Arc<Inner>);
 fn failed(e: impl Into<Wrong>) -> io::Error {
     let e = e.into();
     let kind = match &e {
-        Wrong::Postgres(misan_database::Error::Away(_)) => io::ErrorKind::NotConnected,
-        Wrong::Postgres(misan_database::Error::Busy(_)) => io::ErrorKind::ResourceBusy,
+        Wrong::Database(misan_database::Error::Away(_)) => io::ErrorKind::NotConnected,
+        Wrong::Database(misan_database::Error::Busy(_)) => io::ErrorKind::ResourceBusy,
         e if e.is_of_data() => io::ErrorKind::InvalidData,
         _ => io::ErrorKind::Other,
     };
@@ -218,47 +197,13 @@ fn missing(id: &str) -> io::Error {
 }
 
 impl Store {
-    /// Opens the store in this folder, or makes one.
-    pub fn open(folder: &Path) -> io::Result<Store> {
-        private_folder(folder)?;
-        let folder = folder.canonicalize()?;
-        private_folder(&folder.join("open"))?;
-        let path = folder.join("sessions.db");
-        // SQLite would make it readable for others. The files that it puts beside it are like this one.
-        if let Err(e) = private_file(&path) {
-            if e.kind() != io::ErrorKind::AlreadyExists {
-                return Err(e);
-            }
-        }
-        let mut db = Connection::open(&path).map_err(failed)?;
-        db.busy_timeout(BUSY).map_err(failed)?;
-        // Written through to the disk at each step, and what is deleted is overwritten. The switch to WAL does not wait for
-        // others as `busy_timeout` says, so it is tried again.
-        let start = Instant::now();
-        let pragmas = "PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;";
-        while let Err(e) = db.execute_batch(pragmas) {
-            if e.sqlite_error_code() != Some(ErrorCode::DatabaseBusy) || start.elapsed() >= BUSY {
-                return Err(failed(e));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let t = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(failed)?;
-        match t.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
-            0 => t.execute_batch(TABLES).map_err(failed)?,
-            VERSION => {}
-            v => return Err(io::Error::other(format!("The saved sessions in {} are of a later version, {v}.", folder.display()))),
-        }
-        t.commit().map_err(failed)?;
-        Ok(Store(Arc::new(Inner { folder, db: Db::Lite(Mutex::new(db)) })))
-    }
-
     /// The store in this PostgreSQL database. Only long output is still kept in files, in this folder.
     pub fn in_database(folder: &Path, place: Place) -> io::Result<Store> {
         private_folder(folder)?;
         let folder = folder.canonicalize()?;
         let db = Database::open(place)?;
         db.migrate("sessions", STEPS)?;
-        let store = Store(Arc::new(Inner { folder, db: Db::Postgres(db) }));
+        let store = Store(Arc::new(Inner { folder, db: Db(db), open: Mutex::default() }));
         // Of sessions that others deleted, who could not reach this folder. What can't be deleted now stays noted.
         let sql = "SELECT session FROM outputs WHERE folder = $1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = session)";
         let gone = store.db().look(|t| t.rows(sql, values![&*store.folder_name()], |r| r.text(0))).map_err(failed)?;
@@ -274,10 +219,7 @@ impl Store {
 
     /// The folder of our own database server, if there is one. It can lie anywhere.
     pub(crate) fn server(&self) -> Option<&Path> {
-        match &self.0.db {
-            Db::Postgres(db) => db.place().folder(),
-            _ => None,
-        }
+        self.db().0.place().folder()
     }
 
     pub(crate) fn db(&self) -> &Db {
@@ -331,10 +273,7 @@ impl Store {
     /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original.
     pub fn branch(&self, id: &str) -> io::Result<String> {
         let old = self.get(id)?;
-        let new = match self.db() {
-            Db::Postgres(db) => db.look(|w| beside(w, id))?,
-            Db::Lite(_) => new_id(),
-        };
+        let new = self.db().0.look(|w| beside(w, id))?;
         let now = millis(SystemTime::now());
         let copy = |t: &mut Step| {
             let ids = values![&old.id, &new];
@@ -342,9 +281,7 @@ impl Store {
                 return Ok(());
             }
             // Whoever writes to it meanwhile waits, or is waited for.
-            if t.is_postgres() {
-                t.row("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", values![&old.id], |_| Ok(()))?;
-            }
+            t.row("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", values![&old.id], |_| Ok(()))?;
             let sql = "INSERT INTO sessions(id, parent, agent, project, name, created, updated, archived, messages, first)
                        SELECT $2, id, agent, project, name, CAST($3 AS BIGINT), CAST($3 AS BIGINT), FALSE, messages, first
                        FROM sessions WHERE id = $1";
@@ -356,14 +293,10 @@ impl Store {
                        SELECT $2, agent, at, kind, data FROM events WHERE session = $1 ORDER BY id";
             t.run(sql, ids)?;
             // Both have the same events in the same order, under other numbers.
-            let (new, old, same) = if t.is_postgres() {
-                ("session, event, text, part, found", "$2, new.id, w.text, w.part, w.found", "w.session = $1 AND w.event")
-            } else {
-                ("rowid, text", "new.id, w.text", "w.rowid")
-            };
             let of = |session| format!("SELECT id, row_number() OVER (ORDER BY id) AS n FROM events WHERE session = {session}");
             let sql = format!(
-                "INSERT INTO words({new}) SELECT {old} FROM ({}) old JOIN ({}) new ON new.n = old.n JOIN words w ON {same} = old.id",
+                "INSERT INTO words(session, event, text, part, found) SELECT $2, new.id, w.text, w.part, w.found
+                 FROM ({}) old JOIN ({}) new ON new.n = old.n JOIN words w ON w.session = $1 AND w.event = old.id",
                 of("$1"), of("$2")
             );
             t.run(&sql, ids).map(|_| ())
@@ -376,26 +309,20 @@ impl Store {
     /// does this, and a program should only do it when its user says so.
     pub fn delete(&self, id: &str) -> io::Result<()> {
         self.get(id)?;
+        self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            let which = if t.is_postgres() { "session = $1" } else { "rowid IN (SELECT id FROM events WHERE session = $1)" };
-            t.run(&format!("DELETE FROM words WHERE {which}"), values![id])?;
-            for (table, column) in [("events", "session"), ("state", "session"), ("sessions", "id"), ("steps", "session")] {
-                if table != "steps" || t.is_postgres() {
-                    t.run(&format!("DELETE FROM {table} WHERE {column} = $1"), values![id])?;
-                }
+            for table in ["words", "events", "state", "steps"] {
+                t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
+            t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
             deleted(t, id)
         };
         // Programs with folders of their own can share a database, and each keeps long output in its own.
-        let theirs = |t: &mut Step| {
-            let sql = "SELECT folder FROM outputs WHERE session = $1";
-            if t.is_postgres() { t.rows(sql, values![id], |r| r.text(0)) } else { Ok(vec![]) }
-        };
+        let theirs = |t: &mut Step| t.rows("SELECT folder FROM outputs WHERE session = $1", values![id], |r| r.text(0));
         let theirs = self.db().look(theirs).map_err(failed)?;
         self.db().work(delete).map_err(failed)?;
         self.clean_up();
-        gone(std::fs::remove_file(self.lock_file(id)))?;
         // One that can't be deleted keeps no other.
         let own = [self.0.folder.clone()].into_iter();
         let all = own.chain(theirs.iter().map(PathBuf::from).filter(|f| *f != self.0.folder && f.is_dir()));
@@ -411,26 +338,19 @@ impl Store {
     /// Notes that this program can keep long output of a session in its folder.
     fn note_folder(&self, t: &mut Step, id: &str) -> Result<(), Wrong> {
         let sql = "INSERT INTO outputs VALUES($1, $2) ON CONFLICT DO NOTHING";
-        if t.is_postgres() { t.run(sql, values![id, &*self.folder_name()]).map(drop) } else { Ok(()) }
+        t.run(sql, values![id, &*self.folder_name()]).map(drop)
     }
 
     /// Deletes the long output of a session in the folder of a store. What can't be deleted stays noted, for the next start there.
     fn delete_outputs(&self, folder: &Path, id: &str) -> io::Result<()> {
         gone(std::fs::remove_dir_all(outputs(folder, id)))?;
         let sql = "DELETE FROM outputs WHERE session = $1 AND folder = $2";
-        let done = |t: &mut Step| if t.is_postgres() { t.run(sql, values![id, &*folder.to_string_lossy()]).map(drop) } else { Ok(()) };
-        self.db().work(done).map_err(failed)
+        self.db().work(|t| t.run(sql, values![id, &*folder.to_string_lossy()])).map(drop).map_err(failed)
     }
 
-    /// Else text that was deleted would stay in the files: with SQLite in the journal, where the next one to close it does this
-    /// if another process reads just now, and with PostgreSQL in the tables.
+    /// Else text that was deleted would stay in the files of the tables.
     fn clean_up(&self) {
-        match self.db() {
-            Db::Postgres(db) => db.clean_up(CLEAN),
-            Db::Lite(_) => {
-                let _ = self.db().lite().map(|db| db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
-            }
-        }
+        self.db().0.clean_up(CLEAN);
     }
 
     /// What was kept under this key for all sessions, by name.
@@ -449,40 +369,45 @@ impl Store {
         self.db().work(add).map_err(failed)
     }
 
-    fn lock_file(&self, id: &str) -> PathBuf {
-        self.0.folder.join("open").join(id)
-    }
-
-    /// Only one process at a time can go on with a session. The system frees the lock when the process ends, or PostgreSQL does
-    /// when its line to the process ends.
-    fn lock(&self, id: &str) -> io::Result<Lock> {
+    /// Only one process at a time can go on with a session. The server frees it when its line to that process ends.
+    fn lock(&self, id: &str) -> io::Result<Held> {
         let taken = || io::Error::new(io::ErrorKind::WouldBlock, format!("The session {id} is open somewhere else."));
-        if let Db::Postgres(db) = self.db() {
-            return db.hold(&format!("session {id}"))?.map(Lock::Held).ok_or_else(taken);
-        }
-        let path = self.lock_file(id);
-        let _ = private_file(&path);
-        let file = OpenOptions::new().write(true).open(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Lock::File { _file: file }),
-            Err(TryLockError::Error(e)) => Err(e),
-            Err(TryLockError::WouldBlock) => Err(taken()),
-        }
+        self.db().0.hold(&format!("session {id}"))?.ok_or_else(taken)
     }
 
     pub(crate) fn begin(&self, project: &Path, agent: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
         let id = new_id();
-        let new = New { path: self.lock_file(&id), agent: agent.map(String::from), project: project_name(project) };
-        let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)) };
+        let new = New { agent: agent.map(String::from), project: project_name(project) };
+        let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)), there: Arc::default() };
         Ok(self.saver(id, open, hidden))
     }
 
     fn saver(&self, id: String, open: Open, hidden: Hidden) -> Saver {
-        let lock = Arc::new(open);
-        let open = Arc::downgrade(&lock);
+        let (lock, agent) = (Arc::new(open), Arc::default());
+        let (open, here) = (Arc::downgrade(&lock), Arc::downgrade(&agent));
+        let mut all = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, (_, there)| there.strong_count() > 0);
+        all.insert(id.clone(), (here.clone(), Arc::downgrade(&lock.there)));
+        drop(all);
         let (store, saved, tried) = (self.clone(), Arc::default(), Arc::default());
-        let (told, events, aside, is_slow) = (Arc::default(), None, Arc::default(), Arc::default());
-        Saver { store, session: id, agent: String::new(), hidden, saved, tried, aside, is_slow, open, told, events, _held: Some(lock) }
+        let (told, events, aside, _held) = (Arc::default(), None, Arc::default(), Some((lock, agent)));
+        Saver { store, session: id, agent: String::new(), hidden, saved, tried, aside, open, here, told, events, _held }
+    }
+
+    /// Waits as long as this program still saves a session whose agent is gone, and says so once if that takes long.
+    pub(crate) fn until_saved(&self, id: &str, is_late: &dyn Fn()) {
+        let is_left = || {
+            let all = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+            all.get(id).is_some_and(|(agent, there)| agent.strong_count() == 0 && there.strong_count() > 0)
+        };
+        let (start, mut told) = (Instant::now(), false);
+        while is_left() {
+            if !told && start.elapsed() >= LATE {
+                is_late();
+                told = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// What was said and done in a session, also before it was summed up. It may be open meanwhile. Why the user declined a call
@@ -514,12 +439,8 @@ impl Store {
         }
         // Locked first, else it could be deleted between the look and the lock.
         let lock = self.lock(id)?;
-        let session = self.get(id).inspect_err(|e| {
-            if e.kind() == io::ErrorKind::NotFound {
-                let _ = std::fs::remove_file(self.lock_file(id));
-            }
-        })?;
-        let saver = self.saver(id.into(), Open { lock, new: Mutex::new(None) }, hidden);
+        let session = self.get(id)?;
+        let saver = self.saver(id.into(), Open { lock, new: Mutex::new(None), there: Arc::default() }, hidden);
         let old = self.read(session)?;
         self.db().work(|t| self.note_folder(t, id)).map_err(failed)?;
         saver.known().last = old.states.clone();
@@ -581,11 +502,8 @@ fn beside(w: &mut Work, session: &str) -> Result<String, misan_database::Error> 
 
 /// Notes that text was deleted, for [`Store::clean_up`].
 fn deleted(t: &mut Step, session: &str) -> Result<(), Wrong> {
-    if let Step::Postgres(w) = t {
-        let all = texts(w, session)?;
-        w.deleted_from(&all)?;
-    }
-    Ok(())
+    let all = texts(t.0, session)?;
+    Ok(t.0.deleted_from(&all)?)
 }
 
 /// What was said among sub-agents. They saw text that the main agent only has in their reports.
@@ -815,20 +733,15 @@ impl Unsaved {
     fn silent() -> Unsaved {
         misan_database::Error::Away("it doesn't answer".into()).into()
     }
-
-    /// Whether it can work later.
-    fn passes(&self) -> bool {
-        matches!(self.trouble, Trouble::Away | Trouble::Busy)
-    }
 }
 
 impl From<Wrong> for Unsaved {
     fn from(e: Wrong) -> Self {
         use misan_database::Error;
         let (trouble, then) = match &e {
-            Wrong::Postgres(Error::Away(_)) => (Trouble::Away, " The work goes on once it is back."),
-            Wrong::Postgres(Error::Busy(_)) => (Trouble::Busy, " The work goes on once that is over."),
-            Wrong::Postgres(Error::Taken(_)) => (Trouble::Taken, " Here it can't go on. What isn't saved yet is lost at the end."),
+            Wrong::Database(Error::Away(_)) => (Trouble::Away, " The work goes on once it is back."),
+            Wrong::Database(Error::Busy(_)) => (Trouble::Busy, " The work goes on once that is over."),
+            Wrong::Database(Error::Taken(_)) => (Trouble::Taken, " Here it can't go on. What isn't saved yet is lost at the end."),
             _ => (Trouble::Refused, ""),
         };
         let dot = if then.is_empty() || e.to_string().ends_with('.') { "" } else { "." };
@@ -853,14 +766,14 @@ pub(crate) struct Saver {
     saved: Arc<Mutex<Known>>,
     tried: Arc<Mutex<Tries>>,
     aside: Arc<Aside>,
-    /// Whether the last that was saved soon took too long.
-    is_slow: Arc<AtomicBool>,
     open: Weak<Open>,
+    /// Whether the main agent is there.
+    here: Weak<()>,
     /// What the user was told last, by whichever agent or helper noticed it first.
     told: Arc<Mutex<Told>>,
     events: Option<Listener>,
     /// Keeps the session open. Only the main agent's does, since a sub-agent's task can outlive it for a moment.
-    _held: Option<Arc<Open>>,
+    _held: Option<(Arc<Open>, Arc<()>)>,
 }
 
 #[derive(Default)]
@@ -885,19 +798,25 @@ struct Tries {
     cleans: bool,
 }
 
-/// What an agent saves on another thread, since it took too long. One after the other, so that nothing older comes later.
+/// What an agent saves, on another thread. One after the other, so that nothing older comes later.
 #[derive(Default)]
 struct Aside {
     now: Mutex<AtWork>,
+    /// Both say that nothing is at work any more: to a thread, and to async work.
+    done: Condvar,
     bell: Notify,
 }
 
 #[derive(Default)]
 struct AtWork {
     is_busy: bool,
+    /// Somebody waited for it in vain, so nobody else tries that.
+    is_late: bool,
     /// What comes next. It holds all that is not saved yet, so a newer one takes its place.
     next: Option<Job>,
-    /// What came of the last, until the agent asks.
+    /// States for whoever is no agent.
+    states: Vec<Box<dyn Fn() -> States + Send>>,
+    /// What came of the last step, until the agent asks.
     done: Option<Result<Vec<Line>, Trouble>>,
     /// What this agent told of last.
     told: Option<Trouble>,
@@ -906,6 +825,10 @@ struct AtWork {
 impl Aside {
     fn lock(&self) -> MutexGuard<'_, AtWork> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, now: MutexGuard<'a, AtWork>, most: Duration) -> MutexGuard<'a, AtWork> {
+        self.done.wait_timeout(now, most).unwrap_or_else(PoisonError::into_inner).0
     }
 }
 
@@ -917,44 +840,34 @@ struct Job {
     states: Arc<Collect>,
 }
 
-/// If the thread ends in any other way, such as with the runtime before it began, nobody must wait for it.
+/// Says that the thread is done, also if it broke off.
 struct Ends(Arc<Aside>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
         let mut now = self.0.lock();
-        if now.is_busy {
-            (now.is_busy, now.next, now.done) = (false, None, Some(Err(Trouble::Away)));
+        // Else another can be at work already.
+        if std::thread::panicking() {
+            *now = AtWork { done: Some(Err(Trouble::Away)), told: now.told, ..AtWork::default() };
         }
         drop(now);
+        self.0.done.notify_all();
         self.0.bell.notify_waiters();
     }
 }
 
-enum Lock {
-    File { _file: File },
-    Held(Held),
-}
-
 /// A session in use.
 struct Open {
-    lock: Lock,
+    lock: Held,
     /// It has no message yet, so it is not in the store.
     new: Mutex<Option<New>>,
+    /// Comes after the lock, so that this is gone only once that is given back.
+    there: Arc<()>,
 }
 
 struct New {
-    path: PathBuf,
     agent: Option<String>,
     project: String,
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        if let Some(n) = self.new.get_mut().unwrap_or_else(PoisonError::into_inner) {
-            let _ = std::fs::remove_file(&n.path);
-        }
-    }
 }
 
 /// The text without the values of known keys, and without what has the form of one.
@@ -993,37 +906,24 @@ fn without_keys(json: &str, hidden: &Hidden) -> String {
     v.to_string()
 }
 
-/// How long something may take to be saved.
-enum Way {
-    /// As long as it needs.
-    Here,
-    /// The same, and whoever wants it doesn't hear of it at once.
-    Beside,
-    Until(Instant),
+/// Asks the store on a thread of its own, since a database can take minutes to say that it isn't there. That holds up neither other
+/// async work nor the end of the program.
+pub(crate) async fn aside<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    let (tell, hear) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("store".into()).spawn(move || drop(tell.send(ask())))?;
+    hear.await.map_err(|_| io::Error::other("The work with the saved sessions stopped unexpectedly."))
 }
 
-impl Way {
-    fn lock<'a, T>(&self, m: &'a Mutex<T>) -> Result<MutexGuard<'a, T>, Unsaved> {
-        match self {
-            Way::Until(end) => lock_until(m, *end).ok_or_else(Unsaved::silent),
-            _ => Ok(m.lock().unwrap_or_else(PoisonError::into_inner)),
+/// Waits for what is saved beside the runtime, so that the program doesn't end before. Not for long once the agent is gone.
+fn watch(aside: &Aside, here: &Weak<()>, events: Option<Listener>, id: &str) {
+    let (mut now, mut left) = (aside.lock(), None);
+    while now.is_busy {
+        if here.strong_count() == 0 && left.get_or_insert_with(Instant::now).elapsed() >= LATE {
+            let why = format!("What the session {id} did last is not saved yet, since the database doesn't answer. It is lost if the \
+                               program ends before.");
+            return events.iter().for_each(|l| l.hear(&Event::NotSaved { why: why.clone() }));
         }
-    }
-
-    /// How long to wait for a table. Less than for an answer, so that the server says that it is busy.
-    fn waits(&self) -> Duration {
-        match self {
-            Way::Until(end) => (end.saturating_duration_since(Instant::now()) / 2).max(Duration::from_millis(1)),
-            _ => BUSY,
-        }
-    }
-}
-
-/// Does this where it holds up no async work.
-fn off(work: impl FnOnce() + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(work)),
-        Err(_) => work(),
+        now = aside.wait(now, Duration::from_millis(100));
     }
 }
 
@@ -1101,9 +1001,11 @@ impl Saver {
         }
     }
 
-    /// Whether something could be saved just now. A file always can be written to, or says so when it is.
+    /// Whether something could be saved just now.
     pub fn could_save(&self) -> Result<(), Unsaved> {
-        let (Db::Postgres(db), 1..) = (self.store.db(), self.open.strong_count()) else { return Ok(()) };
+        if self.open.strong_count() == 0 {
+            return Ok(());
+        }
         let mut last = None;
         let look = |w: &mut Work| {
             // One that is written anew just now lets nobody in.
@@ -1111,27 +1013,24 @@ impl Saver {
             w.batch(&format!("SET LOCAL lock_timeout = '1s'; LOCK TABLE {all}, steps IN ROW EXCLUSIVE MODE"))?;
             // Only now: the wait can be long, and meanwhile this would keep the session open after its agent is gone.
             let Some(open) = self.open.upgrade() else { return Ok(()) };
-            let is_ours = if let Lock::Held(held) = &open.lock { held.check(w) } else { Ok(()) };
+            let is_ours = open.lock.check(w);
             // If its agent went just now, it is freed after the look, since both need the same line.
             last = Arc::into_inner(open);
             is_ours
         };
-        let could = db.look(look).map_err(|e: misan_database::Error| e.into());
+        let could = self.store.db().0.look(look).map_err(|e: misan_database::Error| e.into());
         drop(last);
         could
     }
 
     /// Waits until what comes next could be saved, however long that takes, and tells the user of it. An error if it never will.
     pub async fn ready(&self) -> Result<(), ModelError> {
-        if let Db::Lite(_) = self.store.db() {
-            return Ok(());
-        }
         let mut pause = PAUSE;
         loop {
             // It may start the database again, which takes a while.
             let (saver, times) = (Saver { _held: None, ..self.clone() }, self.told().times);
-            let could = tokio::task::spawn_blocking(move || saver.could_save());
-            let Err(e) = self.patiently(could).await.unwrap_or(Ok(())) else {
+            let could = self.patiently(aside(move || saver.could_save())).await;
+            let Err(e) = could.unwrap_or_else(|e| Err(misan_database::Error::Away(e.to_string()).into())) else {
                 self.worked(times);
                 return Ok(());
             };
@@ -1162,12 +1061,7 @@ impl Saver {
         let Some((at, _)) = all.into_iter().find(|(_, data)| without_keys(data, &self.hidden) == message) else { return Ok(()) };
         let change = "UPDATE events SET data = $3 WHERE id = $1 AND session = $2";
         t.run(change, values![at, &self.session, &json(&Message::User(String::new()))])?;
-        let which = if t.is_postgres() {
-            "event = $1 AND session = $2"
-        } else {
-            "rowid IN (SELECT id FROM events WHERE id = $1 AND session = $2)"
-        };
-        t.run(&format!("DELETE FROM words WHERE {which}"), values![at, &self.session])?;
+        t.run("DELETE FROM words WHERE event = $1 AND session = $2", values![at, &self.session])?;
         let sql = "SELECT id, data FROM events WHERE session = $1 AND agent = $2 AND kind = 'fresh' AND id > $3";
         for (id, data) in t.rows(sql, values![&self.session, &self.agent, at], row)? {
             if let Some(without) = emptied(&data, &message, &self.hidden) {
@@ -1175,38 +1069,91 @@ impl Saver {
             }
         }
         // The list showed this one if no other message of the user is left.
-        let sql = format!(
-            "UPDATE sessions SET first = NULL WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM events e JOIN words w
-             ON {} WHERE e.session = $1 AND e.agent = '' AND e.kind = 'message' AND e.data LIKE '{{\"User\":%')",
-            t.of_event("w")
-        );
-        t.run(&sql, values![&self.session])?;
+        let sql = "UPDATE sessions SET first = NULL WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM events e JOIN words w
+                   ON w.event = e.id AND w.session = e.session
+                   WHERE e.session = $1 AND e.agent = '' AND e.kind = 'message' AND e.data LIKE '{\"User\":%')";
+        t.run(sql, values![&self.session])?;
         deleted(t, &self.session)
     }
 
-    /// Saves this for an agent, which may not be held up. If the database doesn't do it soon, it goes on beside the agent, and this
-    /// says why. What came of it is in [`Saver::came_of`], and [`Saver::settled`] waits for it. The user is told of what fails.
-    pub fn save(&self, lines: &[Line], states: Arc<Collect>) -> Result<(), Trouble> {
-        let job = || Job { lines: lines.to_vec(), states: states.clone() };
-        {
-            let mut now = self.aside.lock();
-            if now.is_busy {
-                now.next = Some(job());
-                return Err(Trouble::Away);
+    /// Saves this for an agent, and waits a moment for it. If the database takes longer, that goes on beside the agent. What came of it
+    /// is in [`Saver::came_of`], and [`Saver::settled`] waits for it. The user is told of what fails.
+    pub fn save(&self, lines: &[Line], states: Arc<Collect>) {
+        let mut now = self.aside.lock();
+        (now.next, now.done) = (Some(Job { lines: lines.to_vec(), states }), None);
+        self.run(now);
+    }
+
+    /// Saves some states of the session, for whoever is no agent, as they are when it is their turn. What fails comes with the next
+    /// step of the agent.
+    pub fn save_states(&self, states: impl Fn() -> States + Send + 'static) {
+        let mut now = self.aside.lock();
+        now.states.push(Box::new(states));
+        self.run(now);
+    }
+
+    /// Always on another thread, so that a step can take its time. Cut short, its line would go, and the lock of the session with it.
+    fn run(&self, mut now: MutexGuard<AtWork>) {
+        if !now.is_busy {
+            // It keeps the session open until all is saved, also if the agent goes away.
+            let (saver, open) = (Saver { _held: None, ..self.clone() }, self.open.upgrade());
+            let run = std::thread::Builder::new().name("save".into()).spawn(move || saver.save_all(open));
+            if run.is_err() {
+                (now.next, now.done) = (None, Some(Err(Trouble::Away)));
+                return;
             }
-            // It ended just now. This step finds what is there.
-            now.done = None;
+            now.is_busy = true;
         }
-        match self.write_soon(lines, |saved| states(saved)) {
-            Ok(()) => {
-                self.aside.lock().told = None;
-                Ok(())
+        let (runtime, until) = (tokio::runtime::Handle::try_current(), Instant::now() + SOON);
+        while now.is_busy && !now.is_late {
+            let left = until.saturating_duration_since(Instant::now());
+            match &runtime {
+                // The program must not end meanwhile, so something of its runtime waits too.
+                Ok(runtime) if left.is_zero() => {
+                    now.is_late = true;
+                    let saver = Saver { _held: None, ..self.clone() };
+                    let (aside, here, events, id) = (saver.aside, saver.here, saver.events, saver.session);
+                    runtime.spawn_blocking(move || watch(&aside, &here, events, &id));
+                }
+                Ok(_) => now = self.aside.wait(now, left),
+                // Without one, there is nothing that this could hold up.
+                Err(_) => now = self.aside.wait(now, LATE),
             }
-            Err(e) if e.passes() => {
-                self.aside.lock().is_busy = true;
-                let (saver, job, ends) = (self.beside(), job(), Ends(self.aside.clone()));
-                off(move || saver.save_all(job, ends));
-                Err(e.trouble)
+        }
+    }
+
+    fn save_all(self, open: Option<Arc<Open>>) {
+        let aside = self.aside.clone();
+        let _ends = Ends(aside.clone());
+        let mut done = None;
+        loop {
+            let mut now = aside.lock();
+            if let Some(job) = now.next.take() {
+                drop(now);
+                done = Some(self.save_step(job));
+            } else if !now.states.is_empty() {
+                let states = std::mem::take(&mut now.states);
+                drop(now);
+                let _ = self.write(&[], |_| states.iter().flat_map(|s| s()).collect());
+            } else {
+                // First, since the last one to go stops the server, and whoever waits for this can end the program.
+                drop((self, open));
+                now.done = done.or(now.done.take());
+                (now.is_busy, now.is_late) = (false, false);
+                return;
+            }
+        }
+    }
+
+    fn save_step(&self, job: Job) -> Result<Vec<Line>, Trouble> {
+        match self.write_step(&job.lines, |saved| (job.states)(saved)) {
+            Ok(step) => {
+                self.aside.lock().told = None;
+                if !job.lines.is_empty() {
+                    // The agent hears of it later, and may save something before.
+                    self.tries().unheard.push(Tried { step, lines: job.lines.clone() });
+                }
+                Ok(job.lines)
             }
             Err(e) => {
                 let trouble = e.trouble;
@@ -1216,44 +1163,8 @@ impl Saver {
         }
     }
 
-    /// Saves some states of the session at once, for whoever is no agent. If that takes too long, it goes on beside them, and
-    /// then it takes them as they are when it is its turn. What fails comes with the next step of the agent.
-    pub fn save_states(&self, states: impl Fn() -> States + Send + 'static) {
-        if self.write_soon(&[], |_| states()).is_err_and(|e| e.passes()) {
-            let saver = self.beside();
-            off(move || _ = saver.write(&[], |_| states()));
-        }
-    }
-
-    /// For another thread. It keeps the session open until all is saved, also if the agent goes away.
-    fn beside(&self) -> Saver {
-        Saver { _held: self.open.upgrade(), ..self.clone() }
-    }
-
-    fn save_all(&self, mut job: Job, ends: Ends) {
-        loop {
-            let done = self.write_by(&job.lines, |saved| (job.states)(saved), &Way::Beside);
-            let done = match done {
-                Ok(()) => {
-                    // It answers, so the next one is given more than a moment again.
-                    self.is_slow.store(false, Ordering::SeqCst);
-                    self.aside.lock().told = None;
-                    Ok(std::mem::take(&mut job.lines))
-                }
-                Err(e) => {
-                    let trouble = e.trouble;
-                    self.tell_once(e);
-                    Err(trouble)
-                }
-            };
-            let mut now = self.aside.lock();
-            let Some(next) = now.next.take() else {
-                (now.is_busy, now.done) = (false, Some(done));
-                break;
-            };
-            job = next;
-        }
-        drop(ends);
+    fn tries(&self) -> MutexGuard<'_, Tries> {
+        self.tried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits until nothing is saved beside the agent any more.
@@ -1282,7 +1193,7 @@ impl Saver {
                 return Err(Trouble::Away);
             }
             unsaved.drain(..lines.len());
-            *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = Tries::default();
+            *self.tries() = Tries::default();
             Ok(())
         }))
     }
@@ -1295,58 +1206,47 @@ impl Saver {
     /// Saves all of this in one step, or nothing. This can take minutes if the database doesn't answer, so async work uses
     /// [`Saver::save`].
     pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), Unsaved> {
-        self.write_by(lines, states, &Way::Here)
-    }
-
-    fn write_soon(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), Unsaved> {
-        if let Db::Lite(_) = self.store.db() {
-            return self.write(lines, states);
-        }
-        let most = if self.is_slow.load(Ordering::SeqCst) { MOMENT } else { SOON };
-        let done = self.write_by(lines, states, &Way::Until(Instant::now() + most));
-        self.is_slow.store(done.as_ref().is_err_and(Unsaved::passes), Ordering::SeqCst);
-        done
+        self.write_step(lines, states).map(drop)
     }
 
     /// Saves all of this in one step, or nothing. States that did not change are not written again. Once the main agent is
-    /// gone, a sub-agent saves nothing, and that is no failure.
+    /// gone, a sub-agent saves nothing, and that is no failure. Gives the name of the step.
     ///
     /// Many write at the same time: each agent, and each plugin that keeps something. So the states are only collected
     /// once it is this one's turn, else an older one could be written over a newer one. Locks are taken in this order:
     /// `saved`; then, to collect, the locks of what is collected, one at a time; then `open.new`; then the database.
     /// So nothing may be locked by whoever calls this.
-    fn write_by(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States, way: &Way) -> Result<(), Unsaved> {
-        let Some(open) = self.open.upgrade() else { return Ok(()) };
-        let mut known = way.lock(&self.saved)?;
+    fn write_step(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<String, Unsaved> {
+        let step = new_id();
+        let Some(open) = self.open.upgrade() else { return Ok(step) };
+        let mut known = self.known();
         let states = states(&known.last);
         let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
         let is_new = |k: &String, t: &String| known.unsure.contains(k) || known.last.get(k) != Some(t);
         let states: Vec<_> = states.into_iter().filter(|(k, t)| is_new(k, t)).collect();
         if lines.is_empty() && states.is_empty() {
-            return Ok(());
+            return Ok(step);
         }
         let now = millis(SystemTime::now());
-        let mut new = way.lock(&open.new)?;
+        let mut new = open.new.lock().unwrap_or_else(PoisonError::into_inner);
         // A session begins with its first message.
         if new.is_some() && lines.is_empty() {
-            return Ok(());
+            return Ok(step);
         }
         // Not without lines, since whoever only saves a state must not hold up an agent.
         let mut none = Tries::default();
-        let mut own = if lines.is_empty() { None } else { Some(way.lock(&self.tried)?) };
+        let mut own = if lines.is_empty() { None } else { Some(self.tries()) };
         let tries = own.as_deref_mut().unwrap_or(&mut none);
         // Taken back since a step that nobody heard of or that was undone.
         let differs = |was: &[Line]| was.iter().zip(lines).any(|(was, is)| was.data != is.data);
         let cleans = tries.cleans || differs(&tries.undone) || tries.unheard.iter().any(|t| differs(&t.lines));
         tries.cleans = cleans;
         let tried = &tries.unheard;
-        let (step, times, mut runs) = (new_id(), self.told().times, 0);
+        let (times, mut runs) = (self.told().times, 0);
         let write = |t: &mut Step| {
-            if let (Step::Postgres(w), Lock::Held(held)) = (&mut *t, &open.lock) {
-                held.check(w)?;
-                // This blocks whoever saves. Waiting longer than that goes better without.
-                w.batch(&format!("SET LOCAL lock_timeout = '{}ms'", way.waits().as_millis()))?;
-            }
+            open.lock.check(t.0)?;
+            // All sessions of the program share this line. Waiting longer than that goes better without.
+            t.0.batch(&format!("SET LOCAL lock_timeout = '{}ms'", BUSY.as_millis()))?;
             // This runs again if the line broke off, perhaps only after all of it was saved. An earlier try may have been too.
             runs += 1;
             let mut there: &[Line] = &[];
@@ -1393,7 +1293,7 @@ impl Saver {
             for (k, text) in &states {
                 set(t, &self.session, k, text)?;
             }
-            if t.is_postgres() && !lines.is_empty() {
+            if !lines.is_empty() {
                 let sql = "INSERT INTO steps VALUES($1, $2, $3) ON CONFLICT(session, agent) DO UPDATE SET step = excluded.step";
                 t.run(sql, values![&self.session, &self.agent, &step])?;
             }
@@ -1404,8 +1304,7 @@ impl Saver {
                 _ => Ok(()),
             }
         };
-        let done = if let Way::Until(end) = way { self.store.db().work_until(*end, write) } else { self.store.db().work(write) };
-        match done {
+        match self.store.db().work(write) {
             Ok(()) => {
                 *new = None;
                 self.worked(times);
@@ -1416,14 +1315,10 @@ impl Saver {
                 if !lines.is_empty() {
                     *tries = Tries::default();
                 }
-                if let (Way::Beside, false) = (way, lines.is_empty()) {
-                    // The agent hears of it later, and may save something before.
-                    tries.unheard.push(Tried { step, lines: lines.to_vec() });
-                }
                 if cleans || lines.iter().any(|l| l.kind == "forget") {
                     self.store.clean_up();
                 }
-                Ok(())
+                Ok(step)
             }
             Err(e) => {
                 let e = Unsaved::from(e);
@@ -1433,7 +1328,7 @@ impl Saver {
                     if !lines.is_empty() {
                         tries.unheard.push(Tried { step, lines: lines.to_vec() });
                     }
-                } else if runs > 0 && !lines.is_empty() && matches!(self.store.db(), Db::Postgres(_)) {
+                } else if runs > 0 && !lines.is_empty() {
                     tries.undone = lines.to_vec();
                 }
                 Err(e)
@@ -1452,15 +1347,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("s");
         std::fs::create_dir(&folder).unwrap();
-        // Not in WAL mode yet, and held as by another that opens it at this moment.
-        let other = Connection::open(folder.join("sessions.db")).unwrap();
-        other.execute_batch("BEGIN IMMEDIATE; CREATE TABLE t(x)").unwrap();
+        let place = misan_database::testing::place(&folder);
+        // Another program that makes the tables at this moment, and breaks off.
+        let other = place.clone();
         let done = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            other.execute_batch("ROLLBACK").unwrap();
+            misan_database::testing::beside(&other, "
+                BEGIN; CREATE SCHEMA misan; CREATE TABLE misan.versions(part TEXT PRIMARY KEY, version BIGINT NOT NULL);
+                CREATE TABLE misan.sessions(x TEXT); SELECT pg_sleep(1); ROLLBACK");
         });
-        Store::open(&folder).unwrap();
+        let sleeps = "SELECT wait_event FROM pg_stat_activity WHERE datname = current_database() AND wait_event = 'PgSleep'";
+        while misan_database::testing::ask(&place, sleeps).is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let store = Store::in_database(&folder, place).unwrap();
         done.join().unwrap();
+        assert!(store.list(&Which::default()).unwrap().is_empty());
     }
 
     /// Made up, and put together here so that no search for keys finds one in this file.
@@ -1496,10 +1397,9 @@ mod tests {
         store.db().work(|t| all.iter().try_for_each(|sql| t.run(sql, &[]).map(|_| ()))).unwrap();
     }
 
-    /// An empty store of each kind.
-    fn both(dir: &Path) -> [Store; 2] {
-        let place = misan_database::testing::place(&dir.join("postgres"));
-        [Store::open(&dir.join("sqlite")).unwrap(), Store::in_database(&dir.join("postgres"), place).unwrap()]
+    fn empty(dir: &Path) -> Store {
+        let folder = dir.join("store");
+        Store::in_database(&folder, misan_database::testing::place(&folder)).unwrap()
     }
 
     fn line(t: &str) -> Line {
@@ -1509,55 +1409,53 @@ mod tests {
     #[test]
     fn nothing_is_kept_of_a_step_of_a_session_that_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        for store in both(dir.path()) {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            saver.write(&[line("one")], |_| vec![]).unwrap();
-            // As another program would that does not heed the lock.
-            run(&store, &["DELETE FROM words", "DELETE FROM events", "DELETE FROM sessions"]);
-            assert!(saver.write(&[line("two")], |_| vec![("k".into(), "1".into())]).is_err());
-            for table in ["events", "words", "state"] {
-                assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
-            }
+        let store = empty(dir.path());
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&[line("one")], |_| vec![]).unwrap();
+        // As another program would that does not heed the lock.
+        run(&store, &["DELETE FROM words", "DELETE FROM events", "DELETE FROM sessions"]);
+        assert!(saver.write(&[line("two")], |_| vec![("k".into(), "1".into())]).is_err());
+        for table in ["events", "words", "state"] {
+            assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
         }
     }
 
     #[test]
     fn a_session_is_looked_up_only_once_no_one_else_can_delete_it() {
         let dir = tempfile::tempdir().unwrap();
-        for store in both(dir.path()) {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            saver.write(&[line("one")], |_| vec![]).unwrap();
-            let id = saver.session().to_string();
-            // Held, so whatever is not in the store just now is not looked at.
-            run(&store, &["DELETE FROM sessions"]);
-            let e = store.resume(&id, Hidden::default()).err().unwrap();
-            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
-            drop(saver);
-            // No file stays for an id that there is no session of, and none is made outside of its folder.
-            for unknown in [id.as_str(), "nope", "../sessions.db"] {
-                let e = store.resume(unknown, Hidden::default()).err().unwrap();
-                assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
-            }
-            assert_eq!(std::fs::read_dir(store.folder().join("open")).map_or(0, Iterator::count), 0);
+        let store = empty(dir.path());
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&[line("one")], |_| vec![]).unwrap();
+        let id = saver.session().to_string();
+        // Held, so whatever is not in the store just now is not looked at.
+        run(&store, &["DELETE FROM sessions"]);
+        let e = store.resume(&id, Hidden::default()).err().unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+        drop(saver);
+        // No file stays for an id that there is no session of, and none is made outside of its folder.
+        for unknown in [id.as_str(), "nope", "../sessions.db"] {
+            let e = store.resume(unknown, Hidden::default()).err().unwrap();
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
         }
-        assert!(dir.path().join("sqlite/sessions.db").is_file());
+        for (folder, there) in [(store.folder(), 0), (dir.path(), 1)] {
+            assert_eq!(std::fs::read_dir(folder).unwrap().count(), there, "{}", folder.display());
+        }
     }
 
     #[test]
     fn a_sub_agent_does_not_hold_the_session_open_nor_write_once_it_is_closed() {
         let dir = tempfile::tempdir().unwrap();
-        for store in both(dir.path()) {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            saver.write(&[line("one")], |_| vec![]).unwrap();
-            let (sub, id) = (saver.sub_agent("bob"), saver.session().to_string());
-            sub.write(&[line("two")], |_| vec![]).unwrap();
-            drop(saver);
-            store.delete(&id).unwrap();
-            // Neither saved nor reported, since there is nothing to save it in.
-            assert_eq!(sub.write(&[line("three")], |_| vec![("k".into(), "1".into())]), Ok(()));
-            for table in ["events", "state"] {
-                assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
-            }
+        let store = empty(dir.path());
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&[line("one")], |_| vec![]).unwrap();
+        let (sub, id) = (saver.sub_agent("bob"), saver.session().to_string());
+        sub.write(&[line("two")], |_| vec![]).unwrap();
+        drop(saver);
+        store.delete(&id).unwrap();
+        // Neither saved nor reported, since there is nothing to save it in.
+        assert_eq!(sub.write(&[line("three")], |_| vec![("k".into(), "1".into())]), Ok(()));
+        for table in ["events", "state"] {
+            assert_eq!(count(&store, &format!("SELECT count(*) FROM {table}")), 0, "{table}");
         }
     }
 
@@ -1576,23 +1474,38 @@ mod tests {
              {} SELECT 's' || (10000 + i % 10000), '', 0, 'message', '{data}' FROM n",
             numbers(30_000)
         );
-        for store in both(dir.path()) {
-            run(&store, &[&sessions, &events]);
-            let start = std::time::Instant::now();
-            let page = store.list(&Which { most: 50, skip: 100, ..Which::default() }).unwrap();
-            assert_eq!((page.len(), page[0].id.as_str()), (50, "s19899"));
-            assert_eq!(store.list(&Which::default()).unwrap().len(), 10_000);
-            let (_, old) = store.resume("s15000", Hidden::default()).unwrap();
-            assert_eq!(old.messages.len(), 3);
-            assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
-        }
+        let store = empty(dir.path());
+        run(&store, &[&sessions, &events]);
+        let start = std::time::Instant::now();
+        let page = store.list(&Which { most: 50, skip: 100, ..Which::default() }).unwrap();
+        assert_eq!((page.len(), page[0].id.as_str()), (50, "s19899"));
+        assert_eq!(store.list(&Which::default()).unwrap().len(), 10_000);
+        let (_, old) = store.resume("s15000", Hidden::default()).unwrap();
+        assert_eq!(old.messages.len(), 3);
+        assert!(start.elapsed() < Duration::from_millis(500), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn the_list_no_longer_shows_a_first_message_that_was_taken_back_though_other_sessions_have_some() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = empty(dir.path());
+        let [other, one] = ["the pear stays", "walnut"].map(|text| {
+            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+            saver.write(&[line(text)], |_| vec![]).unwrap();
+            saver
+        });
+        let mut taken_back = vec![];
+        forget(&mut taken_back, &Message::User("walnut".into()));
+        one.write(&taken_back, |_| vec![]).unwrap();
+        assert_eq!(store.get(one.session()).unwrap().first, None);
+        assert_eq!(store.get(other.session()).unwrap().first.as_deref(), Some("the pear stays"));
     }
 
     /// The line to the database can break off after a step was saved and before anybody hears of it.
     #[test]
     fn a_step_that_was_saved_unheard_is_not_saved_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let [_, store] = both(dir.path());
+        let store = empty(dir.path());
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
         let unheard = |lines: &[Line]| {
             saver.write(lines, |_| vec![]).unwrap();
@@ -1687,9 +1600,9 @@ mod tests {
         assert_eq!(there("k"), "1");
     }
 
-    /// What PostgreSQL has a limit for and SQLite hasn't.
+    /// PostgreSQL has limits for how long a word, a text and a name in an index can be.
     #[test]
-    fn what_is_long_is_saved_and_found_in_both() {
+    fn what_is_long_is_saved_and_found() {
         let dir = tempfile::tempdir().unwrap();
         // No spaces, and nothing twice: numbers, data as text, and as many short words as there are.
         let numbers = (0..130_000).map(|n| (1_000_000 + n * 7).to_string()).collect::<Vec<_>>().join(",");
@@ -1698,37 +1611,39 @@ mod tests {
         let data = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, data);
         let letters = ('\0'..=char::MAX).filter(|c| c.is_alphanumeric()).map(|c| format!("{c}.{c}a.")).collect::<String>();
         let long_name = "b\u{f6}b ".repeat(2_000) + &(0..500).map(|n| new_id() + &n.to_string()).collect::<String>();
-        for store in both(dir.path()) {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            for text in [&numbers, &data, &letters] {
-                saver.write(&[line(text)], |_| vec![]).unwrap();
-            }
-            saver.write(&[line("the walnut after it")], |_| vec![]).unwrap();
-            for words in ["walnut", "1000007", "1909993", "1000007,1000014", "\u{4e00}a"] {
-                assert_eq!(store.search(words, 10).unwrap().len(), 1, "{words}");
-            }
-            // Someone looks for a long piece of it.
-            for n in [100, 20_000] {
-                let piece = numbers.split(',').take(n).collect::<Vec<_>>().join(",");
-                assert_eq!(store.search(&piece, 10).map_err(|e| e.to_string()).map(|f| f.len()), Ok(1), "{n} words");
-            }
-            let word = "x".repeat(3_000);
-            saver.write(&[line(&word)], |_| vec![]).unwrap();
-            assert_eq!(store.search(&word, 10).unwrap().len(), 1);
-            // A model gives the names, of any length.
-            for end in ["", "!"] {
-                saver.sub_agent(&format!("{long_name}{end}")).write(&[line("by a sub-agent")], |_| vec![]).unwrap();
-            }
-            assert_eq!(count(&store, "SELECT count(DISTINCT agent) FROM events WHERE agent <> ''"), 2);
+        let store = empty(dir.path());
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        for text in [&numbers, &data, &letters] {
+            saver.write(&[line(text)], |_| vec![]).unwrap();
         }
+        saver.write(&[line("the walnut after it")], |_| vec![]).unwrap();
+        for words in ["walnut", "1000007", "1909993", "1000007,1000014", "\u{4e00}a"] {
+            assert_eq!(store.search(words, 10).unwrap().len(), 1, "{words}");
+        }
+        // Someone looks for a long piece of it.
+        for n in [100, 20_000] {
+            let piece = numbers.split(',').take(n).collect::<Vec<_>>().join(",");
+            assert_eq!(store.search(&piece, 10).map_err(|e| e.to_string()).map(|f| f.len()), Ok(1), "{n} words");
+        }
+        let word = "x".repeat(3_000);
+        saver.write(&[line(&word)], |_| vec![]).unwrap();
+        assert_eq!(store.search(&word, 10).unwrap().len(), 1);
+        // A model gives the names, of any length.
+        for end in ["", "!"] {
+            saver.sub_agent(&format!("{long_name}{end}")).write(&[line("by a sub-agent")], |_| vec![]).unwrap();
+        }
+        assert_eq!(count(&store, "SELECT count(DISTINCT agent) FROM events WHERE agent <> ''"), 2);
+        // A copy has all of it too, also what comes late in a long text.
+        store.branch(saver.session()).unwrap();
+        assert_eq!(store.search("1909993", 10).unwrap().len(), 2);
     }
 
     /// Long texts lie in files of their own.
     #[test]
     fn long_text_that_was_deleted_is_in_no_file_of_the_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let [_, store] = both(dir.path());
-        let place = misan_database::testing::place(&dir.path().join("postgres"));
+        let store = empty(dir.path());
+        let place = misan_database::testing::place(&dir.path().join("store"));
         // Random, since text that repeats is packed, and then nothing would be found in any case.
         let text = (0..4_000).map(|_| format!("walnut{} ", new_id())).collect::<String>();
         let holds = || {
@@ -1804,8 +1719,8 @@ mod tests {
     #[test]
     fn a_search_reads_only_what_it_finds() {
         let dir = tempfile::tempdir().unwrap();
-        let place = misan_database::testing::place(&dir.path().join("postgres"));
-        let store = Store::in_database(&dir.path().join("postgres"), place.clone()).unwrap();
+        let place = misan_database::testing::place(&dir.path().join("store"));
+        let store = Store::in_database(&dir.path().join("store"), place.clone()).unwrap();
         let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
         saver.write(&["the walnut", "a pear", "the plum"].map(line), |_| vec![]).unwrap();
         assert_eq!(store.search("walnut", 10).unwrap().len(), 1);
@@ -1868,8 +1783,8 @@ mod tests {
     #[test]
     fn the_text_of_a_copy_that_broke_off_goes_with_the_original() {
         let dir = tempfile::tempdir().unwrap();
-        let place = misan_database::testing::place(&dir.path().join("postgres"));
-        let store = Store::in_database(&dir.path().join("postgres"), place.clone()).unwrap();
+        let place = misan_database::testing::place(&dir.path().join("store"));
+        let store = Store::in_database(&dir.path().join("store"), place.clone()).unwrap();
         let holds = || {
             let files = std::fs::read_dir(misan_database::testing::files(&place)).unwrap().map(|e| e.unwrap().path());
             files.filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(6).any(|w| w == b"walnut"))).count()
@@ -1893,8 +1808,8 @@ mod tests {
     #[test]
     fn while_the_text_of_one_session_is_cleaned_away_others_go_on() {
         let dir = tempfile::tempdir().unwrap();
-        let place = misan_database::testing::place(&dir.path().join("postgres"));
-        let store = Store::in_database(&dir.path().join("postgres"), place.clone()).unwrap();
+        let place = misan_database::testing::place(&dir.path().join("store"));
+        let store = Store::in_database(&dir.path().join("store"), place.clone()).unwrap();
         let part = |s: &Saver| {
             let sql = format!("SELECT tableoid::regclass::text FROM misan.words WHERE session = '{}'", s.session());
             misan_database::testing::ask(&place, &sql).remove(0)
@@ -1934,70 +1849,84 @@ mod tests {
     fn saving_a_step_takes_at_most_fifty_milliseconds() {
         let dir = tempfile::tempdir().unwrap();
         let own = misan_database::testing::Own::lasting("quick");
-        let stores = [
-            ("SQLite", Store::open(&dir.path().join("sqlite")).unwrap()),
-            ("PostgreSQL", Store::in_database(&dir.path().join("postgres"), own.place()).unwrap()),
-        ];
-        for (name, store) in stores {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            let step = |i: usize| {
-                // An answer with a call, its result, and what the agent keeps beside the conversation.
-                let words = |n: usize| (0..n).map(|w| format!("word{} ", (w * 31 + i) % 5_000)).collect::<String>();
-                let lines = [line(&words(60)), line(&words(400))];
-                let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));
-                let start = Instant::now();
-                saver.write(&lines, |_| vec![state("agent", 20), state("words", 100), state("facts", 200)]).unwrap();
-                start.elapsed()
-            };
-            // What else runs on the computer can hold up one round. A store that is too slow is so in each.
-            let is_quick = |_| {
-                let mut all: Vec<_> = (0..1_000).map(step).collect();
-                all.sort();
-                println!("{name}: half of the steps in {:?}, 95 of 100 in {:?}, all in {:?}", all[499], all[949], all[999]);
-                all[949] <= Duration::from_millis(50)
-            };
-            assert!((0..3).any(is_quick), "{name}: more than 5 of 100 steps took longer, three times");
-        }
+        let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let step = |i: usize| {
+            // An answer with a call, its result, and what the agent keeps beside the conversation.
+            let words = |n: usize| (0..n).map(|w| format!("word{} ", (w * 31 + i) % 5_000)).collect::<String>();
+            let lines = [line(&words(60)), line(&words(400))];
+            let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));
+            let states = vec![state("agent", 20), state("words", 100), state("facts", 200)];
+            // As an agent does it, which waits for a moment.
+            let start = Instant::now();
+            saver.save(&lines, Arc::new(move |_: &Saved| states.clone()));
+            while saver.aside.lock().is_busy {}
+            let took = start.elapsed();
+            assert_eq!(saver.came_of(&mut lines.to_vec()), Some(Ok(())));
+            took
+        };
+        // What else runs on the computer can hold up one round. A store that is too slow is so in each.
+        let is_quick = |_| {
+            let mut all: Vec<_> = (0..1_000).map(step).collect();
+            all.sort();
+            println!("half of the steps in {:?}, 95 of 100 in {:?}, all in {:?}", all[499], all[949], all[999]);
+            all[949] <= Duration::from_millis(50)
+        };
+        assert!((0..3).any(is_quick), "more than 5 of 100 steps took longer, three times");
     }
 
-    /// As long as both are there: what one finds, the other does too.
+    /// What SQLite found, which held the sessions before. Noted from this test while that was still there.
     #[test]
-    fn both_databases_find_the_same() {
+    fn what_the_database_before_found_is_found() {
         let dir = tempfile::tempdir().unwrap();
         let long = format!("first {} src/store.rs {} last", "the walnut ".repeat(3_000), "of a tree ".repeat(3_000));
         let texts = [
             "Die Größe von src/store.rs:42 ist naïve", "don't use --no-verify", "error E0599: no method `quux` found", &long,
             "C:\\Users\\me\\walnut.txt", "Привет мир", "store the walnut", "rs store", "a tree\0 with a zero", "WALNUTS and trees",
         ];
-        let searches = [
-            "store", "store.rs", "src/store.rs", "rs store", "groesse", "GRÖSSE", "grosse", "naive", "verify", "no-verify", "e0599",
-            "walnut", "walnut first", "last first", "first last store.rs", "tree zero", "привет", "мир", "users me", "me\\walnut",
-            "' | & !", "\"", "* walnut", "walnut:*", "NOT walnut", "quux OR walnut", "",
+        // The texts with all of the words, with some, and with some or longer ones that begin so.
+        let searches: [(&str, [&[i64]; 3]); 27] = [
+            ("store", [&[0, 3, 6, 7], &[0, 3, 6, 7], &[0, 3, 6, 7]]),
+            ("store.rs", [&[0, 3], &[0, 3], &[0, 3]]),
+            ("src/store.rs", [&[0, 3], &[0, 3], &[0, 3]]),
+            ("rs store", [&[0, 3, 7], &[0, 3, 6, 7], &[0, 3, 6, 7]]),
+            ("groesse", [&[], &[], &[]]),
+            ("GRÖSSE", [&[], &[], &[]]),
+            ("grosse", [&[], &[], &[]]),
+            ("naive", [&[0], &[0], &[0]]),
+            ("verify", [&[1], &[1], &[1]]),
+            ("no-verify", [&[1], &[1], &[1]]),
+            ("e0599", [&[2], &[2], &[2]]),
+            ("walnut", [&[3, 4, 6], &[3, 4, 6], &[3, 4, 6, 9]]),
+            ("walnut first", [&[3], &[3, 4, 6], &[3, 4, 6, 9]]),
+            ("last first", [&[3], &[3], &[3]]),
+            ("first last store.rs", [&[3], &[0, 3], &[0, 3]]),
+            ("tree zero", [&[8], &[3, 8], &[3, 8, 9]]),
+            ("привет", [&[5], &[5], &[5]]),
+            ("мир", [&[5], &[5], &[5]]),
+            ("users me", [&[4], &[4], &[2, 4]]),
+            ("me\\walnut", [&[4], &[4], &[4]]),
+            ("' | & !", [&[], &[], &[]]),
+            ("\"", [&[], &[], &[]]),
+            ("* walnut", [&[3, 4, 6], &[3, 4, 6], &[3, 4, 6, 9]]),
+            ("walnut:*", [&[3, 4, 6], &[3, 4, 6], &[3, 4, 6, 9]]),
+            ("NOT walnut", [&[], &[3, 4, 6], &[3, 4, 6, 9]]),
+            ("quux OR walnut", [&[], &[2, 3, 4, 6], &[2, 3, 4, 6, 9]]),
+            ("", [&[], &[], &[]]),
         ];
-        let found = both(dir.path()).map(|store| {
-            let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
-            saver.write(&texts.map(line), |_| vec![]).unwrap();
-            let one = |words: &str| {
-                // By the end of the text around them, which is another one in each.
-                let which = |sql: &str| store.db().look(|t| t.rows(sql, &[], |r| r.number(0))).unwrap();
-                let first = which("SELECT min(id) FROM events")[0];
-                let terms: Vec<_> = words.split_whitespace().map(|w| Term::new(w, false)).collect();
-                let begins: Vec<_> = words.split_whitespace().map(|w| Term::new(w, true)).collect();
-                [(&terms, true), (&terms, false), (&begins, false)].map(|(terms, every)| {
-                    if terms.is_empty() {
-                        return vec![];
-                    }
-                    let event = |r: &Row, _, _| Ok(r.number(0)? - first);
-                    let mut all = store.db().look(|t| t.find(terms, every, ("e.id", "TRUE"), &[], (100, 9), event)).unwrap();
-                    all.sort();
-                    all
-                })
-            };
-            searches.map(one)
-        });
-        for (i, words) in searches.iter().enumerate() {
-            assert_eq!(found[0][i], found[1][i], "{words}");
+        let store = empty(dir.path());
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        saver.write(&texts.map(line), |_| vec![]).unwrap();
+        let first = count(&store, "SELECT min(id) FROM events");
+        for (words, theirs) in searches {
+            let terms = |begins| words.split_whitespace().map(|w| Term::new(w, begins)).collect::<Vec<_>>();
+            let ours = [(terms(false), true), (terms(false), false), (terms(true), false)].map(|(terms, every)| {
+                let event = |r: &Row, _, _| Ok(r.number(0)? - first);
+                let mut all = store.db().look(|t| t.find(&terms, every, ("e.id", "TRUE"), &[], (100, 9), event)).unwrap();
+                all.sort();
+                all
+            });
+            assert_eq!(ours, theirs, "{words}");
         }
-        assert!(found[1].iter().filter(|f| !f[0].is_empty()).count() > 15, "{:?}", found[1]);
     }
 }

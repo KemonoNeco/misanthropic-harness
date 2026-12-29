@@ -30,26 +30,40 @@ fn no_card(f: &Facts, o: &Options) -> bool {
     f.program.value("device", o) == Some("none") || blind(f)
 }
 
+/// The names of the cards in your settings, if they stand there, and whether the server takes only one of them.
+fn wanted<'a>(f: &'a Facts, o: &'a Options) -> (Option<Vec<&'a str>>, bool) {
+    let names = f.program.value("device", o).map(|all| all.split(',').map(str::trim).collect());
+    (names, f.program.value("split-mode", o) == Some("none"))
+}
+
+/// Those of the cards that the server itself finds which it uses, by their number in its list. `None` if it does not list any.
+fn chosen(f: &Facts, o: &Options) -> Option<Vec<usize>> {
+    let devices = f.program.devices.as_ref()?;
+    let (names, one) = wanted(f, o);
+    let named = |name: &&str| devices.iter().position(|(n, _)| n == name);
+    let mut some: Vec<usize> = names.map_or_else(|| (0..devices.len()).collect(), |names| names.iter().filter_map(named).collect());
+    if one {
+        let main = f.program.value("main-gpu", o).and_then(|v| v.parse().ok()).unwrap_or(0);
+        some = some.get(main).copied().into_iter().collect();
+    }
+    Some(some)
+}
+
 /// The memory of each card that the server may use. `None` if it is not known.
 fn cards(f: &Facts, o: &Options) -> Option<Vec<u64>> {
     if no_card(f, o) {
         return Some(vec![]);
     }
-    let names = f.program.value("device", o).map(|all| all.split(',').map(str::trim).collect::<Vec<_>>());
-    let one = f.program.value("split-mode", o) == Some("none");
+    let (names, one) = wanted(f, o);
     let all: Option<Vec<u64>> = f.computer.cards.as_ref().map(|all| all.iter().map(|c| c.memory_mb).collect());
-    if names.is_none() && !one {
+    // A variable such as `CUDA_VISIBLE_DEVICES` can hide some from the server.
+    let hides = f.program.devices.as_ref().zip(all.as_ref()).is_some_and(|(devices, all)| devices.len() < all.len());
+    if names.is_none() && !one && !hides {
         return all;
     }
     // Only the server knows which card has which name. The driver can count them in another order.
-    if let Some(devices) = &f.program.devices {
-        let named = |name: &&str| devices.iter().find(|(n, _)| n == name).map(|(_, mb)| *mb);
-        let mut some: Vec<u64> = names.map_or_else(|| devices.iter().map(|(_, mb)| *mb).collect(), |names| names.iter().filter_map(named).collect());
-        if one {
-            let main = f.program.value("main-gpu", o).and_then(|v| v.parse().ok()).unwrap_or(0);
-            some = some.get(main).copied().into_iter().collect();
-        }
-        return Some(some);
+    if let Some((devices, some)) = f.program.devices.as_ref().zip(chosen(f, o)) {
+        return Some(some.into_iter().map(|i| devices[i].1).collect());
     }
     let mut all = all?;
     all.sort();
@@ -145,16 +159,26 @@ fn model_on_processor(f: &Facts, o: &Options) -> Option<bool> {
 }
 
 fn context(f: &Facts, o: &Options) -> Choice {
+    // Each conversation gets an equal part if they don't share the room. All else here is about how much one of them has.
+    let parts = match slots(f, o) {
+        (n, false) => n,
+        _ => 1,
+    };
+    let least = LEAST.saturating_mul(parts);
     let (Some(most), Some(_)) = (f.model.context, f.model.token_bytes.filter(|b| *b > 0)) else {
         return Choice::leave("The model file does not say how much the model can hold.");
     };
-    let (Some(slow), Some(_), Some(memory)) = (on_processor(f, o, LEAST), beside(f, o, LEAST), f.computer.memory_mb) else {
+    let (Some(slow), Some(_), Some(memory)) = (on_processor(f, o, least), beside(f, o, least), f.computer.memory_mb) else {
         return Choice::leave("How much memory this computer has could not be found out.");
     };
     let (room, limit) = if slow { (memory.saturating_sub(SYSTEM_MB) * MB, SLOW_MOST) } else { (0, u64::MAX) };
     let sizes = [262_144, 131_072, 65_536, SLOW_MOST, LEAST].into_iter().filter(|s| *s < most).chain([most]);
-    match sizes.filter(|s| *s <= limit && has_room(f, o, *s) && beside(f, o, *s).is_some_and(|bytes| bytes <= room)).max() {
-        Some(size) => {
+    let fits = |all: u64| has_room(f, o, all) && beside(f, o, all).is_some_and(|bytes| bytes <= room);
+    let several = if parts > 1 { format!("{parts} conversations") } else { "a conversation".into() };
+    let each = if parts > 1 { " each" } else { "" };
+    match sizes.filter(|s| *s <= limit && fits(s.saturating_mul(parts))).max() {
+        Some(one) => {
+            let size = one * parts;
             let place = match slow {
                 true if talks_beside(f, o) && model_on_processor(f, o) == Some(false) => "Your settings keep the conversation off the card, so more would be slow to read.",
                 true => "Part of the model is not on a card, so more would be slow to read.",
@@ -165,12 +189,16 @@ fn context(f: &Facts, o: &Options) -> Choice {
                 most if most > size && beside(f, o, most) > Some(0) => format!("makes room for {most} tokens and does not look at how much memory is free."),
                 _ => "shrinks the conversation to as little as 4096 tokens if memory is short.".into(),
             };
-            Choice::set(size, format!("{place} Without it, the server {without}"))
+            let shared = match parts {
+                1 => String::new(),
+                n => format!(" Your setting for parallel shares it out to {n} conversations, so each has room for {one} tokens."),
+            };
+            Choice::set(size, format!("{place}{shared} Without it, the server {without}"))
         }
-        None if !has_room(f, o, LEAST.min(most)) => Choice::leave(format!(
-            "The layers that you put on the card don't fit there with a conversation of {} tokens. With fewer, or without n-gpu-layers, there is room for more.", LEAST.min(most),
+        None if !has_room(f, o, LEAST.min(most) * parts) => Choice::leave(format!(
+            "The layers that you put on the card don't fit there with {several} of {} tokens{each}. With fewer, or without n-gpu-layers, there is room for more.", LEAST.min(most),
         )),
-        None => Choice::leave(format!("The model and a conversation of {} tokens don't fit into the memory of this computer.", LEAST.min(most))),
+        None => Choice::leave(format!("The model and {several} of {} tokens{each} don't fit into the memory of this computer.", LEAST.min(most))),
     }
 }
 
@@ -494,6 +522,46 @@ impl Server for Llama {
         Ok(all)
     }
 
+    fn for_tests(&self, options: &Options) -> Result<Options, String> {
+        if options.contains_key("port") {
+            return Err("The port stands in server.json beside the options, and the test requests go there. Take port out of the options.".into());
+        }
+        if let Some(name) = ["api-prefix", "ssl-key-file", "ssl-cert-file"].iter().find(|n| options.contains_key(**n)) {
+            return Err(format!("With {name}, the server answers at an address that the test requests don't know. Take it out to measure."));
+        }
+        // For whom else it answers makes it no faster or slower.
+        Ok(options.iter().filter(|(name, _)| *name != "host").map(|(n, v)| (n.clone(), v.clone())).collect())
+    }
+
+    fn unused(&self, facts: &Facts, options: &Options) -> Vec<usize> {
+        let Some(cards) = &facts.computer.cards else { return vec![] };
+        if no_card(facts, options) {
+            return (0..cards.len()).collect();
+        }
+        let (Some(devices), Some(used)) = (&facts.program.devices, chosen(facts, options)) else { return vec![] };
+        // The server and the driver name a card in different ways, and give it nearly the same size.
+        let alike = |a: u64, b: u64| a.abs_diff(b) * 20 <= a.max(b);
+        let known = |i: &usize| cards.iter().any(|c| alike(c.memory_mb, devices[*i].1));
+        // It lists a card twice if two of its libraries can use that, such as CUDA0 and Vulkan0.
+        let library = |i: usize| devices[i].0.trim_end_matches(|c: char| c.is_ascii_digit());
+        let Some(first) = used.first().map(|i| library(*i)) else { return vec![] };
+        if !used.iter().all(|i| known(i) && library(*i) == first) {
+            return vec![];
+        }
+        let is_unused = |at: usize| {
+            let mb = cards[at].memory_mb;
+            let same: Vec<usize> = (0..devices.len()).filter(|i| library(*i) == first && alike(mb, devices[*i].1)).collect();
+            let twins: Vec<usize> = (0..cards.len()).filter(|i| alike(mb, cards[*i].memory_mb)).collect();
+            match twins.iter().position(|i| *i == at) {
+                // Cards of one size stand in the same order in both lists.
+                Some(nth) if same.len() == twins.len() => !used.contains(&same[nth]),
+                // Else nobody knows which of them is hidden.
+                _ => !same.iter().any(|i| used.contains(i)),
+            }
+        };
+        (0..cards.len()).filter(|at| is_unused(*at)).collect()
+    }
+
     fn is_setting(&self, variable: &str) -> bool {
         variable.starts_with("LLAMA_ARG_") || variable == "LLAMA_API_KEY"
     }
@@ -664,6 +732,50 @@ mod tests {
         assert_eq!(devices_in(list), Some(vec![("CUDA0".into(), 24_080), ("Vulkan1".into(), 8_176)]));
         assert_eq!(devices_in("Available devices:\n  (none)\n"), Some(vec![]));
         assert_eq!(devices_in("error"), None);
+    }
+
+    /// Which of its cards a server uses with these settings, where the driver knows these and the server these.
+    fn with_cards(cards: &[u64], devices: &[(&str, u64)], options: &[(&str, &str)]) -> (Vec<usize>, Option<Vec<u64>>) {
+        let card = |mb: &u64| crate::computer::Card { name: "Card".into(), memory_mb: *mb, driver: "1".into() };
+        let names = ["device", "split-mode", "main-gpu"].map(|n| vec![n.to_string()]).to_vec();
+        let facts = Facts {
+            computer: Computer { cards: Some(cards.iter().map(card).collect()), ..Computer::default() },
+            program: Program { options: names, devices: Some(devices.iter().map(|(n, mb)| (n.to_string(), *mb)).collect()), ..Program::default() },
+            ..Facts::default()
+        };
+        let options = options.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
+        (Llama.unused(&facts, &options), super::cards(&facts, &options))
+    }
+
+    /// Q11 and Q14.
+    #[test]
+    fn a_card_that_the_server_leaves_alone_or_can_not_see_does_not_count() {
+        let (two, both) = ([24_564, 8_192], [("CUDA0", 24_080), ("CUDA1", 8_176)]);
+        assert_eq!(with_cards(&two, &both, &[]), (vec![], Some(vec![24_564, 8_192])));
+        assert_eq!(with_cards(&two, &both, &[("device", "CUDA0")]), (vec![1], Some(vec![24_080])));
+        assert_eq!(with_cards(&two, &both, &[("split-mode", "none"), ("main-gpu", "1")]), (vec![0], Some(vec![8_176])));
+        assert_eq!(with_cards(&two, &both, &[("device", "none")]), (vec![0, 1], Some(vec![])));
+        // A variable hides one from the server.
+        assert_eq!(with_cards(&two, &[("CUDA0", 8_176)], &[]), (vec![0], Some(vec![8_176])));
+        // Of two that are alike, the order tells which is which, unless one is hidden.
+        let twins = [("CUDA0", 24_080), ("CUDA1", 24_080)];
+        assert_eq!(with_cards(&[24_564, 24_564], &twins, &[("device", "CUDA1")]).0, [0]);
+        assert_eq!(with_cards(&[24_564, 24_564], &twins[..1], &[]), (vec![], Some(vec![24_080])));
+        // The same card by two libraries.
+        let twice = [("CUDA0", 24_080), ("CUDA1", 8_176), ("Vulkan0", 24_080), ("Vulkan1", 8_176)];
+        assert_eq!(with_cards(&two, &twice, &[("device", "Vulkan1")]).0, [0]);
+        // One that can't be matched could be any.
+        assert_eq!(with_cards(&two, &[("CUDA0", 16_000)], &[]).0, Vec::<usize>::new());
+    }
+
+    /// The test requests go to one address, and waiting there for a server at another takes half an hour.
+    #[test]
+    fn a_start_for_the_tests_answers_where_they_go() {
+        let with = |all: &[(&str, &str)]| Llama.for_tests(&all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect());
+        assert_eq!(with(&[("host", "192.168.0.2"), ("threads", "4")]).unwrap().into_keys().collect::<Vec<_>>(), ["threads"]);
+        for name in ["port", "api-prefix", "ssl-key-file"] {
+            assert!(with(&[(name, "1")]).unwrap_err().contains(name), "{name}");
+        }
     }
 
     #[test]

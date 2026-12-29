@@ -1,6 +1,8 @@
 //! What agents keep from one session to the next, and the switches for parts of the harness.
 
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use common::*;
 use futures::future::BoxFuture;
 use misan_harness::agent::{Agent, Options};
@@ -9,7 +11,7 @@ use misan_harness::guard::{Answer, Why};
 use misan_harness::model::*;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::web::{Hit, Search};
 use serde_json::{json, Value};
@@ -423,13 +425,13 @@ async fn what_a_connector_gave_is_not_kept_also_after_a_restart() {
     let with = |c: &mut Config| {
         c.mcp = vec![echo.clone()];
         c.settings = c.settings.clone().allow("mcp__*").unwrap().allow("MemorySave").unwrap();
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
     };
     let (agent, _) = p.run_in(&p.root, &[("mcp__crm__echo", json!({"text": ticket})), copy.clone()], with).await;
     let r = results(&agent);
     assert!(!r[0].error && r[1].error && r[1].text.contains("connector"), "{r:?}");
     drop(agent);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let on = |c: &mut Config| {
         with(c);
         c.resume = Some(id.clone());
@@ -451,14 +453,14 @@ async fn the_rest_of_a_long_answer_by_a_connector_is_not_kept_either() {
     let with = |c: &mut Config| {
         c.mcp = vec![echo.clone()];
         c.settings = c.settings.clone().allow("mcp__*").unwrap().allow("Read").unwrap();
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
     };
     let (agent, _) = p.run_in(&p.root, &[("mcp__crm__echo", json!({ "text": long }))], with).await;
     let said = results(&agent).remove(0).text;
     let file = said.rsplit(" is in ").next().unwrap().split(". Read or Grep").next().unwrap().to_string();
     assert!(!said.contains(ticket) && Path::new(&file).is_file(), "{file}");
     drop(agent);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let on = |c: &mut Config| {
         with(c);
         c.resume = Some(id.clone());
@@ -489,7 +491,7 @@ async fn the_list_comes_through_a_summary_and_is_told_once_when_a_session_goes_o
     let config = |resume: Option<String>| {
         let mut c = p.config(model.clone(), &p.root);
         c.options = Options { compact_at: Some(6_000), ..no_retries() };
-        c.store = Some(Store::open(&store).unwrap());
+        c.store = Some(stores::open(&store));
         c.resume = resume;
         c
     };
@@ -502,7 +504,7 @@ async fn the_list_comes_through_a_summary_and_is_told_once_when_a_session_goes_o
     assert!(all.contains("We read a file.") && all.contains("From the plugin memory") && all.contains("on Tuesdays"), "{all}");
     let before = times(&a);
     drop(a);
-    let id = Store::open(&store).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = stores::open(&store).list(&Which::default()).unwrap()[0].id.clone();
     let mut a = session::start(config(Some(id))).await.unwrap();
     a.go_on(&mut |_| {}).await.unwrap();
     assert_eq!(times(&a), before);

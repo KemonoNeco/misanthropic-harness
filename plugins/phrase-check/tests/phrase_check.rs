@@ -2,7 +2,6 @@
 
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Why};
-use misan_harness::store::Store;
 use misan_harness::tools::web::{Hit, Search};
 use misan_plugin_phrase_check::PhraseCheck;
 use misan_testkit::{calls, Kit};
@@ -62,7 +61,7 @@ fn with_bash(folder: &Path) -> Kit {
     let folder = folder.to_path_buf();
     Kit::with(|| Arc::new(PhraseCheck::default()), move |mut c| {
         c.settings = c.settings.allow("Bash").unwrap();
-        c.store = Some(Store::open(&folder).unwrap());
+        c.store = Some(misan_testkit::store(&folder));
         c
     })
 }

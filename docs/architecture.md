@@ -145,8 +145,12 @@ was saved in the cache of the disk, so `wal_sync_method` is set to `fsync` there
 so it is free as soon as the program is gone, however it ended. If the server or the line breaks off, the line is made again and the
 lock taken back, before anything is saved. A step that was saved while the answer got lost is not saved twice. Meanwhile, no request goes to
 a model, be it for a turn, a summary, a review or a helper, and no call runs: the agent waits, tells the user so once, and goes on by itself.
-Calls that are at work already go on. If the database is only slow, saving goes on in another thread after a moment, so that other work goes
-on and a stop is heard at once. After ten seconds without an answer, the user is told. What the user writes meanwhile counts as written before the next call, so that one doesn't run.
+Calls that are at work already go on. Saving always runs in a thread of its own, one step after the other, and the agent waits up to 0.3
+seconds for it. If the database is slower than that, other work goes on meanwhile and a stop is heard. A slow step is never cut short, since
+the line would go with it, and with that the lock. After ten seconds without an answer, the user is told. If the agent goes away before its
+last step is saved, the session stays open until then, and the same program waits for that when it opens it again. The end of a program waits
+for it too, for at most ten seconds, and then says what isn't saved. What the user writes meanwhile counts
+as written before the next call, so that one doesn't run.
 The user can stop the turn while it waits. If another program took over the session, the turn ends instead, since nothing more could be saved.
 
 **What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the text around it is written
@@ -178,6 +182,8 @@ searches in saved conversations are changed to match, and plugins still get the 
 an agent wrote in its own words is not changed, and the program says so once.
 
 If an earlier version of the program goes on saving to the old file, the next start notices it. A session that went on only there gets the rest.
+SQLite gives the numbers of deleted messages again, so new ones get other numbers here if theirs are in use. If the earlier version is still
+open then, the user is told, and the rest comes at a later start.
 One that also changed in the database, is open or was deleted there is only named, and deleted text doesn't come back.
 
 ## Memory

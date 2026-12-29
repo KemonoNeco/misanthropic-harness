@@ -2,6 +2,8 @@
 
 use super::http::{LISTS, STALL};
 use super::*;
+use crate::requests::Note;
+use anthropic::middleware::from_fn;
 use anthropic::types::messages::{ContentBlock, MessageCreateParams, MessageParam, StopDetails, StopReason};
 use anthropic::types::models::ModelListParams;
 use anthropic::{ApiErrorKind, CallError, StreamError};
@@ -281,7 +283,7 @@ impl Model for Claude {
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
-        Box::pin(async move {
+        Box::pin(Note::keeps(&self.model, async move |note| {
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
             let (body, after) = self.body(&r);
@@ -292,6 +294,14 @@ impl Model for Claude {
             if adds {
                 call = call.header("anthropic-beta", TOOL_CHANGES);
             }
+            if note.is_on() {
+                let note = note.clone();
+                call = call.middleware(from_fn(move |q, next| async move {
+                    let body = q.body().as_bytes().map(|b| &b[..]).unwrap_or_default();
+                    note.sent(q.method().as_str(), &q.uri().to_string(), q.headers(), body, std::iter::empty());
+                    next.run(q).await
+                }));
+            }
             let mut stream = call.accumulate().await.map_err(call_failed)?;
             let mut first = None;
             while let Some(event) = stream.try_next().await.map_err(stream_failed)? {
@@ -299,6 +309,7 @@ impl Model for Claude {
                     first.get_or_insert_with(|| start.elapsed());
                 }
                 if let Some(t) = event.text_delta() {
+                    note.hears(t);
                     heard(t);
                 }
             }
@@ -338,6 +349,6 @@ impl Model for Claude {
             let value = json!({"after": after, "message": message});
             let native = Some(Native { format: FORMAT.into(), model: self.model.clone(), value });
             Ok(Reply { text, calls, stop, usage, speed: None, first, native, full })
-        })
+        }))
     }
 }

@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 /// The tools that post something. The owner is not asked about these, as they are not asked about answers.
-pub const POSTING: [&str; 3] = ["React", "SendSticker", "SendMedia"];
+pub const POSTING: [&str; 4] = ["React", "SendSticker", "SendMedia", "SendPoll"];
 /// How often the agent can use those for one message. Someone could else have it flood the thread.
 const ACTS: usize = 5;
 /// Things that a thread keeps to look at.

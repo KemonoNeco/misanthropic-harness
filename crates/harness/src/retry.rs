@@ -1,6 +1,7 @@
 //! Asks a model again when a reply breaks off or the service is busy.
 
 use crate::model::{Heard, Model, ModelError, Reply, Request};
+use crate::record::Open;
 use crate::store::Saver;
 use futures::future::BoxFuture;
 use std::sync::Arc;
@@ -55,7 +56,8 @@ impl Tries {
     }
 }
 
-/// Told of each try: what came of it, how long it took, and how long the wait is until the next one, if there is one.
+/// Told of each try, also of one that is dropped: what came of it, how long it took, and how long the wait is until the next one,
+/// if there is one.
 pub(crate) type Each<'a> = dyn FnMut(&Result<Reply, ModelError>, Duration, Option<Duration>) + Send + 'a;
 
 /// Asks until there is a whole reply, or trying again is of no use. Dropping this ends it at once. All requests of a session
@@ -78,7 +80,11 @@ pub(crate) async fn ask(
             some_text |= !t.is_empty();
             heard(t);
         };
+        let mut open = Open(Some(|r: &Result<Reply, ModelError>| each(r, start.elapsed(), None)));
         let result = model.reply(r, &mut hear).await;
+        // From here on it is told below.
+        open.0 = None;
+        drop(open);
         let wait = result.as_ref().err().and_then(|e| tries.wait(plan, e, some_text));
         each(&result, start.elapsed(), wait);
         match wait {

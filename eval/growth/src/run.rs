@@ -46,13 +46,23 @@ pub struct Limits {
     pub answer: Duration,
     /// Where the temporary folders go.
     pub worlds: PathBuf,
+    /// Where the program files of PostgreSQL are, or go the first time. Each world has a server of its own, and all share these.
+    pub programs: PathBuf,
     /// The Python that runs what the agent wrote, if that is allowed.
     pub python: Option<String>,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { cases: None, answer: Duration::from_secs(900), worlds: std::env::temp_dir(), python: None }
+        // Beside this program and not in the folder for temporary files, since others may be able to put programs there.
+        let own = std::env::current_exe().ok().and_then(|p| Some(p.parent()?.join("database")));
+        Limits {
+            cases: None,
+            answer: Duration::from_secs(900),
+            worlds: std::env::temp_dir(),
+            programs: own.unwrap_or_else(|| "database".into()),
+            python: None,
+        }
     }
 }
 

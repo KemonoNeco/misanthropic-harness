@@ -2,6 +2,7 @@
 //!
 //! - **What is due** follows from what is saved, never from a timer. A crash or a computer that was off loses nothing.
 //! - **One at a time:** a lock keeps two programs from doing the same work, and the limits of a day count for all of them.
+//!   Both are in the database. If that can't be asked, no job begins and one that runs stops.
 //! - **The user comes first:** a message stops a job at once, in whichever program the user writes it. The job starts over later.
 //! - **What keeps failing** is set aside after three times, and the user is told.
 //! - **Jobs come from the program's code alone.** They are given to [`Upkeep::open`], and nothing can add one later. The saved
@@ -11,6 +12,7 @@
 //! the user waits. It should also pass the model of its sessions through [`Upkeep::watches`]. A program that was started for
 //! this alone calls [`Upkeep::run_due`] once. See [`hourly`] for how Windows can start it.
 
+mod aside;
 mod busy;
 pub mod hourly;
 mod local;
@@ -20,10 +22,12 @@ mod state;
 pub use local::{Card, Computer, LocalModel, ThisComputer};
 pub use state::Limits;
 
+use aside::{aside, beside};
 use busy::{Busy, Wait};
 use futures::future::{BoxFuture, FutureExt};
+use misan_database::{Database, Error, Held};
 use misan_harness::secrets::has_secret;
-use state::{End, Files, Running};
+use state::{cant, End, Kept, Running, State, Unsaved};
 use std::collections::HashSet;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -38,6 +42,8 @@ pub const EVERY: Duration = Duration::from_secs(5 * 60);
 pub const FAILURES: u32 = 3;
 /// How often a running job looks whether the user waits in another program.
 const OTHERS: Duration = Duration::from_millis(500);
+/// How long it may take to say that. After that, a running job stops, since the user may wait.
+const SAYS: Duration = Duration::from_secs(5);
 /// Bytes that are kept of the reason for a failure.
 const REASON: usize = 300;
 
@@ -188,13 +194,15 @@ struct Hearer {
 const STILL_DUE: &str = "it was done, but is still due";
 
 struct Inner {
-    files: Files,
+    kept: Kept,
     jobs: Vec<Arc<dyn Job>>,
     clock: Box<dyn Fn() -> Now + Send + Sync>,
     computer: Arc<dyn Computer>,
     busy: Arc<Busy>,
     hear: Mutex<Vec<Hearer>>,
     next: AtomicU64,
+    /// The end of a run that the database didn't take.
+    unsaved: Mutex<Option<Unsaved>>,
 }
 
 /// Does the jobs of a program. Copies share everything.
@@ -215,10 +223,12 @@ impl Drop for Hearing {
 }
 
 impl Upkeep {
-    /// `folder` is for the counts and locks, and has to be the same for all programs that do these jobs. It should not lie in
-    /// a project. `clock` is asked again each time, so that it can follow a change of the time zone.
+    /// `db` has the counts and locks, and has to be the same for all programs that do these jobs. In one program, open this once for
+    /// each [`Database`]. `old` is the folder where earlier versions kept the counts, which are taken over once. It gets what can't be
+    /// read, and should not lie in a project. `clock` is asked again each time, so that it can follow a change of the time zone.
     pub fn open(
-        folder: &Path,
+        db: &Database,
+        old: &Path,
         jobs: Vec<Arc<dyn Job>>,
         clock: impl Fn() -> Now + Send + Sync + 'static,
         computer: Arc<dyn Computer>,
@@ -227,10 +237,10 @@ impl Upkeep {
         if let Some(twice) = jobs.iter().find(|j| !names.insert(j.name())) {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("Two jobs are called {}.", twice.name())));
         }
-        let files = Files::open(folder)?;
-        let busy = Arc::new(Busy::new(files.busy()));
-        let (hear, next) = (Mutex::default(), AtomicU64::new(0));
-        Ok(Upkeep(Arc::new(Inner { files, jobs, clock: Box::new(clock), computer, busy, hear, next })))
+        let kept = Kept::open(db, old)?;
+        let busy = Arc::new(Busy::new(db.clone()));
+        let (hear, next, unsaved) = (Mutex::default(), AtomicU64::new(0), Mutex::default());
+        Ok(Upkeep(Arc::new(Inner { kept, jobs, clock: Box::new(clock), computer, busy, hear, next, unsaved })))
     }
 
     /// Looks every five minutes and does what is due, as long as the user is not waiting for an answer. Never returns, so
@@ -254,11 +264,12 @@ impl Upkeep {
         let now = (self.0.clock)();
         for job in &self.0.jobs {
             let list = due(job, now.at).await.unwrap_or_default();
-            let may = self.0.files.change(|s| {
+            let theirs = job.clone();
+            let may = self.change(None, move |s| {
                 s.new_day(now);
-                list.iter().any(|d| s.may(job.name(), d, job.limits(), now).is_ok())
+                list.iter().any(|d| s.may(theirs.name(), d, theirs.limits(), now).is_ok())
             });
-            if may.unwrap_or(false) {
+            if may.await.unwrap_or(false) {
                 return true;
             }
         }
@@ -270,11 +281,10 @@ impl Upkeep {
     pub async fn run_due(&self) -> Looked {
         let mut looked = Looked::default();
         // Another program may have set something aside that nobody saw there.
-        self.tell_aside();
+        self.tell_aside().await;
         let ended = tokio::select! {
             biased;
             _ = self.0.busy.starts() => None,
-            _ = self.others_wait() => None,
             ended = self.pass(&mut looked) => Some(ended),
         };
         match ended {
@@ -307,18 +317,22 @@ impl Upkeep {
     fn listen(&self, session: bool, hear: Hear) -> Hearing {
         let id = self.number();
         self.hear().push(Hearer { id, session, hear });
-        self.tell_aside();
+        // If the database is slow, the next look tells it.
+        let of = self.clone();
+        if let Some(untold) = beside(move || Untold::take(of)) {
+            untold.tell();
+        }
         Hearing { of: self.clone(), id }
     }
 
     /// What was set aside.
     pub fn set_aside(&self) -> Result<Vec<SetAside>, String> {
-        self.0.files.change(|s| s.aside())
+        self.0.kept.change(None, |s| s.aside()).map_err(cant)
     }
 
     /// Lets an item be tried again that was set aside or failed, at the next look. False if there is none.
     pub fn try_again(&self, item: &Item) -> Result<bool, String> {
-        self.0.files.change(|s| s.forgive(item))
+        self.0.kept.change(None, |s| s.forgive(item)).map_err(cant)
     }
 
     fn hear(&self) -> std::sync::MutexGuard<'_, Vec<Hearer>> {
@@ -329,65 +343,107 @@ impl Upkeep {
         self.0.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    fn tell(&self, news: &News) {
+    /// False if nobody hears it.
+    fn tell(&self, news: &News) -> bool {
         // The last one that is not a session, if there is any.
         let newest = self.hear().iter().max_by_key(|h| (!h.session, h.id)).map(|h| h.hear.clone());
-        if let Some(hear) = newest {
-            hear(news);
+        newest.map(|hear| hear(news)).is_some()
+    }
+
+    /// Changes the state beside other async work. With `work`, only as long as that is ours.
+    async fn change<T: Send + 'static>(
+        &self, work: Option<&Arc<Held>>, change: impl FnMut(&mut State) -> T + Send + 'static,
+    ) -> Result<T, String> {
+        let (of, work) = (self.clone(), work.cloned());
+        aside(move || of.0.kept.change(work.as_deref(), change).map_err(cant)).await?
+    }
+
+    /// Tells what was set aside and not told yet.
+    async fn tell_aside(&self) {
+        let of = self.clone();
+        if let Ok(untold) = aside(move || Untold::take(of)).await {
+            untold.tell();
         }
     }
 
-    /// Tells what was set aside and not told yet. If nobody listens here, that is left for a program where someone does.
-    fn tell_aside(&self) {
-        if self.hear().is_empty() {
-            return;
+    /// Whether the user waits in another program. An error if that can't be told, or if this program may not work any more.
+    async fn others(&self, work: &Arc<Held>) -> Result<bool, String> {
+        let (of, work) = (self.clone(), work.clone());
+        // In this order: only a line that is in use knows whether it broke off.
+        let look = aside(move || of.0.busy.elsewhere().and_then(|waits| of.0.kept.still_ours(&work).map(|()| waits)));
+        match tokio::time::timeout(SAYS, look).await {
+            Ok(waits) => waits?.map_err(cant),
+            Err(_) => Err("Can't tell whether you wait in another program, since the database doesn't answer.".into()),
         }
-        let untold = self.0.files.change(|s| s.take_untold()).unwrap_or_default();
-        untold.into_iter().for_each(|a| self.tell(&News::SetAside(a)));
     }
 
-    /// Returns once the user waits in another program. Only the one that works asks this.
-    async fn others_wait(&self) {
+    /// Returns once the user waits in another program.
+    async fn others_wait(&self, work: &Arc<Held>) -> Result<(), String> {
         loop {
             tokio::time::sleep(OTHERS).await;
-            if self.0.busy.elsewhere() {
-                return;
+            if self.others(work).await? {
+                return Ok(());
             }
         }
     }
 
     async fn pass(&self, looked: &mut Looked) -> Result<(), String> {
-        // Held until all is done. What is due is only asked after this, so nothing is done that another program just did.
-        let Some(_working) = self.0.files.work()? else {
+        let of = self.clone();
+        // Held until all is done and saved. What is due is only asked after this, so nothing is done that another program just did.
+        let Some(work) = aside(move || of.0.kept.work()).await?.map_err(cant)?.map(Arc::new) else {
             looked.elsewhere = true;
             return Ok(());
         };
-        if self.0.busy.elsewhere() {
+        if self.others(&work).await? {
             looked.stopped = true;
             return Ok(());
         }
-        let now = (self.0.clock)();
-        if self.0.files.change(|s| s.after_a_crash(now))? {
-            self.tell_aside();
+        let stopped = tokio::select! {
+            biased;
+            waits = self.others_wait(&work) => waits.map(|()| true),
+            done = self.work(&work, looked) => done.map(|()| false),
+        };
+        looked.stopped = stopped?;
+        Ok(())
+    }
+
+    async fn work(&self, work: &Arc<Held>, looked: &mut Looked) -> Result<(), String> {
+        let (of, theirs, now) = (self.clone(), work.clone(), (self.0.clock)());
+        if aside(move || of.after_the_last(&theirs, now)).await?.map_err(cant)? {
+            self.tell_aside().await;
         }
         let mut seen = Seen::default();
-        while let Some((job, due)) = self.next(&mut seen, looked).await? {
+        while let Some((job, due)) = self.next(work, &mut seen, looked).await? {
             let item = Item { job: job.name().into(), key: due.key.clone() };
-            match self.run(job.as_ref(), &item, &due).await? {
+            let (result, mut started) = self.run(work, job.as_ref(), &item, &due).await?;
+            let has_failed = matches!(result, Err(Failure::Failed(_)));
+            // Before it is saved, since a message can come meanwhile. It is saved all the same then.
+            match result {
                 Ok(()) => looked.done.push(item),
                 Err(Failure::NotNow(_)) => looked.waiting.push((item, Waits::NotNow)),
-                Err(Failure::Failed(why)) => {
-                    looked.failed.push((item, why));
-                    self.tell_aside();
-                }
+                Err(Failure::Failed(why)) => looked.failed.push((item, why)),
+            }
+            aside(move || started.save()).await?.map_err(cant)?;
+            if has_failed {
+                self.tell_aside().await;
             }
         }
         Ok(())
     }
 
+    /// Finds a run that didn't end. Either this program could not save its end, or the last one crashed. True if that.
+    fn after_the_last(&self, work: &Held, now: Now) -> Result<bool, Error> {
+        let mut unsaved = self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        let crashed = self.0.kept.change(Some(work), |s| !unsaved.as_ref().is_some_and(|u| s.mend(u)) && s.after_a_crash(now))?;
+        *unsaved = None;
+        Ok(crashed)
+    }
+
     /// The oldest item that may be done now and was not seen yet. Also finds out whether the last one is really done: else it
     /// would be done again and again, until the limit of each day.
-    async fn next(&self, seen: &mut Seen, looked: &mut Looked) -> Result<Option<(Arc<dyn Job>, Due)>, String> {
+    async fn next(
+        &self, work: &Arc<Held>, seen: &mut Seen, looked: &mut Looked,
+    ) -> Result<Option<(Arc<dyn Job>, Due)>, String> {
         let now = (self.0.clock)();
         let mut lists = vec![];
         for (i, job) in self.0.jobs.iter().enumerate().filter(|(i, _)| !seen.broken.contains(i)).collect::<Vec<_>>() {
@@ -403,17 +459,20 @@ impl Upkeep {
         all.retain(|(i, d)| !seen.items.contains(&(*i, d.key.clone())));
         all.sort_by(|(i, a), (j, b)| (a.since, i, &a.key).cmp(&(b.since, j, &b.key)));
         let jobs = &self.0.jobs;
-        let (undone, may) = self.0.files.change(|s| {
+        let (of, theirs) = (self.clone(), all.clone());
+        let change = move |s: &mut State| {
+            let jobs = &of.0.jobs;
             s.new_day(now);
             let undone = lists.iter().filter_map(|(i, list)| Some((*i, s.check(jobs[*i].name(), list, STILL_DUE, now)?)));
             let undone: Vec<_> = undone.collect();
-            (undone, all.iter().map(|(i, d)| s.may(jobs[*i].name(), d, jobs[*i].limits(), now)).collect::<Vec<_>>())
-        })?;
+            (undone, theirs.iter().map(|(i, d)| s.may(jobs[*i].name(), d, jobs[*i].limits(), now)).collect::<Vec<_>>())
+        };
+        let (undone, may) = self.change(Some(work), change).await?;
         for (i, key) in undone {
             let item = Item { job: jobs[i].name().into(), key };
             looked.done.retain(|d| *d != item);
             looked.failed.push((item, STILL_DUE.into()));
-            self.tell_aside();
+            self.tell_aside().await;
         }
         for ((i, due), may) in all.into_iter().zip(may) {
             let job = &jobs[i];
@@ -436,13 +495,13 @@ impl Upkeep {
         Ok(None)
     }
 
-    /// Runs a job for one item. Dropping this stops it, and that does not count as a failure.
-    async fn run(&self, job: &dyn Job, item: &Item, due: &Due) -> Result<Result<(), Failure>, String> {
-        let limits = job.limits();
-        let (running, most) = self.0.files.change(|s| s.begin(&item.job, due, limits))?;
-        let meter = Meter { spent: AtomicU64::new(0), most };
-        let mut started = Started { of: self, running: Some(running), meter: &meter };
-        let limit = job.time_limit();
+    /// Runs a job for one item. Dropping this stops it, and that does not count as a failure. How it ended is still to be saved.
+    async fn run(
+        &self, work: &Arc<Held>, job: &dyn Job, item: &Item, due: &Due,
+    ) -> Result<(Result<(), Failure>, Started), String> {
+        let (of, work, name, due, limits) = (self.clone(), work.clone(), item.job.clone(), due.clone(), job.limits());
+        let mut started = aside(move || Started::new(of, work, &name, &due, limits)).await?.map_err(cant)?;
+        let (meter, limit) = (started.meter.clone(), job.time_limit());
         // Made inside, since a job can also panic before it returns its future.
         let work = AssertUnwindSafe(async { job.run(&item.key, &meter).await }).catch_unwind();
         let result = match tokio::time::timeout(limit, work).await {
@@ -455,12 +514,55 @@ impl Upkeep {
             other => other,
         };
         // Right after it ended, with nothing to wait for in between. Else a message could hide a run that is done.
-        started.end(match &result {
+        started.end = match &result {
             Ok(()) => End::Done,
             Err(Failure::NotNow(_)) => End::Stopped,
             Err(Failure::Failed(why)) => End::Failed(why.clone()),
-        })?;
-        Ok(result)
+        };
+        Ok((result, started))
+    }
+
+    /// Saves how a run ended. If the database is away, the next look does it, if this program is still there.
+    fn save(&self, work: &Held, late: Unsaved) -> Result<(), Error> {
+        // If it isn't the one that runs there, its beginning was never saved.
+        let done = self.0.kept.change(Some(work), |s| s.mend(&late)).map(|_| ());
+        if done.as_ref().is_err_and(|e| !matches!(e, Error::Taken(_))) {
+            *self.0.unsaved.lock().unwrap_or_else(PoisonError::into_inner) = Some(late);
+        }
+        done
+    }
+}
+
+/// What was set aside, taken for telling it. What nobody heard in the end is told another time.
+struct Untold {
+    of: Upkeep,
+    left: Vec<SetAside>,
+}
+
+impl Untold {
+    /// If nobody listens here, that is left for a program where someone does.
+    fn take(of: Upkeep) -> Untold {
+        let mut left = vec![];
+        if !of.hear().is_empty() {
+            // If it is not known whether this was saved, it is told, rather twice than never.
+            let _ = of.0.kept.change(None, |s| left = s.take_untold());
+        }
+        Untold { of, left }
+    }
+
+    fn tell(mut self) {
+        while self.left.first().is_some_and(|a| self.of.tell(&News::SetAside(a.clone()))) {
+            self.left.remove(0);
+        }
+    }
+}
+
+impl Drop for Untold {
+    fn drop(&mut self) {
+        if !self.left.is_empty() {
+            let (of, left) = (self.of.clone(), std::mem::take(&mut self.left));
+            beside(move || drop(of.0.kept.change(None, |s| s.not_told(&left))));
+        }
     }
 }
 
@@ -474,30 +576,49 @@ struct Seen {
 }
 
 /// A job that runs. If this is dropped before its end, the job was stopped.
-struct Started<'a> {
-    of: &'a Upkeep,
+struct Started {
+    of: Upkeep,
+    /// Kept until the end is saved, so that no other program takes this run for one that crashed.
+    work: Arc<Held>,
     running: Option<Running>,
-    meter: &'a Meter,
+    meter: Arc<Meter>,
+    end: End,
 }
 
-impl Started<'_> {
-    fn end(&mut self, end: End) -> Result<(), String> {
-        let Some(running) = self.running.take() else { return Ok(()) };
-        let now = (self.of.0.clock)();
-        self.of.0.files.change(|s| s.end(&running, self.meter.spent(), end, now))
+impl Started {
+    fn new(of: Upkeep, work: Arc<Held>, job: &str, due: &Due, limits: Limits) -> Result<Started, Error> {
+        let mut begun = None;
+        let saved = of.0.kept.change(Some(&work), |s| begun = Some(s.begin(job, due, limits)));
+        let Some((running, most)) = begun else { return Err(saved.err().unwrap_or(Error::Other("Nothing began.".into()))) };
+        let meter = Arc::new(Meter { spent: AtomicU64::new(0), most });
+        let started = Started { of, work, running: Some(running), meter, end: End::Stopped };
+        // If it was saved without an answer, dropping this takes it back.
+        saved.map(|()| started)
+    }
+
+    fn late(&mut self) -> Option<Unsaved> {
+        let running = self.running.take()?;
+        Some(Unsaved { running, spent: self.meter.spent(), end: self.end.clone(), now: (self.of.0.clock)() })
+    }
+
+    fn save(&mut self) -> Result<(), Error> {
+        self.late().map_or(Ok(()), |late| self.of.save(&self.work, late))
     }
 }
 
-impl Drop for Started<'_> {
+impl Drop for Started {
     fn drop(&mut self) {
-        // If this can't be saved, the next look takes it for a crash.
-        let _ = self.end(End::Stopped);
+        if let Some(late) = self.late() {
+            let (of, work) = (self.of.clone(), self.work.clone());
+            // If this program ends before it is saved, the next look takes it for a crash.
+            beside(move || drop(of.save(&work, late)));
+        }
     }
 }
 
 async fn due(job: &Arc<dyn Job>, now: SystemTime) -> Result<Vec<Due>, String> {
     let job = job.clone();
-    tokio::task::spawn_blocking(move || job.due(now)).await.unwrap_or_else(|_| Err("it stopped unexpectedly".into()))
+    aside(move || job.due(now)).await?
 }
 
 /// A reason as it is saved and shown.
