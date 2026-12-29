@@ -1,0 +1,241 @@
+//! For the tests of all crates: one server for each run, and an empty database for each test. It is never the server of a user,
+//! since its folder lies in that of the build.
+//!
+//! The first run fetches PostgreSQL. After that, no network is needed.
+
+use crate::{link, wait, Error, Place, Server, MOST};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use tokio_postgres::Client;
+
+static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
+/// The databases of this run, each with the folder that it is for.
+static MADE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+fn folder() -> PathBuf {
+    let program = std::env::current_exe().unwrap_or_default();
+    // Cargo marks its folder with this file.
+    let target = program.ancestors().find(|p| p.join("CACHEDIR.TAG").is_file()).map(PathBuf::from);
+    target.unwrap_or_else(std::env::temp_dir).join("test-database")
+}
+
+/// The server of this run. It stops with the last one who has it.
+pub fn server() -> Arc<Server> {
+    let mut server = SERVER.lock().unwrap_or_else(PoisonError::into_inner);
+    server.upgrade().unwrap_or_else(|| {
+        let new = Arc::new(Server::start_with(&folder(), None, true, &|t| eprintln!("{t}")).unwrap());
+        *server = Arc::downgrade(&new);
+        new
+    })
+}
+
+/// A server of its own, for tests that stop or kill it. Its folder goes with it.
+pub struct Own {
+    server: Option<Arc<Server>>,
+    pub folder: PathBuf,
+    /// Whether it writes through to the disk, as that of a user does.
+    lasting: bool,
+}
+
+impl Own {
+    pub fn new(name: &str) -> Own {
+        // Has the program files, and a folder that the server can get to if the tests run as root.
+        let shared = server();
+        let folder = folder().join(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        drop(shared);
+        let mut own = Own { server: None, folder, lasting: false };
+        own.start();
+        own
+    }
+
+    /// One that is as slow as that of a user.
+    pub fn lasting(name: &str) -> Own {
+        let mut own = Own::new(name);
+        own.stop();
+        own.lasting = true;
+        own.start();
+        own
+    }
+
+    /// Ends the server at once, and copies its files as a power cut would leave them.
+    pub fn kill_and_copy(&self, name: &str) -> Own {
+        let pid = self.pid().unwrap();
+        kill_all(pid);
+        let folder = self.folder.with_file_name(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        copy_folder(&self.folder, &folder);
+        Own { server: None, folder, lasting: self.lasting }
+    }
+
+    /// Starts it, or joins those who use it, as another program would.
+    pub fn another(&self) -> Arc<Server> {
+        let programs = folder();
+        Arc::new(Server::start_with(&self.folder, Some(&programs), !self.lasting, &|_| {}).unwrap())
+    }
+
+    pub fn start(&mut self) {
+        self.server = Some(self.another());
+    }
+
+    pub fn stop(&mut self) {
+        self.server = None;
+    }
+
+    pub fn place(&self) -> Place {
+        Place::own(self.server.clone().unwrap())
+    }
+
+    /// The port that it listens on just now.
+    pub fn port(&self) -> u16 {
+        let config = self.place().config("port", "");
+        config.get_ports()[0]
+    }
+
+    /// Its address, as a user would name it, by way of another port.
+    pub fn address(&self, port: u16) -> String {
+        let config = self.place().config("address", "");
+        let password = String::from_utf8(config.get_password().unwrap().to_vec()).unwrap();
+        format!("postgresql://{}:{password}@127.0.0.1:{port}/postgres", config.get_user().unwrap())
+    }
+
+    /// As in a crash.
+    pub fn kill(&self) {
+        kill(self.pid().unwrap());
+    }
+
+    /// The process of the server, if it runs.
+    pub fn pid(&self) -> Option<u32> {
+        let file = std::fs::read_to_string(self.folder.join("data/postmaster.pid")).ok()?;
+        file.lines().next()?.trim().parse().ok()
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+/// Ends a process at once, with no time to clean up.
+pub fn kill(pid: u32) {
+    let (program, how) = if cfg!(windows) { ("taskkill", ["/F", "/PID"].as_slice()) } else { ("kill", ["-9"].as_slice()) };
+    let done = std::process::Command::new(program).args(how).arg(pid.to_string()).output().unwrap();
+    assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+}
+
+/// The same with all processes that it started.
+fn kill_all(pid: u32) {
+    if cfg!(windows) {
+        let done = std::process::Command::new("taskkill").args(["/F", "/T", "/PID", &pid.to_string()]).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        return;
+    }
+    let children = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().unwrap();
+    let children = String::from_utf8_lossy(&children.stdout).into_owned();
+    let of = |l: &str| l.trim().split_once(' ').filter(|(_, parent)| parent.trim() == pid.to_string()).map(|(p, _)| p.to_string());
+    let all: Vec<String> = children.lines().filter_map(of).chain([pid.to_string()]).collect();
+    // One that ended by itself in this moment is no failure.
+    let _ = std::process::Command::new("kill").arg("-9").args(&all).output().unwrap();
+}
+
+/// With the same owner, since the server refuses a folder of somebody else.
+fn copy_folder(from: &Path, to: &Path) {
+    if cfg!(unix) {
+        let done = std::process::Command::new("cp").arg("-a").args([from, to]).output().unwrap();
+        assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
+        return;
+    }
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        let to = to.join(e.file_name());
+        if e.path().is_dir() { copy_folder(&e.path(), &to) } else { std::fs::copy(e.path(), to).map(|_| ()).unwrap() }
+    }
+}
+
+fn client(server: &Server) -> Client {
+    link::connect(&server.config("postgres"), None).unwrap()
+}
+
+fn run(client: &Client, sql: &str) -> Result<(), Error> {
+    let done = wait(client.batch_execute(sql), MOST).ok_or(Error::Away("no answer".into()))?;
+    done.map_err(|e| Error::Refused(crate::text(&e)))
+}
+
+/// The database that belongs to this folder, which is a new and empty one the first time. Another program that is given the
+/// same folder gets the same one. Once the folder is gone, the next test takes the database away, be it of another program.
+pub fn place(folder: &Path) -> Place {
+    let server = server();
+    // By its path, so that a program that a test starts finds it too.
+    let sum = folder.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+    let name = format!("test_{sum:016x}");
+    let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+    let made = made.get_or_insert_default();
+    if !made.contains_key(folder) {
+        let client = client(&server);
+        made.retain(|f, _| f.parent().is_some_and(Path::exists));
+        let all = "SELECT datname::text, shobj_description(oid, 'pg_database') FROM pg_database WHERE datname LIKE 'test\\_%'";
+        for old in wait(client.query(all, &[]), MOST).unwrap().unwrap() {
+            // One without a note is just being made.
+            let (old, of): (String, Option<String>) = (old.get(0), old.get(1));
+            if of.is_some_and(|f| !Path::new(&f).parent().is_some_and(Path::exists)) {
+                // Another program can be at it too.
+                let _ = run(&client, &format!("DROP DATABASE IF EXISTS {old} WITH (FORCE)"));
+            }
+        }
+        if let Err(e) = run(&client, &format!("CREATE DATABASE {name}")) {
+            assert!(e.to_string().contains("42P04"), "{e}");
+        }
+        let _ = run(&client, &format!("COMMENT ON DATABASE {name} IS '{}'", folder.to_string_lossy().replace('\'', "''")));
+        made.insert(folder.into(), name.clone());
+    }
+    Place { server: Some(server), named: None, database: name }
+}
+
+fn aside(place: &Place) -> Client {
+    link::connect(&place.config("beside", ""), None).unwrap()
+}
+
+/// Runs this beside everything else, as a program would that heeds no lock.
+pub fn beside(place: &Place, sql: &str) {
+    run(&aside(place), sql).unwrap();
+}
+
+/// The first column of each row, which has to be text.
+pub fn ask(place: &Place, sql: &str) -> Vec<String> {
+    let client = aside(place);
+    let rows = wait(client.query(sql, &[]), MOST).unwrap().unwrap();
+    rows.iter().map(|r| r.get(0)).collect()
+}
+
+/// The folder with the files of its tables, with all in it that was written so far. Only for a server of ours.
+pub fn files(place: &Place) -> PathBuf {
+    beside(place, "CHECKPOINT");
+    let number = ask(place, "SELECT oid::text FROM pg_database WHERE datname = current_database()");
+    place.server.as_ref().unwrap().data().join("base").join(&number[0])
+}
+
+/// Copies all that is saved just now from one database to an empty one, as a power cut would leave it.
+pub fn copy(from: &Place, to: &Place) {
+    let (from, to) = (aside(from), aside(to));
+    let get = |client: &Client, sql: &str| -> Vec<String> {
+        wait(client.query(sql, &[]), MOST).unwrap().unwrap().iter().map(|r| r.get(0)).collect()
+    };
+    let tables = "SELECT tablename::text FROM pg_tables WHERE schemaname = 'misan' ORDER BY tablename";
+    run(&from, "BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+    for table in get(&from, tables) {
+        let rows = get(&from, &format!("SELECT coalesce(json_agg(t), '[]')::text FROM misan.{table} t")).remove(0);
+        run(&to, &format!("DELETE FROM misan.{table}")).unwrap();
+        let sql = format!("INSERT INTO misan.{table} SELECT * FROM json_populate_recordset(NULL::misan.{table}, $1::text::json)");
+        wait(to.execute(&sql, &[&rows]), MOST).unwrap().unwrap();
+    }
+    // Numbers go on after those that are there.
+    let columns = "SELECT format('SELECT setval(%L, (SELECT coalesce(max(%I), 0) + 1 FROM misan.%I), false)::text',
+                          pg_get_serial_sequence('misan.' || table_name, column_name), column_name, table_name)
+                   FROM information_schema.columns WHERE table_schema = 'misan' AND is_identity = 'YES'";
+    for sql in get(&to, columns) {
+        get(&to, &sql);
+    }
+}

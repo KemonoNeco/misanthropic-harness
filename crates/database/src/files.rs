@@ -1,0 +1,134 @@
+//! The program files of PostgreSQL: one version, fetched once and checked against the sum that is written here.
+
+use crate::Error;
+use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+const VERSION: &str = "18.7.0";
+const FROM: &str = "https://github.com/theseus-rs/postgresql-binaries/releases/download";
+/// How long to wait for the next piece of the download.
+const PAUSE: Duration = Duration::from_secs(60);
+
+/// The build for this system, with its SHA-256.
+fn build() -> Option<(&'static str, &'static str)> {
+    let arm = cfg!(target_arch = "aarch64");
+    if !arm && !cfg!(target_arch = "x86_64") {
+        return None;
+    }
+    Some(match (std::env::consts::OS, arm) {
+        ("windows", false) => ("x86_64-pc-windows-msvc", "6e054adb854dbed1f78f9933a1c65737d85a47d2446ce0e9b5f055fb3794fe5c"),
+        ("windows", true) => ("aarch64-pc-windows-msvc", "6226f348f07bd6d9b9928aab53ce3c694fde769633ebd805488866949adc562f"),
+        ("linux", false) => ("x86_64-unknown-linux-gnu", "53ca01952cb581145e4fb16b6b3b675da345a82879f350707b9f65863a0642f4"),
+        ("linux", true) => ("aarch64-unknown-linux-gnu", "6fcf45163aa044fe58597885b0e27c4b1614c53ad088d4d0ebbbfdf5df510eaf"),
+        ("macos", false) => ("x86_64-apple-darwin", "9cd649259d6bf4af60a235e772c83853df215b63f4c1967c2eed7f9376aefb89"),
+        ("macos", true) => ("aarch64-apple-darwin", "86456c0ed99d2466524eaa074db6580cf7d748b91042e252c83eaca9a9d216e7"),
+        _ => return None,
+    })
+}
+
+/// The folder with the program files, inside this one. Fetches them if they are not there. Without a network, the user can put
+/// the archive into the folder themselves. Whoever calls this makes sure that only one program does so at a time.
+pub(crate) fn get(folder: &Path, tell: &dyn Fn(&str)) -> Result<PathBuf, Error> {
+    let files = folder.join(format!("postgresql-{VERSION}"));
+    if files.is_dir() {
+        return Ok(files);
+    }
+    let none = || Error::Other(format!("There is no PostgreSQL for this system ({}). Name a server.", std::env::consts::OS));
+    let (target, sum) = build().ok_or_else(none)?;
+    let name = format!("postgresql-{VERSION}-{target}.tar.gz");
+    let archive = match std::fs::read(folder.join(&name)) {
+        Ok(there) => there,
+        Err(_) => {
+            let address = format!("{FROM}/{VERSION}/{name}");
+            tell(&format!("Fetching PostgreSQL {VERSION} once, from {address}"));
+            fetch(address.clone()).map_err(|e| {
+                let by_hand = format!("Without a network, put {name} into {} yourself.", folder.display());
+                Error::Other(format!("PostgreSQL can't be fetched from {address}: {e}. {by_hand}"))
+            })?
+        }
+    };
+    let is: String = Sha256::digest(&archive).iter().map(|b| format!("{b:02x}")).collect();
+    if is != sum {
+        return Err(Error::Other(format!("{name} is not what it should be. Its SHA-256 is {is}, not {sum}.")));
+    }
+    tell("Unpacking PostgreSQL");
+    let unpacked = folder.join("unpacking");
+    let done = unpack(&archive, &unpacked).and_then(|()| moved(&unpacked, &files));
+    let _ = std::fs::remove_dir_all(&unpacked);
+    done.map_err(|e| Error::Other(format!("PostgreSQL can't be unpacked in {}: {e}", folder.display())))?;
+    Ok(files)
+}
+
+fn fetch(address: String) -> Result<Vec<u8>, String> {
+    let all = async move {
+        let client = reqwest::Client::builder().connect_timeout(PAUSE).read_timeout(PAUSE).build()?;
+        Ok(client.get(address).send().await?.error_for_status()?.bytes().await?.to_vec())
+    };
+    let run = || {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        runtime.block_on(all).map_err(|e: reqwest::Error| {
+            let why = std::iter::successors(Some(&e as &dyn std::error::Error), |e| e.source());
+            why.map(|e| e.to_string()).collect::<Vec<_>>().join(": ")
+        })
+    };
+    // In a thread, since whoever calls may be async and have a runtime already.
+    std::thread::scope(|s| s.spawn(run).join()).unwrap_or_else(|_| Err("the download broke off".into()))
+}
+
+/// Without the outermost folder, and without what the server doesn't need: headers, and tools in folders beside the programs.
+fn unpack(archive: &[u8], to: &Path) -> io::Result<()> {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to)?;
+    for entry in tar::Archive::new(GzDecoder::new(archive)).entries()? {
+        let mut entry = entry?;
+        let path: PathBuf = entry.path()?.components().skip(1).collect();
+        if !path.components().all(|c| matches!(c, Component::Normal(_))) {
+            return Err(io::Error::other(format!("{} leads out of the folder", path.display())));
+        }
+        let is_file = !entry.header().entry_type().is_dir();
+        let skip = path.starts_with("include") || (path.starts_with("bin") && path.components().count() > 2);
+        if !is_file || skip {
+            continue;
+        }
+        let place = to.join(&path);
+        std::fs::create_dir_all(place.parent().unwrap_or(to))?;
+        if entry.header().entry_type().is_hard_link() {
+            // Its target is named from the outermost folder on.
+            let from: PathBuf = entry.link_name()?.unwrap_or_default().components().skip(1).collect();
+            std::fs::copy(to.join(from), place)?;
+        } else {
+            entry.unpack(place)?;
+        }
+    }
+    Ok(())
+}
+
+/// A virus scanner on Windows holds new programs for a moment, so this is tried again.
+fn moved(from: &Path, to: &Path) -> io::Result<()> {
+    let mut left = 100;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && left > 0 => left -= 1,
+            done => return done,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_archive_that_is_not_the_right_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, _) = build().unwrap();
+        std::fs::write(dir.path().join(format!("postgresql-{VERSION}-{target}.tar.gz")), "something else").unwrap();
+        let e = get(dir.path(), &|_| {}).unwrap_err().to_string();
+        assert!(e.contains("not what it should be"), "{e}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}
