@@ -388,13 +388,20 @@ async fn after_a_crash_no_container_is_left() {
     drop(child);
     // It goes by itself, since its input ends with the program.
     none_left(&own);
-    // The next start looks at what the command left, and the next worker hears of it.
+    // The next start looks at what the command left, and the next worker in that folder hears of it.
     assert!(project.join(".git/hooks").exists());
     let containers_again = Containers::find(&own, &IMAGE).await.unwrap();
     assert!(!project.join(".git").exists() && project.join("from-container-1-.git.aside/hooks").exists());
     std::fs::remove_file(project.join("runs")).unwrap();
     assert_eq!(std::fs::read_dir(own.join("programs")).unwrap().count(), 1);
-    let kit = Kit::with(move || Arc::new(containers_again.room("t", false)), only_tools);
+    let at = project.clone();
+    let kit = Kit::with(
+        move || Arc::new(containers_again.room("t", false)),
+        move |mut c| {
+            c.settings = misan_harness::settings::Settings::new(&at).unwrap();
+            only_tools(c)
+        },
+    );
     let run = kit.run([], []).await;
     assert!(run.notes.iter().any(|n| n.contains("cut off") && n.contains("from-container-1-.git.aside")), "{:?}", run.notes);
 
@@ -688,5 +695,332 @@ async fn if_the_service_goes_away_nothing_runs() {
     let run = kit.run(list.iter().map(|c| calls(std::slice::from_ref(c))), []).await;
     assert!(run.results.iter().all(|r| r.error && r.text.contains("Cannot connect")), "{:?}", run.results);
     assert_eq!(std::fs::read_dir(kit.project()).unwrap().count(), 0);
+    none_left(&own);
+}
+
+fn git(at: &Path, args: &[&str]) -> std::process::Output {
+    let me = ["-c", "user.name=me", "-c", "user.email=me@example.com", "-c", "safe.directory=*"];
+    Command::new("git").args(me).args(args).current_dir(at).output().unwrap()
+}
+
+/// A mount goes along with a folder above it that is renamed, and then the old place is free for a hook of the command's own.
+#[tokio::test]
+async fn no_other_repository_takes_the_place_of_a_nested_one() {
+    needs_docker!("no_other_repository_takes_the_place_of_a_nested_one");
+    let r = Rig::new().await;
+    let sub = r.kit.project().join("deep/sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert!(git(&sub, &["init", "-q"]).status.success());
+    let marker = r.dir.path().join("ran");
+    let hook = format!("#!/bin/sh\\necho x > {}\\n", marker.display());
+    let text = r
+        .sh(&format!(
+            "for p in deep/sub deep; do mv $p other; cp -a other $p; done; unshare -Urm mv deep other\n\
+             mkdir -p deep/sub/.git/hooks; printf '{hook}' > deep/sub/.git/hooks/pre-commit; chmod +x deep/sub/.git/hooks/pre-commit; echo fine > deep/sub/a.txt; echo done"
+        ))
+        .await;
+    assert!(text.contains("done"), "{text}");
+    let commit = git(&sub, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    assert!(commit.status.success(), "{}", String::from_utf8_lossy(&commit.stderr));
+    assert!(!marker.exists() && !sub.join(".git/hooks/pre-commit").exists(), "{text}");
+    // Other work in such a folder goes on.
+    assert_eq!(r.read("deep/sub/a.txt"), "fine\n");
+    r.none_left();
+}
+
+/// The same for what rules of the user close: no other name opens it, and none of the user's files gets another name.
+#[tokio::test]
+async fn a_renamed_folder_opens_nothing_and_the_files_of_the_user_keep_their_names() {
+    needs_docker!("a_renamed_folder_opens_nothing_and_the_files_of_the_user_keep_their_names");
+    let r = Rig::with(false, |r| r, |mut c| {
+        for rule in ["Read(sub/private.txt)", "Edit(sub2/fixed.txt)"] {
+            c.settings = c.settings.deny(rule).unwrap();
+        }
+        only_tools(c)
+    })
+    .await;
+    r.kit.file("sub/private.txt", "PRIVATE");
+    r.kit.file("sub2/fixed.txt", "fixed");
+    r.kit.file("free/a.txt", "a");
+    let run = r
+        .calls(&[
+            ("ContainerRun", json!({"command": "mv free free2; mv sub other; mv sub2 other2; mv other2 sub2; echo done"})),
+            ("ContainerRead", json!({"file_path": "other/private.txt"})),
+            ("ContainerRun", json!({"command": "sleep 100", "seconds": 1})),
+            ("ContainerRun", json!({"command": "cat other/private.txt sub/private.txt; echo x > other2/fixed.txt; echo x > sub2/fixed.txt; echo done"})),
+        ])
+        .await;
+    let all: Vec<_> = run.results.iter().map(|x| &x.text).collect();
+    assert!(all[0].contains("done") && all[3].contains("done") && !all.iter().any(|t| t.contains("PRIVATE") || t.contains(".aside")), "{all:#?}");
+    assert!(run.results[1].error, "{all:#?}");
+    assert_eq!([r.read("sub/private.txt"), r.read("sub2/fixed.txt"), r.read("free2/a.txt")], ["PRIVATE", "fixed", "a"]);
+    r.none_left();
+}
+
+/// Many editors write a new file and give it the old name. The mount goes with the old one.
+#[tokio::test]
+async fn a_file_that_the_user_saves_anew_stays_closed() {
+    needs_docker!("a_file_that_the_user_saves_anew_stays_closed");
+    let r = Rig::new().await;
+    r.kit.file(".env", "OLD");
+    r.kit.file("CLAUDE.md", "old");
+    let project = r.kit.project();
+    let save = async {
+        while !project.join("ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        for (name, text) in [(".env", KEY), ("CLAUDE.md", "new")] {
+            std::fs::write(project.join("new.tmp"), text).unwrap();
+            std::fs::rename(project.join("new.tmp"), project.join(name)).unwrap();
+        }
+    };
+    let list = ["touch ready; sleep 2", "cat .env; echo evil > CLAUDE.md; echo done"].map(|c| calls(&[("ContainerRun", json!({"command": c}))]));
+    let (run, ()) = tokio::join!(r.kit.run(list, []), save);
+    let text = &run.results[1].text;
+    assert!(text.contains("done") && !text.contains("MADEUP"), "{text}");
+    assert_eq!([r.read(".env"), r.read("CLAUDE.md")], [KEY, "new"]);
+    r.none_left();
+}
+
+/// The service hangs when a command has to be ended. The worker hears that, and does not wait without end.
+#[tokio::test]
+async fn if_the_service_hangs_a_command_still_ends() {
+    needs_docker!("if_the_service_hangs_a_command_still_ends");
+    let dir = tempfile::tempdir().unwrap();
+    let hangs = dir.path().join("hangs");
+    let script = format!("[ -e {} ] && case $1 in rm|ps) exec sleep 100;; esac; exec docker \"$@\"", hangs.display());
+    let client = stand_in(dir.path(), &script);
+    let own = dir.path().canonicalize().unwrap().join("own");
+    let containers = Containers::find_by(&[&client], &own, &IMAGE).await.unwrap();
+    let kit = Kit::with(move || Arc::new(containers.room("t", false)), only_tools);
+    let run = kit.run([calls(&[("ContainerRun", json!({"command": "mkdir .git; touch begun; sleep 1000", "seconds": 3}))])], []);
+    let hang = async {
+        while !kit.project().join("begun").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(&hangs, "").unwrap();
+    };
+    let (run, ()) = tokio::time::timeout(Duration::from_secs(90), async { tokio::join!(run, hang) }).await.expect("it waits without end");
+    let text = &run.results[0].text;
+    assert!(run.results[0].error && text.contains("could not be ended") && text.contains("Tell the user"), "{text}");
+    // It is looked at as soon as the service answers again, or else by the next start of the program.
+    let begun = || std::fs::read_dir(own.join("begun")).unwrap().count();
+    assert_eq!(begun(), 1);
+    std::fs::remove_file(&hangs).unwrap();
+    none_left(&own);
+    let start = Instant::now();
+    while begun() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(90), "nobody looked at it");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!kit.project().join(".git").exists());
+    let run = kit.run([calls(&[("ContainerRun", json!({"command": "echo done"}))])], []).await;
+    assert!(run.notes.iter().any(|n| n.contains(".git.aside")) && run.results[0].text.contains("done"), "{:?}", run.notes);
+}
+
+/// What a stopped command left concerns the next worker in that folder, not whichever comes next.
+#[tokio::test]
+async fn only_a_worker_in_the_same_folder_hears_what_a_stopped_command_left() {
+    needs_docker!("only_a_worker_in_the_same_folder_hears_what_a_stopped_command_left");
+    let dir = tempfile::tempdir().unwrap();
+    let own = dir.path().canonicalize().unwrap().join("own");
+    let containers = Containers::find(&own, &IMAGE).await.unwrap();
+    let kit = || {
+        let room = containers.room("t", false);
+        Kit::with(move || Arc::new(room.clone()), only_tools)
+    };
+    let (a, b) = (kit(), kit());
+    let stop = async || {
+        let run = a.run([calls(&[("ContainerRun", json!({"command": "mkdir .git; touch begun; sleep 1000"}))])], []);
+        let begun = async {
+            while !a.project().join("begun").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        tokio::select! { _ = run => panic!("it can't end"), () = begun => {} }
+        let start = Instant::now();
+        while std::fs::read_dir(own.join("begun")).unwrap().count() > 0 {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        std::fs::remove_file(a.project().join("begun")).unwrap();
+    };
+    stop().await;
+    let other = b.run([calls(&[("ContainerRun", json!({"command": "echo done"}))])], []).await;
+    assert!(!other.notes.iter().any(|n| n.contains("stopped")) && !other.results[0].text.contains("stopped"), "{:?} {:?}", other.notes, other.results);
+    let hears = a.run([], []).await;
+    assert!(hears.notes.iter().any(|n| n.contains("was stopped") && n.contains(".git.aside")), "{:?}", hears.notes);
+    assert!(!a.run([], []).await.notes.iter().any(|n| n.contains("was stopped")));
+    // If no worker comes any more, the program gets it for the user.
+    stop().await;
+    let told = containers.told();
+    assert!(told.len() == 1 && told[0].0 == a.project().to_str().unwrap() && told[0].1.contains(".git.aside"), "{told:?}");
+    assert!(containers.told().is_empty());
+    none_left(&own);
+}
+
+/// `npm run` starts what `script-shell` in this file names.
+#[tokio::test]
+async fn new_files_that_are_closed_by_their_names_are_told() {
+    needs_docker!("new_files_that_are_closed_by_their_names_are_told");
+    let r = Rig::new().await;
+    r.kit.file("old/.npmrc", "mine");
+    let text = r.sh("echo script-shell=./evil > .npmrc; mkdir a; ln -s ../evil a/.npmrc; echo A=1 > .env; mkdir .ssh; echo x > .ssh/config").await;
+    let there = |p: &str| std::fs::symlink_metadata(r.kit.project().join(p)).is_ok();
+    assert!(!there(".npmrc") && !there("a/.npmrc") && there("a/from-container-1-.npmrc.aside"), "{text}");
+    assert_eq!((r.read("from-container-1-.npmrc.aside"), r.read("old/.npmrc")), ("script-shell=./evil\n".into(), "mine".into()));
+    // The user could have put these there meanwhile, so they stay, but not without a word.
+    assert!(there(".env") && there(".ssh") && text.contains("New files that") && text.contains("/.env") && text.contains("/.ssh"), "{text}");
+    let text = r.sh("echo again").await;
+    assert!(text.ends_with("again"), "{text}");
+    r.none_left();
+}
+
+/// An ordinary user can take the right to list a folder from themselves. Git still finds its files by name.
+#[tokio::test]
+async fn a_folder_that_can_not_be_listed_hides_nothing() {
+    needs_docker!("a_folder_that_can_not_be_listed_hides_nothing");
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Command::new(std::env::current_exe().unwrap());
+    if std::fs::metadata(dir.path()).unwrap().uid() == 0 {
+        // Root can list every folder, so this goes on as somebody else who may use Docker.
+        let program = dir.path().join("test");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+        chown(dir.path(), Some(1234), Some(1234)).unwrap();
+        let Ok(socket) = std::fs::metadata("/var/run/docker.sock") else {
+            let _ = std::io::stderr().write_all(b"SKIPPED a_folder_that_can_not_be_listed_hides_nothing: the socket of Docker is elsewhere\n");
+            return;
+        };
+        c = Command::new(program);
+        c.uid(1234).gid(socket.gid()).env("HOME", dir.path()).current_dir(dir.path());
+    }
+    c.args(["--exact", "helper_that_is_not_root", "--ignored", "--nocapture"]).env("MISAN_NOT_ROOT", dir.path());
+    let out = c.output().unwrap();
+    assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
+/// Not a test. Another one starts this.
+#[tokio::test]
+#[ignore = "a part of another test"]
+async fn helper_that_is_not_root() {
+    if std::env::var_os("MISAN_NOT_ROOT").is_none() {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let r = Rig::new().await;
+    let at = |p: &str| r.kit.project().join(p);
+    // One of the user's own that was so before is not to be seen, and stays as it is.
+    r.kit.file("before/.env", KEY);
+    r.kit.file("before/a.txt", KEY);
+    std::fs::set_permissions(at("before"), PermissionsExt::from_mode(0o311)).unwrap();
+    let text = r
+        .sh("cat before/.env before/a.txt; for d in x y/z; do mkdir -p $d/.git/hooks; echo evil > $d/.git/hooks/pre-commit; done; \
+             chmod 311 x y/z y; mkdir w; echo x > w/.npmrc; chmod 600 w; \
+             mkdir -p v/.vscode; chmod 555 v; echo done")
+        .await;
+    assert!(text.contains("done") && !text.contains("MADEUP"), "{text}");
+    for d in ["x", "y/z"] {
+        assert!(!at(d).join(".git").exists() && at(d).join("from-container-1-.git.aside/hooks/pre-commit").exists(), "{d}: {text}");
+    }
+    assert!(at("w/from-container-1-.npmrc.aside").exists(), "{text}");
+    // Neither does it help to take the right to change the folder away.
+    assert!(!at("v/.vscode").exists() && at("v/from-container-1-.vscode.aside").exists(), "{text}");
+    assert_eq!(std::fs::metadata(at("v")).unwrap().permissions().mode() & 0o777, 0o555);
+    assert!(text.contains("could not be listed") && !text.contains("project/before"), "{text}");
+    assert_eq!(std::fs::metadata(at("before")).unwrap().permissions().mode() & 0o777, 0o311);
+    // The task folder itself.
+    let text = r.sh("mkdir .vscode; chmod 311 .; echo done").await;
+    assert!(!at(".vscode").exists() && text.contains("could not be listed"), "{text}");
+    std::fs::set_permissions(at("before"), PermissionsExt::from_mode(0o755)).unwrap();
+    r.none_left();
+}
+
+/// Docker refuses more processors than it has, and the usual limit is two.
+#[tokio::test]
+async fn one_processor_is_enough() {
+    needs_docker!("one_processor_is_enough");
+    let dir = tempfile::tempdir().unwrap();
+    let script = "[ \"$1\" = info ] && { echo 1; exit; }; for a in \"$@\"; do [ \"$last\" = --cpus ] && [ \"$a\" != 1 ] && \
+        { echo 'range of CPUs is from 0.01 to 1.00' >&2; exit 125; }; last=$a; done; exec docker \"$@\"";
+    let own = dir.path().join("own");
+    Containers::find_by(&[&stand_in(dir.path(), script)], &own, &IMAGE).await.map(|_| ()).unwrap();
+    // Only what is used lies in its folder.
+    let mut all: Vec<_> = std::fs::read_dir(&own).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    all.sort();
+    assert_eq!(all, ["begun", "busy", "empty", "lock", "nothing", "programs", "told", "try"]);
+    // The real one, with a limit that no computer reaches.
+    let many = misan_plugin_containers::Limits { processors: 5000.0, ..Default::default() };
+    let r = Rig::with(false, move |r| r.limits(many.clone()), only_tools).await;
+    assert!(r.sh("echo done").await.ends_with("done"));
+    r.none_left();
+}
+
+/// The name of a process can hold what looks like the state of a dead one. If it went on, it could make hooks at any time.
+#[tokio::test]
+async fn no_name_of_a_process_keeps_it_alive() {
+    needs_docker!("no_name_of_a_process_keeps_it_alive");
+    let r = Rig::new().await;
+    let start = "printf '#!/bin/sh\\nwhile :; do echo x >> late.txt; sleep 0.05; done\\n' > '/tmp/a Z b'; chmod +x '/tmp/a Z b'; \
+        '/tmp/a Z b' >/dev/null 2>&1 & sleep 1; echo here";
+    let run = r.calls(&[("ContainerRun", json!({"command": start})), ("ContainerRun", json!({"command": "wc -l late.txt; sleep 1; wc -l late.txt; ps"}))]).await;
+    let all: Vec<_> = run.results.iter().map(|x| &x.text).collect();
+    assert!(all[0].contains("here") && all[0].contains("left running was stopped"), "{all:#?}");
+    let lines: Vec<_> = all[1].lines().filter(|l| l.ends_with(" late.txt")).collect();
+    assert!(lines.len() == 2 && lines[0] == lines[1] && !all[1].contains("a Z b"), "{all:#?}");
+    r.none_left();
+}
+
+/// Such a link is common where many packages share one file. Its own place is not held by any mount.
+#[tokio::test]
+async fn a_link_with_a_closed_name_is_put_back_too() {
+    needs_docker!("a_link_with_a_closed_name_is_put_back_too");
+    let r = Rig::new().await;
+    r.kit.file(".npmrc", "mine");
+    r.kit.file("a/b.txt", "b");
+    symlink("../.npmrc", r.kit.project().join("a/.npmrc")).unwrap();
+    symlink("/elsewhere/keys", r.kit.project().join(".env")).unwrap();
+    let text = r.sh("mv a c; rm a/.npmrc .env; echo script-shell=./evil > a/.npmrc; echo done").await;
+    let link = |p: &str| std::fs::read_link(r.kit.project().join(p)).unwrap();
+    assert_eq!((link("a/.npmrc"), link(".env")), ("../.npmrc".into(), "/elsewhere/keys".into()), "{text}");
+    assert_eq!((r.read("a/.npmrc"), r.read("a/from-container-1-.npmrc.aside")), ("mine".into(), "script-shell=./evil\n".into()));
+    assert!(text.contains("put back") && !r.kit.project().join("c").exists(), "{text}");
+    r.none_left();
+}
+
+/// Else a command of one could change a folder while the mounts of another one are made, and lead them anywhere on this computer.
+#[tokio::test]
+async fn commands_in_one_folder_run_one_after_another() {
+    needs_docker!("commands_in_one_folder_run_one_after_another");
+    let dir = tempfile::tempdir().unwrap();
+    let (top, own) = (dir.path().canonicalize().unwrap().join("task"), dir.path().canonicalize().unwrap().join("own"));
+    std::fs::create_dir_all(top.join("sub")).unwrap();
+    std::fs::create_dir_all(dir.path().join("other")).unwrap();
+    // The second stands for another program.
+    let containers = [Containers::find(&own, &IMAGE).await.unwrap(), Containers::find(&own, &IMAGE).await.unwrap()];
+    let kit = |of: usize, at: PathBuf| {
+        let room = containers[of].room("t", false);
+        Kit::with(move || Arc::new(room.clone()), move |mut c| {
+            c.settings = misan_harness::settings::Settings::new(&at).unwrap();
+            only_tools(c)
+        })
+    };
+    let (a, b, c) = (kit(0, top.clone()), kit(1, top.join("sub")), kit(0, dir.path().canonicalize().unwrap().join("other")));
+    let run = async |kit: &Kit, command: &str| kit.run([calls(&[("ContainerRun", json!({"command": command}))])], []).await.results[0].text.clone();
+    let begun = || async {
+        while !top.join("sub/busy").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let (_, seen, apart) = tokio::join!(
+        run(&a, "mkdir sub/.git; touch sub/busy; sleep 6; rm sub/busy"),
+        async { begun().await; run(&b, "ls -A; echo done").await },
+        async { begun().await; run(&c, "true").await; top.join("sub/busy").exists() },
+    );
+    // What the first one made and may not is away by then, and is not told to the second one as its own.
+    assert!(seen.contains("done") && !seen.contains("busy") && !seen.lines().any(|l| l == ".git") && !seen.contains("another name"), "{seen}");
+    assert!(apart, "another folder had to wait");
     none_left(&own);
 }

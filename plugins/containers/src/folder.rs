@@ -23,6 +23,28 @@ pub struct Look {
     pub fixed: BTreeSet<PathBuf>,
     /// All that only the user may change or allow, and where it leads if it is a link.
     pub kept: BTreeMap<PathBuf, Option<PathBuf>>,
+    /// What is closed by its name or a rule, and where it leads if it is a link.
+    closed: BTreeMap<PathBuf, Option<PathBuf>>,
+    /// What was put aside after a command.
+    aside: BTreeSet<PathBuf>,
+    /// Folders that could not be looked at, such as one without the right to list it. What is in there can still be opened by its name.
+    shut: BTreeSet<PathBuf>,
+    /// The folders that hold any of these. Each is a mount of its own, since a folder that is one can't be renamed inside. Else its files
+    /// would go along to a name that no rule knows, and a command could put something else in their old place.
+    pub held: BTreeSet<PathBuf>,
+    /// Which file each of the mounts is.
+    which: BTreeMap<PathBuf, Which>,
+}
+
+/// Tells a file from another one that has its name later. The number alone is soon used again.
+type Which = ((u64, u64), Option<SystemTime>);
+
+fn which(m: &std::fs::Metadata) -> Which {
+    #[cfg(unix)]
+    let number = (std::os::unix::fs::MetadataExt::dev(m), std::os::unix::fs::MetadataExt::ino(m));
+    #[cfg(not(unix))]
+    let number = (0, 0);
+    (number, m.created().ok())
 }
 
 /// Whether this is something else than a file, folder or link, such as the socket of a service.
@@ -51,17 +73,35 @@ impl Look {
         // With each folder, whether all that is in it can't be changed anyway.
         let mut left = vec![(folder.to_path_buf(), false)];
         while let Some((dir, is_fixed)) = left.pop() {
-            // What this user can't open is closed inside too. A folder can also be gone by now.
-            for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let mut all = vec![];
+            // It can also be gone by now.
+            let mut is_shut = |e: io::Error| (e.kind() != io::ErrorKind::NotFound).then(|| look.shut.insert(dir.clone()));
+            match std::fs::read_dir(&dir) {
+                Ok(list) => all.extend(list.filter_map(|e| e.map_err(&mut is_shut).ok())),
+                Err(e) => _ = is_shut(e),
+            }
+            for e in all {
                 let path = e.path();
-                let Ok(m) = std::fs::symlink_metadata(&path) else { continue };
+                let m = match std::fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        if e.kind() != io::ErrorKind::NotFound {
+                            look.shut.insert(dir.clone());
+                        }
+                        continue;
+                    }
+                };
                 // What was put aside may be by the user after all, and hold keys in a folder whose name told that.
                 let closed = settings.stays_closed(&path) || is_aside(&path);
+                let to = if m.is_symlink() { std::fs::read_link(&path).ok() } else { None };
+                if is_aside(&path) {
+                    look.aside.insert(path.clone());
+                } else if closed {
+                    look.closed.insert(path.clone(), to.clone());
+                }
                 // A link to such a file counts as the file does, which the settings only know by its own name.
                 let stays = settings.stays_as_it_is(&path) || (m.is_symlink() && path.canonicalize().is_ok_and(|p| settings.stays_as_it_is(&p)));
-                // Nothing runs what holds keys, and the user could have put it there just now, so it stays where it is, closed.
                 if stays && !closed && !is_fixed {
-                    let to = if m.is_symlink() { std::fs::read_link(&path).ok() } else { None };
                     look.kept.insert(path.clone(), to);
                 }
                 if m.is_symlink() {
@@ -87,6 +127,7 @@ impl Look {
                 }
             }
         }
+        look.hidden.extend(look.shut.iter().map(|p| (p.clone(), true)));
         look.by_other_names(several, folder);
         // What is in a folder that is not to be seen needs nothing more.
         let folders: Vec<_> = look.hidden.iter().filter(|(_, d)| **d).map(|(p, _)| p.clone()).collect();
@@ -95,19 +136,36 @@ impl Look {
         let hidden = std::mem::take(&mut look.hidden);
         look.fixed.retain(|p| !is_in(p) && !hidden.contains_key(p));
         look.hidden = hidden;
+        look.hold(folder);
         look
     }
 
+    fn hold(&mut self, folder: &Path) {
+        let all = self.hidden.keys().chain(&self.fixed).chain(self.kept.keys()).chain(self.closed.keys());
+        let above = all.flat_map(|p| p.ancestors().skip(1).take_while(|a| *a != folder && a.starts_with(folder)));
+        // In a folder that can only be read, nothing is renamed, and a mount of its own could be written to.
+        let is_free = |p: &&Path| !p.ancestors().any(|a| self.fixed.contains(a) || self.hidden.contains_key(a));
+        self.held = above.filter(is_free).map(|p| p.to_path_buf()).collect();
+        let mounts = self.hidden.keys().chain(&self.fixed).chain(&self.held);
+        self.which = mounts.filter_map(|p| Some((p.clone(), which(&std::fs::symlink_metadata(p).ok()?)))).collect();
+    }
+
     /// Says why this can't be mounted, if it is too much.
-    pub fn fits(&self) -> Result<(), String> {
+    pub fn fits(&self, folder: &Path) -> Result<(), String> {
+        if self.shut.contains(folder) {
+            return Err(format!("The task folder {} can't be listed, so nobody knows what in it has to be closed", display(folder)));
+        }
         let mounts = self.hidden.len() + self.fixed.len();
-        if mounts <= MOST_MOUNTS {
+        if mounts <= MOST_MOUNTS && self.held.len() <= 4 * MOST_MOUNTS {
             return Ok(());
         }
         let one = self.fixed.iter().chain(self.hidden.keys()).next().map(|p| display(p)).unwrap_or_default();
         Err(format!(
-            "The task folder holds {mounts} files that a container must not see or change, and {MOST_MOUNTS} is the most. Such a file has a \
-             second name elsewhere, holds keys, or says what programs do. One is {one}. Use a smaller folder, or a copy of this one"
+            "The task folder holds {mounts} files that a container must not see or change, in {} folders, and {MOST_MOUNTS} is the most, in {}. \
+             Such a file has a second name elsewhere, holds keys, or says what programs do. One is {one}. Use a smaller folder, or a copy of \
+             this one",
+            self.held.len(),
+            4 * MOST_MOUNTS
         ))
     }
 
@@ -145,9 +203,11 @@ impl Look {
         found
     }
 
-    /// Whether a container that was started with this keeps all of `other` closed too.
+    /// Whether a container that was started with this keeps all of `other` closed too, and nothing else. A mount goes with its file, so
+    /// one that was saved anew under the same name is open, as many editors do it.
     pub fn covers(&self, other: &Look) -> bool {
-        other.hidden.keys().all(|p| self.hidden.contains_key(p)) && other.fixed.is_subset(&self.fixed)
+        let same = other.which.iter().all(|(p, which)| self.which.get(p) == Some(which));
+        same && self.hidden == other.hidden && other.fixed.is_subset(&self.fixed) && other.held.is_subset(&self.held)
     }
 }
 
@@ -158,10 +218,53 @@ pub struct Begun {
     /// What was there before of what only the user may allow: the names as Rust writes them for a debugger, since not each name is
     /// text, and where links lead.
     kept: BTreeSet<(String, Option<String>)>,
+    /// The same for what was closed, and for folders that could not be looked at.
+    closed: BTreeSet<String>,
+    shut: BTreeSet<String>,
+    aside: BTreeSet<String>,
     /// The links among them. Nothing holds a link as it is in a container, so they are made again afterwards.
     links: Vec<(String, String)>,
     /// When the command is over at the latest.
     until: SystemTime,
+}
+
+/// Programs obey these in a project though they can hold keys: with `script-shell`, `npm run` starts whatever the file names.
+const OBEYED: &[&str] = &[".npmrc"];
+
+fn is_obeyed(p: &Path) -> bool {
+    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| OBEYED.iter().any(|o| o.eq_ignore_ascii_case(n)))
+}
+
+/// Names for a text. A command can make thousands of files.
+fn some(all: &[String]) -> String {
+    const MOST: usize = 40;
+    let more = if all.len() > MOST { format!(", and {} more", all.len() - MOST) } else { String::new() };
+    all[..all.len().min(MOST)].join(", ") + &more
+}
+
+/// Lets this user look into a folder of theirs.
+#[cfg(unix)]
+fn open_up(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::symlink_metadata(folder)?.permissions().mode();
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode | 0o700))
+}
+
+#[cfg(not(unix))]
+fn open_up(_: &Path) -> io::Result<()> {
+    Err(io::Error::other("its rights are not changed on this system"))
+}
+
+/// Changes something in the folder of `path`, also if a command took the right to do so away. It is away again afterwards.
+fn change_in(path: &Path, act: impl Fn() -> io::Result<()>) -> io::Result<()> {
+    match (act(), path.parent()) {
+        (Err(e), Some(dir)) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let before = std::fs::symlink_metadata(dir)?.permissions();
+            open_up(dir)?;
+            act().and(std::fs::set_permissions(dir, before))
+        }
+        (done, _) => done,
+    }
 }
 
 fn entry(p: &Path, to: Option<&Path>) -> (String, Option<String>) {
@@ -170,9 +273,16 @@ fn entry(p: &Path, to: Option<&Path>) -> (String, Option<String>) {
 
 impl Begun {
     pub fn new(folder: &Path, look: &Look, until: SystemTime) -> Begun {
-        let links = look.kept.iter().filter_map(|(p, to)| Some((p.to_str()?.into(), to.as_ref()?.to_str()?.into())));
+        let links = look.kept.iter().chain(&look.closed).filter_map(|(p, to)| Some((p.to_str()?.into(), to.as_ref()?.to_str()?.into())));
         let kept = look.kept.iter().map(|(p, to)| entry(p, to.as_deref())).collect();
-        Begun { folder: folder.to_string_lossy().into_owned(), kept, links: links.collect(), until }
+        let closed = look.closed.keys().map(|p| format!("{p:?}")).collect();
+        let names = |of: &BTreeSet<PathBuf>| of.iter().map(|p| format!("{p:?}")).collect();
+        let (shut, aside) = (names(&look.shut), names(&look.aside));
+        Begun { folder: folder.to_string_lossy().into_owned(), kept, closed, shut, aside, links: links.collect(), until }
+    }
+
+    pub fn folder(&self) -> &str {
+        &self.folder
     }
 
     /// After a cut. The rules of that session are gone, but not what only the user may ever allow.
@@ -188,7 +298,20 @@ impl Begun {
     /// folder under another name, so nothing is lost. Gives what is to be said about that.
     pub fn put_aside(&self, settings: &Settings, until: Option<SystemTime>) -> String {
         let (mut moved, mut left): (Vec<(PathBuf, PathBuf)>, Vec<String>) = (vec![], vec![]);
-        let mut again = vec![];
+        let (mut again, mut opened, mut tried) = (vec![], vec![], BTreeSet::new());
+        let is_later = |p: &Path| until.zip(std::fs::symlink_metadata(p).and_then(|m| m.created()).ok()).is_some_and(|(until, made)| made > until);
+        // A folder that can't be listed could hold anything, also in others below it.
+        let look = loop {
+            let look = Look::at(Path::new(&self.folder), settings);
+            let shut = look.shut.iter().filter(|p| !self.shut.contains(&format!("{p:?}")) && !is_later(p));
+            let new: Vec<_> = shut.filter(|p| tried.insert((*p).clone())).cloned().collect();
+            if new.is_empty() {
+                break look;
+            }
+            opened.extend(new.into_iter().filter_map(|p| open_up(&p).is_ok().then_some(p)));
+        };
+        opened.retain(|p| !look.shut.contains(p));
+        left.extend(tried.iter().filter(|p| look.shut.contains(*p)).map(|p| format!("{}, a folder that can't be looked into", display(p))));
         for (link, to) in &self.links {
             let at = Path::new(link);
             if std::fs::read_link(at).is_ok_and(|now| now == Path::new(to)) {
@@ -208,17 +331,18 @@ impl Begun {
                     }
                 }
             }
-            match link_to(to, at) {
+            match change_in(at, || link_to(to, at)) {
                 Ok(()) => again.push(display(at)),
                 Err(e) => left.push(format!("{link}, a link to {to} that was there before ({e})")),
             }
         }
-        for (path, to) in Look::at(Path::new(&self.folder), settings).kept {
-            if self.kept.contains(&entry(&path, to.as_deref())) || moved.iter().any(|(p, _)| path.starts_with(p)) {
-                continue;
-            }
-            let made = std::fs::symlink_metadata(&path).and_then(|m| m.created()).ok();
-            if until.zip(made).is_some_and(|(until, made)| made > until) {
+        // The names are enough: a command can't rename or replace what was there before, since each of these files is a mount, and so is
+        // each folder above it. Links are not, and were put back above.
+        let kept = look.kept.iter().filter(|(p, to)| !self.kept.contains(&entry(p, to.as_deref()))).map(|(p, _)| p.clone());
+        let closed = look.closed.keys().filter(|p| !self.closed.contains(&format!("{p:?}"))).cloned();
+        let (obeyed, closed): (Vec<_>, Vec<_>) = closed.partition(|p| is_obeyed(p));
+        for path in kept.chain(obeyed) {
+            if moved.iter().any(|(p, _)| path.starts_with(p)) || is_later(&path) {
                 continue;
             }
             match aside(&path) {
@@ -232,16 +356,34 @@ impl Begun {
                 Err(e) => left.push(format!("{} ({e})", display(&path))),
             }
         }
+        // The user could have put these there just now, so they stay.
+        let closed = closed.iter().filter(|p| !moved.iter().any(|(m, _)| p.starts_with(m)) && !is_later(p));
+        let closed: Vec<_> = closed.map(|p| display(p)).collect();
         let mut text = String::new();
+        if !closed.is_empty() {
+            text += &format!(
+                "\n\n[New files that by their names or a rule of the user are closed to you: {}. Tell the user if they are yours.]",
+                some(&closed)
+            );
+        }
+        if !opened.is_empty() {
+            let all: Vec<_> = opened.iter().map(|p| display(p)).collect();
+            text += &format!("\n\n[These folders could not be listed, so their owner got that right back: {}.]", some(&all));
+        }
+        // Either this was cut off right after it gave them the name, or the command did.
+        let aside: Vec<_> = look.aside.iter().filter(|p| !self.aside.contains(&format!("{p:?}"))).map(|p| display(p)).collect();
+        if !aside.is_empty() {
+            text += &format!("\n\n[These were put aside, since only the user may allow such files: {}.]", some(&aside));
+        }
         if !moved.is_empty() {
             let all: Vec<_> = moved.iter().map(|(p, to)| format!("{} (now {})", display(p), display(to))).collect();
-            text += &format!("\n\n[Only the user may allow such files, so they got another name, and are closed to you: {}.]", all.join(", "));
+            text += &format!("\n\n[Only the user may allow such files, so they got another name, and are closed to you: {}.]", some(&all));
         }
         if !again.is_empty() {
-            text += &format!("\n\n[Only the user may change these links, so they were put back: {}.]", again.join(", "));
+            text += &format!("\n\n[Only the user may change these links, so they were put back: {}.]", some(&again));
         }
         if !left.is_empty() {
-            text += &format!("\n\n[Only the user may decide on these, and they could not be put right: {}. Tell the user.]", left.join(", "));
+            text += &format!("\n\n[Only the user may decide on these, and they could not be put right: {}. Tell the user.]", some(&left));
         }
         text
     }
@@ -275,7 +417,7 @@ fn aside(path: &Path) -> io::Result<PathBuf> {
         new.push(ASIDE.1);
         let new = dir.join(new);
         if std::fs::symlink_metadata(&new).is_err() {
-            return std::fs::rename(path, &new).map(|()| new);
+            return change_in(path, || std::fs::rename(path, &new)).map(|()| new);
         }
         i += 1;
     }
@@ -325,6 +467,19 @@ mod tests {
     }
 
     #[test]
+    fn what_was_put_aside_right_before_a_cut_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let task = dir.path().canonicalize().unwrap();
+        let settings = Settings::new(&task).unwrap();
+        std::fs::write(task.join("from-container-1-old.aside"), "").unwrap();
+        let begun = begun(&task, &settings);
+        std::fs::create_dir(task.join(".git")).unwrap();
+        let _cut_off_before_it_was_saved = begun.put_aside(&settings, None);
+        let text = begun.finish();
+        assert!(text.contains("from-container-1-.git.aside") && !text.contains("old"), "{text}");
+    }
+
+    #[test]
     fn a_file_with_a_name_elsewhere_can_only_be_read_and_too_many_are_told() {
         let dir = tempfile::tempdir().unwrap();
         let (out, task) = (dir.path().canonicalize().unwrap(), dir.path().canonicalize().unwrap().join("task"));
@@ -340,6 +495,6 @@ mod tests {
         for i in 0..MOST_MOUNTS {
             std::fs::hard_link(out.join("a"), task.join(format!("a{i}"))).unwrap();
         }
-        assert!(Look::at(&task, &settings).fits().unwrap_err().contains("301 files"));
+        assert!(Look::at(&task, &settings).fits(&task).unwrap_err().contains("301 files"));
     }
 }

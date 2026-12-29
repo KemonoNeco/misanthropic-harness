@@ -11,12 +11,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 
 /// How long Docker itself gets for anything, such as starting a container.
 const PATIENCE: Duration = Duration::from_secs(60);
+/// How long a command waits for another one in its folder: as long as one may run, and Docker may take to end it.
+const TURN: Duration = Duration::from_secs(15 * 60);
 /// What the client of Docker needs to find its service. Nothing else of the environment is handed on, since it may hold keys.
 const ENV: &[&str] = &[
     "PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH",
@@ -106,6 +108,8 @@ pub struct Engine {
     /// The number of the image, so that nobody can put another one in the place of its name.
     image: String,
     pub has_bash: bool,
+    /// How many the service has. It refuses to give more.
+    processors: f32,
     user: (u32, u32),
     /// Held as long as the program runs. The system lets go of it whatever way the program ends.
     _lock: File,
@@ -192,7 +196,7 @@ impl Engine {
         let found = ask(&name, &texts(&["image", "inspect", "--format", "{{.Id}}", image])).await;
         let found = found.map_err(|e| format!("The image {image} is not here, and none is fetched unasked. The user can get it with \"{program} pull {image}\". ({e})"))?;
         let io = |e: io::Error| format!("The folder for containers can't be used: {e}");
-        for folder in ["programs", "begun", "nothing"] {
+        for folder in ["programs", "begun", "busy", "nothing", "told"] {
             std::fs::create_dir_all(own.join(folder)).map_err(io)?;
         }
         let id = number();
@@ -202,17 +206,18 @@ impl Engine {
             lock.lock().map_err(io)?;
             lock
         };
-        for (file, text) in [("empty", ""), ("mark", &*id)] {
-            let path = own.join(file);
-            // Another program may use them now.
-            if !path.exists() || file == "mark" {
-                std::fs::write(own.join(&id), text).and_then(|()| std::fs::rename(own.join(&id), path)).map_err(io)?;
-            }
-        }
+        // Another program may use it now, so it is only made if it is missing.
+        File::options().create(true).append(true).open(own.join("empty")).map_err(io)?;
         let place = own.to_str().ok_or("The name of the folder for containers is not text")?.to_string();
         let user = owner(&lock.metadata().map_err(io)?);
         let is_podman = Path::new(program).file_stem().is_some_and(|n| n.eq_ignore_ascii_case("podman"));
-        let mut engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash: false, user, _lock: lock };
+        let count = if is_podman { "{{.Host.CPUs}}" } else { "{{.NCPU}}" };
+        // The service can have fewer than this computer, such as Docker Desktop in its own machine.
+        let processors = match ask(&name, &texts(&["info", "--format", count])).await.ok().and_then(|n| n.parse::<u32>().ok()) {
+            Some(n @ 1..) => n as f32,
+            _ => std::thread::available_parallelism().map_or(1.0, |n| n.get() as f32),
+        };
+        let mut engine = Engine { program: name, is_podman, own: own.into(), place, id, image: found, has_bash: false, processors, user, _lock: lock };
         engine.sweep().await;
         engine.try_out(image).await?;
         Ok(engine)
@@ -259,13 +264,14 @@ impl Engine {
     /// Removes the containers of programs that ended without doing so, and looks at what their commands left.
     pub async fn sweep(&self) {
         let label = format!("label={PLACE}={}", self.place);
-        let all = ask(&self.program, &texts(&["ps", "-a", "-q", "--filter", &label])).await.unwrap_or_default();
+        let Ok(all) = ask(&self.program, &texts(&["ps", "-a", "--format", "{{.Names}}", "--filter", &label])).await else { return };
         let mut gone = true;
         for one in all.lines() {
             let of = format!("{{{{index .Config.Labels \"{PROGRAM}\"}}}}");
             let Ok(of) = ask(&self.program, &texts(&["inspect", "--type", "container", "--format", &of, one])).await else { continue };
             if self.is_over(&of) {
-                gone &= ask(&self.program, &texts(&["rm", "-f", "-v", one])).await.is_ok();
+                let (program, name) = (self.program.clone(), one.to_string());
+                gone &= tokio::task::spawn_blocking(move || remove(&program, &name)).await.is_ok_and(|r| r.is_ok());
             }
         }
         // Only once nothing of them runs any more.
@@ -290,9 +296,15 @@ impl Engine {
             }
             // One that can't be read was cut off while it was written, before its command began.
             if let Some(begun) = std::fs::read(e.path()).ok().and_then(|t| serde_json::from_slice::<Begun>(&t).ok()) {
-                self.note(&begun.finish())?;
+                self.note(begun.folder(), &begun.finish())?;
             }
             std::fs::remove_file(e.path())?;
+        }
+        // Only now others may work in these folders.
+        for e in std::fs::read_dir(self.own.join("busy"))?.flatten() {
+            if self.is_over(e.file_name().to_string_lossy().split('.').next().unwrap_or_default()) {
+                std::fs::remove_file(e.path())?;
+            }
         }
         for e in std::fs::read_dir(self.own.join("programs"))?.flatten() {
             if self.is_over(&e.file_name().to_string_lossy()) {
@@ -303,27 +315,69 @@ impl Engine {
         Ok(())
     }
 
-    fn note(&self, text: &str) -> io::Result<()> {
-        let mut told = File::options().create(true).append(true).open(self.own.join("told.txt"))?;
-        io::Write::write_all(&mut told, format!("{text}\n").as_bytes())
+    /// Waits until no other command runs in this folder, in one above it or in one below it, and no container is started for them.
+    /// Else such a command could put a link in the place of a folder while Docker mounts it here, and so open any folder of this
+    /// computer, or do the same while files are put aside.
+    pub async fn turn(&self, folder: &Path) -> Result<Turn, String> {
+        let begun = Instant::now();
+        loop {
+            let (mine, is_left) = self.take_turn(folder).map_err(|e| format!("Nothing was run, since it could not be noted: {e}"))?;
+            if let Some(mine) = mine {
+                return Ok(mine);
+            }
+            if begun.elapsed() > TURN {
+                return Err("Another command still works in this folder, or its container could not be ended. Tell the user.".into());
+            }
+            if is_left {
+                self.sweep().await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
-    /// Keeps a text for the next command or worker, since nobody waits for it now.
-    pub fn tell(&self, text: &str) -> io::Result<()> {
+    /// Also says whether a program that is gone has the turn. Its container may still run.
+    fn take_turn(&self, folder: &Path) -> io::Result<(Option<Turn>, bool)> {
         let _all = one_at_a_time(&self.own)?;
-        self.note(text)
+        for e in std::fs::read_dir(self.own.join("busy"))?.flatten() {
+            // One whose turn ended just now is gone.
+            let Ok(other) = std::fs::read_to_string(e.path()) else { continue };
+            if folder.starts_with(&other) || Path::new(&other).starts_with(folder) {
+                return Ok((None, self.is_over(e.file_name().to_string_lossy().split('.').next().unwrap_or_default())));
+            }
+        }
+        let mine = Turn(self.own.join("busy").join(format!("{}.{}", self.id, number())));
+        std::fs::write(&mine.0, folder.to_string_lossy().as_bytes())?;
+        Ok((Some(mine), false))
+    }
+
+    fn note(&self, folder: &str, text: &str) -> io::Result<PathBuf> {
+        // Their names are in the order of time.
+        let file = self.own.join("told").join(number());
+        std::fs::write(&file, serde_json::to_vec(&(folder, text))?).map(|()| file)
+    }
+
+    /// Keeps a text for the next command or worker in this folder, in a file whose name is returned.
+    pub fn tell(&self, folder: &Path, text: &str) -> io::Result<PathBuf> {
+        let _all = one_at_a_time(&self.own)?;
+        self.note(&folder.to_string_lossy(), text)
     }
 
     pub fn own(&self) -> &Path {
         &self.own
     }
 
-    /// What is to be told about commands that were cut off. Only once.
-    pub fn told(&self) -> Option<String> {
-        let _all = one_at_a_time(&self.own).ok()?;
-        let file = self.own.join("told.txt");
-        let text = std::fs::read_to_string(&file).ok()?;
-        std::fs::remove_file(file).ok().map(|()| text)
+    /// Hands over what is to be told about commands that were cut off or stopped, with the folder of each. Only once, and only what
+    /// concerns `folder`, since a worker must not hear of the files of another one. None stands for all of them.
+    pub fn told(&self, folder: Option<&str>, hand: impl FnOnce(Vec<(String, String)>)) {
+        let Ok(_all) = one_at_a_time(&self.own) else { return };
+        let mut files: Vec<_> = std::fs::read_dir(self.own.join("told")).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        files.sort();
+        let read = |f: PathBuf| Some((serde_json::from_slice::<(String, String)>(&std::fs::read(&f).ok()?).ok()?, f));
+        let (texts, files): (Vec<_>, Vec<_>) = files.into_iter().filter_map(read).filter(|((of, _), _)| folder.is_none_or(|f| f == of)).unzip();
+        hand(texts);
+        for file in files {
+            let _ = std::fs::remove_file(file);
+        }
     }
 
     /// Notes that a command begins in this folder, until it was looked at.
@@ -347,7 +401,7 @@ impl Engine {
         more(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only"]);
         more(&["--tmpfs", &format!("/tmp:rw,nosuid,nodev,exec,mode=1777,size={}m", l.temporary_mb)]);
         let memory = format!("{}m", l.memory_mb);
-        more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.to_string()]);
+        more(&["--memory", &memory, "--memory-swap", &memory, "--cpus", &l.processors.min(self.processors).to_string()]);
         more(&["--pids-limit", &l.processes.to_string()]);
         more(&["--label", &format!("{PLACE}={}", self.place), "--label", &format!("{PROGRAM}={}", self.id)]);
         more(&["--label", &format!("misan.task={}", way.task)]);
@@ -361,6 +415,9 @@ impl Engine {
         // The process that keeps the container belongs to somebody else than the tools, so nothing that they run can stop it.
         let keeper = if user.0 == 65534 { "65533:65533" } else { "65534:65534" };
         more(&["--user", keeper, "--workdir", INSIDE, "--mount", &mount(folder, INSIDE, false)?]);
+        for path in &look.held {
+            more(&["--mount", &mount(path, &inside(folder, path)?, false)?]);
+        }
         for path in &look.fixed {
             more(&["--mount", &mount(path, &inside(folder, path)?, true)?]);
         }
@@ -371,6 +428,15 @@ impl Engine {
         // It ends when nothing holds the other end of its input any more, so also when this program is killed.
         more(&["--entrypoint", "/bin/sh", &self.image, "-c", "echo ready $$; exec cat >/dev/null"]);
         Ok(args)
+    }
+}
+
+/// The right to run a command in a folder.
+pub struct Turn(PathBuf);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -396,7 +462,7 @@ pub struct Live {
 
 impl Live {
     pub async fn start(engine: &Engine, way: &Way, folder: &Path, look: &Look) -> Result<Live, String> {
-        look.fits()?;
+        look.fits(folder)?;
         let name = format!("misan-{}", number());
         let user = engine.user(folder).map_err(|e| format!("The task folder can't be opened: {e}"))?;
         let args = engine.arguments(&name, way, folder, look, user)?;
@@ -454,9 +520,13 @@ impl Live {
 
     /// Ends all that a command left running, and says whether there was something. An error means that something may still run.
     pub async fn clear(&self, engine: &Engine) -> Result<bool, String> {
-        const SCRIPT: &str = "found=0; i=0; while [ $i -lt 40 ]; do any=0; for p in /proc/[0-9]*; do n=${p#/proc/}; \
-            [ $n = 1 ] || [ $n = $$ ] || [ $n = $1 ] || { read -r a b s rest < $p/stat; [ \"$s\" = Z ]; } 2>/dev/null || { any=1; found=1; kill -9 $n 2>/dev/null; }; done; \
-            [ $any = 0 ] && { echo $found; exit 0; }; i=$((i+1)); sleep 0.05 2>/dev/null || sleep 1; done; exit 9";
+        // One call ends them all, so none can start others meanwhile. The one that keeps the container belongs to somebody else. The name
+        // of a process can hold anything, but no end of a line, so its state is read from a line of its own.
+        const SCRIPT: &str = "over() { while read -r k s x; do [ \"$k\" = State: ] && { [ \"$s\" = Z ]; return; }; done; }; \
+            found=0; i=0; while [ $i -lt 40 ]; do any=0; for p in /proc/[0-9]*; do n=${p#/proc/}; \
+            [ $n = 1 ] || [ $n = $$ ] || [ $n = $1 ] || [ ! -r $p/status ] || over <$p/status || { any=1; found=1; }; done 2>/dev/null; \
+            [ $any$i = 00 ] || [ $any = 1 ] || { echo $found; exit 0; }; kill -9 -1 2>/dev/null; \
+            i=$((i+1)); [ $any = 0 ] || sleep 0.05 2>/dev/null || sleep 1; done; exit 9";
         let ran = self.run(engine, SCRIPT, &[&self.keeper.to_string()], &[], PATIENCE, (1_000, 0)).await?;
         match ran.code {
             Some(0) => Ok(ran.out.text().trim() == "1"),
@@ -468,26 +538,45 @@ impl Live {
 impl Live {
     /// Removes it and waits for that. Blocks.
     pub fn end(&self) -> io::Result<()> {
+        // With the client its input ends, and so does the container, also if the service takes no new orders.
+        let _ = self.client.lock().unwrap_or_else(PoisonError::into_inner).start_kill();
         remove(&self.program, &self.name)
     }
 }
 
-/// Removes a container with all that runs in it. It may be gone already. Blocks.
+/// Removes a container with all that runs in it. It may be gone already. Blocks, but no longer than `PATIENCE` also if the service
+/// does not answer.
 fn remove(program: &OsString, name: &str) -> io::Result<()> {
-    let out = |args: &[&str]| {
-        let mut c = command(program, &texts(args));
-        c.kill_on_drop(false);
-        c.as_std_mut().output()
-    };
-    out(&["rm", "-f", "-v", name])?;
-    // The service may be removing it itself just now.
-    for _ in 0..100 {
+    let end = Instant::now() + PATIENCE;
+    // One client may hang while the next one is answered.
+    let out = |args: &[&str]| out_by(program, args, end.min(Instant::now() + PATIENCE / 3));
+    while Instant::now() < end {
+        // The service may be removing it itself just now, so only what is left counts.
+        match out(&["rm", "-f", "-v", name]) {
+            Err(e) if e.kind() != io::ErrorKind::TimedOut => return Err(e),
+            _ => {}
+        }
         if out(&["ps", "-a", "-q", "--filter", &format!("name=^{name}$")]).is_ok_and(|o| o.status.success() && o.stdout.is_empty()) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(io::Error::other("it does not end"))
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("{} did not end it within {} seconds", program.to_string_lossy(), PATIENCE.as_secs())))
+}
+
+/// Runs a client that says little, until that time at most. Blocks.
+fn out_by(program: &OsString, args: &[&str], end: Instant) -> io::Result<std::process::Output> {
+    let mut c = command(program, &texts(args));
+    let mut child = c.as_std_mut().spawn()?;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= end {
+            child.kill()?;
+            child.wait()?;
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output()
 }
 
 impl Drop for Live {

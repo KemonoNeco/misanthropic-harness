@@ -3,7 +3,7 @@
 
 use crate::engine::{inside, Ran};
 use crate::folder::{is_aside, INSIDE};
-use crate::room::Inner;
+use crate::room::{Inner, Need};
 use crate::{EDIT, GLOB, GREP, READ, RUN, WRITE};
 use futures::future::BoxFuture;
 use globset::GlobBuilder;
@@ -343,7 +343,7 @@ fn place(job: &Job, changes: bool) -> Result<(String, String), String> {
 
 async fn load(held: &crate::room::Holds<'_>, job: &Job, to: &str, shown: &str) -> Result<Vec<u8>, String> {
     if held.hides(&job.paths()[0]) {
-        return Err(format!("{shown} is closed here: it holds keys, has a second name that a rule closes, or is a socket or pipe."));
+        return Err(format!("{shown} is closed here: it holds keys, has a second name that a rule closes, is a socket or pipe, or lies in a folder that can't be listed."));
     }
     let ran = held.run(LOAD, &[to, &(LARGEST + 1).to_string()], &[]).await?;
     if ran.code != Some(0) {
@@ -376,7 +376,7 @@ async fn save(held: &crate::room::Holds<'_>, job: &Job, to: &str, shown: &str, n
 async fn read(room: &Inner, job: &Job) -> Result<Output, String> {
     let a: ReadArgs = args(READ, job.input())?;
     let (to, shown) = place(job, false)?;
-    let bytes = load(&room.reads(&job.shared_settings(), false).await?, job, &to, &shown).await?;
+    let bytes = load(&room.reads(&job.shared_settings(), Need::OneFile).await?, job, &to, &shown).await?;
     let read = vec![(job.paths()[0].clone(), stamp(&bytes))];
     if let Some(format) = picture::format(&bytes) {
         let (image, said) = picture::show(&bytes, format)?;
@@ -516,7 +516,7 @@ fn from_task(path: &str) -> &str {
 async fn glob(room: &Inner, job: &Job) -> Result<Output, String> {
     let a: GlobArgs = args(GLOB, job.input())?;
     let (to, shown) = place(job, false)?;
-    let held = room.reads(&job.shared_settings(), true).await?;
+    let held = room.reads(&job.shared_settings(), Need::AllFiles).await?;
     let (found, more) = list(&held, &to, &shown, &[], pattern(&a.pattern)?).await?;
     let mut out: String = found.iter().take(FILES).map(|p| format!("{}\n", from_task(p))).collect();
     if found.is_empty() {
@@ -533,7 +533,7 @@ async fn grep(room: &Inner, job: &Job) -> Result<Output, String> {
         cd /work && xargs -0 grep -E \"$@\" -e \"$p\" /dev/null --";
     let a: GrepArgs = args(GREP, job.input())?;
     let (to, shown) = place(job, false)?;
-    let held = room.reads(&job.shared_settings(), true).await?;
+    let held = room.reads(&job.shared_settings(), Need::AllFiles).await?;
     let fits = a.glob.as_deref().map(pattern).transpose()?;
     let fits = |p: &str| fits.as_ref().is_none_or(|f| f(p));
     let (files, mut more) = list(&held, &to, &shown, &SMALL, fits).await?;

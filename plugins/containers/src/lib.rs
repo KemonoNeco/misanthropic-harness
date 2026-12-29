@@ -82,6 +82,14 @@ impl Containers {
         Err(format!("Workers can't have containers here. {}", why.join(". ")))
     }
 
+    /// What commands left behind that were cut off or stopped, with the folder of the task, for the user. Each text is given once. The next
+    /// worker of a folder hears of it by itself, but there may be none any more, so a program asks for the rest here.
+    pub fn told(&self) -> Vec<(String, String)> {
+        let mut found = vec![];
+        self.0.told(None, |all| found = all);
+        found
+    }
+
     /// The container of one worker. It is made when the first tool runs, for the project folder of the session, and removed with the
     /// session. `network` is for the user to turn on in the settings of the task, never for a model.
     pub fn room(&self, task: &str, network: bool) -> Room {
@@ -126,13 +134,12 @@ impl Plugin for Room {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("the task folder {} {why}, so no worker can have it", display(&folder))));
         }
         to.guard(own);
-        if let Some(text) = self.engine.told() {
-            to.notices().send(text);
-        }
+        self.engine.told(folder.to_str(), |all| all.into_iter().for_each(|(_, text)| to.notices().send(text)));
 
         let mut text = format!(
             "You work in a container. It has the folder {} as {}, and nothing else of this computer. Paths are relative to it. The files that \
-             hold keys, or that only the user may change, such as .git, are closed or can only be read there.",
+             hold keys, or that only the user may change, such as .git, are closed or can only be read there, and the \
+             folders that hold them can't be renamed or removed.",
             display(&folder),
             folder::INSIDE
         );
