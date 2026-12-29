@@ -1,5 +1,7 @@
 //! Each connection against a stand-in server on this computer. No outside service is contacted.
 mod common;
+#[path = "common/stores.rs"]
+mod stores;
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::*;
 use misan_harness::retry::{Patient, Retries};
@@ -1051,7 +1053,7 @@ mod claude {
     /// The same for a whole session that loads a tool, goes on after a restart and is summed up.
     #[tokio::test]
     async fn a_loaded_tool_stays_where_it_came_in_until_the_conversation_is_summed_up() {
-        use misan_harness::store::{Store, Which};
+        use misan_harness::store::Which;
         use misan_harness::{session, settings::Settings};
         let (dir, saved) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let api = MockHttpClient::new();
@@ -1060,7 +1062,7 @@ mod claude {
             let settings = Settings::new(dir.path()).unwrap();
             let mut config = session::Config::new(model, settings, Arc::new(super::common::Script::default()));
             config.skills.clear();
-            config.store = Some(Store::open(saved.path()).unwrap());
+            config.store = Some(super::stores::open(saved.path()));
             config.resume = resume;
             session::start(config)
         };
@@ -1070,7 +1072,7 @@ mod claude {
         let mut agent = start(None).await.unwrap();
         agent.say("go", &mut |_| {}).await.unwrap();
         drop(agent);
-        let id = Store::open(saved.path()).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+        let id = super::stores::open(saved.path()).list(&Which::default()).unwrap()[0].id.clone();
         let mut agent = start(Some(id)).await.unwrap();
         api.push_events(reply("two", "end_turn"));
         agent.say("go on", &mut |_| {}).await.unwrap();

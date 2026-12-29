@@ -5,7 +5,7 @@ use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::Which;
 use misan_plugin_keyed_requests::{KeyedRequests, Service};
 use misan_testkit::{calls, Kit, Run};
 use serde_json::{json, Value};
@@ -183,7 +183,7 @@ async fn what_a_service_said_only_gets_into_the_memory_if_the_user_agrees_also_a
     let kit = Kit::with(move || Arc::new(KeyedRequests::new([service.clone()])), move |mut c| {
         c.settings = c.settings.allow("ApiRequest").unwrap().allow("MemorySave").unwrap();
         c.memory = Some(folder.join("memory"));
-        c.store = Some(Store::open(&folder.join("store")).unwrap());
+        c.store = Some(misan_testkit::store(&folder.join("store")));
         c.resume = goes_on.lock().unwrap().clone();
         c
     });
@@ -191,7 +191,7 @@ async fn what_a_service_said_only_gets_into_the_memory_if_the_user_agrees_also_a
     let r = &run.results;
     assert!(!r[0].error && r[0].text.contains(said) && r[1].error, "{r:?}");
     assert!(run.asked.len() == 1 && run.asked[0].tool == "MemorySave", "{:?}", run.asked);
-    let id = Store::open(&dir.path().join("store")).unwrap().list(&Which::default()).unwrap()[0].id.clone();
+    let id = misan_testkit::store(&dir.path().join("store")).list(&Which::default()).unwrap()[0].id.clone();
     *resume.lock().unwrap() = Some(id);
     let run = kit.run([calls(&[save])], [Answer::No]).await;
     assert!(run.asked.len() == 1 && run.asked[0].tool == "MemorySave" && run.results.last().unwrap().error, "{:?}", run.results);
