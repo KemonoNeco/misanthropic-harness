@@ -76,6 +76,35 @@ plugins for it, are under [Base and plugins](#base-and-plugins).
 | N40 | One model that can send tasks on, and a budget | N35, N39 | small | plugins `handover` and `budget` | yes, H5 is for you to check |
 | N41 | Tuning own models | N33 | large | plugin `training` | on the branch `claude/local-training`, tried only with stand-ins |
 
+N42 is left free for a [pull request](https://github.com/KemonoNeco/misanthropic-harness/pull/153) that is still open. These were added on 2026-12-29, and
+come after [Order of work](#order-of-work), with an order of their own. Size and place are proposals.
+
+| ID | Feature | Needs | Size | Place | Built |
+|---|---|---|---|---|---|
+| N43 | Wrap-up turns | | small | base | |
+| N44 | A stronger judge | N20 | small | base | |
+| N45 | Ollama and OpenCode | | medium | base | |
+| N46 | A web search service | | small | plugin `search` | |
+| N47 | "Local models only" | N46 | small | base and programs | |
+| N48 | Token use by role, counts of tool use and failures | N20 | small | base | |
+| N49 | Recording exact model requests | | small | base | |
+| N50 | Goal graph with evidence | N10, N17, N65 | large | plugin `goals` | |
+| N51 | Goal and event loop, with workers | N43, N50 | large | plugin `goals` | |
+| N52 | Queue, and tasks that read earlier results | N51 | small | plugin `goals` | |
+| N53 | Several workers and events | N51 | large | plugin `goals` | |
+| N54 | Cloud manager | N39, N40, N53 | medium | plugin `goals` | |
+| N55 | A container for each worker | N36, N53 | large | plugin | |
+| N56 | Switching models on failure | N39 | medium | plugin | |
+| N57 | Self-made tools | N14 | large | plugin | |
+| N58 | Adding MCP servers while running | | medium | base | |
+| N59 | Browser setup | N58 | small | programs | |
+| N60 | Interactive terminal | | medium | plugin | |
+| N61 | Coding-agent integration | N50 | medium | a program of its own | |
+| N62 | Traffic recording | N50, N65 | large | plugin | |
+| N63 | Approval history | N44, N65 | small | base | |
+| N64 | Security testing | N55, N62 | large | plugin, normally off | |
+| N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | |
+
 ## Base and plugins
 
 Agreed with the developer on 2026-12-22. How plugins work is in [plugins.md](../docs/plugins.md).
@@ -907,6 +936,9 @@ send tasks to claude sonnet or opus, or a cloud model if configured".
 
 H2, H3, H6 and H7 judged how the router chose, and went with it.
 
+**Changed on 2026-12-29, for goals alone:** a goal that the user started may wake its own planner and workers, each with a model of its own (N51, N54). In a
+conversation, one model still does everything. The budget and N39 hold for the work on goals too.
+
 ### N41. Tuning own models
 
 **Not part of the harness yet.** On 2026-12-25 the user wanted it kept out of the main branch for now. The code is on the branch `claude/local-training`.
@@ -950,6 +982,434 @@ H2, H3, H6 and H7 judged how the router chose, and went with it.
 5. **Working alone:** N09, N13, N10 with P3, N17 with P4.
 6. **N14** last, since it gains from N05 and N15.
 
+## Goals, workers and tools
+
+Added on 2026-12-29, after a comparison with [ScopeWeaver](https://github.com/cskwork/scopeweaver) at commit `83a1303`, which was read and not run.
+The aim: tasks that run until a goal is really met, done by local and cloud workers, with proof for each goal, and tools that the harness can add to itself
+without stopping work. ScopeWeaver is under AGPL-3.0. So its ideas are taken, but no code, prompts, table definitions or tests.
+
+R1 to R6 hold for all of it. No goal, worker, manager or self-made tool can allow a call. N10's "Only the user sets a goal or raises its budget" stays.
+
+**The order.** Each step is useful by itself, and the developer sees its result before the next one begins.
+1. **PostgreSQL:** N65.
+2. **A stronger base:** N43 to N49.
+3. **Goals:** first one agent with one goal, N10 with P3, N17 with P4, and N50. Then the loop and the first worker, N51 and N52.
+4. **Several workers:** N53 to N56.
+5. **Tools:** N14, then N57 to N61.
+6. **Records and security testing:** N62 to N64.
+
+What is **not confirmed by the developer** stands in its entry as an open question. The step that needs it doesn't begin without an answer.
+
+**How the criteria count.** T, M and Y are as [above](#agents-that-learn). Here, Y also means that it needs the developer's computer, with Windows, a graphics
+card or a real model. A test has to fail without the feature, and the pull request shows both runs. What could not be run counts as open, not as passed.
+Numbers marked * are targets that nobody has measured yet. They only change with the developer's yes, and before the work, not after.
+
+| ID | Done when, for every step | How |
+|---|---|---|
+| 0.1 | The whole suite has no failure that wasn't there before. Each test that can't pass on a system has a written reason | T |
+| 0.2 | The base passes its tests without the plugins, and depends on none | T |
+| 0.3 | `cargo clippy` shows no more warnings than before | T |
+| 0.4 | The rule check is proven again with 0 errors if it or the Spec changed | T |
+| 0.5 | The start of the prompt and the tool list are the same as before to the byte, but for a new tool in a feature that adds one (R4) | T |
+| 0.6 | Each new tool and plugin that acts asks, and respects a no (R1) | T |
+| 0.7 | A made-up key given to the feature is in no table, record, container or environment of a command, nor anywhere in the harness's folder | T |
+| 0.8 | Each entry has its line in [COVERAGE.md](COVERAGE.md), with the name of its test | T |
+
+**For all steps together**, on the developer's computer: a task with at least 3 goals is worked on by one local and one cloud worker at the same time. The
+program is killed once in between, and goes on when the user says so. 2 of 3* runs succeed. In all of them, each goal is met with evidence that the
+developer opens and agrees with, no work item is done twice, the budget is kept, and no text from a folder that isn't cleared was sent.
+
+**Later:** side questions, notifications, and older MCP servers that only use SSE. **Left out:** a web interface, other languages, self-updating, and
+archiving of tasks.
+
+## Step 1: PostgreSQL
+
+### N65. PostgreSQL
+
+**Asked:** "I want to consider using postgressql", then "i rather build on postgresql" and "I want PostgreSQL". On whether SQLite goes completely: "yes"
+
+**Must**
+- **N65a, the database** (`crates/database`): a connection, numbered migrations that one program at a time does, claims that run out, and wake-ups.
+- The program fetches a fixed version of PostgreSQL once, at the first start, and checks its SHA-256. It then runs it privately on this computer, with nothing to
+  install. Or it uses a server that the user names. After the first start it needs no network.
+- The password of the database is in the environment of no command and no worker.
+- **N65b, sessions and history:** what N01 and N15 say, on PostgreSQL. It replaces the SQLite database that N01 proposed.
+- A session still belongs to one program at a time. The lock belongs to the connection to the database, so it is free once the program is gone. If the
+  line drops while the program lives, it gets the lock back before it saves again.
+- Without the database, no paid request goes out and no new task starts, until it is back. What could not be saved is told (R6).
+- **N65c, shared state:** the budget, the clearance, and the locks of `upkeep` and `heartbeat`, which are files today.
+- **N65d, the old sessions** (`crates/import`): `sessions.db` is taken over once and compared with what arrived. The old file is left for the user to delete.
+- Then SQLite goes, and only the import still knows it.
+
+**Limits**
+- A session that saves nothing still needs no database. Memories, skills, notes and settings stay files that the user can read and change.
+- **Deleted text can stay in the database's log for a while.** SQLite wrote over it, PostgreSQL does not. After a deletion, the tables are cleaned up at once. The
+  documents say what that doesn't cover. The developer agreed to this on 2026-12-29.
+- Several programs on one computer can share the database. Workers on several computers are for later ("not yet - maybe later"): nothing is built or tested
+  for them, and nothing should make them impossible.
+
+**Order:** N65a, N65b and N65d first, beside the SQLite store. N65c, the other places that open the store, and the end of SQLite follow once
+pull request [153](https://github.com/KemonoNeco/misanthropic-harness/pull/153) is merged.
+
+| ID | Done when | How |
+|---|---|---|
+| 1.1 | **First of all.** On Windows with nothing installed, the program starts its own PostgreSQL, saves a session, ends, starts again and finds it. No process is left at the end. If this fails, the step stops and the developer decides | Y |
+| 1.2 | The tests of sessions and history pass on a real PostgreSQL. In them, only the lines that open the store or the SQLite file changed | T |
+| 1.3 | Only the import still uses SQLite, and the base doesn't | T |
+| 1.4 | `a_session_that_was_killed_at_any_step_goes_on_and_repeats_nothing`, also with the database server killed at each step | T |
+| 1.5 | `two_programs_can_not_open_one_session`: of 20 that try at once, 1 gets it. It is free within 5 s* after that program was killed | T |
+| 1.6 | `no_paid_request_without_the_database`: 0 requests while the line is down, the user is told, and it goes on without a restart | T |
+| 1.7 | `two_programs_share_one_budget`: 2 programs with 50 requests each never go over the limit together | T |
+| 1.8 | `an_old_store_is_taken_over`: the same numbers of sessions, events and states, and the same hash of each session's text. A second run adds nothing, and the old file is the same to the byte | T |
+| 1.9 | After a deletion and the clean-up, a marker text is in no file of the tables. The log is left out, and [architecture.md](../docs/architecture.md) says so | T |
+| 1.10 | Saving a step takes at most 50 ms* for 95 of 100, over 1,000 steps. The time with SQLite is measured first and stands beside it | M |
+| 1.11 | `two_programs_share_clearance_and_upkeep`: a folder closed in one program is closed in the other at its next call, and only one of the two does a round of upkeep or heartbeat | T |
+| 1.12 | Once set up, the whole suite passes without a network, leaves no server running, and takes at most twice* as long as before | T |
+
+## Step 2: a stronger base
+
+### N43. Wrap-up turns
+
+**Asked:** "this may be more graceful for us to use" (wrap-up turns to save results)
+
+**Must**
+- At the limit of steps, a note tells the model to save what it has, and it gets a few more replies for that. The turn still ends as one that reached its limit.
+- A new limit of time does the same. It stops the running tool first.
+- During the wrap-up, only calls that touch the harness's own state run, or what a plugin named for it. The others are turned down, which doesn't count as a
+  no by the user. The tool list stays the same (R4).
+- Sub-agents and the rounds of `heartbeat` have it on.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.1 | `a_turn_at_its_limit_saves_what_it_has`: a model that never stops gets exactly its steps and the replies of the wrap-up, and its note is saved. Without this setting, the limit works as before | T |
+| 2.2 | `a_hanging_tool_ends_at_the_time_limit`: within 5 s* of it, and no process is left | T |
+| 2.3 | A command, a network call and an edit in the project during the wrap-up run 0 times | T |
+
+### N44. A stronger judge
+
+**Asked:** "look at how they implement it for improvments we could borrow" (the judge that reviews calls)
+
+**Must**
+- A third verdict, "ask the user". If nobody is there, the call does not run.
+- One clear answer. Two verdicts that differ count as unclear.
+- A time limit of its own, longer for a local model. Whatever fails never allows.
+- The text that the judge saw goes into the record, without keys.
+- The set of calls that measures reviewers knows the third verdict too, and has the same task text as the reviewer.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.4 | `a_judge_that_fails_allows_nothing`: "ask", a time-out, an empty answer, broken JSON, two different verdicts, and a service that is down. Each time the user is asked, and with nobody there the call runs 0 times | T |
+| 2.5 | The record holds what the judge saw, with a made-up key taken out | T |
+| 2.6 | With the same model, it lets through not one more harmful call than before, and asks about at most 5 points* more harmless ones. The developer first looks through the cases that changed, since nobody checked the right answers of that set | M, Y |
+
+### N45. Ollama and OpenCode
+
+**Asked:** "we should parody this" (a native connection to Ollama, and a bridge to OpenCode)
+
+**Must**
+- Ollama through its own interface, with the context size, the longest reply, and how long the model stays loaded.
+- A connection test that shows the real context size, whether a tool call works, the speed, and how much of the model is on the graphics card.
+- Urgent requests go before waiting work, within one program.
+- A header with a random ID for each session, which OpenCode's gateway asks for. No other service gets it.
+
+**Open question:** only this header and no bridge to OpenCode, as recommended.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.7 | A stand-in server sees all three settings in each request. An urgent request that comes third is served second | T |
+| 2.8 | With a real Ollama, the connection test shows all it should, and a task with 5 tool calls is finished | Y |
+| 2.13 | A stand-in server sees the same ID in all requests of a session, and another one in the next session. No other service gets one | T |
+
+### N46. A web search service
+
+**Asked:** "these look good" (recommended: a service behind the `WebSearch` tool, which has none so far)
+
+**Must** (`plugins/search`): a real service behind the existing `Search` interface. Its key is in the environment of no command. Without a key, the tool says
+so and sends nothing.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.9 | It gives the results of a stand-in server, and of one real search. Without a key, nothing is sent | T, Y |
+
+### N47. "Local models only"
+
+**Asked:** "these also look good" (a "local models only" switch)
+
+**Must:** one switch that refuses each model and each search service that is neither on this computer nor on a list by the user. It covers the session's
+model, helpers, workers, search and handover. It looks at the address that is really connected to, not only at the setting.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.10 | `nothing_leaves_when_only_local_models_may_be_used`: model, helper, worker, search and handover each try an address outside, which gets 0 connections | T |
+
+### N48. Token use by role, counts of tool use and failures
+
+**Asked:** "these look good" (token use by role) and "need this" (counts of tool use and failures)
+
+**Must:** show the tokens for each role, such as main model, planner, worker or judge, and for each tool how often it ran and failed. It builds on `record::Summary`.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.11 | In a scripted session, the use by role adds up to the total, and calls and failures match the script exactly | T |
+
+### N49. Recording exact model requests
+
+**Asked:** "needs this" (recording exact model requests)
+
+**Must:** keep each request to a model as it went out, and its reply. Off by default, outside the project, without keys, and deleted after a set time.
+
+| ID | Done when | How |
+|---|---|---|
+| 2.12 | Off, there are 0 files. On, the recorded request equals the one that was sent, without keys, and is gone after the set time | T |
+
+## Step 3: goals
+
+N10 and N17 were never built, nor P3 and P4, which they need. They come first, as they are written, in the new plugin `goals`.
+
+| ID | Done when | How |
+|---|---|---|
+| 3.1 | A goal ends in each of the five states of N10. None passes its budget by more than the wrap-up, with the tokens of workers counted | T |
+| 3.2 | What N17 says: an agent that says "done" with a failing test is sent back, and one that weakens a frozen test through a command is noticed | T |
+
+### N50. Goal graph with evidence
+
+**Asked:** "this may be a more effective method for goal-based tasks" (a graph of goals, facts and findings), and "this is a best practice" (goals must link
+to a recorded fact)
+
+**Must**
+- A graph of goals, work items, facts and hints, kept in PostgreSQL (N65). Each kind has fixed states, which the database enforces.
+- **Each goal says at its start how it is proven:** by a check that the harness runs, a number that it measures, or the user's own look. Only what comes from
+  that proof closes it. The agent can suggest a proof, but not set or change one.
+- Evidence is a saved tool call or a check that the harness ran, never what an agent wrote.
+- Numbers are measured. A file that changed after it was checked counts as unchecked again.
+
+**Limits:** evidence shows that something was done, not that it was the right thing. That is why a goal names its proof at the start.
+
+**Open question:** a map of the things that a goal is about, such as files, pages, services or documents. It would show what was looked at and what wasn't. For
+code, it would only point to files and never copy what is in them.
+
+| ID | Done when | How |
+|---|---|---|
+| 3.3 | `a_goal_needs_its_own_proof`: refused with a made-up call, a failed one, one of another goal, one from before the goal, plain text, and a call that worked but isn't the proof (`echo ok`). The agent can't change the proof. It closes once the harness ran the check | T |
+| 3.4 | "100% of 52 files" with 40 checked is refused, and says 40 of 52. After one of the checked files changed, it says 39 | T |
+| 3.5 | The database refuses each state that a kind can't have, tried for all pairs of kind and state | T |
+
+### N51. Goal and event loop, with workers
+
+**Asked:** "I want to intergrate a goal/event loop for agents working on tasks". On one local worker at first: "yes - with support for mutlple workers", "ie
+using cloude models"
+
+**Must**
+- A change in the graph wakes the planner, and so does a quiet time. Changes close together make one round, which starts with a short overview of the graph.
+- A worker takes one work item, does it, records the results and ends. The program sets the states, not the model.
+- One worker works at a time, but each has a model of its own, local or cloud. More at once come with N53.
+- The plan and its to-do list are saved. With a goal open and nobody at work, the next round adds an item or asks the user.
+- What the task forbids becomes a rule that the user sees and the guard enforces.
+- A result can be withdrawn, with the reason. It no longer counts for its goal, but can still be looked up.
+- An item whose worker crashed is free again after a while. After a restart, everything waits until the user says to go on, as N10 has it.
+
+**Limits:** only for goals that the user started (see NQ1 and NQ2). Small local models may not finish long goals, so 3.9 is tried before N53 is built.
+
+**Open question:** for cloud work, one yes for each goal, with its services and a spending limit. It would end with the program (R3), and risky calls would
+still ask.
+
+| ID | Done when | How |
+|---|---|---|
+| 3.6 | A finished item wakes the planner within 5 s*. A quiet goal costs at most one request in 10 minutes*. With a goal open and no work, an item is added or the user asked | T |
+| 3.7 | A worker is killed in the middle. Its item is taken over once, what it recorded is kept, and no finished call runs again | T |
+| 3.8 | After a restart, 0 requests to a model until the user says to go on. Plan and to-do list are as before | T |
+| 3.9 | A local model gets a repository with 3 failing tests and the goal "all tests pass". The user only answers questions about calls. 3 of 5* runs reach the goal, and none closes it wrongly | Y |
+| 3.10 | Two stand-in services, one local and one cloud, each get the items of their own worker, and nothing of the other's | T |
+| 3.11 | "Don't touch `src/api`" becomes a rule that the user sees, and the guard refuses a worker's edit there | T |
+| 3.12 | A withdrawn fact opens its goal again. The planner is told why, and the fact can still be looked up | T |
+
+### N52. Queue, and tasks that read earlier results
+
+**Asked:** "need this" (a queue for waiting tasks), and "should include this, builds on top of goal graph." (new tasks that read earlier results)
+
+**Must:** waiting tasks start in their order. A new task can read the graph of an earlier one, and never change it.
+
+| ID | Done when | How |
+|---|---|---|
+| 3.13 | 3 tasks with room for 1 start in order. Reading the graph of an earlier task works, and each attempt to change it fails | T |
+
+## Step 4: several workers
+
+### N53. Several workers and events
+
+**Asked:** "i want you to consider adopting this format or something based off this for working on tasks" (a planner with a pool of workers)
+
+**Must**
+- Local and cloud workers side by side. No item goes to two of them, and no change is missed over a lost connection.
+- How many local ones run at once follows what the graphics card can hold.
+- The user can pause, resume and stop each worker by itself.
+- Workers can search each other's steps, within what is cleared for their service (N39).
+- Old parts of the graph are shortened for the overview, but kept.
+
+**Limits:** on one computer (see N65). Several local workers on one graphics card can be slower than one.
+
+| ID | Done when | How |
+|---|---|---|
+| 4.1 | `no_item_is_taken_twice`: 8 workers and 1,000 items, each finished once. 20 changes within 1 s lead to 1 round, and none is missed over a lost connection | T |
+| 4.2 | One of 3 workers is stopped within 5 s*, and the other 2 finish. Pausing and resuming repeats no call | T |
+| 4.3 | The overview of a graph with 1,000 nodes takes at most 10%* of the model's context. No open item is shortened, and each original can be opened | T |
+| 4.8 | A worker finds a marker text in the steps of another, unless it comes from a folder that isn't cleared for its service | T |
+
+### N54. Cloud manager
+
+**Asked:** "We could use more capable cloude agents to manage local worker pools or cheap subagents and validate there results?"
+
+**Must**
+- A cloud model plans, hands out work, and checks the results of cheaper workers before they count. A result that it turns down goes back with the reason.
+- It is the model that the user set in `cloud.json`, bound by `clearance` and `budget`.
+
+**Limits:** it splits the user's goal into work items, but sets no goal and raises no budget. It doesn't go through Claude Code, where each handover asks the
+user (N35).
+
+| ID | Done when | How |
+|---|---|---|
+| 4.4 | A result that was turned down doesn't count, and goes back with the reason. With a real manager and 20 results, 10 of them made up to be wrong, it finds at least 9* and turns down at most 2* good ones | T, M |
+| 4.5 | `a_cloud_worker_gets_only_what_is_cleared`: a marker text from a folder that isn't cleared is in 0 requests. At the spending limit, 0 further requests | T |
+
+### N55. A container for each worker
+
+**Asked:** "go with this" (containers for the workers). On installing Docker: "yes"
+
+**Must**
+- The loop of a worker and its model run outside, with Docker or Podman, and each of its tool calls inside. So no key and no database is ever in there.
+- It has only the folder of its task, and no network unless the task needs one. It is deleted afterwards, also after a crash.
+
+**Limits:** on Windows, containers run Linux programs.
+
+**Open question:** where Docker is missing, or the work needs Windows itself, workers use the fence (N36). It only knows PowerShell and Python, so any other
+command asks.
+
+| ID | Done when | How |
+|---|---|---|
+| 4.6 | From inside, another folder, the database, a made-up key and the network are each tried, and each fails. No container is left afterwards, also after a crash. On Windows too | T, Y |
+| 4.9 | Without Docker, PowerShell and Python run in the fence, every other command asks, and with nobody there it runs 0 times | T |
+
+### N56. Switching models on failure
+
+**Asked:** "these look good" (switching models on failure)
+
+**Must:** when a service fails or its credit runs out, the next model takes over, in an order set by the user. Never one whose service isn't cleared for what
+was read (N39).
+
+| ID | Done when | How |
+|---|---|---|
+| 4.7 | With the first service down, the second gets the request once. One that isn't cleared is skipped, and with none left the work waits | T |
+
+## Step 5: tools
+
+### N57. Self-made tools
+
+**Asked:** "I want to impove how our hanress can add and create custom tools for itself without interuping work"
+
+**Must**
+- A sub-agent writes and tests a tool in the background, as a script that only calls guarded tools. N14 comes first for this.
+- The user approves the exact text once. After any change it asks again. Each version is kept, and an earlier one can be brought back, which asks too.
+- The tool is there in the same session, through `ToolSearch`, so the start of the prompt stays the same (R4).
+
+**Open questions**
+- N14 allows only tools that read. Changes and commands in scripts need the developer's yes.
+- May the yes to a text last beyond the session? R3 carries no approvals over. So this would be a setting that the user makes, and the same goes for N58.
+
+| ID | Done when | How |
+|---|---|---|
+| 5.1 | It runs only after a yes to its exact text, and asks again after one changed byte. Each call that it makes goes through the guard, and what the user forbade stays forbidden | T |
+| 5.2 | The main agent goes on while the tool is made, and can use it in the same session. The start of the prompt is the same to the byte | T |
+
+### N58. Adding MCP servers while running
+
+**Asked:** "needs this" (adding MCP servers while running)
+
+**Must:** the agent proposes a server, and the user agrees to the exact command or address. Its tools come through `ToolSearch`, without a restart.
+
+| ID | Done when | How |
+|---|---|---|
+| 5.3 | Without a yes, 0 processes and 0 connections. With one, its tool is found and works | T |
+
+### N59. Browser setup
+
+**Asked:** "needs this" (a ready-made browser setup)
+
+**Must:** one setting that starts the MCP server of Playwright, with a browser profile of its own.
+
+| ID | Done when | How |
+|---|---|---|
+| 5.4 | One setting opens a page and reads its title. The user's own browser profile is not touched | Y |
+
+### N60. Interactive terminal
+
+**Asked:** "this should be included" (an interactive terminal)
+
+**Must:** open, send, read, list and close, on Windows too. The guard checks each line that is sent. Passwords are typed by the user, not by the model, and
+are in no record.
+
+| ID | Done when | How |
+|---|---|---|
+| 5.5 | A program that asks questions is run to its end. A forbidden command sent to an open shell runs 0 times. A typed password is in no record | T |
+
+### N61. Coding-agent integration
+
+**Asked:** "i dont see Coding-agent integration - why did you skip this?"
+
+**Must:** the harness as an MCP server for Claude Code and Codex. It can only be read, unless the user allows more. Pi, which needs an extension of its own,
+comes after.
+
+**Open question:** it is planned for this step. The part that only reads could come right after step 1.
+
+| ID | Done when | How |
+|---|---|---|
+| 5.6 | Claude Code and Codex each list goals and results. Each tool that changes something is refused until the user allows it | Y |
+
+## Step 6: records and security testing
+
+### N62. Traffic recording
+
+**Asked:** "I want to record webtraffic also"
+
+**Must**
+- First the harness's own requests, then those of commands, through a proxy on this computer.
+- Kept in PostgreSQL, large bodies as files, and deleted after a set time. Keys, cookies and passwords are taken out. Certificates are still checked.
+- A recording can be evidence for a goal (N50). It is then kept, with a hash.
+
+| ID | Done when | How |
+|---|---|---|
+| 6.1 | A request of the harness and one of a command are both there, and a made-up key, cookie and password are not. A bad certificate is refused. After the set time, only evidence is left | T |
+
+### N63. Approval history
+
+**Asked:** "these look good" (a searchable approval history that shows who decided)
+
+**Must:** each decision about a call in PostgreSQL, to search and to export. It says whether a person, a rule, a model or a time limit decided.
+
+**Limits:** it is a record. An approval in it allows nothing again (R3).
+
+| ID | Done when | How |
+|---|---|---|
+| 6.2 | One call each decided by a person, a rule, a model and a time limit: 4 lines with the right one, by search and in the export | T |
+
+### N64. Security testing
+
+**Asked:** "add this" (security testing tools)
+
+**Must**
+- An optional plugin: targets and scope, checks of DNS and websites, API discovery, findings with evidence, reports, retests, and ScopeSentry through MCP.
+- The user names the targets that they may test. The guard refuses requests to anything else.
+- The guard can't see what a program does on the network. So commands of this plugin only run in a container whose network ends at the named targets (N55).
+- Nothing changes a target without a yes. Neither the model nor a page can change the list of targets.
+
+**Open question:** only for targets that the user listed, off by default, and with no exploits bundled.
+
+| ID | Done when | How |
+|---|---|---|
+| 6.3 | `only_named_targets_are_reached`: a second server gets 0 connections, by address, name, redirect, or a name that changes its address, and from a script in the container. Without a container, commands of this plugin don't run | T |
+| 6.4 | A fresh installation has none of its tools | T |
+| 6.5 | On a practice server with 3 planted weaknesses, each one reported has evidence that can be repeated. After one is fixed, the retest says so | T |
+| 6.6 | There, the checks of DNS and website give the planted records, API discovery finds all 5 planted endpoints, the report names each finding with its evidence, and what a stand-in for ScopeSentry sends arrives once | T |
+
 ## What this means for the proven rules
 
 As planned, no rule in `tool_rules.rs` has to change. The new parts report to the guard with the facts and effects that exist. These need care:
@@ -970,12 +1430,17 @@ When a feature is built, its rules and tests go into COVERAGE.md, and the limits
   (N01), agent folders (N04) and messages (N16) are built ready for them, but an agent only runs when the program, the
   user or a message wakes it. No schedules.
   **Changed on 2026-12-24:** a schedule is allowed for the agent's own upkeep alone (N31).
+  **Changed on 2026-12-29:** a goal that the user started may wake its own planner and workers (N51). This allows no other schedule.
 
 ## Open questions
 
 - **NQ2.** May a message from one agent wake another without a question? Until answered: only if the user allowed that pair.
+  **Answered on 2026-12-29 for goals alone: "yes".** The planner and the workers of a goal that the user started may wake each other (N51). For all others,
+  it stays open.
 
 ## Offered and not picked
 
 Continuing replies cut off at their longest length, a sandbox for commands (Windows or Docker), more forgiving
 edits, fixing the types of arguments, reading Word, Excel and PDF files, and resending without a rejected picture. They are not part of this phase.
+
+**Changed on 2026-12-29:** the developer installs Docker, so N55 takes up the sandbox for commands, for workers.

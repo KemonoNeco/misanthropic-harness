@@ -41,8 +41,8 @@ Code outside the guard can't make a `Job`, so no other path compiles. What is pr
 
 ## The base
 
-The base is `crates/gate` and `crates/harness`: what a session needs whatever it is used for. It never depends on a plugin,
-which `crates/harness/tests/layers.rs` checks.
+The base is `crates/gate`, `crates/database` and `crates/harness`: what a session needs whatever it is used for. It never depends on a
+plugin, which `crates/harness/tests/layers.rs` checks.
 
 | Module | What it does |
 |---|---|
@@ -51,7 +51,7 @@ which `crates/harness/tests/layers.rs` checks.
 | `steer` | Reaching an agent while it works, from the user or another session |
 | `compact`, `facts` | Summing up long conversations, and the exact details that must outlive that |
 | `retry` | Asking again when a reply breaks off |
-| `store` | Saved sessions, in one SQLite database |
+| `store` | Saved sessions, in a [PostgreSQL database](#the-database) or, as before, in one SQLite file |
 | `layers` | The system prompt, from the files of an agent and of the project |
 | `memory` | What agents know from one session to the next |
 | `history` | Searches the saved sessions for the agent |
@@ -94,6 +94,40 @@ interrupted, and is not run again.
 The store also remembers, for each project, what the tools of MCP servers say about themselves. If one changed since an earlier
 session, the user is asked at its next call, whatever the rules allow, and a yes accepts the change.
 
+## The database
+
+Sessions are moving from SQLite to PostgreSQL ([N65](../spec/NEXT_PHASE.md#n65-postgresql)). `Store::in_database` uses PostgreSQL. The
+programs still open their sessions with `Store::open`, which is SQLite, until the rest of N65 is built.
+
+`crates/database` knows nothing of sessions. It brings a connection, table changes in numbered steps, locks, claims that run out, and
+wake-ups.
+
+**The server.** The user has nothing to install. At its first start, a program fetches a fixed version of PostgreSQL from GitHub (30 MB on
+Linux) and checks it against a sum that is in the source. Someone without a network can put the same archive into the folder. After that,
+no network is needed. The server belongs to this folder and this user. It only listens on this computer, on another port each time, and
+asks for a password that is made at random and lies in the folder. The first program starts it, others join, and the last one stops it. If
+a program is killed, the server goes on until the next one ends. On Windows it needs Microsoft's Visual C++ Redistributable, which many
+programs bring along. If that is missing, the error says where to get it. A program can also name a server that is there already, on this
+computer only.
+
+**The connection.** Each step is written through to the disk before the next, as before. The lock of a session belongs to the connection,
+so it is free as soon as the program is gone, however it ended. If the server or the line breaks off, the line is made again and the
+lock taken back, before anything is saved. A step that was saved while the answer got lost is not saved twice. Meanwhile, no request goes to
+a model and no call runs: the agent waits, tells the user so, and goes on by itself.
+
+**What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the tables with text are written
+anew, and the old files are emptied. This is what stays:
+- The log of the database (`pg_wal`) can hold the text for a while. Our own server is told to delete the finished parts of its log at
+  once. With a server that the user named, its settings decide.
+- As with any file that is deleted, the disk can still hold the bytes until something else is written there.
+- Rows are kept as long as another program is in the middle of something that it began before the deletion. The clean-up waits for that,
+  for up to an hour. If it can't be done, or the program ends before, it is noted and done at the next start.
+- Others have to wait while a table is written anew, which takes longer the more was saved.
+- The old `sessions.db` keeps all of its text until the user deletes it.
+
+**Old sessions.** `crates/import` takes over a `sessions.db` once. Each session is read back and compared before it counts as arrived. The
+old file is only read.
+
 ## Memory
 
 The files are all there is: no index beside them that could get out of step, no database and no other model. The list that
@@ -111,7 +145,7 @@ that holds the user's whole home folder makes no project of what lies in it.
 
 ## History
 
-Saved sessions are too much to go through each time, so the words of their messages are in a full-text index of SQLite, in the same
+Saved sessions are too much to go through each time, so the words of their messages are in a full-text index, in the same
 database. A search first looks for messages with all of the words, then for some of them. What it returns is marked as a record. If a
 connector or the web gave it back then, `origin` hears that again, so it can't get into the memory by this way.
 
