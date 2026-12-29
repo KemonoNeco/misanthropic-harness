@@ -3,19 +3,22 @@
 //! - **None of them** can change a goal of the user, a proof, a budget or the state of the task, or lift a limit. None closes a goal: that
 //!   is up to its proof. They only reach their own task, and to read the earlier ones that the user named.
 //! - **Every text** is kept with the folders that the session had read from, and whether it had heard others ([`Seen`]). A session only gets
-//!   what it may see of that, and what it gets counts as read by it.
-//! - They change nothing outside of the harness, so they don't ask. What they say to others passes the guard as a text for another agent, so a
-//!   call that was declined can't be handed on.
+//!   what it may see of that, and what it gets counts as read by it. What it only seems to have read, such as a folder that a command
+//!   names, marks its texts but opens nothing.
+//! - They change nothing outside of the harness, so they don't ask. All that other agents get to read of it passes the guard as a text for
+//!   another agent, so a call that was declined can't be handed on.
 
-use crate::forbids::{is_quote, place, Held};
+use crate::claims::may_write;
+use crate::forbids::{parts, place, quote, sum_of, Held, Quote};
 use crate::overview::{self, Sight};
-use crate::{lock_graph, mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
+use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
 use crate::{Task, TaskId, View, What, Words};
 use futures::future::BoxFuture;
+use misan_harness::effects::changed_files;
 use misan_harness::guard::Job;
 use misan_harness::model::Model;
 use misan_harness::plugin::{self, Hooks, Look, Plugin, Registry};
-
+use misan_harness::talk::What as Part;
 use misan_harness::tools::{args, blocking, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -42,7 +45,7 @@ pub struct Tools {
 
 impl Goals {
     /// The tools for a session with this role and this model. How much the model can hold decides how long an overview is, and one that isn't
-    /// on this computer only gets texts from folders that the session had to do with already, unless [`Tools::shows`] says
+    /// on this computer only gets texts from the project, from folders of [`Tools::knows`], and of its own, unless [`Tools::shows`] says
     /// otherwise. A session that can change to a model elsewhere needs that too.
     pub fn tools(&self, task: TaskId, who: Role, model: Arc<dyn Model>) -> Result<Tools, Error> {
         let name = match who {
@@ -55,8 +58,8 @@ impl Goals {
         let held = Held::new(task.view());
         // A session for the task works there, so it may see that folder.
         let project = PathBuf::from(task.view().info()?.project);
-        let read = project.canonicalize().into_iter().collect();
-        let now = Arc::new(Mutex::new(Known { read, state: None }));
+        let open: BTreeSet<_> = project.canonicalize().into_iter().collect();
+        let now = Arc::new(Mutex::new(Known { read: open.clone(), open, agreed: BTreeSet::new(), wrote: BTreeSet::new(), state: None }));
         Ok(Tools { task, who, claim: None, seen: Seen { model, shows: None, now }, held, claimed: Arc::default() })
     }
 }
@@ -75,14 +78,16 @@ impl Tools {
         self
     }
 
-    /// The session knows what is in these folders, such as through the text that it begins with or from its memory. Its own reading is seen here.
+    /// The session knows what is in these folders, such as through the text that it begins with or from its memory. So it may get
+    /// more from there. Its own reading is seen here, but opens nothing: a call that names a folder doesn't show that the model may know all
+    /// that is in it.
     pub fn knows(&self, folders: &[PathBuf]) {
-        self.seen.count(folders);
+        self.seen.count(folders, true);
     }
 
     /// The overview that a session of this role would get now. Hand it on only as a text of others, and note its folders before.
     pub fn overview(&self) -> Result<Words, Error> {
-        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&|f| self.seen.may(f)))
+        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&|f| self.seen.may(f), &|t| self.seen.wrote(t)))
     }
 
     /// Takes what the agent said last about a goal that it believes to be reached. The proof has to show it.
@@ -127,35 +132,46 @@ struct Seen {
 }
 
 struct Known {
+    /// Where the session read, also by a guess. It marks what the session writes, so here too much is better than too little.
     read: BTreeSet<PathBuf>,
+    /// From where the session may get texts, also from below. Never by a guess.
+    open: BTreeSet<PathBuf>,
+    /// Those that [`Shows`] agreed to, each for itself. Asked again when the session goes on later.
+    agreed: BTreeSet<PathBuf>,
+    /// The checksums of what the session wrote. It knows that already, wherever it is from.
+    wrote: BTreeSet<String>,
     /// Goes on with the session.
     state: Option<plugin::State>,
 }
 
-/// The name of the folders in what is saved with the session, beside what else this plugin keeps there.
+/// The names of these in what is saved with the session, beside what else this plugin keeps there.
 const READ: &str = "read";
+const OPEN: &str = "open";
+const WROTE: &str = "wrote";
+
+/// Adds those that are not in one of the set already. True if one is new.
+fn add(to: &mut BTreeSet<PathBuf>, folders: &[PathBuf]) -> bool {
+    let before = to.len();
+    for f in folders {
+        if !is_in(to, f) {
+            to.insert(f.clone());
+        }
+    }
+    to.len() > before
+}
+
+fn is_in(all: &BTreeSet<PathBuf>, folder: &Path) -> bool {
+    all.iter().any(|k| folder.starts_with(k))
+}
 
 impl Known {
-    fn has(&self, folder: &Path) -> bool {
-        self.read.iter().any(|k| folder.starts_with(k))
-    }
-
-    /// Notes these. True if one is new.
-    fn add(&mut self, folders: &[PathBuf]) -> bool {
-        let before = self.read.len();
-        for f in folders {
-            if !self.has(f) {
-                self.read.insert(f.clone());
-            }
-        }
-        self.read.len() > before
-    }
 
     fn save(&self) {
         let Some(state) = &self.state else { return };
         let mut all = state.get().filter(Value::is_object).unwrap_or_else(|| json!({}));
         // A path that is no text can't be read by a tool either.
-        all[READ] = json!(self.read.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
+        let texts = |all: &BTreeSet<PathBuf>| json!(all.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>());
+        (all[READ], all[OPEN], all[WROTE]) = (texts(&self.read), texts(&self.open), json!(self.wrote));
         state.set(all);
     }
 }
@@ -167,20 +183,38 @@ impl Seen {
 
     fn register(&self, to: &Registry) {
         let state = to.state();
-        let saved = state.get().and_then(|v| v.get(READ).cloned()).and_then(|v| serde_json::from_value::<Vec<PathBuf>>(v).ok());
+        let saved = state.get().unwrap_or_default();
+        let list = |name: &str| saved.get(name).and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()).unwrap_or_default();
+        let folders = |name: &str| list(name).into_iter().map(PathBuf::from).chain([to.settings().project().to_path_buf()]).collect::<Vec<_>>();
         let mut now = self.now();
         now.state = Some(state);
-        now.add(&saved.unwrap_or_default());
-        now.add(&[to.settings().project().to_path_buf()]);
+        add(&mut now.read, &folders(READ));
+        add(&mut now.open, &folders(OPEN));
+        now.wrote.extend(list(WROTE));
         now.save();
     }
 
-    /// Notes that the session had to do with these. Saved before it gets to know anything from there.
-    fn count(&self, folders: &[PathBuf]) {
+    /// Notes that the session had to do with these, and with `open` that it may get texts from there. Saved before it gets to know anything
+    /// from there.
+    fn count(&self, folders: &[PathBuf], open: bool) {
         let mut now = self.now();
-        if now.add(folders) {
+        let (new, opens) = (add(&mut now.read, folders), open && add(&mut now.open, folders));
+        if new || opens {
             now.save();
         }
+    }
+
+    /// Notes a text of the session, as it will be kept.
+    fn writes(&self, text: &str) {
+        let mut now = self.now();
+        if now.wrote.insert(sum_of(text)) {
+            now.save();
+        }
+    }
+
+    /// Whether the session wrote just this.
+    fn wrote(&self, text: &str) -> bool {
+        self.now().wrote.contains(&sum_of(text))
     }
 
     fn all(&self) -> Vec<PathBuf> {
@@ -191,7 +225,7 @@ impl Seen {
     fn may(&self, folders: &[PathBuf]) -> Result<(), String> {
         let new: Vec<PathBuf> = {
             let now = self.now();
-            folders.iter().filter(|f| !now.has(f)).cloned().collect()
+            folders.iter().filter(|f| !is_in(&now.open, f) && !now.agreed.contains(*f)).cloned().collect()
         };
         if new.is_empty() {
             return Ok(());
@@ -199,9 +233,10 @@ impl Seen {
         match &self.shows {
             Some(shows) => shows(&new)?,
             None if self.model.is_local() => {}
-            None => return Err("This model is not on this computer, and has not seen these folders.".into()),
+            None => return Err("This model is not on this computer, and these folders are outside of the project.".into()),
         }
-        self.count(&new);
+        self.count(&new, false);
+        self.now().agreed.extend(new);
         Ok(())
     }
 }
@@ -230,6 +265,10 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             } else {
                 continue;
             };
+            // It is in many commands, and nothing comes from there.
+            if path == Path::new("/dev/null") {
+                continue;
+            }
             // What isn't there yet can't be read, but the folder that it will be in can.
             let there = path.ancestors().find_map(|p| Some((p == path, p.canonicalize().ok()?)));
             let Some((is_it, real)) = there else { continue };
@@ -258,7 +297,25 @@ impl Hooks for Watch {
         };
         // What the harness keeps of this session was in it already.
         let is_own = |f: &PathBuf| f.iter().any(|n| n == self.session.as_str());
-        self.seen.count(&folders.into_iter().filter(|f| !is_own(f)).collect::<Vec<_>>());
+        self.seen.count(&folders.into_iter().filter(|f| !is_own(f)).collect::<Vec<_>>(), false);
+        if let Access::Shell(command) = call.access {
+            if changed_files(command).0.is_empty() {
+                return Box::pin(async { Ok(()) });
+            }
+            let (held, command, project) = (self.held.clone(), command.clone(), call.project.to_path_buf());
+            return Box::pin(async move {
+                let look = move || {
+                    let was_asked = held.named(&command, &project).is_some();
+                    held.load().map_err(|e| format!("What the user forbids for this task can't be looked up: {e}"))?;
+                    // The question about the command came before this limit.
+                    held.named(&command, &project).filter(|_| !was_asked).map_or(Ok(()), |hit| {
+                        Err(format!("The user said meanwhile that nobody may change {hit} in this task, and this command may do so. If it has \
+                                     to run, make the call again, and the user is asked."))
+                    })
+                };
+                tokio::task::spawn_blocking(look).await.map_err(|_| "What the user forbids for this task can't be looked up.")?
+            });
+        }
         let (Access::Change(files) | Access::Within(files)) = call.access else { return Box::pin(async { Ok(()) }) };
         let (held, files, project) = (self.held.clone(), files.real().to_vec(), call.project.to_path_buf());
         Box::pin(async move {
@@ -343,10 +400,18 @@ struct SuggestArgs {
     goal: Option<i64>,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PartOfTask {
+    Todo,
+    Limits,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LookArgs {
     id: Option<i64>,
+    part: Option<PartOfTask>,
     task: Option<i64>,
 }
 
@@ -442,7 +507,7 @@ impl Which {
                  holds from then on. A proof is only a suggestion.",
                 json!({
                     "kind": {"type": "string", "enum": ["limit", "proof"]},
-                    "text": text("limit: the words of the user, exactly. proof: the command or number that would show that the goal is reached"),
+                    "text": text("limit: the words of the user, exactly, with the name of the file or folder. proof: the command or number that would show that the goal is reached"),
                     "path": text("For limit: the file or folder that nobody may change"),
                     "goal": number("For proof: the goal")
                 }),
@@ -452,6 +517,8 @@ impl Which {
                 "Shows the task in short, or one part of it whole.",
                 json!({
                     "id": number("The goal, item, fact or hint to show whole"),
+                    "part": {"type": "string", "enum": ["todo", "limits"], "description":
+                        "todo: the whole to-do list. limits: all that nobody may change"},
                     "task": number("An earlier task that the user named, instead of this one")
                 }),
                 json!([]),
@@ -499,7 +566,13 @@ impl Which {
                 has("text", &a.text)?;
                 Ask::Suggest(a)
             }
-            Which::Look => Ask::Look(args(name, input)?),
+            Which::Look => {
+                let a: LookArgs = args(name, input)?;
+                if a.id.is_some() && a.part.is_some() {
+                    return Err("Give `id` or `part`, not both.".into());
+                }
+                Ask::Look(a)
+            }
             Which::Withdraw => {
                 let a: WithdrawArgs = args(name, input)?;
                 has("why", &a.why)?;
@@ -522,11 +595,15 @@ impl Tool for GoalTool {
 
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let hands_over = match self.which.ask(input)? {
-            // Another agent does what stands in the plan, so it must not hold what this one may not do.
-            Ask::Plan(a) if a.action == Action::Again => Some(a.why),
-            Ask::Plan(a) if a.action != Action::Drop && !a.text.trim().is_empty() => Some(a.text),
-            _ => None,
+            // Other agents read all of these, so none may hold what this one may not do.
+            Ask::Plan(a) => Some(format!("{}\n{}", a.text, a.why)),
+            Ask::Note(a) => Some(a.text),
+            Ask::Done(a) => Some(a.text),
+            Ask::Withdraw(a) => Some(a.why),
+            // These are for the user.
+            Ask::Suggest(_) | Ask::Look(_) => None,
         };
+        let hands_over = hands_over.filter(|t| !t.trim().is_empty());
         Ok(Plan { hands_over, ..Access::Own.into() })
     }
 
@@ -565,7 +642,9 @@ impl Tools {
 
     /// A text of this session, with where it is from.
     fn words(&self, text: &str, job: &Job) -> Words {
-        Words { text: job.settings().for_saving(text.trim()), from_others: job.heard_others(), folders: self.seen.all() }
+        let text = job.settings().for_saving(text.trim());
+        self.seen.writes(&text);
+        Words { text, from_others: job.heard_others(), folders: self.seen.all() }
     }
 
     fn node(&self, kind: Kind, text: &str, job: &Job) -> Result<NewNode, String> {
@@ -741,7 +820,7 @@ impl Tools {
             let text = format!("For the goal #{of}: {}", words.text);
             // A change without a node is for the user only.
             let step = |w: &mut misan_database::Work| {
-                lock_graph(w, self.task.id())?;
+                may_write(w, self.task.id(), self.claim.as_deref())?;
                 note(w, self.task.id(), self.task.who(), "suggested", None, &text.replace('\0', "\u{fffd}"))
             };
             self.task.once(step).map_err(say)?;
@@ -751,20 +830,32 @@ impl Tools {
         let (path, rule) = place(project, a.path.as_deref().unwrap_or_default())?;
         let (info, graph) = (self.view().info().map_err(say)?, self.view().graph().map_err(say)?);
         let goals = graph.nodes.iter().filter(|n| n.kind == Kind::Goal).map(|n| n.text.as_str());
-        let is_users = is_quote(&a.text, goals.chain([info.title.as_str()])) || job.talk().user_said(&a.text).is_some();
-        let limit = self.task.add_limit(words, is_users, &path, &rule).map_err(say)?;
+        let talk = job.talk();
+        let said = talk.parts().iter().filter_map(|p| if let Part::User(t) = &p.what { Some(t.as_str()) } else { None });
+        let texts = goals.chain([info.title.as_str()]).chain(said);
+        let quote = quote(&a.text, &parts(project, a.path.as_deref().unwrap_or_default(), &path), texts);
+        let (limit, is_back) =
+            self.task.add_limit(words, quote == Quote::Names, project, (&path, &rule), self.claim.as_deref()).map_err(say)?;
         match limit.state {
-            LimitState::Suggested => Ok(format!(
-                "These are not the user's words, so this is only a suggestion to them, and nothing keeps anyone from changing {path}. If the user \
-                 said it, give their words exactly."
-            )),
+            LimitState::Suggested => {
+                let why = match quote {
+                    Quote::Not => "These are not the user's words",
+                    Quote::Else => "These words of the user don't name this path",
+                    Quote::Names if is_back => "The user dropped a limit for a part of this path or for a folder around it",
+                    Quote::Names => "The user has not agreed to it so far",
+                };
+                let hint = if is_back { "" } else { " If the user said it, give their words exactly, with the name of the file or folder." };
+                Ok(format!("{why}, so this is only a suggestion to them, and nothing keeps anyone from changing {path}.{hint}"))
+            }
             LimitState::Dropped => Err(format!("The user dropped the limit for {path}, so it stays dropped.")),
             LimitState::On => {
                 self.held.load().map_err(say)?;
                 // How it is now, so that a command that changes it is noticed. It is told where that is looked at.
                 let kept = self.task.first_look(project);
                 let but = kept.err().map(|e| format!(" But how it is now could not be kept: {e}")).unwrap_or_default();
-                Ok(format!("From now on nobody may change {} in this task. The user sees it, and only they can drop it.{but}", limit.path))
+                let missing = !project.join(&limit.path).exists();
+                let none = if missing { " Nothing is there so far, so look whether the path is right." } else { "" };
+                Ok(format!("From now on nobody may change {} in this task. The user sees it, and only they can drop it.{none}{but}", limit.path))
             }
         }
     }
@@ -776,10 +867,13 @@ impl Tools {
         };
         let most = overview::room(self.seen.model.window());
         let may = |f: &[PathBuf]| self.seen.may(f);
-        let mut sight = Sight::new(&may);
-        let words = match a.id {
-            Some(n) => overview::one(&view, NodeId(n), &mut sight).map_err(say)??,
-            None => overview::overview(&view, most, &mut sight).map_err(say)?,
+        let wrote = |t: &str| self.seen.wrote(t);
+        let mut sight = Sight::new(&may, &wrote);
+        let words = match (a.id, a.part) {
+            (Some(n), _) => overview::one(&view, NodeId(n), &mut sight).map_err(say)??,
+            (_, Some(PartOfTask::Todo)) => overview::todo(&view, &mut sight).map_err(say)??,
+            (_, Some(PartOfTask::Limits)) => overview::limits(&view, &mut sight).map_err(say)?,
+            _ => overview::overview(&view, most, &mut sight).map_err(say)?,
         };
         let mut text = words.text;
         if text.len() > most.max(TEXT) {

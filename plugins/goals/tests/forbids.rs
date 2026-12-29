@@ -4,6 +4,7 @@ mod common;
 #[path = "common/sessions.rs"]
 mod sessions;
 use common::*;
+use misan_database::testing::{ask, beside};
 use misan_database::Place;
 use misan_plugin_goals::*;
 use serde_json::{json, Value};
@@ -167,6 +168,17 @@ async fn only_the_user_lifts_a_limit_and_no_agent_brings_it_back() {
     let (said, _) = w.all.call(&tools, "GoalSuggest", suggest()).await;
     assert!(said.contains("dropped"), "{said}");
     assert_eq!(w.limits()[0].state, LimitState::Dropped);
+    // Nor by the name of a folder around it or of something in it.
+    for path in ["src/api/deep", "src/api/a.rs", "src", "."] {
+        let words = if path == "." { json!("Don't touch") } else { json!("Don't touch `src/api`") };
+        w.all.call(&tools, "GoalSuggest", json!({"kind": "limit", "text": words, "path": path})).await;
+        assert_eq!(w.limits().last().unwrap().state, LimitState::Suggested, "{path}");
+    }
+    assert!(!w.all.run(&w.tools(Role::Alone), &[write("src/api/z.rs")]).await.results[0].error);
+    // The user can still want one of them.
+    let deep = w.limits().into_iter().find(|l| l.path == "src/api/deep").unwrap();
+    w.task().hold_limit(deep.id).unwrap();
+    assert!(w.all.run(&w.tools(Role::Alone), &[write("src/api/deep/z.rs")]).await.results[0].error);
 }
 
 #[cfg(unix)]
@@ -198,6 +210,61 @@ async fn a_command_that_changes_it_all_the_same_is_told_to_the_user() {
     assert_eq!(look(), Vec::<String>::new());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn words_of_the_user_that_do_not_name_the_path_hold_nothing() {
+    let w = work("All tests pass. Don't touch `src/api`, please. Leave parser.rs and the docs folder alone.");
+    let tools = w.tools(Role::Checks);
+    let mut seen = vec![];
+    for (words, path) in [
+        ("all", "."), ("All tests pass", "src"), ("Don't touch `src/api`", "src"), ("Don't touch", "src/api"), ("Don't touch src/api", "src/api/deep"),
+        ("Leave parser.rs", "src/parser.rs"), ("the docs folder alone", "docs"), ("Leave parser", "src/x/parser.rs"),
+    ] {
+        let (said, error) = w.all.call(&tools, "GoalSuggest", limit(words, path)).await;
+        assert!(!error, "{said}");
+        let on = w.limits().last().unwrap().state == LimitState::On;
+        assert!(on == said.starts_with("From now on") && (on || said.contains("only a suggestion")), "{said}");
+        // Said once, so that a wrong path is noticed.
+        assert_eq!(said.contains("Nothing is there"), on && !w.all.project().join(path).exists(), "{said}");
+        seen.push(on);
+    }
+    assert_eq!(seen, [false, false, false, false, true, true, true, true]);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_seems_to_change_it_is_put_to_the_user_with_the_limit() {
+    let w = work(GOAL);
+    let bash = |c: &str| ("Bash", json!({"command": c}));
+    let bad = [
+        "echo x > src/api/n.rs", "sed -i s/old/new/ src/api/a.rs", "cp src/lib.rs src/api/n.rs", "rm src/api/deep/b.rs", "cd src && touch api/x.rs",
+        "touch src/x/../api/y.rs", "rm -f src/ap*/y.rs", "rm -rf src",
+    ];
+    let good = ["cat src/api/a.rs", "echo x > src/new.rs", "touch src/apiary.rs", "rm -f *.log", "sed -i s/old/new/ src/*.rs"];
+    let about = |run: &misan_testkit::Run| run.asked.iter().filter(|q| format!("{q:?}").contains("may change src/api")).count();
+    let all = |list: &[&str]| list.iter().map(|c| bash(c)).collect::<Vec<_>>();
+    assert_eq!(about(&w.all.run(&w.tools(Role::Alone), &all(&["echo x > src/api/n.rs"])).await), 0);
+    w.all.call(&w.tools(Role::Planner), "GoalSuggest", limit("Don't touch src/api", "src/api")).await;
+    for c in good {
+        assert_eq!(about(&w.all.run(&w.tools(Role::Alone), &all(&[c])).await), 0, "{c}");
+    }
+    for c in bad {
+        assert_eq!(about(&w.all.run(&w.tools(Role::Alone), &all(&[c])).await), 1, "{c}");
+    }
+
+    // One that is set while a session runs: the question about its next command could not name it, so that one doesn't run.
+    let v = work(GOAL);
+    let (tools, planner, other) = (v.worker(), v.tools(Role::Planner), Sessions::new());
+    std::fs::create_dir_all(other.project().join("src/api")).unwrap();
+    let calls = [bash("sleep 3"), bash("echo x > src/api/n.rs"), bash("echo x > src/api/n.rs")];
+    let (run, _) = tokio::join!(v.all.run(&tools, &calls), async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let (said, error) = other.call(&planner, "GoalSuggest", limit("Don't touch src/api", "src/api")).await;
+        assert!(!error, "{said}");
+    });
+    assert!(run.results[1].error && run.results[1].text.contains("meanwhile") && !run.results[2].error, "{:?}", run.results);
+    assert_eq!(about(&run), 1);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn links_odd_names_and_places_outside() {
@@ -225,8 +292,32 @@ async fn links_odd_names_and_places_outside() {
         assert!(!w.all.call(&tools, "GoalSuggest", limit("anything here", path)).await.1);
     }
     assert_eq!(w.limits().len(), 4);
+    // The words don't name the whole project, so it takes the user.
+    assert_eq!(w.limits()[3].state, LimitState::Suggested);
+    w.task().hold_limit(w.limits()[3].id).unwrap();
     let run = w.all.run(&w.tools(Role::Alone), &[write("src/lib2.rs"), write(".hidden/x")]).await;
     assert!(run.results.iter().all(|r| r.error), "{:?}", run.results);
+}
+
+/// The session began before any limit, so nothing but the look into the database can tell of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_session_changes_nothing_while_the_limits_can_not_be_looked_up() {
+    let w = work(GOAL);
+    let all = [
+        write("src/one.rs"), ("Bash", json!({"command": "sleep 3"})), write("src/two.rs"), ("Bash", json!({"command": "echo x > src/three.rs"})),
+        ("Bash", json!({"command": "echo still here"})),
+    ];
+    let name = ask(&w.place, "SELECT current_database()").remove(0);
+    let tools = w.worker();
+    let (run, _) = tokio::join!(w.all.run(&tools, &all), async {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        beside(&w.place, &format!("UPDATE pg_database SET datallowconn = FALSE WHERE datname = '{name}';
+            SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{name}' AND pid <> pg_backend_pid()"));
+    });
+    let errors: Vec<_> = run.results.iter().map(|r| r.error).collect();
+    assert_eq!(errors, [false, false, true, true, false], "{:?}", run.results);
+    assert!(run.results[2..4].iter().all(|r| r.text.contains("can't be looked up")), "{:?}", run.results);
+    assert!(!w.all.project().join("src/two.rs").exists() && !w.all.project().join("src/three.rs").exists());
 }
 
 #[tokio::test(flavor = "multi_thread")]

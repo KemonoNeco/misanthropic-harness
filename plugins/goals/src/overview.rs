@@ -62,7 +62,8 @@ pub(crate) fn proof(p: &Proof) -> String {
 struct Page {
     out: Words,
     left: usize,
-    left_out: Vec<String>,
+    /// How many of what, and which.
+    left_out: Vec<(String, String)>,
 }
 
 impl Page {
@@ -96,7 +97,7 @@ impl Page {
         let missing = |from: usize| nodes[from..].iter().map(|n| n.id).collect::<Vec<_>>();
         let what = title.split(['.', ',', '(']).next().unwrap_or(title).trim().to_lowercase();
         if !self.line(&format!("\n{title}:")) {
-            self.left_out.push(format!("{} of {what}: {}", nodes.len(), some(&missing(0))));
+            self.left_out.push((format!("{} of {what}", nodes.len()), some(&missing(0))));
             return;
         }
         for (i, n) in nodes.iter().enumerate() {
@@ -104,7 +105,7 @@ impl Page {
             let part = || format!("{}... [cut, GoalLook {} shows all]", cut(&text, PART).trim_end(), n.id);
             let text = if text.len() < self.left && (whole || text.len() <= PART + 40) { text } else { part() };
             if text.len() >= self.left {
-                self.left_out.push(format!("{} of {what}: {}", nodes.len() - i, some(&missing(i))));
+                self.left_out.push((format!("{} of {what}", nodes.len() - i), some(&missing(i))));
                 return;
             }
             self.takes(n, text);
@@ -112,15 +113,16 @@ impl Page {
     }
 }
 
-/// Whether the session may see a text from these folders. The same ones are asked for once.
+/// Whether the session may see a text from these folders, and whether it wrote a text itself. The same folders are asked for once.
 pub(crate) struct Sight<'a> {
     may: &'a dyn Fn(&[PathBuf]) -> Result<(), String>,
+    wrote: &'a dyn Fn(&str) -> bool,
     known: HashMap<Vec<PathBuf>, bool>,
 }
 
 impl<'a> Sight<'a> {
-    pub fn new(may: &'a dyn Fn(&[PathBuf]) -> Result<(), String>) -> Sight<'a> {
-        Sight { may, known: HashMap::new() }
+    pub fn new(may: &'a dyn Fn(&[PathBuf]) -> Result<(), String>, wrote: &'a dyn Fn(&str) -> bool) -> Sight<'a> {
+        Sight { may, wrote, known: HashMap::new() }
     }
 
     fn sees(&mut self, folders: &[PathBuf]) -> bool {
@@ -133,6 +135,15 @@ impl<'a> Sight<'a> {
         let sees = (self.may)(folders).is_ok();
         self.known.insert(folders.into(), sees);
         sees
+    }
+
+    /// The same for texts that belong together. What the session wrote itself, it may have again.
+    fn sees_texts(&mut self, folders: &[PathBuf], texts: &[&str]) -> bool {
+        self.sees(folders) || texts.iter().all(|t| t.trim().is_empty() || (self.wrote)(t))
+    }
+
+    fn sees_node(&mut self, n: &Node) -> bool {
+        self.sees_texts(&n.folders, &[&n.text, &n.why])
     }
 }
 
@@ -149,7 +160,7 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
         info.id, info.state, u.rounds, b.rounds, u.tokens, b.tokens, u.time.as_secs(), b.time.as_secs()
     );
     p.line(&head);
-    let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().partition(|n| sight.sees(&n.folders));
+    let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().partition(|n| sight.sees_node(n));
     let of = |kind: Kind, states: &[State]| -> Vec<&Node> {
         seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect()
     };
@@ -184,27 +195,27 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
         }
         let cut = limits.len() - shown - others;
         if cut > 0 {
-            p.left_out.push(format!("{cut} of what nobody may change"));
+            p.left_out.push((format!("{cut} limits (part limits)"), String::new()));
         }
         if others > 0 {
-            p.left_out.push(format!("{others} of what nobody may change, by a folder that you may not see"));
+            p.left_out.push((format!("{others} limits from folders that you may not see"), String::new()));
         }
     }
     p.section("Items to do or under way", &of(Kind::Item, &[State::Open, State::Claimed, State::Reported]), true, plain);
     p.section("Items that stopped and need a decision", &of(Kind::Item, &[State::Blocked, State::OutOfSteps, State::Stopped]), true, plain);
     if !info.todo.text.trim().is_empty() {
-        if !sight.sees(&info.todo.folders) {
-            p.left_out.push("the to-do list, by a folder that you may not see".into());
+        if !sight.sees_texts(&info.todo.folders, &[&info.todo.text]) {
+            p.left_out.push(("the to-do list, from a folder that you may not see".into(), String::new()));
         } else {
             let todo = within(&info.todo.text);
             let room = p.left.saturating_sub(120);
             let whole = todo.len() <= room;
-            let text = if whole { todo } else { format!("{}... [cut, {} bytes in all]", cut(&todo, room), info.todo.text.len()) };
+            let text = if whole { todo } else { format!("{}... [cut, GoalLook with the part todo shows all]", cut(&todo, room)) };
             if p.line(&format!("\nTo-do list of the planner:\n    {text}")) {
                 p.out.from_others |= info.todo.from_others;
                 info.todo.folders.iter().for_each(|f| if !p.out.folders.contains(f) { p.out.folders.push(f.clone()) });
             } else {
-                p.left_out.push("the to-do list".into());
+                p.left_out.push(("the to-do list (part todo)".into(), String::new()));
             }
         }
     }
@@ -224,18 +235,55 @@ pub(crate) fn overview(view: &View, most: usize, sight: &mut Sight) -> Result<Wo
         p.line(&format!("\nThe map has {things} files and other things that these are about. GoalLook of a node names them."));
     }
 
-    // There is always room for this: it is short, however many there are.
-    let mut end = String::new();
-    if !p.left_out.is_empty() {
-        end = format!("\nNot shown, since there is no room or you may not see it: {}. GoalLook with a number shows one.", p.left_out.join("; "));
-    }
-    if !hidden.is_empty() {
-        let ids: Vec<_> = hidden.iter().map(|n| n.id).collect();
-        end += &format!("\n{} nodes are left out, since they rest on folders that you may not see: {}.", ids.len(), some(&ids));
-    }
-    p.out.text += cut(&end, END);
+    // There is always room for this without the numbers of the nodes: then it is short, however many there are.
+    let end = |ids: bool| {
+        let with = |what: &str, which: &str| if ids && !which.is_empty() { format!("{what}: {which}") } else { what.to_string() };
+        let mut end = String::new();
+        if !hidden.is_empty() {
+            let which = some(&hidden.iter().map(|n| n.id).collect::<Vec<_>>());
+            end = with(&format!("\n{} nodes are left out, since they rest on folders that you may not see", hidden.len()), &which) + ".";
+        }
+        if !p.left_out.is_empty() {
+            let all: Vec<_> = p.left_out.iter().map(|(what, which)| with(what, which)).collect();
+            end += &format!("\nNot shown: {}. GoalLook shows each by its number.", all.join("; "));
+        }
+        end
+    };
+    let end = Some(end(true)).filter(|e| e.len() <= END).unwrap_or_else(|| end(false));
+    p.out.text += &end;
     p.out.text.truncate(p.out.text.trim_end().len());
     Ok(p.out)
+}
+
+/// All of the to-do list. `Err` says for the model why it can't have it.
+pub(crate) fn todo(view: &View, sight: &mut Sight) -> Result<Result<Words, String>, Error> {
+    let todo = view.info()?.todo;
+    if todo.text.trim().is_empty() {
+        return Ok(Err("There is no to-do list.".into()));
+    }
+    if !sight.sees_texts(&todo.folders, &[&todo.text]) {
+        return Ok(Err("The to-do list rests on folders that you may not see. Only the user can change that.".into()));
+    }
+    let text = format!("To-do list of the planner in task {}:\n    {}", view.id(), within(&todo.text));
+    Ok(Ok(Words { text, ..todo }))
+}
+
+/// All that nobody may change, with the words of the user.
+pub(crate) fn limits(view: &View, sight: &mut Sight) -> Result<Words, Error> {
+    let (seen, hidden): (Vec<Limit>, Vec<Limit>) = view.in_force()?.into_iter().partition(|l| sight.sees(&l.folders));
+    let mut out = Words { text: format!("Nobody may change these in task {}, since the user said so:", view.id()), ..Words::default() };
+    for l in &seen {
+        out.text += &format!("\n{}\n    {}", within(&l.path), within(&l.words));
+        out.from_others |= l.from_others;
+        l.folders.iter().for_each(|f| if !out.folders.contains(f) { out.folders.push(f.clone()) });
+    }
+    if seen.is_empty() {
+        out.text += " none";
+    }
+    if !hidden.is_empty() {
+        out.text += &format!("\n{} more are from folders that you may not see.", hidden.len());
+    }
+    Ok(out)
 }
 
 /// All of a node. `Err` says for the model why it can't have it.
@@ -244,7 +292,9 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     let Some(n) = graph.nodes.iter().find(|n| n.id == id) else {
         return Ok(Err(format!("There is nothing with the number {id} in task {}. Without a number, GoalLook shows what there is.", view.id())));
     };
-    if !sight.sees(&n.folders) {
+    // Its own text may rest on calls of others, and where those looked is not its own.
+    let whole = sight.sees(&n.folders);
+    if !whole && !sight.sees_node(n) {
         return Ok(Err(format!(
             "#{id} is a {} ({}), but its text rests on folders that you may not see. Only the user can change that.",
             n.kind, n.state
@@ -264,12 +314,12 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     if !calls.is_empty() {
         text += &format!("\nRests on the calls {}", calls.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
     }
-    for t in &graph.things {
+    for t in graph.things.iter().filter(|_| whole) {
         if let Some((_, sum)) = t.by.iter().find(|(node, _)| *node == id) {
             text += &format!("\nAbout the {} {}{}", t.what, t.name, if sum.is_some() { ", looked at" } else { "" });
         }
     }
-    if !n.folders.is_empty() {
+    if whole && !n.folders.is_empty() {
         text += &format!("\nWritten after reading in: {}", n.folders.iter().map(|f| display(f)).collect::<Vec<_>>().join(", "));
     }
     Ok(Ok(Words { text, from_others: n.from_others, folders: n.folders.clone() }))

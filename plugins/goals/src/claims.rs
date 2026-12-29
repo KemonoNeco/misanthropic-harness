@@ -187,3 +187,11 @@ impl Claim {
         })
     }
 }
+
+/// Whoever has a claim writes by it, also what isn't about their item, and all others while the task goes on.
+pub(crate) fn may_write(w: &mut Work, task: TaskId, claim: Option<&Claim>) -> Result<(), Error> {
+    match claim {
+        Some(claim) => claim.is_ours(w),
+        None => lock_graph(w, task).map(drop),
+    }
+}

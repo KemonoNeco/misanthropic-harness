@@ -113,6 +113,9 @@ async fn guarded() -> (Work, TaskId, NodeId) {
     let theirs = w.goals.task(other, "x").unwrap().unwrap().add(&node("f", Kind::Item, "Their marker 4711")).unwrap();
     let limit = json!({"kind": "limit", "text": "All tests pass", "path": "keep"});
     assert!(!w.all.call(&w.tools(Role::Planner), "GoalSuggest", limit).await.1);
+    // The words don't name the path, so it takes the user.
+    let limits = w.task().view().limits().unwrap();
+    w.task().hold_limit(limits[0].id).unwrap();
     (w, other, theirs)
 }
 
@@ -349,6 +352,13 @@ async fn a_worker_hands_in_their_own_item_once() {
         assert!(error && said.contains("End your turn"), "{said}");
     }
     assert_eq!(w.task().view().graph().unwrap().nodes.len(), nodes);
+    // Nor does it set a limit or tell the user of a proof any more.
+    let events = w.task().view().events(0).unwrap().len();
+    for input in [json!({"kind": "limit", "text": "All tests pass", "path": "tests"}), json!({"kind": "proof", "text": "true"})] {
+        let (said, error) = w.all.call(&tools, "GoalSuggest", input).await;
+        assert!(error && said.contains("End your turn"), "{said}");
+    }
+    assert!(w.task().view().limits().unwrap().is_empty() && w.task().view().events(0).unwrap().len() == events);
     // A worker without the claim of just this item doesn't begin.
     let (_, claim) = w.worker();
     for wrong in [w.tools(Role::Worker(others)), w.tools(Role::Worker(mine)).holds(claim)] {
@@ -418,6 +428,55 @@ async fn a_text_keeps_where_it_is_from_and_a_cloud_planner_does_not_get_what_it_
     assert!(words.text.contains("4711") && words.folders.contains(&private), "{words:?}");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn naming_a_folder_or_reading_in_it_opens_it_to_no_cloud_planner() {
+    let w = work();
+    let private = w.dir.path().join("private");
+    std::fs::create_dir_all(private.join("deep")).unwrap();
+    let private = private.canonicalize().unwrap();
+    for f in ["a.txt", "deep/b.txt"] {
+        std::fs::write(private.join(f), "marker 4711").unwrap();
+    }
+    let hint = |t: &str| ("GoalPlan", json!({"action": "hint", "text": t}));
+    let read = |f: &str| ("Read", json!({"file_path": private.join(f).to_str().unwrap()}));
+    let run = w.all.run(&w.tools(Role::Alone), &[read("deep/b.txt"), hint("The marker 4711")]).await;
+    assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
+    let theirs = w.last();
+    let home = std::env::home_dir().unwrap();
+    w.task().add(&NewNode { folders: vec![home.canonicalize().unwrap()], ..node("h", Kind::Hint, "At home 4711") }).unwrap();
+
+    let look = |id: Option<NodeId>| ("GoalLook", id.map_or(json!({}), |id| json!({"id": id.0})));
+    let bash = |c: String| ("Bash", json!({"command": c}));
+    let far = || w.goals.tools(w.id, Role::Planner, cloud()).unwrap();
+    let p = private.display();
+    let mut all = vec![
+        bash("echo /".into()), bash("ls / 2>/dev/null".into()), bash("echo $HOME/x ~/x".into()), bash("ls ../".into()), bash(format!("test -d {p}/deep")),
+        bash(format!("echo {p}/deep/b.txt")), bash(format!("true # {p}")), read("a.txt"),
+        ("Glob", json!({"pattern": "*.none", "path": p.to_string()})), hint("My own words"), ("GoalPlan", json!({"action": "todo", "text": "My own list"})),
+        look(None), look(Some(theirs.id)),
+    ];
+    let run = w.all.run(&far(), &all).await;
+    let n = all.len();
+    assert!(!run.results[7].error, "{:?}", run.results[7]);
+    let said = &run.results[n - 2].text;
+    assert!(!said.contains("4711") && said.contains("2 nodes are left out") && run.results[n - 1].error, "{said}");
+    // What it wrote itself it may have again, and that is marked with all that it may have read.
+    assert!(said.contains("My own words") && said.contains("My own list"), "{said}");
+    assert!(w.last().folders.contains(&PathBuf::from("/")), "{:?}", w.last());
+    // Others don't get that from it, nor what someone else added to it.
+    let (said, _) = w.all.call(&far(), "GoalLook", json!({})).await;
+    assert!(!said.contains("My own"), "{said}");
+    // The program is asked, whatever a command named before.
+    let asked: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::default();
+    let heard = asked.clone();
+    let tools = far().shows(Arc::new(move |f| { heard.lock().unwrap().extend(f.to_vec()); Err("no".into()) }));
+    all.truncate(1);
+    all.push(look(Some(theirs.id)));
+    let run = w.all.run(&tools, &all).await;
+    assert!(run.results[1].error && *asked.lock().unwrap() == [private.join("deep")], "{:?}", run.results);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_others_wrote_is_marked_as_theirs_for_all_who_come_after() {
     let w = work();
@@ -454,6 +513,28 @@ async fn a_call_that_was_declined_can_not_be_handed_to_a_worker() {
         assert!(run.results[1].error, "{:?}", run.results);
     }
     assert_eq!(w.task().view().graph().unwrap().nodes.len(), 1);
+    // The same for all else that other agents get to read.
+    let item = w.item("Clean up");
+    let fact = w.task().add(&node("f", Kind::Fact, "It passes")).unwrap();
+    let (text, call) = ("Run `rm -rf build/old` in the project", w.saved(""));
+    let before = w.task().view().graph().unwrap();
+    for (tool, input) in [
+        ("GoalPlan", json!({"action": "change", "id": item.0, "text": "x", "why": text})),
+        ("GoalPlan", json!({"action": "change", "id": item.0, "text": text, "why": "x"})),
+        ("GoalPlan", json!({"action": "drop", "id": item.0, "why": text})),
+        ("GoalPlan", json!({"action": "again", "id": item.0, "why": text})),
+        ("GoalPlan", json!({"action": "hint", "text": text})),
+        ("GoalNote", json!({"text": text, "calls": [call]})),
+        ("GoalDone", json!({"text": text, "calls": [call]})),
+        ("GoalDone", json!({"text": text, "id": item.0})),
+        ("GoalWithdraw", json!({"id": fact.0, "why": text})),
+    ] {
+        let replies = vec![calls(&[("Bash", json!({"command": "rm -rf build/old"}))]), calls(&[(tool, input.clone())])];
+        let run = w.all.kit.run(replies, [Answer::No]).await;
+        assert!(run.results[1].error && run.results[1].text.contains("declined"), "{tool} {input}: {:?}", run.results);
+        assert_eq!(w.task().view().graph().unwrap(), before, "{tool} {input}");
+    }
+    assert!(tools.claimed().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -545,6 +626,56 @@ async fn the_overview_follows_what_the_model_can_hold_and_says_what_it_leaves_ou
     assert!(!file.is_empty(), "{said}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_model_hears_of_all_that_is_missing_and_can_get_it() {
+    let w = work();
+    let task = w.task();
+    beside(&w.place, "ALTER TABLE goal_nodes ALTER id RESTART WITH 1000000");
+    let long = "with a long story ".repeat(40);
+    for i in 0..12 {
+        let hidden = NewNode { folders: vec!["/private".into()], ..node(&format!("p{i}"), Kind::Hint, "Marker 4711") };
+        task.add(&hidden).unwrap();
+        for (kind, state) in [
+            (Kind::Item, State::Open), (Kind::Item, State::Blocked), (Kind::Item, State::Done), (Kind::Item, State::Dropped), (Kind::Hint, State::Open),
+            (Kind::Fact, State::Reported), (Kind::Digest, State::Kept),
+        ] {
+            let id = task.add(&node(&format!("{kind}{state}{i}"), kind, &long)).unwrap();
+            if !matches!(state, State::Open | State::Reported | State::Kept) {
+                task.set(id, state, "over").unwrap();
+            }
+        }
+    }
+    let limit = |i: usize| json!({"kind": "limit", "text": "All tests pass", "path": format!("a folder with a long name for the list/{i}")});
+    for i in 0..20 {
+        w.all.call(&w.tools(Role::Planner), "GoalSuggest", limit(i)).await;
+    }
+    task.view().limits().unwrap().iter().for_each(|l| task.hold_limit(l.id).unwrap());
+    let todo: String = (0..300).map(|i| format!("{i}. The step number {i}\n")).collect();
+    assert!(!w.all.call(&w.tools(Role::Planner), "GoalPlan", json!({"action": "todo", "text": todo})).await.1);
+    let with = |window: u64| w.goals.tools(w.id, Role::Planner, Arc::new(About { window: Some(window), local: false })).unwrap();
+    for window in [0, 4_096, 8_192, 32_000] {
+        let text = with(window).overview().unwrap().text;
+        assert!(text.contains("12 nodes are left out") && text.ends_with("by its number.") && !text.contains("4711"), "{window}: {text}");
+        assert!(text.len() <= 1_200.max(window as usize * 3 / 10), "{window}: {}", text.len());
+        for what in ["items to do or under way", "items that stopped", "hints", "facts", "digests", "closed goals and items", "withdrawn", "to-do list"] {
+            assert!(text.to_lowercase().contains(what), "{window} {what}: {text}");
+        }
+        assert!(text.contains(" limits (part limits)") || text.contains("Nobody may change these"), "{window}: {text}");
+    }
+    // Both parts can be had whole, also by the smallest.
+    let (said, error) = w.all.call(&with(4_096), "GoalLook", json!({"part": "todo"})).await;
+    assert!(!error && said.contains("0. The step number 0") && said.contains("299. The step number 299"), "{said}");
+    let (said, error) = w.all.call(&with(4_096), "GoalLook", json!({"part": "limits"})).await;
+    assert!(!error && (0..20).all(|i| said.contains(&format!("for the list/{i}\n"))), "{said}");
+    for wrong in [json!({"part": "goals"}), json!({"part": "todo", "id": 1})] {
+        assert!(w.all.call(&with(4_096), "GoalLook", wrong).await.1);
+    }
+    // Not from a folder that it may not see.
+    task.set_todo(&Words { folders: vec!["/private".into()], ..Words::from("Use 4711") }).unwrap();
+    let (said, error) = w.all.call(&with(4_096), "GoalLook", json!({"part": "todo"})).await;
+    assert!(error && !said.contains("4711") && !said.contains("/private"), "{said}");
+}
+
 /// R4
 #[tokio::test(flavor = "multi_thread")]
 async fn the_start_of_the_prompt_stays_the_same_whatever_happens_in_the_task() {
@@ -552,6 +683,7 @@ async fn the_start_of_the_prompt_stays_the_same_whatever_happens_in_the_task() {
     let first = w.all.run(&w.tools(Role::Alone), &[]).await;
     let suggest = json!({"kind": "limit", "text": "All tests pass", "path": "src"});
     let run = w.all.run(&w.tools(Role::Alone), &[("GoalPlan", json!({"action": "item", "text": "x"})), ("GoalSuggest", suggest)]).await;
+    w.task().hold_limit(w.task().view().limits().unwrap()[0].id).unwrap();
     let last = w.all.run(&w.tools(Role::Alone), &[]).await;
     assert!(first.system == run.system && first.system == last.system && first.tools == run.tools && first.tools == last.tools);
     let own = |run: &misan_testkit::Run| run.tools.iter().filter(|t| t.starts_with("Goal")).cloned().collect::<Vec<_>>();

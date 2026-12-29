@@ -3,11 +3,14 @@
 //! - It holds at once, since it can only restrict: from the start in each new session ([`Held::register`]), and from the next change on
 //!   in one that runs already. If the words are not the user's, it is only a suggestion.
 //! - Only the user drops it ([`Task::drop_limit`]), and no agent brings it back then.
-//! - A command doesn't say all that it changes. So the files are compared afterwards too ([`Task::look_over`]).
+//! - A command that seems to change such a file by its text is put to the user, whatever they allowed for commands. But a command doesn't
+//!   say all that it changes. So the files are compared afterwards too ([`Task::look_over`]).
 
 use crate::graph::{paths, Said};
-use crate::{clean, lock_graph, note, wrong, Error, Limit, LimitState, Task, View, Words};
+use crate::claims::may_write;
+use crate::{clean, lock_graph, note, wrong, Claim, Error, Limit, LimitState, Task, View, Words};
 use misan_database::{Row, Work};
+use misan_harness::effects::{changed_files, goes_to};
 use misan_harness::plugin::{Look, Registry};
 use misan_harness::settings::{as_rule, display};
 use misan_harness::tools::{Access, Paths};
@@ -50,17 +53,71 @@ pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), Str
     })
 }
 
-/// Whether one of these texts has the words of the quote in a row. Case and signs don't count.
-pub(crate) fn is_quote<'a>(quote: &str, mut texts: impl Iterator<Item = &'a str>) -> bool {
-    let words = |t: &str| -> Vec<String> {
-        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
-    };
-    let quote = words(quote);
-    !quote.is_empty() && texts.any(|t| words(t).windows(quote.len()).any(|w| w == quote))
+/// The words of a text in small letters, and of each whether a path goes on behind it, as behind `src` in `src/api`.
+fn words(text: &str) -> Vec<(String, bool)> {
+    let mut found = vec![];
+    let mut left = text;
+    while let Some(start) = left.find(char::is_alphanumeric) {
+        let word = &left[start..];
+        let end = word.find(|c: char| !c.is_alphanumeric()).unwrap_or(word.len());
+        left = &word[end..];
+        let mut next = left.chars();
+        let slash = matches!(next.next(), Some('/' | '\\'));
+        found.push((word[..end].to_lowercase(), slash && next.next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))));
+    }
+    found
+}
+
+/// What the words of an agent about a limit are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Quote {
+    /// The user's, and they name the path.
+    Names,
+    /// The user's, but about something else as far as can be told.
+    Else,
+    /// Not the user's.
+    Not,
+}
+
+/// Whether one of these texts of the user has the words of the quote in a row, and whether they name one of these parts of a path there.
+/// Case and signs don't count.
+pub(crate) fn quote<'a>(quote: &str, parts: &[String], texts: impl Iterator<Item = &'a str>) -> Quote {
+    let plain = |t: &str| words(t).into_iter().map(|(w, _)| w).collect::<Vec<_>>();
+    let (quote, parts) = (plain(quote), parts.iter().map(|p| plain(p)).filter(|p| !p.is_empty()).collect::<Vec<_>>());
+    let mut found = Quote::Not;
+    for text in texts.filter(|_| !quote.is_empty()) {
+        let text = words(text);
+        for said in text.windows(quote.len()).filter(|said| said.iter().map(|(w, _)| w).eq(&quote)) {
+            // Who names `src/api` doesn't mean all of `src`.
+            let named = |p: &Vec<String>| said.windows(p.len()).any(|w| w.iter().map(|(w, _)| w).eq(p) && !w[p.len() - 1].1);
+            if parts.iter().any(named) {
+                return Quote::Names;
+            }
+            found = Quote::Else;
+        }
+    }
+    found
+}
+
+/// By what the user can have named this path: each folder on the way to it from the project, since it lies in that, and its last part, also
+/// without the ending. `given` is how the agent wrote it, which can be the name of a link.
+pub(crate) fn parts(project: &Path, given: &str, path: &str) -> Vec<String> {
+    let (kept, given) = (project.join(path), Path::new(given.trim()));
+    let from_root = |p: &Path| p.strip_prefix(project).map_or_else(|_| p.file_name().map(PathBuf::from).unwrap_or_default(), Path::to_path_buf);
+    let ways = [from_root(&kept), if given.is_absolute() { from_root(given) } else { given.into() }];
+    let ends = [kept.as_path(), given].map(|p| p.file_stem().map(PathBuf::from).unwrap_or_default());
+    let whole = if path == "." { project.file_name().map(|n| n.to_string_lossy().into_owned()) } else { None };
+    let on_the_way = ways.iter().chain(&ends).flat_map(|p| p.iter()).map(|p| p.to_string_lossy().into_owned());
+    on_the_way.chain(whole).collect()
 }
 
 fn hex(sum: impl AsRef<[u8]>) -> String {
     sum.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The SHA-256 of a text as it is kept.
+pub(crate) fn sum_of(text: &str) -> String {
+    hex(Sha256::digest(clean(text)))
 }
 
 /// The SHA-256 of a file.
@@ -111,23 +168,31 @@ fn sums(root: &Path) -> BTreeMap<String, String> {
     found
 }
 
-/// What is different, a line for each file.
-fn differences(limit: &str, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+/// What is different, a line for each file. `root` is where the files are.
+fn differences(limit: &str, root: &Path, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let is_cut = |all: &BTreeMap<String, String>| all.get("").is_some_and(|s| s == TOO_MANY);
+    let (old_cut, now_cut) = (old.is_some_and(is_cut), is_cut(now));
     let whole = |p: &String| if p.is_empty() { limit.to_string() } else if limit == "." { p.clone() } else { format!("{limit}/{p}") };
     let mut told = vec![];
     for (p, sum) in now {
         let was = old.map(|o| o.get(p));
         let how = match (sum.as_str(), was) {
+            // Once is enough.
+            (TOO_MANY, _) if old_cut => continue,
             (TOO_MANY, _) => format!("has more than {FILES} files, so not all of them were compared"),
             (UNREAD, _) => "can't be read, so nobody knows whether it changed".into(),
             (_, None) => continue,
             (_, Some(Some(s))) if s == sum => continue,
             (_, Some(Some(_))) => "was changed".into(),
+            // It may only have been beyond the most that are compared.
+            (_, Some(None)) if old_cut => continue,
             (_, Some(None)) => "is new".into(),
         };
         told.push(format!("{} {how}", whole(p)));
     }
-    let gone = old.into_iter().flatten().filter(|(p, s)| !now.contains_key(*p) && *s != TOO_MANY);
+    // The same for one that isn't among those of now. Whether it is there can still be asked.
+    let is_there = |p: &str| now_cut && root.join(p).symlink_metadata().is_ok();
+    let gone = old.into_iter().flatten().filter(|(p, s)| !now.contains_key(*p) && *s != TOO_MANY && !is_there(p));
     told.extend(gone.map(|(p, _)| format!("{} is gone", whole(p))));
     told
 }
@@ -156,12 +221,18 @@ impl View {
 
 impl Task {
     /// Keeps a limit that an agent found. It holds at once if the words are the user's. One that is there already stays as it is, apart from
-    /// a suggestion that turns out to be the user's word.
-    pub(crate) fn add_limit(&self, words: Words, is_users: bool, path: &str, rule: &str) -> Result<Limit, Error> {
-        let (said, by) = (Said::new(words)?, hex(Sha256::digest(path)));
-        let state = if is_users { LimitState::On } else { LimitState::Suggested };
+    /// a suggestion that turns out to be the user's word. What lies in or around one that the user dropped is only suggested, or that
+    /// one would be back by another name: the second value says so. A worker needs their claim.
+    pub(crate) fn add_limit(&self, words: Words, is_users: bool, project: &Path, (path, rule): (&str, &str), claim: Option<&Claim>)
+        -> Result<(Limit, bool), Error> {
+        let (said, by) = (Said::new(words)?, sum_of(path));
+        let whole = project.join(path);
         self.db().work(|w| {
-            lock_graph(w, self.id())?;
+            may_write(w, self.id(), claim)?;
+            let dropped = limits(w, self.view(), None)?.into_iter().filter(|l| l.state == LimitState::Dropped).map(|l| project.join(l.path));
+            let is_back = dropped.into_iter().any(|d| d.starts_with(&whole) || whole.starts_with(&d));
+            let is_users = is_users && !is_back;
+            let state = if is_users { LimitState::On } else { LimitState::Suggested };
             let found = w.rows("SELECT id, state FROM goal_limits WHERE task = $1 AND by = $2", &[&self.id().0, &by])?;
             let id: i64 = match found.first().map(|r| Ok::<_, Error>((r.get(0), LimitState::of(r.get(1))?))).transpose()? {
                 Some((id, LimitState::Suggested)) if is_users => {
@@ -169,7 +240,7 @@ impl Task {
                     w.run(sql, &[&id, &said.text, &said.from_others, &said.folders])?;
                     id
                 }
-                Some((id, _)) => return Ok(limits(w, self.view(), Some(id))?.remove(0)),
+                Some((id, _)) => return Ok((limits(w, self.view(), Some(id))?.remove(0), is_back)),
                 None => {
                     let all: i64 = w.rows("SELECT count(*) FROM goal_limits WHERE task = $1", &[&self.id().0])?[0].get(0);
                     if all >= MOST {
@@ -182,7 +253,7 @@ impl Task {
                 }
             };
             note(w, self.id(), self.who(), "limit", None, &format!("{rule} ({state}): {}", said.text))?;
-            Ok(limits(w, self.view(), Some(id))?.remove(0))
+            Ok((limits(w, self.view(), Some(id))?.remove(0), is_back))
         })
     }
 
@@ -246,7 +317,7 @@ impl Task {
                 let Some(looked) = w.rows(sql, &[&self.id().0, &limit.id])?.first().map(|r| r.get::<_, bool>(0)) else { return Ok(()) };
                 let old = w.rows("SELECT path, hash FROM goal_limit_files WHERE task = $1 AND of = $2", &[&self.id().0, &limit.id])?;
                 let old: BTreeMap<String, String> = old.iter().map(|r| (r.get(0), r.get(1))).collect();
-                told = differences(&limit.path, looked.then_some(&old), &now);
+                told = differences(&limit.path, &root, looked.then_some(&old), &now);
                 if !looked || old != now {
                     w.run("DELETE FROM goal_limit_files WHERE task = $1 AND of = $2", &[&self.id().0, &limit.id])?;
                     let (names, sums): (Vec<&str>, Vec<&str>) = now.iter().map(|(p, s)| (p.as_str(), s.as_str())).unzip();
@@ -266,6 +337,12 @@ impl Task {
         }
         Ok(all)
     }
+}
+
+/// A path as a command names it, with `~` for the home folder.
+fn at_home(path: &str) -> PathBuf {
+    let rest = path.strip_prefix('~').filter(|r| r.is_empty() || r.starts_with('/'));
+    rest.and_then(|r| Some(std::env::home_dir()?.join(r.trim_start_matches('/')))).unwrap_or_else(|| path.into())
 }
 
 /// The limits that a session keeps to.
@@ -288,6 +365,13 @@ impl Held {
         }
         let held = self.clone();
         to.rule(move |look| held.against(look.access, look));
+        let held = self.clone();
+        // Its text is too little to refuse a command by, since many only read there.
+        to.asks(move |look| {
+            let Access::Shell(command) = look.access else { return None };
+            let hit = held.named(command, look.project)?;
+            Some(format!("This command may change {hit}, and you said that nobody may change that in this task."))
+        });
         Ok(())
     }
 
@@ -310,12 +394,93 @@ impl Held {
     }
 
     pub fn hits(&self, files: &[PathBuf], project: &Path) -> Option<String> {
+        let hit = self.find(project, |limit| files.iter().any(|f| f.starts_with(limit)))?;
+        Some(format!("the user said that nobody may change {hit} in this task"))
+    }
+
+    /// The first limit for whose real path this is so.
+    fn find(&self, project: &Path, is_hit: impl Fn(&Path) -> bool) -> Option<String> {
         let now = self.now.lock().unwrap_or_else(PoisonError::into_inner);
         let hit = now.iter().find(|limit| {
             // What can't be looked at now is no reason to let a change through.
             let there = Paths::of(project, [limit.as_str()]);
-            there.map_or(true, |there| there.real().iter().any(|t| files.iter().any(|f| f.starts_with(t))))
-        })?;
-        Some(format!("the user said that nobody may change {hit} in this task"))
+            there.map_or(true, |there| there.real().iter().any(|t| is_hit(t)))
+        });
+        hit.cloned()
+    }
+
+    /// The limit that a command may change something of, as far as its text shows.
+    pub fn named(&self, command: &str, project: &Path) -> Option<String> {
+        let (files, moved, _) = changed_files(command);
+        if files.is_empty() || self.now.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return None;
+        }
+        // It may run in each folder that the command goes to.
+        let mut from = vec![project.to_path_buf()];
+        for way in goes_to(command) {
+            let mut at = project.to_path_buf();
+            for to in way {
+                at = at.join(at_home(&to));
+                from.push(at.clone());
+            }
+        }
+        from.dedup();
+        let mut all = vec![];
+        for file in &files {
+            // For a pattern, the folder before it counts, and how the name begins and ends that has it.
+            let (folder, name) = match file.find(['*', '?', '[', '{']) {
+                Some(i) => {
+                    let end = file[i..].split('/').next().unwrap_or_default().rsplit(['*', '?', ']', '}']).next().unwrap_or_default();
+                    let (folder, begin) = file[..i].rsplit_once('/').map_or((".", &file[..i]), |(f, b)| (if f.is_empty() { "/" } else { f }, b));
+                    (folder, Some((begin, end)))
+                }
+                None => (file.as_str(), None),
+            };
+            let folder = at_home(folder);
+            for at in &from {
+                let Ok(there) = Paths::of(at, [display(&folder).as_str()]) else { continue };
+                all.extend(there.real().iter().map(|real| (real.clone(), name, name.is_some() || moved.contains(file))));
+            }
+        }
+        self.find(project, |limit| {
+            all.iter().any(|(real, name, below)| {
+                let next = || limit.strip_prefix(real).ok().map(|p| p.iter().next().unwrap_or_default().to_string_lossy().into_owned());
+                real.starts_with(limit) || (*below && next().is_some_and(|n| name.is_none_or(|(begin, end)| n.starts_with(begin) && n.ends_with(end))))
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(names: &[&str], cut: bool) -> BTreeMap<String, String> {
+        let mut all: BTreeMap<_, _> = names.iter().map(|n| (n.to_string(), "sum".to_string())).collect();
+        if cut {
+            all.insert(String::new(), TOO_MANY.into());
+        }
+        all
+    }
+
+    /// Which files are looked at changes with those around them if there are too many, and then nobody touched the others.
+    #[test]
+    fn with_too_many_files_only_what_is_sure_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["a", "b", "c", "d"] {
+            std::fs::write(dir.path().join(f), "").unwrap();
+        }
+        let told = |old: &BTreeMap<_, _>, now: &BTreeMap<_, _>| differences("src", dir.path(), Some(old), now);
+        let (cut, whole) = (|n: &[&str]| list(n, true), |n: &[&str]| list(n, false));
+        assert_eq!(told(&cut(&["a", "gone"]), &cut(&["a", "b"])), ["src/gone is gone"]);
+        assert_eq!(told(&cut(&["a", "b"]), &cut(&["a", "c"])), Vec::<String>::new());
+        let mut changed = cut(&["a", "b"]);
+        changed.insert("a".into(), "other".into());
+        assert_eq!(told(&cut(&["a", "b"]), &changed), ["src/a was changed"]);
+        // Fewer again, or more for the first time, which is told once.
+        assert_eq!(told(&cut(&["a", "gone"]), &whole(&["a", "b"])), ["src/gone is gone"]);
+        let more = told(&whole(&["a", "b"]), &cut(&["a", "d"]));
+        assert!(more.len() == 2 && more[0].contains("more than") && more[1] == "src/d is new", "{more:?}");
+        assert_eq!(told(&whole(&["a", "b"]), &whole(&["a", "c"])), ["src/c is new", "src/b is gone"]);
     }
 }
