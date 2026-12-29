@@ -539,6 +539,10 @@ async fn without_the_database_nothing_goes_out_and_no_call_runs() {
     let away = own.folder.with_extension("away");
     own.kill();
     std::fs::rename(own.folder.join("data"), &away).unwrap();
+    // The process that has our line still answers for a moment.
+    while clearance.read().is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let e = say(&mut agents[0], "go").await.unwrap_err();
     assert!(e.contains("Nothing was sent") && cloud.sent().is_empty(), "{e}");
     // The model on this computer goes on, but nothing is read that can't be noted.
@@ -550,11 +554,11 @@ async fn without_the_database_nothing_goes_out_and_no_call_runs() {
     assert!(!cloud.sent().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn a_slow_database_holds_up_no_question_for_long() {
     let w = World::new();
-    let local = model("cloud", vec![w.read()]);
-    let mut agent = w.start(w.config(&local), false).await;
+    let cloud = model("cloud", vec![w.read()]);
+    let mut agent = w.start(w.config(&cloud), false).await;
     // Asks the session itself, as the guard does, while somebody has the table for 9 seconds.
     let place = testing::place(w.dir.path());
     let session = w.clearance.session(false);
@@ -568,7 +572,7 @@ async fn a_slow_database_holds_up_no_question_for_long() {
     // A request waits for the answer instead.
     say(&mut agent, "go").await.unwrap();
     slow.join().unwrap();
-    assert!(w.asked().len() == 1 && !local.sent().contains(SECRET));
+    assert!(w.asked().len() == 1 && !cloud.sent().contains(SECRET));
 }
 
 #[tokio::test]

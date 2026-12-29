@@ -187,6 +187,7 @@ async fn the_folder_of_the_count_is_not_in_the_project() {
     let project = tempfile::tempdir().unwrap();
     let inside = paid(project.path(), Money::dollars(1), &Arc::default());
     let settings = misan_harness::settings::Settings::new(project.path()).unwrap();
+    assert!(!project.path().join("budget").exists(), "it is not there yet, and counts all the same");
     let mut c = misan_harness::session::Config::new(Arc::<Service>::default(), settings, Arc::new(Nobody));
     c.plugins.push(Arc::new(inside));
     assert!(misan_harness::session::start(c).await.is_err());
@@ -218,6 +219,18 @@ async fn what_the_service_turned_away_costs_nothing_and_what_broke_off_counts() 
         ask(&paid, "a", None).await.unwrap_err();
         assert_eq!(budget(home.path(), limit).this_month().unwrap().spent().is_zero(), free, "{kind:?} {said}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_is_not_there_yet_counts_by_where_a_link_leads() {
+    let (project, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::os::unix::fs::symlink(project.path(), other.path().join("link")).unwrap();
+    let inside = paid(&other.path().join("link"), Money::dollars(1), &Arc::default());
+    let settings = misan_harness::settings::Settings::new(project.path()).unwrap();
+    let mut c = misan_harness::session::Config::new(Arc::<Service>::default(), settings, Arc::new(Nobody));
+    c.plugins.push(Arc::new(inside));
+    assert!(misan_harness::session::start(c).await.is_err());
 }
 
 /// Which part of the test below this process plays, and where.

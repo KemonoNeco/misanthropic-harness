@@ -179,7 +179,8 @@ impl Plugin for Paid {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
+        // What is not there yet counts by the folder that it will be in.
+        let real = |p: &Path| p.ancestors().find_map(|a| Some(a.canonicalize().ok()?.join(p.strip_prefix(a).ok()?))).unwrap_or_else(|| p.into());
         let project = real(to.settings().project());
         if [Some(self.budget.old_folder()), self.budget.server()].into_iter().flatten().any(|f| real(f).starts_with(&project)) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "The folder of the budget must not lie in the project."));

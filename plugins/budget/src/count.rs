@@ -693,6 +693,10 @@ mod tests {
         let away = own.folder.with_extension("away");
         own.kill();
         std::fs::rename(own.folder.join("data"), &away).unwrap();
+        // The process that has our line still answers for a moment.
+        while b.this_month().is_ok() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(matches!(take(&b, 1), Err(No::Failed(_))));
         assert!(b.this_month().is_err());
         assert!(sent.settle(&TOKEN, used(1_000_000)).is_err());
