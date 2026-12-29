@@ -2381,10 +2381,14 @@ dependencies = [
 name = "misan-plugin-goals"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "getrandom 0.4.4",
  "misan-database",
  "misan-harness",
+ "misan-testkit",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

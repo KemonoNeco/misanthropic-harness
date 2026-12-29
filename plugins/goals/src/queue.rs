@@ -16,7 +16,7 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// A task that this program runs. When this is dropped without an end, the task counts as left behind and waits for the user.
 pub struct Running {
     task: Task,
-    held: Held,
+    pub(crate) held: Held,
 }
 
 impl Running {

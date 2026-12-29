@@ -35,7 +35,10 @@ mod worker;
 pub use claims::{Claim, Worker};
 pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
+pub use meter::{wrap_up_most, wrap_up_tokens};
+pub use mode::{Looked, Mode, Proves};
 pub use queue::Running;
+pub use report::Report;
 pub use types::*;
 
 use misan_database::{Database, Work};

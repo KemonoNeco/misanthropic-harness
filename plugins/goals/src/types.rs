@@ -163,6 +163,39 @@ pub struct Budget {
     pub time: Duration,
 }
 
+/// What a goal gets if the user says nothing else. A program shows it whenever a goal is set, see [`View::report`](crate::View::report).
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget { rounds: 30, tokens: 2_000_000, time: Duration::from_secs(2 * 60 * 60) }
+    }
+}
+
+impl Display for Budget {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} rounds, {} tokens, {}", self.rounds, in_threes(self.tokens), in_words(self.time))
+    }
+}
+
+/// Such as 2,000,000.
+pub(crate) fn in_threes(n: u64) -> String {
+    let (digits, mut out) = (n.to_string(), String::new());
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Such as `1 h 5 min`. What is left out of a second counts as a whole one.
+pub(crate) fn in_words(time: Duration) -> String {
+    let s = time.as_secs().saturating_add(u64::from(time.subsec_nanos() > 0));
+    let parts = [(s / 3600, "h"), (s % 3600 / 60, "min"), (s % 60, "s")];
+    let some: Vec<_> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n} {unit}")).collect();
+    if some.is_empty() { "0 s".into() } else { some.join(" ") }
+}
+
 /// A text of an agent, with where it comes from. One of the program or the user is made from a plain text.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Words {
@@ -340,7 +373,8 @@ pub struct Change {
     pub id: i64,
     /// Who did it, by the name that they opened the task with.
     pub who: String,
-    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`.
+    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About the work of one agent: `session`, with the
+    /// number of the one that works on it, `said`, with its last words, and `budget`, if the user set another one.
     pub what: String,
     pub node: Option<NodeId>,
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].

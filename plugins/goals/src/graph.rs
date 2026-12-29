@@ -3,13 +3,14 @@
 use crate::types::*;
 use crate::{claims, clean, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Listen to this for changes ([`Database::listen`]). The word that comes is the number of the task.
 pub const CHANNEL: &str = "goals";
 
-fn seconds(time: Duration) -> i64 {
+pub(crate) fn seconds(time: Duration) -> i64 {
     let whole = time.as_secs().saturating_add(u64::from(time.subsec_nanos() > 0));
     i64::try_from(whole).unwrap_or(i64::MAX)
 }
@@ -80,7 +81,10 @@ fn check(new: &NewTask) -> Result<(), Error> {
     if new.frozen.iter().any(|p| p.as_os_str().is_empty()) {
         return wrong("What is frozen needs a name.");
     }
-    let b = &new.budget;
+    check_budget(&new.budget)
+}
+
+fn check_budget(b: &Budget) -> Result<(), Error> {
     if b.rounds == 0 || b.tokens == 0 || b.time.is_zero() { wrong("A budget can't be 0.") } else { Ok(()) }
 }
 
@@ -276,6 +280,13 @@ impl View {
         let sql = "SELECT id, who, what, node, words, at FROM goal_events WHERE task = $1 AND id > $2 ORDER BY id";
         self.db.look(|w| w.rows(sql, &[&self.id.0, &after])).map(changes)
     }
+
+    /// The last session of its one agent, and what that said last, if there was one.
+    pub(crate) fn last_words(&self) -> Result<HashMap<String, String>, Error> {
+        let sql = "SELECT DISTINCT ON (what) what, words FROM goal_events WHERE task = $1 AND what IN ('session', 'said')
+                   ORDER BY what, id DESC";
+        Ok(self.db.look(|w| w.rows(sql, &[&self.id.0]))?.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
 }
 
 /// The name that says what it is for in a later task.
@@ -457,6 +468,39 @@ impl Task {
             TaskState::Waiting | TaskState::Running => Ok(()),
             _ => self.become_(w, TaskState::Waiting, ""),
         })
+    }
+
+    /// The user allows more or less. It holds at once, also while the task is worked on. Programs call it for them, and no tool of a model
+    /// may lead here. Of a task that has ended, [`Task::go_on_with`] does it.
+    pub fn set_budget(&self, budget: &Budget) -> Result<(), Error> {
+        check_budget(budget)?;
+        self.once(|w| {
+            lock_graph(w, self.id())?;
+            self.allow(w, budget, None)
+        })
+    }
+
+    /// The same as [`Task::go_on`], with this budget. It is for all of the work, with what was used before.
+    pub fn go_on_with(&self, budget: &Budget) -> Result<(), Error> {
+        check_budget(budget)?;
+        self.once(|w| {
+            let state = lock(w, self.id())?;
+            // In one step, or it could be started with the old budget in between.
+            let waits = (!matches!(state, TaskState::Waiting | TaskState::Running)).then_some(TaskState::Waiting);
+            self.allow(w, budget, waits)?;
+            if waits.is_some() { note(w, self.id(), &self.who, TaskState::Waiting.name(), None, "") } else { Ok(()) }
+        })
+    }
+
+    fn allow(&self, w: &mut Work, b: &Budget, state: Option<TaskState>) -> Result<(), Error> {
+        let (rounds, tokens, time) = (i64::from(b.rounds), i64::try_from(b.tokens).unwrap_or(i64::MAX), seconds(b.time));
+        // With room for more work, there is a new end of it to be summed up.
+        let sql = "UPDATE goal_tasks SET budget_rounds = $2, budget_tokens = $3, budget_seconds = $4,
+                       wrapped = wrapped AND (rounds >= $2 OR tokens >= $3 OR seconds >= $4),
+                       state = coalesce($5, state), why = CASE WHEN $5 IS NULL THEN why ELSE '' END,
+                       ended = CASE WHEN $5 IS NULL THEN ended END WHERE id = $1";
+        w.run(sql, &[&self.id().0, &rounds, &tokens, &time, &state.map(TaskState::name)])?;
+        note(w, self.id(), &self.who, "budget", None, &b.to_string())
     }
 
     /// The user ends it.
