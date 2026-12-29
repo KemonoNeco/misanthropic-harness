@@ -27,12 +27,12 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// The address of this computer in its network.
+/// An address that counts as another computer: the one of this computer in its network, or without one the one that means all.
 fn elsewhere() -> IpAddr {
     let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     // Sends nothing.
     let ip = s.connect("192.0.2.1:9").and_then(|()| s.local_addr()).map(|a| a.ip()).ok();
-    ip.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).expect("this test needs a computer with a network")
+    ip.filter(|ip| !ip.is_loopback()).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into())
 }
 
 const REPLY: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"far\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";

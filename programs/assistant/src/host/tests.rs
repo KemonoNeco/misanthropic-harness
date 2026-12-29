@@ -1054,10 +1054,7 @@ async fn an_error_is_told_from_an_answer() {
 async fn a_model_elsewhere_gets_nothing_when_only_local_ones_may_be_used() {
     use misan_harness::local::{LocalOnly, Reach};
     use misan_harness::model::http::{Api, Http};
-    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-    let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+    let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
     l.set_nonblocking(true).unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     for works in [false, true] {

@@ -30,10 +30,7 @@ fn clearance(base: &Base) -> Clearance {
 
 /// Counts who connects, and answers each as a model with little to say.
 fn far() -> (String, Arc<AtomicUsize>) {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    // Sends nothing, and only tells the address of this computer in its network.
-    s.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-    let l = std::net::TcpListener::bind((s.local_addr().unwrap().ip(), 0)).unwrap();
+    let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
     let (url, count) = (format!("http://{}", l.local_addr().unwrap()), Arc::new(AtomicUsize::new(0)));
     let counts = count.clone();
     std::thread::spawn(move || {

@@ -428,10 +428,7 @@ mod tests {
     /// The program asks for the size of the model before it looks at any saved conversation.
     #[tokio::test]
     async fn the_switch_of_an_earlier_start_already_holds_for_the_size_of_the_model() {
-        let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-        // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-        me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
-        let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+        let l = std::net::TcpListener::bind((misan_testkit::elsewhere(), 0)).unwrap();
         l.set_nonblocking(true).unwrap();
         let data = tempfile::tempdir().unwrap();
         let begin = |more: &str| {
