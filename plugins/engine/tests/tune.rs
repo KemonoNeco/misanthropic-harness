@@ -1,6 +1,7 @@
 //! Tuning on computers that are made up, so that it is known which settings are really faster.
 
 use futures::future::BoxFuture;
+use misan_plugin_engine::bench::LONGEST;
 use misan_plugin_engine::plan::{Tries, Try};
 use misan_plugin_engine::servers::{Aim, Options};
 use misan_plugin_engine::tune::*;
@@ -54,8 +55,11 @@ struct Pc {
     stop_after: usize,
     /// How fast each start writes, over and over. Empty if the settings say it.
     script: Vec<f64>,
-    /// How much memory each start takes, over and over.
+    /// How much memory each start takes, over and over. 0 if that is not known.
     takes_mb: Vec<u64>,
+    /// For a server that fits itself to the card and leaves 1 GB of it free: what it takes at least and at most. With less than
+    /// the least, a part of it is on the processor. How long a conversation can be depends on what it took.
+    fits: Option<(u64, u64)>,
     /// How many tokens an agent's round reads and writes.
     round: (f64, f64),
     told: Vec<String>,
@@ -84,6 +88,7 @@ impl Pc {
             stop_after: usize::MAX,
             script: vec![],
             takes_mb: vec![20_000],
+            fits: None,
             round: (3000.0, 500.0),
             told: vec![],
         }
@@ -95,6 +100,10 @@ impl Pc {
     fn breaking(mut self, setting: &str, how: Broke) -> Pc {
         self.breaks.insert(setting.into(), how);
         self
+    }
+    /// In all and on the cards.
+    fn free_now(&self) -> (u64, Option<u64>) {
+        self.free_from.iter().rfind(|(from, ..)| *from <= self.now).map_or((self.free, None), |(_, all, card)| (*all, *card))
     }
 }
 
@@ -110,7 +119,7 @@ impl Lab for Pc {
         self.now += self.look_takes;
         let busy = (self.now < self.busy_until).then(|| "a game runs".into());
         self.looked_free = busy.is_none();
-        let (_, free, card_free_mb) = self.free_from.iter().rfind(|(from, ..)| *from <= self.now).copied().unwrap_or((self.now, self.free, None));
+        let (free, card_free_mb) = self.free_now();
         Box::pin(async move { Look { busy, free_mb: Some(free), card_free_mb } })
     }
     fn wait(&mut self, time: Duration) -> BoxFuture<'_, bool> {
@@ -119,6 +128,9 @@ impl Lab for Pc {
     }
     fn measure<'a>(&'a mut self, options: &'a Options, most: Duration) -> BoxFuture<'a, Result<Measured, Broke>> {
         assert!(std::mem::take(&mut self.looked_free), "it started without a look whether the computer is free");
+        assert!(most > ASIDE, "it started a server only to end it");
+        // Whether it is too short for all of the server, and what that takes.
+        let on_card = self.fits.zip(self.free_now().1).map(|((least, most), free)| (free < least + 1024, (free - 1024).clamp(least, most)));
         self.log.push((options.clone(), self.now));
         let result = (|| {
             if self.log.len() > self.stop_after {
@@ -143,6 +155,9 @@ impl Lab for Pc {
             if !self.script.is_empty() {
                 write = self.script[(self.log.len() - 1) % self.script.len()];
             }
+            if on_card.is_some_and(|(short, _)| short) {
+                (read, write) = (read / 2.0, write / 2.0);
+            }
             let all = (1.0 + self.start_noise * self.dice.bell()) * (1.0 + self.drift * self.now.as_secs_f64() / 3600.0);
             let mut sample = || {
                 let mut one = |x: f64| x * all * (1.0 + self.noise * self.dice.bell());
@@ -150,7 +165,8 @@ impl Lab for Pc {
                 Speeds { read, write, turn: 3600.0 / (self.round.0 / read + self.round.1 / write) }
             };
             let samples = vec![sample(), sample(), sample()];
-            Ok(Measured { samples, memory_mb: Some(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()]), ..Measured::default() })
+            let took = on_card.map_or(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()], |(_, took)| took);
+            Ok(Measured { samples, memory_mb: Some(took).filter(|mb| *mb > 0), context: on_card.map(|(_, took)| took), ..Measured::default() })
         })();
         Box::pin(async move { result })
     }
@@ -385,41 +401,67 @@ fn it_waits_for_memory_and_a_quiet_computer_and_ends_at_the_first_crash_for_lack
 /// Q11, when another program takes memory while it tunes.
 #[test]
 fn it_waits_when_memory_is_taken_between_two_starts() {
-    let went = |need, all: &[(u64, u64, Option<u64>)]| {
+    let went = |need, took, all: &[(u64, u64, Option<u64>)]| {
         let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        pc.takes_mb = vec![took];
         pc.free_from = all.iter().map(|(at, free, card)| (Duration::from_secs(1000 + at), *free, *card)).collect();
         let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), need));
         (r, pc)
     };
     // There is always enough beside the card.
-    let card = [(0, 90_000, Some(23_000)), (50, 67_100, Some(100)), (400, 90_000, Some(23_000))];
+    let card = |short| [(0, 90_000, Some(23_000)), (50, 67_000 + short, Some(short)), (400, 90_000, Some(23_000))];
     let all = [(0, 30_000, None), (50, 12_000, None), (400, 30_000, None)];
-    for (need, memory, why) in [
-        (Some(20_000), card, "20000 MB of memory on the graphics card are needed and only 100 MB are free"),
-        (None, card, "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
+    for (need, took, memory, why) in [
+        // What it took, 1 GB that it leaves free, and a little that comes and goes.
+        (Some(20_000), 20_000, card(100), "21536 MB of memory on the graphics card are needed and only 100 MB are free"),
+        (Some(9_000), 20_000, card(21_000), "21536 MB of memory on the graphics card are needed and only 21000 MB are free"),
+        (Some(20_000), 9_000, card(21_000), "21536 MB of memory on the graphics card are needed and only 21000 MB are free"),
+        (None, 20_000, card(21_000), "21536 MB of memory on the graphics card are needed and only 21000 MB are free"),
         // More than the card holds was never on it.
-        (Some(60_000), card, "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
-        (Some(20_000), all, "20000 MB of memory are needed and only 12000 MB are free"),
-        (None, all, "29488 MB of memory are needed and only 12000 MB are free"),
+        (Some(60_000), 20_000, card(100), "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
+        // Nobody knows what it took.
+        (None, 0, card(100), "22488 MB of memory on the graphics card are needed and only 100 MB are free"),
+        (Some(20_000), 0, card(22_000), "22488 MB of memory on the graphics card are needed and only 22000 MB are free"),
+        (Some(20_000), 20_000, all, "20512 MB of memory are needed and only 12000 MB are free"),
+        (Some(9_000), 20_000, all, "20512 MB of memory are needed and only 12000 MB are free"),
+        (Some(20_000), 0, all, "20000 MB of memory are needed and only 12000 MB are free"),
+        (None, 0, all, "29488 MB of memory are needed and only 12000 MB are free"),
     ] {
-        let (r, pc) = went(need, &memory);
+        let (r, pc) = went(need, took, &memory);
+        assert!(pc.told.contains(&format!("Waiting: {why}.")), "{why}: {:?}", pc.told);
         assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 340), "{r}");
         assert!(pc.log.len() > 5 && pc.log.iter().all(|(_, at)| !(1050..1400).contains(&at.as_secs())));
-        assert!(pc.told.contains(&format!("Waiting: {why}.")), "{:?}", pc.told);
     }
     // What does not come back is said.
-    let (r, pc) = went(Some(20_000), &card[..2]);
+    let (r, pc) = went(Some(20_000), 20_000, &card(100)[..2]);
     assert!(matches!(r.outcome, Outcome::Failed(_)) && r.not_tried[0].contains("on the graphics card are needed"), "{r}");
     assert!(pc.log.len() == 2 && r.waited == 600);
     // A little less, or still enough for all of it, or a card that was too small from the start, is no reason to wait.
-    for (need, memory) in [
-        (None, [(0, 90_000, Some(23_000)), (50, 89_600, Some(22_600))]),
-        (Some(20_000), [(0, 90_000, Some(23_000)), (50, 88_000, Some(21_000))]),
-        (Some(20_000), [(0, 90_000, Some(8_000)), (50, 89_600, Some(7_600))]),
-        (Some(20_000), [(0, 90_000, Some(23_000)), (50, 90_000, None)]),
+    for (need, took, memory) in [
+        (None, 20_000, [(0, 90_000, Some(23_000)), (50, 89_600, Some(22_600))]),
+        (Some(20_000), 20_000, [(0, 90_000, Some(23_000)), (50, 88_600, Some(21_600))]),
+        (Some(5_500), 6_000, [(0, 90_000, Some(23_000)), (50, 85_000, Some(18_000))]),
+        (None, 6_000, [(0, 90_000, Some(23_000)), (50, 85_000, Some(18_000))]),
+        (Some(20_000), 20_000, [(0, 90_000, Some(8_000)), (50, 89_600, Some(7_600))]),
+        (Some(20_000), 20_000, [(0, 90_000, Some(23_000)), (50, 90_000, None)]),
+        // Beside the cards, other programs take and give back more than a little all the time.
+        (Some(20_000), 0, [(0, 90_000, None), (50, 85_000, None)]),
     ] {
-        let (r, _) = went(need, &memory);
+        let (r, _) = went(need, took, &memory);
         assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 0), "{r}");
+    }
+}
+
+/// Q11, for a server that fits itself to the card. It takes more than was worked out before, so on a card with less room it would
+/// give a shorter conversation, or put a part of the model on the processor.
+#[test]
+fn a_server_that_fits_itself_to_the_card_always_gets_the_same_room() {
+    for (need, fits, short) in [(9_000, (9_000, 100_000), 12_000), (20_000, (20_800, 20_800), 20_100)] {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        let from = |at: u64, card: u64| (Duration::from_secs(1000 + at), 67_000 + card, Some(card));
+        (pc.fits, pc.free_from) = (Some(fits), vec![from(0, 23_000), from(20, short), from(320, 23_000)]);
+        let r = futures::executor::block_on(tune(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]), Some(need)));
+        assert_eq!((&r.outcome, r.waited), (&Outcome::Faster, 290), "{r}");
     }
 }
 
@@ -465,6 +507,45 @@ fn a_start_that_never_ends_costs_nothing_that_won_before() {
     assert_eq!(run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE)).changes, options(&[("c", "1")]));
 }
 
+/// Q12: the time that is kept for the last check is for starts as long as those before.
+#[test]
+fn a_winner_that_starts_too_slowly_to_be_checked_costs_nothing_that_won_before() {
+    let tuned = |effort, seconds, slow: u64, all: &[(&str, &str, Aim)]| {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5).faster("e=1", 1.5, 1.0);
+        pc.takes = Duration::from_secs(seconds);
+        pc.longer.insert("e=1".into(), Duration::from_secs(slow));
+        let began = pc.now;
+        let r = run(&mut pc, effort, &Options::new(), &tries(all));
+        assert!(pc.now - began <= effort.limit, "{r}");
+        r
+    };
+    let (only_a, both) = (options(&[("a", "1")]), options(&[("a", "1"), ("e", "1")]));
+    for (effort, seconds, slow) in [(Effort::QUICK, 66, 66), (Effort::QUICK, 66, 75), (Effort::THOROUGH, 190, 130)] {
+        let r = tuned(effort, seconds, slow, &FIVE);
+        assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &only_a), "{r}");
+        let left_out: Vec<_> = r.not_tried.iter().filter(|n| n.starts_with("e 1: It was faster, but it takes so long to start")).collect();
+        assert_eq!(left_out.len(), 1, "{r}");
+        // What was measured is still shown.
+        assert!(r.compared.iter().any(|c| c.option == "e" && c.won), "{r}");
+    }
+    // With enough time it counts, also if its starts take longer.
+    for (effort, seconds, slow) in [(Effort::QUICK, 66, 0), (Effort::QUICK, 66, 15), (Effort::QUICK, 30, 60), (Effort::THOROUGH, 66, 100)] {
+        let r = tuned(effort, seconds, slow, &FIVE);
+        assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &both), "{r}");
+    }
+    for (seconds, slow) in [1, 20, 50, 66, 90].into_iter().flat_map(|seconds| (0..700).step_by(9).map(move |slow| (seconds, slow))) {
+        for effort in [Effort::QUICK, Effort::THOROUGH] {
+            let r = tuned(effort, seconds, slow, &FIVE);
+            assert!(r.outcome == Outcome::Faster && r.changes.contains_key("a"), "{seconds} {slow}: {r}");
+        }
+    }
+    // If nothing won before, the check costs nothing, so it is at least begun.
+    let r = tuned(Effort::QUICK, 66, 100, &FIVE[4..]);
+    assert_eq!((&r.outcome, &r.changes), (&Outcome::Faster, &options(&[("e", "1")])), "{r}");
+    let r = tuned(Effort::QUICK, 66, 200, &FIVE[4..]);
+    assert!(matches!(&r.outcome, Outcome::Failed(why) if why.contains("could not be checked once more: There was no time left")), "{r}");
+}
+
 /// Q12: only waiting is left out of the limit, and not what a look costs.
 #[test]
 fn slow_looks_count_and_are_not_called_waiting() {
@@ -484,12 +565,15 @@ fn slow_looks_count_and_are_not_called_waiting() {
     (pc.look_takes, pc.busy_until) = (Duration::from_secs(2), pc.now + Duration::from_secs(100));
     let r = run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]));
     assert_eq!(r.waited, 108);
-    // Nobody looks again if there is no time for it.
-    let mut pc = Pc::new(1);
-    (pc.takes, pc.look_takes, pc.end_takes) = (Duration::from_secs(1160), Duration::from_secs(15), ASIDE);
-    let faster = Measured { samples: vec![Speeds { read: 1000.0, write: 90.0, turn: 100.0 }], ..Measured::default() };
-    let (began, verdict) = (pc.now, futures::executor::block_on(recheck(&mut pc, &Options::new(), &faster, None)).0);
-    assert!(matches!(verdict, Recheck::TuneAgain(_)) && pc.now - began <= Effort::QUICK.limit, "{:?}", pc.now - began);
+    // Yours take 95 seconds with all, so 495 of the 1200 are kept for the last check. The first start with `a` leaves 5 or 30 of
+    // the rest. Nobody looks again if there is no time for it, and nothing starts if the look took the rest.
+    for (longer, seconds) in [(510, 95 + 605), (485, 95 + 580 + 15)] {
+        let mut pc = Pc::new(1).faster("a=1", 1.0, 1.5);
+        (pc.takes, pc.look_takes, pc.end_takes) = (Duration::from_secs(60), Duration::from_secs(15), ASIDE);
+        pc.longer.insert("a=1".into(), Duration::from_secs(longer));
+        let r = run(&mut pc, Effort::QUICK, &Options::new(), &tries(&FIVE[..1]));
+        assert_eq!((r.seconds, pc.log.len(), &r.not_tried[..]), (seconds, 2, &["a 1: There was no time left.".to_string()][..]), "{r}");
+    }
 }
 
 /// Q23, for the part that needs no real models.
@@ -521,6 +605,30 @@ fn a_recheck_wants_most_of_the_speed_and_never_starts_a_tune() {
     let mut busy = Pc::new(1);
     busy.busy_until = Duration::MAX;
     assert_eq!(check(busy, &before), (Recheck::TooBusy("a game runs".into()), 0));
+}
+
+/// Q23: one slow start proves nothing, however long it takes.
+#[test]
+fn a_recheck_has_time_for_two_full_starts() {
+    let saved = Measured { samples: vec![Speeds { read: 1000.0, write: 50.0, turn: 100.0 }], ..Measured::default() };
+    for seconds in [30, 620, 1160, LONGEST.as_secs() - 60] {
+        for second in [50.0, 40.0] {
+            let mut pc = Pc::new(1);
+            (pc.takes, pc.look_takes, pc.end_takes) = (Duration::from_secs(seconds), Duration::from_secs(15), ASIDE);
+            pc.script = vec![45.0, second];
+            let (began, verdict) = (pc.now, futures::executor::block_on(recheck(&mut pc, &Options::new(), &saved, None)).0);
+            match verdict {
+                Recheck::Keep => assert_eq!(second, 50.0),
+                Recheck::TuneAgain(why) => assert!(second == 40.0 && why.contains("writes at 80%"), "{seconds}: {why}"),
+                other => panic!("{other:?}"),
+            }
+            assert!(pc.log.len() == 2 && pc.now - began <= 2 * LONGEST);
+        }
+    }
+    // One that never ends is not waited for twice.
+    let mut hangs = Pc::new(1).breaking("a=1", Broke::TooLong);
+    let (began, verdict) = (hangs.now, futures::executor::block_on(recheck(&mut hangs, &options(&[("a", "1")]), &saved, None)).0);
+    assert!(matches!(verdict, Recheck::TuneAgain(_)) && hangs.log.len() == 1 && hangs.now - began <= LONGEST);
 }
 
 /// Q23: a new tune is only worth it if the settings got worse. What kept them from being measured would keep a tune from it, too.

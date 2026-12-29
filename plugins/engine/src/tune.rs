@@ -1,6 +1,7 @@
 //! Finds settings that make a server faster, by measuring old and new ones in turn. It only recommends: nothing here can
 //! change what is set, and it knows nothing about any server.
 
+use crate::bench::LONGEST;
 use crate::plan::{Line, State, Tries, Try};
 use crate::servers::{Aim, Options};
 use futures::future::BoxFuture;
@@ -25,6 +26,8 @@ const STEP: Duration = Duration::from_secs(10);
 const MOST_WAIT: Duration = Duration::from_secs(10 * 60);
 /// Free memory changes by so much while nothing happens.
 const SLACK_MB: u64 = 512;
+/// A server that fits itself to a card leaves so much of it free.
+const LEAVES_MB: u64 = 1_024;
 /// What the end of a server and the looks at memory may take beside the measuring. A lab takes it off the time that a start has.
 pub const ASIDE: Duration = Duration::from_secs(20);
 
@@ -154,9 +157,10 @@ impl Effort {
     pub const QUICK: Effort = Effort { limit: Duration::from_secs(20 * 60), rounds: 2, wins: 2 };
     pub const THOROUGH: Effort = Effort { limit: Duration::from_secs(2 * 60 * 60), rounds: 5, wins: 4 };
 
-    /// How many starts a comparison takes. Between two rounds, the old settings are measured once for both.
-    fn starts(&self) -> u32 {
-        (self.rounds + self.rounds / 2 + 1) as u32
+    /// What a comparison takes, if the old and the new settings need so long for a start. Between two rounds, the old ones are
+    /// measured once for both. A start can take a little longer than those before it.
+    fn takes(&self, old: Duration, new: Duration) -> Duration {
+        (old * (self.rounds / 2 + 1) as u32 + new * self.rounds as u32) * 5 / 4 + ASIDE
     }
 }
 
@@ -223,8 +227,10 @@ struct Tuning<'a> {
     longest: Duration,
     /// Time that no start may use, since what won so far has to be checked once more.
     keep: Duration,
-    /// How much a start needs, as far as that is known.
+    /// How much a start needs, as far as that is known. It is an estimate that is rather too low.
     need_mb: Option<u64>,
+    /// How much the first start took, on the cards and beside them.
+    took_mb: Option<u64>,
     /// What was free before the first start, in all and on the cards.
     had_mb: Option<u64>,
     had_card_mb: Option<u64>,
@@ -251,6 +257,7 @@ impl<'a> Tuning<'a> {
             longest: Duration::ZERO,
             keep: Duration::ZERO,
             need_mb,
+            took_mb: None,
             had_mb: None,
             had_card_mb: None,
             noise: Default::default(),
@@ -268,15 +275,18 @@ impl<'a> Tuning<'a> {
 
     /// What is missing of the memory that a start needs.
     fn short(&self, look: &Look) -> Option<String> {
-        let lacks = |had: Option<u64>, free: Option<u64>, what: &str| {
+        let lacks = |enough: Option<u64>, had: Option<u64>, free: Option<u64>, what: &str| {
             // It fit once with what was free then, so no more is needed than that.
-            let need = self.need_mb.into_iter().chain(had.map(|h| h.saturating_sub(SLACK_MB))).min()?;
+            let need = enough.into_iter().chain(had.map(|h| h.saturating_sub(SLACK_MB))).min()?;
             free.filter(|free| *free < need).map(|free| format!("{need} MB of {what} are needed and only {free} MB are free"))
         };
-        // Other memory can't make up for a full card, since the server would only get slower. How much of the server goes on the
-        // cards is not known before the first start.
-        let card = self.had_card_mb.and_then(|had| lacks(Some(had), look.card_free_mb, "memory on the graphics card"));
-        card.or_else(|| lacks(self.had_mb, look.free_mb, "memory"))
+        // What it took is known better than what it should need.
+        let enough = self.took_mb.map(|took| took.max(self.need_mb.unwrap_or(0)) + SLACK_MB);
+        // Other memory can't make up for a full card, since the server would only get slower. With less than it had, a server that
+        // fits itself to the card also gets another context. How much of it goes on the cards is not known before the first start.
+        let on_card = enough.map(|mb| mb + LEAVES_MB);
+        let card = self.had_card_mb.and_then(|had| lacks(on_card, Some(had), look.card_free_mb, "memory on the graphics card"));
+        card.or_else(|| lacks(enough.or(self.need_mb), self.had_mb, look.free_mb, "memory"))
     }
 
     /// Waits until nothing else works and there is enough memory. The time does not count from the look on that found it busy.
@@ -315,14 +325,18 @@ impl<'a> Tuning<'a> {
         }
     }
 
+    /// How long a start may take. With no more than `ASIDE`, nothing would be left to measure in.
+    fn most(&self) -> Result<Duration, End> {
+        let most = self.left().saturating_sub(self.keep);
+        if most > ASIDE { Ok(most) } else { Err(End::Enough("There was no time left.".into())) }
+    }
+
     async fn measure(&mut self, options: &Options) -> Result<Measured, End> {
         let began = self.spent();
-        // Even the look before it could take longer than that.
-        if self.left().saturating_sub(self.keep) <= ASIDE {
-            return Err(End::Enough("There was no time left.".into()));
-        }
+        // Even the look could take longer than what is left. If it took the rest, nothing is started only to be ended at once.
+        self.most()?;
         self.quiet().await?;
-        let most = self.left().saturating_sub(self.keep);
+        let most = self.most()?;
         let m = match self.lab.measure(options, most).await {
             Ok(m) => m,
             Err(Broke::NoMemory(why)) => return Err(End::Enough(format!("The server ran out of memory, so nothing more was tried. {why}"))),
@@ -334,6 +348,7 @@ impl<'a> Tuning<'a> {
             return Err(End::Skip("The server did not say how fast it was.".into()));
         }
         self.longest = self.longest.max(self.spent().saturating_sub(began));
+        self.took_mb = self.took_mb.or(m.memory_mb);
         for (aim, all) in SPEEDS.into_iter().zip(&mut self.noise) {
             let (variance, worth) = m.spread(aim);
             *all = (all.0 + variance * worth, all.1 + worth);
@@ -465,8 +480,8 @@ async fn search(t: &mut Tuning<'_>, start: &Options, tries: &Tries, report: &mut
     let (mut aims, mut rounds) = (vec![], Pairs::new());
     for (i, try_) in tries.all.iter().enumerate() {
         let name = crate::plan::shown(&try_.option, &try_.value);
-        // For one comparison. A start more or less can take a little longer than all before it.
-        let needed = (t.longest + t.longest / 4) * t.effort.starts() + ASIDE;
+        // The second half is for the last check.
+        let (usual, needed) = (t.longest, t.effort.takes(t.longest, t.longest));
         if t.left() < 2 * needed {
             let rest = tries.all[i..].iter().map(|r| format!("{}: There was no time left for it.", crate::plan::shown(&r.option, &r.value)));
             report.not_tried.extend(rest);
@@ -483,7 +498,12 @@ async fn search(t: &mut Tuning<'_>, start: &Options, tries: &Tries, report: &mut
         match t.compare(&best, &new, try_, &mut pairs).await {
             Ok((compared, [_, mut news])) => {
                 t.lab.tell(&compared.why);
-                if compared.won {
+                // Its own starts can take longer than all before, for which time was kept. It must not cost what won before it.
+                if compared.won && !aims.is_empty() && t.left() < t.effort.takes(usual, t.longest) {
+                    let why = "It was faster, but it takes so long to start that no time was left to check it with what won before.";
+                    t.lab.tell(why);
+                    report.not_tried.push(format!("{name}: {why}"));
+                } else if compared.won {
                     best = new;
                     t.last_old = news.pop();
                     // A second value of the same setting was compared with the first, not with yours.
@@ -549,10 +569,12 @@ pub enum Recheck {
 /// Measures the settings again, and compares that with what was saved. Asks twice before it says that something got worse, since
 /// one slow start proves nothing.
 pub async fn recheck(lab: &mut dyn Lab, options: &Options, saved: &Measured, need_mb: Option<u64>) -> (Recheck, Option<Measured>) {
-    let mut t = Tuning::new(lab, Effort::QUICK, need_mb);
+    let mut t = Tuning::new(lab, Effort { limit: 2 * LONGEST, ..Effort::QUICK }, need_mb);
     let mut last = None;
     let mut verdict = Recheck::Keep;
-    for _ in 0..2 {
+    // What the first start has to leave for the second. Else a slow first one would be the only one.
+    for keep in [LONGEST, Duration::ZERO] {
+        t.keep = keep;
         let m = match t.measure(options).await {
             Ok(m) => m,
             Err(End::Outcome(Outcome::Stopped)) => return (Recheck::Stopped, last),
