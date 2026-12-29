@@ -23,7 +23,8 @@ pub fn files(text: &str) -> Vec<String> {
 /// The same by the plain way to read the command alone, and by all of them. The second begins with the first. What the other
 /// ways find is looked up on its own, so that it takes nothing from the limits of the first.
 pub(crate) fn files_by(text: &str) -> (Vec<String>, Vec<String>) {
-    in_each(&homes(text), files_in, |f| with_slashes(f), like_windows(text))
+    let root = names_root(text);
+    in_each(&homes(text), files_in, |f| with_slashes(f, root), like_windows(text))
 }
 
 /// What is found in the first of these texts, and that with what is in the others too. With `slashed`, the second also has each
@@ -108,9 +109,33 @@ pub(crate) fn like_windows(text: &str) -> bool {
 }
 
 /// A path as PowerShell opens it. It takes `\` for `/` on every system, while everything else takes it for a part of a name,
-/// except on Windows.
-fn with_slashes(path: &str) -> Option<String> {
-    path.contains('\\').then(|| path.replace('\\', "/"))
+/// except on Windows. `root` says whether `\` alone is the root of the disk, see `names_root`.
+pub(crate) fn with_slashes(path: &str, root: bool) -> Option<String> {
+    let counts = path.contains('\\') && (root || path.contains(|c| c != '\\'));
+    counts.then(|| path.replace('\\', "/"))
+}
+
+/// Whether a backslash stands alone as a word in this text, as in `Remove-Item \`. Right before a sign or the end of a line it
+/// only takes the meaning of that away in Bash, as in the `\;` and `\(` of find.
+pub(crate) fn names_root(text: &str) -> bool {
+    let begins = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ',' | ';' | '(' | '{' | '|' | '&');
+    let ends = |c: char| c.is_whitespace() && !matches!(c, '\r' | '\n');
+    let (mut from, mut before) = (None, None);
+    let mut chars = text.chars().chain([' ', ' ']).peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            from = from.or(Some(before.is_none_or(begins)));
+        } else {
+            // A quote behind it only ends the word if nothing else follows, unlike in `-name \"*.exe\"`.
+            let closes = matches!(c, '\'' | '"')
+                && chars.peek().is_none_or(|c| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ';'));
+            if from.take() == Some(true) && (ends(c) || closes) {
+                return true;
+            }
+        }
+        before = Some(c);
+    }
+    false
 }
 
 /// Programs that read `host:path` as a place on another computer.
@@ -216,7 +241,8 @@ pub(crate) fn read_files_by(text: &str, files: &(Vec<String>, Vec<String>)) -> (
         plain_files(t, 0, &mut seen, &mut found);
         found
     };
-    let (first, all) = in_each(&homes(text), plain, |f| with_slashes(f), like_windows(text));
+    let root = names_root(text);
+    let (first, all) = in_each(&homes(text), plain, |f| with_slashes(f, root), like_windows(text));
     let paths = |files: &[String]| files.iter().filter(|f| is_path(f)).cloned().collect::<Vec<_>>();
     let first = unique([paths(&files.0), first].concat());
     let all = unique([first.clone(), paths(&files.1), all].concat());
@@ -268,13 +294,13 @@ impl Changes {
     }
 
     /// Those with a backslash, as [`with_slashes`] changes them.
-    fn slashed(&self) -> Changes {
-        let set = |all: &HashSet<String>| all.iter().filter_map(|f| with_slashes(f)).collect();
-        let list = |all: &[String]| all.iter().filter_map(|f| with_slashes(f)).collect();
-        let whole: HashSet<_> = self.whole().filter_map(|f| with_slashes(f)).collect();
+    fn slashed(&self, root: bool) -> Changes {
+        let set = |all: &HashSet<String>| all.iter().filter_map(|f| with_slashes(f, root)).collect();
+        let list = |all: &[String]| all.iter().filter_map(|f| with_slashes(f, root)).collect();
+        let whole: HashSet<_> = self.whole().filter_map(|f| with_slashes(f, root)).collect();
         let mut gets: HashMap<_, Vec<_>> = HashMap::new();
         for (folder, names) in &self.gets {
-            if let Some(folder) = with_slashes(folder).filter(|f| !whole.contains(f)) {
+            if let Some(folder) = with_slashes(folder, root).filter(|f| !whole.contains(f)) {
                 gets.entry(folder).or_default().extend(names.iter().cloned());
             }
         }
@@ -293,7 +319,7 @@ pub(crate) fn changes_by(text: &str, bash: bool) -> (Changes, Changes) {
     let mut all = first.clone();
     texts[1..].iter().for_each(|t| all.add(changes_in(t, bash)));
     if like_windows(text) && !cfg!(windows) {
-        all.add(all.slashed());
+        all.add(all.slashed(names_root(text)));
     }
     (all.files, all.doubt) = (unique(all.files), unique(all.doubt));
     (first, all)
@@ -786,6 +812,7 @@ pub(crate) fn goes_to_by(text: &str) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
     };
     let mut texts = homes(text);
     texts.push(home(text, Names::OfFolders));
+    // Here `\` alone always counts as the root, since `cd \;` in PowerShell goes there and no `\;` of find stands behind a `cd`.
     let slash = |way: &Vec<String>| Some(way.iter().map(|f| f.replace('\\', "/")).collect());
     in_each(&unique(texts), ways, slash, like_windows(text))
 }
@@ -881,12 +908,16 @@ fn home(text: &str, names: Names) -> String {
     };
     // Then it is not known which shell reads the names that Bash doesn't know.
     let windows = literal && (cfg!(windows) || like_windows(text));
+    let mut reader = Reader::new(text);
     let (mut all, mut from) = (String::with_capacity(text.len()), 0);
     // The quote that is open, where it began, and where a character with an escape before it stands.
     let (mut quote, mut began, mut escaped) = (None, 0, None);
-    let (mut room, mut room_before) = (400_000, 400_000);
+    let mut room = 400_000;
     let mut chars = text.char_indices();
     while let Some((at, c)) = chars.next() {
+        if windows {
+            reader.see(at, c, quote);
+        }
         match c {
             '\\' if literal && quote != Some('\'') => {
                 escaped = Some(at + 1);
@@ -905,7 +936,7 @@ fn home(text: &str, names: Names) -> String {
                     // On Windows, Bash makes something else of `$env:HOME`, unless it is told to leave it. PowerShell knows it.
                     let kept = !cfg!(windows) || c == '%' || escaped || quote == Some('\'');
                     let before = if quote.is_some() { began } else { at };
-                    !windows || (kept && out() && !knows_name(&text[..before], c == '%', &mut room_before))
+                    !windows || (kept && out() && !reader.knows_name(before, c == '%'))
                 } else {
                     (mark == Some('\'') && quote == mark)
                         || (escaped && quote.is_none())
@@ -942,13 +973,88 @@ fn has_text_to_read(command: &str) -> bool {
     })
 }
 
-/// Whether what follows this text goes to a program that knows the name of the home folder there: cmd.exe and others of Windows
-/// `%USERPROFILE%`, and PowerShell `$env:USERPROFILE`. `room` is as in `leads_out`, and without any left, the answer is no.
-fn knows_name(before: &str, percent: bool, room: &mut usize) -> bool {
-    let command = &before[before.rfind([';', '&', '|', '\n', '(']).map_or(0, |at| at + 1)..];
-    let Some(left) = room.checked_sub(command.len()) else { return false };
-    *room = left;
-    if percent { like_windows(command) && !has_powershell(command) } else { has_powershell(command) }
+/// Which program gets the words at some point of a text, where that is sure. For names of the home folder that Bash leaves as
+/// they are: only the program that is started can know them. What else the command names doesn't count, as in `cat a.exe %HOME%`.
+struct Reader<'a> {
+    text: &'a str,
+    /// Where the command began. `None` where its words may be for another program, as behind `>` and `)`.
+    from: Option<usize>,
+    /// Its program, once that was looked for. It is only looked for once, so that a long command doesn't take long.
+    program: Option<Option<String>>,
+    before: char,
+    /// From the first quote on, it may not be known where quotes end, as with `# it's`. Then no program is sure.
+    unsure: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str) -> Self {
+        let unsure = if has_text_to_read(text) {
+            0
+        } else if text.contains('#') || text.contains("$'") {
+            text.find(['\'', '"']).unwrap_or(text.len())
+        } else {
+            text.len()
+        };
+        Self { text, from: Some(0), program: None, before: ' ', unsure }
+    }
+
+    /// The next character, but not one with an escape before it. `quote` is the one that is open there.
+    fn see(&mut self, at: usize, c: char, quote: Option<char>) {
+        let to_file = matches!(self.before, '<' | '>');
+        self.before = c;
+        match (quote, c) {
+            (None, ';' | '&' | '|' | '\n' | '(') if !to_file => (self.from, self.program) = (Some(at + 1), None),
+            (None, ')' | '`' | '<' | '>') => self.from = None,
+            // Quotes in these begin anew.
+            (Some('"'), '`' | '$') if c == '`' || self.text[at + 1..].starts_with(['(', '{']) => self.unsure = 0,
+            _ => {}
+        }
+    }
+
+    /// Whether the word that begins here goes to one that knows the name in it: cmd.exe `%USERPROFILE%`, and PowerShell
+    /// `$env:USERPROFILE`. Where that is not sure, the answer is no.
+    fn knows_name(&mut self, at: usize, percent: bool) -> bool {
+        let Some(from) = self.from.filter(|_| at <= self.unsure) else { return false };
+        let program = self.program.get_or_insert_with(|| sure_program(&self.text[from..at]));
+        program.as_ref().is_some_and(|p| if percent { p == "cmd.exe" } else { p.starts_with("pwsh") || p.starts_with("powershell") })
+    }
+}
+
+/// The program that a command surely starts, in lower case and without its folder, also behind `sudo`, `timeout 5` and the
+/// like. `command` is its text up to some later word.
+fn sure_program(command: &str) -> Option<String> {
+    // Not the shells and others that may take a word for a script or a host.
+    const BEFORE: &[&str] = &[
+        "sudo", "doas", "env", "nohup", "time", "command", "exec", "xargs", "nice", "timeout", "stdbuf", "setsid", "then", "do",
+        "else", "!", "if", "while", "until", "elif",
+    ];
+    // `{ a; }`, but not `{a,b}`, which is two words.
+    if command.trim_start().strip_prefix('{').is_some_and(|c| !c.starts_with(char::is_whitespace)) {
+        return None;
+    }
+    let commands = tokens(command, '\\');
+    let mut words = commands.first()?.iter().map(|t| t.text.as_str());
+    // The starter so far, and whether the last word was an option that may take the next one as its value.
+    let (mut starter, mut option) = ("", false);
+    let sets = |w: &str| w.split_once('=').is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let program = loop {
+        let word = words.next()?;
+        if word.starts_with('-') && !starter.is_empty() {
+            let own = WITH_VALUES.iter().position(|(name, ..)| *name == starter).map_or(0, |i| 1 << i);
+            let value = takes_value(own, word);
+            option = !value && word != "--";
+            if value {
+                words.next()?;
+            }
+        } else if let Some(name) = BEFORE.iter().find(|b| **b == word.rsplit('/').next().unwrap_or(word)) {
+            (starter, option) = (name, false);
+        } else if !(sets(word) || (starter == "timeout" && word.starts_with(|c: char| c.is_ascii_digit()))) {
+            break word;
+        }
+    };
+    // Its name may go on after this text.
+    let whole = words.next().is_some() || (commands.len() == 1 && command.ends_with(char::is_whitespace));
+    (whole && !option).then(|| program.rsplit(['/', '\\']).next().unwrap_or(program).to_lowercase())
 }
 
 /// Whether a path that goes on with this text leads out of its first folder with `..`. `mark` is the quote before that, if any.
@@ -956,10 +1062,15 @@ fn knows_name(before: &str, percent: bool, room: &mut usize) -> bool {
 fn leads_out(rest: &str, mark: Option<char>, room: &mut usize) -> bool {
     let quote = |c: char| Some(c).filter(|c| matches!(c, '\'' | '"'));
     let (mut open, mut last, mut dots) = (mark.and_then(quote), ' ', 0);
-    // No path is longer than that.
-    for c in rest.chars().take(4096) {
+    // No path is longer than that. What the shell takes out doesn't count.
+    let mut path = 4096;
+    for c in rest.chars() {
         let Some(left) = room.checked_sub(1) else { return true };
         *room = left;
+        if c == '\n' && last == '\\' {
+            last = c;
+            continue;
+        }
         if open.is_none() {
             open = quote(c);
         } else if open == Some(c) {
@@ -971,9 +1082,12 @@ fn leads_out(rest: &str, mark: Option<char>, room: &mut usize) -> bool {
         last = c;
         if !SIGNS.contains(&c) {
             dots = if c == '.' { dots + 1 } else { 0 };
+            path -= 1;
         }
         if dots == 2 {
             return true;
+        } else if path == 0 {
+            return false;
         }
     }
     false

@@ -1406,7 +1406,8 @@ impl Guard {
                 new.map(|(_, w)| w.clone()).collect()
             };
             let (more, more_read) = (left(&files.0, &files.1), left(&read.0, &read.1));
-            if !same || !more.is_empty() || !more_read.is_empty() {
+            // Folders that were too many for the second look count too, though those that it did look into are the same.
+            if !same || too_many.is_some() || !more.is_empty() || !more_read.is_empty() {
                 let (also, also_opens) = see(&more, &more_read, &all_bases, too_many, again);
                 opens = opens || also_opens || (!same && settings.reads_keys_below(&command, &all_bases, again));
                 if also.0 == Decision::Deny && reading.0 != Decision::Deny || reading.0 == Decision::Unset {

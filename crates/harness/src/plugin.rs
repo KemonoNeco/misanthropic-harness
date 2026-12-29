@@ -142,7 +142,8 @@ impl State {
         };
         // Read again once it is this one's turn to write, so that another value set meanwhile is not undone.
         if let Some(s) = saver {
-            let _ = s.write(&[], |_| self.get().map(|v| (format!("{STATE}{}", self.plugin), v.to_string())).into_iter().collect());
+            let state = self.clone();
+            s.save_states(move || state.get().map(|v| (format!("{STATE}{}", state.plugin), v.to_string())).into_iter().collect());
         }
     }
 }

@@ -171,6 +171,8 @@ pub struct Settings {
     added: Arc<RwLock<Vec<Rule>>>,
     /// Files with keys are refused instead of asked about, apart from these.
     no_keys: Option<Vec<PathBuf>>,
+    /// Folders that nobody may read, see [`Settings::lock_away`].
+    locked_away: Vec<PathBuf>,
 }
 
 /// Folders besides the project in which files may be changed as in the project. The user grants them, never an agent. Copies
@@ -426,6 +428,7 @@ impl Settings {
             folders: Granted::default(),
             added: Arc::default(),
             no_keys: None,
+            locked_away: vec![],
         };
         // Where programs with hooks like ours keep them.
         for folder in [Some(&s.project), s.home.as_ref()].into_iter().flatten().cloned().collect::<Vec<_>>() {
@@ -463,15 +466,17 @@ impl Settings {
         opens || paths.is_some_and(|p| p.both().any(|p| self.holds_credentials(p) && !except.contains(&end_of(p))))
     }
 
-    /// Whether a command that reads all that is in a folder would come by a file with keys. Only looked at if those are refused.
+    /// Whether a command that reads all that is in a folder would come by a file with keys, if those are refused, or by what is
+    /// locked away.
     pub(crate) fn reads_keys_below(&self, command: &str, bases: &[PathBuf], taken: Taken) -> bool {
-        if self.no_keys.is_none() {
+        if self.no_keys.is_none() && self.locked_away.is_empty() {
             return false;
         }
         let is_there = |p: &PathBuf| native(p).exists();
         // Where the line goes, for each way to read it.
         let elsewhere = &bases[1.min(bases.len())..];
         let reached: Vec<_> = elsewhere.iter().filter(|p| native(p).is_dir()).cloned().collect();
+        let root = effects::names_root(command);
         let mut left = BTreeSet::new();
         for reads in whole_folders(command) {
             let from = match reads.runs {
@@ -483,15 +488,27 @@ impl Settings {
             let at = |w: &str| from.iter().filter_map(|b| Some(clean(&self.place(b, w)?.0))).filter(is_there).collect::<Vec<_>>();
             let there: Vec<_> = sure.iter().flatten().flat_map(|w| at(w)).collect();
             // As PowerShell reads it outside Windows. The folder that it runs in still counts, since other programs don't.
-            let slashed = sure.iter().flatten().filter(|w| taken.any_case && w.contains('\\')).flat_map(|w| at(&w.replace('\\', "/")));
+            let slashed = sure.iter().flatten().filter(|_| taken.any_case)
+                .filter_map(|w| effects::with_slashes(w, root)).flat_map(|w| at(&w));
             left.extend(slashed.map(|p| (reads.only.clone(), p)));
             // Else it may be the folder that it runs in.
             let own = if there.is_empty() || sure.contains(&None) { from } else { &[] };
             left.extend(own.iter().cloned().chain(there).map(|p| (reads.only.clone(), p)));
         }
+        let takes = |only: &[String], name: &str| only.is_empty() || only.iter().any(|o| fits(o, taken).is_none_or(|f| f(name)));
+        let holds_locked = |p: &Path| {
+            let p = end_of(p);
+            self.locked_away.iter().any(|l| l.starts_with(&p) || p.starts_with(l))
+        };
+        // Files there can have many names, but the one that opens all others is the password.
+        if left.iter().any(|(only, p)| takes(only, "password") && holds_locked(p)) {
+            return true;
+        }
+        if self.no_keys.is_none() {
+            return false;
+        }
         let opens = |only: &[String], p: &Path| {
-            let name = p.file_name().unwrap_or_default().to_string_lossy();
-            self.holds_credentials(p) && (only.is_empty() || only.iter().any(|o| fits(o, taken).is_none_or(|f| f(&name))))
+            self.holds_credentials(p) && takes(only, &p.file_name().unwrap_or_default().to_string_lossy())
         };
         let mut left: Vec<_> = left.into_iter().collect();
         let mut entries = MOST_BELOW;
@@ -641,6 +658,19 @@ impl Settings {
             }
             _ => None,
         }
+    }
+
+    /// Refuses to read what is in this folder, whatever else is allowed, and asks before a change to it as [`Settings::guard`] does.
+    /// A command that reads all below a folder further up asks too.
+    pub fn lock_away(&mut self, folder: &Path) -> Result<(), String> {
+        let folder = end_of(folder);
+        // Nothing in its name may stand for something else in a rule. On Unix, a full path starts with two slashes there.
+        let name = globset::escape(&display(&folder));
+        let rule = self.rule(&format!("Read({}{name}/**)", if cfg!(windows) { "" } else { "/" }), true)?;
+        self.deny.push(rule);
+        self.guard(&folder);
+        self.locked_away.push(folder);
+        Ok(())
     }
 
     /// What a change to this file means for the agent itself. With `holds`, a folder also counts for what is in it.

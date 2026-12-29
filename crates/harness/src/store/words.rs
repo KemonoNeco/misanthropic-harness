@@ -6,16 +6,19 @@ use std::ops::Range;
 use unicode_normalization::char::is_combining_mark;
 use unicode_normalization::UnicodeNormalization;
 
-/// PostgreSQL counts places in a text only so far, and notes only so many of one word. A longer text gets several parts.
-const PLACES: usize = 16_000;
-const OF_ONE: usize = 250;
-/// Bytes of one part, as PostgreSQL counts them. It takes 1 MB, so a piece without a space ends at the second number.
-const PART: usize = 700_000;
-const MOST: usize = 900_000;
+/// PostgreSQL counts places in a text only so far, and notes only so many of one word. A longer text gets several parts. From the
+/// first number on, a part ends at the next space, and in a piece without one at the second.
+const PLACES: (usize, usize) = (16_000, 16_382);
+const OF_ONE: (usize, usize) = (250, 255);
+/// Bytes of one part, as PostgreSQL counts them. It takes 1 MB.
+const BYTES: (usize, usize) = (700_000, 900_000);
 /// Bytes of a word that count. Longer ones are data.
 const WORD: usize = 400;
 /// Words of one piece that are looked for. PostgreSQL takes a few thousand, and what begins with so many is the right one.
 const PIECE: usize = 1_000;
+/// A piece that is cut has words from before the cut in the next part too, so that what follows each other stays together in one. If
+/// they hold one word more often than this, there are fewer of them, and so many are not found in their order.
+const AGAIN: usize = 100;
 
 /// The words of a text, each with its place.
 fn split(text: &str) -> Vec<(Range<usize>, String)> {
@@ -40,39 +43,77 @@ fn split(text: &str) -> Vec<(Range<usize>, String)> {
     all
 }
 
-/// The words of a text for the column that is searched, in one or more parts.
-pub(super) fn vectors(text: &str) -> Vec<String> {
-    let (mut parts, mut part, mut places, mut bytes) = (vec![], BTreeMap::<String, Vec<usize>>::new(), 0, 0);
-    let written = |part: &BTreeMap<String, Vec<usize>>| {
-        let one = |(word, at): (&String, &Vec<usize>)| {
+#[derive(Default)]
+struct Part<'a> {
+    /// Each word with its places.
+    words: BTreeMap<&'a str, Vec<usize>>,
+    places: usize,
+    bytes: usize,
+}
+
+impl<'a> Part<'a> {
+    fn add(&mut self, word: &'a str) {
+        self.places += 1;
+        self.bytes += word.len() + 5;
+        self.words.entry(word).or_default().push(self.places);
+    }
+
+    fn has(&self, word: &str) -> usize {
+        self.words.get(word).map_or(0, Vec::len)
+    }
+
+    fn holds(&self, other: &Part) -> bool {
+        other.words.iter().all(|(w, at)| self.words.get(w).is_some_and(|own| at.iter().all(|n| own.binary_search(n).is_ok())))
+    }
+
+    fn written(&self) -> String {
+        let one = |(word, at): (&&str, &Vec<usize>)| {
             format!("'{word}':{}", at.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
         };
-        part.iter().map(one).collect::<Vec<_>>().join(" ")
-    };
-    let mut end = 0;
-    for (range, word) in split(text) {
+        self.words.iter().map(one).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// One that goes on with a piece can hold nothing new, if a word comes again and again.
+fn keep<'a>(parts: &mut Vec<Part<'a>>, part: Part<'a>, goes_on: bool) {
+    if !goes_on || parts.last().is_none_or(|last| !last.holds(&part)) {
+        parts.push(part);
+    }
+}
+
+/// The words of a text for the column that is searched, in one or more parts.
+pub(super) fn vectors(text: &str) -> Vec<String> {
+    let words = split(text);
+    let (mut parts, mut part) = (Vec::<Part>::new(), Part::default());
+    // Where the piece without a space began, and whether this part goes on with one that was cut.
+    let (mut piece, mut goes_on, mut end) = (0, false, 0);
+    for (i, (range, word)) in words.iter().enumerate() {
         // At a space if there is one, since what stands between spaces is looked for as a whole.
-        let full = places >= PLACES || bytes >= PART || part.get(&word).is_some_and(|at| at.len() >= OF_ONE);
-        if bytes >= MOST || (full && text[end..range.start].contains(char::is_whitespace)) {
-            parts.push(written(&part));
-            part.clear();
-            (places, bytes) = (0, 0);
-        }
+        let is_new = text[end..range.start].contains(char::is_whitespace);
         end = range.end;
-        places += 1;
-        bytes += word.len() + 5;
-        let at = part.entry(word).or_default();
-        // One piece without a space that goes on and on. The words count, but no longer their order.
-        if places < 16_383 && at.len() < 255 {
-            at.push(places);
-        } else if at.is_empty() {
-            at.push(16_383);
+        if is_new {
+            piece = i;
         }
+        let is_full = |of: fn((usize, usize)) -> usize| {
+            part.places >= of(PLACES) || part.bytes >= of(BYTES) || part.has(word) >= of(OF_ONE)
+        };
+        if is_new && is_full(|n| n.0) || is_full(|n| n.1) {
+            let (mut again, mut from) = (Part::default(), i);
+            while from > piece && i - from < PIECE && again.has(&words[from - 1].1) < AGAIN && again.bytes < BYTES.0 / 2 {
+                from -= 1;
+                again.add(&words[from].1);
+            }
+            let mut next = Part::default();
+            words[from..i].iter().for_each(|(_, w)| next.add(w));
+            keep(&mut parts, std::mem::replace(&mut part, next), goes_on);
+            goes_on = from < i;
+        }
+        part.add(word);
     }
-    if !part.is_empty() {
-        parts.push(written(&part));
+    if part.places > 0 {
+        keep(&mut parts, part, goes_on);
     }
-    parts
+    parts.iter().map(Part::written).collect()
 }
 
 /// One thing that is looked for: a word, or several that have to follow each other as in `store.rs`.
@@ -181,6 +222,44 @@ mod tests {
         let parts = vectors(&"a.".repeat(100_000));
         assert_eq!(parts.len(), 1);
         assert!(vectors(&"x".repeat(5_000_000))[0].len() < 500);
+    }
+
+    /// Whether some part has these words one after the other, as PostgreSQL looks for them.
+    fn follow(parts: &[String], piece: &str) -> bool {
+        let words = words(piece);
+        parts.iter().any(|part| {
+            let places: BTreeMap<&str, Vec<usize>> = part.split(' ').filter_map(|w| w.split_once(':')).map(|(w, at)| {
+                (w.trim_matches('\''), at.split(',').map(|n| n.parse().unwrap()).collect())
+            }).collect();
+            let at = |w: &String| places.get(w.as_str()).cloned().unwrap_or_default();
+            at(&words[0]).iter().any(|first| words.iter().enumerate().all(|(i, w)| at(w).contains(&(first + i))))
+        })
+    }
+
+    #[test]
+    fn what_follows_each_other_is_found_late_in_a_long_piece_without_spaces() {
+        let numbers = |from: usize, n: usize| (from..from + n).map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        // More words than there are places, more bytes than fit into a part, and one word again and again.
+        let many = numbers(10_000, 60_000);
+        let large = (0..9_000).map(|i| format!("{}{i}", "x".repeat(300))).collect::<Vec<_>>().join(".");
+        let zeros = (0..5_000).map(|i| format!("0,0,{i},0;")).collect::<String>();
+        let [m, l, z] = [&many, &large, &zeros].map(|t| vectors(t));
+        for from in (10_000..69_000).step_by(499) {
+            assert!(follow(&m, &numbers(from, 3)), "{from}");
+        }
+        // As much as is looked for.
+        assert!(follow(&m, &numbers(25_700, PIECE)) && follow(&m, &numbers(69_000, PIECE)));
+        for i in (0..8_999).step_by(97) {
+            let x = "x".repeat(300);
+            assert!(follow(&l, &format!("{x}{i}.{x}{}", i + 1)), "{i}");
+        }
+        for i in (100..4_999).step_by(97) {
+            assert!(follow(&z, &format!("0,{i},0;0,0,{},0", i + 1)), "{i}");
+        }
+        for parts in [m, l, z] {
+            let places = |p: &String| p.split([':', ',']).filter_map(|n| n.split(' ').next()?.parse::<usize>().ok()).max();
+            assert!(parts.len() < 200 && parts.iter().all(|p| p.len() < 1_000_000 && places(p) < Some(16_384)), "{}", parts.len());
+        }
     }
 
     #[test]

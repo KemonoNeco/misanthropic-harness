@@ -1,10 +1,15 @@
 //! Sessions as they move from one store to another, with all that is saved of them.
 
-use super::db::{values, Row, Step, Wrong};
+use super::db::{values, Row, Step, Value, Wrong};
 use super::{agent_name, failed, kept, session, set, Session, Store, COLUMNS};
+use crate::history;
 use crate::store::json;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io;
+
+/// Under this name, the store keeps the [`Room`] of each old store.
+const ROOMS: &str = "numbers of old stores";
 
 /// A session with all that is saved of it.
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +35,100 @@ pub struct Part {
     pub words: Option<String>,
 }
 
+/// Which numbers the events of an old store have here. Each old store counts from 1, so those of a second one have to move.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Room(Vec<Moved>);
+
+/// The old numbers after the first of these, up to the second, moved by the third.
+type Moved = (i64, i64, i64);
+
+impl Room {
+    fn upto(&self) -> i64 {
+        self.0.last().map_or(0, |(_, upto, _)| *upto)
+    }
+
+    /// The highest number that it takes up here.
+    fn end(&self) -> i64 {
+        self.0.last().map_or(0, |(_, upto, by)| upto + by)
+    }
+
+    /// Whether any number is another one here.
+    pub fn has_moved(&self) -> bool {
+        self.0.iter().any(|(.., by)| *by != 0)
+    }
+
+    fn new_number(&self, old: i64) -> i64 {
+        self.0.iter().find(|(after, upto, _)| *after < old && old <= *upto).map_or(old, |(.., by)| old + by)
+    }
+
+    fn old_number(&self, new: i64) -> i64 {
+        self.0.iter().find(|(after, upto, by)| after + by < new && new <= upto + by).map_or(new, |(.., by)| new - by)
+    }
+}
+
+/// What came of taking over a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Arrived {
+    New,
+    /// It was taken over before, and nothing was saved in the old store since.
+    Before,
+    /// It went on in the old store since, and only there. The rest arrived now.
+    Rest,
+    /// It went on in the old store since, but it also changed here, is open, or was deleted. Nothing was changed.
+    Apart,
+}
+
+/// What is kept of each session that was taken over, also once it is deleted.
+#[derive(Default, Deserialize, Serialize)]
+struct Mark {
+    /// When it was last saved in the old store, in milliseconds.
+    updated: i64,
+    #[serde(default)]
+    room: Room,
+}
+
+fn mark_key(id: &str) -> String {
+    format!("taken in {id}")
+}
+
+/// Nothing if the session was never taken over.
+fn mark(t: &mut Step, id: &str) -> Result<Option<Mark>, Wrong> {
+    let text = t.row("SELECT data FROM state WHERE session = '' AND key = $1", values![&mark_key(id)], |r| r.text(0))?;
+    Ok(text.map(|t| serde_json::from_str(&t).unwrap_or_default()))
+}
+
+/// Gives the numbers of the events of a session as its old store had them. What plugins noted beside the store names those, and
+/// newer events have higher ones in any case.
+pub(super) fn old_numbers(t: &mut Step, id: &str) -> Result<impl Fn(i64) -> i64, Wrong> {
+    let room = mark(t, id)?.unwrap_or_default().room;
+    Ok(move |new| room.old_number(new))
+}
+
+fn add_events(t: &mut Step, session: &str, events: &[Part]) -> Result<(), Wrong> {
+    for e in events {
+        let sql = "INSERT INTO events(id, session, agent, at, kind, data) VALUES($1, $2, $3, $4, $5, $6)";
+        t.run(sql, values![e.id, session, &e.agent, e.at, &e.kind, &e.data])?;
+        if let Some(words) = &e.words {
+            t.index(session, e.id, words)?;
+        }
+    }
+    Ok(())
+}
+
 impl Whole {
+    /// With the numbers that its events have here, also in the results of searches, which name others by them.
+    fn moved(mut self, room: &Room) -> Whole {
+        for e in self.events.iter_mut().filter(|_| room.has_moved()) {
+            e.id = room.new_number(e.id);
+            // Most hold none, and those stay byte for byte as they are.
+            let Some(mut v) = e.data.contains(history::HEAD).then(|| serde_json::from_str(&e.data).ok()).flatten() else { continue };
+            if history::renumber(&mut v, &|n| room.new_number(n)) {
+                e.data = v.to_string();
+            }
+        }
+        self
+    }
+
     /// As it is saved: PostgreSQL has no place for the character 0 in a text, nor for a very long name in an index.
     fn plain(mut self) -> Whole {
         let plain = |t: &mut String| {
@@ -71,58 +169,65 @@ impl Store {
         self.db().look(|t| read(t, id)).map_err(failed)?.ok_or_else(|| super::missing(id))
     }
 
-    /// New events get higher numbers than this from now on. Those of another store keep theirs when they are taken in, since
-    /// saved searches name them, and say by that whose words they gave.
-    pub fn leave_room(&self, highest: i64) -> io::Result<()> {
-        let sql = "SELECT setval(pg_get_serial_sequence('events', 'id'),
-                   GREATEST($1, nextval(pg_get_serial_sequence('events', 'id'))))";
-        // SQLite always goes on after the highest.
-        let leave = |t: &mut Step| if t.is_postgres() { t.row(sql, values![highest], |_| Ok(())).map(drop) } else { Ok(()) };
-        self.db().work(leave).map_err(failed)
+    /// Which numbers the events of the old store of this name get here, of which the last has the number `highest`. It is noted, so
+    /// that all of its sessions get theirs by the same rule, also if taking them over breaks off. If nobody else has numbers here
+    /// yet, they stay as they are. New events get higher ones from now on.
+    pub fn room_for(&self, name: &str, sessions: &[String], highest: i64) -> io::Result<Room> {
+        let find = |t: &mut Step| {
+            t.alone("take in")?;
+            let mut all = kept(t, ROOMS)?;
+            let rooms: BTreeMap<_, Room> = all.iter().filter_map(|(n, r)| Some((n.clone(), serde_json::from_str(r).ok()?))).collect();
+            let mut room = rooms.get(name).cloned().unwrap_or_default();
+            let after = room.upto();
+            if highest <= after {
+                return Ok(room);
+            }
+            let sequence = "pg_get_serial_sequence('events', 'id')::regclass";
+            let given = if t.is_postgres() {
+                // Nobody saves an event meanwhile, else it could get a number in the middle of these.
+                t.run("LOCK TABLE ONLY events IN SHARE ROW EXCLUSIVE MODE", &[])?;
+                t.row(&format!("SELECT coalesce(pg_sequence_last_value({sequence}), 0)"), &[], |r| r.number(0))?
+            } else {
+                t.row("SELECT coalesce(max(id), 0) FROM events", &[], |r| r.number(0))?
+            };
+            // Those that came with a number of their own.
+            let sql = format!("SELECT coalesce(max(id), 0) FROM events WHERE id > $2 AND NOT (session {})", t.one_of("$1"));
+            let others = t.row(&sql, &[Value::All(sessions), after.into()], |r| r.number(0))?;
+            let ends = rooms.values().map(Room::end).max();
+            let used = [given, others, ends].into_iter().flatten().max().unwrap_or(0);
+            room.0.push((after, highest, (used - after).max(0)));
+            if t.is_postgres() {
+                t.row(&format!("SELECT setval({sequence}, $1)"), values![room.end()], |_| Ok(()))?;
+            }
+            all.insert(name.into(), json(&room));
+            set(t, "", ROOMS, &json(&all))?;
+            Ok(room)
+        };
+        self.db().work(find).map_err(failed)
     }
 
     /// Saves a session that another store had, once: not if it is here already, nor if it was deleted here since. It is compared
     /// with what arrived, and then all of it is here, or nothing. If it can't be saved because of what is in it, the kind of the
     /// error is [`io::ErrorKind::InvalidData`].
     pub fn take_in(&self, whole: &Whole) -> io::Result<()> {
-        let whole = whole.clone().plain();
-        let (s, ms) = (&whole.session, super::millis);
-        let add = |t: &mut Step| {
-            // Two programs can take over the same, or different ones with the same numbers.
-            t.alone("take in")?;
-            let mark = format!("taken in {}", s.id);
-            if t.row("SELECT 1 FROM state WHERE session = '' AND key = $1", values![&mark], |_| Ok(()))?.is_some() {
-                return Ok(());
-            }
-            set(t, "", &mark, "true")?;
-            if t.row("SELECT 1 FROM sessions WHERE id = $1", values![&s.id], |_| Ok(()))?.is_some() {
-                return Ok(());
-            }
-            let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)");
-            let (parent, agent, name, first) = (s.parent.as_deref(), s.agent.as_deref(), s.name.as_deref(), s.first.as_deref());
-            let (created, updated, messages) = (ms(s.created), ms(s.updated), s.messages as i64);
-            t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first])?;
-            let (from, to) = (whole.events.first().map_or(0, |e| e.id), whole.events.last().map_or(0, |e| e.id));
-            let ids = t.rows("SELECT id FROM events WHERE id BETWEEN $1 AND $2", values![from, to], |r| r.number(0))?;
-            if whole.events.iter().any(|e| ids.contains(&e.id)) {
-                return Err(Wrong::Damaged(format!("The numbers of the session {} belong to newer ones here.", s.id)));
-            }
-            for e in &whole.events {
-                let sql = "INSERT INTO events(id, session, agent, at, kind, data) VALUES($1, $2, $3, $4, $5, $6)";
-                t.run(sql, values![e.id, &s.id, &e.agent, e.at, &e.kind, &e.data])?;
-                if let Some(words) = &e.words {
-                    t.index(&s.id, e.id, words)?;
-                }
-            }
-            for (key, data) in &whole.states {
-                set(t, &s.id, key, data)?;
-            }
-            match read(t, &s.id)? {
-                Some(there) if there == whole => Ok(()),
-                _ => Err(Wrong::Damaged(format!("The session {} did not arrive as it was.", s.id))),
-            }
+        self.take_over(whole, &Room::default()).map(drop)
+    }
+
+    /// The same for a session as it is in an old store, whose events get their numbers in this room. If it went on there after it
+    /// was taken over, the rest is taken over too, as long as nothing changed here.
+    pub fn take_over(&self, whole: &Whole, room: &Room) -> io::Result<Arrived> {
+        let whole = whole.clone().plain().moved(room);
+        let come = |t: &mut Step| {
+            // Its long output lies in the same folder as the old file.
+            let how = add(t, &whole, room)?;
+            if how == Arrived::New { self.note_folder(t, &whole.session.id).map(|()| how) } else { Ok(how) }
         };
-        self.db().work(add).map_err(failed)
+        let arrived = self.db().work(come).map_err(failed)?;
+        if arrived != Arrived::Rest {
+            return Ok(arrived);
+        }
+        let Ok(_alone) = self.lock(&whole.session.id) else { return Ok(Arrived::Apart) };
+        self.db().work(|t| add_rest(t, &whole, room)).map_err(failed)
     }
 
     /// What is kept for all sessions, by its key and then by name.
@@ -140,5 +245,72 @@ impl Store {
             set(t, "", key, &json(&all))
         };
         self.db().work(add).map_err(failed)
+    }
+}
+
+/// Adds a session that is not here yet. Says [`Arrived::Rest`] if it is, and has gone on in the old store since.
+fn add(t: &mut Step, whole: &Whole, room: &Room) -> Result<Arrived, Wrong> {
+    let (s, ms) = (&whole.session, super::millis);
+    // Two programs can take over the same.
+    t.alone("take in")?;
+    if let Some(m) = mark(t, &s.id)? {
+        return Ok(if m.updated == 0 || m.updated == ms(s.updated) { Arrived::Before } else { Arrived::Rest });
+    }
+    set(t, "", &mark_key(&s.id), &json(&Mark { updated: ms(s.updated), room: room.clone() }))?;
+    if t.row("SELECT 1 FROM sessions WHERE id = $1", values![&s.id], |_| Ok(()))?.is_some() {
+        return Ok(Arrived::Before);
+    }
+    let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)");
+    let (parent, agent, name, first) = (s.parent.as_deref(), s.agent.as_deref(), s.name.as_deref(), s.first.as_deref());
+    let (created, updated, messages) = (ms(s.created), ms(s.updated), s.messages as i64);
+    t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first])?;
+    are_free(t, &s.id, &whole.events)?;
+    add_events(t, &s.id, &whole.events)?;
+    for (key, data) in &whole.states {
+        set(t, &s.id, key, data)?;
+    }
+    arrived(t, whole, Arrived::New)
+}
+
+/// Adds what a session that was taken over got in the old store since. Whoever calls this has it locked.
+fn add_rest(t: &mut Step, whole: &Whole, room: &Room) -> Result<Arrived, Wrong> {
+    t.alone("take in")?;
+    let (Some(m), Some(is)) = (mark(t, &whole.session.id)?, read(t, &whole.session.id)?) else { return Ok(Arrived::Apart) };
+    let (s, updated) = (&whole.session, super::millis(whole.session.updated));
+    if m.updated == updated {
+        return Ok(Arrived::Before);
+    }
+    // Text that was taken back, here or there, makes a difference too, and must not come back.
+    if super::millis(is.session.updated) != m.updated || !whole.events.starts_with(&is.events) {
+        return Ok(Arrived::Apart);
+    }
+    let new = &whole.events[is.events.len()..];
+    are_free(t, &s.id, new)?;
+    add_events(t, &s.id, new)?;
+    for (key, data) in &whole.states {
+        set(t, &s.id, key, data)?;
+    }
+    // Its name and its place in the list are as the user wants them here.
+    let sql = "UPDATE sessions SET updated = $2, messages = $3, first = $4 WHERE id = $1";
+    t.run(sql, values![&s.id, updated, s.messages as i64, s.first.as_deref()])?;
+    set(t, "", &mark_key(&s.id), &json(&Mark { updated, room: room.clone() }))?;
+    let session = Session { name: is.session.name, archived: is.session.archived, ..s.clone() };
+    let states = is.states.into_iter().chain(whole.states.clone()).collect();
+    arrived(t, &Whole { session, events: whole.events.clone(), states }, Arrived::Rest)
+}
+
+fn are_free(t: &mut Step, session: &str, events: &[Part]) -> Result<(), Wrong> {
+    let (from, to) = (events.first().map_or(0, |e| e.id), events.last().map_or(0, |e| e.id));
+    let ids = t.rows("SELECT id FROM events WHERE id BETWEEN $1 AND $2", values![from, to], |r| r.number(0))?;
+    if events.iter().any(|e| ids.contains(&e.id)) {
+        return Err(Wrong::Damaged(format!("The numbers of the session {session} belong to others here.")));
+    }
+    Ok(())
+}
+
+fn arrived(t: &mut Step, whole: &Whole, how: Arrived) -> Result<Arrived, Wrong> {
+    match read(t, &whole.session.id)? {
+        Some(there) if there == *whole => Ok(how),
+        _ => Err(Wrong::Damaged(format!("The session {} did not arrive as it was.", whole.session.id))),
     }
 }

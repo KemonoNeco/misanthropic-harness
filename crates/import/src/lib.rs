@@ -3,12 +3,12 @@
 //! The old file is only read, and stays for the user to delete, with those that SQLite puts beside it. They still hold what is
 //! deleted in the new store later.
 
-use misan_harness::store::{Part, Session, Store, Whole};
+use misan_harness::store::{Arrived, Part, Session, Store, Whole};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
 /// The name of the old file in the folder of the store.
@@ -38,7 +38,9 @@ fn none(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("{what} The next start tries it again, until this file is moved away."))
 }
 
-/// Takes over all sessions in the old file of this folder, once. Nothing if there is no such file, or if that was done before.
+/// Takes over all sessions in the old file of this folder, once. Nothing if there is no such file, or if that was done before and
+/// nothing was saved there since. If an earlier version did save something there, that is taken over too. A session that went on in
+/// both stores stays as it is here, and the user is told of it.
 /// Each session arrives whole or not at all, and one that is damaged holds up no other. Only its search text may be missing, or
 /// what nobody can say any more whose it was, such as work of sub-agents. If this breaks off, for example since the database can't be
 /// reached, the next time goes on with the rest. Do this before anything else uses the new store, and `tell` the user what it
@@ -50,9 +52,13 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
         return Ok(None);
     }
     let name = file.canonicalize()?.to_string_lossy().into_owned();
-    if store.kept_for_all()?.get(TAKEN).is_some_and(|all| all.contains_key(&name)) {
+    // From before it is read, so that what is saved meanwhile is noticed next time.
+    let now = stamp(&file);
+    let before = store.kept_for_all()?.get(TAKEN).and_then(|all| all.get(&name).cloned());
+    if before.as_ref().is_some_and(|b| b.starts_with(&now)) {
         return Ok(None);
     }
+    let again = before.is_some();
     in_use(&folder.join("open"))?;
     let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
@@ -62,14 +68,24 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
         // Nothing was ever saved.
         0 => {}
-        VERSION => (taken, less) = sessions(&db, store, tell)?,
+        VERSION => (taken, less) = sessions(&db, (store, &name, again), tell)?,
         v => return Err(io::Error::other(format!("The old sessions in {name} are of another version, {v}."))),
     }
     // Also with some missing, else they would be tried again at each start.
-    let Less { missing, unfound } = less;
-    let note = format!("{taken:?}, missing: {missing:?}, without some search text: {unfound:?}");
-    store.keep_for_all(TAKEN, BTreeMap::from([(name.clone(), note)]))?;
+    let Less { missing, unfound, apart, moved } = less;
+    let note = format!("{now}{taken:?}, missing: {missing:?}, without some search text: {unfound:?}, went on in both: {apart:?}");
+    store.keep(TAKEN, BTreeMap::from([(name.clone(), note)]))?;
     drop(db);
+    if !apart.is_empty() {
+        tell(&format!(
+            "An earlier version of the program went on with these sessions after they were taken over: {}. They were changed or deleted \
+             here too, or are open. So what it saved since is only in the old file, {name}.",
+            apart.join(", ")
+        ));
+    }
+    if again && taken.sessions + missing.len() == 0 {
+        return Ok(None);
+    }
     if taken.sessions + missing.len() > 0 {
         let mut text = format!("{} sessions were taken over.", taken.sessions);
         if !missing.is_empty() {
@@ -79,12 +95,27 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
             let ids = unfound.join(", ");
             text += &format!(" In {}, a search doesn't find everything, since their search text could not be read: {ids}.", unfound.len());
         }
+        if moved {
+            text += " Their messages have other numbers here, since another store had the same ones. What a search of the history gave \
+                     names the new ones, but where an agent wrote down such a number itself, that is the old one.";
+        }
         // SQLite may have left text beside the file, and does put files there when it is read.
         let files = ["", "-wal", "-shm"].map(|end| format!("{name}{end}")).into_iter().filter(|f| Path::new(f).is_file());
         let files = files.collect::<Vec<_>>().join(", ");
         tell(&format!("{text} The old store isn't used any more. It keeps its text until you delete all of its files: {files}"));
     }
     Ok(Some(taken))
+}
+
+/// Tells whether something was saved in the file since, by its size and time and those of the journal beside it.
+fn stamp(file: &Path) -> String {
+    let one = |f: PathBuf| {
+        // An empty journal says as much as none, and reading the file makes one.
+        let is = f.metadata().ok().filter(|m| m.len() > 0)?;
+        Some((is.len(), is.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos()))
+    };
+    let journal = file.with_file_name(format!("{FILE}-wal"));
+    format!("{:?} {:?} ", one(file.into()), one(journal))
 }
 
 /// An earlier version that still runs would go on with a session here, and that would be lost.
@@ -106,9 +137,14 @@ struct Less {
     missing: Vec<String>,
     /// Those that arrived without some of their search text.
     unfound: Vec<String>,
+    /// Those that went on both here and in the old store.
+    apart: Vec<String>,
+    /// The events of some that arrived got other numbers.
+    moved: bool,
 }
 
-fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
+/// `again` if the file was taken over before.
+fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
     let numbers = Numbers::read(db);
     let id = |r: &Row| r.get::<_, String>(0);
     let (all, wrong) = rows(db, "SELECT id FROM sessions ORDER BY id", [], id);
@@ -118,20 +154,29 @@ fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(
         all.extend(rows(db, "SELECT id FROM sessions ORDER BY id DESC", [], id).0);
         all.extend(numbers.of.keys().cloned());
     }
-    if !all.is_empty() {
+    if !all.is_empty() && !again {
         tell(&format!("Taking over {} sessions of an earlier version", all.len()));
     }
-    store.leave_room(numbers.highest)?;
+    let room = store.room_for(name, &all.iter().cloned().collect::<Vec<_>>(), numbers.highest)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     for id in all {
-        let done = whole(db, &id, &numbers).and_then(|(whole, unfound)| match store.take_in(&whole) {
+        let done = whole(db, &id, &numbers).and_then(|(whole, unfound)| match store.take_over(&whole, &room) {
             Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
-            done => Ok(done.map(|()| (whole, unfound))),
+            done => Ok(done.map(|how| (whole, unfound, how))),
         });
         match done {
             Ok(done) => {
                 // The database itself failed, which says nothing about this session.
-                let (whole, unfound) = done?;
+                let (whole, unfound, how) = done?;
+                match how {
+                    Arrived::Apart => {
+                        less.apart.push(id);
+                        continue;
+                    }
+                    Arrived::Before if again => continue,
+                    _ => {}
+                }
+                less.moved |= room.has_moved();
                 taken.sessions += 1;
                 taken.events += whole.events.len();
                 taken.states += whole.states.len();
@@ -145,7 +190,7 @@ fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(
             }
         }
     }
-    if taken.sessions == 0 && (wrong.is_some() || !less.missing.is_empty()) {
+    if !again && taken.sessions == 0 && less.apart.is_empty() && (wrong.is_some() || !less.missing.is_empty()) {
         let why = wrong.map(|e| format!(" ({e})")).unwrap_or_default();
         return Err(none(&why));
     }

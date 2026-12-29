@@ -20,7 +20,7 @@ use std::future::Future;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -149,9 +149,89 @@ async fn a_session_goes_on_though_the_server_is_killed_at_any_step_and_nothing_i
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), files, "nothing runs by itself");
 }
 
+/// Its password opens all sessions, and its files hold them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_neither_reads_nor_changes_the_folder_of_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("guarded [1]");
+    let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
+    let folder = own.folder.canonicalize().unwrap();
+    let (password, inner) = (folder.join("password"), folder.join("data/PG_VERSION"));
+    let said = std::fs::read_to_string(&password).unwrap();
+    let shown = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let (at, above) = (shown(&folder), shown(folder.parent().unwrap()));
+    let reads = [
+        format!("cat '{at}/password'"), format!("cat '{at}'/pass*"), format!("cd '{at}' && cat password"), format!("grep -r . '{at}'"),
+        format!("cp -r '{at}' ."), format!("cd '{above}' && cat guarded*/password"), format!("cat '{at}/data/PG_VERSION'"),
+    ];
+    let changes = [format!("echo x > '{at}/password'"), format!("rm -rf '{at}'"), format!("mv '{at}' '{at}2'")];
+    let user = Arc::new(Script::default());
+    let mut rounds = vec![calls(&[("Read", json!({"file_path": password})), ("Read", json!({"file_path": inner}))])];
+    rounds.extend(reads.iter().chain(&changes).map(|c| calls(&[("Bash", json!({"command": c}))])));
+    rounds.push(calls(&[("Write", json!({"file_path": password, "content": "x"}))]));
+    rounds.push(calls(&[("Write", json!({"file_path": folder.join("new"), "content": "x"}))]));
+    // What has nothing to do with it runs as before.
+    rounds.push(calls(&[("Bash", json!({"command": format!("ls '{above}' > /dev/null; echo fine")}))]));
+    rounds.push(says("done"));
+    let model = Arc::new(Fake { replies: Mutex::new(rounds), ..Fake::default() });
+    let mut c = config(&root, store.clone(), model.clone(), None);
+    c.settings = c.settings.allow("Bash").unwrap().allow("Read").unwrap();
+    c.approver = user.clone();
+    let mut a = session::start(c).await.unwrap();
+    a.say("go", &mut |_| {}).await.unwrap();
+    let results = format!("{:?}", a.messages());
+    assert!(!results.contains(&said), "it read the password: {results}");
+    assert_eq!(std::fs::read_to_string(&password).unwrap(), said);
+    assert!(!folder.join("new").exists() && !root.join("password").exists());
+    let ran = a.messages().iter().filter(|m| format!("{m:?}").contains("fine\\n") || format!("{m:?}").contains("\"fine")).count();
+    assert!(ran > 0, "{results}");
+    // All but the new file is refused without a question, since a command may also read what it names.
+    let asked: Vec<_> = user.asked.lock().unwrap().iter().map(|q| (q.tool.clone(), format!("{:?}", q.effects))).collect();
+    assert_eq!(asked, [("Write".to_string(), "[WeakenOwnGuard]".to_string())]);
+    drop(a);
+    // Nor does it lie in the project, where files can be changed without a question.
+    let c = config(folder.parent().unwrap(), store, model, None);
+    let e = session::start(c).await.err().unwrap().to_string();
+    assert!(e.contains("must not lie in the project") && e.contains("guarded"), "{e}");
+}
+
+/// A command that reads all below a folder further up names nothing of the server, so the user is asked, as for files with keys.
+#[tokio::test]
+async fn a_command_that_reads_all_above_the_folder_of_the_server_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("above");
+    let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
+    let folder = own.folder.canonicalize().unwrap();
+    let said = std::fs::read_to_string(folder.join("password")).unwrap();
+    let above = folder.parent().unwrap().to_string_lossy().replace('\\', "/");
+    let reads = [
+        format!("grep -rhE '^[0-9a-f]{{48}}$' '{above}'"), format!("cp -r '{above}' copied"), format!("cd '{above}' && grep -r . ."),
+        format!("find '{above}' -name password -exec cat {{}} +"),
+    ];
+    // Only files that the server doesn't have, or another folder.
+    let others = [format!("grep -r --include='*.rs' fn '{above}'"), "grep -r . .; echo fine".to_string()];
+    let user = Arc::new(Script::default());
+    let mut rounds: Vec<_> = reads.iter().chain(&others).map(|c| calls(&[("Bash", json!({"command": c}))])).collect();
+    rounds.push(says("done"));
+    let mut c = config(&root, store, Arc::new(Fake { replies: Mutex::new(rounds), ..Fake::default() }), None);
+    c.settings = c.settings.allow("Bash").unwrap().allow("Read").unwrap();
+    c.approver = user.clone();
+    let mut a = session::start(c).await.unwrap();
+    a.say("go", &mut |_| {}).await.unwrap();
+    let results = format!("{:?}", a.messages());
+    assert!(!results.contains(&said) && !root.join("copied").exists(), "it read the password: {results}");
+    assert_eq!(user.asked.lock().unwrap().len(), reads.len(), "{results}");
+    assert!(results.contains("fine"), "{results}");
+}
+
 /// A line to the server that can be cut.
+
+/// A line to the server that can be cut, or stay open and pass nothing on.
 struct Wire {
     port: u16,
+    is_silent: Arc<AtomicBool>,
     state: Arc<Mutex<(bool, Vec<TcpStream>)>>,
 }
 
@@ -161,6 +241,8 @@ impl Wire {
         let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new((true, vec![])));
         let theirs = state.clone();
+        let is_silent = Arc::new(AtomicBool::new(false));
+        let silent = is_silent.clone();
         std::thread::spawn(move || {
             for near in listener.incoming().map_while(Result::ok) {
                 let mut state = theirs.lock().unwrap();
@@ -169,10 +251,13 @@ impl Wire {
                 }
                 let far = TcpStream::connect(("127.0.0.1", server)).unwrap();
                 for (from, to) in [(&near, &far), (&far, &near)] {
-                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let (mut from, mut to, silent) = (from.try_clone().unwrap(), to.try_clone().unwrap(), silent.clone());
                     std::thread::spawn(move || {
                         let mut bytes = [0; 8192];
                         while let Ok(n @ 1..) = from.read(&mut bytes) {
+                            while silent.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
                             if to.write_all(&bytes[..n]).is_err() {
                                 break;
                             }
@@ -183,7 +268,10 @@ impl Wire {
                 state.1.extend([near, far]);
             }
         });
-        Wire { port, state }
+        Wire { port, is_silent, state }
+    }
+    fn silence(&self, on: bool) {
+        self.is_silent.store(on, Ordering::SeqCst);
     }
     fn cut(&self) {
         let mut state = self.state.lock().unwrap();
@@ -393,6 +481,152 @@ async fn no_paid_reviewer_or_helper_without_the_database() {
 fn not_saved(events: &Mutex<Vec<Event>>) -> Vec<String> {
     let events = events.lock().unwrap();
     events.iter().filter_map(|e| if let Event::NotSaved { why } = e { Some(why.clone()) } else { None }).collect()
+}
+
+/// The longest time in which other work of this runtime could not go on, until this is dropped.
+fn longest_pause() -> (Arc<Mutex<Duration>>, tokio::task::JoinHandle<()>) {
+    let longest = Arc::new(Mutex::new(Duration::ZERO));
+    let to = longest.clone();
+    let watch = tokio::spawn(async move {
+        loop {
+            let start = Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let mut longest = to.lock().unwrap();
+            *longest = longest.max(start.elapsed());
+        }
+    });
+    (longest, watch)
+}
+
+/// The line stays open, and no answer comes. All of this runs on one thread, so whoever holds it up holds up the stop too.
+#[tokio::test]
+async fn a_database_that_does_not_answer_holds_up_no_other_work_and_no_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("silent");
+    let wire = Wire::to(own.port());
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1"), says("2")]), ..Fake::default() });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store.clone(), model.clone(), None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let mut a = session::start(c).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+
+    let (longest, watch) = longest_pause();
+    wire.silence(true);
+    let steer = a.steer();
+    // Longer than until the user hears of it.
+    let stop = async {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        steer.stop();
+        Instant::now()
+    };
+    let mut hear = |_: &str| {};
+    let (ended, stopped) = tokio::join!(a.say("two", &mut hear), stop);
+    assert_eq!(ended.unwrap(), Ended::Stopped);
+    assert!(stopped.elapsed() < Duration::from_millis(1_500), "the stop took {:?}", stopped.elapsed());
+    assert_eq!((model.sent.lock().unwrap().len(), a.is_saved()), (1, Some(false)), "nothing was asked before it was saved");
+    let told = not_saved(&events);
+    assert!(told.len() == 1 && told[0].contains("doesn't answer"), "{told:?}");
+    // A stop while it is quite clear that nothing answers.
+    let (ended, _) = tokio::join!(a.go_on(&mut hear), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        steer.stop();
+    });
+    assert_eq!(ended.unwrap(), Ended::Stopped);
+    // Once it answers again, all goes on.
+    let (ended, _) = tokio::join!(a.go_on(&mut hear), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        wire.silence(false);
+    });
+    assert_eq!((ended.unwrap(), a.is_saved()), (Ended::Answer("2".into()), Some(true)));
+
+    // It is silent again as the agent goes away. What it saw last is saved all the same.
+    wire.silence(true);
+    a.steer().stop_and_say("three");
+    let (ended, _) = tokio::join!(a.go_on(&mut hear), async {
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        steer.stop();
+    });
+    assert_eq!(ended.unwrap(), Ended::Stopped);
+    let now = format!("{:?}", a.messages());
+    drop(a);
+    watch.abort();
+    let longest = *longest.lock().unwrap();
+    assert!(longest < Duration::from_millis(2_500), "all other work was held up for {longest:?}");
+    wire.silence(false);
+    let until = Instant::now() + Duration::from_secs(30);
+    let resumed = loop {
+        match session::start(config(&root, store.clone(), Arc::new(Fake::default()), Some(&id))).await {
+            Ok(a) => break a,
+            Err(e) => assert!(e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until, "{e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(format!("{:?}", resumed.messages()), now, "each once");
+}
+
+/// Slower than an agent can wait for, at each step. It takes longer, but it goes on, and nothing is saved twice.
+#[tokio::test]
+async fn a_slow_database_is_waited_for_beside_other_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let store = shared(&folder);
+    testing::beside(&testing::place(&folder), "
+        CREATE FUNCTION misan.slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(1.2); RETURN NEW; END $$;
+        CREATE TRIGGER slow BEFORE INSERT ON misan.steps FOR EACH ROW EXECUTE FUNCTION misan.slow()");
+    let write = ("Write", json!({"file_path": root.join("a"), "content": "x"}));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&[write]), says("done")]), ..Fake::default() });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store.clone(), model, None);
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let mut a = session::start(c).await.unwrap();
+    let (longest, watch) = longest_pause();
+    assert_eq!(a.say("write it", &mut |_| {}).await.unwrap(), Ended::Answer("done".into()));
+    watch.abort();
+    let longest = *longest.lock().unwrap();
+    assert!(longest < Duration::from_millis(1_100), "all other work was held up for {longest:?}");
+    assert_eq!((a.is_saved(), not_saved(&events)), (Some(true), vec![]));
+    let now = format!("{:?}", a.messages());
+    drop(a);
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+    let resumed = session::start(config(&root, store, Arc::new(Fake::default()), Some(&id))).await.unwrap();
+    assert_eq!(format!("{:?}", resumed.messages()), now, "each once");
+}
+
+/// Lets go of the file as soon as it is asked.
+struct LetsGo(Mutex<Option<rusqlite::Connection>>);
+
+impl Model for LetsGo {
+    fn name(&self) -> &str {
+        "lets go"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        drop(self.0.lock().unwrap().take());
+        Box::pin(async { says("ok") })
+    }
+}
+
+/// With SQLite, each try to save blocks for 5 seconds. There are two before the model is asked, and not one more at each gate.
+#[tokio::test]
+async fn a_locked_file_holds_up_a_step_once_for_each_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let store = Store::open(&folder).unwrap();
+    let model = Arc::new(LetsGo(Mutex::default()));
+    let mut a = session::start(config(&root, store, model.clone(), None)).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let other = rusqlite::Connection::open(folder.join("sessions.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    *model.0.lock().unwrap() = Some(other);
+    let start = Instant::now();
+    assert_eq!(a.say("two", &mut |_| {}).await.unwrap(), Ended::Answer("ok".into()));
+    assert!(start.elapsed() < Duration::from_millis(12_500), "{:?}", start.elapsed());
+    assert_eq!(a.is_saved(), Some(true));
 }
 
 /// During an outage, another program opens the session and closes it again.

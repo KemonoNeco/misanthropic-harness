@@ -26,7 +26,20 @@ pub(crate) enum Fault {
     Busy(String),
     /// It is there, and the password doesn't fit.
     Refused(String),
+    /// It has the password, but works on another folder.
+    Elsewhere,
+    /// It has the password, and which folder it works on can't be found out. Another try won't change that.
+    Unclear(String),
     Other(String),
+}
+
+impl Fault {
+    pub(crate) fn why(self) -> String {
+        match self {
+            Fault::Busy(why) | Fault::Refused(why) | Fault::Unclear(why) | Fault::Other(why) => why,
+            Fault::Elsewhere => "The server on the port of the database is that of another folder.".into(),
+        }
+    }
 }
 
 struct Unpark(Thread);

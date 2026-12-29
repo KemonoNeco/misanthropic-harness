@@ -1139,11 +1139,16 @@ archiving of tasks.
 - A session that saves nothing still needs no database. Memories, skills, notes and settings stay files that the user can read and change.
 - **Deleted text can stay in the database's log for a while.** SQLite wrote over it, PostgreSQL does not. After a deletion, the tables are cleaned up at once. The
   documents say what that doesn't cover. The developer agreed to this on 2026-12-29.
+- Several containers may share the folder, but only one server works on it. Whoever can't reach that one is told so, and starts none.
 - Several programs on one computer can share the database. Workers on several computers are for later ("not yet - maybe later"): nothing is built or tested
   for them, and nothing should make them impossible.
 
 **Order:** N65a, N65b and N65d first, beside the SQLite store. N65c, the other places that open the store, and the end of SQLite follow once
 pull request [153](https://github.com/KemonoNeco/misanthropic-harness/pull/153) is merged.
+
+**Skipped by the developer on 2026-12-29** ("skip windows dependant criterion", and later "validate Non-Windows or model dependant criterion"):
+in this and all later steps, criteria that need Windows or a real model are neither passed nor failed. That is 1.1 as a whole here. What
+they would show stays unknown until somebody runs them.
 
 | ID | Done when | How |
 |---|---|---|
