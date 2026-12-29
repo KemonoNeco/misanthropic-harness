@@ -6,10 +6,10 @@
 //! Keys are taken out as in the [`record`](crate::record), and in addresses and headers too. Each file has one line with the
 //! request, and one with the reply once that is over. If the program ends before that, there is no second line.
 
-use crate::env::{Hidden, Veil};
+use crate::env::{can_be_hidden, Hidden, Veil};
 use crate::model::{Asker, ModelError, Reply};
-use crate::record::{hide_in, ms, now, without_halves};
-use crate::secrets::without_keys;
+use crate::record::{halves, hide_in, ms, now, without_halves, Side};
+use crate::secrets::{can_be_part, without_keys};
 use reqwest::header::HeaderMap;
 use reqwest::Url;
 use serde::Serialize;
@@ -147,7 +147,17 @@ impl Requests {
 
     /// Hides these keys from here on, also those that become known later.
     pub(crate) fn hides(&self, keys: &Hidden) {
+        if !self.is_on() {
+            return;
+        }
         let mut all = lock(&self.0.keys);
+        // Those of sessions that are over become one list without doubles, or each request would take longer than the one before.
+        let (left, mut others): (Vec<_>, Vec<_>) = all.drain(..).partition(Hidden::is_left);
+        if let Some(one) = left.first() {
+            left[1..].iter().for_each(|k| one.joins(k));
+            others.push(one.clone());
+        }
+        *all = others;
         if !all.iter().any(|k| k.same(keys)) {
             all.push(keys.clone());
         }
@@ -299,9 +309,16 @@ fn end(file: &Path, mut line: Value, keys: &[Hidden]) -> io::Result<()> {
     std::fs::OpenOptions::new().append(true).open(file)?.write_all(format!("{line}\n").as_bytes())
 }
 
-/// A text without keys, nor halves of them where an earlier cut went through one.
+/// A text without keys, nor halves of them where an earlier cut went through one. The harness makes such cuts itself, and what
+/// stands beside one is what the model got, so it only goes if it can be a part of a key.
 fn clean(text: String, keys: &[Hidden]) -> String {
-    without_keys(keys.iter().fold(without_halves(text), |t, k| k.hide(t)))
+    // Fewer letters of a key tell nothing about it.
+    const TELLS: usize = 4;
+    let half = |text: &str, word: &str, side: Side| {
+        let known = keys.iter().map(|k| if matches!(side, Side::Before) { k.begun(text) } else { k.ended(text) }).max();
+        known.filter(|n| *n >= TELLS).unwrap_or(0).max(if can_be_part(word) { word.len() } else { 0 })
+    };
+    without_keys(keys.iter().fold(halves(text, &half), |t, k| k.hide(t)))
 }
 
 /// A text that broke off, without what can be the start of a key at its end.
@@ -341,7 +358,7 @@ fn pieces(v: &mut Value, hide: &dyn Fn(String) -> String) {
 }
 
 /// The address without its password. What stands behind a question mark is often a key, so only the names stay.
-fn address(url: &str) -> String {
+pub(crate) fn address(url: &str) -> String {
     let Ok(mut u) = Url::parse(url) else { return url.into() };
     let _ = (u.set_username(""), u.set_password(None));
     if u.query().is_some() {
@@ -349,6 +366,16 @@ fn address(url: &str) -> String {
         u.query_pairs_mut().clear().extend_pairs(names);
     }
     u.into()
+}
+
+/// What stands behind the question mark of an address and may be a key, as it is there and as it is meant.
+pub(crate) fn in_query(url: &str) -> Vec<String> {
+    let Ok(u) = Url::parse(url) else { return vec![] };
+    // The version of an interface is no key, and would be hidden wherever it is said.
+    let is_key = |name: &str, value: &str| !name.to_lowercase().ends_with("version") && can_be_hidden(value);
+    let raw = u.query().unwrap_or_default().split('&').map(|p| p.split_once('=').unwrap_or(("", p)));
+    let raw = raw.filter(|(n, v)| is_key(n, v)).map(|(_, v)| v.to_string());
+    raw.chain(u.query_pairs().filter(|(n, v)| is_key(n, v)).map(|(_, v)| v.into_owned())).collect()
 }
 
 /// Whether a header with this name lets someone in.
@@ -408,6 +435,7 @@ impl Note {
         let Some(o) = &self.0 else { return };
         let (at, of) = (now(), Hidden::default());
         keys.for_each(|k| of.add("key", k));
+        in_query(url).iter().for_each(|k| of.add("key", k));
         // What let it in can stand elsewhere too, also that of a library that adds it by itself.
         let sent = headers.iter().filter(|(name, _)| opens(name.as_str())).filter_map(|(_, v)| v.to_str().ok());
         sent.for_each(|v| of.add("key", v.rsplit(' ').next().unwrap_or(v)));
@@ -450,5 +478,31 @@ impl Drop for Open {
     /// Nobody waited for the reply any more, as when the user stops a turn.
     fn drop(&mut self) {
         self.over("stopped", || true.into(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Else each request takes longer the longer the program runs.
+    #[test]
+    fn the_keys_of_sessions_that_are_over_are_kept_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |r: &Requests, n: usize| {
+            let keys = Hidden::default();
+            r.hides(&keys);
+            keys.add("SAME", "the-same-key-1");
+            keys.add("OWN", if n == 7 { "of-the-seventh-1" } else { "of-the-others-1" });
+        };
+        let on = Requests::open(&dir.path().join("kept"), Some(Duration::from_secs(3600))).unwrap();
+        (0..50).for_each(|n| of(&on, n));
+        let all = lock(&on.0.keys).clone();
+        assert!(all.len() <= 3, "{all:?}");
+        assert_eq!(clean("the-same-key-1 of-the-seventh-1 of-the-others-1".into(), &all), "[hidden: SAME] [hidden: OWN] [hidden: OWN]");
+        // Without new requests there is nothing to hide them in.
+        let off = Requests::open(&dir.path().join("kept"), None).unwrap();
+        (0..50).for_each(|n| of(&off, n));
+        assert_eq!(lock(&off.0.keys).len(), 0);
     }
 }

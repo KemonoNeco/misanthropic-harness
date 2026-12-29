@@ -52,7 +52,7 @@ impl Ollama {
         let base = base.trim_end_matches('/');
         let base = ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/');
         Ollama {
-            service: Service::new(format!("{base}/api/chat")),
+            service: Service::new(base, "api/chat"),
             line: Line::to(base),
             base: base.into(),
             model: model.into(),

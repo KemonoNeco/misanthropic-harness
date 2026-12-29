@@ -5,6 +5,7 @@ use misan_harness::agent::Ended;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::ollama::Ollama;
 use misan_harness::model::*;
+use misan_harness::record::Recorder;
 use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -250,6 +251,64 @@ async fn what_fails_or_is_stopped_is_kept_as_far_as_it_came() {
     drop(a);
     let last = kept(&p.folder()).into_iter().find(|f| f[0]["body"].to_string().contains("four")).unwrap();
     assert!(last[1]["error"].is_string() && !last[0]["url"].as_str().unwrap().contains("abc"), "{last:?}");
+}
+
+/// Such an address mostly fails, and then the error names it.
+#[tokio::test]
+async fn a_key_in_the_query_of_an_address_is_nowhere_in_the_file() {
+    let (p, key) = (place(), "Q7secret%2FvalueZZ99xx");
+    let plain = key.replace("%2F", "/");
+    let s = service(vec![(401, Some(format!("{{\"error\": \"bad key {plain} or {key}, version 2024-10-21\"}}")))]).await;
+    let nobody = "http://127.0.0.1:9/v1".to_string();
+    for base in [&nobody, &s.url] {
+        for api in [Api::ChatCompletions, Api::Responses] {
+            if api == Api::Responses && *base == s.url {
+                continue;
+            }
+            let model = Http::new(api, &format!("{base}?api-version=2024-10-21&k=abc&key={key}"), "m");
+            let mut c = p.config(model, p.on(DAY));
+            c.record = Recorder::to(&p.dir.path().join("log")).unwrap();
+            let e = session::start(c).await.unwrap().say(&format!("{plain} of 2024-10-21"), &mut |_| {}).await.unwrap_err().to_string();
+            assert!(!e.contains("Q7secret") && !e.contains("k=abc"), "{e}");
+        }
+    }
+    let all = |folder: &str| {
+        let files = std::fs::read_dir(p.dir.path().join(folder)).unwrap();
+        files.map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect::<String>()
+    };
+    // The user said it too, which is not what this is about.
+    let record: String = all("log").lines().filter(|l| l.contains("\"model_error\"")).collect();
+    let kept = all("kept");
+    assert!(record.contains("Can't reach") && record.contains("bad key"), "{record}");
+    assert!(kept.contains("Can't reach") && kept.contains("401") && kept.contains("bad key"), "{kept}");
+    for text in [&kept, &record] {
+        assert!(!text.contains("valueZZ99xx") && !text.contains("k=abc"), "{text}");
+    }
+    // The version of an interface is no key, and stays in what was said.
+    assert_eq!(kept.matches(" of 2024-10-21").count(), 3, "{kept}");
+}
+
+/// The harness itself shortens long texts, as for a summary. What stands beside the gap is only hidden if it can be a part of a key.
+#[tokio::test]
+async fn a_shortened_text_is_kept_as_it_went_out_unless_half_a_key_is_in_it() {
+    let p = place();
+    let s = service(vec![(200, Some(said(&["ok"], true))); 2]).await;
+    let c = p.config(Http::new(Api::ChatCompletions, &s.url, "m").key("the-key-of-this-service"), p.on(DAY));
+    c.settings.hide_key("SOME_KEY", "one-of-the-user-xyz");
+    let mut a = session::start(c).await.unwrap();
+    let cut = "\n[12 bytes were left out here]\n";
+    let plain = format!("see crates/harness/src/agent.rs{cut}crates/harness/src/record.rs on 2026-12-29{cut}2026-12-30, functions");
+    a.say(&plain, &mut |_| {}).await.unwrap();
+    a.say(&format!("a=one-of-the{cut}he-user-xyz sk-a1b2a1b2a1{cut}b2a1b2a1b2 KEY=the-key-of{cut}end"), &mut |_| {}).await.unwrap();
+    drop(a);
+    let all = kept(&p.folder());
+    let got = s.got.lock().unwrap().clone();
+    assert_eq!(all[0][0]["body"], serde_json::from_str::<Value>(&got[0].1).unwrap());
+    let text = all[1][0]["body"].to_string();
+    for part in ["one-of", "user-xyz", "a1b2", "b2a1", "the-key"] {
+        assert!(!text.contains(part), "{part}: {text}");
+    }
+    assert!(text.contains("crates/harness/src/agent.rs"), "{text}");
 }
 
 /// A key can lie across two pieces of a list, and each service has its own form.

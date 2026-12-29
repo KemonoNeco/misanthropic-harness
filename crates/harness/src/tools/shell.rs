@@ -246,7 +246,7 @@ impl Shell {
             "type": "boolean",
             "description": "Stop the command at its timeout. Otherwise it goes on in the background then"
         });
-        self.background = Some(Background::new(jobs, notices));
+        self.background = Some(Background::new(jobs, notices, &self.spec.name));
         self
     }
 }

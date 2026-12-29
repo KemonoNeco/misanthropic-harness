@@ -145,3 +145,131 @@ async fn a_reviewer_with_a_model_of_its_own_counts_too() {
     assert_eq!(sum.roles.iter().map(|(r, t)| (r.as_str(), t.input)).collect::<Vec<_>>(), [("reviewer", inputs("reviewer")), ("talk", inputs("talk"))]);
     assert_eq!((sum.roles["reviewer"].replies, sum.model_errors), (1, 1));
 }
+
+/// Never answers. Tells that it was asked.
+struct Slow(tokio::sync::Notify);
+
+impl Model for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> futures::future::BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async {
+            self.0.notify_one();
+            std::future::pending().await
+        })
+    }
+}
+
+/// They went out, so they took tokens that nobody knows.
+#[tokio::test]
+async fn requests_that_were_stopped_count_as_failed_once() {
+    let slow = || Arc::new(Slow(tokio::sync::Notify::new()));
+    let run = |main: Arc<dyn Model>, judge: Option<Arc<dyn Model>>, of_session: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("p")).unwrap();
+        let user = Arc::new(Script::default());
+        user.will(Answer::No);
+        let mut c = Config::new(main, Settings::new(&dir.path().join("p")).unwrap(), user);
+        c.record = Recorder::to(&dir.path().join("log")).unwrap();
+        c.options.retries = Retries { waits: vec![Duration::ZERO], in_turn: 1 };
+        match judge {
+            Some(j) if of_session => c.review = Some(Review::By(j)),
+            Some(j) => c.reviewer = Some(Arc::new(ModelReviewer::new(j).limit(Duration::from_millis(100)))),
+            None => {}
+        }
+        (dir, c)
+    };
+    let failed = |dir: &tempfile::TempDir| {
+        let sum = Summary::read(&dir.path().join("log")).unwrap();
+        (sum.model_errors, sum.to_string())
+    };
+    // The user stops the talk.
+    let model = slow();
+    let (dir, c) = run(model.clone(), None, false);
+    let mut a = session::start(c).await.unwrap();
+    let mut deaf = |_: &str| {};
+    tokio::select! {
+        _ = a.say("hi", &mut deaf) => panic!("it never ends"),
+        _ = model.0.notified() => {}
+    }
+    drop(a);
+    let (n, text) = failed(&dir);
+    assert!(n == 1 && text.contains("Requests that failed: 1, with those that were stopped"), "{text}");
+    // A reviewer that is too slow, and one of the session that the user does not wait for.
+    let asks = || {
+        let first = Mutex::new(true);
+        Does::new(move |_, _| match std::mem::take(&mut *first.lock().unwrap()) {
+            true => calls(&[("Bash", json!({"command": "echo 1"}))]),
+            false => says("done"),
+        })
+    };
+    let (dir, c) = run(asks(), Some(slow()), false);
+    session::start(c).await.unwrap().say("do it", &mut |_| {}).await.unwrap();
+    assert_eq!(failed(&dir).0, 1, "{}", failed(&dir).1);
+    let judge = slow();
+    let (dir, c) = run(asks(), Some(judge.clone()), true);
+    let mut a = session::start(c).await.unwrap();
+    tokio::select! {
+        _ = a.say("do it", &mut deaf) => panic!("it never ends"),
+        _ = judge.0.notified() => {}
+    }
+    drop(a);
+    assert_eq!(failed(&dir).0, 1, "{}", failed(&dir).1);
+}
+
+/// The call itself only started it, so it gave no error.
+#[tokio::test]
+async fn what_fails_in_the_background_counts_as_a_failure_of_its_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    std::fs::create_dir(at("p")).unwrap();
+    let bash = |c: &str, more: serde_json::Value| {
+        let mut input = json!({"command": c});
+        input.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        ("Bash", input)
+    };
+    let first = Mutex::new(vec![
+        calls(&[
+            bash("exit 3", json!({"run_in_background": true})),
+            bash("exit 0", json!({"run_in_background": true})),
+            bash("sleep 1; exit 4", json!({"timeout": 100})),
+            bash("exit 5", json!({})),
+            ("Monitor", json!({"command": "exit 6", "description": "x"})),
+            ("Agent", json!({"description": "x", "prompt": "fail now", "run_in_background": true})),
+            ("Workflow", json!({"script": "export const meta = {name: 'w', description: 'x'}\nthrow new Error('no')"})),
+        ]),
+        calls(&[("Skill", json!({"skill": "workflow-authoring"}))]),
+    ]);
+    let of_agent = |m: &Message| matches!(m, Message::User(t) | Message::Note(t) if t.contains("fail now"));
+    let main = Does::new(move |r, _| match r.messages.iter().any(of_agent) {
+        true => Err(ModelError::new(ErrorKind::Rejected, "gone")),
+        false => first.lock().unwrap().pop().unwrap_or_else(|| says("done")),
+    });
+    let mut settings = Settings::new(&at("p")).unwrap();
+    for tool in ["Bash", "Monitor", "Agent", "Workflow"] {
+        settings = settings.allow(tool).unwrap();
+    }
+    let user = Arc::new(Script::default());
+    user.will(Answer::Yes);
+    let mut c = Config::new(main, settings, user);
+    c.hold_back.clear();
+    c.record = Recorder::to(&at("log")).unwrap();
+    let mut a = session::start(c).await.unwrap();
+    a.say("a workflow, please", &mut |_| {}).await.unwrap();
+    let count = || {
+        let sum = Summary::read(&at("log")).unwrap();
+        sum.tools.iter().map(|(n, t)| (n.clone(), t.time.count, t.errors, t.not_run)).collect::<Vec<_>>()
+    };
+    let want = [("Agent", 1, 1, 0), ("Bash", 4, 3, 0), ("Monitor", 1, 1, 0), ("Skill", 1, 0, 0), ("Workflow", 1, 1, 0)];
+    let want = want.map(|(n, a, b, c)| (n.to_string(), a, b, c));
+    let since = std::time::Instant::now();
+    while count() != want && since.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(count(), want);
+    // What is stopped at the end of the session did not fail.
+    drop(a);
+    assert_eq!(count(), want);
+    assert_eq!(Summary::read(&at("log")).unwrap().unreadable, 0);
+}

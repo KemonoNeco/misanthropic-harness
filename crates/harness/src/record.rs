@@ -6,7 +6,7 @@
 
 use crate::env::Hidden;
 use crate::secrets::{is_key, without_keys};
-use crate::model::{Asker, ModelError, Reply, Speed, Stop};
+use crate::model::{Asker, ErrorKind, ModelError, Reply, Speed, Stop};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::Cell;
@@ -74,6 +74,13 @@ pub enum Entry {
         saw: Option<String>,
         took_ms: f64,
     },
+    /// A call that went on in the background failed there. Its own entry is older, and only says that it was started.
+    FailedLater { name: String, error: String },
+}
+
+/// What a request says that nobody waited for any more, such as when the user stops a turn or a time limit is over.
+pub(crate) fn stopped() -> ModelError {
+    ModelError::new(ErrorKind::Connection, "It was stopped before the reply was there.")
 }
 
 /// What a request to a model was for.
@@ -144,6 +151,7 @@ impl Entry {
                 speed: _, about: _, attempt: _,
             } => [model, said, stop].into_iter().for_each(text),
             Entry::ModelError { model, error, took_ms: _ } => [model, error].into_iter().for_each(text),
+            Entry::FailedLater { name, error } => [name, error].into_iter().for_each(text),
             Entry::Tool { name, input, output, error: _, took_ms: _ } => {
                 [name, output].into_iter().for_each(text);
                 hide_in(input, hide);
@@ -163,9 +171,20 @@ impl Entry {
     }
 }
 
+/// Which side of a cut a text is on.
+pub(crate) enum Side {
+    Before,
+    After,
+}
+
 /// Leaves out what stands right before and after a cut in a text and can be a part of a key: a word, or lines of a private key.
 /// Without the rest of it, nothing would recognise that as one.
 pub(crate) fn without_halves(text: String) -> String {
+    halves(text, &|_, word, _| if word.len() < 8 { 0 } else { word.len() })
+}
+
+/// The same, but `half` says how many bytes beside a cut go. It gets all of the text on that side, and the word at the cut.
+pub(crate) fn halves(text: String, half: &dyn Fn(&str, &str, Side) -> usize) -> String {
     const CUT: &str = " bytes were left out here]";
     const HALF: &str = "[a part of a word]";
     let of_key = |c: char| c.is_ascii_alphanumeric() || "+/=_-.:".contains(c);
@@ -176,9 +195,12 @@ pub(crate) fn without_halves(text: String) -> String {
         let (before, after) = left.split_at(at + CUT.len());
         let mark = before[..at].rfind('[').filter(|m| before[m + 1..at].bytes().all(|b| b.is_ascii_digit())).unwrap_or(at);
         let mark = breaks.iter().find_map(|b| before[..mark].strip_suffix(b)).map_or(mark, str::len);
-        let start = before[..mark].trim_end_matches(of_key);
-        all += start;
-        all += if mark - start.len() < 8 { &before[start.len()..mark] } else { HALF };
+        let start = before[..mark].trim_end_matches(of_key).len();
+        let gone = half(&before[..mark], &before[start..mark], Side::Before);
+        all += &before[..mark - gone];
+        if gone > 0 {
+            all += HALF;
+        }
         all += &before[mark..];
         let line = breaks.iter().find_map(|b| after.strip_prefix(b)).unwrap_or(after);
         all += &after[..after.len() - line.len()];
@@ -189,7 +211,7 @@ pub(crate) fn without_halves(text: String) -> String {
             is_private && lines.chars().all(in_lines) && !lines.contains("-----BEGIN ")
         });
         let word = line.len() - line.trim_start_matches(of_key).len();
-        let gone = key.map_or(0, |(lines, _)| lines.len()).max(if word < 8 { 0 } else { word });
+        let gone = key.map_or(0, |(lines, _)| lines.len()).max(half(line, &line[..word], Side::After));
         if gone > 0 {
             all += HALF;
         }
@@ -385,12 +407,36 @@ impl Counts {
     pub(crate) async fn one(model: String, ask: impl Future<Output = Result<Reply, ModelError>>) -> Result<Reply, ModelError> {
         let Some(to) = Asker::now().and_then(|a| a.counts) else { return ask.await };
         let start = Instant::now();
-        let asked = async { (ask.await, COUNTED.with(Cell::get)) };
-        let (reply, is_done) = COUNTED.scope(Cell::new(false), asked).await;
-        if let Some(record) = to.record.upgrade().filter(|_| !is_done) {
-            record.write_for(Some(&to.role), || Entry::reply(&model, About::Helper, 1, &reply, start.elapsed()));
+        let asked = async {
+            let mut open = Open(Some(|reply: &Result<Reply, ModelError>| {
+                if let Some(record) = to.record.upgrade().filter(|_| !COUNTED.with(Cell::get)) {
+                    record.write_for(Some(&to.role), || Entry::reply(&model, About::Helper, 1, reply, start.elapsed()));
+                }
+            }));
+            let reply = ask.await;
+            open.ends(&reply);
+            reply
+        };
+        COUNTED.scope(Cell::new(false), asked).await
+    }
+}
+
+/// A request on its way. If it is dropped before it ends, it counts as failed: it took tokens, and nobody knows how many.
+pub(crate) struct Open<F: FnMut(&Result<Reply, ModelError>)>(pub Option<F>);
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Open<F> {
+    pub fn ends(&mut self, how: &Result<Reply, ModelError>) {
+        if let Some(mut told) = self.0.take() {
+            told(how);
         }
-        reply
+    }
+}
+
+impl<F: FnMut(&Result<Reply, ModelError>)> Drop for Open<F> {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            self.ends(&Err(stopped()));
+        }
     }
 }
 
@@ -413,6 +459,7 @@ impl Times {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ToolSummary {
     pub time: Times,
+    /// Calls that failed, also those that did so later in the background.
     pub errors: usize,
     /// Calls that did not run, such as those that were declined or blocked.
     pub not_run: usize,
@@ -541,6 +588,7 @@ pub struct Summary {
     pub work: BTreeMap<(String, String), Work>,
     /// The tokens by role, whatever model it had: the same names as in `work`. Together they are the three figures above.
     pub roles: BTreeMap<String, Tokens>,
+    /// Requests that failed, or were stopped before the reply was there.
     pub model_errors: usize,
     /// How often a conversation was summed up to make room.
     pub compactions: usize,
@@ -605,6 +653,7 @@ impl Summary {
                         s.tools.entry(name.clone()).or_default().errors += error as usize;
                         tools.entry(name).or_default().push(took_ms);
                     }
+                    Entry::FailedLater { name, .. } => s.tools.entry(name).or_default().errors += 1,
                     Entry::Refusal { name, why, .. } => {
                         s.tools.entry(name).or_default().not_run += 1;
                         *s.refusals.entry(why).or_default() += 1;
@@ -681,7 +730,7 @@ impl fmt::Display for Summary {
         }
         write!(f, "{}", self.used())?;
         if self.model_errors > 0 {
-            write!(f, "\nRequests that failed: {}. No service said what they took", self.model_errors)?;
+            write!(f, "\nRequests that failed: {}, with those that were stopped. No service said what they took", self.model_errors)?;
         }
         if self.compactions > 0 {
             write!(f, "\nConversations summed up: {}", self.compactions)?;

@@ -498,7 +498,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let mut settings = Arc::new(c.settings);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
-    let running = Arc::new(jobs::Jobs::default());
+    let running = Arc::new(jobs::Jobs::counted_in(&record));
     let mut unstarted = Unstarted(Some(running.clone()));
     // Before a plugin can start a task, so that it gets no number of an earlier run.
     let jobs_before: Option<(u64, Vec<String>)> = old.as_ref().map(|o| o.state("jobs")).transpose()?.flatten();
