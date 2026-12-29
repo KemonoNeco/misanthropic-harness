@@ -213,6 +213,9 @@ impl Model for Helper {
     fn window(&self) -> Option<u64> {
         self.model().window()
     }
+    fn is_local(&self) -> bool {
+        self.model().is_local()
+    }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         let model = self.model();
         Box::pin(async move {
@@ -229,7 +232,7 @@ impl Model for Helper {
     }
 }
 
-/// The program's own reviewer, which may ask a model too.
+/// Any reviewer, which may ask a model too. What it waits for here takes nothing from the time that a review may take.
 struct Ready(Arc<dyn Reviewer>, Saver);
 
 impl Reviewer for Ready {
@@ -492,14 +495,14 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let (session, record, retries, saver) = (model.clone(), record.clone(), retries.clone(), for_others.clone());
         Arc::new(Helper { name, own, session, record, retries, saver }) as Arc<dyn Model>
     };
+    let ready = |r| if let Some(s) = &for_others { Arc::new(Ready(r, s.clone())) } else { r };
     let by_model = |review: Review| {
         let own = match review {
             Review::BySession => None,
             Review::By(m) => Some(m),
         };
-        Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>
+        ready(Arc::new(ModelReviewer::new(helper("reviewer", own))) as Arc<dyn Reviewer>)
     };
-    let ready = |r| if let Some(s) = &for_others { Arc::new(Ready(r, s.clone())) } else { r };
     let reviewer = c.reviewer.map(ready).or_else(|| c.review.map(by_model));
 
     let mut kept = BTreeMap::new();

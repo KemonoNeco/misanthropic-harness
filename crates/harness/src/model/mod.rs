@@ -184,6 +184,11 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Whether it runs on this computer, as far as that is known. One that passes requests on says what the other says.
+    fn is_local(&self) -> bool {
+        false
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
 }
 

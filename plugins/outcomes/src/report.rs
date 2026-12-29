@@ -433,6 +433,7 @@ mod tests {
                 call: call.into(),
                 asked: None,
                 said: None,
+                saw: None,
                 model,
                 took_ms: 0.0,
             };

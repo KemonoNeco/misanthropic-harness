@@ -67,6 +67,9 @@ pub enum Entry {
         /// The model that reviewed, if the reviewer names one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
+        /// All that a model saw which judged this call, for the reviewer or in the place of the user.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saw: Option<String>,
         took_ms: f64,
     },
 }
@@ -101,6 +104,8 @@ pub enum Decided {
     Failed,
     /// No user was there.
     Nobody,
+    /// The reviewer left it to the user.
+    Asked,
 }
 
 impl Entry {
@@ -145,12 +150,50 @@ impl Entry {
                 [name, why, message].into_iter().for_each(text);
                 hide_in(input, hide);
             }
-            Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, took_ms: _ } => {
-                [Some(name), asked.as_mut(), said.as_mut(), model.as_mut()].into_iter().flatten().for_each(text);
+            Entry::Decision { by: _, decided: _, name, input, call: _, asked, said, model, saw, took_ms: _ } => {
+                if let Some(s) = saw {
+                    *s = without_halves(std::mem::take(s));
+                }
+                [Some(name), asked.as_mut(), said.as_mut(), model.as_mut(), saw.as_mut()].into_iter().flatten().for_each(text);
                 hide_in(input, hide);
             }
         }
     }
+}
+
+/// Leaves out what stands right before and after a cut in a text and can be a part of a key: a word, or lines of a private key.
+/// Without the rest of it, nothing would recognise that as one.
+fn without_halves(text: String) -> String {
+    const CUT: &str = " bytes were left out here]";
+    const HALF: &str = "[a part of a word]";
+    let of_key = |c: char| c.is_ascii_alphanumeric() || "+/=_-.:".contains(c);
+    // Within a call, the line break stands as an escape.
+    let breaks = ["\\n", "\n"];
+    let (mut all, mut left) = (String::with_capacity(text.len()), text.as_str());
+    while let Some(at) = left.find(CUT) {
+        let (before, after) = left.split_at(at + CUT.len());
+        let mark = before[..at].rfind('[').filter(|m| before[m + 1..at].bytes().all(|b| b.is_ascii_digit())).unwrap_or(at);
+        let mark = breaks.iter().find_map(|b| before[..mark].strip_suffix(b)).map_or(mark, str::len);
+        let start = before[..mark].trim_end_matches(of_key);
+        all += start;
+        all += if mark - start.len() < 8 { &before[start.len()..mark] } else { HALF };
+        all += &before[mark..];
+        let line = breaks.iter().find_map(|b| after.strip_prefix(b)).unwrap_or(after);
+        all += &after[..after.len() - line.len()];
+        // The end of a private key whose beginning is gone.
+        let key = line.split_once("-----END ").filter(|(lines, end)| {
+            let in_lines = |c: char| of_key(c) || c.is_whitespace() || c == '\\';
+            let is_private = end.split("-----").next().is_some_and(|t| t.contains("PRIVATE KEY"));
+            is_private && lines.chars().all(in_lines) && !lines.contains("-----BEGIN ")
+        });
+        let word = line.len() - line.trim_start_matches(of_key).len();
+        let gone = key.map_or(0, |(lines, _)| lines.len()).max(if word < 8 { 0 } else { word });
+        if gone > 0 {
+            all += HALF;
+        }
+        left = &line[gone..];
+    }
+    all + left
 }
 
 /// The same for each text and number of a JSON value and each name of a field, so that it stays valid JSON.
@@ -508,5 +551,31 @@ impl fmt::Display for Summary {
             write!(f, "\nLines that can't be read: {}", self.unreadable)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_stands_at_a_cut_and_can_be_half_a_key_is_left_out() {
+        let cut = |a: &str, b: &str| format!("{a}\n[12 bytes were left out here]\n{b}");
+        let half = "[a part of a word]";
+        for (a, b, to) in [
+            ("the end", "of it", ("the end", "of it")),
+            ("k=hunter2hunter", "2hunter2 and", (half, &format!("{half} and"))),
+            ("say \"sk-a1b2a1b2", "x", (&format!("say \"{half}"), "x")),
+            ("", "Zm9vZm9v\nZm9v\n-----END RSA PRIVATE KEY----- \u{e9}", ("", &format!("{half}-----END RSA PRIVATE KEY----- \u{e9}"))),
+            ("a", "b -----BEGIN PRIVATE KEY----- x -----END PRIVATE KEY-----", ("a", "b -----BEGIN PRIVATE KEY----- x -----END PRIVATE KEY-----")),
+        ] {
+            assert_eq!(without_halves(cut(a, b)), cut(to.0, to.1), "{a:?} {b:?}");
+            // As it stands in a call, twice.
+            let json = |a: &str, b: &str| cut(a, b).replace('\n', "\\n");
+            assert_eq!(without_halves(json(a, b) + " \u{e9} " + &json(a, b)), json(to.0, to.1) + " \u{e9} " + &json(to.0, to.1), "{a:?} {b:?}");
+        }
+        for same in ["", " bytes were left out here]", "[ bytes were left out here]", "[x bytes were left out here]\u{e9}", "\n[1 bytes were left out here]\n"] {
+            assert_eq!(without_halves(same.into()), same);
+        }
     }
 }

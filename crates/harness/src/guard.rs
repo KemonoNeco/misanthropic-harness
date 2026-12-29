@@ -29,6 +29,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::future::Future;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
@@ -64,6 +65,8 @@ pub enum Why {
     DeclinedBefore,
     /// The reviewer failed, or its answer was unclear, so the user decides.
     NoVerdict,
+    /// The reviewer wants the user to decide. The first line of `says` is its reason.
+    ReviewerAsks,
     /// The tool itself is a question to the user, such as whether to go on with a plan, or it changed since they agreed to
     /// it. Then `says` tells what changed.
     AlwaysAsks,
@@ -484,6 +487,8 @@ pub struct Case {
 pub enum Verdict {
     Allow,
     Block(String),
+    /// The user should decide, with the reason. If nobody is there, the call does not run.
+    Ask(String),
     /// The reviewer could not judge, with the reason. Counts as no verdict.
     Failed(String),
 }
@@ -496,6 +501,31 @@ pub trait Reviewer: Send + Sync {
     fn model(&self) -> String {
         String::new()
     }
+}
+
+tokio::task_local! {
+    /// What models saw while one decision was made.
+    static SAW: Arc<Mutex<String>>;
+}
+
+/// A model is about to be asked about a call, and sees this. It goes into the record with the decision, without keys. Call this in the
+/// same task as [`Reviewer::review`] or [`Approver::ask`]. Elsewhere, such as for a reviewer that has no effect, it does nothing.
+pub fn judge_saw(text: &str) {
+    let _ = SAW.try_with(|saw| {
+        let mut all = saw.lock().unwrap_or_else(PoisonError::into_inner);
+        if !all.is_empty() {
+            all.push_str("\n\n[Then this was asked:]\n");
+        }
+        all.push_str(text);
+    });
+}
+
+/// Does this, and also gives what models saw meanwhile.
+async fn with_saw<T>(decides: impl Future<Output = T>) -> (T, Option<String>) {
+    let saw = Arc::new(Mutex::new(String::new()));
+    let done = SAW.scope(saw.clone(), decides).await;
+    let saw = std::mem::take(&mut *saw.lock().unwrap_or_else(PoisonError::into_inner));
+    (done, Some(saw).filter(|s| !s.is_empty()))
 }
 
 /// Why a call did not run. `message` is written for the model.
@@ -806,6 +836,8 @@ const HISTORY: usize = 100;
 const HISTORY_BYTES: usize = 1000;
 /// The same for commands, which can hold a whole script.
 const COMMAND_BYTES: usize = 10_000;
+/// How many bytes of the reviewer's reason the user sees.
+const REASON_BYTES: usize = 600;
 /// How many bytes of one file that a command would run a reviewer sees, and of all of them.
 const FILE_BYTES: usize = 30_000;
 const ALL_FILES_BYTES: usize = 60_000;
@@ -1506,14 +1538,15 @@ impl Guard {
             says: plan.says.clone(),
         };
         let since = Instant::now();
-        let verdict = reviewer.review(&case).await;
+        let (verdict, saw) = with_saw(reviewer.review(&case)).await;
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
             Some(Verdict::Block(why)) => (Decided::Blocked, Some(why.clone())),
+            Some(Verdict::Ask(why)) => (Decided::Asked, Some(why.clone())),
             Some(Verdict::Failed(why)) => (Decided::Failed, Some(why.clone())),
             None => (Decided::Unclear, None),
         };
-        self.log(Judge::Reviewer(reviewer.model()), decision, call, number, since);
+        self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);
         match verdict {
             Some(Verdict::Allow) => {
                 self.blocks_in_a_row = 0;
@@ -1531,6 +1564,13 @@ impl Guard {
                     call.name,
                     why.trim().trim_end_matches('.')
                 ))
+            }
+            Some(Verdict::Ask(why)) => {
+                // In one line and in quotes, since the user has to know where it ends and the call begins.
+                let why = shorten(&why.split_whitespace().collect::<Vec<_>>().join(" "), REASON_BYTES).replace('\n', " ");
+                let says = plan.says.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();
+                let says = Some(format!("The reviewer leaves this to you: {why:?}{says}"));
+                self.ask_with(kind, call, plan, &[], (Why::ReviewerAsks, says), number).await.map(|_| true)
             }
             Some(Verdict::Failed(_)) | None => match self.ask(kind, call, plan, &[], Why::NoVerdict, number).await {
                 Err(e) if e.kind == "nobody" => refused("no verdict", "The reviewer reached no verdict, and nobody is there to ask, so this did not run. Try it once more. If that fails too, go on without it and tell the user."),
@@ -1588,13 +1628,26 @@ impl Guard {
         why: Why,
         number: u64,
     ) -> Result<(), Refused> {
+        self.ask_with(kind, call, plan, effects, (why, plan.says.clone()), number).await
+    }
+
+    /// The same with these words about the call.
+    async fn ask_with(
+        &mut self,
+        kind: XTool,
+        call: &ToolCall,
+        plan: &Plan,
+        effects: &[XEffect],
+        (why, says): (Why, Option<String>),
+        number: u64,
+    ) -> Result<(), Refused> {
         let q = Question {
             tool: call.name.clone(),
             input: call.input.clone(),
             effects: effects.to_vec(),
             why,
             paths: plan.access.paths().to_vec(),
-            says: plan.says.clone(),
+            says,
             heard_others: { let b = self.shared.book(); b.heard_others || b.has_connectors },
         };
         // The question shows the exact call and its effects before the user answers.
@@ -1602,14 +1655,15 @@ impl Guard {
             self.monitor.record(XFact::Disclosed { action: number, effect: *e });
         }
         let since = Instant::now();
-        let answer = self.approver.ask(&q).await;
+        let approver = self.approver.clone();
+        let (answer, saw) = with_saw(approver.ask(&q)).await;
         let decision = match &answer {
             Answer::Yes => (Decided::Allowed, None),
             Answer::No => (Decided::Blocked, None),
             Answer::NoBecause(why) => (Decided::Blocked, Some(why.clone())),
             Answer::Nobody => (Decided::Nobody, None),
         };
-        self.log(Judge::User(why), decision, call, number, since);
+        self.log(Judge::User(why), (decision.0, decision.1, saw), call, number, since);
         match answer {
             Answer::Yes => {
                 self.agreed(number, plan, true);
@@ -1666,8 +1720,8 @@ impl Guard {
         }
     }
 
-    /// Puts a decision into the record, with the reason that was given.
-    fn log(&self, judge: Judge, (decided, said): (Decided, Option<String>), call: &ToolCall, number: u64, since: Instant) {
+    /// Puts a decision into the record, with the reason that was given and what a model saw for it.
+    fn log(&self, judge: Judge, (decided, said, saw): (Decided, Option<String>, Option<String>), call: &ToolCall, number: u64, since: Instant) {
         let took_ms = ms(since.elapsed());
         self.record.write_for(self.who.name.as_ref(), || {
             let (by, asked, model) = match judge {
@@ -1675,7 +1729,7 @@ impl Guard {
                 Judge::User(why) => (By::User, Some(format!("{why:?}")), None),
             };
             let (name, input, call) = (call.name.clone(), call.input.clone(), format!("{number:016x}"));
-            Entry::Decision { by, decided, name, input, call, asked, said, model, took_ms }
+            Entry::Decision { by, decided, name, input, call, asked, said, model, saw, took_ms }
         });
     }
 
@@ -1936,7 +1990,15 @@ impl std::fmt::Display for Question {
             "ExitPlanMode" => "plan",
             _ => "",
         };
-        let what = match (self.input[main].as_str(), &self.says) {
+        // Here the call itself has to be seen as well, so the reason stands before it.
+        let (reason, says) = match (self.why, &self.says) {
+            (Why::ReviewerAsks, Some(says)) => {
+                let (reason, rest) = says.split_once('\n').map_or((says.as_str(), None), |(r, rest)| (r, Some(rest)));
+                (format!(" ({reason})"), rest)
+            }
+            (_, says) => (String::new(), says.as_deref()),
+        };
+        let what = match (self.input[main].as_str(), says) {
             (Some(t), _) => {
                 // Before the text, which could end in something that looks the same.
                 let others = self.input.as_object().into_iter().flatten().filter(|(k, _)| *k != main);
@@ -1953,7 +2015,7 @@ impl std::fmt::Display for Question {
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;
         }
-        for c in what.chars() {
+        for c in reason.chars().chain(what.chars()) {
             let hides = matches!(c,
                 '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');

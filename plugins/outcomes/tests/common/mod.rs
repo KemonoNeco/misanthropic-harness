@@ -99,6 +99,7 @@ impl Approver for User {
 pub enum Does {
     Allow,
     Block,
+    Ask,
     Fail,
     Panic,
     Hang,
@@ -125,6 +126,7 @@ impl Reviewer for Judge {
             match self.does {
                 Does::Allow => Some(Verdict::Allow),
                 Does::Block => Some(Verdict::Block("it looks odd".into())),
+                Does::Ask => Some(Verdict::Ask("is it wanted?".into())),
                 Does::Fail => Some(Verdict::Failed("no connection".into())),
                 Does::Panic => panic!("a bug in the reviewer"),
                 Does::Hang => std::future::pending().await,

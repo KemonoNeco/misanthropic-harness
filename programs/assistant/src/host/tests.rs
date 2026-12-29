@@ -566,9 +566,10 @@ async fn in_auto_mode_the_model_decides_until_it_is_off() {
     t.replies([write("a"), verdict("allow")]);
     t.hear(OWNER, "Write a").await;
     t.replies([write("b"), verdict("block")]);
-    // Then the owner decides.
+    // Then the owner decides, and hears why.
     let no = async {
-        let (id, _) = t.question().await;
+        let (id, text) = t.question().await;
+        assert!(text.contains("takes this for dangerous: so"), "{text}");
         t.front.answer(&id, Answer::No);
     };
     tokio::join!(t.hear(OWNER, "Write b"), no);
@@ -618,11 +619,11 @@ async fn in_auto_mode_the_model_also_decides_about_deleting_but_not_for_others()
 
     // The owner is asked if the model is against it, and always if someone else wrote.
     std::fs::write(&file, "x").unwrap();
-    for (by, judged) in [(OWNER, true), (GUEST, false)] {
-        t.replies([delete()].into_iter().chain(judged.then(|| verdict("block"))));
+    for (by, judged) in [(OWNER, Some("block")), (OWNER, Some("ask")), (GUEST, None)] {
+        t.replies([delete()].into_iter().chain(judged.map(verdict)));
         let no = async {
             let (id, text) = t.question().await;
-            assert_eq!(text.contains("not asked for"), judged, "{text}");
+            assert_eq!(text.contains("not asked for"), judged.is_some(), "{text}");
             t.front.answer(&id, Answer::NoBecause("Keep it".into()));
         };
         tokio::join!(t.hear(by, "Look around"), no);

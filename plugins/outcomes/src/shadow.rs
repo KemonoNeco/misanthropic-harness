@@ -65,6 +65,7 @@ fn opinion(v: Option<guard::Verdict>) -> Opinion {
     match v {
         Some(guard::Verdict::Allow) => Opinion::Allow,
         Some(guard::Verdict::Block(why)) => Opinion::Block(why),
+        Some(guard::Verdict::Ask(why)) => Opinion::Ask(why),
         Some(guard::Verdict::Failed(why)) => Opinion::Failed(why),
         None => Opinion::Unclear,
     }
