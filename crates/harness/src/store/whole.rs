@@ -177,6 +177,11 @@ impl Store {
         self.db().look(|t| read(t, id)).map_err(failed)?.ok_or_else(|| super::missing(id))
     }
 
+    /// Whether anyone began to take over an old store of this name ([`Store::room_for`]).
+    pub fn has_room_for(&self, name: &str) -> io::Result<bool> {
+        Ok(self.kept_for_all()?.get(ROOMS).is_some_and(|all| all.contains_key(name)))
+    }
+
     /// Which numbers the events of the old store of this name get here, from the numbers that those of each session have there and the
     /// `highest`. It is noted, so that all of its sessions get theirs by the same rule, also if taking them over breaks off. If nobody
     /// else has numbers here yet, they stay as they are. New events get higher ones from now on.
