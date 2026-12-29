@@ -508,7 +508,7 @@ mod tests {
             self.home.settings().unwrap().own.options
         }
         fn now(&self) -> Now {
-            let program = Program { build: "1".into(), options: vec![vec!["a".into(), "also-a".into()], vec!["b".into()]] };
+            let program = Program { build: "1".into(), options: vec![vec!["a".into(), "also-a".into()], vec!["b".into()]], ..Program::default() };
             self.home.now(&self.home.settings().unwrap(), &program).unwrap()
         }
     }

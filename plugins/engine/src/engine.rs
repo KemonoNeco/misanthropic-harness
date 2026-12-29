@@ -5,7 +5,7 @@ use crate::computer::Computer;
 use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
 use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries};
-use crate::servers::{need_mb, Aim, Answers, Facts, Options, Server};
+use crate::servers::{need_mb, Aim, Answers, Facts, Options, Program, Server};
 use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -103,7 +103,8 @@ impl Bench {
         // Reading a large file takes a while.
         let hashes = tokio::task::spawn_blocking(move || Ok::<_, String>((home::program(&own.program)?, Home::new(folder).model(&weights)?)));
         let (program, model) = hashes.await.map_err(|e| e.to_string())??;
-        let set = self.facts.program.set(self.server.context(), options).and_then(|(_, v)| v.parse().ok()).filter(|n| *n > 0);
+        let of = |p: &Program| p.set(self.server.context(), options).map(|(_, v)| v).or_else(|| p.in_file(self.server.context())?.1).and_then(|v| v.parse().ok());
+        let set = of(&self.facts.program).filter(|n| *n > 0);
         Ok(Identity {
             server: self.server.name().into(),
             build: self.facts.program.build.clone(),

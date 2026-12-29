@@ -342,7 +342,7 @@ fn the_needed_memory_is_the_model_its_conversations_and_the_work() {
     let server = servers::named("llama.cpp").unwrap();
     let mb = 1_048_576;
     let names = [vec!["c", "ctx-size"], vec!["ctk", "cache-type-k"], vec!["ctv", "cache-type-v"]];
-    let program = Program { build: "1".into(), options: names.map(|n| n.into_iter().map(String::from).collect()).to_vec() };
+    let program = Program { build: "1".into(), options: names.map(|n| n.into_iter().map(String::from).collect()).to_vec(), ..Program::default() };
     let facts = Facts { computer: Computer::default(), model: Model { bytes: 4000 * mb, token_bytes: Some(65_536), ..Model::default() }, program };
     let need = |facts: &Facts, all: &[(&str, &str)]| {
         let all: Options = all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
