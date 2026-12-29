@@ -22,6 +22,8 @@ pub enum Api {
 
 pub struct Http {
     service: Service,
+    /// How long a reply that has begun may go on without a new part of it.
+    stall: Duration,
     api: Api,
     /// Where the service lists its models.
     list: String,
@@ -42,10 +44,17 @@ pub(super) struct Service {
     /// The password in the address, in the forms a service could repeat it.
     password: Vec<String>,
     pub key: Option<String>,
-    /// How long a reply that has begun may go on without a new part of it.
-    pub stall: Duration,
     /// The header that tells the service which requests belong together, and what it says outside of a session.
     session: Option<(HeaderName, String)>,
+}
+
+/// How long a service may send nothing.
+#[derive(Clone, Copy)]
+pub(super) struct Silence {
+    /// Before the first part of the reply, while it loads the model and reads the conversation.
+    pub before: Duration,
+    /// Between two parts.
+    pub between: Duration,
 }
 
 /// What puts a reply together from the events of a stream.
@@ -69,7 +78,9 @@ pub(super) trait Parts: Send {
 const OPENCODE: (&str, HeaderName) = ("opencode.ai", HeaderName::from_static("x-opencode-session"));
 
 /// How long a reply may pause, unless the program says otherwise.
-pub(super) const STALL: Duration = Duration::from_secs(120);
+const STALL: Duration = Duration::from_secs(120);
+/// How long until it begins. A local model may read a long prompt for minutes before its first word.
+pub(super) const START: Duration = Duration::from_secs(600);
 /// How long a service gets to list its models.
 pub(super) const LISTS: Duration = Duration::from_secs(20);
 /// The same when only the size of a model is wanted, for which the user waits at the start.
@@ -145,7 +156,7 @@ impl Http {
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
         let service = Service::new(url);
-        Http { service, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
+        Http { service, stall: STALL, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -168,9 +179,9 @@ impl Http {
 
     /// How long a reply that has begun may go on without a new part of it: text, reasoning or a piece of a call. After
     /// that it counts as broken off, also if the service still sends signs of life, unless it said that the model reasons
-    /// out of sight. Default: 2 minutes.
+    /// out of sight. Default: 2 minutes. Before the first part, a service gets 10 minutes, or this long if it is more.
     pub fn stall(mut self, most: Duration) -> Http {
-        self.service.stall = most;
+        self.stall = most;
         self
     }
 
@@ -263,18 +274,16 @@ impl Service {
     pub fn new(url: String) -> Service {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            // A local model may read a long prompt for minutes before its first word.
-            .read_timeout(Duration::from_secs(600))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("the HTTP client has fixed settings");
         let (address, password) = without_password(&url);
         let (host, header) = OPENCODE;
         let is_it = Url::parse(&url).is_ok_and(|u| u.host_str() == Some(host));
-        Service { client, url, address, password, key: None, stall: STALL, session: is_it.then(|| (header, outside())) }
+        Service { client, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
     }
 
-    /// A short answer in JSON. `what` names it for an error.
+    /// A short answer in JSON. `what` names it for an error. Whoever asks says how long it may take, since nothing here ends it.
     pub async fn json(&self, q: reqwest::RequestBuilder, what: &str) -> Result<Value, ModelError> {
         let r = self.checked(q).await?;
         let body = self.whole(r).await?;
@@ -336,14 +345,18 @@ impl Service {
         Err(ModelError::new(kind, self.hide_key(message.into())))
     }
 
-    fn stalled<T>(&self) -> Result<T, ModelError> {
-        let most = self.stall.as_secs_f32();
-        self.fail(ErrorKind::Connection, format!("The reply stopped coming for {most} seconds."))
+    fn stalled<T>(&self, most: Duration) -> Result<T, ModelError> {
+        self.fail(ErrorKind::Connection, format!("The reply stopped coming for {} seconds.", most.as_secs_f32()))
+    }
+
+    fn never_began<T>(&self, most: Duration) -> Result<T, ModelError> {
+        self.fail(ErrorKind::Connection, format!("The service sent nothing for {} seconds.", most.as_secs_f32()))
     }
 
     /// Sends the request once.
-    async fn send(&self, body: &Value) -> Result<reqwest::Response, ModelError> {
-        self.checked(self.client.post(&self.url).json(body)).await
+    async fn send(&self, body: &Value, most: Duration) -> Result<reqwest::Response, ModelError> {
+        let send = self.checked(self.client.post(&self.url).json(body));
+        tokio::time::timeout(most, send).await.unwrap_or_else(|_| self.never_began(most))
     }
 
     fn with_headers(&self, mut q: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -376,10 +389,10 @@ impl Service {
     /// Sends the request once, and gives the events of the answer to `parts`. Returns how long the first part took, and how fast
     /// the server says that it was.
     pub async fn stream(
-        &self, body: &Value, parts: &mut dyn Parts, heard: &mut Heard<'_>,
+        &self, body: &Value, silence: Silence, parts: &mut dyn Parts, heard: &mut Heard<'_>,
     ) -> Result<(Option<Duration>, Option<Speed>), ModelError> {
         let start = Instant::now();
-        let mut response = self.send(body).await?;
+        let mut response = self.send(body, silence.before).await?;
         let mut events = Events { in_lines: parts.in_lines(), ..Events::default() };
         let mut first = None;
         let mut speed = None;
@@ -389,13 +402,14 @@ impl Service {
         let mut thinks = false;
         // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
         'reply: loop {
-            // Before its first word, a model may read for long. The client's own limit holds then.
-            let limit = if first.is_some() { self.stall.saturating_sub(last_part.elapsed()) } else { Duration::MAX };
+            // Before its first word, a model may read for long. Then any sign of life counts.
+            let limit = if first.is_some() { silence.between.saturating_sub(last_part.elapsed()) } else { silence.before };
             let chunk = match tokio::time::timeout(limit, response.chunk()).await {
                 Ok(chunk) => chunk,
                 // Only the end of the connection was missing.
                 Err(_) if parts.ended() => break,
-                Err(_) => return self.stalled(),
+                Err(_) if first.is_none() => return self.never_began(silence.before),
+                Err(_) => return self.stalled(silence.between),
             };
             let bytes = match chunk {
                 Ok(Some(b)) => b,
@@ -441,11 +455,11 @@ impl Service {
                 last_part = tokio::time::Instant::now();
             }
             // Keep-alive lines and empty events can come without a break, so that the wait above never ends.
-            if first.is_some() && last_part.elapsed() >= self.stall {
+            if first.is_some() && last_part.elapsed() >= silence.between {
                 if parts.ended() {
                     break;
                 }
-                return self.stalled();
+                return self.stalled(silence.between);
             }
         }
         Ok((first, speed))
@@ -505,15 +519,15 @@ impl Model for Http {
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            let body = self.body(&r);
+            let (body, silence) = (self.body(&r), Silence { before: START.max(self.stall), between: self.stall });
             let ((first, speed), reply) = match self.api {
                 Api::Responses => {
                     let mut parts = responses::State::default();
-                    (self.service.stream(&body, &mut parts, heard).await?, parts.finish(&self.model))
+                    (self.service.stream(&body, silence, &mut parts, heard).await?, parts.finish(&self.model))
                 }
                 Api::ChatCompletions => {
                     let mut parts = chat::State::default();
-                    (self.service.stream(&body, &mut parts, heard).await?, parts.finish(&self.model))
+                    (self.service.stream(&body, silence, &mut parts, heard).await?, parts.finish(&self.model))
                 }
             };
             match reply {

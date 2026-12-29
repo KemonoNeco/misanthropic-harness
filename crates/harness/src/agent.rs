@@ -3,7 +3,7 @@
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
-use crate::model::{says_no_pictures, stopped, Asker, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
+use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 use crate::record::{self, ms, Entry, Recorder};
 use crate::origin::LETTER;
@@ -315,6 +315,8 @@ pub struct Agent {
     messages: Vec<Message>,
     /// Each message that the user sent, as it was. After summing up, they are taken from here.
     words: Vec<String>,
+    /// The user waits for this turn, or for the one that broke off and may go on.
+    awaited: bool,
     /// The calls of the last reply, until the model gets their results.
     open: Vec<Open>,
     /// Calls that ended while the guard decided about another one. They stay here if the turn is dropped then.
@@ -428,6 +430,7 @@ impl Agent {
             name: None,
             messages: vec![],
             words: vec![],
+            awaited: false,
             open: vec![],
             ended: vec![],
             replies: 0,
@@ -810,7 +813,8 @@ impl Agent {
             let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
             let told = Told { agent: &who, project: &project, text };
             for (plugin, hook) in &plugins.hooks {
-                match hooks::run(hook.as_ref(), async { hook.user_message(&told).await }).await {
+                let work = hooks::run(hook.as_ref(), async { hook.user_message(&told).await });
+                match self.guard.shared().asker(true).asks(work).await {
                     Ok(Then::GoOn) => {}
                     Ok(Then::Note(text)) => self.guard.remark(plugin, MESSAGE, &text),
                     Ok(Then::EndTurn(why)) => {
@@ -824,6 +828,7 @@ impl Agent {
             }
             self.unheard = None;
             self.guard.new_turn(text);
+            self.awaited = true;
         }
         self.tell_halt();
         self.log(|| Entry::Prompt { text: text.into() });
@@ -875,6 +880,7 @@ impl Agent {
         let text = self.words.pop()?;
         if self.name.is_none() {
             self.guard.take_back(&text);
+            self.awaited = false;
         }
         // A notice before the message is about an earlier one.
         self.untell(last, |_| true);
@@ -963,7 +969,8 @@ impl Agent {
             let stopped = self.steer.clone();
             let step = async {
                 self.wait_for_store().await?;
-                self.step(heard).await
+                // Also for the reviewer, the helpers and the sub-agents that it waits for.
+                self.guard.shared().asker(self.awaited).asks(self.step(heard)).await
             };
             let mut done = stopped.unless_stopped(step).await;
             // A stop that came with the last answer in the step, which had to be heard first.
@@ -991,6 +998,8 @@ impl Agent {
                 }
             }
         };
+        // Else it is over, and the next one is the user's only if they say something.
+        self.awaited &= matches!(end, Err(_) | Ok(Ended::StepLimit | Ended::CutOff));
         self.save();
         if !matches!(end, Ok(Ended::Stopped)) {
             self.settle_unless_stopped().await;
@@ -1214,7 +1223,8 @@ impl Agent {
         let steer = self.steer.clone();
         let shorter = async {
             self.wait_for_store().await.ok()?;
-            self.summed_up(None, keep).await
+            // The user asked for it.
+            self.guard.shared().asker(true).asks(self.summed_up(None, keep)).await
         };
         let shorter = steer.unless_stopped(shorter).await;
         if let Some(Some(shorter)) = shorter {
@@ -1363,9 +1373,7 @@ impl Agent {
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
             let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
-            let mut heard = |_: &str| {};
-            let ask = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut heard, &mut each);
-            let reply = self.asker().asks(ask).await;
+            let reply = retry::ask(saver, by.model.as_ref(), request, &plan, &mut tries, &mut |_: &str| {}, &mut each).await;
             let summary = reply.ok().and_then(useful);
             if summary.is_some() || !by.fall_back {
                 return summary;
@@ -1385,11 +1393,6 @@ impl Agent {
         let mut talk = self.lighter(old, rejected, cuts);
         talk.push(Message::User(with_wish(compact::SUM_UP)));
         self.ask(About::Summary(&talk), &mut |_| {}).await.ok().and_then(useful)
-    }
-
-    /// Someone waits for the main agent once the user said something. Work that nobody sees has only what the program gave it.
-    fn asker(&self) -> Asker {
-        self.guard.shared().asker(self.name.is_none() && !self.words.is_empty())
     }
 
     /// A summary is not worth a long wait, since there is another way to go on.
@@ -1455,9 +1458,7 @@ impl Agent {
         let since = Instant::now();
         let mut tries = std::mem::take(&mut self.tries);
         let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
-        let mut heard = |t: &str| heard(t);
-        let ask = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut heard, &mut each);
-        let result = self.asker().asks(ask).await;
+        let result = retry::ask(saver, model.as_ref(), request, &plan, &mut tries, &mut |t: &str| heard(t), &mut each).await;
         self.tries = tries;
         self.replies += 1;
         if let (About::Talk, Ok(r)) = (about, &result) {

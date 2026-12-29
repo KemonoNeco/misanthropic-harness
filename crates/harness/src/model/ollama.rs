@@ -5,7 +5,7 @@
 //!
 //! What it takes and sends is described in `docs/api.md` and `api/types.go` of <https://github.com/ollama/ollama>.
 
-use super::http::{on_this_computer, push_user, stop_for, Parts, Service, Sizes, LISTS, SIZE};
+use super::http::{on_this_computer, push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
 use reqwest::Url;
 use serde_json::{json, Map};
@@ -21,8 +21,10 @@ const CONTEXT: u64 = 32_768;
 const LONGEST: u32 = 16_384;
 /// How long the model stays loaded. Loading it and reading the conversation again takes longer than most breaks are worth.
 const KEEP: Duration = Duration::from_secs(30 * 60);
-/// While a model writes a call, Ollama sends nothing until it is whole. For a long file that can take minutes.
-const STALL: Duration = Duration::from_secs(600);
+/// What a slow computer without a graphics card reads and writes in a second, in tokens. Ollama sends nothing while it loads the
+/// model and reads, and nothing while the model writes a call. So nobody can tell a slow one from one that hangs.
+const READS: u64 = 20;
+const WRITES: u64 = 2;
 const FORMAT: &str = "ollama";
 
 pub struct Ollama {
@@ -39,6 +41,7 @@ pub struct Ollama {
     /// How much the models can hold at most, as far as it is known.
     sizes: Sizes,
     parallel: usize,
+    stall: Option<Duration>,
     line: Arc<Line>,
 }
 
@@ -47,10 +50,8 @@ impl Ollama {
     pub fn new(base: &str, model: &str) -> Ollama {
         let base = base.trim_end_matches('/');
         let base = ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/');
-        let mut service = Service::new(format!("{base}/api/chat"));
-        service.stall = STALL;
         Ollama {
-            service,
+            service: Service::new(format!("{base}/api/chat")),
             line: Line::to(base),
             base: base.into(),
             model: model.into(),
@@ -61,6 +62,7 @@ impl Ollama {
             think: None,
             sizes: Sizes::default(),
             parallel: 1,
+            stall: None,
         }
     }
 
@@ -103,11 +105,20 @@ impl Ollama {
         self
     }
 
-    /// How long a reply that has begun may go on without a new part of it. Default: 10 minutes, since Ollama is silent while the
-    /// model writes a call.
+    /// How long a reply that has begun may go on without a new part of it. Ollama is silent while the model writes a call, so by
+    /// default this is long enough for a slow computer: 10 minutes, and what it takes to read a full context at 20 tokens a second
+    /// and to write the longest reply at 2. Before the first part, it is never less than that.
     pub fn stall(mut self, most: Duration) -> Ollama {
-        self.service.stall = most;
+        self.stall = Some(most);
         self
+    }
+
+    /// For a reply of at most this many tokens.
+    fn silence(&self, most: u64) -> Silence {
+        let usual = START + Duration::from_secs(self.size() / READS + most / WRITES);
+        let between = self.stall.unwrap_or(usual);
+        // The first part can be a call.
+        Silence { before: usual.max(between), between }
     }
 
     /// Adds one of Ollama's options to every request, such as `temperature`. The size of the context and the longest reply have
@@ -147,9 +158,16 @@ impl Ollama {
     async fn most(&self, wait: Duration) -> Result<Option<u64>, ModelError> {
         let q = self.service.client.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
         let about = self.in_time(self.service.json(q, "a description of the model"), wait).await?;
-        // Its name begins with the kind of model.
-        let find = |(name, n): (&String, &Value)| name.ends_with(".context_length").then(|| n.as_u64())?.filter(|n| *n > 0);
-        let most = about["model_info"].as_object().and_then(|all| all.iter().find_map(find));
+        let info = &about["model_info"];
+        let most = match info["general.architecture"].as_str() {
+            Some(kind) => info[format!("{kind}.context_length")].as_u64(),
+            // The parts for sound or pictures have longer names.
+            None => info.as_object().and_then(|all| {
+                let sizes = all.iter().filter(|(name, _)| name.ends_with(".context_length"));
+                sizes.min_by_key(|(name, _)| name.matches('.').count())?.1.as_u64()
+            }),
+        };
+        let most = most.filter(|n| *n > 0);
         if let Some(most) = most {
             self.sizes.all().insert(self.model.clone(), most);
         }
@@ -350,7 +368,7 @@ impl Model for Ollama {
             let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
             // Only now, since the size may have been found meanwhile.
             let (body, most, mut parts) = (self.body(&r), self.most_of(&r), State::default());
-            let (first, _) = self.service.stream(&body, &mut parts, heard).await?;
+            let (first, _) = self.service.stream(&body, self.silence(most), &mut parts, heard).await?;
             match parts.finish(&self.model, most) {
                 Some(reply) => Ok(Reply { first, ..reply }),
                 None => self.service.fail(ErrorKind::Connection, "The reply ended before it was complete."),

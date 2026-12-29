@@ -256,6 +256,215 @@ async fn the_users_own_turn_goes_before_work_that_nobody_waits_for() {
     assert_eq!(places, [0, 1, 2], "{asked:?}");
 }
 
+/// A busy Ollama that answers one chat after the other, each only once the next requests had time to come.
+struct Busy {
+    s: Server,
+    may: Arc<Semaphore>,
+    folder: tempfile::TempDir,
+}
+
+type Turn = tokio::task::JoinHandle<Agent>;
+
+impl Busy {
+    async fn new(says: impl Fn(&Got) -> (u16, String) + Send + Sync + 'static) -> Busy {
+        let may = Arc::new(Semaphore::new(0));
+        Busy { s: Server::new(Some(may.clone()), says).await, may, folder: tempfile::tempdir().unwrap() }
+    }
+
+    async fn session(&self) -> Agent {
+        session(Arc::new(Ollama::new(&self.s.url, "m")), self.folder.path(), |c| {
+            c.layered = false;
+            c.settings = Settings::new(self.folder.path()).unwrap().allow("WebFetch").unwrap();
+            c.options.retries = misan_harness::retry::Retries::none();
+        }).await
+    }
+
+    /// Sessions that nobody waits for, the first of which is being served.
+    async fn nights(&self, n: usize) -> Vec<Turn> {
+        let mut all = vec![];
+        for n in 0..n {
+            all.push(self.goes_on(self.session().await.hears_first(format!("night {n}"))).await);
+            self.s.has(1).await;
+        }
+        all
+    }
+
+    async fn goes_on(&self, mut agent: Agent) -> Turn {
+        let turn = tokio::spawn(async move {
+            let _ = agent.go_on(&mut |_| {}).await;
+            agent
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        turn
+    }
+
+    async fn says(&self, mut agent: Agent, text: &'static str) -> Turn {
+        let turn = tokio::spawn(async move {
+            let _ = agent.say(text, &mut |_| {}).await;
+            agent
+        });
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        turn
+    }
+
+    /// Lets this many more through, and says which came to the server in all.
+    async fn serves(&self, n: usize) -> Vec<String> {
+        for _ in 0..n {
+            let before = self.s.asked().len();
+            self.may.add_permits(1);
+            // The last one is followed by none.
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if self.s.asked().len() > before {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        self.s.asked()
+    }
+}
+
+/// Where the first request stands that asked something with these words.
+fn place(asked: &[String], words: &str) -> usize {
+    asked.iter().position(|a| a.contains(words)).unwrap_or_else(|| panic!("{words} is missing: {asked:?}"))
+}
+
+fn calls(name: &str, input: Value) -> String {
+    lines(&[part(json!({"content": "", "tool_calls": [{"function": {"name": name, "arguments": input}}]})), end("stop", 25)])
+}
+
+/// The user waits for them as for the turn itself. Between two requests of a turn, the server takes one that waits.
+#[tokio::test]
+async fn what_a_turn_waits_for_is_as_urgent_as_the_turn() {
+    let page = Server::new(None, |_| (200, "words of the page".into())).await;
+    let url = page.url.clone();
+    let b = Busy::new(move |g| {
+        let asked = g.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        let has = |w: &str| asked.contains(w);
+        (200, if has("start one") {
+            calls("Agent", json!({"description": "a part", "prompt": "sub work"}))
+        } else if has("start hidden") {
+            calls("Agent", json!({"description": "a part", "prompt": "hidden work", "run_in_background": true}))
+        } else if has("read it") {
+            calls("WebFetch", json!({"url": url, "prompt": "What is it?"}))
+        } else {
+            text("ok")
+        })
+    }).await;
+    // One that it waits for, and a page.
+    for (task, own) in [("start one", "sub work"), ("read it", "What is it?")] {
+        let before = b.s.asked().len();
+        let nights = b.nights(4).await;
+        let turn = b.says(b.session().await, task).await;
+        let asked = b.serves(7).await.split_off(before);
+        assert!(place(&asked, task) == 1 && place(&asked, own) < place(&asked, "night 2"), "{asked:?}");
+        for one in nights.into_iter().chain([turn]) {
+            one.await.unwrap();
+        }
+    }
+    // One in the background is nobody's hurry, though the user's turn started it.
+    let before = b.s.asked().len();
+    let nights = b.nights(5).await;
+    let turn = b.says(b.session().await, "start hidden").await;
+    let asked = b.serves(8).await.split_off(before);
+    assert!(place(&asked, "works in the background") < place(&asked, "night 2"), "{asked:?}");
+    assert!(place(&asked, "hidden work") > place(&asked, "night 4"), "{asked:?}");
+    for one in nights.into_iter().chain([turn]) {
+        one.await.unwrap();
+    }
+    // A sub-agent of a turn that nobody waits for is in no hurry either.
+    let before = b.s.asked().len();
+    let nights = b.nights(4).await;
+    let alone = b.goes_on(b.session().await.hears_first("start one".into())).await;
+    let asked = b.serves(5).await.split_off(before);
+    let user = b.says(b.session().await, "the user waits").await;
+    let all = b.serves(3).await.split_off(before);
+    assert!(place(&asked, "sub work") > place(&asked, "night 3"), "{asked:?}");
+    assert!(place(&all, "the user waits") < place(&all, "Report of agent"), "{all:?}");
+    for one in nights.into_iter().chain([alone, user]) {
+        one.await.unwrap();
+    }
+}
+
+/// What the user said in earlier turns makes no later one urgent.
+#[tokio::test]
+async fn only_a_turn_of_the_user_is_urgent_and_not_all_that_come_after_one() {
+    let b = Busy::new(|g| {
+        let asked = g.body["messages"].as_array().unwrap().last().unwrap()["content"].as_str().unwrap().to_string();
+        if asked.contains("fails") { (400, "{\"error\":\"no\"}".into()) } else { (200, text("ok")) }
+    }).await;
+    let turn = b.says(b.session().await, "hi").await;
+    b.serves(1).await;
+    let spoken = turn.await.unwrap();
+
+    let before = b.s.asked().len();
+    let nights = b.nights(2).await;
+    let task = b.goes_on(spoken.hears_first("scheduled work".into())).await;
+    let user = b.says(b.session().await, "the user waits").await;
+    let asked = b.serves(4).await.split_off(before);
+    let order = ["night 0", "the user waits", "night 1", "scheduled work"];
+    assert_eq!(order.map(|w| place(&asked, w)), [0, 1, 2, 3], "{asked:?}");
+    for one in nights.into_iter().chain([user]) {
+        one.await.unwrap();
+    }
+
+    // A message that comes while such a turn runs makes it the user's.
+    let before = b.s.asked().len();
+    let agent = task.await.unwrap();
+    let steer = agent.steer();
+    let task = b.goes_on(agent.hears_first("more work".into())).await;
+    let nights = {
+        let mut all = vec![];
+        for n in 0..3 {
+            all.push(b.goes_on(b.session().await.hears_first(format!("night {n}"))).await);
+        }
+        all
+    };
+    steer.say(misan_harness::steer::When::Now, "do this too");
+    let asked = b.serves(5).await.split_off(before);
+    assert!(place(&asked, "do this too") <= 2, "{asked:?}");
+    for one in nights {
+        one.await.unwrap();
+    }
+
+    // The user's turn that broke off is still theirs when it goes on, and the summary that they ask for too.
+    let before = b.s.asked().len();
+    let turn = b.says(task.await.unwrap(), "it fails").await;
+    b.serves(1).await;
+    let broken = turn.await.unwrap();
+    let nights = b.nights(3).await;
+    let again = b.goes_on(broken).await;
+    let asked = b.serves(4).await.split_off(before + 1);
+    assert_eq!(place(&asked, "it fails"), 1, "{asked:?}");
+    for one in nights {
+        one.await.unwrap();
+    }
+    let mut agent = again.await.unwrap();
+    agent.take_back();
+    // With the message gone, nobody waits any more.
+    let before = b.s.asked().len();
+    let nights = b.nights(2).await;
+    let task = b.goes_on(agent.hears_first("later work".into())).await;
+    let user = b.says(b.session().await, "the user waits").await;
+    let asked = b.serves(4).await.split_off(before);
+    assert!(place(&asked, "the user waits") == 1 && place(&asked, "later work") == 3, "{asked:?}");
+    for one in nights.into_iter().chain([user]) {
+        one.await.unwrap();
+    }
+    let mut agent = task.await.unwrap();
+    let before = b.s.asked().len();
+    let nights = b.nights(3).await;
+    let short = tokio::spawn(async move { agent.compact("").await });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let asked = b.serves(4).await.split_off(before);
+    assert_eq!(short.await.unwrap(), Compacting::Done);
+    assert!(!asked[1].contains("night"), "{asked:?}");
+    for one in nights {
+        one.await.unwrap();
+    }
+}
+
 /// A turn that is stopped while it waits or while it is served must not hold up the others.
 #[tokio::test]
 async fn a_dropped_request_leaves_the_line() {
@@ -455,6 +664,77 @@ async fn a_long_reply_arrives_whole_and_a_silent_one_ends() {
     }
 }
 
+/// A server that waits this long before each of these texts. The time is made up, see `start_paused`.
+async fn slow(parts: Vec<(Duration, String)>) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = l.accept().await {
+            let parts = parts.clone();
+            tokio::spawn(async move {
+                let _ = s.read(&mut [0; 65_536]).await;
+                for (i, (wait, text)) in parts.into_iter().enumerate() {
+                    tokio::time::sleep(wait).await;
+                    // As with Ollama, the head only comes with the first part.
+                    let head = if i == 0 { "HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" } else { "" };
+                    let _ = s.write_all(format!("{head}{text}").as_bytes()).await;
+                }
+            });
+        }
+    });
+    url
+}
+
+fn minutes(n: u64) -> Duration {
+    Duration::from_secs(n * 60)
+}
+
+/// Ollama is silent while the model writes a call, however long that takes.
+#[tokio::test(start_paused = true)]
+async fn a_long_silence_is_borne_as_long_as_it_was_asked_for() {
+    let begun = || lines(&[part(json!({"content": "half"}))]);
+    let whole = || calls("Read", json!({"file_path": "a"}));
+    let hi = user("a");
+    let url = slow(vec![(minutes(1), begun()), (minutes(29), whole())]).await;
+    let r = ask(&Ollama::new(&url, "m").stall(minutes(30)), &hi, None).await.0.unwrap();
+    assert_eq!((r.calls.len(), r.text.as_str()), (1, "half"));
+    let e = ask(&Ollama::new(&url, "m").stall(minutes(20)), &hi, None).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Connection && e.message.contains("stopped coming for 1200 seconds"), "{e}");
+
+    // By itself it bears the longest reply at 3 tokens a second, also if nothing comes before the call.
+    let long = Duration::from_secs(16_384 / 3);
+    for parts in [vec![(long, whole())], vec![(minutes(1), begun()), (long, whole())]] {
+        let r = ask(&Ollama::new(&slow(parts).await, "m"), &hi, None).await.0.unwrap();
+        assert_eq!(r.calls.len(), 1);
+    }
+    // A short one is not worth that long, and a server that says nothing has an end too.
+    let since = tokio::time::Instant::now();
+    let e = ask(&Ollama::new(&slow(vec![(long * 9, whole())]).await, "m"), &hi, Some(100)).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Connection && since.elapsed() < long, "{e} {:?}", since.elapsed());
+    // The time before a reply is for loading and reading, so a short stall says nothing about it.
+    let url = slow(vec![(minutes(9), text("ok"))]).await;
+    ask(&Ollama::new(&url, "m").stall(Duration::from_secs(5)), &hi, None).await.0.unwrap();
+}
+
+/// The other services: what they do by themselves stays, and a longer time that a program sets holds.
+#[tokio::test(start_paused = true)]
+async fn a_longer_stall_holds_for_other_services_too() {
+    let said = |v: Value| format!("data: {}\n\n", json!({"choices": [v]}));
+    let begun = said(json!({"delta": {"content": "half"}}));
+    let whole = said(json!({"delta": {"content": "ok"}, "finish_reason": "stop"})) + "data: [DONE]\n\n";
+    let hi = user("a");
+    let http = |url: &str| Http::new(Api::ChatCompletions, url, "m");
+    for parts in [vec![(minutes(1), begun.clone()), (minutes(11), whole.clone())], vec![(minutes(11), whole.clone())]] {
+        let url = slow(parts.clone()).await;
+        ask(&http(&url).stall(minutes(30)), &hi, None).await.0.unwrap();
+        // Two minutes once it has begun, and ten before.
+        let since = tokio::time::Instant::now();
+        let e = ask(&http(&url), &hi, None).await.0.unwrap_err();
+        let limit = if parts.len() == 2 { minutes(3) } else { minutes(10) };
+        assert_eq!((e.kind, since.elapsed().as_secs() / 5), (ErrorKind::Connection, limit.as_secs() / 5), "{e}");
+    }
+}
+
 #[tokio::test]
 async fn a_cut_reply_says_whether_the_window_was_full() {
     let s = Server::new(None, |g| (200, lines(&[part(json!({"content": "and"})), end("length", if g.body["options"]["num_predict"] == 100 { 100 } else { 40 })]))).await;
@@ -528,6 +808,21 @@ async fn the_connection_test_shows_what_ollama_really_does() {
     let c = Ollama::new(&s.url, "m").check().await.unwrap();
     assert_eq!((c.context, c.most, c.on_card, c.calls_tools), (None, None, None, false));
     assert!(c.to_string().contains("not known"), "{c}");
+}
+
+/// A model can have parts for sound or pictures, each with a size of its own.
+#[tokio::test]
+async fn the_size_is_that_of_the_part_that_writes() {
+    let own = json!({"general.architecture": "omni", "omni.audio.context_length": 1_500, "omni.context_length": 16_384, "a.context_length": 7});
+    let unnamed = json!({"omni.audio.context_length": 1_500, "omni.context_length": 16_384});
+    let lacks = json!({"general.architecture": "omni", "omni.audio.context_length": 1_500});
+    for (info, size) in [(own, 16_384), (unnamed, 16_384), (lacks, 32_768)] {
+        let about = json!({"model_info": info}).to_string();
+        let s = Server::new(None, move |_| (200, about.clone())).await;
+        let m = Ollama::new(&s.url, "m");
+        m.find_size().await;
+        assert_eq!(m.window(), Some(size));
+    }
 }
 
 /// Copies of the sizes share what one connection found, as with the other services.
