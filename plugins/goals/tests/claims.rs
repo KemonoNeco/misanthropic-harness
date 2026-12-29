@@ -48,7 +48,7 @@ fn all_at_once(place: &Place, items: usize, beside: impl Fn() + Sync) {
     let task = |_| open(place).task(run.task().id(), "worker").unwrap().unwrap();
     let workers: Vec<Worker> = (0..8).map(|n| task(n).worker(&format!("w{n}")).unwrap()).collect();
     let work = |worker: &Worker| {
-        while let Some(claim) = insist(|| worker.take(LASTING)) {
+        while let Some(claim) = insist(|| worker.take(LASTING, &[])) {
             insist(|| claim.end(Left::Done, ""));
             done.lock().unwrap().push(claim.item());
         }
@@ -111,7 +111,7 @@ fn the_item_of_a_worker_that_crashed_is_taken_over_once_and_what_it_recorded_is_
     let (run, items) = running(&goals, 1);
     let task = run.task();
     let first = task.worker("a").unwrap();
-    let claim = first.take(SHORT).unwrap().unwrap();
+    let claim = first.take(SHORT, &[]).unwrap().unwrap();
     assert_eq!(claim.session(), None);
     claim.begin("session-a").unwrap();
     let fact = NewNode { links: vec![(What::Supports, items[0])], ..node("f", Kind::Fact, "It is in a.rs") };
@@ -121,7 +121,7 @@ fn the_item_of_a_worker_that_crashed_is_taken_over_once_and_what_it_recorded_is_
     for _ in 0..4 {
         std::thread::sleep(SHORT / 2);
         assert!(claim.renew(SHORT).unwrap());
-        assert!(second.take(LONG).unwrap().is_none());
+        assert!(second.take(LONG, &[]).unwrap().is_none());
     }
     // It crashes: nothing is renewed or given back any more. Several want the item.
     std::thread::sleep(SHORT * 2);
@@ -129,7 +129,7 @@ fn the_item_of_a_worker_that_crashed_is_taken_over_once_and_what_it_recorded_is_
         let ask = |n| {
             let place = &place;
             let id = task.id();
-            s.spawn(move || open(place).task(id, "w").unwrap().unwrap().worker(&format!("w{n}")).unwrap().take(LONG).unwrap())
+            s.spawn(move || open(place).task(id, "w").unwrap().unwrap().worker(&format!("w{n}")).unwrap().take(LONG, &[]).unwrap())
         };
         let all: Vec<_> = (0..8).map(ask).collect();
         all.into_iter().filter_map(|t| t.join().unwrap()).collect()
@@ -158,19 +158,19 @@ fn an_item_that_no_worker_ends_is_blocked_after_three_and_the_next_one_gets_its_
     let (run, items) = running(&goals, 2);
     let task = run.task();
     for n in 0..3 {
-        let claim = task.worker(&format!("w{n}")).unwrap().take(Duration::from_millis(1)).unwrap().unwrap();
+        let claim = task.worker(&format!("w{n}")).unwrap().take(Duration::from_millis(1), &[]).unwrap().unwrap();
         assert_eq!(claim.item(), items[0]);
         std::thread::sleep(Duration::from_millis(20));
     }
     let worker = task.worker("w3").unwrap();
-    let claim = worker.take(LONG).unwrap().unwrap();
+    let claim = worker.take(LONG, &[]).unwrap().unwrap();
     assert_eq!(claim.item(), items[1]);
     let blocked = task.view().node(items[0]).unwrap().unwrap();
     assert_eq!(blocked.state, State::Blocked);
     assert!(blocked.why.contains('3'), "{}", blocked.why);
     // Opened again on purpose, it has all its tries again.
     task.set(items[0], State::Open, "").unwrap();
-    let claim = task.worker("w4").unwrap().take(Duration::from_millis(1)).unwrap().unwrap();
+    let claim = task.worker("w4").unwrap().take(Duration::from_millis(1), &[]).unwrap().unwrap();
     assert_eq!(claim.item(), items[0]);
     std::thread::sleep(Duration::from_millis(20));
     task.free_run_out().unwrap();
@@ -184,11 +184,11 @@ fn a_worker_that_asks_again_gets_the_item_that_it_has() {
     let (run, items) = running(&goals, 3);
     let task = run.task();
     let worker = task.worker("w").unwrap();
-    let one = worker.take(LONG).unwrap().unwrap();
-    let again = worker.take(LONG).unwrap().unwrap();
+    let one = worker.take(LONG, &[]).unwrap().unwrap();
+    let again = worker.take(LONG, &[]).unwrap().unwrap();
     assert_eq!((one.item(), again.item()), (items[0], items[0]));
     // Two of the same name are two workers.
-    let other = task.worker("w").unwrap().take(LONG).unwrap().unwrap();
+    let other = task.worker("w").unwrap().take(LONG, &[]).unwrap().unwrap();
     assert_eq!(other.item(), items[1]);
     // Said twice, as after a line that broke, it is done once.
     one.end(Left::Done, "").unwrap();
@@ -209,15 +209,15 @@ fn each_way_to_leave_an_item_has_its_state() {
     let states = [State::Done, State::Reported, State::Blocked, State::OutOfSteps, State::Stopped];
     let worker = task.worker("w").unwrap();
     for ((item, way), state) in items.iter().zip(ways).zip(states) {
-        worker.take(LONG).unwrap().unwrap().end(way, "why").unwrap();
+        worker.take(LONG, &[]).unwrap().unwrap().end(way, "why").unwrap();
         let now = task.view().node(*item).unwrap().unwrap();
         assert_eq!((now.state, now.why.as_str()), (state, "why"));
     }
-    assert!(worker.take(LONG).unwrap().is_none());
+    assert!(worker.take(LONG, &[]).unwrap().is_none());
     // Given back, it is free for the next at once, and that is no failed try.
     let extra = task.add(&node("x", Kind::Item, "x")).unwrap();
     for _ in 0..5 {
-        let claim = worker.take(LONG).unwrap().unwrap();
+        let claim = worker.take(LONG, &[]).unwrap().unwrap();
         assert_eq!(claim.item(), extra);
         claim.end(Left::Open, "The service is away").unwrap();
     }
@@ -231,23 +231,23 @@ fn whoever_loses_the_item_or_the_task_is_told() {
     let (run, items) = running(&goals, 2);
     let task = run.task();
     let (one, two) = (task.worker("a").unwrap(), task.worker("b").unwrap());
-    let claim = one.take(LONG).unwrap().unwrap();
+    let claim = one.take(LONG, &[]).unwrap().unwrap();
     // The planner drops the item in the meantime.
     task.set(claim.item(), State::Dropped, "not needed").unwrap();
     assert!(!claim.renew(LONG).unwrap());
     assert!(matches!(claim.end(Left::Done, ""), Err(Error::Taken(_))));
     assert_eq!(state(task, items[0]), State::Dropped);
     // The user pauses: what is at work may end, and nothing new begins.
-    let claim = two.take(LONG).unwrap().unwrap();
+    let claim = two.take(LONG, &[]).unwrap().unwrap();
     task.pause("").unwrap();
-    assert!(one.take(LONG).unwrap().is_none());
+    assert!(one.take(LONG, &[]).unwrap().is_none());
     assert!(claim.renew(LONG).unwrap());
     // The user stops the task. The item is open for when it goes on.
     task.stop().unwrap();
     assert!(!claim.renew(LONG).unwrap());
     let why = claim.end(Left::Done, "").unwrap_err().to_string();
     assert!(why.contains("stopped"), "{why}");
-    assert!(one.take(LONG).unwrap().is_none());
+    assert!(one.take(LONG, &[]).unwrap().is_none());
     assert_eq!(state(task, items[1]), State::Open);
 }
 
@@ -256,7 +256,7 @@ fn a_claim_that_was_changed_beside_us_does_no_harm() {
     let (_dir, place) = place();
     let goals = open(&place);
     let (run, items) = running(&goals, 1);
-    let claim = run.task().worker("a").unwrap().take(LONG).unwrap().unwrap();
+    let claim = run.task().worker("a").unwrap().take(LONG, &[]).unwrap().unwrap();
     // Not even by SQL can an item have two claims.
     let sql = format!("INSERT INTO goal_claims(task, item, id) VALUES({}, {}, 'x')", run.task().id(), items[0]);
     assert!(try_sql(&place, &sql).is_err());
@@ -271,7 +271,7 @@ fn a_task_that_was_stopped_goes_on_in_the_saved_session_of_its_item() {
     let goals = open(&place);
     let (run, items) = running(&goals, 1);
     let id = run.task().id();
-    let claim = run.task().worker("a").unwrap().take(LONG).unwrap().unwrap();
+    let claim = run.task().worker("a").unwrap().take(LONG, &[]).unwrap().unwrap();
     claim.begin("session-a").unwrap();
     run.end(&End::Stopped).unwrap();
     drop(run);
@@ -280,13 +280,55 @@ fn a_task_that_was_stopped_goes_on_in_the_saved_session_of_its_item() {
     assert!(goals.start_next(1).unwrap().is_none());
     let task = goals.task(id, "user").unwrap().unwrap();
     let worker = task.worker("b").unwrap();
-    assert!(worker.take(LONG).unwrap().is_none());
+    assert!(worker.take(LONG, &[]).unwrap().is_none());
     task.go_on().unwrap();
-    assert!(worker.take(LONG).unwrap().is_none());
+    assert!(worker.take(LONG, &[]).unwrap().is_none());
     let _run = goals.start_next(1).unwrap().unwrap();
-    let next = worker.take(LONG).unwrap().unwrap();
+    let next = worker.take(LONG, &[]).unwrap().unwrap();
     assert_eq!((next.item(), next.session()), (items[0], Some("session-a")));
     // The old one is not in it any more.
     assert!(!claim.renew(LONG).unwrap());
     assert!(matches!(claim.end(Left::Done, ""), Err(Error::Taken(_))));
+}
+
+#[test]
+fn a_worker_passes_over_an_item_that_they_may_not_do() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 3);
+    let task = run.task();
+    let worker = task.worker("cloud").unwrap();
+    // Such as one from a folder that their service may not see.
+    let secret = worker.take(LONG, &[]).unwrap().unwrap();
+    secret.end(Left::Open, "not cleared").unwrap();
+    let mine = worker.take(LONG, &items[..1]).unwrap().unwrap();
+    assert_eq!(mine.item(), items[1]);
+    // One that they have is theirs, whatever they say now.
+    assert_eq!(worker.take(LONG, &items).unwrap().unwrap().item(), items[1]);
+    mine.end(Left::Done, "").unwrap();
+    assert_eq!(worker.take(LONG, &items[..1]).unwrap().unwrap().item(), items[2]);
+    assert!(task.worker("cloud 2").unwrap().take(LONG, &items[..1]).unwrap().is_none());
+    // Another one still gets it.
+    assert_eq!(task.worker("local").unwrap().take(LONG, &[]).unwrap().unwrap().item(), items[0]);
+}
+
+#[test]
+fn an_item_that_is_opened_on_purpose_has_all_its_tries_again_also_if_it_was_open() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (run, items) = running(&goals, 1);
+    let task = run.task();
+    let crash = || {
+        task.worker("w").unwrap().take(Duration::from_millis(1), &[]).unwrap().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        task.free_run_out().unwrap();
+    };
+    crash();
+    crash();
+    task.set(items[0], State::Open, "").unwrap();
+    crash();
+    crash();
+    assert_eq!(state(task, items[0]), State::Open);
+    crash();
+    assert_eq!(state(task, items[0]), State::Blocked);
 }

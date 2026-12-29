@@ -349,7 +349,7 @@ fn the_reason_for_a_state_brings_the_folders_that_it_comes_from() {
     let run = goals.start_next(1).unwrap().unwrap();
     let task = run.task();
     let item = task.add(&NewNode { folders: vec!["/p".into()], ..node("i", Kind::Item, "i") }).unwrap();
-    let claim = task.worker("w").unwrap().take(LONG).unwrap().unwrap();
+    let claim = task.worker("w").unwrap().take(LONG, &[]).unwrap().unwrap();
     let read = Words { from_others: true, folders: vec!["/p".into(), "/secret".into()], ..Words::from("The key is walnut") };
     claim.end(Left::Blocked, read).unwrap();
     let now = task.view().node(item).unwrap().unwrap();
@@ -432,4 +432,23 @@ fn a_fact_that_is_withdrawn_already_opens_no_goal_that_was_proven_since() {
     task.set(fact, State::Counts, "").unwrap();
     task.set(fact, State::Withdrawn, "wrong after all").unwrap();
     assert_eq!(state(), State::Open);
+}
+
+#[test]
+fn a_node_that_is_said_again_brings_no_older_version_back() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let task = goals.task(goals.add(&new("a")).unwrap(), "w").unwrap().unwrap();
+    let (old, now) = ("a".repeat(64), "b".repeat(64));
+    let things = vec![pointer("file", "a.rs", Some(&old)), pointer("file", "b.rs", None)];
+    let first = NewNode { things, ..node("f", Kind::Fact, "f") };
+    let fact = task.add(&first).unwrap();
+    task.about(fact, &[pointer("file", "a.rs", Some(&now))]).unwrap();
+    assert_eq!(task.add(&first).unwrap(), fact);
+    let sums = || task.view().graph().unwrap().things.iter().map(|t| t.by[0].1.clone()).collect::<Vec<_>>();
+    assert_eq!(sums(), [Some(now.clone()), None]);
+    // A version that was missing is new.
+    let more = NewNode { things: vec![pointer("file", "b.rs", Some(&old))], ..first };
+    assert_eq!(task.add(&more).unwrap(), fact);
+    assert_eq!(sums(), [Some(now), Some(old)]);
 }

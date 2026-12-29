@@ -76,8 +76,12 @@ pub(crate) fn give_back_all(w: &mut Work, task: TaskId) -> Result<(), Error> {
 impl Worker {
     /// Takes the open item that was added first, for this time, if there is one and the task runs. A worker that has one
     /// already gets that one again, so asking twice takes no second one.
-    pub fn take(&self, time: Duration) -> Result<Option<Claim>, Error> {
+    ///
+    /// Name in `not` what this worker may not do or has to wait with, such as an item from a folder that isn't cleared for them, or
+    /// one that they gave back since their service was away. It is left for others.
+    pub fn take(&self, time: Duration, not: &[NodeId]) -> Result<Option<Claim>, Error> {
         let (new, task) = (mark()?, &self.task);
+        let not: Vec<i64> = not.iter().map(|n| n.0).collect();
         self.task.db().work(|w| {
             if lock(w, task.id())? != TaskState::Running {
                 return Ok(None);
@@ -89,8 +93,9 @@ impl Worker {
                 return claim(r.get(0), r.get(1), r.get(2));
             }
             free_run_out(w, task)?;
-            let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state = 'open' ORDER BY id LIMIT 1";
-            let Some(item) = w.rows(sql, &[&task.id().0])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
+            let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state = 'open' AND id <> ALL($2)
+                       ORDER BY id LIMIT 1";
+            let Some(item) = w.rows(sql, &[&task.id().0, &not])?.first().map(|r| r.get::<_, i64>(0)) else { return Ok(None) };
             let sql = "INSERT INTO goal_claims(item, task, id, holder, until)
                        VALUES($1, $2, $3, $4, clock_timestamp() + $5 * INTERVAL '1 second')
                        ON CONFLICT (item) DO UPDATE
@@ -169,9 +174,8 @@ impl Claim {
             Left::Stopped => State::Stopped,
             Left::Open => State::Open,
         };
-        self.task.db().work(|w| {
-            lock(w, self.task.id())?;
-            // Said twice, such as after the line broke, it is done once.
+        self.task.once(|w| {
+            // Said twice, such as after the line was away, it is done once.
             let sql = "SELECT 1 FROM goal_claims WHERE item = $1 AND id = $2 AND ended = $3";
             if !w.rows(sql, &[&self.item.0, &self.id, &state.name()])?.is_empty() {
                 return Ok(());

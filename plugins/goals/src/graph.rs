@@ -1,7 +1,7 @@
 //! Reads and changes the graph of one task.
 
 use crate::types::*;
-use crate::{claims, clean, lock, lock_graph, note, wrong};
+use crate::{claims, clean, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -309,6 +309,17 @@ impl Task {
         &self.who
     }
 
+    /// Does a step that only counts for the moment, such as a new state. If the answer to it gets lost, the database does it again,
+    /// and others may have gone on from it by then. So it is known by a mark, and done only if it wasn't saved.
+    pub(crate) fn once(&self, mut step: impl FnMut(&mut Work) -> Result<(), Error>) -> Result<(), Error> {
+        let mark = mark()?;
+        self.db().work(|w| {
+            lock(w, self.id())?;
+            let sql = "INSERT INTO goal_steps(id, task) VALUES($1, $2) ON CONFLICT DO NOTHING";
+            if w.run(sql, &[&mark, &self.id().0])? > 0 { step(w) } else { Ok(()) }
+        })
+    }
+
     /// One of the earlier tasks that the user let this one read.
     pub fn earlier(&self, id: TaskId) -> Result<Option<Earlier>, Error> {
         let is_named = self.view.info()?.reads.contains(&id);
@@ -327,7 +338,9 @@ impl Task {
 
     /// Changes the state of a node. Not of a goal, which is up to its proof and the user ([`Task::drop_goal`]), and not to claimed,
     /// which is up to [`Worker::take`](crate::Worker::take). A fact that is withdrawn or turned down needs a reason, and opens the
-    /// goals again that it supports. A worker loses their item.
+    /// goals again that it supports. A worker loses their item. An item that is opened has all its tries again.
+    ///
+    /// After [`Error::Away`] it may be saved all the same. Then look before you say it again, since others may have gone on from it.
     pub fn set(&self, id: NodeId, state: State, why: impl Into<Words>) -> Result<(), Error> {
         let why = Said::new(why.into())?;
         match state {
@@ -335,7 +348,7 @@ impl Task {
             State::Withdrawn | State::TurnedDown => has_text("the reason", &why.text)?,
             _ => {}
         }
-        self.db().work(|w| {
+        self.once(|w| {
             lock_graph(w, self.id())?;
             let sql = "SELECT kind, state = $3 AND why = $4 AND (from_others OR NOT $5) AND folders @> $6, state
                        FROM goal_nodes WHERE task = $1 AND id = $2";
@@ -344,11 +357,11 @@ impl Task {
             if old.get::<_, &str>(0) == Kind::Goal.name() {
                 return wrong("A goal only closes through its proof, and only the user drops it.");
             }
+            claims::take_away(w, id, state)?;
             if old.get(1) {
                 return Ok(());
             }
             change(w, self, id, state, &why)?;
-            claims::take_away(w, id, state)?;
             // A goal that was proven after the fact was gone doesn't rest on it.
             let is_gone = |s| matches!(s, State::Withdrawn | State::TurnedDown);
             if !is_gone(state) || is_gone(State::of(old.get(2))?) {
@@ -385,7 +398,7 @@ impl Task {
     /// Keeps what the planner wants to do next, in place of what was there. Nobody is woken, since the planner knows it.
     pub fn set_todo(&self, todo: &Words) -> Result<(), Error> {
         let todo = Said::new(todo.clone())?;
-        self.db().work(|w| {
+        self.once(|w| {
             lock_graph(w, self.id())?;
             let sql = "UPDATE goal_tasks SET todo = $2, todo_from_others = $3, todo_folders = $4 WHERE id = $1";
             w.run(sql, &[&self.id().0, &todo.text, &todo.from_others, &todo.folders]).map(|_| ())
@@ -403,14 +416,15 @@ impl Task {
         })
     }
 
-    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version. Whoever writes a node of their
+    /// Says what a node is about. With a checksum, whoever wrote the node looked at this version, and not at an
+    /// earlier one any more. Whoever writes a node of their
     /// own names its things there ([`NewNode::things`]), since the names of these count as coming from where the node does.
     pub fn about(&self, node: NodeId, things: &[Pointer]) -> Result<(), Error> {
         check_things(things)?;
-        self.db().work(|w| {
+        self.once(|w| {
             lock_graph(w, self.id())?;
             has_node(w, self.id(), node)?;
-            if map(w, self.id(), node, things)? { note(w, self.id(), &self.who, "map", Some(node), "") } else { Ok(()) }
+            if map(w, self.id(), node, things, true)? { note(w, self.id(), &self.who, "map", Some(node), "") } else { Ok(()) }
         })
     }
 
@@ -431,7 +445,7 @@ impl Task {
     /// The user wants a break. What workers are at can still end, and nothing new begins.
     pub fn pause(&self, why: &str) -> Result<(), Error> {
         let why = clean(why);
-        self.db().work(|w| match lock_graph(w, self.id())? {
+        self.once(|w| match lock_graph(w, self.id())? {
             TaskState::Paused => Ok(()),
             _ => self.become_(w, TaskState::Paused, &why),
         })
@@ -439,7 +453,7 @@ impl Task {
 
     /// The user says to go on, also with one that has ended. It waits in the queue at its old place.
     pub fn go_on(&self) -> Result<(), Error> {
-        self.db().work(|w| match lock(w, self.id())? {
+        self.once(|w| match lock(w, self.id())? {
             TaskState::Waiting | TaskState::Running => Ok(()),
             _ => self.become_(w, TaskState::Waiting, ""),
         })
@@ -453,7 +467,7 @@ impl Task {
     /// Ends the task, and its graph stays as it is from then on. Items that workers have are open again, for when it goes on.
     /// It is done only with a goal proven and none left open.
     pub fn end(&self, end: &End) -> Result<(), Error> {
-        self.db().work(|w| self.end_in(w, end))
+        self.once(|w| self.end_in(w, end))
     }
 
     pub(crate) fn end_in(&self, w: &mut Work, end: &End) -> Result<(), Error> {
@@ -530,8 +544,8 @@ fn check_things(things: &[Pointer]) -> Result<(), Error> {
     Ok(())
 }
 
-/// False if the map said all of it already.
-fn map(w: &mut Work, task: TaskId, node: NodeId, things: &[Pointer]) -> Result<bool, Error> {
+/// False if the map said all of it already. A version that is there is only replaced if `is_newer`.
+fn map(w: &mut Work, task: TaskId, node: NodeId, things: &[Pointer], is_newer: bool) -> Result<bool, Error> {
     let mut is_new = false;
     for t in things {
         let add = "INSERT INTO goal_things(task, what, name) VALUES($1, $2, $3) ON CONFLICT DO NOTHING";
@@ -539,8 +553,8 @@ fn map(w: &mut Work, task: TaskId, node: NodeId, things: &[Pointer]) -> Result<b
         let sql = "INSERT INTO goal_about AS a (task, node, thing, hash)
                    SELECT task, $2, id, $5 FROM goal_things WHERE task = $1 AND what = $3 AND name = $4
                    ON CONFLICT (task, node, thing) DO UPDATE SET hash = excluded.hash
-                   WHERE excluded.hash IS NOT NULL AND a.hash IS DISTINCT FROM excluded.hash";
-        is_new |= w.run(sql, &[&task.0, &node.0, &t.what, &t.name, &t.sum])? > 0;
+                   WHERE excluded.hash IS NOT NULL AND (a.hash IS NULL OR $6 AND a.hash <> excluded.hash)";
+        is_new |= w.run(sql, &[&task.0, &node.0, &t.what, &t.name, &t.sum, &is_newer])? > 0;
     }
     Ok(is_new)
 }
@@ -613,7 +627,8 @@ impl Ready<'_> {
 
     /// False if all of its links and things were there already.
     fn connect(&self, w: &mut Work, task: TaskId, node: NodeId) -> Result<bool, Error> {
-        let mut is_new = map(w, task, node, &self.new.things)?;
+        // Said again, this can be older than what `about` said since.
+        let mut is_new = map(w, task, node, &self.new.things, false)?;
         for (what, to) in &self.new.links {
             is_new |= connect(w, task, node, *what, *to)?;
         }

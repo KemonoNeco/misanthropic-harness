@@ -196,7 +196,7 @@ fn a_deleted_task_is_gone_with_all_that_belongs_to_it() {
     let run = goals.start_next(1).unwrap().unwrap();
     let item = run.task().add(&node("i", Kind::Item, "marker-walnut-7731")).unwrap();
     run.task().about(item, &[Pointer { what: "file".into(), name: "/p/a".into(), sum: None }]).unwrap();
-    let _claim = run.task().worker("w").unwrap().take(LONG).unwrap().unwrap();
+    let _claim = run.task().worker("w").unwrap().take(LONG, &[]).unwrap().unwrap();
     let why = goals.delete(id).unwrap_err().to_string();
     assert!(why.contains("runs"), "{why}");
     run.end(&End::Stopped).unwrap();
@@ -216,4 +216,70 @@ fn a_deleted_task_is_gone_with_all_that_belongs_to_it() {
     let files = misan_database::testing::files(&place);
     let holds = |f: std::io::Result<std::fs::DirEntry>| std::fs::read(f.unwrap().path()).unwrap_or_default().windows(18).any(|w| w == b"marker-walnut-7731");
     assert!(!std::fs::read_dir(files).unwrap().any(holds));
+}
+
+#[test]
+fn a_task_that_was_paused_and_goes_on_neither_blocks_the_others_nor_runs_twice() {
+    let (_dir, place) = place();
+    let (one, two) = (open(&place), open(&place));
+    let (a, b, c) = (one.add(&new("a")).unwrap(), one.add(&new("b")).unwrap(), one.add(&new("c")).unwrap());
+    let run = one.start_next(2).unwrap().unwrap();
+    assert_eq!(run.task().id(), a);
+    run.check().unwrap();
+    let theirs = two.task(a, "user").unwrap().unwrap();
+    theirs.pause("").unwrap();
+    // Whoever runs it hears that it doesn't run any more, also when they only look after the user said to go on.
+    let why = run.check().unwrap_err().to_string();
+    assert!(why.contains("paused"), "{why}");
+    theirs.go_on().unwrap();
+    let why = run.check().unwrap_err().to_string();
+    assert!(why.contains("waiting"), "{why}");
+    // As long as they have it, it keeps its place. The other place is for the next one.
+    let next = two.start_next(2).unwrap().expect("there is room for b");
+    assert_eq!(next.task().id(), b);
+    assert!(two.start_next(2).unwrap().is_none() && one.start_next(2).unwrap().is_none());
+    // Given back, it is the first in line again.
+    drop(run);
+    let again = one.start_next(2).unwrap().unwrap();
+    assert_eq!(again.task().id(), a);
+    again.check().unwrap();
+    next.end(&End::Stopped).unwrap();
+    // One that has ended still can be asked about.
+    assert!(next.check().unwrap_err().to_string().contains("stopped"));
+    assert_eq!(one.start_next(2).unwrap().unwrap().task().id(), c);
+}
+
+#[test]
+fn a_paused_task_keeps_its_room_until_its_workers_are_done() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let (a, b) = (goals.add(&new("a")).unwrap(), goals.add(&new("b")).unwrap());
+    let run = goals.start_next(1).unwrap().unwrap();
+    let task = goals.task(a, "user").unwrap().unwrap();
+    task.add(&node("i", Kind::Item, "i")).unwrap();
+    task.add(&node("j", Kind::Item, "j")).unwrap();
+    let claim = task.worker("w").unwrap().take(LONG, &[]).unwrap().unwrap();
+    task.pause("").unwrap();
+    drop(run);
+    assert!(goals.start_next(1).unwrap().is_none());
+    // It needs no second room for itself.
+    task.go_on().unwrap();
+    let run = goals.start_next(1).unwrap().unwrap();
+    assert_eq!(run.task().id(), a);
+    task.pause("").unwrap();
+    claim.end(Left::Done, "").unwrap();
+    let next = goals.start_next(1).unwrap().unwrap();
+    assert_eq!(next.task().id(), b);
+    next.end(&End::Stopped).unwrap();
+    // A worker who crashed keeps it only until their time is over.
+    task.go_on().unwrap();
+    drop(run);
+    let _run = goals.start_next(1).unwrap().unwrap();
+    let c = goals.add(&new("c")).unwrap();
+    let time = std::time::Duration::from_secs(2);
+    task.worker("w").unwrap().take(time, &[]).unwrap().unwrap();
+    task.pause("").unwrap();
+    assert!(goals.start_next(1).unwrap().is_none());
+    std::thread::sleep(time);
+    assert_eq!(goals.start_next(1).unwrap().unwrap().task().id(), c);
 }

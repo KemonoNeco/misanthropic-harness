@@ -5,7 +5,7 @@
 
 use crate::graph::Task;
 use crate::types::*;
-use crate::{lock, Error, Goals, View};
+use crate::{lock, wrong, Error, Goals, View};
 use misan_database::Held;
 use std::time::{Duration, Instant};
 
@@ -24,14 +24,21 @@ impl Running {
         &self.task
     }
 
-    /// Whether it still is ours to run. After the line broke, another program may have paused it.
+    /// Whether it still runs, and is ours. The user can have paused it, and after the line broke, another program too. Then begin
+    /// nothing new and drop this, also if the user said to go on since: [`Goals::start_next`] gives it again when it is its turn.
     pub fn check(&self) -> Result<(), Error> {
-        self.task.db().work(|w| self.held.check(w))
+        self.task.db().work(|w| {
+            self.held.check(w)?;
+            match lock(w, self.task.id())? {
+                TaskState::Running => Ok(()),
+                state => wrong(format!("Task {} doesn't run any more ({state}).", self.task.id())),
+            }
+        })
     }
 
     /// The same as [`Task::end`], but only if the task still is ours.
     pub fn end(&self, end: &End) -> Result<(), Error> {
-        self.task.db().work(|w| {
+        self.task.once(|w| {
             self.held.check(w)?;
             self.task.end_in(w, end)
         })
@@ -54,18 +61,30 @@ impl Goals {
         }
     }
 
-    /// Starts the task that waits first, if fewer than this many run, in this and all other programs. A program that was just
-    /// started asks the user before it does this. Ask again when a task has ended or was added.
+    /// Starts the task that waits first, if there is room for it: at most this many are worked on, in this and all other programs.
+    /// A paused one keeps its room as long as a worker still is at an item, and one that somebody still has as [`Running`] keeps its
+    /// place in the queue. A program that was just started asks the user before it does this. Ask again when a task was added, has
+    /// ended, was paused or goes on, and from time to time, since nobody says so when the time of a worker that crashed is over.
     pub fn start_next(&self, room: usize) -> Result<Option<Running>, Error> {
         let alone = self.alone()?;
         self.pause_unlocked(&alone)?;
-        let room = i64::try_from(room).unwrap_or(i64::MAX);
-        loop {
-            let sql = "SELECT id FROM goal_tasks WHERE state = 'waiting'
-                       AND (SELECT count(*) FROM goal_tasks WHERE state = 'running') < $1 ORDER BY id LIMIT 1";
-            let Some(id) = self.db.look(|w| w.rows(sql, &[&room]))?.first().map(|r| TaskId(r.get(0))) else { return Ok(None) };
-            // Whoever ran it before the user said to go on may still be ending. It keeps its turn.
-            let Some(held) = self.db.hold(&name(id))? else { return Ok(None) };
+        let sql = "SELECT id, state = 'waiting', state = 'running' OR EXISTS(
+                       SELECT 1 FROM goal_claims c WHERE c.task = t.id AND holder IS NOT NULL AND until >= clock_timestamp())
+                   FROM goal_tasks t WHERE state IN ('waiting', 'running', 'paused') ORDER BY id";
+        let all = self.db.look(|w| w.rows(sql, &[]))?;
+        let has_room = |r: &misan_database::Row| r.get::<_, bool>(2);
+        let mut left = room.saturating_sub(all.iter().filter(|r| has_room(r)).count());
+        for r in all.iter().filter(|r| r.get(1)) {
+            // Nobody overtakes the first.
+            if left == 0 && !has_room(r) {
+                return Ok(None);
+            }
+            let id = TaskId(r.get(0));
+            let Some(held) = self.db.hold(&name(id))? else {
+                // Whoever ran it before the user said to go on still has it. It keeps its turn, but not the room of others.
+                left -= usize::from(!has_room(r));
+                continue;
+            };
             let task = Task::new(View::new(&self.db, id), "program");
             let started = self.db.work(|w| {
                 alone.check(w)?;
@@ -82,6 +101,7 @@ impl Goals {
                 return Ok(Some(Running { task, held }));
             }
         }
+        Ok(None)
     }
 
     pub(crate) fn pause_left_behind(&self) -> Result<(), Error> {

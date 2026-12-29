@@ -135,6 +135,11 @@ pub(crate) const STEPS: &[&str] = &["
         at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
     );
     CREATE INDEX goal_events_by_task ON goal_events(task, id);
+    -- Which steps were saved. One whose answer got lost is tried again, and must not undo what others did since.
+    CREATE TABLE goal_steps(
+        id TEXT PRIMARY KEY, task BIGINT NOT NULL REFERENCES goal_tasks ON DELETE CASCADE
+    );
+    CREATE INDEX goal_steps_by_task ON goal_steps(task);
     -- How far the planner has read.
     CREATE TABLE goal_seen(task BIGINT PRIMARY KEY REFERENCES goal_tasks ON DELETE CASCADE, event BIGINT NOT NULL);
     CREATE TABLE goal_workers(

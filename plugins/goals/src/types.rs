@@ -236,7 +236,8 @@ pub struct NewNode {
     pub session: Option<String>,
     /// From this node to others of the same task.
     pub links: Vec<(What, NodeId)>,
-    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so.
+    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it adds
+    /// what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
     pub things: Vec<Pointer>,
 }
 
