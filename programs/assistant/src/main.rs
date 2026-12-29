@@ -3,7 +3,7 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
-use misan_assistant::{Assistant, Choices, Part};
+use misan_assistant::{search, Assistant, Choices, Part};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
 use misan_harness::record::Summary;
@@ -27,7 +27,8 @@ misan-assistant upkeep --hourly on|off
 misan-assistant report             how the models did so far
 misan-assistant stats              how fast the models were, and how much came from their cache
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
-                                   cloud.json in its home: see programs/assistant/src/cloud.rs
+                                   cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
+                                   service to search the web with: see programs/assistant/src/search.rs
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
@@ -483,6 +484,11 @@ fn start() -> Result<(), Failure> {
     let variable = |name: &str| std::env::var(name).map_err(|_| format!("The variable {name} is not set."));
     let cloud = Cloud::read(&home, variable)?;
     let reviewers = Reviewers::read(&home, variable)?;
+    // Without the key it only can't search, which is no reason not to start.
+    let (search, key_of_search) = search::read(&home, |name| std::env::var(name).ok())?.unzip();
+    if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
+        println!("The assistant can't search the web, since the variable that search.json names has no key in it.");
+    }
     // Before there are other threads. The commands of the agent must not get the keys.
     let key = match &choices.key_env {
         Some(name) => {
@@ -496,7 +502,7 @@ fn start() -> Result<(), Failure> {
     let model = choices.model(None, key.as_deref())?;
     // Claude without a named variable reads its own ones again for each /model. Its commands don't get them anyway.
     let of_claude = |n: &str| choices.url.is_none() && choices.key_env.is_none() && ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"].iter().any(|v| n.eq_ignore_ascii_case(v));
-    let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names()));
+    let others = cloud.iter().filter_map(|c| c.key_env()).chain(reviewers.iter().flat_map(|r| r.names())).chain(key_of_search.iter().flatten().map(String::as_str));
     others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
     let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     // What works by itself only asks once something is due.
@@ -522,6 +528,10 @@ fn start() -> Result<(), Failure> {
     let assistant = Assistant::open(&home, choices.clone(), key.clone(), model, args.project.as_deref(), Reviews::default())?;
     let assistant = match cloud {
         Some(cloud) => assistant.with_cloud(cloud),
+        None => assistant,
+    };
+    let assistant = match search {
+        Some(s) => assistant.with_search(s),
         None => assistant,
     };
     let assistant = match reviewers {

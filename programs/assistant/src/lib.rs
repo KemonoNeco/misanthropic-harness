@@ -8,6 +8,7 @@ pub mod bounds;
 pub mod cloud;
 pub mod host;
 mod jobs;
+pub mod search;
 pub mod trial;
 
 use futures::future::BoxFuture;
@@ -261,6 +262,8 @@ struct Parts {
     scripts: OnceLock<Result<Kept, String>>,
     /// Only there if the user set it up.
     cloud: OnceLock<cloud::Cloud>,
+    /// The same for searching the web.
+    search: OnceLock<misan_plugin_search::Service>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -354,7 +357,7 @@ impl Assistant {
             false => None,
         };
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.into(), choices, key, model, store, growth, reviews, clearance, folders, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(&home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -384,6 +387,12 @@ impl Assistant {
     /// Lets it send tasks to this model, too.
     pub fn with_cloud(self, cloud: cloud::Cloud) -> Assistant {
         let _ = self.parts.cloud.set(cloud);
+        self
+    }
+
+    /// Lets it search the web with this service.
+    pub fn with_search(self, service: misan_plugin_search::Service) -> Assistant {
+        let _ = self.parts.search.set(service);
         self
     }
 
@@ -466,6 +475,9 @@ impl Assistant {
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
         c.resume = resume.map(String::from);
+        if let Some(s) = p.search.get() {
+            s.offer(&mut c);
+        }
         if self.apart {
             (c.memory, c.off) = (None, vec![Feature::Memory, Feature::History]);
             // The agent may have written there what it learned elsewhere, and nothing says where that came from.
@@ -513,6 +525,10 @@ impl Assistant {
                 _ => options,
             };
             let options = match p.cloud.get().and_then(|c| c.key.as_ref()) {
+                Some((name, key)) => options.hide_key(name, key),
+                None => options,
+            };
+            let options = match p.search.get().and_then(|s| s.key()) {
                 Some((name, key)) => options.hide_key(name, key),
                 None => options,
             };
@@ -615,9 +631,14 @@ impl Parts {
         if let Some((name, key)) = self.cloud.get().and_then(|c| c.key.as_ref()) {
             settings.hide_key(name, key);
         }
+        if let Some((name, key)) = self.search.get().and_then(|s| s.key()) {
+            settings.hide_key(name, key);
+        }
         let mut settings = settings.refuse_keys(&self.choices.key_files);
         // It says what may be spent.
         settings.guard(&self.home.join(cloud::FILE));
+        // It says who gets what is searched for, and a key.
+        settings.guard(&self.home.join(search::FILE));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
         if let Some(folder) = misan_plugin_engine::home::usual() {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
