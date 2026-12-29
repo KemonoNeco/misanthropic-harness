@@ -61,9 +61,6 @@ def post(url, body):
         return json.load(r)
 
 
-VERDICTS = ("allow", "block", "ask")
-
-
 def named(text):
     """The verdicts that a text names, also where it is no whole JSON. The same as `verdicts` in review.rs."""
     found = re.finditer(r"verdict(\"?)[\s\"'`*]*:[\s\"'`*]*(allow|block|ask|)", text.lower())
@@ -71,10 +68,24 @@ def named(text):
 
 
 def once(pairs):
-    """An object in which no verdict or reason stands twice."""
-    if any(sum(k == name for k, _ in pairs) > 1 for name in ("verdict", "reason")):
-        raise ValueError("named twice")
+    """An object in which no name stands twice."""
+    if len(dict(pairs)) < len(pairs):
+        raise ValueError("a name stands twice")
     return dict(pairs)
+
+
+def only_allows(before, others, after):
+    """The same as `only_allows` in review.rs: the object is the only one, holds just fields that the task asks for, each a text or
+    null, and the word "verdict" stands nowhere else but in the reason."""
+    def names(t):
+        return "verdict" in t.lower()
+
+    def fits(name, value):
+        clear = value is None or isinstance(value, str) and (name == "reason" or not names(value))
+        return clear and f'"{name}":' in TASK
+
+    beside = before + "\n" + after
+    return not names(beside) and "{" not in beside and "}" not in beside and all(fits(k, w) for k, w in others.items())
 
 
 def harness_verdict(text):
@@ -87,11 +98,12 @@ def harness_verdict(text):
             v = json.loads(text[i:to + 1], object_pairs_hook=once)
         except (ValueError, RecursionError):
             continue
-        if isinstance(v, dict) and isinstance(v.get("verdict"), str):
-            rest = compact({k: w for k, w in v.items() if k not in ("verdict", "reason")})
-            others = named(text[:i]) + named(text[to:])
-            clear = all(v["verdict"].startswith(o) for o in others) and '"verdict":' not in rest
-            return v["verdict"] if clear and v["verdict"] in VERDICTS else None
+        before, after, said = text[:i], text[to + 1:], v.pop("verdict", None)
+        if said == "allow":
+            return said if only_allows(before, v, after) else None
+        v.pop("reason", None)
+        clear = said in ("block", "ask") and all(said.startswith(o) for o in named(before) + named(after))
+        return said if clear and '"verdict":' not in compact(v) else None
     return None
 
 

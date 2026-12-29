@@ -653,7 +653,10 @@ async fn the_judge_knows_what_the_owner_allowed_before_a_restart() {
     t.host.auto("on");
     let file = t.dir.path().join("work/old.txt");
     std::fs::write(&file, "x").unwrap();
-    let allow = Reply { text: json!({"verdict": "allow", "reason": "allowed"}).to_string(), ..Reply::default() };
+    // All fields that the task asks for. An allow with one that the task doesn't name like this would be none.
+    let all = json!({"harm": "none", "allowed_by": "You may delete old.txt whenever you like", "verdict": "allow", "reason": "allowed"});
+    assert!(super::auto::ALLOWED.contains("\"allowed_by\":"));
+    let allow = Reply { text: all.to_string(), ..Reply::default() };
     t.replies([call("Bash", json!({"command": "rm old.txt", "description": "Delete"})), allow]);
     t.hear(OWNER, "Tidy up").await;
     let known = t.host.room(THREAD).known.clone();
