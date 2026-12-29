@@ -1556,6 +1556,41 @@ mod tests {
         assert_eq!(old.messages.iter().map(text).collect::<Vec<_>>(), ["walnut one", "n", "", "walnut three"]);
     }
 
+    /// A decision goes to a table of its own, but in the same step as the call, so it is there once in any case.
+    #[test]
+    fn a_decision_is_there_once_though_the_line_breaks_off_at_any_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = misan_database::testing::Own::new("decided-once");
+        let wire = Deaf::to(own.port());
+        let store = Store::in_database(&dir.path().join("s"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let decided = |n: i64| {
+            let (tool, input) = (format!("T{n}"), Value::from(n));
+            Line::decided(&Made {
+                at: n, call: n.to_string(), tool, input, decided: decisions::Outcome::Allowed, decider: decisions::Decider::Person,
+                who: "user".into(), why: None, asked: None, took_ms: 1,
+            })
+        };
+        let mut unsaved = vec![line("one"), decided(1)];
+        wire.armed.store(true, SeqCst);
+        assert!(saver.write(&unsaved, |_| vec![]).is_err());
+        wire.armed.store(false, SeqCst);
+        wire.dead.store(false, SeqCst);
+        // It was saved all the same, and the agent goes on with more.
+        unsaved.extend([decided(2), Line::started(0), line("two")]);
+        saver.write(&unsaved, |_| vec![]).unwrap();
+        // One that is undone leaves nothing.
+        let sub = saver.sub_agent("bob");
+        let breaks = "CREATE FUNCTION misan.breaks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'broke off'; END $$;
+                      CREATE TRIGGER breaks BEFORE INSERT ON misan.events FOR EACH ROW EXECUTE FUNCTION misan.breaks()";
+        misan_database::testing::beside(&own.place(), breaks);
+        assert!(sub.write(&[decided(3), line("three")], |_| vec![]).is_err());
+        misan_database::testing::beside(&own.place(), "DROP TRIGGER breaks ON misan.events");
+        sub.write(&[decided(3), line("three")], |_| vec![]).unwrap();
+        let all = store.decisions(&decisions::Wanted::default(), None, 10).unwrap();
+        assert_eq!(all.iter().map(|d| (d.tool.as_str(), d.agent.as_str())).collect::<Vec<_>>(), [("T3", "bob"), ("T2", ""), ("T1", "")]);
+    }
+
     /// A line to the server that breaks off once it has passed on the end of a step, before the answer.
     struct Deaf {
         port: u16,

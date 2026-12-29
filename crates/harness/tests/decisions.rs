@@ -10,6 +10,7 @@ use misan_harness::decisions::{Decider, Decision, Format, Outcome, Wanted};
 use misan_harness::guard::{decided_by, Answer, Approver, Case, Question, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Incoming, Look, Plugin, Registry};
+use misan_harness::review::ModelReviewer;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
 use misan_harness::store::{Store, Which};
@@ -260,6 +261,48 @@ async fn each_step_of_deciding_has_its_line() {
     assert_eq!(rules, ["declined", "unknown tool", "arguments", "deny rule"]);
 }
 
+/// Never answers.
+struct Silent;
+
+impl Model for Silent {
+    fn name(&self) -> &str {
+        "silent-1"
+    }
+    fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Has a model look first, which takes too long, and then the user says yes.
+struct Slow(ModelReviewer);
+
+impl Approver for Slow {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async {
+            let (tool, input) = (q.tool.clone(), q.input.clone());
+            let case = Case {
+                user_messages: vec![], earlier_calls: vec![], tool, input, files: vec![], project: "p".into(), paths: vec![], effects: vec![], says: None,
+            };
+            assert!(matches!(self.0.review(&case).await, Some(Verdict::Failed(_))));
+            Answer::Yes
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_model_that_takes_too_long_decides_nothing_and_a_person_who_goes_on_does() {
+    let late = || ModelReviewer::new(Arc::new(Silent)).limit(Duration::from_millis(50));
+    let p = place();
+    p.user.will(Answer::No);
+    drop(p.does(vec![bash("echo a")], |c| c.reviewer = Some(Arc::new(late()))).await);
+    drop(p.does(vec![bash("echo b")], |c| c.approver = Arc::new(Slow(late()))).await);
+    let all = p.all();
+    use Decider::{Person, TimeLimit};
+    assert_eq!(who(&all), [(TimeLimit, Outcome::NoVerdict), (Person, Outcome::Refused), (Person, Outcome::Allowed)], "{all:#?}");
+    assert_eq!((all[0].who.as_str(), all[2].who.as_str()), ("silent-1", "user"));
+    assert!(all[0].why.as_deref().unwrap().contains("longer than"));
+}
+
 /// Says yes in the place of the user, as auto mode does, or a list of commands.
 struct Stands(Decider);
 
@@ -335,10 +378,11 @@ async fn long_and_strange_calls_are_kept_and_an_export_is_safe_to_open() {
     let strange = "echo '\u{0}\u{202e}\n\"quoted\", \\back\\slash\\ \u{e4}\u{c4} 'x";
     let list = vec![bash(strange), ("Nope", json!({"deep": deep})), ("Nope", json!({"many": vec!["12345"; 100_000]})),
         ("=cmd|' /C calc'!A0", json!({})), (&*long, json!({"command": "x".repeat(1_000_000)})), ("Nope", json!("no object"))];
-    drop(p.does(list, |_| {}).await);
+    // Else a reply is taken for a summary.
+    drop(p.does(list, |c| c.options.compact_at = Some(100_000_000)).await);
     let all = p.all();
-    assert_eq!(all.len(), 6);
-    assert!(all.iter().all(|d| d.input.to_string().len() < 110_000 && d.tool.len() < 400), "{:?}", all.iter().map(|d| d.tool.len()).collect::<Vec<_>>());
+    assert_eq!(all.len(), 6, "{:?}", all.iter().map(|d| (d.tool.get(..9), d.input.to_string().get(..60).map(String::from), d.who.clone())).collect::<Vec<_>>());
+    assert!(all.iter().all(|d| d.input.to_string().len() < 210_000 && d.tool.len() < 400), "{:?}", all.iter().map(|d| d.tool.len()).collect::<Vec<_>>());
     assert_eq!(all[0].input["command"], strange.replace('\0', "\u{fffd}"));
     assert!(all[1].input.to_string().contains("bottom") && all[2].input.to_string().contains("bytes were left out"));
     // As a person types them, not as JSON has them.

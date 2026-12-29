@@ -651,6 +651,38 @@ async fn in_auto_mode_the_model_also_decides_about_deleting_but_not_for_others()
     assert!(!file.exists());
 }
 
+/// The history (N63) must not take the model for a person, nor the other way round.
+#[tokio::test]
+async fn the_history_says_whether_the_model_or_the_owner_decided() {
+    use misan_harness::decisions::{Decider::*, Outcome::*, Wanted};
+    let t = at_work();
+    std::fs::write(t.dir.path().join("work/old.txt"), "x").unwrap();
+    let delete = || call("Bash", json!({"command": "rm old.txt", "description": "Delete"}));
+    let verdict = |v: &str| Reply { text: json!({"verdict": v, "reason": "so"}).to_string(), ..Reply::default() };
+    t.host.auto("on");
+    t.replies([delete(), verdict("block")]);
+    let yes = async {
+        let (id, _) = t.question().await;
+        t.front.answer(&id, Answer::Yes);
+    };
+    tokio::join!(t.hear(OWNER, "Look around"), yes);
+    std::fs::write(t.dir.path().join("work/old.txt"), "x").unwrap();
+    t.replies([delete(), verdict("allow")]);
+    t.hear(OWNER, "Delete old.txt").await;
+    t.host.auto("off");
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("a"), "content": "x"}))]);
+    let no = async {
+        let (id, _) = t.question().await;
+        t.front.answer(&id, Answer::No);
+    };
+    tokio::join!(t.hear(OWNER, "Write a"), no);
+    let mut all = t.host.assistant.as_ref().unwrap().store().decisions(&Wanted::default(), None, 100).unwrap();
+    all.reverse();
+    let who: Vec<_> = all.iter().map(|d| (d.decider, d.decided)).collect();
+    assert_eq!(who, [(Person, Allowed), (Model, Allowed), (Rule, NoVerdict), (Person, Refused)], "{all:#?}");
+    assert_eq!(all[2].who, "auto mode is off");
+}
+
 /// What the owner allowed holds after a restart, too.
 #[tokio::test]
 async fn the_judge_knows_what_the_owner_allowed_before_a_restart() {

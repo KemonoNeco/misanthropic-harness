@@ -583,6 +583,8 @@ async fn with_how<T>(decides: impl Future<Output = T>) -> (T, Option<String>, Op
 /// Who decided with this answer, and how, for the history.
 fn answered(answer: &Answer, by: Option<(Decider, String)>) -> (Outcome, (Decider, String), Option<String>) {
     let user = |decider| (decider, "user".to_string());
+    // A model that was asked first can have been too late, and then somebody else answered.
+    let by = by.filter(|(decider, _)| *decider != Decider::TimeLimit);
     match answer {
         Answer::Yes => (Outcome::Allowed, by.unwrap_or_else(|| user(Decider::Person)), None),
         Answer::No => (Outcome::Refused, by.unwrap_or_else(|| user(Decider::Person)), None),
@@ -1746,6 +1748,7 @@ impl Guard {
             Decided::Asked => Outcome::PassedOn,
             _ => Outcome::NoVerdict,
         };
+        let by = by.filter(|(decider, _)| *decider != Decider::TimeLimit || outcome == Outcome::NoVerdict);
         let by = by.unwrap_or_else(|| (Decider::Model, Some(reviewer.model()).filter(|m| !m.is_empty()).unwrap_or_else(|| "reviewer".into())));
         self.note(call, hex(number), outcome, by, (decision.1.clone(), None), since.elapsed());
         self.log(Judge::Reviewer(reviewer.model()), (decision.0, decision.1, saw), call, number, since);

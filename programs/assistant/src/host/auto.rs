@@ -180,6 +180,9 @@ impl Reviewer for Auto {
     fn review<'a>(&'a self, case: &'a Case) -> BoxFuture<'a, Option<Verdict>> {
         Box::pin(async move {
             let by_owner = lock(&self.known).speaker == self.owner;
+            if !self.on.load(Ordering::SeqCst) {
+                decided_by(Decider::Rule, "auto mode is off");
+            }
             match self.verdict(&self.judge, case).await {
                 // Then the owner decides, and hears why they are asked.
                 Some(Verdict::Block(why)) if by_owner => Some(Verdict::Ask(format!("Auto mode takes this for dangerous: {why}"))),

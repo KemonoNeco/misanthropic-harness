@@ -1060,3 +1060,13 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
 }
+
+/// The history of decisions (N63) tells a question that ran out from one that could not be asked.
+#[tokio::test(start_paused = true)]
+async fn a_question_that_nobody_answers_in_time_is_late() {
+    use misan_harness::guard::{Answer, Approver, Why};
+    let owner = crate::ask::Owner { desk: Arc::new(Desk::new(OWNER, Arc::new(Fake::default()))), thread: THREAD, work: false };
+    let (input, why) = (json!({"command": "echo"}), Why::NoReviewer);
+    let q = Question { tool: "Bash".into(), input, effects: vec![], why, paths: vec![], says: None, heard_others: false };
+    assert_eq!(owner.ask(&q).await, Answer::Late);
+}
