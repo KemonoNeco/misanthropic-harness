@@ -33,8 +33,8 @@ still changing.
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal, and the program `misan` |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree |
-| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover` |
-| [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) that anyone in a channel can talk to, and that trusts its owner alone |
+| [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
+| [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
 | [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
 

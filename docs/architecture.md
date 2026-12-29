@@ -140,6 +140,22 @@ All of it is built on the base, in crates that the base doesn't know:
   session or summary.
 - **Nothing is deleted.** Each change keeps the version before it in `learned/`, so one step takes it back.
 
+## Talking with the assistant from elsewhere
+
+```
+  programs/discord      a way to talk: messages, buttons, media, tools for servers
+       |  implements Front
+       v
+  programs/assistant    host: conversations, trust, auto mode, reminders and tasks, reviews, long tasks, reports
+```
+
+`programs/assistant` does all the work, whoever brings the messages. `host::Host` keeps the conversations, says whose word is the user's, and does
+by itself what is due (`Host::run`). It names no chat service. What it needs of one is the trait `host::Front`: to post, to ask the owner, and to add tools
+and instructions of its own. `host::Stage` is the side of the front in one open conversation, such as what came with a message and how progress is shown.
+
+So another way to talk is a program with a `Front` of its own. `programs/discord/tests/layers.rs` fails if the assistant needs Discord, or if the bot takes
+in the plugins that learn. Both run in one process.
+
 ## What keeps the work in bounds
 
 These are plugins too, on top of the guard, which stays the one that decides:

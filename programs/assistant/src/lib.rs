@@ -1,11 +1,13 @@
 //! A personal assistant: the harness with a character that grows, a memory, reviews of its conversations, and a log of how its
 //! work turned out. Everything that it keeps lies in one folder, its home.
 //!
-//! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options.
+//! [`Assistant`] puts the parts together. The program in `main.rs` only reads the options, and shows it in a window. For people who talk with
+//! it from elsewhere, such as in Discord, [`host::Host`] runs it.
 
 pub mod bounds;
-mod jobs;
 pub mod cloud;
+pub mod host;
+mod jobs;
 pub mod trial;
 
 use futures::future::BoxFuture;

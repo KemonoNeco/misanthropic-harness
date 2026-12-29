@@ -1,11 +1,12 @@
 //! `misan-discord`: the bot as a program.
 
+use misan_assistant::host::{Setup, Thinks};
 use misan_assistant::{Choices, Part};
 use misan_discord::ask::{Channel, Desk};
 use misan_discord::bot::{intents, Bot, Posts};
+use misan_discord::front::{Discord, Rooms};
 use misan_discord::limits::Limits;
 use misan_discord::media::Loader;
-use misan_discord::rooms::{Rooms, Setup, Thinks};
 use misan_discord::switch::Switch;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::Model;
@@ -292,12 +293,11 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         Err(_) => args.channels.into_iter().collect(),
     };
     let pause = Pause::default();
-    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, servers: servers_api, allow: args.allow, media: args.media, web: args.web, about, keys, thinks: Some(thinks), efforts, pause: pause.clone() }, desk.clone())?;
+    let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
+    let rooms = Rooms::open(Setup { owner, model, data, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() }, Arc::new(discord))?;
     let rooms = Arc::new(rooms);
-    let (clock, news, upkeep) = (rooms.clone(), rooms.clone(), rooms.clone());
-    let (off, paused) = (args.switch.clone(), pause.clone());
-    // Then nothing begins by itself.
-    let rests = || paused.is_on() || off.as_ref().is_some_and(|f| f.exists());
+    // While the model is off, nothing begins by itself.
+    let (host, off) = (rooms.clone(), args.switch.clone());
     let card = args.gpu_pause.clone().zip(port);
     let watched = pause.clone();
     let limits = Mutex::new(Limits::new(args.per_hour.unwrap_or(20), args.per_day.unwrap_or(500)));
@@ -310,51 +310,7 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
             }
             ended => Ok(ended?),
         },
-        () = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                for task in clock.remind(jiff::Timestamp::now(), rests()).await {
-                    let rooms = clock.clone();
-                    tokio::spawn(async move { rooms.work_on(task).await });
-                }
-            }
-        } => Ok(()),
-        () = async {
-            loop {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                if !rests() {
-                    // Each on its own, since one can wait long for the owner.
-                    for thread in news.at_work() {
-                        let rooms = news.clone();
-                        tokio::spawn(async move { rooms.news(thread).await });
-                    }
-                }
-            }
-        } => Ok(()),
-        () = async {
-            loop {
-                // Someone who writes stops a review or holds it up. With longer waits, a lively server would hardly ever get to one.
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                if !rests() {
-                    // A review that only waits would run into its time limit. One that is dropped is done over later.
-                    tokio::select! {
-                        _ = upkeep.upkeep() => {}
-                        () = paused.begins() => {}
-                    }
-                }
-                if !rests() {
-                    // Again until it works, since what the agent does by itself is told nowhere else.
-                    if upkeep.wants_direct() {
-                        match tokio::time::timeout(Duration::from_secs(20), serenity::all::UserId::new(owner).create_dm_channel(&http)).await {
-                            Ok(Ok(c)) => upkeep.set_direct(c.id.get()),
-                            Ok(Err(e)) => eprintln!("The direct messages of the owner could not be opened: {e}"),
-                            Err(_) => eprintln!("The direct messages of the owner could not be opened in 20 seconds."),
-                        }
-                    }
-                    upkeep.report().await;
-                }
-            }
-        } => Ok(()),
+        () = host.run(move || off.as_ref().is_some_and(|f| f.exists())) => Ok(()),
         () = async {
             match card {
                 Some((file, port)) => watched.watch(port, file).await,

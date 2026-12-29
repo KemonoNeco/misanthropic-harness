@@ -1,5 +1,7 @@
 //! Text on its way to Discord.
 
+pub use misan_assistant::host::line;
+
 /// Discord takes 2,000 characters in a message. A little stays free for the marks of a code block.
 pub const MOST: usize = 1_900;
 /// The most messages for one answer. Someone could else have the bot fill the channel.
@@ -66,12 +68,6 @@ pub fn exact(json: &str) -> String {
         }
     }
     out
-}
-
-/// One plain line of at most so many characters, such as for the name of a thread.
-pub fn line(text: &str, most: usize) -> String {
-    let plain: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
-    plain.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(most).collect()
 }
 
 #[cfg(test)]

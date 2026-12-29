@@ -2,11 +2,11 @@
 
 use crate::ask::Channel;
 use crate::media::POSTING;
-use crate::rooms::QUIET;
 use crate::text::{exact, length, line};
 use misan_harness::plugin::{Hooks, Look};
 use misan_plugin_gpu_pause::Pause;
 use futures::future::BoxFuture;
+use misan_assistant::host::{Show, QUIET};
 use serde_json::Value;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,16 +20,6 @@ const EACH: Duration = Duration::from_millis(1_500);
 const LONG: Duration = Duration::from_secs(10);
 const STEPS: usize = 5;
 const SHOWN: usize = 1_500;
-
-/// What people get to see of the work.
-#[derive(Clone, Copy, Default, PartialEq)]
-pub enum Show {
-    #[default]
-    All,
-    /// Only work with tools. An answer in a channel just comes, like that of a person.
-    Steps,
-    Nothing,
-}
 
 #[derive(Default)]
 struct Now {

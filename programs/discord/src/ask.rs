@@ -34,6 +34,8 @@ pub trait Channel: Send + Sync {
     fn delete(&self, thread: u64, message: u64) -> BoxFuture<'_, Result<(), String>>;
     /// Posts a message that pings this one person.
     fn remind<'a>(&'a self, thread: u64, who: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    /// The direct messages of this person.
+    fn direct(&self, who: u64) -> BoxFuture<'_, Result<u64, String>>;
     /// Puts a reaction on a message.
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>>;
     fn sticker(&self, thread: u64, id: u64) -> BoxFuture<'_, Result<(), String>>;
@@ -254,7 +256,7 @@ fn shown(q: &Question) -> Option<String> {
 pub struct Owner {
     pub desk: Arc<Desk>,
     pub thread: u64,
-    /// Whether this is work of the owner, see [`Setup::work`](crate::rooms::Setup::work).
+    /// Whether this is work of the owner, see [`Setup::work`](misan_assistant::host::Setup::work).
     pub work: bool,
 }
 

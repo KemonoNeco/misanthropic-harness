@@ -70,8 +70,6 @@ pub struct Scene {
     /// Keeps the last number with the session, whose conversation goes on naming the old ones.
     pub state: Option<State>,
     acts: usize,
-    /// Who wrote the message that is being answered.
-    pub speaker: u64,
 }
 
 pub type Shared = Arc<Mutex<Scene>>;

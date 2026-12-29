@@ -2,15 +2,15 @@
 
 use crate::ask::{Channel, Clicked, Desk};
 use crate::commands::{self, Command};
-use crate::live::Show;
+use crate::front::{Came, Rooms};
 use crate::limits::{Limits, May};
 use crate::media::{Emoji, Extras, Loader, Media, EACH};
 use crate::poll::Poll;
-use crate::rooms::{Rooms, Said};
 use crate::switch::Switch;
-use misan_plugin_gpu_pause::Pause;
 use crate::text::{line, messages};
 use futures::future::BoxFuture;
+use misan_assistant::host::{Said, Show};
+use misan_plugin_gpu_pause::Pause;
 use serenity::all::{
     Attachment, ActionRowComponent, AutoArchiveDuration, ButtonStyle, CreateInputText, CreateModal, CreatePoll, CreatePollAnswer, InputTextStyle, ModalInteraction, ComponentInteractionDataKind, CreateSelectMenu, CreateSelectMenuKind, CreateSelectMenuOption, EditMessage, GetMessages, MessageFlags, ChannelId, ComponentInteraction, Context, CreateActionRow, CreateAllowedMentions, CreateAttachment, CreateButton,
     CommandDataOptionValue, CommandInteraction, CommandOptionType, CreateCommand, CreateCommandOption, CreateInteractionResponse,
@@ -97,6 +97,16 @@ impl Channel for Posts {
         let to = CreateAllowedMentions::new().users([UserId::new(who)]);
         let message = CreateMessage::new().content(format!("⏰ <@{who}> {text}")).allowed_mentions(to);
         Box::pin(async move { ChannelId::new(thread).send_message(&self.0, message).await.map(drop).map_err(|e| e.to_string()) })
+    }
+
+    fn direct(&self, who: u64) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            match tokio::time::timeout(Duration::from_secs(20), UserId::new(who).create_dm_channel(&self.0)).await {
+                Ok(Ok(c)) => Ok(c.id.get()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => Err("Discord did not answer in 20 seconds".into()),
+            }
+        })
     }
 
     fn react<'a>(&'a self, channel: u64, message: u64, emoji: &'a Emoji) -> BoxFuture<'a, Result<(), String>> {
@@ -559,9 +569,10 @@ impl Bot {
         let guild = m.guild_id.unwrap_or_default();
         let extras = self.extras.lock().unwrap_or_else(PoisonError::into_inner).get(&guild).cloned().unwrap_or_default();
         // Loaded once it is this message's turn, so that the next one can't overtake it.
-        let media = Box::pin(self.load(found));
+        let message = (at, m.id.get());
+        let came = Box::pin(async move { Came { message, extras, media: self.load(found).await } });
         let show = if open { Show::Steps } else { Show::All };
-        let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, message: (at, m.id.get()), media, extras };
+        let said = Said { earlier, show, by, name: m.author.display_name(), text: &text, came };
         // Typing also stops when it is dropped.
         let (answer, is_none) = tokio::select! {
             answer = self.rooms.hear(thread, said) => answer,
