@@ -4,12 +4,12 @@ mod common;
 
 use common::{Between, COMMIT};
 use misan_database::testing::{self, ask, beside, Own};
-use misan_database::{Database, Error, Place, Server, Shared};
+use misan_database::{Database, Error, Place, Server, Shared, Work};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 type Texts = Mutex<Vec<String>>;
@@ -330,8 +330,8 @@ fn a_look_that_may_not_take_long_ends_in_time() {
     let shared = db.shared("count", zero).unwrap();
     let short = Duration::from_millis(500);
     assert_eq!(shared.read_within(short).unwrap(), "0");
-    // The answer takes too long.
-    let e = in_time(short, || db.look_within(short, |w| w.batch("SELECT pg_sleep(20)"))).unwrap_err();
+    // The answer takes too long. It is still waited for, but beside whoever asked.
+    let e = in_time(short, || db.look_within(short, |w| w.batch("SELECT pg_sleep(5)"))).unwrap_err();
     assert!(matches!(e, Error::Away(_)), "{e:?}");
     assert_eq!(shared.read_within(SOON).unwrap(), "0");
     // The line is in use.
@@ -356,22 +356,99 @@ fn a_look_that_may_not_take_long_ends_in_time() {
     assert_eq!(shared.read_within(SOON).unwrap(), "0");
 }
 
+/// All that is held on the line would go with it, and another program could take it.
+#[test]
+fn a_slow_look_that_nobody_waits_for_any_more_costs_no_lock() {
+    let (_dir, place) = place();
+    let (one, two) = (Database::open(place.clone()).unwrap(), Database::open(place.clone()).unwrap());
+    let shared = one.shared("count", zero).unwrap();
+    let held = one.hold("session").unwrap().unwrap();
+    let line = |db: &Database| -> i32 { db.look(|w| w.rows("SELECT pg_backend_pid()", &[])).unwrap()[0].get(0) };
+    let before = line(&one);
+    let (start, short) = (Instant::now(), Duration::from_millis(200));
+    in_time(short, || one.look_within(short, |w| w.batch("SELECT pg_sleep(4)"))).unwrap_err();
+    // Also not to those who ask while it goes on.
+    while start.elapsed() < Duration::from_secs(5) {
+        let _ = shared.read_within(Duration::from_millis(50));
+        assert!(two.hold("session").unwrap().is_none(), "another program got it after {:?}", start.elapsed());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(shared.change_while(&held, add).unwrap(), "now 1");
+    assert_eq!(line(&one), before, "the line was given up");
+}
+
+/// Else each question to a server that hangs would leave a thread.
+#[test]
+fn while_one_look_is_slow_no_other_that_may_not_take_long_begins() {
+    let (_dir, place) = place();
+    let (one, two) = (Database::open(place.clone()).unwrap(), Database::open(place).unwrap());
+    let (mine, theirs) = (one.shared("count", zero).unwrap(), two.shared("count", zero).unwrap());
+    let (short, begun) = (Duration::from_millis(100), Arc::new(AtomicU32::new(0)));
+    one.look_within(short, |w| w.batch("SELECT count(*) FROM shared; SELECT pg_sleep(3)")).unwrap_err();
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..3 {
+                    let begun = begun.clone();
+                    let count = move |_: &mut Work| {
+                        begun.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    };
+                    in_time(short, || one.look_within(short, count)).unwrap_err();
+                }
+            });
+        }
+    });
+    // Whoever waits long enough gets an answer of its own, not that of the look before, which can be old.
+    theirs.change(add).unwrap();
+    assert_eq!(mine.read_within(SOON).unwrap(), "1");
+    assert_eq!(begun.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_look_that_stops_unexpectedly_holds_up_no_other() {
+    let (_dir, place) = place();
+    let db = Database::open(place).unwrap();
+    let shared = db.shared("count", zero).unwrap();
+    let held = db.hold("session").unwrap().unwrap();
+    let e = db.look_within(SOON, |_| -> Result<(), Error> { panic!("on purpose") }).unwrap_err().to_string();
+    assert!(e.contains("unexpectedly"), "{e}");
+    assert_eq!(shared.read_within(SOON).unwrap(), "0");
+    assert_eq!(shared.change_while(&held, add).unwrap(), "now 1");
+}
+
+/// Else the server would go on after the program, or a test that starts it anew would meet it.
+#[test]
+fn a_look_keeps_nothing_once_its_answer_is_there() {
+    let own = Own::new("within-ends");
+    let folder = own.folder.join("data/postmaster.pid");
+    let db = Database::open(own.place()).unwrap();
+    let shared = db.shared("count", zero).unwrap();
+    let mut own = own;
+    own.stop();
+    assert_eq!(shared.read_within(SOON).unwrap(), "0");
+    drop((shared, db));
+    assert!(!folder.exists(), "the server still runs");
+}
+
 #[test]
 fn a_look_that_may_not_take_long_ends_in_time_also_without_a_server() {
     let own = Own::new("within");
     let between = Between::new(own.port());
     let db = Database::open(Place::named(&own.address(between.port)).unwrap()).unwrap();
     let shared = db.shared("count", zero).unwrap();
-    // Lines are taken, but nobody answers on them.
-    between.closed.store(true, Ordering::SeqCst);
-    cut(&own.place());
     let short = Duration::from_millis(700);
-    for _ in 0..3 {
-        let e = in_time(short, || shared.read_within(short)).unwrap_err();
-        assert!(matches!(e, Error::Away(_)), "{e:?}");
+    // New lines are ended at once, or taken while nobody answers on them.
+    for door in [&between.closed, &between.paused] {
+        door.store(true, Ordering::SeqCst);
+        cut(&own.place());
+        for _ in 0..3 {
+            let e = in_time(short, || shared.read_within(short)).unwrap_err();
+            assert!(matches!(e, Error::Away(_)), "{e:?}");
+        }
+        door.store(false, Ordering::SeqCst);
+        until(|| shared.read_within(short).is_ok());
     }
-    between.closed.store(false, Ordering::SeqCst);
-    until(|| shared.read_within(short).is_ok());
     // One that was killed is started again.
     let db = Database::open(own.place()).unwrap();
     let shared = db.shared("count", zero).unwrap();

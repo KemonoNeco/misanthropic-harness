@@ -58,22 +58,23 @@ impl Database {
     }
 }
 
-impl Shared {
-    fn gone(&self) -> Error {
-        Error::Other(format!("The database has nothing with the name {:?} any more.", self.name))
-    }
+fn gone(name: &str) -> Error {
+    Error::Other(format!("The database has nothing with the name {name:?} any more."))
+}
 
+fn data(w: &mut Work, name: &str) -> Result<String, Error> {
+    w.rows(DATA, &[&name])?.first().map(|r| r.get(0)).ok_or_else(|| gone(name))
+}
+
+impl Shared {
     pub fn read(&self) -> Result<String, Error> {
-        self.db.look(|w| self.data(w))
+        self.db.look(|w| data(w, &self.name))
     }
 
     /// The same for whoever can't wait longer than this ([`Database::look_within`]).
     pub fn read_within(&self, most: Duration) -> Result<String, Error> {
-        self.db.look_within(most, |w| self.data(w))
-    }
-
-    fn data(&self, w: &mut Work) -> Result<String, Error> {
-        w.rows(DATA, &[&self.name])?.first().map(|r| r.get(0)).ok_or_else(|| self.gone())
+        let name = self.name.clone();
+        self.db.look_within(most, move |w| data(w, &name))
     }
 
     /// Changes it while nobody else can. `step` gets the text, and gives the new one (`None` leaves it as it is) and an answer,
@@ -108,7 +109,7 @@ impl Shared {
             if let Some(held) = held {
                 held.check(w)?;
             }
-            let (new, answer) = step(data.first().ok_or_else(|| self.gone())?.get(0))?;
+            let (new, answer) = step(data.first().ok_or_else(|| gone(&self.name))?.get(0))?;
             if let Some(new) = new {
                 w.run("UPDATE shared SET data = $2 WHERE name = $1", &[&self.name, &new])?;
                 w.run("INSERT INTO steps(id, answer) VALUES($1, $2)", &[&id, &answer])?;

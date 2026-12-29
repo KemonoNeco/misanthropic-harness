@@ -30,7 +30,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_postgres::config::Host;
@@ -202,11 +202,10 @@ struct Inner {
     had: AtomicBool,
     held: Mutex<HashMap<String, Arc<Hold>>>,
     cleaning: Mutex<Vec<Cleaning>>,
-    /// A new line that is made for those who can't wait for it, and what came of that.
-    mending: Mutex<Option<Mending>>,
+    /// Whether a look for someone who can't wait for long is under way.
+    is_looking: Mutex<bool>,
+    looked: Condvar,
 }
-
-type Mending = Arc<OnceLock<Result<(), Error>>>;
 
 /// A database in use. Copies share one line.
 #[derive(Clone)]
@@ -306,6 +305,16 @@ fn answered<T>(done: Option<Result<T, tokio_postgres::Error>>) -> Result<T, Erro
     }
 }
 
+/// The one look that runs for someone who can't wait for long. However it ends, the next one can begin.
+struct Turn(Database);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *locked(&self.0 .0.is_looking) = false;
+        self.0 .0.looked.notify_one();
+    }
+}
+
 /// The line broke in the middle of a step.
 struct Broke {
     why: String,
@@ -336,8 +345,8 @@ impl Database {
 
     fn on(place: Place) -> Database {
         let name = format!("misan {}", random());
-        let (link, had, held) = (Mutex::new(None), false.into(), Mutex::default());
-        Database(Arc::new(Inner { place, name, link, had, held, cleaning: Mutex::default(), mending: Mutex::default() }))
+        let (link, had, held, cleaning) = (Mutex::new(None), false.into(), Mutex::default(), Mutex::default());
+        Database(Arc::new(Inner { place, name, link, had, held, cleaning, is_looking: Mutex::default(), looked: Condvar::new() }))
     }
 
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use
@@ -372,6 +381,35 @@ impl Database {
     /// Only reads, and sees everything as it was at one moment.
     pub fn look<T, E: From<Error> + Display>(&self, look: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
         self.both(true, look)
+    }
+
+    /// Only reads, for whoever can't wait longer than this, such as async work. After that it is [`Error::Away`]. The look itself
+    /// runs to its end on a thread of its own. Breaking it off would cost the line, and with that all that is held on it. Only one
+    /// such look runs at a time, so a server that hangs doesn't gather threads.
+    pub fn look_within<T: Send + 'static>(
+        &self, most: Duration, mut look: impl FnMut(&mut Work) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let (start, late) = (Instant::now(), || Error::Away(format!("it didn't answer within {most:?}")));
+        // Not the answer of the one before, since what that read can have changed since.
+        let is_looking = self.0.looked.wait_timeout_while(locked(&self.0.is_looking), most, |is| *is);
+        let mut is_looking = is_looking.unwrap_or_else(PoisonError::into_inner).0;
+        if *is_looking {
+            return Err(late());
+        }
+        *is_looking = true;
+        drop(is_looking);
+        let (turn, (tell, hear)) = (Turn(self.clone()), std::sync::mpsc::channel());
+        let beside = move || {
+            let done = turn.0.look(&mut look);
+            // Before anyone hears of it, since the last one to go stops the server.
+            drop((look, turn));
+            let _ = tell.send(done);
+        };
+        std::thread::Builder::new().name("look".into()).spawn(beside).map_err(|e| Error::Other(format!("Can't look: {e}")))?;
+        hear.recv_timeout(most.saturating_sub(start.elapsed())).unwrap_or_else(|e| match e {
+            RecvTimeoutError::Timeout => Err(late()),
+            RecvTimeoutError::Disconnected => Err(Error::Other("A look at the database stopped unexpectedly.".into())),
+        })
     }
 
     fn both<T, E: From<Error> + Display>(
