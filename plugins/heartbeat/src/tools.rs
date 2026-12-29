@@ -137,7 +137,7 @@ fn folder(settings: &Settings, given: &str) -> Result<(PathBuf, bool), String> {
 
 impl LongTasks {
     /// The task that the user is asked about, and the question.
-    fn task(&self, a: &Start) -> Result<(Task, String), String> {
+    fn task(&self, a: &Start, by_others: bool) -> Result<(Task, String), String> {
         if !is_name(&a.name) {
             return Err("A name has only a to z, 0 to 9 and hyphens, and up to 60 of them.".into());
         }
@@ -177,14 +177,14 @@ impl LongTasks {
             due: a.due.clone(),
             next: a.next.trim().into(),
             log: old.map(|t| t.log.clone()).unwrap_or_default(),
-            had_web: a.web || old.is_some_and(Task::by_others),
+            had_web: a.web || by_others || old.is_some_and(Task::by_others),
             next_at: seconds(SystemTime::now()),
             ..Task::default()
         };
         Ok((task, says))
     }
 
-    fn update(&self, a: Update) -> Result<String, String> {
+    fn update(&self, a: Update, by_others: bool) -> Result<String, String> {
         self.of.files.change_task(&a.name, |t| {
             if t.status == Status::Stopped {
                 return Err("It is stopped. Only LongTask can begin it again, since the user has to agree.".into());
@@ -197,24 +197,27 @@ impl LongTasks {
                 }
                 t.status = s;
             }
+            // Someone else may have asked for these words.
+            t.had_web |= by_others && (a.next.is_some() || a.note.is_some());
             a.next.iter().for_each(|n| t.next = n.trim().into());
             a.note.iter().for_each(|n| t.note(now, n));
             Ok(format!("Saved.\n{}", t.line(!t.by_others())))
         })
     }
 
-    fn call(&self, input: &Value, says: Option<&String>) -> Result<String, String> {
+    /// `by_others` says whether the conversation held text by others.
+    fn call(&self, input: &Value, says: Option<&String>, by_others: bool) -> Result<String, String> {
         match self.which {
             Which::Start => {
                 // Again, since the folder may lead somewhere else by now, or hold something else.
-                let (task, now) = self.task(&args("LongTask", input)?)?;
+                let (task, now) = self.task(&args("LongTask", input)?, by_others)?;
                 if says != Some(&now) {
                     return Err("The folder or the task changed meanwhile, so nothing was set up.".into());
                 }
                 self.of.files.put(&task)?;
                 Ok(format!("The long task {} is set up. Its first round comes within about an hour, outside of quiet hours.", task.name))
             }
-            Which::Update => self.update(args("LongTaskUpdate", input)?),
+            Which::Update => self.update(args("LongTaskUpdate", input)?, by_others),
             Which::Read => match args::<Read>("LongTaskRead", input)?.name {
                 Some(name) => {
                     let t = self.of.task(&name)?;
@@ -223,7 +226,7 @@ impl LongTasks {
                         return Ok(whole);
                     }
                     // Not as the result, which would count as the harness's own words.
-                    self.others.send_by_others(&format!("The long task {name}. Its rounds read web pages, so the log and the next step can hold what a page said."), &whole);
+                    self.others.send_by_others(&format!("The long task {name}. Its rounds read web pages, or others were heard where it was changed, so the log and the next step can hold what they said."), &whole);
                     Ok("It comes in the next message.".into())
                 }
                 None => {
@@ -243,7 +246,7 @@ impl Tool for LongTasks {
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         match self.which {
             Which::Start => {
-                let (_, says) = self.task(&args("LongTask", input)?)?;
+                let (_, says) = self.task(&args("LongTask", input)?, false)?;
                 Ok(Plan { always_ask: true, says: Some(says), own_text: true, ..Access::Outside.into() })
             }
             Which::Update => args::<Update>("LongTaskUpdate", input).map(|_| Access::Own.into()),
@@ -253,6 +256,6 @@ impl Tool for LongTasks {
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let me = LongTasks { which: self.which, spec: self.spec.clone(), of: self.of.clone(), settings: self.settings.clone(), utc_offset: self.utc_offset, others: self.others.clone() };
-        blocking(move || me.call(job.input(), job.says().map(|s| s.to_string()).as_ref()).into())
+        blocking(move || me.call(job.input(), job.says().map(|s| s.to_string()).as_ref(), job.heard_others()).into())
     }
 }

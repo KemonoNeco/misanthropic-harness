@@ -172,6 +172,12 @@ impl Plugin for Door {
         let _ = self.others.set(to.notices());
         lock(&self.reminds).drain(..).for_each(|t| to.main_tool(t));
         to.hooks(Calls(self.known.clone()));
+        // Nobody is asked about this tool, and the next round does the step alone, with the rights that the owner gave the task.
+        let (owner, known) = (self.owner, self.known.clone());
+        to.rule(move |call| {
+            let is_theirs = call.tool != "LongTaskUpdate" || lock(&known).speaker == owner;
+            (!is_theirs).then(|| "Only your owner can change a long task, with a message of their own.".into())
+        });
         to.hooks(Hears { owner: self.owner, known: self.known.clone() });
         // At work, the questions to the owner decide, as in the terminal.
         if let Some(posting) = self.only_look {
