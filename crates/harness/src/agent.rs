@@ -926,7 +926,12 @@ impl Agent {
             steps += 1;
             self.save();
             let stopped = self.steer.clone();
-            match stopped.unless_stopped(self.step(heard)).await {
+            let mut done = stopped.unless_stopped(self.step(heard)).await;
+            // A stop that came with the last answer in the step, which had to be heard first.
+            if matches!(done, Some(Ok(None))) && self.is_stopped().await {
+                done = None;
+            }
+            match done {
                 Some(Ok(None)) => {}
                 Some(Ok(Some(end))) => {
                     // What the user said meanwhile may change what is wanted.
@@ -1445,6 +1450,16 @@ impl Agent {
         self.open[i] = Open::Done(r);
     }
 
+    /// Whether the turn was stopped. The user's answer to a question can bring a stop along, and nothing may start after it. With a
+    /// sub-agent's question, it is the agent that waits for this one that is stopped. That one sees it while this yields, and drops
+    /// this work.
+    async fn is_stopped(&mut self) -> bool {
+        if self.name.is_some() {
+            tokio::task::yield_now().await;
+        }
+        self.steer.is_stopped()
+    }
+
     /// Runs calls in order. Neighbours that only read run at the same time. What they gave stands in `open`, where it is
     /// safe if the turn is dropped.
     async fn run(&mut self, calls: Vec<ToolCall>) {
@@ -1459,6 +1474,9 @@ impl Agent {
             }
             if self.steer.has_now() {
                 self.skipped = true;
+                break;
+            }
+            if self.is_stopped().await {
                 break;
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
@@ -1484,9 +1502,12 @@ impl Agent {
         let (to, mut asks) = unbounded_channel::<Ask>();
         // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
         // waits like the calls after it. A yes for it is used up all the same.
-        if !ready.is_empty() && self.steer.has_now() {
-            self.skipped = true;
-            ready.clear();
+        if !ready.is_empty() {
+            self.skipped |= self.steer.has_now();
+            // The same goes for a stop.
+            if self.skipped || self.is_stopped().await {
+                ready.clear();
+            }
         }
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;

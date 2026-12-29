@@ -113,6 +113,9 @@ pub struct Pick {
 
 /// The way to the user.
 pub trait Approver: Send + Sync {
+    /// To end the turn with the answer, call [`Steer::stop`](crate::steer::Steer::stop) right before this returns, and await nothing in
+    /// between. Then the answer still counts, and nothing starts after it. A stop from elsewhere can get ahead of the answer, which is
+    /// lost then.
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer>;
 
     /// One answer for each question, in order. `None` when nobody is there.

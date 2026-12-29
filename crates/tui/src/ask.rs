@@ -1,8 +1,10 @@
 //! Questions that wait for the user.
 
+use crate::link::{Answered, Stops};
 use crate::text::clean;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use misan_harness::guard::{Answer, Choice, Question, Why};
+use misan_harness::steer::Steer;
 use ratatui::style::Style;
 use ratatui_textarea::TextArea;
 use std::time::{Duration, Instant};
@@ -57,7 +59,7 @@ pub struct Asking {
     pub seen: bool,
     /// The reason for a no, while the user types it.
     pub reason: Option<TextArea<'static>>,
-    to: Option<Sender<Answer>>,
+    to: Option<Sender<Answered>>,
     ready: Instant,
 }
 
@@ -78,7 +80,7 @@ pub struct Picking {
 }
 
 impl Open {
-    pub fn asks(q: &Question, to: Sender<Answer>, now: Instant) -> Open {
+    pub fn asks(q: &Question, to: Sender<Answered>, now: Instant) -> Open {
         let title = match (q.tool.as_str(), q.why) {
             ("ExitPlanMode", _) => "Go on with this plan?",
             (_, Why::DeclinedBefore) => "Allow this now? You declined it before",
@@ -142,7 +144,16 @@ impl Open {
 }
 
 impl Asking {
-    pub fn answer(&mut self, a: Answer) {
+    fn answer(&mut self, answer: Answer) {
+        self.give(Answered { answer, stops: None });
+    }
+
+    /// Says no and ends the turn.
+    pub fn stop(mut self, steer: Steer) {
+        self.give(Answered { answer: Answer::No, stops: Some(Stops(steer)) });
+    }
+
+    fn give(&mut self, a: Answered) {
         if let Some(to) = self.to.take() {
             let _ = to.send(a);
         }

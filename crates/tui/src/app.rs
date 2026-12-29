@@ -7,7 +7,6 @@ use crate::menu::{Menu, Of, Row, Then};
 use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 use misan_harness::agent::{Agent, Compacting, Ended, Event};
-use misan_harness::guard::Answer;
 use misan_harness::model::Message;
 use misan_harness::plugin::Who;
 use misan_harness::settings::display;
@@ -395,8 +394,9 @@ impl App {
                 (Open::Picking(p), KeyCode::Esc) if p.may_skip() => self.open = None,
                 // There is no answer to give, so the turn ends.
                 (Open::Picking(_), KeyCode::Esc) => {
-                    self.open = None;
+                    // First, or whoever asked could go on before it.
                     self.steer.stop();
+                    self.open = None;
                 }
                 // A pasted text is meant for something else. Within own words, its line breaks must not end them.
                 (o, KeyCode::Char(_)) if pasted && !o.types() => {}
@@ -504,10 +504,12 @@ impl App {
             return self.stay();
         }
         if self.open.is_some() || self.busy.is_some() {
-            if let Some(Open::Asking(mut a)) = self.open.take() {
-                a.answer(Answer::No);
+            match self.open.take() {
+                // Its no must still be heard, so the stop goes with it.
+                Some(Open::Asking(a)) => a.stop(self.steer.clone()),
+                // Before the question closes, or whoever asked could go on.
+                _open => self.steer.stop(),
             }
-            self.steer.stop();
         } else if !self.input.is_empty() {
             self.write("");
         } else if self.quits.is_some_and(|q| now - q < TWICE) {
