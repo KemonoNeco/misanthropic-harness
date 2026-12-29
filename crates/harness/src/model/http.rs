@@ -574,7 +574,7 @@ impl Model for Http {
     }
 
     fn is_local(&self) -> bool {
-        on_this_computer(&self.service.url)
+        on_this_computer(&self.service.url) && !local::is_cloud_name(&self.model)
     }
 
     fn address(&self) -> Option<String> {

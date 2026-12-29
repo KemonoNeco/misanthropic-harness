@@ -390,7 +390,7 @@ impl Model for Ollama {
     }
 
     fn is_local(&self) -> bool {
-        on_this_computer(&self.base)
+        on_this_computer(&self.base) && !local::is_cloud_name(&self.model)
     }
 
     fn address(&self) -> Option<String> {

@@ -1179,7 +1179,11 @@ fn said_after<S: Stage>(thread: u64, agent: &Agent, before: usize, stage: &S, an
             eprintln!("Thread {thread}: {e}");
             match e.kind {
                 ErrorKind::Rejected => format!("The service of the model did not take this conversation. {anew}"),
-                ErrorKind::NotAllowed => "I can't ask this model, since my owner does not allow that for this conversation. Only they can change it.".into(),
+                ErrorKind::NotAllowed if e.message.contains("only local models") => {
+                    "I can't ask this model, since only local models may be used here. Only my owner can change that.".into()
+                }
+                // Such as what its service may see, or cost.
+                ErrorKind::NotAllowed => "I may not ask this model about this conversation. Only my owner can change that.".into(),
                 _ => "I can't reach the model right now. Try again later.".into(),
             }
         }
