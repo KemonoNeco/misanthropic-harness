@@ -4,10 +4,6 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Who still uses SQLite besides the import, until all programs are off it. Whoever takes it out of one of them takes the name
-/// out here too, and nothing may be added.
-const STILL: [&str; 1] = ["misan-harness"];
-
 fn at(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
 }
@@ -60,14 +56,14 @@ fn reaches(lock: &str, from: &str) -> bool {
 fn only_the_import_uses_sqlite() {
     // One is a workspace of its own. It and the programs are missing where the base is tested alone.
     let all: Vec<_> = ["Cargo.toml", "eval/growth/Cargo.toml"].iter().filter(|m| at(m).is_file()).map(|m| metadata(m)).collect();
-    let is_here = |name: &&str| all.iter().flat_map(|m| m["packages"].as_array().unwrap()).any(|p| p["name"] == **name);
-    let mut users: Vec<_> = all.iter().flat_map(direct).collect();
-    users.sort();
-    let mut allowed: Vec<_> = STILL.into_iter().chain(["misan-import"]).filter(is_here).collect();
-    allowed.sort();
-    assert_eq!(users, allowed, "if one is less, take it off the list here");
+    assert_eq!(all.iter().flat_map(direct).collect::<Vec<_>>(), ["misan-import"]);
     let lock = std::fs::read_to_string(at("Cargo.lock")).unwrap();
     assert!(reaches(&lock, "misan-import"), "else this test sees nothing");
-    assert_eq!(reaches(&lock, "misan-harness"), STILL.contains(&"misan-harness"));
-    assert!(!reaches(&lock, "misan-database") && !reaches(&lock, "misan-gate"));
+    for base in ["misan-harness", "misan-database", "misan-gate", "misan-testkit"] {
+        assert!(!reaches(&lock, base), "{base}");
+    }
+    // This one only measures, and never has an old store.
+    if let Ok(lock) = std::fs::read_to_string(at("eval/growth/Cargo.lock")) {
+        assert!(!reaches(&lock, "misan-measure-growth"));
+    }
 }

@@ -2236,7 +2236,6 @@ dependencies = [
  "reqwest 0.13.5",
  "rmcp",
  "rquickjs",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
