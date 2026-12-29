@@ -103,7 +103,8 @@ pub(crate) fn quote<'a>(quote: &str, parts: &[String], texts: impl Iterator<Item
 /// without the ending. `given` is how the agent wrote it, which can be the name of a link.
 pub(crate) fn parts(project: &Path, given: &str, path: &str) -> Vec<String> {
     let (kept, given) = (project.join(path), Path::new(given.trim()));
-    let from_root = |p: &Path| p.strip_prefix(project).map_or_else(|_| p.file_name().map(PathBuf::from).unwrap_or_default(), Path::to_path_buf);
+    let last = |p: &Path| p.file_name().map(PathBuf::from).unwrap_or_default();
+    let from_root = |p: &Path| p.strip_prefix(project).map_or_else(|_| last(p), Path::to_path_buf);
     let ways = [from_root(&kept), if given.is_absolute() { from_root(given) } else { given.into() }];
     let ends = [kept.as_path(), given].map(|p| p.file_stem().map(PathBuf::from).unwrap_or_default());
     let whole = if path == "." { project.file_name().map(|n| n.to_string_lossy().into_owned()) } else { None };
@@ -431,8 +432,8 @@ impl Held {
             let (folder, name) = match file.find(['*', '?', '[', '{']) {
                 Some(i) => {
                     let end = file[i..].split('/').next().unwrap_or_default().rsplit(['*', '?', ']', '}']).next().unwrap_or_default();
-                    let (folder, begin) = file[..i].rsplit_once('/').map_or((".", &file[..i]), |(f, b)| (if f.is_empty() { "/" } else { f }, b));
-                    (folder, Some((begin, end)))
+                    let (folder, begin) = file[..i].rsplit_once('/').unwrap_or((".", &file[..i]));
+                    (if folder.is_empty() { "/" } else { folder }, Some((begin, end)))
                 }
                 None => (file.as_str(), None),
             };
@@ -445,7 +446,8 @@ impl Held {
         self.find(project, |limit| {
             all.iter().any(|(real, name, below)| {
                 let next = || limit.strip_prefix(real).ok().map(|p| p.iter().next().unwrap_or_default().to_string_lossy().into_owned());
-                real.starts_with(limit) || (*below && next().is_some_and(|n| name.is_none_or(|(begin, end)| n.starts_with(begin) && n.ends_with(end))))
+                let fits = |n: String| name.is_none_or(|(begin, end)| n.starts_with(begin) && n.ends_with(end));
+                real.starts_with(limit) || (*below && next().is_some_and(fits))
             })
         })
     }

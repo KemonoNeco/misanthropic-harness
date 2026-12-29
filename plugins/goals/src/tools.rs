@@ -87,7 +87,8 @@ impl Tools {
 
     /// The overview that a session of this role would get now. Hand it on only as a text of others, and note its folders before.
     pub fn overview(&self) -> Result<Words, Error> {
-        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&|f| self.seen.may(f), &|t| self.seen.wrote(t)))
+        let (may, wrote) = (|f: &[PathBuf]| self.seen.may(f), |t: &str| self.seen.wrote(t));
+        overview::overview(self.task.view(), overview::room(self.seen.model.window()), &mut Sight::new(&may, &wrote))
     }
 
     /// Takes what the agent said last about a goal that it believes to be reached. The proof has to show it.
@@ -185,7 +186,8 @@ impl Seen {
         let state = to.state();
         let saved = state.get().unwrap_or_default();
         let list = |name: &str| saved.get(name).and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok()).unwrap_or_default();
-        let folders = |name: &str| list(name).into_iter().map(PathBuf::from).chain([to.settings().project().to_path_buf()]).collect::<Vec<_>>();
+        let project = to.settings().project();
+        let folders = |name: &str| list(name).into_iter().map(PathBuf::from).chain([project.into()]).collect::<Vec<_>>();
         let mut now = self.now();
         now.state = Some(state);
         add(&mut now.read, &folders(READ));
@@ -507,7 +509,8 @@ impl Which {
                  holds from then on. A proof is only a suggestion.",
                 json!({
                     "kind": {"type": "string", "enum": ["limit", "proof"]},
-                    "text": text("limit: the words of the user, exactly, with the name of the file or folder. proof: the command or number that would show that the goal is reached"),
+                    "text": text("limit: the words of the user, exactly, with the name of the file or folder. \
+                                  proof: the command or number that would show that the goal is reached"),
                     "path": text("For limit: the file or folder that nobody may change"),
                     "goal": number("For proof: the goal")
                 }),
