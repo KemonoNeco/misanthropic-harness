@@ -68,7 +68,9 @@ impl Job for Beat {
     fn run<'a>(&'a self, key: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
             let Some(beat) = &self.0.heartbeat else { return Ok(()) };
-            let (config, how) = self.made(beat, key, meter.left()).map_err(|why| Failure::Failed(cannot(beat, key, why).why))?;
+            let (p, of, name, left) = (self.0.clone(), beat.clone(), key.to_string(), meter.left());
+            let make = move || Beat(p).made(&of, &name, left).map_err(|why| Failure::Failed(cannot(&of, &name, why).why));
+            let (config, how) = aside(&self.0, make).await?;
             let _spent = Spent(meter, how.used.clone());
             round(config, beat, key, how).await.map_err(|e| if e.is_passing { Failure::NotNow(e.why) } else { Failure::Failed(e.why) })
         })
@@ -83,6 +85,14 @@ impl Job for Beat {
     fn local_model(&self) -> Option<LocalModel> {
         self.0.local_model()
     }
+}
+
+/// Prepares a run on a thread where that may wait for the database, so that a message still stops the job at once. A database that
+/// can't be asked is no failure of the job.
+async fn aside<T: Send + 'static>(p: &Parts, make: impl FnOnce() -> Result<T, Failure> + Send + 'static) -> Result<T, Failure> {
+    let db = p.shared.clone();
+    let work = move || db.is_there().map_err(|e| Failure::NotNow(e.to_string())).and_then(|()| make());
+    tokio::task::spawn_blocking(work).await.unwrap_or_else(|e| Err(Failure::Failed(e.to_string())))
 }
 
 /// Reports what a run spent, also if it is stopped halfway.
@@ -123,10 +133,13 @@ impl Job for Review {
 
     fn run<'a>(&'a self, key: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            let (p, mut how) = (&self.0, self.0.reviews());
+            let (p, id) = (self.0.clone(), key.to_string());
+            let make = move || {
+                let session = p.store.get(&id).map_err(|e| Failure::Failed(e.to_string()))?;
+                Ok((p.reviews(), p.later(Path::new(&session.project)).map_err(Failure::Failed)?))
+            };
+            let ((mut how, config), p) = (aside(&self.0, make).await?, &self.0);
             let _spent = within(meter, &mut how);
-            let session = p.store.get(key).map_err(|e| Failure::Failed(e.to_string()))?;
-            let config = p.later(Path::new(&session.project)).map_err(Failure::Failed)?;
             ended(review(config, &p.growth, key, &how).await)
         })
     }
@@ -155,9 +168,10 @@ impl Job for TidyUp {
 
     fn run<'a>(&'a self, _: &'a str, meter: &'a Meter) -> BoxFuture<'a, Result<(), Failure>> {
         Box::pin(async move {
-            let (p, mut how) = (&self.0, self.0.reviews());
+            let p = self.0.clone();
+            let make = move || Ok((p.reviews(), p.later(&p.home.join("workspace")).map_err(Failure::Failed)?));
+            let ((mut how, config), p) = (aside(&self.0, make).await?, &self.0);
             let _spent = within(meter, &mut how);
-            let config = p.later(&p.home.join("workspace")).map_err(Failure::Failed)?;
             ended(tidy_up(config, &p.growth, &how).await)
         })
     }
@@ -214,8 +228,9 @@ mod tests {
         let kept = home.path().join("talks/diary.txt");
             std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
             std::fs::write(&kept, "likes sloops").unwrap();
+            let base = crate::Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
             let model = Arc::new(Reader(if own { kept } else { private.clone() }, Mutex::default()));
-            let a = Assistant::open(home.path(), c, None, model.clone(), None, Reviews::default()).unwrap();
+            let a = Assistant::open(&base, c, None, model.clone(), None, Reviews::default()).unwrap();
             let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1, "web": web});
             std::fs::write(home.path().join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
             let beat = Beat(a.parts.clone());

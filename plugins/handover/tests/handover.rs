@@ -161,7 +161,8 @@ async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared
     let (kept, private) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let file = private.path().join("diary.txt");
     std::fs::write(&file, "PRIVATE").unwrap();
-    let clearance = Clearance::open(kept.path(), &[]).unwrap();
+    let db = misan_database::Database::open(misan_database::testing::place(&kept.path().join("sessions"))).unwrap();
+    let clearance = Clearance::open(&db, "clearance", None, &[]).unwrap();
     let copies = w.copies.path().to_path_buf();
     // The model is on this computer, so it may know everything.
     let guarded = move |c: Config| clearance.session(false).guards(c, |_| None);
@@ -178,7 +179,7 @@ async fn with_the_clearance_the_question_names_the_folders_that_were_not_cleared
     assert!(named.contains(&display(private.path())), "{shown}");
     assert!(!shown.contains("PRIVATE") && w.copies().is_empty(), "a no starts nothing, and shows nothing");
     // Without that file, only the project is known, and it is named only as long as it is not cleared.
-    let other = Clearance::open(kept.path(), &[]).unwrap();
+    let other = Clearance::open(&db, "clearance", None, &[]).unwrap();
     other.allow("Anthropic", &kit.project()).unwrap();
     let run = kit.run([hand()], [Answer::No]).await;
     let shown = format!("{:?}", run.asked);

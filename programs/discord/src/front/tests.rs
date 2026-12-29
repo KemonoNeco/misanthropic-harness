@@ -121,6 +121,11 @@ struct Test {
     rooms: Rooms,
 }
 
+/// The database of the conversations in this home. Whoever asks again gets the same.
+fn base_of(home: &std::path::Path) -> misan_assistant::Base {
+    misan_assistant::Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap()
+}
+
 fn open(dir: tempfile::TempDir, owner: u64) -> Test {
     open_with(dir, owner, |_, _| {})
 }
@@ -139,6 +144,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
+        database: None,
         project: Some(project),
         work: None,
         mcp: vec![],
@@ -154,7 +160,8 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
     change(&mut setup, &mut discord);
     discord.pause = setup.pause.clone();
     discord.check().unwrap();
-    let rooms = Rooms::open(setup, Arc::new(discord)).unwrap();
+    let home = if setup.work.is_some() { setup.data.join(format!("assistant-{owner}")) } else { setup.data.clone() };
+    let rooms = Rooms::open(setup, Arc::new(discord), &base_of(&home)).unwrap();
     Test { dir, model, channel, desk, rooms }
 }
 
@@ -655,7 +662,7 @@ async fn a_real_model_has_agents_judges_and_learns() {
 
     let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
     let how = Reviews { rest: Duration::ZERO, others: true, ..Reviews::default() };
-    let later = Assistant::open(&home, choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
+    let later = Assistant::open(&base_of(&home), choices, None, model, Some(&t.dir.path().join("work")), how).unwrap();
     // An open conversation counts as busy for a minute after its last answer.
     drop(t.rooms);
     // It looks at how long a conversation rested in whole seconds.
@@ -875,7 +882,8 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     const DIRECT: u64 = 77;
     let (t, guild) = with_servers();
     // As another program with the same home would leave it.
-    let beat = Heartbeat::open(&t.dir.path().join(format!("data/assistant-{OWNER}/heartbeat")), Rhythm::default()).unwrap();
+    let home = t.dir.path().join(format!("data/assistant-{OWNER}"));
+    let beat = Heartbeat::open(base_of(&home).shared(), &home.join("heartbeat"), Rhythm::default()).unwrap();
     let model: Arc<dyn Model> = t.model.clone();
     let mut done = call("EndRound", json!({"did": "Sorted the notes.", "tell": "The notes are sorted, see all.md."}));
     done.text = String::new();

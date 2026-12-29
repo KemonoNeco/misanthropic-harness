@@ -2402,6 +2402,7 @@ name = "misan-plugin-handover"
 version = "0.1.0"
 dependencies = [
  "futures",
+ "misan-database",
  "misan-harness",
  "misan-plugin-clearance",
  "misan-testkit",

@@ -380,7 +380,10 @@ impl Bot {
                     None => String::new(),
                 };
                 let head = format!("Model: {model}{how}");
-                if in_thread { format!("{head}\n{}", self.rooms.status(at)) } else { head }
+                // It asks the database.
+                let rooms = self.rooms.clone();
+                let status = if in_thread { tokio::task::spawn_blocking(move || rooms.status(at)).await.ok() } else { None };
+                status.map_or(head.clone(), |s| format!("{head}\n{s}"))
             }
             "auto" => self.rooms.auto(rest),
             "learned" => self.rooms.learned(None),
