@@ -417,7 +417,7 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
             hooks.after_call(&c).await;
         }
         model.reply(ask(), &mut |_| {}).await.unwrap();
-        hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5 }).await;
+        hooks.turn_ending(&Ending { agent: &who, project: &project, answer: "done", rounds_left: 5, caller: None }).await;
         s.outcomes.ended(&Ended::Answer("done".into()));
         let all = start.elapsed();
         took.push([all, all - asked, asked]);

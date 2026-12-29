@@ -276,6 +276,32 @@ async fn an_error_inside_the_stream_is_told_apart_like_a_status() {
     }
 }
 
+/// Else a program can't tell that another service may do, or that the user has to pay.
+#[tokio::test]
+async fn an_account_without_credit_is_told_apart_from_a_wrong_request() {
+    let quota = json!({"error": {"message": "You exceeded your current quota", "type": "insufficient_quota", "code": "insufficient_quota"}});
+    let too_low = json!({"error": {"type": "invalid_request_error", "message": "Your credit balance is too low to access the API."}});
+    let cases = [
+        (402, "Insufficient Balance".to_string(), ErrorKind::Credit),
+        (402, String::new(), ErrorKind::Credit),
+        (429, quota.to_string(), ErrorKind::Credit),
+        (400, too_low.to_string(), ErrorKind::Credit),
+        (200, events(&[json!({"error": {"code": 402, "message": "pay first"}})]), ErrorKind::Credit),
+        (200, events(&[json!({"type": "response.failed", "response": quota.clone()})]), ErrorKind::Credit),
+        // These say something else, whatever they talk about.
+        (429, "{\"error\": \"slow down, your quota is 5 requests a minute\"}".into(), ErrorKind::RateLimit),
+        (400, "no credit card number in the text, please".into(), ErrorKind::Rejected),
+        (401, "your credit balance is too low".into(), ErrorKind::Auth),
+        (503, "insufficient_quota of the server".into(), ErrorKind::Service),
+    ];
+    let s = server(cases.iter().map(|(status, text, _)| (*status, text.clone())).collect()).await;
+    for (status, text, want) in cases {
+        let e = ask(&Http::new(Api::Responses, &s.url, "m"), &[Message::User("hi".into())]).await.0.unwrap_err();
+        assert_eq!((e.kind, e.unread), (want, status != 200), "{status} {text}");
+        assert!(want != ErrorKind::Credit || !e.may_pass());
+    }
+}
+
 #[tokio::test]
 async fn names_that_a_model_made_up_fit_when_they_go_back() {
     let done = events(&[json!({"type": "response.completed", "response": {"output": []}})]);
@@ -1332,13 +1358,17 @@ mod claude {
         let api = MockHttpClient::new();
         let m = Claude::new(api.client(), "m");
         let hi = [Message::User("hi".into())];
-        let rejected = [400, 402, 404, 409, 412, 413, 422, 431].map(|s| (s, ErrorKind::Rejected));
+        let rejected = [400, 404, 409, 412, 413, 422, 431].map(|s| (s, ErrorKind::Rejected));
         let passing = [408, 500, 503, 529].map(|s| (s, ErrorKind::Service));
-        for (status, kind) in rejected.into_iter().chain(passing) {
+        for (status, kind) in rejected.into_iter().chain([(402, ErrorKind::Credit)]).chain(passing) {
             api.push_json(status, json!({"type": "error", "error": {"type": "error", "message": "no"}}).to_string());
             let e = ask(&m, &hi).await.unwrap_err();
-            assert_eq!((e.kind, e.may_pass()), (kind, kind != ErrorKind::Rejected), "{status}: {e}");
+            assert_eq!((e.kind, e.may_pass()), (kind, kind == ErrorKind::Service), "{status}: {e}");
         }
+        // The one status that says both.
+        let message = "Your credit balance is too low to access the Anthropic API.";
+        api.push_json(400, json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}).to_string());
+        assert_eq!(ask(&m, &hi).await.unwrap_err().kind, ErrorKind::Credit);
     }
 
     #[tokio::test]

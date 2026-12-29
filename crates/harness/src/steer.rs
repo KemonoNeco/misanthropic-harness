@@ -1,7 +1,6 @@
 //! Reaches an agent while it works: a message before its next step, one for after its turn, or a stop.
 
-use crate::guard::Job;
-use crate::guard::Shared;
+use crate::guard::{Job, Refusals, Shared};
 use crate::local::LocalOnly;
 use crate::store::{json, Saver};
 use std::collections::VecDeque;
@@ -170,6 +169,12 @@ pub struct Address {
 impl Address {
     pub fn session(&self) -> &str {
         self.shared.session()
+    }
+
+    /// What was declined or blocked in this session so far, for [`Config::refused`](crate::session::Config::refused) of another one.
+    /// The address may outlive the session.
+    pub fn refusals(&self) -> Refusals {
+        self.shared.refusals()
     }
 
     pub(crate) fn local(&self) -> Option<&LocalOnly> {

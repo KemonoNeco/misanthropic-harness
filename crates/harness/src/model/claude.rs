@@ -243,10 +243,10 @@ fn why(details: Option<&StopDetails>) -> String {
 fn kind(k: ApiErrorKind) -> ErrorKind {
     match k {
         ApiErrorKind::Authentication | ApiErrorKind::PermissionDenied => ErrorKind::Auth,
+        ApiErrorKind::PaymentRequired => ErrorKind::Credit,
         ApiErrorKind::RateLimit => ErrorKind::RateLimit,
         // As `Http` takes these statuses: the same request would fail again.
         ApiErrorKind::BadRequest
-        | ApiErrorKind::PaymentRequired
         | ApiErrorKind::NotFound
         | ApiErrorKind::Conflict
         | ApiErrorKind::PreconditionFailed
@@ -261,9 +261,18 @@ fn failed(kind: ErrorKind, e: impl std::fmt::Display) -> ModelError {
     ModelError::new(kind, e.to_string())
 }
 
+/// The same with the words of the service, which has the status of a wrong request for an account without credit.
+fn failed_with(k: ApiErrorKind, e: impl std::fmt::Display) -> ModelError {
+    let e = failed(kind(k), e);
+    match e.kind {
+        ErrorKind::Rejected if says_no_credit(&e.message) => ModelError { kind: ErrorKind::Credit, ..e },
+        _ => e,
+    }
+}
+
 fn call_failed(e: CallError) -> ModelError {
     match &e {
-        CallError::Api(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
+        CallError::Api(a) => ModelError { retry_after: a.retry_after(), unread: true, ..failed_with(a.kind(), &e) },
         CallError::Timeout(_) | CallError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Rejected, &e),
     }
@@ -271,7 +280,7 @@ fn call_failed(e: CallError) -> ModelError {
 
 fn stream_failed(e: StreamError) -> ModelError {
     match &e {
-        StreamError::Event(a) => ModelError { retry_after: a.retry_after(), ..failed(kind(a.kind()), &e) },
+        StreamError::Event(a) => ModelError { retry_after: a.retry_after(), ..failed_with(a.kind(), &e) },
         StreamError::Timeout(_) | StreamError::Connection(_) => failed(ErrorKind::Connection, &e),
         _ => failed(ErrorKind::Service, &e),
     }

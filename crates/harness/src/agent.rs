@@ -6,15 +6,16 @@ use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
-use crate::record::{self, ms, Entry, Recorder};
+use crate::record::{self, ms, Asked, Entry, Recorder};
 use crate::origin::LETTER;
-use crate::retry::{self, Retries, Tries};
+use crate::retry::{self, Retries, Tries, Try};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
 use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Access, Spec, Tool};
+use crate::used::Used;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use misan_gate::{XEffect, XOrigin};
@@ -291,10 +292,10 @@ impl Drop for AtWork {
 
 /// A call on its way through [`Agent::finish`].
 struct Ran {
-    /// Its place in the reply. Nothing for one that a tool made.
+    /// Its place in the reply. Nothing for one that a tool or a hook made.
     at: Option<usize>,
     call: AtWork,
-    /// Nothing if the tool that made it no longer wants it.
+    /// Nothing if whoever made it no longer wants it.
     done: Option<Finished>,
     to: Option<oneshot::Sender<Answered>>,
 }
@@ -619,6 +620,11 @@ impl Agent {
     /// The switch for local models only, if the session is under it.
     pub fn local_only(&self) -> Option<&LocalOnly> {
         self.guard.shared().local()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers.
+    pub fn used(&self) -> Used {
+        self.record.used()
     }
 
     /// The way to reach the agent while a turn runs.
@@ -1283,8 +1289,13 @@ impl Agent {
                 self.save();
             }
             // At its limit, the turn ends whatever a hook has to say.
-            if stop == Stop::Done && !self.wraps && self.sent_back(&text).await {
-                return Ok(None);
+            if stop == Stop::Done && !self.wraps {
+                let back = self.sent_back(&text).await;
+                // A look at a call that a hook made then can end the turn as well. Without more work, the answer has ended it already.
+                let ended = self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why));
+                if back {
+                    return Ok(ended);
+                }
             }
             return Ok(Some(match stop {
                 Stop::Refused(why) => Ended::Refused(why),
@@ -1301,11 +1312,13 @@ impl Agent {
         self.wait_for_store().await?;
         self.run(calls).await;
         self.close_open_calls();
-        if let Some((plugin, why)) = self.ended_by.take() {
-            self.note(format!("The plugin {plugin} ended your turn: {why}"));
-            return Ok(Some(Ended::EndedBy { plugin, why }));
-        }
-        Ok(None)
+        Ok(self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why)))
+    }
+
+    /// Tells the model that a plugin ended its turn.
+    fn is_ended_by(&mut self, plugin: String, why: String) -> Ended {
+        self.note(format!("The plugin {plugin} ended your turn: {why}"));
+        Ended::EndedBy { plugin, why }
     }
 
     fn tell_halt(&mut self) {
@@ -1353,8 +1366,17 @@ impl Agent {
         for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
             let used = self.rounds.get(&i).copied().unwrap_or(0);
             let rounds_left = hook.most_rounds().saturating_sub(used);
-            let turn = Ending { agent: &who, project: &project, answer, rounds_left };
-            match hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }).await {
+            let (to, mut asks) = unbounded_channel::<Ask>();
+            let turn = Ending { agent: &who, project: &project, answer, rounds_left, caller: Some(Caller(to)) };
+            // Its calls run beside it. Whatever way it ends, those that are left end with it, and a caller that it kept is of no use.
+            let came = tokio::select! {
+                biased;
+                came = hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }) => came,
+                () = self.serve(&mut asks, FuturesUnordered::new(), true) => Err("its calls ended before it did".into()),
+            };
+            self.take_ended();
+            self.look_back().await;
+            match came {
                 Ok(None) => {}
                 Ok(Some(text)) if rounds_left > 0 => {
                     self.rounds.insert(i, used + 1);
@@ -1558,9 +1580,10 @@ impl Agent {
             let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
             let mut attempt = 0;
-            let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
+            let mut each = |Try { result, took, heard, .. }: Try<'_>| {
                 attempt += 1;
-                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), record::About::Summary, attempt, r, took));
+                let (model, about, request) = (by.model.name(), record::About::Summary, &request);
+                record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
             let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
@@ -1639,10 +1662,11 @@ impl Agent {
         let events = self.options.events.clone().filter(|_| !side);
         let purpose = if side { record::About::Summary } else { record::About::Talk };
         let mut attempt = 0;
-        let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
+        let mut each = |Try { result, took, heard, wait }: Try<'_>| {
             attempt += 1;
-            record.write_for(name.as_ref(), || Entry::reply(model.name(), purpose, attempt, r, took));
-            if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
+            let (model, about, request) = (model.name(), purpose, &request);
+            record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
+            if let (Some(l), Err(e), Some(wait)) = (&events, result, wait) {
                 l.hear(&Event::Restarted { why: e.to_string(), wait });
             }
         };
@@ -1760,7 +1784,7 @@ impl Agent {
 
     /// Runs these calls to their end, with those that they make themselves, and then the hooks.
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
-        let mut at_work = FuturesUnordered::new();
+        let at_work = FuturesUnordered::new();
         let (to, mut asks) = unbounded_channel::<Ask>();
         // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
         // waits like the calls after it. A yes for it is used up all the same.
@@ -1791,7 +1815,14 @@ impl Agent {
             self.open[i] = Open::Started;
             at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
         }
-        // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
+        self.serve(&mut asks, at_work, false).await;
+        self.look_back().await;
+    }
+
+    /// Runs these calls to their end, with those that they ask for. With `goes_on` it also waits for more when none is left, and so
+    /// never ends by itself.
+    async fn serve(&mut self, asks: &mut UnboundedReceiver<Ask>, mut at_work: FuturesUnordered<BoxFuture<'static, Ran>>, goes_on: bool) {
+        // Calls that tools or hooks make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         loop {
             // None starts before all is saved.
@@ -1822,7 +1853,10 @@ impl Agent {
                         }
                     }
                 };
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = self.is_stopped().await;
                 match cleared {
+                    Some(Ok(_)) if is_stopped => {}
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
                         at_work.push(self.work(None, call, cleared, Some(to)));
@@ -1856,7 +1890,7 @@ impl Agent {
                         let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false });
                     }
                 },
-                ran = at_work.next() => {
+                ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;
                     self.take(ran);
@@ -1864,7 +1898,6 @@ impl Agent {
                 }
             }
         }
-        self.look_back().await;
     }
 
     /// One call at work. An inner one stops when the tool that made it no longer waits for it.

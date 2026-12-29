@@ -110,7 +110,8 @@ impl Paid {
             Ok(reply) => reply,
             Err(e) => {
                 // Services charge nothing for what they turn away. Of anything else nobody knows, so the highest price stays.
-                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::RateLimit | ErrorKind::Rejected | ErrorKind::NotAllowed) && !said;
+                let free = matches!(e.kind, ErrorKind::Auth | ErrorKind::Credit | ErrorKind::RateLimit | ErrorKind::Rejected | ErrorKind::NotAllowed)
+                    && !said;
                 let work = move || if free { taken.free(); Ok(None) } else { taken.lost() };
                 self.tell(blocking(work).await.and_then(|r| r));
                 return Err(e);

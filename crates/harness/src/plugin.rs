@@ -26,6 +26,7 @@ use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
 use crate::tools::{Access, Tool};
+use crate::used::Used;
 pub use misan_gate::XEffect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -184,6 +185,7 @@ pub(crate) struct Base {
     pub session: String,
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
+    pub used: Used,
 }
 
 impl Say {
@@ -344,6 +346,11 @@ impl Registry {
     /// into the record.
     pub fn judge(&self) -> Arc<dyn Model> {
         self.base.judge.clone()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers. It goes on counting while the session runs.
+    pub fn used(&self) -> Used {
+        self.base.used.clone()
     }
 
     /// What this plugin keeps for the session. It is saved with it and there again when it goes on.
