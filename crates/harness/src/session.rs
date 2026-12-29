@@ -19,7 +19,8 @@ use crate::steer::{Address, Steer};
 use crate::store::{aside, json, new_id, project_name, Old, Saved, Saver, Store};
 use crate::tools::shelf::{Held, Shelves};
 use crate::tools::{
-    agents, background, computer, findings, history, jobs, lsp, mcp, mcp_add, memory as memory_tools, skill, talk, todo, web, workflow, worktree,
+    agents, background, computer, findings, history, jobs, lsp, mcp, mcp_add, memory as memory_tools, skill, talk, todo, web, workflow,
+    worktree,
 };
 use crate::tools::{cut, Tool};
 use futures::future::{BoxFuture, OptionFuture};
@@ -53,9 +54,9 @@ pub struct Config {
     /// MCP servers to connect to when the session starts. One that fails is reported to the agent. With a `store`, the user
     /// is asked once if a tool describes itself differently than in an earlier session of the project.
     pub mcp: Vec<mcp::Server>,
-    /// Lets the main agent propose more MCP servers while it works, with the tool McpAdd. The user is asked about the exact program or address
-    /// each time, whatever their rules allow, and without a yes nothing starts and nothing is connected to. Such a server gets no key of
-    /// the environment and ends with the session. See [`Agent::added_servers`]. Default: false.
+    /// Lets the main agent propose more MCP servers while it works, with the tool McpAdd. The user is asked about the exact program or
+    /// address each time, whatever their rules allow, and without a yes nothing starts and nothing is connected to. Such a server gets
+    /// no key of the environment and ends with the session. See [`Agent::added_servers`]. Default: false.
     pub mcp_add: bool,
     /// Language servers for the LSP tool. Take these only from the user, never from a project.
     pub lsp: Vec<lsp::Server>,

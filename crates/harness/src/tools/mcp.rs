@@ -65,8 +65,8 @@ const AROUND: usize = 120;
 const SMALL: u64 = 8_000;
 const SMALL_PART: u64 = 20;
 
-/// How the name of a server begins that was added while the session runs. So the user and the model can tell it from those of the settings,
-/// and no rule for one of those lets its tools run.
+/// How the name of a server begins that was added while the session runs. So the user and the model can tell it from those of the
+/// settings, and no rule for one of those lets its tools run.
 pub(crate) const ADDED: &str = "added-";
 
 /// An MCP server that the user set up, or that they agreed to while the session runs.
@@ -130,8 +130,8 @@ impl Server {
         Ok(())
     }
 
-    /// Where the store keeps what the tools say about themselves. The agent chooses the name of a server that it adds, so there the program
-    /// or address counts too. Else one that is new would pass for another that changed.
+    /// Where the store keeps what the tools say about themselves. The agent chooses the name of a server that it adds, so there the
+    /// program or address counts too. Else one that is new would pass for another that changed.
     fn kept_as(&self, place: &str) -> String {
         let what = match &self.at {
             _ if !self.name.starts_with(ADDED) => String::new(),

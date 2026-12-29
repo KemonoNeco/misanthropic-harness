@@ -1020,7 +1020,8 @@ impl Settings {
         };
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
-                (covers(r, tool) || closes_adding(r, tool, on)) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
+                let is_about = covers(r, tool) || closes_adding(r, tool, on);
+                is_about && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
             })
         };
         // A look at several MCP servers has the name of each, and needs leave for each.

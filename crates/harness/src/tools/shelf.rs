@@ -1,8 +1,8 @@
 //! Tools that come while a session runs.
 //!
-//! The list of tools at the start of each request stays as it was, and so does what [`ToolSearch`](super::talk::ToolSearch) says about
-//! itself, so that the service's cache stays good. ToolSearch looks here each time that it is called, and the model hears of a new tool
-//! by a notice or a result. Only the main agent has these tools. They go with the session, and the guard decides about each call as always.
+//! The list of tools at the start of each request stays as it was, and so does what ToolSearch says about itself, so that the
+//! service's cache stays good. ToolSearch looks here each time that it is called, and the model hears of a new tool by a notice or a
+//! result. Only the main agent has these tools. They go with the session, and the guard decides about each call as always.
 
 use super::jobs::Notices;
 use super::*;
@@ -126,8 +126,8 @@ impl Stock {
             }
             if self.known.get(name).is_some_and(|k| (&k.description, &k.schema) != (description, schema)) {
                 return Err(format!(
-                    "The name {name} stood for a tool with another description or other arguments in this session, which the model may \
-                     still have. A changed tool needs a new name."
+                    "The name {name} stood for a tool with another description or other arguments in this session, which the model \
+                     may still have. A changed tool needs a new name."
                 ));
             }
         }
@@ -139,8 +139,8 @@ impl Stock {
     }
 }
 
-/// Lets a plugin add tools while the session runs, from [`Registry::shelf`](crate::plugin::Registry::shelf). It does not keep the session
-/// alive.
+/// Lets a plugin add tools while the session runs, from [`Registry::shelf`](crate::plugin::Registry::shelf). It does not keep the
+/// session alive.
 #[derive(Clone)]
 pub struct Shelf {
     owner: Arc<str>,
@@ -152,9 +152,9 @@ impl Shelf {
         Shelf { owner: plugin.into(), all: Arc::downgrade(all) }
     }
 
-    /// Adds a tool for the main agent, which hears of it by a notice and loads it with ToolSearch. Says why, if that can't be: the name is
-    /// taken, the session may not have the tool, or it is over or has not begun. A name that stood for another tool in this session can't
-    /// be used again, only one for the same description and arguments.
+    /// Adds a tool for the main agent, which hears of it by a notice and loads it with ToolSearch. Says why, if that can't be: the name
+    /// is taken, the session may not have the tool, or it is over or has not begun. A name that is free again only stands for a tool
+    /// with the same description and arguments.
     pub fn put(&self, tool: Arc<dyn Tool>) -> Result<(), String> {
         let all = self.all.upgrade().ok_or("The session is over.")?;
         let name = tool.spec().name.clone();
