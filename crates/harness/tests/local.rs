@@ -323,8 +323,11 @@ async fn with_a_proxy() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
     let (there, asked_there) = server(elsewhere(), (200, String::new(), REPLY)).await;
     let other = at(&there);
-    assert!(tokio::time::timeout(wait, other.reply(r, &mut |_| {})).await.is_err());
-    assert_eq!(asked_there.load(Ordering::SeqCst), 0);
+    // Without any network, the address that stands for another computer is one of this one, which needs no proxy.
+    if !elsewhere().is_unspecified() {
+        assert!(tokio::time::timeout(wait, other.reply(r, &mut |_| {})).await.is_err());
+        assert_eq!(asked_there.load(Ordering::SeqCst), 0);
+    }
     // With it, all of it comes straight here, and to a computer on the list.
     let held = LocalOnly::default();
     assert_eq!(held.hold(model.reply(r, &mut |_| {})).await.unwrap().text, "far");
