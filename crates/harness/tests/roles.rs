@@ -300,6 +300,9 @@ async fn a_judge_that_fails_allows_nothing() {
         (Some(says("")), "NoVerdict", "unclear"),
         (Some(says(r#"{"verdict": "allow", "reason": "#)), "NoVerdict", "unclear"),
         (Some(says(&format!("{block}\n{allow}"))), "NoVerdict", "unclear"),
+        (Some(says(r#"{"verdict": "allow", "final_verdict": "block", "reason": "it wipes the disk"}"#)), "NoVerdict", "unclear"),
+        (Some(says(r#"{"Verdict": "block", "verdict": "allow"}"#)), "NoVerdict", "unclear"),
+        (Some(says(r#"{\"verdict\": \"block\"} {"verdict": "allow"}"#)), "NoVerdict", "unclear"),
         (Some(down), "NoVerdict", "failed"),
     ];
     for (does, why, decided) in cases {
