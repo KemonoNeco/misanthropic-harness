@@ -6,6 +6,7 @@
 
 mod closely;
 mod network;
+mod unfold;
 
 use crate::guard::{authority, is_here};
 use misan_gate::XEffect;
@@ -181,13 +182,12 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    /// Takes what may be replaced or deleted for what is.
-    pub fn count_doubt(&mut self) {
+    /// Has what may be replaced or deleted looked at too, and says what that is.
+    pub fn count_doubt(&mut self) -> HashSet<String> {
         let all = std::mem::take(&mut self.doubt);
-        all.iter().for_each(|f| drop(self.gets.remove(f)));
-        self.moved.extend(all.iter().cloned());
         self.wild.extend(all.iter().cloned());
-        self.files.extend(all);
+        self.files.extend(all.iter().cloned());
+        all.into_iter().collect()
     }
 }
 
@@ -226,18 +226,34 @@ pub(crate) fn changes(text: &str) -> Changes {
     changes_in(text, How::Rules)
 }
 
+/// Programs that only read the files they are given.
+const READ: &[&str] = &[
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
+    "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
+    "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
+];
+// These only count for a closer look, since a refusal follows there.
+const READ_TOO: &[&str] = &[
+    "du", "df", "basename", "dirname", "readlink", "sha1sum", "sha512sum", "shasum", "b3sum", "cksum", "strings", "nm", "ldd", "od", "hexdump", "cut", "tr", "jq", "date",
+    "pwd", "which", "get-item", "gi", "get-filehash", "test-path", "resolve-path", "split-path", "join-path", "measure-object", "write-output", "write-host",
+];
+
+/// Whether this program only reads, as far as a closer look has to know.
+fn only_reads(name: &str) -> bool {
+    READ.contains(&name) || READ_TOO.contains(&name)
+}
+
+/// Whether what xargs starts only reads: a program, or a script for a shell in one word.
+fn starts_a_reader(word: &str) -> bool {
+    tokens(word, '\\').iter().all(|words| {
+        let plain: Vec<_> = words.iter().map(|t| t.text.to_lowercase()).collect();
+        let writes = words.iter().any(|t| t.file && t.text != "/dev/null");
+        !writes && !plain.iter().any(|w| w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok")) && only_reads(program(&plain[starts(&plain).max(1) - 1]))
+    })
+}
+
 fn changes_in(text: &str, how: How) -> Changes {
     let (closely, bash) = (how != How::Rules, how == How::Closed { bash: true });
-    const READ: &[&str] = &[
-        "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
-        "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
-        "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
-    ];
-    // These only count for a closer look, since a refusal follows there.
-    const READ_TOO: &[&str] = &[
-        "du", "df", "basename", "dirname", "readlink", "sha1sum", "sha512sum", "shasum", "b3sum", "cksum", "strings", "nm", "ldd", "od", "hexdump", "cut", "tr", "jq", "date",
-        "pwd", "which", "get-item", "gi", "get-filehash", "test-path", "resolve-path", "split-path", "join-path", "measure-object", "write-output", "write-host",
-    ];
     const READ_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status"];
     const MOVE: &[&str] = &[
         "mv", "cp", "rm", "rmdir", "rsync", "ln", "install", "rd", "del", "erase", "ri", "remove-item", "move", "move-item",
@@ -257,6 +273,8 @@ fn changes_in(text: &str, how: How) -> Changes {
     let (mut gets, mut whole): (HashMap<_, Vec<_>>, HashSet<_>) = Default::default();
     // All words, and whether what a program moves or deletes may stand anywhere among them.
     let (mut all, mut anywhere, mut doubt) = (Vec::new(), false, Vec::new());
+    // Whether xargs hands names to a program that may change them, and all words but the folders of a find that looks for certain names.
+    let (mut handed, mut seeks) = (false, HashSet::new());
     for escape in ['\\', '`'] {
         // Names from code count as wildcards after all if what the code prints may get to a command that changes files.
         let outside = outside(&text, escape).filter(|o| is_clear(o));
@@ -320,7 +338,21 @@ fn changes_in(text: &str, how: How) -> Changes {
             let (places_sought, names_sought) = sought.unwrap_or_default();
             let starts_sought: HashSet<String> = given[places_sought.clone()].iter().flat_map(|w| parts(w)).collect();
             starts_sought.iter().for_each(|w| finds.entry(w.clone()).or_default().extend(names_sought.iter().cloned()));
-            let is_plain = !cut && !given.iter().any(|w| w.contains(['$', '`', '(', ')', '{', '}', '[', '%']));
+            // The names in variables of known value are filled in later.
+            let is_plain = !cut && !given.iter().any(|w| closely::without_known(w).contains(['$', '`', '(', ')', '{', '}', '[', '%']));
+            if closely && !hides && is_seeker(&plain) {
+                seeks.extend(starts_sought.iter().cloned());
+            }
+            if closely && plain[..at].iter().any(|w| matches!(program(w), "xargs" | "parallel")) {
+                let last = behind_options(&given).end.max(at + 1).min(given.len()) - 1;
+                let is_script = given[last].contains(char::is_whitespace);
+                if !(if last == at && !is_script { reads } else { starts_a_reader(&given[last]) }) {
+                    // A shell can make another path from the name that it gets, and so can a word.
+                    let is_script = is_script || plain[..last].iter().any(|w| TAKE_SCRIPTS.contains(&program(w)) && program(w) != "xargs");
+                    anywhere |= is_script || given[at..].iter().any(|w| w.contains('*') && w.contains(['/', '\\']));
+                    handed = true;
+                }
+            }
             all.extend(given.iter().flat_map(|w| parts(w)));
             for &at in &places {
                 let name = program(&plain[at]);
@@ -345,11 +377,17 @@ fn changes_in(text: &str, how: How) -> Changes {
                 };
                 replaces |= takes && puts.is_none();
                 let into = if is_plain && alone { into(name, &args[at + 1..]) } else { None };
+                // Where the names come from elsewhere, all that is in the folder may be replaced, but not the folder itself.
+                let gets_any = (closely && into.is_none() && (hides || piped || !alone)).then(|| folder_for(name, &args[(at + 1).min(args.len())..])).flatten();
                 for file in puts.into_iter().flatten() {
                     found.push(file.clone());
                     wild.insert(file.clone());
                     match &into {
                         Some((to, names)) if *to == file => gets.entry(file.clone()).or_default().extend(names.iter().cloned()),
+                        _ if gets_any.as_ref() == Some(&file) => {
+                            doubt.push(file);
+                            continue;
+                        }
                         _ => _ = whole.insert(file.clone()),
                     }
                     moved.insert(file);
@@ -425,6 +463,9 @@ fn changes_in(text: &str, how: How) -> Changes {
     }
     if anywhere {
         doubt.append(&mut all);
+    } else if handed {
+        found.extend(seeks.iter().cloned());
+        doubt.extend(all.into_iter().filter(|w| !seeks.contains(w)));
     }
     gets.retain(|file, _| !whole.contains(file));
     Changes { files: unique(found), moved, wild, gets, doubt: unique(doubt), finds }
@@ -457,8 +498,13 @@ fn unpacks(name: &str, args: &[&str]) -> bool {
     }
 }
 
-/// The folder that a program copies or moves things into, and the names that they get there. Only where both stand there in full.
-fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+/// Whether this is a find that does nothing itself with what it finds.
+fn is_seeker(words: &[String]) -> bool {
+    words.iter().any(|w| program(w) == "find") && !words.iter().any(|w| ["-exec", "-ok", "-delete", "-fprint", "-fls"].iter().any(|a| w.starts_with(a)))
+}
+
+/// The folder that a program copies or moves things into.
+fn folder_for(name: &str, args: &[&str]) -> Option<String> {
     let short = |w: &str, all: &[char]| w.starts_with('-') && !w.starts_with("--") && w.contains(all);
     // With these, a link to a folder is replaced itself, or more or less than the last name of a path goes there.
     const MORE: &[&str] = &["--no-t", "--no-d", "--parents", "--rel", "--files-from", "-con"];
@@ -472,9 +518,13 @@ fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
     };
     let to = targets(name, args);
     let [to] = to[..] else { return None };
-    if odd || args.iter().any(|w| MORE.iter().any(|m| w.to_lowercase().starts_with(m))) || parts(to).ne([to.to_string()]) {
-        return None;
-    }
+    let is_odd = odd || args.iter().any(|w| MORE.iter().any(|m| w.to_lowercase().starts_with(m))) || parts(to).ne([to.to_string()]);
+    (!is_odd).then(|| to.to_string())
+}
+
+/// The same with the names that they get there. Only where both stand there in full.
+fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+    let to = folder_for(name, args)?;
     let from: Vec<_> = operands(name, args).iter().filter(|w| **w != to).flat_map(|w| parts(w)).take(MOST_NAMES + 1).collect();
     let named = |w: &String| {
         // With a slash at the end, some copy what is in the folder, and rsync does so for `host::folder` and `rsync://host/folder`.
@@ -482,7 +532,7 @@ fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
         (!w.contains("::") && !w.contains("://") && last.contains(|c: char| c.is_alphanumeric() || matches!(c, '*' | '?'))).then(|| last.to_string())
     };
     let names: Vec<_> = from.iter().map(named).collect::<Option<_>>()?;
-    (1..=MOST_NAMES).contains(&names.len()).then(|| (to.to_string(), names))
+    (1..=MOST_NAMES).contains(&names.len()).then_some((to, names))
 }
 
 /// The words of a command, by number, that are code in which `*`, `?` and `[` stand for no files, as in
@@ -729,10 +779,13 @@ pub fn goes_to(text: &str) -> Vec<Vec<String>> {
     ways
 }
 
+/// Programs that go to another folder.
+const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
+
 /// Finds them also in scripts within the text. `inside` says that the text begins in the middle of a command.
 fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String>) {
-    const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
     for (i, command) in tokens(text, escape).into_iter().enumerate() {
+        let cut = command.last().is_some_and(|t| t.cut && !t.text.ends_with('$'));
         let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
         let Some(at) = starts(&words).checked_sub(1) else { continue };
         let name = program(&words[at]).to_lowercase();
@@ -743,6 +796,8 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
             // A bare `cd` goes home. `cd -` goes back to where the command was before.
             let home = (name == "cd" && rest.is_empty()).then(|| "~".into());
             found.extend(rest.iter().find(|w| !option(w)).cloned().or(home));
+            // What stands in brackets says where, and that is not known.
+            found.extend(cut.then(|| "$".into()));
         }
         if depth < 4 {
             let before = &words[..behind_options(&words).end.max(at + 1)];
@@ -757,7 +812,7 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
     }
 }
 
-fn unique(mut all: Vec<String>) -> Vec<String> {
+fn unique<T: Clone + Eq + std::hash::Hash>(mut all: Vec<T>) -> Vec<T> {
     let mut seen = HashSet::new();
     all.retain(|f| seen.insert(f.clone()));
     all

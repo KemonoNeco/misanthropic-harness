@@ -44,6 +44,8 @@ pub struct Program {
     /// All that this file sets, whoever chose it. What its setup chose is no wish of yours, so a plan and a tune may change it, but the
     /// server gets it all the same.
     pub written: Options,
+    /// What it starts besides itself, such as an engine with its libraries, where no other file names that. No agent can change these.
+    pub starts: Vec<PathBuf>,
 }
 
 /// What a file of the server itself was made to set, by hand or by a calibration of its own. A plan and a tune leave that as it is,

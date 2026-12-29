@@ -17,8 +17,9 @@ impl Server for Quill {
     fn name(&self) -> &'static str {
         "quill"
     }
-    fn ask<'a>(&'a self, _: &'a Path, _: &'a Path) -> BoxFuture<'a, Result<Program, String>> {
-        Box::pin(async { Ok(Program { build: "quill 7".into(), options: ["room", "lanes", "spool", "aside"].map(|o| vec![o.into()]).to_vec(), ..Program::default() }) })
+    fn ask<'a>(&'a self, program: &'a Path, _: &'a Path) -> BoxFuture<'a, Result<Program, String>> {
+        let starts = Some(program.with_file_name("nib")).filter(|n| n.exists()).into_iter().collect();
+        Box::pin(async { Ok(Program { starts, build: "quill 7".into(), options: ["room", "lanes", "spool", "aside"].map(|o| vec![o.into()]).to_vec(), ..Program::default() }) })
     }
     fn context(&self) -> &'static str {
         "room"
@@ -133,6 +134,41 @@ async fn opened(dir: &tempfile::TempDir) -> Bench {
 
 fn options(all: &[(&str, &str)]) -> Options {
     all.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect()
+}
+
+/// Q25: a server can start a program that no file names, and that is as much a part of it.
+#[tokio::test]
+async fn what_the_server_starts_is_closed_too() {
+    use misan_harness::settings::Settings;
+    let dir = new();
+    let nib = dir.path().join("nib");
+    let stays = || {
+        let settings = Settings::new(&dir.path().join("home")).unwrap();
+        misan_plugin_engine::Engine::new(dir.path().join("home")).keeps_from(settings).unwrap().stays_as_it_is(&nib)
+    };
+    opened(&dir).await;
+    // Nothing is noted for a server that starts nothing else.
+    assert!(!home(&dir).file("started.json").exists());
+    std::fs::write(&nib, "engine").unwrap();
+    assert!(!stays());
+    opened(&dir).await;
+    assert!(stays());
+    std::fs::remove_file(&nib).unwrap();
+    opened(&dir).await;
+    std::fs::write(&nib, "another").unwrap();
+    assert!(!stays());
+}
+
+/// Q13: a server that makes as much room as is free has a little more or less at each start.
+#[tokio::test]
+async fn a_little_more_or_less_room_does_not_refuse_a_tune() {
+    for (room, fits) in [(960, true), (1040, true), (900, false), (1100, false)] {
+        let dir = new();
+        let b = opened(&dir).await;
+        assert!(matches!(b.tune(&mut pc(), Effort::QUICK, &[]).await.unwrap().report.outcome, Outcome::Faster));
+        let got = b.apply(&mut Pc { room: Some(room), ..pc() }, b.from_tune().await.unwrap()).await;
+        assert_eq!(got.is_ok(), fits, "{room}: {got:?}");
+    }
 }
 
 #[tokio::test]
