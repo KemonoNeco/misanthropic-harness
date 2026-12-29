@@ -33,6 +33,8 @@ struct Pc {
     /// How much single passes and whole starts differ from each other.
     noise: f64,
     start_noise: f64,
+    /// How fast it is in each pass of a start with any settings, since they don't do the same work.
+    passes: [f64; 3],
     /// How much faster it gets in an hour.
     drift: f64,
     takes: Duration,
@@ -73,6 +75,7 @@ impl Pc {
             factors: BTreeMap::new(),
             noise: 0.0,
             start_noise: 0.0,
+            passes: [1.0; 3],
             drift: 0.0,
             takes: Duration::from_secs(30),
             slows: 1.0,
@@ -159,12 +162,12 @@ impl Lab for Pc {
                 (read, write) = (read / 2.0, write / 2.0);
             }
             let all = (1.0 + self.start_noise * self.dice.bell()) * (1.0 + self.drift * self.now.as_secs_f64() / 3600.0);
-            let mut sample = || {
-                let mut one = |x: f64| x * all * (1.0 + self.noise * self.dice.bell());
+            let mut sample = |work: f64| {
+                let mut one = |x: f64| x * work * all * (1.0 + self.noise * self.dice.bell());
                 let (read, write) = (one(read), one(write));
                 Speeds { read, write, turn: 3600.0 / (self.round.0 / read + self.round.1 / write) }
             };
-            let samples = vec![sample(), sample(), sample()];
+            let samples = self.passes.map(&mut sample).to_vec();
             let took = on_card.map_or(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()], |(_, took)| took);
             Ok(Measured { samples, memory_mb: Some(took).filter(|mb| *mb > 0), context: on_card.map(|(_, took)| took), ..Measured::default() })
         })();
@@ -311,33 +314,33 @@ fn the_speeds_before_and_after_come_from_all_rounds_of_the_last_check() {
     assert!(matches!(&verdict, Recheck::TuneAgain(why) if why.contains("writes at 58%")), "{verdict:?}");
 }
 
-/// Q8, and that it is no use of a tuner that finds nothing.
+/// Q8, and that it is no use of a tuner that finds nothing. Also where the passes of a start do very different work.
 #[test]
 fn identical_settings_seldom_win_and_faster_ones_mostly_do() {
-    for (effort, noise, start_noise, least) in [
-        (Effort::QUICK, 0.03, 0.0, 800),
-        (Effort::QUICK, 0.03, 0.03, 600),
-        (Effort::QUICK, 0.01, 0.0, 970),
-        (Effort::THOROUGH, 0.03, 0.0, 850),
-        (Effort::THOROUGH, 0.03, 0.03, 600),
-        (Effort::THOROUGH, 0.01, 0.0, 990),
+    let (same, other) = ([1.0; 3], [0.8, 1.0, 1.3]);
+    for (effort, noise, start_noise, passes, least) in [
+        (Effort::QUICK, 0.03, 0.0, same, 800),
+        (Effort::QUICK, 0.03, 0.03, same, 600),
+        (Effort::QUICK, 0.01, 0.0, same, 970),
+        (Effort::QUICK, 0.03, 0.0, other, 800),
+        (Effort::QUICK, 0.01, 0.0, other, 970),
+        (Effort::THOROUGH, 0.03, 0.0, same, 850),
+        (Effort::THOROUGH, 0.03, 0.03, same, 600),
+        (Effort::THOROUGH, 0.01, 0.0, same, 990),
+        (Effort::THOROUGH, 0.03, 0.0, other, 850),
     ] {
         // Alike in what they are for, so that a check of several winners is judged by that.
         let alike = FIVE.map(|(option, value, _)| (option, value, Aim::Read));
         let (mut lucky, mut lucky_alike, mut found) = (0, 0, 0);
         for seed in 0..1000 {
-            let mut pc = Pc::new(seed);
-            (pc.noise, pc.start_noise) = (noise, start_noise);
-            lucky += (run(&mut pc, effort, &Options::new(), &tries(&FIVE)).outcome == Outcome::Faster) as u32;
-            let mut pc = Pc::new(seed + 9000);
-            (pc.noise, pc.start_noise) = (noise, start_noise);
-            lucky_alike += (run(&mut pc, effort, &Options::new(), &tries(&alike)).outcome == Outcome::Faster) as u32;
-            let mut pc = Pc::new(seed + 5000).faster("a=1", 1.0, 1.25);
-            (pc.noise, pc.start_noise) = (noise, start_noise);
-            let r = run(&mut pc, effort, &Options::new(), &tries(&FIVE[..1]));
+            let pc = |seed| Pc { noise, start_noise, passes, ..Pc::new(seed) };
+            let won = |tries: &Tries| (run(&mut pc(seed), effort, &Options::new(), tries).outcome == Outcome::Faster) as u32;
+            lucky += won(&tries(&FIVE));
+            lucky_alike += won(&tries(&alike));
+            let r = run(&mut pc(seed + 5000).faster("a=1", 1.0, 1.25), effort, &Options::new(), &tries(&FIVE[..1]));
             found += (r.changes == options(&[("a", "1")])) as u32;
         }
-        println!("{effort:?} {noise} {start_noise}: {lucky} and {lucky_alike} of 1000 by luck, {found} of 1000 found");
+        println!("{effort:?} {noise} {start_noise} {passes:?}: {lucky} and {lucky_alike} of 1000 by luck, {found} of 1000 found");
         assert!(lucky <= 50 && lucky_alike <= 50 && found >= least, "{lucky} and {lucky_alike} of 1000 won by luck, {found} of 1000 were found");
     }
 }

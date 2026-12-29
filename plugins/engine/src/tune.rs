@@ -93,20 +93,24 @@ impl Measured {
         Speeds { read: of(Aim::Read), write: of(Aim::Write), turn: of(Aim::Turn) }
     }
 
-    /// How far the samples lie from each other, as a part of their middle: the largest of the three speeds.
-    pub fn noise(&self) -> f64 {
-        [Aim::Read, Aim::Write, Aim::Turn].into_iter().map(|a| self.spread(a).0.sqrt()).fold(0.0, f64::max)
+    /// How much faster this is than `old`. The passes don't do the same work, so each is compared with the same one of the other.
+    fn by(&self, old: &Measured, aim: Aim) -> f64 {
+        median(self.samples.iter().zip(&old.samples).map(|(new, old)| new.of(aim) / old.of(aim)))
     }
 
-    /// The variance of one speed, and how many samples it is worth.
-    fn spread(&self, aim: Aim) -> (f64, f64) {
+    /// How far the samples lie from each other, as a part of their middle: the largest of the three speeds. The passes don't do the
+    /// same work, so a part of that is no noise of the computer.
+    pub fn noise(&self) -> f64 {
         let n = self.samples.len() as f64;
         if n < 2.0 {
-            return (0.0, 0.0);
+            return 0.0;
         }
-        let mean = self.samples.iter().map(|s| s.of(aim)).sum::<f64>() / n;
-        let sum: f64 = self.samples.iter().map(|s| (s.of(aim) / mean - 1.0).powi(2)).sum();
-        (sum / (n - 1.0), n - 1.0)
+        let spread = |aim| {
+            let mean = self.samples.iter().map(|s| s.of(aim)).sum::<f64>() / n;
+            let sum: f64 = self.samples.iter().map(|s| (s.of(aim) / mean - 1.0).powi(2)).sum();
+            (sum / (n - 1.0)).sqrt()
+        };
+        SPEEDS.into_iter().map(spread).fold(0.0, f64::max)
     }
 }
 
@@ -215,8 +219,8 @@ enum End {
     Enough(String),
 }
 
-/// Old and new speeds, for each round.
-type Pairs = Vec<(Speeds, Speeds)>;
+/// New by old for each speed, in the order of `SPEEDS` and for each round.
+type Pairs = Vec<[f64; 3]>;
 
 struct Tuning<'a> {
     lab: &'a mut dyn Lab,
@@ -234,7 +238,7 @@ struct Tuning<'a> {
     /// What was free before the first start, in all and on the cards.
     had_mb: Option<u64>,
     had_card_mb: Option<u64>,
-    /// All samples so far, to know the noise of this computer: sums of squares and what they are worth, for each speed.
+    /// The noise of this computer, from all comparisons so far: sums of squares and what they are worth, for each speed.
     noise: [(f64, f64); 3],
     last_old: Option<Measured>,
 }
@@ -349,11 +353,30 @@ impl<'a> Tuning<'a> {
         }
         self.longest = self.longest.max(self.spent().saturating_sub(began));
         self.took_mb = self.took_mb.or(m.memory_mb);
-        for (aim, all) in SPEEDS.into_iter().zip(&mut self.noise) {
-            let (variance, worth) = m.spread(aim);
-            *all = (all.0 + variance * worth, all.1 + worth);
-        }
         Ok(m)
+    }
+
+    /// Learns the noise of this computer from several starts. The passes of a start don't do the same work, so each is compared
+    /// with the same pass of the other starts. What makes one of them slower with all settings is no noise.
+    fn learn(&mut self, starts: &[&Measured]) {
+        let passes = starts.iter().map(|m| m.samples.len()).min().unwrap_or(0);
+        if starts.len() < 2 || passes < 2 {
+            return;
+        }
+        for (aim, all) in SPEEDS.into_iter().zip(&mut self.noise) {
+            let mean = |all: &mut dyn Iterator<Item = f64>, n: usize| all.sum::<f64>() / n as f64;
+            // Each start as parts of its own middle, since its settings can be faster than others.
+            let starts: Vec<Vec<f64>> = starts.iter().map(|m| {
+                let speeds: Vec<f64> = m.samples[..passes].iter().map(|s| s.of(aim)).collect();
+                let middle = mean(&mut speeds.iter().copied(), passes);
+                speeds.into_iter().map(|s| s / middle).collect()
+            }).collect();
+            for pass in 0..passes {
+                let usual = mean(&mut starts.iter().map(|s| s[pass]), starts.len());
+                all.0 += starts.iter().map(|s| (s[pass] - usual).powi(2)).sum::<f64>();
+            }
+            all.1 += ((starts.len() - 1) * (passes - 1)) as f64;
+        }
     }
 
     fn noise(&self, aim: Aim) -> f64 {
@@ -392,23 +415,24 @@ impl<'a> Tuning<'a> {
                 let (old, new) = (shown(o.context), shown(n.context));
                 return Err(End::Skip(format!("A conversation can have {new} with it and {old} without, so the two can't be compared.")));
             }
-            let (o, n) = (o.speeds(), n.speeds());
-            pairs.push((o, n));
-            result.rounds.push(n.of(aim) / o.of(aim));
+            pairs.push(SPEEDS.map(|a| n.by(o, a)));
+            result.rounds.push(n.by(o, aim));
             let lost = result.rounds.iter().filter(|r| **r <= 1.0).count();
             if result.rounds[round] < 1.0 - CLEARLY_SLOWER || lost > self.effort.rounds - self.effort.wins {
                 break;
             }
         }
+        self.learn(&olds.iter().chain(&news).collect::<Vec<_>>());
         // The old settings did not change, so what they gained or lost is the computer's.
         let drift = match (olds.first(), olds.last()) {
-            (Some(a), Some(b)) => (b.speeds().of(aim) / a.speeds().of(aim) - 1.0).abs(),
+            (Some(a), Some(b)) => (b.by(a, aim) - 1.0).abs(),
             _ => 0.0,
         };
         result.needed = GAIN.max(2.0 * self.noise(aim)).max(2.0 * drift);
         let gain = median(result.rounds.iter().copied()) - 1.0;
         let wins = result.rounds.iter().filter(|r| **r > 1.0).count();
-        let loss = SPEEDS.into_iter().filter(|a| *a != aim).map(|a| median(pairs.iter().map(|(o, n)| n.of(a) / o.of(a))) - 1.0).fold(0.0, f64::min);
+        let others = (0..SPEEDS.len()).filter(|i| SPEEDS[*i] != aim);
+        let loss = others.map(|i| median(pairs.iter().map(|p| p[i])) - 1.0).fold(0.0, f64::min);
         let percent = |x: f64| format!("{:.1}%", x * 100.0);
         result.why = if result.rounds.len() < self.effort.rounds || wins < self.effort.wins {
             format!("It was not faster in enough rounds ({wins} of {}).", self.effort.rounds)
