@@ -1001,7 +1001,8 @@ saves prompts with any keys in them.
 
 **What each T rests on.** The tests of [plugins/engine](../plugins/engine/tests) name their criteria, but for Q1, Q2 and Q37 (tests of the harness and the programs) and Q26
 and Q29 ([prefix.rs](../crates/harness/tests/prefix.rs)). They use a stand-in for the server and simulated computers. A build of `llama-server` for the processor was also measured,
-tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphics card, on Windows, or with Strata.
+tuned, set up and undone by hand, with a tiny model. What `misan --record` kept was the same as in the log of that server (Q1): tokens, times
+and cached tokens, in both formats. It guessed no tokens there, so accepted guesses rest on the tests. Nothing was run on a graphics card, on Windows, or with Strata.
 
 **Limits of what is built**
 - Q37: the Discord bot does not ask for the size if `--picked` lets another model take the place of the first, since that could hold less.
@@ -1032,7 +1033,7 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
 - Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
   stays the same. A summary of the conversation starts a new one, too.
 
-**Open, with your computer:** Q1 against the log of your server, Q27, Q28, Q30, Q31, Q33 to Q35, and the M part of Q12 and Q23.
+**Open, with your computer:** all that is marked M: Q27, Q28, Q30, Q31, Q33 to Q35, and the M part of Q12 and Q23.
 
 ## Order of work
 
