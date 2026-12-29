@@ -455,3 +455,34 @@ async fn a_round_whose_time_runs_out_can_still_end_in_order() {
         assert!(if ok { log == "Found two masts." } else { log.contains("took longer") && log.contains("Two are of oak.") }, "{log}");
     }
 }
+
+#[tokio::test]
+async fn what_a_round_saved_counts_though_its_last_word_never_comes() {
+    /// Hangs until it hears that the time is over, gives one reply with a call, and hangs again.
+    struct Once(fn() -> Reply, Mutex<bool>);
+    impl Model for Once {
+        fn name(&self) -> &str {
+            "once"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let is_over = format!("{:?}", r.messages).contains("The time for this turn is over");
+            let now = is_over && !std::mem::replace(&mut *self.1.lock().unwrap(), is_over);
+            Box::pin(async move { if now { Ok((self.0)()) } else { std::future::pending().await } })
+        }
+    }
+    let ends = || calls(&[("EndRound", json!({"did": "Found two masts.", "next": "Count them."}))]);
+    let only_says = || Reply { text: "Two are of oak.".into(), ..calls(&[("Glob", json!({"pattern": "*"}))]) };
+    let all: [(fn() -> Reply, _); 2] = [(ends, true), (only_says, false)];
+    for (last, ok) in all {
+        let w = World::new(rhythm());
+        w.task("masts", json!({})).await;
+        let c = Config::new(Arc::new(Once(last, Mutex::default())), Settings::new(&w.dir.path().join("work")).unwrap(), Arc::new(Yes));
+        // So short that the time for ending it is all that is left.
+        let how = How { steps: 5, tokens: 100_000, time: Some(Duration::from_secs(4)), ..How::default() };
+        let done = round(c, &w.beat, "masts", how).await;
+        let t = w.beat.task("masts").unwrap();
+        assert_eq!((done.is_ok(), t.failures == 0, t.running), (ok, ok, false), "{done:?}");
+        assert_eq!(t.next, if ok { "Count them." } else { "Look around." });
+        assert!(t.log[0].text.contains(if ok { "Found two masts." } else { "Two are of oak." }), "{}", t.log[0].text);
+    }
+}

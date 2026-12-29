@@ -149,6 +149,44 @@ async fn a_hanging_tool_ends_at_the_time_limit() {
     assert!(text_of(&model, 1).contains("time for this turn is over"));
 }
 
+/// Such a process has lost its parent, and is in a session of its own.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_hanging_command_cut_loose_ends_with_it() {
+    let w = World::new();
+    w.user.will(Answer::Yes);
+    let command = "(setsid sleep 81101 &); (setsid sh -c 'setsid sleep 81102 & exit' &); echo > begun; sleep 81103";
+    let model = Does::new(move |_, n| if n == 0 { calls(&[bash(command)]) } else { says("It hung.") });
+    let mut c = w.config(model);
+    (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_millis(1_500)), 2);
+    let mut a = session::start(c).await.unwrap();
+    assert_eq!(a.say("do it", &mut |_| {}).await.unwrap(), Ended::StepLimit);
+    assert!(w.root.join("begun").exists());
+    let mut left = vec![];
+    for n in ["81101", "81102", "81103"] {
+        if !is_gone(&format!("sleep {n}")).await {
+            left.push(n);
+        }
+    }
+    let _ = std::process::Command::new("pkill").args(["-f", "^sleep 8110[123]$"]).status();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// Such as a program that keeps keys for later commands.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn what_a_finished_command_cut_loose_goes_on() {
+    let w = World::new();
+    w.user.will(Answer::Yes);
+    let command = "(setsid sleep 81104 > /dev/null 2>&1 &); sleep 0.5; echo ready";
+    let model = Does::new(move |_, n| if n == 0 { calls(&[bash(command)]) } else { says("ok") });
+    let mut a = session::start(w.config(model)).await.unwrap();
+    assert_eq!(a.say("do it", &mut |_| {}).await.unwrap(), Ended::Answer("ok".into()));
+    let goes_on = runs("sleep 81104");
+    let _ = std::process::Command::new("pkill").args(["-f", "^sleep 81104$"]).status();
+    assert!(goes_on);
+}
+
 fn text_of(m: &Does, n: usize) -> String {
     format!("{:?}", m.sent.lock().unwrap()[n].1)
 }
@@ -423,6 +461,45 @@ async fn a_sub_agent_at_its_limit_reports_what_it_has() {
     assert!(model.last().contains("reached its limit") && model.last().contains("Two of three masts are of oak."), "{}", model.last());
     // 1 and 1 of the main agent, 4 and 1 of the other.
     assert_eq!(model.count(), 7);
+}
+
+#[tokio::test]
+async fn a_sub_agent_that_is_waited_for_reports_before_the_time_of_its_starter_is_over() {
+    // Its last word, or one next to a call after which it says nothing more.
+    for hangs in [false, true] {
+        let w = World::new();
+        let model = Arc::new(Quiet(move |r: &Request| match text(r) {
+            t if t.contains("SUB") && !t.contains("the task") => match (t.contains(NOTE), t.contains("Two masts found.")) {
+                (false, _) => None,
+                (true, false) if hangs => Some(Reply { text: "Two masts found.".into(), ..glob(1).unwrap() }),
+                (true, false) => says("Two masts found.").ok(),
+                (true, true) => None,
+            },
+            t if t.contains("Two masts found.") => says("fine").ok(),
+            t if t.contains(NOTE) => says("It is lost.").ok(),
+            _ => calls(&[("Agent", json!({"description": "masts", "prompt": "SUB look at the masts", "name": "looker"}))]).ok(),
+        }));
+        let mut c = w.config(model);
+        (c.options.max_time, c.options.wrap_up) = (Some(Duration::from_secs(3)), 2);
+        let mut a = session::start(c).await.unwrap();
+        let begun = Instant::now();
+        assert_eq!(a.say("the task", &mut |_| {}).await.unwrap(), Ended::Answer("fine".into()), "{:?}", a.messages());
+        assert!(begun.elapsed() < Duration::from_secs(3), "{:?}", begun.elapsed());
+        check_order(a.messages().split_last().unwrap().1);
+    }
+}
+
+/// Answers what the function gives, and never if that is nothing.
+struct Quiet<F>(F);
+
+impl<F: Fn(&Request) -> Option<Reply> + Send + Sync> Model for Quiet<F> {
+    fn name(&self) -> &str {
+        "hangs"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let reply = (self.0)(&r);
+        Box::pin(async move { if let Some(r) = reply { Ok(r) } else { std::future::pending().await } })
+    }
 }
 
 #[tokio::test]

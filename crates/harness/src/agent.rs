@@ -42,7 +42,7 @@ pub struct Options {
     pub wrap_up: u32,
     /// How long a turn may take. What still runs then is stopped, also a question to the user, and the turn ends like at its limit of
     /// steps. Background tasks go on. The replies for saving get [a bit more](wrap_up_time) on top. A message by the user begins
-    /// the time and the steps anew.
+    /// the time and the steps anew. A sub-agent that another agent waits for ends sooner, so that its report still arrives.
     pub max_time: Option<Duration>,
     /// Sums up the conversation before a request of about this many tokens. Unset, that follows from what the
     /// [model](Model::window) can hold: an eighth of it stays free, and it is never more than 256,000. `u64::MAX` waits
@@ -142,6 +142,20 @@ const INTERRUPTED: &str = "The call was interrupted. It may have done part of it
 /// most 5 minutes.
 pub fn wrap_up_time(max: Duration) -> Duration {
     (max / 10).clamp(Duration::from_secs(3), Duration::from_secs(5 * 60))
+}
+
+tokio::task_local! {
+    /// When the step ends in which this runs, if it has an end. An agent that the step waits for looks here.
+    static STEP_ENDS: Option<tokio::time::Instant>;
+}
+
+/// The time for an agent that another one waits for: when its work ends, and when its wrap-up does. Both come before the step of the
+/// other one ends, since everything that is still at work then is dropped, with what it found.
+fn within_step() -> Option<(tokio::time::Instant, tokio::time::Instant)> {
+    let ends = STEP_ENDS.try_with(|t| *t).ok().flatten()?;
+    let left = ends.saturating_duration_since(tokio::time::Instant::now());
+    let wrap_up = wrap_up_time(left).min(left / 2);
+    Some((ends - wrap_up, ends - wrap_up / 10))
 }
 
 /// What the work gives, or nothing if the time is over before. Dropping it stops what it waits for.
@@ -1042,7 +1056,10 @@ impl Agent {
         if let Some(Message::Assistant(_)) = self.messages.last() {
             self.note("Go on from where you stopped.".into());
         }
-        let begin = |max: Option<Duration>| max.and_then(|t| tokio::time::Instant::now().checked_add(t));
+        let begin = |max: Option<Duration>| {
+            let own = max.and_then(|t| tokio::time::Instant::now().checked_add(t));
+            own.into_iter().chain(within_step().map(|(work, _)| work)).min()
+        };
         let (mut steps, mut until, mut is_late) = (0, begin(self.options.max_time), false);
         let end = loop {
             match self.take_messages(false).await {
@@ -1060,9 +1077,11 @@ impl Agent {
                     break Ok(Ended::StepLimit);
                 }
                 self.begin_wrap_up(is_late);
+                let last = within_step().map(|(_, wrap_up)| wrap_up);
                 // From now on if the time is over, and else from when it would be.
                 let from = until.map(|t| t.max(tokio::time::Instant::now()));
-                until = from.zip(self.options.max_time).and_then(|(t, max)| t.checked_add(wrap_up_time(max)));
+                let own = from.zip(self.options.max_time).and_then(|(t, max)| t.checked_add(wrap_up_time(max)));
+                until = own.into_iter().chain(last).min();
                 (steps, is_late) = (0, false);
             }
             steps += 1;
@@ -1077,7 +1096,7 @@ impl Agent {
             let step = Box::pin(async {
                 self.wait_for_store().await?;
                 // Also for the reviewer, the helpers and the sub-agents that it waits for.
-                self.guard.shared().asker(self.awaited).asks(self.step(&mut hear)).await
+                STEP_ENDS.scope(until, self.guard.shared().asker(self.awaited).asks(self.step(&mut hear))).await
             });
             let mut done = match stopped.unless_stopped(within(until, step)).await {
                 Some(Some(done)) => Some(done),
