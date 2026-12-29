@@ -8,6 +8,7 @@ use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, 
 use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Money, Paid, Price};
 use misan_testkit::{says, Kit};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,28 +151,23 @@ async fn what_may_have_come_from_the_cache_costs_the_full_price() {
     assert!(month.to_string().contains("100000 tokens in, not known how many from the cache, 1000 out"), "{month}");
 }
 
-/// Older builds can use the same folder. They need a number, and wrote a 0 also where the service had said nothing.
+/// Older builds kept the count in a file, and wrote a 0 there also where the service had said nothing.
 #[tokio::test]
 async fn a_cache_that_an_older_build_counted_as_nothing_is_not_known() {
-    let home = tempfile::tempdir().unwrap();
+    let (home, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let says = |cached| Arc::new(Service { says: Some(Usage { input: 100, cached, output: 1 }), ..Service::default() });
     let open = || budget(home.path(), Money::dollars(50));
-    ask(&Paid::new("cloud", "s.example", says(None), open(), PRICE), "a", None).await.unwrap();
-    let file = home.path().join("budget/budget.json");
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains("\"cached\":0") || text.contains("\"cached\": 0"), "{text}");
-    // As the older build would write it, which knows none of the marks.
-    let mut all: serde_json::Value = serde_json::from_str(&text).unwrap();
-    for month in all["months"].as_object_mut().unwrap().values_mut() {
-        let used = month["models"]["cloud"].as_object_mut().unwrap();
-        used.remove("cache_told").unwrap();
-        used["usage"].as_object_mut().unwrap().remove("cache_not_told").unwrap();
-    }
-    std::fs::write(&file, all.to_string()).unwrap();
-    assert!(open().this_month().unwrap().to_string().contains("not known how many from the cache"));
+    let month = budget(other.path(), Money::dollars(50)).this_month().unwrap().month;
+    let used = json!({"at": "s.example", "requests": 1, "usage": {"input": 100, "cached": 0, "output": 1}, "cost": 1});
+    let old = json!({"months": {month: {"models": {"cloud": used}, "told": false}}, "open": {}, "next": 2});
+    std::fs::create_dir_all(home.path().join("budget")).unwrap();
+    std::fs::write(home.path().join("budget/budget.json"), old.to_string()).unwrap();
+    let text = open().this_month().unwrap().to_string();
+    assert!(text.contains("for 1 requests, 100 tokens in, not known how many from the cache"), "{text}");
     // From here on it is known.
     ask(&Paid::new("cloud", "s.example", says(Some(0)), open(), PRICE), "a", None).await.unwrap();
-    assert!(open().this_month().unwrap().to_string().contains("200 tokens in, 0 from the cache"));
+    let text = open().this_month().unwrap().to_string();
+    assert!(text.contains("200 tokens in, 0 from the cache"), "{text}");
 }
 
 #[tokio::test]
