@@ -83,6 +83,8 @@ impl Program {
         let project = crate::settings::native(settings.project());
         let mut wrap = CommandWrap::with_new(&self.path, |c| {
             settings.env.strip(c, &crate::effects::programs(command));
+            // Else `cd -` and `~-` lead to where the user was before, and the check of the command knows nothing of that.
+            c.env_remove("OLDPWD");
             if self.is_bash && cfg!(windows) {
                 // Git Bash changes backslashes, quotes and line ends in its arguments, but not in its environment.
                 // The variable is put into the text and removed before the command runs.

@@ -448,6 +448,21 @@ async fn long_output_is_not_cut_inside_a_character() {
 }
 
 #[tokio::test]
+async fn a_command_can_not_go_back_to_where_the_user_was_before() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let before = tempfile::tempdir().unwrap();
+    std::fs::write(before.path().join("k.txt"), "private word").unwrap();
+    // As the shell of the user leaves it, here for the whole test program.
+    std::env::set_var("OLDPWD", before.path());
+    r.put("sub/k.txt", "mine");
+    for c in ["cat ~-/k.txt", "cat $OLDPWD/k.txt", "cd - && cat k.txt"] {
+        let out = shell(&mut r, "Bash", c).await;
+        assert!(out.error && !out.text.contains("private word"), "{c}: {}", out.text);
+    }
+    assert!(shell(&mut r, "Bash", "cd sub; cd ..; cat ~-/k.txt").await.text.contains("mine"));
+}
+
+#[tokio::test]
 async fn bash_gets_exactly_the_text_that_was_approved() {
     let mut r = Rig::with(|s| s.allow("Bash").unwrap());
     r.put("s.sh", "echo one");

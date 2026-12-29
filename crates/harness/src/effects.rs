@@ -7,22 +7,27 @@
 mod network;
 
 use crate::guard::{authority, is_here};
+use crate::settings::fold;
 use misan_gate::XEffect;
 pub(crate) use network::uses_network;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// Everything in a command that may be a file on this computer, such as `.env` in `curl -F file=@.env`. Not the key that a
 /// program only uses to get in, and not places on another computer, such as `host:.env`. The home folder is written `~`,
 /// however the command names it.
 pub fn files(text: &str) -> Vec<String> {
-    let text = homes(text);
+    unique(homes(text).iter().flat_map(|t| files_in(t)).collect())
+}
+
+fn files_in(text: &str) -> Vec<String> {
     let mut found = Vec::new();
     // `simple` cuts words at brackets, also in quotes, so each word that looks like a path is looked at whole too.
-    let quoted: Vec<Vec<String>> = ['\\', '`'].into_iter().flat_map(|escape| tokens(&text, escape))
+    let quoted: Vec<Vec<String>> = ['\\', '`'].into_iter().flat_map(|escape| tokens(text, escape))
         .map(|words| words.into_iter().map(|t| t.text).collect()).collect();
-    let with_spaces = spaced(&text, quoted.iter().flatten());
+    let with_spaces = spaced(text, quoted.iter().flatten());
     let whole = |w: &String| is_path(w) && !w.contains(char::is_whitespace);
-    for (words, cut) in simple(&text).into_iter().map(|w| (w, true)).chain(quoted.into_iter().map(|w| (w, false))) {
+    for (words, cut) in simple(text).into_iter().map(|w| (w, true)).chain(quoted.into_iter().map(|w| (w, false))) {
         let any = |names: &[&str]| words.iter().any(|w| names.contains(&program(w).to_lowercase().as_str()));
         let (enters, remote, curl) = (any(&["ssh", "scp", "sftp"]), any(REMOTE), any(&["curl"]));
         let uses = |w: &String| (enters && w == "-i") || matches!(w.as_str(), "--key" | "--cert" | "--netrc-file");
@@ -42,20 +47,26 @@ pub fn files(text: &str) -> Vec<String> {
         let also: Vec<_> = found.iter().filter_map(|f| without_dots(f)).collect();
         found.extend(also);
     }
-    also_with_slashes(&text, &mut found);
-    unique(found)
+    also_with_slashes(text, &mut found);
+    found
+}
+
+/// Whether a text holds one of these names, also with quotes, escapes or the end of a line in the middle, as in `p\wsh`.
+pub(crate) fn mentions(text: &str, names: &[&str]) -> bool {
+    let holds = |text: &str| names.iter().any(|n| text.contains(n));
+    let lines = || text.replace("\r\n", "\n").replace("\\\n", "").replace("`\n", "");
+    holds(text) || holds(&lines().replace(['\'', '"', '\\', '`', '^'], ""))
 }
 
 /// Whether a command may start PowerShell, whichever tool runs it.
 pub(crate) fn has_powershell(text: &str) -> bool {
-    let text = text.to_lowercase();
-    text.contains("pwsh") || text.contains("powershell")
+    mentions(&text.to_lowercase(), &["pwsh", "powershell"])
 }
 
 /// Whether it may start a program that takes a backslash for a slash and names in any letter case, outside Windows too:
 /// PowerShell, or a program of Windows under WSL.
 pub(crate) fn like_windows(text: &str) -> bool {
-    has_powershell(text) || text.to_lowercase().contains(".exe")
+    mentions(&text.to_lowercase(), &["pwsh", "powershell", ".exe"])
 }
 
 /// Adds each path as PowerShell opens it. It takes `\` for `/` on every system, while everything else takes it for a part of
@@ -155,7 +166,8 @@ pub fn read_files(text: &str) -> Vec<String> {
 /// The same with what `files` found in the text, which takes a while for a long one.
 pub(crate) fn read_files_of(text: &str, files: &[String]) -> Vec<String> {
     let mut found: Vec<_> = files.iter().filter(|f| is_path(f)).cloned().collect();
-    plain_files(&homes(text), 0, &mut HashMap::new(), &mut found);
+    let mut seen = HashMap::new();
+    homes(text).iter().for_each(|t| plain_files(t, 0, &mut seen, &mut found));
     also_with_slashes(text, &mut found);
     unique(found)
 }
@@ -167,6 +179,17 @@ const MOST_PLACES: usize = 16;
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
 /// The third holds those in which some shell or program may take `*`, `?` and `[` for wildcards.
 pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
+    let (mut found, mut moved, mut wild) = (Vec::new(), HashSet::new(), HashSet::new());
+    for text in homes(text) {
+        let (files, moves, stars) = changed_in(&text);
+        found.extend(files);
+        moved.extend(moves);
+        wild.extend(stars);
+    }
+    (unique(found), moved, wild)
+}
+
+fn changed_in(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
@@ -181,7 +204,7 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
     // A letter in a group of short options, such as the `i` in `-Ei`.
     let short = |w: &str, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
     // The braces that find and xargs put a name in don't end the command, and could be any name.
-    let text = homes(text).replace("{}", "*");
+    let text = text.replace("{}", "*");
     let (mut found, mut moved, mut wild) = (Vec::new(), HashSet::new(), HashSet::new());
     for escape in ['\\', '`'] {
         // Names from code count as wildcards after all if what the code prints may get to a command that changes files.
@@ -292,7 +315,7 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
     also_with_slashes(&text, &mut found);
     also_with_slashes(&text, &mut moved);
     also_with_slashes(&text, &mut wild);
-    (unique(found), moved, wild)
+    (found, moved, wild)
 }
 
 /// The words of a command, by number, that are code in which `*`, `?` and `[` stand for no files, as in
@@ -480,18 +503,17 @@ fn replaced(name: &str, args: &[&str]) -> Vec<String> {
 /// The folders that a command goes to, in order, for finding what its other words stand for. There is a list for each way
 /// to read the command, since it is not known which shell runs it.
 pub fn goes_to(text: &str) -> Vec<Vec<String>> {
-    let text = homes(text);
-    let mut ways: Vec<_> = ['\\', '`'].map(|escape| {
+    let mut ways = Vec::new();
+    for (text, escape) in homes(text).iter().flat_map(|t| [(t, '\\'), (t, '`')]) {
         let mut found = Vec::new();
-        go(&text, escape, false, 0, &mut found);
-        found
-    }).into();
-    if !cfg!(windows) && like_windows(&text) {
+        go(text, escape, false, 0, &mut found);
+        ways.push(found);
+    }
+    if !cfg!(windows) && like_windows(text) {
         let also: Vec<Vec<String>> = ways.iter().map(|w| w.iter().map(|f| f.replace('\\', "/")).collect()).collect();
         ways.extend(also);
     }
-    ways.dedup();
-    ways
+    unique(ways)
 }
 
 /// Finds them also in scripts within the text. `inside` says that the text begins in the middle of a command.
@@ -522,7 +544,7 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
     }
 }
 
-fn unique(mut all: Vec<String>) -> Vec<String> {
+fn unique<T: Clone + Eq + Hash>(mut all: Vec<T>) -> Vec<T> {
     let mut seen = HashSet::new();
     all.retain(|f| seen.insert(f.clone()));
     all
@@ -550,25 +572,59 @@ fn is_path(word: &str) -> bool {
     word.contains(['/', '\\', '.', '~'])
 }
 
-/// The text with each way to name the home folder as `~`, such as `$HOME`, `${env:USERPROFILE}`, `%USERPROFILE%` and
-/// `~name`. The folders that Bash calls `~+`, `~-` and `~1` are ones that the command is or was in, so they become `.`.
-fn homes(text: &str) -> String {
-    let text = tildes(text);
-    let text = text.as_str();
-    let (mut all, mut rest) = (String::with_capacity(text.len()), text);
-    while let Some(at) = rest.find(['$', '%']) {
-        let len = home_at(&rest[at..]);
-        all += &rest[..at];
-        all.push_str(if len.is_some() { "~" } else { &rest[at..at + 1] });
-        rest = &rest[at + len.unwrap_or(1)..];
+/// The text with each way to name the home folder as `~`, such as `$HOME`, `${env:USERPROFILE}` and `%USERPROFILE%`, in
+/// each way it may be read: with `~name` and the like as they are, with them read as Bash does, and with names that Bash
+/// leaves as they are. A folder can have such a name, so `'~1/../a'` may be in the project. Mostly these are all the same.
+fn homes(text: &str) -> Vec<String> {
+    if !text.contains(['~', '$', '%']) {
+        return vec![text.into()];
     }
-    all + rest
+    unique(vec![home(text, false), home(&tildes(text), false), home(text, true)])
 }
 
+/// With `literal`, one in quotes stays, as `'$HOME'` and `"~"` do in Bash, and so does one that only shells of Windows
+/// know, unless the text starts one of these.
+fn home(text: &str, literal: bool) -> String {
+    let only_bash = literal && !cfg!(windows) && !like_windows(text);
+    let (mut all, mut from) = (String::with_capacity(text.len()), 0);
+    // The quote that is open, and whether it has just begun.
+    let (mut quote, mut begins) = (None, false);
+    let mut chars = text.char_indices();
+    while let Some((at, c)) = chars.next() {
+        let first = std::mem::take(&mut begins);
+        match c {
+            '\\' if literal && quote != Some('\'') && !text[at + 1..].starts_with('~') => _ = chars.next(),
+            '\'' | '"' if quote.is_none() => (quote, begins) = (Some(c), true),
+            '\'' | '"' if quote == Some(c) => quote = None,
+            '$' | '%' if at >= from => {
+                let Some(len) = home_at(&text[at..]) else { continue };
+                let stays = literal && first && quote == Some('\'');
+                if !(stays || only_bash && (c == '%' || text[at..at + len].contains(':'))) {
+                    all += &text[from..at];
+                    all.push('~');
+                    from = at + len;
+                }
+            }
+            // A quote on either side of it is enough, or an escape before it.
+            '~' if literal && (text[..at].ends_with(['\'', '"', '\\']) || text[at + 1..].starts_with(['\'', '"'])) => {
+                all += &text[from..at];
+                all += "./";
+                from = at;
+            }
+            _ => {}
+        }
+    }
+    all + &text[from..]
+}
+
+/// The text with `~name` of this user as `~`. The folders that Bash calls `~+`, `~-` and `~1` are ones that the command is
+/// or was in, so they become `.`.
 fn tildes(text: &str) -> String {
     let own = std::env::home_dir().and_then(|h| Some(h.file_name()?.to_str()?.to_string()));
     let login = ["USER", "LOGNAME", "USERNAME"].into_iter().filter_map(|n| std::env::var(n).ok());
-    let own: Vec<String> = own.into_iter().chain(login).filter(|n| !n.is_empty()).collect();
+    let own: Vec<String> = own.into_iter().chain(login).filter(|n| !n.is_empty()).map(|n| fold(&n)).collect();
+    // Only this fills the list that the numbers above 0 count in, and each command begins with an empty one.
+    let has_list = mentions(text, &["pushd"]);
     let (mut all, mut from) = (String::with_capacity(text.len()), 0);
     for (at, _) in text.match_indices('~') {
         // Only at the start of a word. A short name such as PROGRA~1 has it elsewhere.
@@ -577,8 +633,9 @@ fn tildes(text: &str) -> String {
         }
         let rest = &text[at + 1..];
         let name = &rest[..rest.find(|c: char| !(c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))).unwrap_or(rest.len())];
-        let was_in = !name.is_empty() && name.strip_prefix(['+', '-']).unwrap_or(name).chars().all(|c| c.is_ascii_digit());
-        let put = if was_in { "." } else if own.iter().any(|o| o == name) { "~" } else { continue };
+        let number = name.strip_prefix(['+', '-']).unwrap_or(name);
+        let was_in = !name.is_empty() && number.chars().all(|c| c == '0' || (has_list && c.is_ascii_digit()));
+        let put = if was_in { "." } else if own.contains(&fold(name)) { "~" } else { continue };
         all += &text[from..at];
         all += put;
         from = at + 1 + name.len();
