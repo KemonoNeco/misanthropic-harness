@@ -252,10 +252,13 @@ impl Kept {
         // Kept until all is saved, so that an earlier version changes nothing meanwhile.
         let (mut locks, mut is_open) = (vec![], false);
         let state = db.shared(NAME, || {
-            locks = vec![earlier(&folder.join("state.lock"))?];
-            let work = earlier(&folder.join("work.lock"));
-            is_open = work.is_err();
-            locks.push(work?);
+            // If the line broke off, this runs again, and those of the first time would be in its way.
+            locks.clear();
+            for name in ["state.lock", "work.lock"] {
+                let lock = earlier(&folder.join(name));
+                is_open = lock.is_err();
+                locks.push(lock?);
+            }
             take_over(&folder)
         });
         let state = state.map_err(|e| if is_open { io::Error::new(io::ErrorKind::WouldBlock, e) } else { e.into() })?;
@@ -495,12 +498,48 @@ mod tests {
         let lock = File::create(dir.path().join("work.lock")).unwrap();
         lock.lock().unwrap();
         assert_eq!(open(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        drop(lock);
+        let lock = File::create(dir.path().join("state.lock")).unwrap();
+        lock.lock().unwrap();
+        assert_eq!(open(dir.path()).err().unwrap().kind(), io::ErrorKind::WouldBlock);
         let text = old(2);
         drop(lock);
         let kept = open(dir.path()).unwrap();
         assert_eq!(kept.change(None, |s| (std::mem::replace(&mut s.day, 5), s.jobs["j"].runs)).unwrap(), (2, 3));
         assert_eq!(std::fs::read_to_string(dir.path().join(OLD)).unwrap(), text);
         assert_eq!(open(dir.path()).unwrap().change(None, |s| s.day).unwrap(), 5);
+    }
+
+    #[test]
+    fn a_line_that_breaks_while_the_old_state_is_taken_over_blocks_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        for lock in ["state.lock", "work.lock"] {
+            File::create(dir.path().join(lock)).unwrap();
+        }
+        std::fs::write(dir.path().join(OLD), "{\"day\": 7}").unwrap();
+        let place = misan_database::testing::place(dir.path());
+        let db = Database::open(place.clone()).unwrap();
+        // Makes the table, which the next lines need.
+        db.shared("other", || Ok(String::new())).unwrap();
+        let slow = std::thread::spawn({
+            let place = place.clone();
+            // The new state can't be saved meanwhile, and the line that waits for that ends.
+            let sql = "DO $$ BEGIN LOCK TABLE misan.shared IN SHARE MODE;
+                       LOOP
+                           PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'misan.shared'::regclass AND NOT granted;
+                           EXIT WHEN FOUND;
+                           PERFORM pg_sleep(0.01);
+                       END LOOP; END $$";
+            move || misan_database::testing::beside(&place, sql)
+        });
+        // Once it has the table.
+        let locked = "SELECT 'yes' FROM pg_locks WHERE relation = 'misan.shared'::regclass AND mode = 'ShareLock' AND granted";
+        while misan_database::testing::ask(&place, locked).is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let kept = Kept::open(&db, dir.path());
+        slow.join().unwrap();
+        assert_eq!(kept.unwrap().change(None, |s| s.day).unwrap(), 7);
     }
 
     #[test]
