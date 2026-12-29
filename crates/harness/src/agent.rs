@@ -1584,6 +1584,11 @@ impl Agent {
         loop {
             // None starts before all is saved.
             while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
+                // As with the calls of a reply: those that have not started wait for what the message wants.
+                if self.steer.has_now() {
+                    let _ = ask.to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false });
+                    continue;
+                }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
                 if inner > 0 && (alone || !parallel) {
                     waiting.push_front(ask);
@@ -1611,6 +1616,10 @@ impl Agent {
                     }
                 };
                 match cleared {
+                    // The message came while the guard decided.
+                    Some(Ok(_)) if self.steer.has_now() => {
+                        let _ = to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false });
+                    }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
                         at_work.push(self.work(None, call, cleared, Some(to)));

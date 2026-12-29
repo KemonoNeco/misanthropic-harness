@@ -2,6 +2,7 @@
 
 use crate::env::Hidden;
 use crate::settings::display;
+use misan_gate::XOrigin;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -93,22 +94,20 @@ impl Folder {
     }
 
     /// Keeps a text of which the model only gets a part, and says for the model where the rest is.
-    fn keep(&self, text: &str, name: &str, cut: bool) -> String {
+    /// `less` says what the text is and why there was more, if it was not all there to keep.
+    fn keep(&self, text: &str, name: &str, less: Option<(&str, &str)>) -> String {
         let part = super::cut(text, FILE_BYTES);
         let written = self.file(name).and_then(|(path, mut file)| {
             file.write_all(part.as_bytes())?;
             Ok(path)
         });
-        match written {
-            Ok(path) if part.len() == text.len() && cut => format!(
-                "The file {} holds only what was loaded, {} bytes, since the server sent more than that. Read or Grep \
-                 it there.",
-                display(&path),
-                text.len()
-            ),
-            Ok(path) if part.len() == text.len() => whole(&path, text.len()),
-            Ok(path) => format!("The first {} of its {} bytes are in {}. Read or Grep them there.", part.len(), text.len(), display(&path)),
-            Err(e) => format!("The rest is lost, since it could not be saved: {e}."),
+        match (written, less) {
+            (Ok(path), Some((what, why))) if part.len() == text.len() => {
+                format!("The file {} holds only {what}, {} bytes, since {why}. Read or Grep it there.", display(&path), text.len())
+            }
+            (Ok(path), None) if part.len() == text.len() => whole(&path, text.len()),
+            (Ok(path), _) => format!("The first {} of its {} bytes are in {}. Read or Grep them there.", part.len(), text.len(), display(&path)),
+            (Err(e), _) => format!("The rest is lost, since it could not be saved: {e}."),
         }
     }
 }
@@ -121,17 +120,24 @@ impl Keeper {
     /// Keeps a text of which the model only gets a part, and says for the model where the rest is. `outside` says that
     /// others wrote it.
     pub fn keep(&self, text: &str, outside: bool) -> String {
-        self.0.keep(&self.1.hide(text.into()), if outside { OUTSIDE } else { "output" }, false)
+        self.0.keep(&self.1.hide(text.into()), if outside { OUTSIDE } else { "output" }, None)
     }
 
     /// The same for what a connector gave.
     pub(super) fn keep_of_connector(&self, text: &str) -> String {
-        self.0.keep(&self.1.hide(text.into()), CONNECTOR, false)
+        self.0.keep(&self.1.hide(text.into()), CONNECTOR, None)
+    }
+
+    /// The same for what a script gave back, some of it words `by` others. `lost` says that it printed more than was kept.
+    pub(super) fn keep_printed(&self, text: &str, by: Option<XOrigin>, lost: bool) -> String {
+        let name = by.map_or("output", |by| if matches!(by, XOrigin::Connector) { CONNECTOR } else { OUTSIDE });
+        let less = lost.then_some(("a part", "the script printed too much"));
+        self.0.keep(&self.1.hide(text.into()), name, less)
     }
 
     /// The same for a text of which the end was never loaded, so that its file is not taken for the whole.
     pub(super) fn keep_loaded(&self, text: &str) -> String {
-        self.0.keep(&self.1.hide(text.into()), OUTSIDE, true)
+        self.0.keep(&self.1.hide(text.into()), OUTSIDE, Some(("what was loaded", "the server sent more than that")))
     }
 }
 

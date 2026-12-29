@@ -11,11 +11,11 @@ use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Exception, Function, M
 use rquickjs::{Runtime, Value};
 use serde::Deserialize;
 use serde_json::Value as Json;
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::time::sleep_until;
@@ -41,6 +41,8 @@ const SCHEMA_BYTES: usize = 20_000;
 /// What `call` takes: the name of a tool, and its arguments.
 const TOOL_BYTES: usize = 200;
 const INPUT_BYTES: usize = 200_000;
+/// About how much a script that calls tools can print. The line that goes over this still counts.
+pub const PRINT_BYTES: usize = 5_000_000;
 /// How much of an error is told, also in the log, which in `parallel` and `pipeline` is the only place for it.
 pub(super) const ERROR_BYTES: usize = 2_000;
 /// How deep lists and objects in `meta` may be nested.
@@ -81,7 +83,7 @@ pub(super) enum Event<W> {
     Asks(W),
     /// It did all it can until the next answer. Comes once after the start and once after each answer.
     Waits,
-    End { result: Result<String, String>, log: String },
+    End(Result<String, String>),
 }
 
 /// Numbers what a script asks for, up to a limit, and sends it on.
@@ -156,7 +158,7 @@ impl Wish for Call {
     const KIND: &'static str = "calls";
     const WAITS_FOR: &'static str = "a call";
     // All of it is for the model, or for a file if it is too long for that.
-    const LOG: (usize, usize) = (5_000_000, 5_000_000);
+    const LOG: (usize, usize) = (PRINT_BYTES, PRINT_BYTES);
 
     fn body(script: &str) -> String {
         script.into()
@@ -462,6 +464,15 @@ fn check_body(body: String) -> Result<(), String> {
 struct Log {
     text: String,
     left_out: u32,
+    /// The bytes of these lines, and of the ends that were cut off others.
+    lost: usize,
+}
+
+/// The script's thread writes it, and who waits for the script can read it also when that thread is stuck.
+type SharedLog = Arc<Mutex<Log>>;
+
+fn lines(log: &SharedLog) -> std::sync::MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Log {
@@ -469,15 +480,18 @@ impl Log {
         if self.text.len() < room {
             self.text.push_str(&super::shortened(line, most));
             self.text.push('\n');
+            self.lost += line.len() - super::cut(line, most).len();
         } else {
             self.left_out += 1;
+            self.lost += line.len() + 1;
         }
     }
-    fn finish(mut self) -> String {
+    /// The text, and how many bytes are not in it.
+    fn finish(mut self) -> (String, usize) {
         if self.left_out > 0 {
             self.text.push_str(&format!("[{} more lines were left out.]\n", self.left_out));
         }
-        self.text
+        (self.text, self.lost)
     }
 }
 
@@ -491,6 +505,8 @@ pub struct Ran {
     pub result: Result<String, String>,
     /// What it logged or printed until then, a line each.
     pub log: String,
+    /// How many bytes of that are not in `log`, since it was too much.
+    pub lost: usize,
     /// How many agents or calls it asked for, and how many of them were stopped because they still worked at the end.
     pub asked: usize,
     pub unfinished: usize,
@@ -531,12 +547,11 @@ pub(super) async fn run<W: Wish, F: Future<Output = Answer>>(
     time: Option<Duration>,
     mut work: impl FnMut(W) -> F,
 ) -> Ran {
-    let failed = |why: String| (Err(why), String::new());
     let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
     let (answer, answers) = mpsc::channel();
-    let stop = StopIt(Arc::default());
-    if let Err(e) = start(script, args, most, to, answers, stop.0.clone()) {
-        return Ran { result: Err(format!("its thread did not start: {e}")), log: String::new(), asked: 0, unfinished: 0 };
+    let (stop, log) = (StopIt(Arc::default()), SharedLog::default());
+    if let Err(e) = start(script, args, most, to, answers, stop.0.clone(), log.clone()) {
+        return Ran { result: Err(format!("its thread did not start: {e}")), log: String::new(), lost: 0, asked: 0, unfinished: 0 };
     }
     let mut at_work = FuturesUnordered::new();
     let mut asked = 0;
@@ -544,7 +559,7 @@ pub(super) async fn run<W: Wish, F: Future<Output = Answer>>(
     let (since, limit) = (now(), time.unwrap_or_default());
     // The turns that the script still has to finish, and when it was last heard of.
     let (mut turns, mut heard) = (1, now());
-    let (result, log) = loop {
+    let result = loop {
         tokio::select! {
             event = events.recv() => match event {
                 Some(Event::Asks(wish)) => {
@@ -552,8 +567,8 @@ pub(super) async fn run<W: Wish, F: Future<Output = Answer>>(
                     at_work.push(work(wish));
                 }
                 Some(Event::Waits) => (turns, heard) = (turns - 1, now()),
-                Some(Event::End { result, log }) => break (result, log),
-                None => break failed("the script stopped unexpectedly".into()),
+                Some(Event::End(result)) => break result,
+                None => break Err("the script stopped unexpectedly".into()),
             },
             Some(done) = at_work.next() => {
                 let _ = answer.send(done);
@@ -562,25 +577,18 @@ pub(super) async fn run<W: Wish, F: Future<Output = Answer>>(
                 }
                 turns += 1;
             }
-            _ = sleep_until(heard + PATIENCE), if turns > 0 => break failed(too_long::<W>()),
+            _ = sleep_until(heard + PATIENCE), if turns > 0 => break Err(too_long::<W>()),
             _ = sleep_until(since + limit), if time.is_some() => {
-                // What it printed is on its thread, which sends it when it ends.
                 drop((stop, answer));
-                let last = async {
-                    loop {
-                        match events.recv().await {
-                            Some(Event::End { log, .. }) => break log,
-                            Some(_) => {}
-                            None => break String::new(),
-                        }
-                    }
-                };
-                let log = tokio::time::timeout(LAST_WORDS, last).await.unwrap_or_default();
-                break (Err(format!("it took longer than {} seconds", limit.as_secs_f32())), log);
+                // It may be in the middle of printing.
+                let last = async { while !matches!(events.recv().await, Some(Event::End(_)) | None) {} };
+                let _ = tokio::time::timeout(LAST_WORDS, last).await;
+                break Err(format!("it took longer than {} seconds", limit.as_secs_f32()));
             }
         }
     };
-    Ran { result, log, asked, unfinished: at_work.len() }
+    let (log, lost) = std::mem::take(&mut *lines(&log)).finish();
+    Ran { result, log, lost, asked, unfinished: at_work.len() }
 }
 
 /// Whose words a script got from its calls. Once it had text by others, all that it gives back counts as theirs, since nobody can
@@ -623,12 +631,11 @@ impl Whose {
         format!("{}\n{text}", mark(by))
     }
 
-    /// Keeps a text of which the model only gets a part, and says for the model where the rest is.
-    pub fn keep(&self, text: &str, keeper: &Keeper) -> String {
-        match self.0 {
-            Some(Theirs::Connector) => keeper.keep_of_connector(text),
-            by => keeper.keep(text, by.is_some()),
-        }
+    /// Keeps what a script gave back, of which the model only gets a part, and says for the model where the rest is. `lost` is
+    /// from [`Ran`]: the file is then not called the whole.
+    pub fn keep(&self, text: &str, lost: usize, keeper: &Keeper) -> String {
+        let by = self.0.map(|by| if by == Theirs::Connector { XOrigin::Connector } else { XOrigin::Observed });
+        keeper.keep_printed(text, by, lost > 0)
     }
 }
 
@@ -643,11 +650,11 @@ fn start<W: Wish>(
     events: UnboundedSender<Event<W>>,
     answers: mpsc::Receiver<Answer>,
     stop: Arc<AtomicBool>,
+    log: SharedLog,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().name("script".into()).stack_size(THREAD_STACK).spawn(move || {
-        let log = Rc::new(RefCell::new(Log::default()));
         let result = drive(&W::body(&script), args, most, &events, &answers, stop, &log);
-        let _ = events.send(Event::End { result, log: log.take().finish() });
+        let _ = events.send(Event::End(result));
     })
 }
 
@@ -658,7 +665,7 @@ fn drive<W: Wish>(
     events: &UnboundedSender<Event<W>>,
     answers: &mpsc::Receiver<Answer>,
     stop: Arc<AtomicBool>,
-    log: &Rc<RefCell<Log>>,
+    log: &SharedLog,
 ) -> Result<String, String> {
     let clock = Clock::new(TIME, stop);
     let (rt, context) = engine(&clock).map_err(|e| e.to_string())?;
@@ -669,7 +676,7 @@ fn drive<W: Wish>(
         let log = log.clone();
         let note = move |line: String, error: bool| {
             let (room, most) = W::LOG;
-            log.borrow_mut().add(&line, if error { ERROR_BYTES } else { most }, room)
+            lines(&log).add(&line, if error { ERROR_BYTES } else { most }, room)
         };
         let to = ended.clone();
         let end = move |fine: bool, text: String| to.set(Some(if fine { Ok(text) } else { Err(text) }));
@@ -741,7 +748,7 @@ mod tests {
         let (to, _events) = tokio::sync::mpsc::unbounded_channel();
         let (answer, answers) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = start::<Ask>(body.into(), None, AGENTS, to, answers, stop.clone()).unwrap();
+        let thread = start::<Ask>(body.into(), None, AGENTS, to, answers, stop.clone(), Arc::default()).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!thread.is_finished());
         end(&stop, answer);
@@ -763,10 +770,10 @@ mod tests {
     fn result(body: &str) -> Result<String, String> {
         let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
         let (_answer, answers) = mpsc::channel();
-        start::<Ask>(body.into(), None, AGENTS, to, answers, Arc::default()).unwrap();
+        start::<Ask>(body.into(), None, AGENTS, to, answers, Arc::default(), Arc::default()).unwrap();
         let from = Instant::now();
         loop {
-            if let Ok(Event::End { result, .. }) = events.try_recv() {
+            if let Ok(Event::End(result)) = events.try_recv() {
                 return result;
             }
             assert!(from.elapsed() < Duration::from_secs(10), "{body} goes on");
@@ -798,6 +805,16 @@ mod tests {
             assert_eq!(ran.log, "one\n", "{wait}");
             assert!(ran.result.unwrap_err().contains("longer than 0.3 seconds") && from.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    /// Such a function does not look at the clock, so the thread is left behind.
+    #[tokio::test]
+    async fn a_script_that_is_stuck_in_a_built_in_function_keeps_what_it_printed() {
+        let slow = "print('one')\nconst n = 7n ** 370000n\nreturn [n, n, n, n].join().length";
+        let run = |time| with_calls(slow, (9, time), None);
+        let (stuck, late) = tokio::join!(run(Duration::from_secs(60)), run(Duration::from_millis(300)));
+        assert!(stuck.log == "one\n" && stuck.result.unwrap_err().contains("for too long"), "{:?}", stuck.log);
+        assert!(late.log == "one\n" && late.result.unwrap_err().contains("longer than 0.3 seconds"), "{:?}", late.log);
     }
 
     #[tokio::test]

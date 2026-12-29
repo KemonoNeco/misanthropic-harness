@@ -5,13 +5,13 @@
 //! So a script can do nothing that the agent could not do itself, one call at a time.
 //!
 //! In one way it can do less. A script can turn what it read into any other form, in which nobody would recognise it in a web
-//! address. So once it has looked at files or the history, it can't go to the web any more.
+//! address. So once it has looked at files or the history, it can't go to the web any more, and one that holds a key can't at all.
 
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::plugin::{Caller, Plugin, Registry};
 use misan_harness::tools::output::Keeper;
-use misan_harness::tools::workflow::script::{check_calls, run_calls, Call, Whose};
+use misan_harness::tools::workflow::script::{check_calls, run_calls, Call, Whose, PRINT_BYTES};
 use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -115,9 +115,12 @@ impl Tool for ToolScript {
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (a, caller, keeper) = (Args::read(job.input()), job.caller(), job.keeper());
+        // The model never sees the keys of the environment, but a user can have written one in a message.
+        let in_args = |a: &Args| a.args.as_ref().is_some_and(|v| job.holds_key(&v.to_string()));
+        let has_key = a.as_ref().is_ok_and(|a| job.holds_key(&a.script) || in_args(a));
         Box::pin(async move {
             match (a, caller) {
-                (Ok(a), Some(caller)) => work(a, caller, keeper).await,
+                (Ok(a), Some(caller)) => work(a, caller, keeper, has_key).await,
                 (Err(e), _) => Output::error(e),
                 (_, None) => Output::error("Only an agent can run a script, not another tool."),
             }
@@ -149,7 +152,7 @@ impl Calls {
 }
 
 /// Runs a script to its end, and puts together what the model gets.
-async fn work(a: Args, caller: Caller, keeper: Keeper) -> Output {
+async fn work(a: Args, caller: Caller, keeper: Keeper, has_key: bool) -> Output {
     let calls = Calls { caller, whose: Arc::default() };
     let mut has_looked = false;
     // The calls come here in the order in which the script makes them, so none overtakes the first look.
@@ -160,6 +163,11 @@ async fn work(a: Args, caller: Caller, keeper: Keeper) -> Output {
             None
         } else if !WEB.contains(&tool) {
             Some(format!("A script can't call {tool}. It can call {}. Call other tools yourself.", all()))
+        } else if has_key {
+            Some(format!(
+                "This script or its args holds a key or password, so it can't call {tool}: it could send the key in a form that \
+                 nobody recognises. Leave the key out, or call {tool} yourself."
+            ))
         } else if has_looked {
             Some(format!(
                 "This script already read files or the history, so it can't call {tool} any more: what it read could get out that \
@@ -193,7 +201,14 @@ async fn work(a: Args, caller: Caller, keeper: Keeper) -> Output {
     }
     text += cut(&gave, SHOWN);
     if gave.len() > SHOWN {
-        text += &format!("\n[{} more bytes were left out. {}]", gave.len() - cut(&gave, SHOWN).len(), whose.keep(&gave, &keeper));
+        text += &format!("\n[{} more bytes were left out. {}]", gave.len() - cut(&gave, SHOWN).len(), whose.keep(&gave, ran.lost, &keeper));
+    }
+    if ran.lost > 0 {
+        text += &format!(
+            "\n[{} more bytes that the script printed are lost, since it can print about {} MB. Print less, or in several scripts.]",
+            ran.lost,
+            PRINT_BYTES / 1_000_000
+        );
     }
     text += &match ran.unfinished {
         0 => String::new(),
