@@ -1,5 +1,5 @@
-//! One agent works on a goal until it ends, in real sessions with a real guard. The model, the user and the proof are stand-ins. The proof
-//! runs its command through the guard, and closes the goal in the database as the real one will.
+//! One agent works on a goal until it ends, in real sessions with a real guard. The model, the user and the proof are
+//! stand-ins. The proof runs its command through the guard, and closes the goal in the database as the real one will.
 #![cfg(unix)]
 
 mod common;
@@ -24,12 +24,14 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// The system prompt, the tools and the messages of a request.
+type Sent = (String, Vec<String>, Vec<Message>);
 type Reacts = dyn Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync;
 
 /// Reacts to each request, which it gets with the number of those before it. It counts what it said that each took.
 struct Does {
     react: Box<Reacts>,
-    sent: Mutex<Vec<(String, Vec<String>, Vec<Message>)>>,
+    sent: Mutex<Vec<Sent>>,
     took: AtomicU64,
     slow: Duration,
 }
@@ -126,7 +128,8 @@ impl Proves for Checks {
                     return Looked::Not(gave.text.into());
                 }
                 let (place, id) = (self.0.clone(), g.id);
-                tokio::task::spawn_blocking(move || try_sql(&place, &format!("UPDATE goal_nodes SET state = 'proven' WHERE id = {id}")).unwrap()).await.unwrap();
+                let close = move || try_sql(&place, &format!("UPDATE goal_nodes SET state = 'proven' WHERE id = {id}")).unwrap();
+                tokio::task::spawn_blocking(close).await.unwrap();
             }
             Looked::Reached
         })

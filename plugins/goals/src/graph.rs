@@ -320,8 +320,8 @@ impl Task {
         &self.who
     }
 
-    /// Does a step that only counts for the moment, such as a new state. If the answer to it gets lost, the database does it again,
-    /// and others may have gone on from it by then. So it is known by a mark, and done only if it wasn't saved.
+    /// Does a step that only counts for the moment, such as a new state. If the answer to it gets lost, the database does it
+    /// again, and others may have gone on from it by then. So it is known by a mark, and done only if it wasn't saved.
     pub(crate) fn once(&self, mut step: impl FnMut(&mut Work) -> Result<(), Error>) -> Result<(), Error> {
         let mark = mark()?;
         self.db().work(|w| {
@@ -347,11 +347,12 @@ impl Task {
         })
     }
 
-    /// Changes the state of a node. Not of a goal, which is up to its proof and the user ([`Task::drop_goal`]), and not to claimed,
-    /// which is up to [`Worker::take`](crate::Worker::take). A fact that is withdrawn or turned down needs a reason, and opens the
-    /// goals again that it supports. A worker loses their item. An item that is opened has all its tries again.
+    /// Changes the state of a node. Not of a goal, which is up to its proof and the user ([`Task::drop_goal`]), and not to
+    /// claimed, which is up to [`Worker::take`](crate::Worker::take). A fact that is withdrawn or turned down needs a reason,
+    /// and opens the goals again that it supports. A worker loses their item. An item that is opened has all its tries again.
     ///
-    /// After [`Error::Away`] it may be saved all the same. Then look before you say it again, since others may have gone on from it.
+    /// After [`Error::Away`] it may be saved all the same. Then look before you say it again, since others may have gone on
+    /// from it.
     pub fn set(&self, id: NodeId, state: State, why: impl Into<Words>) -> Result<(), Error> {
         let why = Said::new(why.into())?;
         match state {
@@ -470,8 +471,8 @@ impl Task {
         })
     }
 
-    /// The user allows more or less. It holds at once, also while the task is worked on. Programs call it for them, and no tool of a model
-    /// may lead here. Of a task that has ended, [`Task::go_on_with`] does it.
+    /// The user allows more or less. It holds at once, also while the task is worked on. Programs call it for them, and no tool
+    /// of a model may lead here. Of a task that has ended, [`Task::go_on_with`] does it.
     pub fn set_budget(&self, budget: &Budget) -> Result<(), Error> {
         check_budget(budget)?;
         self.once(|w| {

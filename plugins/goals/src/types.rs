@@ -163,7 +163,8 @@ pub struct Budget {
     pub time: Duration,
 }
 
-/// What a goal gets if the user says nothing else. A program shows it whenever a goal is set, see [`View::report`](crate::View::report).
+/// What a goal gets if the user says nothing else. A program shows it whenever a goal is set, see
+/// [`View::report`](crate::View::report).
 impl Default for Budget {
     fn default() -> Budget {
         Budget { rounds: 30, tokens: 2_000_000, time: Duration::from_secs(2 * 60 * 60) }
@@ -270,8 +271,8 @@ pub struct NewNode {
     pub session: Option<String>,
     /// From this node to others of the same task.
     pub links: Vec<(What, NodeId)>,
-    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it adds
-    /// what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
+    /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it
+    /// adds what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
     pub things: Vec<Pointer>,
 }
 
@@ -359,8 +360,8 @@ pub struct Graph {
 }
 
 impl Graph {
-    /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since doesn't
-    /// count, nor what was looked at in another version.
+    /// Whether anyone looked at this thing as it is now, by its checksum. What was withdrawn, turned down or dropped since
+    /// doesn't count, nor what was looked at in another version.
     pub fn is_checked(&self, thing: &Thing, now: &str) -> bool {
         let is_void = |s| matches!(s, State::Withdrawn | State::TurnedDown | State::Dropped);
         let still_counts = |id: NodeId| self.nodes.iter().any(|n| n.id == id && !is_void(n.state));
@@ -374,8 +375,9 @@ pub struct Change {
     pub id: i64,
     /// Who did it, by the name that they opened the task with.
     pub who: String,
-    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About the work of one agent: `session`, with the
-    /// number of the one that works on it, `said`, with its last words, and `budget`, if the user set another one.
+    /// `added`, the new state of a node or of the task, or `linked`, `map` and `ran out`. About the work of one agent:
+    /// `session`, with the number of the one that works on it, `said`, with its last words, and `budget`, if the user set
+    /// another one.
     pub what: String,
     pub node: Option<NodeId>,
     /// Where they come from is kept with the node. Without one, they are for the user only, see [`End`].

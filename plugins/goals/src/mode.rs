@@ -1,12 +1,13 @@
-//! One agent that works on one task, turn after turn, until the task ends in one of five ways: it is done, blocked, needs the user, has used
-//! up its budget, or was stopped.
+//! One agent that works on one task, turn after turn, until the task ends in one of five ways: it is done, blocked, needs the
+//! user, has used up its budget, or was stopped.
 //!
-//! - **It approves nothing.** Each call asks as in any other session. What nobody answers counts as not allowed, and the agent does other
-//!   work or the task ends as one that needs the user.
-//! - **Done** is only what the database holds as proven, and that is up to the goal's own proof ([`Proves`]). What the agent says, and even
-//!   what a proof answers here, closes nothing.
-//! - **A round** begins when the agent is told to work and ends when it would stop. The budget counts rounds, tokens and time, and it holds
-//!   for all that the session asks models for. At its end the agent gets one short round in which it can only save what it has.
+//! - **It approves nothing.** Each call asks as in any other session. What nobody answers counts as not allowed, and the agent
+//!   does other work or the task ends as one that needs the user.
+//! - **Done** is only what the database holds as proven, and that is up to the goal's own proof ([`Proves`]). What the agent
+//!   says, and even what a proof answers here, closes nothing.
+//! - **A round** begins when the agent is told to work and ends when it would stop. The budget counts rounds, tokens and time,
+//!   and it holds for all that the session asks models for. At its end the agent gets one short round in which it can only save
+//!   what it has.
 //! - **After a restart** the task waits until the user says to go on. What was used before still counts.
 //!
 //! ```no_run
@@ -53,8 +54,8 @@ const GOALS: (usize, usize) = (4_000, 60_000);
 const SPARE: Duration = Duration::from_secs(120);
 /// The same for one that has no time of its own.
 const NO_TIME: Duration = Duration::from_secs(600);
-/// A question in a check waits for the user like any other, so what ends a check that hangs is its own limit, and that stops while the
-/// user thinks. This one only has to be longer.
+/// A question in a check waits for the user like any other, so what ends a check that hangs is its own limit, and that stops
+/// while the user thinks. This one only has to be longer.
 const USER_THINKS: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// How often it is looked whether the user stopped the task in another program or set another budget.
 const LOOKS: Duration = Duration::from_secs(5);
@@ -76,9 +77,9 @@ pub enum Looked {
 
 /// Runs the proofs that the user set for the goals of a task. It is the only thing that can close one.
 pub trait Proves: Send + Sync {
-    /// Looks at each goal that is still open, and closes those that are proven. It runs as the turn of the agent ends, and makes its calls
-    /// with [`Ending::caller`], so that each asks as the user's rules say. It is dropped if the user stops the work, or if it takes longer
-    /// than its checks may, without the time in which the user is asked.
+    /// Looks at each goal that is still open, and closes those that are proven. It runs as the turn of the agent ends, and
+    /// makes its calls with [`Ending::caller`], so that each asks as the user's rules say. It is dropped if the user stops the
+    /// work, or if it takes longer than its checks may, without the time in which the user is asked.
     fn looks<'a>(&'a self, task: &'a Task, turn: &'a Ending<'a>) -> BoxFuture<'a, Looked>;
 }
 
@@ -138,8 +139,8 @@ struct Inner {
     waits: Mutex<Vec<Duration>>,
 }
 
-/// Goal mode for one task that this program runs. Copies are the same. The task stays with this program until the last copy and the agent
-/// are gone.
+/// Goal mode for one task that this program runs. Copies are the same. The task stays with this program until the last copy and
+/// the agent are gone.
 #[derive(Clone)]
 pub struct Mode(Arc<Inner>);
 
@@ -159,8 +160,12 @@ fn told(task: &TaskInfo, goals: &[Node], most: usize) -> String {
             break;
         }
         let how = match &g.proof {
-            Some(Proof::Check { tool, command, .. }) => format!("The harness runs this with {tool}, and it has to end without an error: {command}"),
-            Some(Proof::Measure { pattern, percent }) => format!("{percent}% of the files that fit {pattern} have to be checked."),
+            Some(Proof::Check { tool, command, .. }) => {
+                format!("The harness runs this with {tool}, and it has to end without an error: {command}")
+            }
+            Some(Proof::Measure { pattern, percent }) => {
+                format!("{percent}% of the files that fit {pattern} have to be checked.")
+            }
             Some(Proof::Look) | None => "The user looks at it.".into(),
         };
         let one = format!("Goal {}: {}\nHow it is proven: {how}", g.id, g.text.trim());
@@ -168,7 +173,8 @@ fn told(task: &TaskInfo, goals: &[Node], most: usize) -> String {
             // Said, so that nobody works on half a goal without knowing it.
             let kept = cut(&one, each.saturating_sub(200));
             let left = one.len() - kept.len();
-            out += &format!("{kept}\n[{left} more bytes of goal {} are not shown here. If you need them, ask the user for the rest.]\n", g.id);
+            let more = format!("[{left} more bytes of goal {} are not shown here. If you need them, ask the user for the rest.]", g.id);
+            out += &format!("{kept}\n{more}\n");
         } else {
             out += &one;
             out.push('\n');
@@ -248,8 +254,8 @@ impl Mode {
         })))
     }
 
-    /// How long to wait before each new try when the model can't be reached. After the last one, the task is blocked. Default: 1, 5 and 15
-    /// minutes, which count as time of the budget.
+    /// How long to wait before each new try when the model can't be reached. After the last one, the task is blocked. Default:
+    /// 1, 5 and 15 minutes, which count as time of the budget.
     pub fn waits(self, waits: Vec<Duration>) -> Mode {
         *locked(&self.0.waits) = waits;
         self
@@ -259,8 +265,8 @@ impl Mode {
         self.0.run.task()
     }
 
-    /// The configuration for a session that works on the task. All its models count for the budget, and nothing about what it may do changes.
-    /// Do this last, since a model or a way to the user that is set after it is not seen.
+    /// The configuration for a session that works on the task. All its models count for the budget, and nothing about what it
+    /// may do changes. Do this last, since a model or a way to the user that is set after it is not seen.
     pub fn prepares(&self, mut c: Config) -> Config {
         c.model = self.counts(c.model);
         c.models = c.models.into_iter().map(|(name, m)| (name, self.counts(m))).collect();
@@ -300,10 +306,12 @@ impl Mode {
         self.0.wished.notify_waiters();
     }
 
-    /// Works until the task ends, is paused, or isn't ours any more, and gives the report. `heard` gets the text of the agent. The agent is
-    /// one of a session with the configuration of [`Mode::prepares`]. After it, no model of that session answers any more.
+    /// Works until the task ends, is paused, or isn't ours any more, and gives the report. `heard` gets the text of the agent.
+    /// The agent is one of a session with the configuration of [`Mode::prepares`]. After it, no model of that session answers
+    /// any more.
     ///
-    /// If this is dropped, or fails since the database is away, the task counts as left behind, and waits for the user like after a crash.
+    /// If this is dropped, or fails since the database is away, the task counts as left behind, and waits for the user like
+    /// after a crash.
     pub async fn work(&self, agent: &mut Agent, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Report, Error> {
         let me = &self.0;
         let session = locked(&me.place).as_ref().map(|p| p.session.clone());
@@ -414,9 +422,11 @@ impl Inner {
             Ok(is_same)
         }).await?;
         let begin = match (is_same, self.meter.used().rounds) {
-            (true, _) => "The user says to go on with this goal. Look first at how far the work is, since the last turn may have been cut off.",
+            (true, _) => "The user says to go on with this goal. Look first at how far the work is, since the last turn may \
+                          have been cut off.",
             (false, 0) => "The user set a goal. Work on it, turn after turn, until it is proven.",
-            (false, _) => "The user set a goal. An earlier session worked on it, so look first at what is there. Then work on it until it is proven.",
+            (false, _) => "The user set a goal. An earlier session worked on it, so look first at what is there. Then work on it \
+                           until it is proven.",
         };
         // At most a tenth of what the model can hold, at about 3 bytes for each token.
         let most = usize::try_from(window.unwrap_or(32_000) * 3 / 10).unwrap_or(usize::MAX).clamp(GOALS.0, GOALS.1);
@@ -434,9 +444,9 @@ impl Inner {
     /// What is left of the budget, for the agent.
     fn left(&self) -> String {
         let (used, b) = (self.meter.used(), self.meter.budget());
-        let (rounds, tokens) = (b.rounds.saturating_sub(used.rounds), b.tokens.saturating_sub(used.tokens));
+        let (rounds, tokens) = (b.rounds.saturating_sub(used.rounds), in_threes(b.tokens.saturating_sub(used.tokens)));
         let time = in_words(b.time.saturating_sub(used.time));
-        format!("Left of the budget: {rounds} of {} rounds, {} of {} tokens, {time}.", b.rounds, in_threes(tokens), in_threes(b.tokens))
+        format!("Left of the budget: {rounds} of {} rounds, {tokens} of {} tokens, {time}.", b.rounds, in_threes(b.tokens))
     }
 
     /// Whether another round can begin.
@@ -654,8 +664,8 @@ impl Inner {
         short(self.hide(why).trim(), WHY)
     }
 
-    /// Whether it is over since the database holds all goals as proven that the user still wants, or since they want none any more. It
-    /// decides about [`End::Done`] once more by itself.
+    /// Whether it is over since the database holds all goals as proven that the user still wants, or since they want none any
+    /// more. It decides about [`End::Done`] once more by itself.
     async fn standing(self: &Arc<Self>) -> Result<Option<End>, Error> {
         let me = self.clone();
         match aside(move || me.task().view().graph()).await {

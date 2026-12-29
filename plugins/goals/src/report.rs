@@ -1,5 +1,5 @@
-//! Tells the user how a task stands and how it ended. All of it is read from the database, so it is the same after a restart, in another
-//! program, and before the work begins.
+//! Tells the user how a task stands and how it ended. All of it is read from the database, so it is the same after a restart,
+//! in another program, and before the work begins.
 
 use crate::meter::short;
 use crate::types::*;
@@ -25,8 +25,8 @@ pub struct Report {
 }
 
 impl View {
-    /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is proven, and when
-    /// the work has ended.
+    /// How the task stands. A program shows it when the user sets a goal, since it names the budget and how each goal is
+    /// proven, and when the work has ended.
     pub fn report(&self) -> Result<Report, Error> {
         let (task, graph) = (self.info()?, self.graph()?);
         let mut last = self.last_words()?;

@@ -1,7 +1,7 @@
 //! Keeps a task within its budget: it counts the tokens of all models that its sessions ask, and the time that they work.
 //!
-//! - **Before a request goes out**, it has to fit into what is left, with the longest reply that it lets the model give. What it may take
-//!   is saved first, so neither a crash nor a stop by another program makes a request look free.
+//! - **Before a request goes out**, it has to fit into what is left, with the longest reply that it lets the model give. What
+//!   it may take is saved first, so neither a crash nor a stop by another program makes a request look free.
 //! - **At the end of the budget** there is one small sum of its own for the wrap-up, and nothing after that.
 //! - **Time** runs while the agent works, and not while a question waits for the user.
 
@@ -23,7 +23,8 @@ use tokio::time::Instant;
 /// How a text is counted before the service did, on the high side for most.
 const BYTES_PER_TOKEN: u64 = 3;
 const PICTURE: u64 = 1_500;
-/// A request goes out if there is room for a reply of this many tokens. A reply that names no limit gets this one once little is left.
+/// A request goes out if there is room for a reply of this many tokens. A reply that names no limit gets this one once little
+/// is left.
 const REPLY: u64 = 8_192;
 /// The same in the wrap-up.
 const LAST_REPLY: u64 = 2_000;
@@ -54,8 +55,8 @@ pub(crate) struct Kept {
 }
 
 impl Running {
-    /// Saves what was used, and whether the wrap-up was given. The numbers are whole sums, so saying it twice changes nothing. Of a task
-    /// that has ended, nothing can change any more. Fails if the task isn't ours.
+    /// Saves what was used, and whether the wrap-up was given. The numbers are whole sums, so saying it twice changes nothing.
+    /// Of a task that has ended, nothing can change any more. Fails if the task isn't ours.
     pub(crate) fn spend(&self, used: &Budget, wrapped: bool) -> Result<Kept, Error> {
         let whole = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
         self.task().db().work(|w| {
@@ -155,8 +156,8 @@ struct Now {
     wrapped: bool,
     /// Of all requests that came through here and are over.
     counted: u64,
-    /// What the sessions counted themselves. It has requests that don't come through here, such as those of a reviewer with a model of
-    /// its own, but each a moment later.
+    /// What the sessions counted themselves. It has requests that don't come through here, such as those of a reviewer with a
+    /// model of its own, but each a moment later.
     sessions: Vec<Used>,
     /// The most that the requests may take which are under way, and what is saved for them.
     under_way: u64,
@@ -255,8 +256,8 @@ impl Meter {
         }).await;
     }
 
-    /// Saves what was used so far, with what is under way, and hears whether the budget or the state is another one now. No request goes
-    /// out any more once the task isn't ours or doesn't run.
+    /// Saves what was used so far, with what is under way, and hears whether the budget or the state is another one now. No
+    /// request goes out any more once the task isn't ours or doesn't run.
     pub async fn save(self: &Arc<Self>) -> Result<TaskState, Error> {
         let me = self.clone();
         let save = move || {
@@ -315,7 +316,8 @@ impl Meter {
         let (whole, foreseen) = (input.saturating_add(most), input.saturating_add(least));
         now.under_way = now.under_way.saturating_add(whole);
         now.foreseen = now.foreseen.saturating_add(foreseen);
-        Take::Has(Place { meter: self.clone(), estimated: bytes, input, whole, foreseen, heard: AtomicUsize::new(0), took: None }, max_output)
+        let (meter, heard) = (self.clone(), AtomicUsize::new(0));
+        Take::Has(Place { meter, estimated: bytes, input, whole, foreseen, heard, took: None }, max_output)
     }
 }
 
@@ -351,8 +353,10 @@ impl Place {
                 let input = if r.usage.input > 0 { r.usage.input } else { self.input };
                 Some(input.saturating_add(if r.usage.output > 0 { r.usage.output } else { tokens(said(r)) }))
             }
-            Err(e) if self.heard.load(Ordering::Relaxed) == 0 && (e.unread || !e.may_pass() || e.kind == ErrorKind::RateLimit) => Some(0),
-            Err(_) => None,
+            Err(e) => {
+                let is_unread = e.unread || !e.may_pass() || e.kind == ErrorKind::RateLimit;
+                (is_unread && self.heard.load(Ordering::Relaxed) == 0).then_some(0)
+            }
         };
     }
 }
@@ -480,14 +484,16 @@ pub(crate) struct Asks {
 
 /// What the user was asked and didn't answer.
 #[derive(Default)]
-pub(crate) struct Missed(Mutex<Vec<String>>, AtomicBool);
+pub(crate) struct Missed(Mutex<(Vec<String>, usize)>, AtomicBool);
 
 impl Missed {
     pub fn all(&self) -> Vec<String> {
-        locked(&self.0).clone()
+        let all = locked(&self.0);
+        let more = (all.1 > 0).then(|| format!("[{} questions before these are left out]", all.1));
+        more.into_iter().chain(all.0.iter().cloned()).collect()
     }
     pub fn clear(&self) {
-        locked(&self.0).clear();
+        *locked(&self.0) = Default::default();
     }
     /// Whether there is one more since this was asked last.
     pub fn is_new(&self) -> bool {
@@ -496,11 +502,12 @@ impl Missed {
     fn add(&self, what: String) {
         self.1.store(true, Ordering::SeqCst);
         let mut all = locked(&self.0);
-        all.retain(|q| *q != what);
-        if all.len() == QUESTIONS {
-            all.remove(0);
+        all.0.retain(|q| *q != what);
+        if all.0.len() == QUESTIONS {
+            all.0.remove(0);
+            all.1 += 1;
         }
-        all.push(what);
+        all.0.push(what);
     }
 }
 
@@ -522,7 +529,8 @@ impl Drop for Asked<'_> {
 }
 
 pub(crate) fn short(text: &str, most: usize) -> String {
-    if text.len() <= most { text.into() } else { format!("{} [{} more bytes]", cut(text, most), text.len() - cut(text, most).len()) }
+    let kept = cut(text, most);
+    if kept.len() == text.len() { text.into() } else { format!("{kept} [{} more bytes]", text.len() - kept.len()) }
 }
 
 impl Approver for Asks {
