@@ -1006,7 +1006,8 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
 **Limits of what is built**
 - Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
   that is more than the 5%.
-- Q25: a program that the agent writes and you let run can still change files, as with everything else you allow. Any call that names the folder is refused.
+- Q25: a script that the agent wrote and you let run can still change files, as with everything else you allow. A command that hands the program or the model to a program
+  that the guard does not know is refused too, since it could change them. Of what Strata starts, that holds for the files that its run config names by a whole path.
 - Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
   stays the same. A summary of the conversation starts a new one, too.
 

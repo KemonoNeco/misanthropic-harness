@@ -162,17 +162,20 @@ cargo run -p misan-tui -- --stats ../misan-record
 The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
 as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
 
+`--help` lists the options, such as the address of the service. Without a window nobody is
+asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
+
 ### Make a local model faster
 
 `misan-engine` chooses the settings of the model server on your computer, says why, measures them and undoes what it changed. The server
 does the work, so it has to be installed already: `llama-server` of llama.cpp, or Strata.
 
-```sh
+```bash
 cargo install --path plugins/engine
 misan-engine setup --program /path/to/llama-server --model /path/to/model.gguf
 misan-engine plan          # what it would set, and why. Starts nothing
 misan-engine apply plan    # asks you, starts the server once to see that it works, then saves
-misan-engine tune          # measures what is faster on your computer, for at most 20 minutes
+misan-engine tune --also ubatch-size --also spec-type   # measures what is faster here, for at most 20 minutes
 misan-engine apply tune
 misan-engine start
 ```
@@ -180,15 +183,14 @@ misan-engine start
 Your settings are in `~/.misan/engine/server.json`. You can edit them at any time, and what you set yourself is never replaced. `undo` puts the file
 back to the byte. End your server before you measure, since both would need the memory.
 
-- What can change the answers of the model is only tried if you name it, such as with `--also spec-type`. [All settings](docs/engine-settings.md)
+- What can change the answers of the model is only tried if you name it with `--also`. If the whole model is on the graphics card, nothing else is left to
+  try. [All settings](docs/engine-settings.md)
 - `bench` measures once and names everything that the result depends on. `compare` refuses results from different set-ups.
 - After an update of the server, the model or the driver, `recheck` measures whether your settings are still as good.
-- No agent can change these settings, the results, or the program that is started.
+- No agent of `misan`, the assistant or the Discord bot can change these settings, the results, or the program that is started, also not with your yes. A
+  script that an agent wrote and you let run is not held back.
 
 It was tried with a build of llama.cpp for the processor. On a graphics card, and with Strata, it was not run yet.
-
-`--help` lists the options, such as the address of the service. Without a window nobody is
-asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
 
 ### Agents
 
