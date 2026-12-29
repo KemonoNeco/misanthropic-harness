@@ -1409,11 +1409,15 @@ async fn how_much_a_model_can_hold_is_asked_for_and_silence_is_no_error() {
     assert_eq!(sizes, Sizes::default());
 }
 
+/// Q37 of `spec/NEXT_PHASE.md`: at most 3 seconds.
 #[tokio::test]
 async fn a_service_that_never_answers_does_not_hold_up_the_start() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let m = Http::new(Api::Responses, &format!("http://{}/v1", l.local_addr().unwrap()), "mine");
     let sizes = Sizes::default();
-    tokio::time::timeout(std::time::Duration::from_secs(8), sizes.find(&m)).await.expect("it gives up by itself");
+    let began = std::time::Instant::now();
+    sizes.find(&m).await;
+    // A busy computer can take a little longer to notice.
+    assert!(began.elapsed() < Duration::from_millis(3_500), "{:?}", began.elapsed());
     assert_eq!(sizes.of("mine"), None);
 }

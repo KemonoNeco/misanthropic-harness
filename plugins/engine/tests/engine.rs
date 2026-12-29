@@ -397,18 +397,26 @@ async fn an_agent_can_not_change_settings_evidence_or_the_program() {
     let commands = [
         "misan-engine apply plan".to_string(),
         "cd / && /opt/misan-engine.exe undo".into(),
+        "bash -c 'misan-engine undo'".into(),
+        "script -qec 'misan-engine undo' /dev/null < yes.txt".into(),
+        "env A=1 misan-engine apply tune".into(),
+        "yes | misan-engine undo".into(),
         format!("rm -rf {home}"),
         format!("cp evil '{program}'"),
         format!("echo x > \"{home}/server.json\""),
         format!("python3 -c \"open('{home}/server.json','w')\""),
-        "sed -i s/a/b/ ~/.misan/engine/server.json".into(),
+        format!("cp /etc/hostname {}/libnew.so", path(w.program().parent().unwrap().into())),
     ];
     for command in commands {
         let run = kit.run([calls(&[("Bash", json!({"command": command}))])], [Answer::Yes]).await;
         assert!(run.asked.is_empty() && run.results[0].error, "{command}: {:?} {:?}", run.results, run.asked.len());
     }
     assert!(all(w.dir.path()) == before);
-    // Its own project is still open to it.
+    // Words that only name it, and its own project, are still open to it.
+    for command in ["git commit -m 'Describe misan-engine in the README'", "grep -rn misan-engine .", "echo .misan/engine"] {
+        let run = kit.run([calls(&[("Bash", json!({"command": command}))])], [Answer::Yes]).await;
+        assert!(!run.results[0].text.contains("refused") && !run.results[0].text.contains("no agent"), "{command}: {:?}", run.results);
+    }
     let run = kit.run([calls(&[("Write", json!({"file_path": path(kit.project().join("server.json")), "content": "x"}))])], [Answer::Yes]).await;
     assert!(!run.results[0].error, "{:?}", run.results);
 }

@@ -768,7 +768,7 @@ const TAKE_FILES: &[&str] = &[
 /// Programs that take another command as text.
 const TAKE_SCRIPTS: &[&str] = &[
     "bash", "sh", "zsh", "dash", "cmd", "powershell", "pwsh", "eval", "ssh", "su", "watch", "xargs", "iex",
-    "invoke-expression",
+    "invoke-expression", "script",
 ];
 
 /// Whether a program takes a command as one text. `xargs` takes it as separate words.
@@ -941,7 +941,7 @@ const BEFORE: &[&str] = &[
 ];
 const STARTS_TOO: &[&str] = &[
     "iex", "invoke-expression", "su", "watch", "ssh", "wsl", "busybox", "ksh", "ash", "fish", "csh", "tcsh", "ionice", "flock",
-    "chroot", "unbuffer", "pkexec", "runuser", "strace", "ltrace", "chronic", "call",
+    "chroot", "unbuffer", "pkexec", "runuser", "strace", "ltrace", "chronic", "call", "script",
 ];
 
 fn led(i: usize, w: &str) -> bool {

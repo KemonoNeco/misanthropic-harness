@@ -75,6 +75,17 @@ fn bash(command: &str) -> Reply {
     calls(&[("Bash", json!({"command": command}))])
 }
 
+/// Q25 of `spec/NEXT_PHASE.md`. The plugin tests what it holds back. This is about its place in every conversation, and the commands
+/// do no harm if it is not there.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_conversation_can_change_the_model_server() {
+    let home = tempfile::tempdir().unwrap();
+    for (command, asks) in [("misan-engine help", 0), ("chmod --help ~/.misan/engine/server.json", 0), ("chmod --help other", 1)] {
+        let a = open(home.path(), Choices::default(), Script::new("main", vec![bash(command)], "done"));
+        assert_eq!(say(&a).await.0, asks, "{command}");
+    }
+}
+
 const ALLOW: &str = r#"{"verdict": "allow", "reason": "fine"}"#;
 const BLOCK: &str = r#"{"verdict": "block", "reason": "odd"}"#;
 

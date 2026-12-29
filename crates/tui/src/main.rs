@@ -8,7 +8,7 @@ use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
-use misan_harness::settings::{as_rule, display, Settings};
+use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -187,21 +187,9 @@ impl Args {
     }
 }
 
-/// Keeps the agent away from the settings of the model server, which `misan-engine` has in this folder, and from the program and
-/// the model that they name. The rules hold whatever the user allows.
+/// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
-    let text = std::fs::read_to_string(folder.join("server.json")).unwrap_or_default();
-    let own: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_default();
-    let named = ["program", "model"].into_iter().filter_map(|n| own[n].as_str()).map(PathBuf::from).filter(|p| p.is_absolute());
-    settings.guard(folder);
-    let mut rules = vec![format!("{}/**", as_rule(folder))];
-    for path in named {
-        settings.guard(&path);
-        rules.push(as_rule(&path));
-    }
-    for rule in rules {
-        settings = settings.deny(&format!("Edit({rule})"))?;
-    }
+    settings.close(&folder.join("server.json"));
     // Also with the folder where it lies. By itself it only shows its help.
     for command in ["misan-engine *", "misan-engine.exe *", "*/misan-engine *", "*/misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
@@ -361,9 +349,18 @@ mod tests {
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
     }
 
-    #[test]
-    fn the_model_server_is_closed_to_the_agent() {
-        use misan_harness::settings::{Decision, Paths, Subject};
+    /// Says yes to everything.
+    struct Agrees;
+
+    impl Approver for Agrees {
+        fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async { Answer::Yes })
+        }
+    }
+
+    /// The harness tests what `close` holds back. This is about its use here.
+    #[tokio::test]
+    async fn the_model_server_is_closed_to_the_agent() {
         let dir = tempfile::tempdir().unwrap();
         let (project, home) = (dir.path().join("project"), dir.path().join("engine"));
         for d in [&project, &home] {
@@ -375,20 +372,27 @@ mod tests {
             path
         };
         let own = serde_json::json!({"program": at("server"), "model": at("m.gguf")});
-        std::fs::write(home.join("server.json"), format!("\u{feff}{own}")).unwrap();
+        std::fs::write(home.join("server.json"), own.to_string()).unwrap();
         // Also where the user allowed everything.
-        let settings = Settings::new(&project).unwrap().allow("Edit").unwrap().allow("Bash").unwrap();
-        let settings = closed(settings, &home).unwrap();
-        let edit = |path: &Path| settings.decide("Edit", &Subject::Paths(&Paths::of(&project, [path.to_str().unwrap()]).unwrap()), &[]);
-        for path in [home.join("server.json"), home.join("results/tune-1.json"), dir.path().join("server"), dir.path().join("m.gguf")] {
-            assert_eq!(edit(&path), Decision::Deny, "{}", path.display());
+        let settings = Settings::new(&project).unwrap().allow("Edit").unwrap().allow("Write").unwrap().allow("Bash").unwrap();
+        let mut guard = misan_harness::guard::Guard::new(closed(settings, &home).unwrap(), Arc::new(Agrees));
+        guard.new_turn("do the work");
+        let path = |p: PathBuf| p.to_str().unwrap().replace('\\', "/");
+        let (json, server) = (path(home.join("server.json")), path(dir.path().join("server")));
+        let mut calls = vec![];
+        for command in [format!("echo x > {json}"), format!("cp /etc/hostname {server}"), "misan-engine undo".into(), "/opt/misan-engine apply plan".into(), "cd x && misan-engine.exe undo".into()] {
+            calls.push(("Bash", serde_json::json!({"command": command}), true));
         }
-        assert_eq!(edit(&at("other")), Decision::Allow);
-        let run = |command: &str| settings.decide("Bash", &Subject::Command(command), &[]);
-        for command in ["misan-engine undo", "/opt/misan-engine apply plan", "cd x && misan-engine.exe undo"] {
-            assert_eq!(run(command), Decision::Deny, "{command}");
+        for (file, refused) in [(json, true), (server, true), (path(home.join("results/tune-1.json")), true), (path(project.join("other")), false)] {
+            calls.push(("Write", serde_json::json!({"file_path": file, "content": "y"}), refused));
         }
-        assert_eq!(run("grep misan-engine README.md"), Decision::Allow);
+        calls.push(("Bash", serde_json::json!({"command": "echo misan-engine"}), false));
+        for (i, (name, input, refused)) in calls.into_iter().enumerate() {
+            let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
+            let call = ToolCall { id: format!("c{i}"), name: name.into(), input };
+            let got = guard.clear(tool, &call, i as u64 + 1).await;
+            assert_eq!(got.is_err(), refused, "{:?}: {:?}", call.input, got.err().map(|e| e.message));
+        }
     }
 
     #[test]
