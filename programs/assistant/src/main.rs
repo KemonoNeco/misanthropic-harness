@@ -346,6 +346,13 @@ fn agrees(question: &str) -> bool {
     matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
+/// How fast the models were and what came from their cache. What goes over conversations later has a record of its own.
+fn stats(home: &Path) -> std::io::Result<String> {
+    let read = |folder: PathBuf| if folder.is_dir() { Summary::read(&folder) } else { Ok(Summary::default()) };
+    let (all, later) = (read(home.join("record"))?, read(home.join("record").join("review"))?);
+    Ok(if later.work.is_empty() && later.model_errors == 0 { all.to_string() } else { format!("{all}\n\nReviews and tidying up:\n{later}") })
+}
+
 /// Has the user clear what a conversation with a model elsewhere needs. They can also do without what was learned.
 fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Failure> {
     let (own, learned) = assistant.missing(resume)?;
@@ -428,9 +435,7 @@ fn start() -> Result<(), Failure> {
             return Ok(());
         }
         What::Stats => {
-            let folder = home.join("record");
-            let figures = if folder.is_dir() { Summary::read(&folder)? } else { Summary::default() };
-            println!("{}", misan_tui::clean(&figures.to_string()));
+            println!("{}", misan_tui::clean(&stats(&home)?));
             return Ok(());
         }
         What::Finish(proof) => {
@@ -672,6 +677,24 @@ mod tests {
     fn the_figures_are_shown_by_a_word_of_their_own() {
         assert!(given(&["stats", "--home", "h"], Choices::default()).unwrap().0.what == What::Stats);
         assert!(given(&["--home", "h", "stats"], Choices::default()).is_err());
+    }
+
+    #[test]
+    fn the_figures_hold_what_went_over_conversations_later_too() {
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(stats(home.path()).unwrap(), "There are no replies in the record.");
+        let line = |folder: &str, model: &str| {
+            let folder = home.path().join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            let line = format!(r#"{{"at":1,"kind":"reply","model":"{model}","text":"","calls":0,"stop":"Done","refused":false,"input":10,"cached":5,"output":1,"first_ms":null,"took_ms":1,"about":"talk","attempt":1}}"#);
+            std::fs::write(folder.join("a.jsonl"), line + "\n").unwrap();
+        };
+        line("record", "one");
+        assert!(!stats(home.path()).unwrap().contains("Reviews"));
+        line("record/review", "two");
+        let all = stats(home.path()).unwrap();
+        let (talk, later) = all.split_once("\n\nReviews and tidying up:\n").unwrap();
+        assert!(talk.starts_with("one\n  talk: 1 reply") && later.starts_with("two\n  talk: 1 reply"), "{all}");
     }
 
     #[test]

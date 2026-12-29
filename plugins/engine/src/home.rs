@@ -140,20 +140,32 @@ fn sha(bytes: &[u8]) -> String {
 fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(test)]
     tests::may_break(path)?;
-    let part = path.with_extension("part");
+    let cant = |e: std::io::Error| format!("{} can't be written: {e}.", display(path));
+    // A link stays one, and what it leads to is written.
+    let real = if path.is_symlink() { path.canonicalize().map_err(cant)? } else { path.to_path_buf() };
+    let mut part = real.clone().into_os_string();
+    part.push(".part");
+    let part = PathBuf::from(part);
     let done = (|| {
-        let mut file = File::create(&part)?;
-        if let Ok(old) = path.metadata() {
+        // From one that broke off.
+        let _ = std::fs::remove_file(&part);
+        let mut new = File::options();
+        new.write(true).create_new(true);
+        // There can be a key in it, also in a copy.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, 0o600);
+        let mut file = new.open(&part)?;
+        if let Ok(old) = real.metadata() {
             file.set_permissions(old.permissions())?;
         }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&part, path)
+        std::fs::rename(&part, &real)
     })();
     done.map_err(|e| {
         let _ = std::fs::remove_file(&part);
-        format!("{} can't be written: {e}.", display(path))
+        cant(e)
     })
 }
 
@@ -398,11 +410,19 @@ impl Home {
         Ok(path)
     }
 
-    /// The newest result of this kind.
-    pub fn newest<T: for<'a> Deserialize<'a>>(&self, kind: &str) -> Result<Option<T>, String> {
+    /// The newest result of this kind for which `fits` says yes.
+    pub fn newest<T: for<'a> Deserialize<'a>>(&self, kind: &str, fits: impl Fn(&T) -> bool) -> Result<Option<T>, String> {
         let files = std::fs::read_dir(self.file(RESULTS)).into_iter().flatten().flatten().map(|e| e.path());
         let of_kind = |p: &PathBuf| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&format!("{kind}-")) && n.ends_with(".json"));
-        files.filter(of_kind).max().map(|p| read(&p)).transpose()
+        let mut files: Vec<_> = files.filter(of_kind).collect();
+        files.sort();
+        for path in files.iter().rev() {
+            let result = read(path)?;
+            if fits(&result) {
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
     }
 
     /// The hash of a model, whose parts are counted as one. A file that has the same size and time as before is not read again.
@@ -535,6 +555,27 @@ mod tests {
             let program = Program { build: "1".into(), options: vec![vec!["a".into(), "also-a".into()], vec!["b".into()]], ..Program::default() };
             self.home.now(&self.home.settings().unwrap(), &program).unwrap()
         }
+    }
+
+    /// There can be a key in the settings, and some keep them elsewhere with a link to them.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_stays_one_and_nobody_else_can_read_a_copy() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let w = World::new(&[("api-key", "secret")]);
+        let (file, real) = (w.home.file(SETTINGS), w._dir.path().join("dotfiles.json"));
+        std::fs::rename(&file, &real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&real, &file).unwrap();
+        w.apply(&[("a", "1")], &[]).unwrap();
+        assert!(file.is_symlink() && std::fs::read_to_string(&real).unwrap().contains("\"a\""));
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&real), 0o640);
+        for made in std::fs::read_dir(file.parent().unwrap()).unwrap().map(|e| e.unwrap().path()) {
+            assert!(made.is_dir() || made == file || made == w.home.file(LOCK) || mode(&made) == 0o600, "{}", made.display());
+        }
+        w.home.undo().unwrap();
+        assert!(file.is_symlink() && !std::fs::read_to_string(&real).unwrap().contains("\"a\""));
     }
 
     /// Q22 and Q24: wherever an apply breaks off, a step that did not happen says nothing about what the user does later.

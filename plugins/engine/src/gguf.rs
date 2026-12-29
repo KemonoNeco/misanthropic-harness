@@ -1,10 +1,11 @@
 //! Reads what a model file in the GGUF format says about itself, without the weights.
 
+pub use misan_harness::settings::model_parts as parts;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufReader, Read, Seek};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// What the plan needs to know about a model. `None` if the file does not say.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -143,19 +144,6 @@ fn value(from: &mut impl Read, kind: u32, deep: u8) -> io::Result<Value> {
         }
         _ => return Err(bad("its header has a kind of value that is not known")),
     })
-}
-
-/// All files of a model. One that is split names its parts `…-00001-of-00003.gguf`.
-pub fn parts(first: &Path) -> Vec<PathBuf> {
-    let split = || {
-        let name = first.file_name()?.to_str()?;
-        let rest = name.strip_suffix(".gguf")?;
-        let (head, count) = rest.rsplit_once("-of-")?;
-        let start = head.strip_suffix("00001")?;
-        let number: u32 = count.parse().ok().filter(|n| count.len() == 5 && (2..1000).contains(n))?;
-        Some((1..=number).map(|i| first.with_file_name(format!("{start}{i:05}-of-{count}.gguf"))).collect())
-    };
-    split().unwrap_or_else(|| vec![first.into()])
 }
 
 /// What the header of a file says, the bytes of the table if it lies in this file, and whether experts do.

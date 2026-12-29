@@ -983,7 +983,7 @@ saves prompts with any keys in them.
 | Q20 | `apply` refuses if the server, the model or the context changed since the measurement | T |
 | Q21 | New settings have to start and give an answer before they are saved | T |
 | Q22 | `undo` restores the old file byte for byte, and refuses if you edited it since | T |
-| Q23 | After an update of the server, model or driver, a short recheck wants 95% of the saved speed and at most 5% more memory. Else it suggests a new tune, and never starts one | T, M |
+| Q23 | After an update of the server, model or driver, a short recheck wants 95% of the saved speed and of the room for a conversation, and at most 5% more memory. Else it suggests a new tune, and never starts one | T, M |
 | Q24 | New defaults only replace settings that you never edited | T |
 | Q25 | Neither the agent nor a project can change the settings, the evidence or which program is started as the server | T |
 | Q26 | The system prompt and the tools stay the same to the byte in a session, and a test names the first difference | T |

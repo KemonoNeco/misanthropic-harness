@@ -371,6 +371,14 @@ async fn a_tune_recommends_and_is_applied_if_nothing_changed() {
     assert!(w.starts().len() == starts + 1 && std::fs::read_to_string(w.settings()).unwrap() == own && !w.home().join("applied.json").exists());
     w.behaves(json!({}));
 
+    // One that was stopped later says nothing about it.
+    let args = ["tune", "--home", w.home().to_str().unwrap()].map(String::from);
+    let (_keep, stop) = tokio::sync::watch::channel(true);
+    let results = || std::fs::read_dir(w.home().join("results")).unwrap().count();
+    let had = results();
+    let _ = run_on(&args, servers::all(), &mut |_| true, stop, &mut |_| {}, 1000, Some(computer())).await;
+    assert_eq!(results(), had + 1);
+
     w.run("apply tune").await.unwrap();
     assert_eq!(w.options(), json!({"ctx-size": "16384", "ubatch-size": "2048"}));
     // A plan keeps it.
@@ -384,6 +392,36 @@ async fn a_tune_recommends_and_is_applied_if_nothing_changed() {
     let said = w.run("recheck").await.unwrap();
     assert!(said.contains("at 90% of the saved speed") && said.contains("A new tune is worth it"), "{said}");
     assert_eq!(w.starts().len(), starts + 2);
+}
+
+/// Q22: whoever edited the settings by hand still hears that the program is another one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_program_is_told_also_after_an_edit() {
+    let w = World::new();
+    w.set(json!({}));
+    let updated = async || {
+        let b = Bench::open_on(Home::new(w.home()), servers::all(), computer()).await.unwrap();
+        (b.updated().await.unwrap(), b.is_measured())
+    };
+    assert_eq!(updated().await, (None, false));
+    w.run("apply plan").await.unwrap();
+    assert_eq!(updated().await, (Some(vec![]), true));
+    let own = std::fs::read_to_string(w.settings()).unwrap();
+    std::fs::write(w.settings(), own.replacen("\"options\": {", "\"options\": {\"threads\": \"3\", ", 1)).unwrap();
+    assert_eq!(w.options()["threads"], "3");
+    assert_eq!(updated().await, (Some(vec![]), false));
+    std::fs::write(w.dir.path().join("server/libother.so"), "new").unwrap();
+    let (news, measured) = updated().await;
+    assert!(!measured && matches!(&news.unwrap()[..], [one] if one.starts_with("Program: ")));
+}
+
+/// The test requests go to one address on this computer, whatever address the user wants for others.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_measurement_does_not_wait_for_a_server_at_another_address() {
+    let w = World::new();
+    w.set(json!({"port": 1}));
+    let why = tokio::time::timeout(Duration::from_secs(60), w.run("bench")).await.unwrap().unwrap_err();
+    assert!(why.contains("Take port out of the options") && w.starts().is_empty(), "{why}");
 }
 
 /// Q11.
@@ -550,7 +588,7 @@ async fn a_tune_with_nothing_to_try_says_what_is_left() {
     w.set(json!({"threads": 3, "threads-batch": 3, "ubatch-size": 256}));
     let before = all(&w.home());
     let why = w.run("tune").await.unwrap_err();
-    assert!(why.contains("You set threads 3") && why.ends_with("misan-engine tune --also spec-type"), "{why}");
+    assert!(why.contains("You set threads 3") && why.ends_with(" tune --also spec-type"), "{why}");
     let why = w.run("tune --also ubatch-size").await.unwrap_err();
     assert!(why.contains("You set ubatch-size 256"), "{why}");
     w.set(json!({"threads": 3, "threads-batch": 3, "ubatch-size": 256, "spec-type": "none"}));

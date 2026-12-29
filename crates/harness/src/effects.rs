@@ -4,12 +4,15 @@
 //! spec/COVERAGE.md). It leans towards reporting too much, which only leads to a question that shows the exact command.
 //! `GitCommit` is different: without git-ai it is a refusal, so it is only reported where git would really commit.
 
+mod closely;
 mod network;
 
 use crate::guard::{authority, is_here};
 use misan_gate::XEffect;
+pub(crate) use closely::{closely, Closely};
 pub(crate) use network::uses_network;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Everything in a command that may be a file on this computer, such as `.env` in `curl -F file=@.env`. Not the key that a
 /// program only uses to get in, and not places on another computer, such as `host:.env`. The home folder is written `~`,
@@ -115,10 +118,14 @@ mod tests {
     /// These would delete a whole drive if a test ran them, so only their text is looked at.
     #[test]
     fn a_backslash_before_a_semicolon_is_the_drive_in_powershell_alone() {
-        let drive = |c: &str, bash| super::changes(c, bash).moved.contains("\\");
-        for c in ["find . -exec rm {} \\;", "find . -exec mv {} b \\; ; ls", "rm -f x.log \\; ls"] {
+        let drive = |c: &str, bash| super::changes_in(c, super::How::Closed { bash }).moved.contains("\\");
+        for c in [
+            "find . -exec rm {} \\;", "find . -exec mv {} b \\; ; ls", "rm -f x.log \\; ls", "rm -f x.log \\\n  y.log",
+            "rm -f x.log \\\r\n  y.log",
+        ] {
             assert!(!drive(c, true) && drive(c, false), "{c}");
         }
+        assert!(!drive("find . \\( -name a \\) -exec rm {} \\;", true));
         // Bash hands these on as they are, or names the drive itself.
         for c in ["powershell -Command 'Remove-Item -Recurse \\; ls'", "rm -r \\\\; ls", "rm -r '\\'; ls", "rm -r \\\\ ; ls"] {
             assert!(drive(c, true) && drive(c, false), "{c}");
@@ -154,7 +161,7 @@ const MOST_PLACES: usize = 16;
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
 /// The third holds those in which some shell or program may take `*`, `?` and `[` for wildcards.
 pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
-    let all = changes(text, false);
+    let all = changes(text);
     (all.files, all.moved, all.wild)
 }
 
@@ -169,17 +176,67 @@ pub(crate) struct Changes {
     /// Those that may be replaced or deleted with all that is in them, as far as can be told. That is too much to ask about each time,
     /// but enough to refuse a change to what is [closed](crate::settings::Settings::close).
     pub doubt: Vec<String>,
+    /// Folders in which only what has one of these names is changed, at any depth. Only for a closer look.
+    pub finds: HashMap<String, Vec<String>>,
+}
+
+impl Changes {
+    /// Takes what may be replaced or deleted for what is.
+    pub fn count_doubt(&mut self) {
+        let all = std::mem::take(&mut self.doubt);
+        all.iter().for_each(|f| drop(self.gets.remove(f)));
+        self.moved.extend(all.iter().cloned());
+        self.wild.extend(all.iter().cloned());
+        self.files.extend(all);
+    }
+}
+
+/// What a command is looked at for.
+#[derive(Clone, Copy, PartialEq)]
+enum How {
+    /// For the rules of the user, where a question may follow.
+    Rules,
+    /// For what is [closed](crate::settings::Settings::close). With `bash`, no other shell reads the text itself, though it may hold
+    /// scripts for others.
+    Closed { bash: bool },
+}
+
+/// What a command may change, and what it writes itself: there, no `*` stands for the `{}` where find puts a name, so each one can be
+/// looked up on disk.
+pub(crate) struct Written {
+    pub changes: Changes,
+    pub own: Option<Changes>,
+}
+
+/// Stands for a `{}` in such a text. No file has this name.
+const PUT: &str = "\u{fffc}";
+
+pub(crate) fn written(text: &str) -> Written {
+    written_in(text, How::Rules)
+}
+
+fn written_in(text: &str, how: How) -> Written {
+    Written { changes: changes_in(text, how), own: text.contains("{}").then(|| changes_in(&text.replace("{}", PUT), how)) }
 }
 
 /// With more names, a folder counts as a whole.
 const MOST_NAMES: usize = 64;
 
-/// With `bash`, no other shell reads the text itself, though it may hold scripts for others.
-pub(crate) fn changes(text: &str, bash: bool) -> Changes {
+pub(crate) fn changes(text: &str) -> Changes {
+    changes_in(text, How::Rules)
+}
+
+fn changes_in(text: &str, how: How) -> Changes {
+    let (closely, bash) = (how != How::Rules, how == How::Closed { bash: true });
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
         "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
+    ];
+    // These only count for a closer look, since a refusal follows there.
+    const READ_TOO: &[&str] = &[
+        "du", "df", "basename", "dirname", "readlink", "sha1sum", "sha512sum", "shasum", "b3sum", "cksum", "strings", "nm", "ldd", "od", "hexdump", "cut", "tr", "jq", "date",
+        "pwd", "which", "get-item", "gi", "get-filehash", "test-path", "resolve-path", "split-path", "join-path", "measure-object", "write-output", "write-host",
     ];
     const READ_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status"];
     const MOVE: &[&str] = &[
@@ -190,7 +247,11 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
     // A letter in a group of short options, such as the `i` in `-Ei`.
     let short = |w: &str, c: char| w.starts_with('-') && !w.starts_with("--") && w.contains(c);
     // The braces that find and xargs put a name in don't end the command, and could be any name.
-    let text = homes(text).replace("{}", "*");
+    let written = homes(text);
+    let text = written.replace("{}", "*");
+    // Whether each word that is only a `*` stands for what find puts there, and none for all that is in a folder.
+    let only_put = closely && !written.split_whitespace().any(|w| w.trim_matches(['\'', '"', ';', ')']) == "*");
+    let mut finds: HashMap<String, Vec<String>> = HashMap::new();
     let (mut found, mut moved, mut wild) = (Vec::new(), HashSet::new(), HashSet::new());
     // Those that are moved, deleted or replaced as a whole.
     let (mut gets, mut whole): (HashMap<_, Vec<_>>, HashSet<_>) = Default::default();
@@ -204,8 +265,11 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
         // Whether a `cd` before went to a folder that is not known, and whether the last command only answers a question of the next.
         let (mut lost, mut answers) = (false, false);
         for mut words in tokens(&text, escape) {
-            // The end of an `-exec` is `\;` in Bash. Read as in PowerShell, that would name the whole drive.
+            // The end of an `-exec` is `\;` in Bash, and a line goes on after a `\`. Read as in PowerShell, that would name the whole drive.
             words.retain(|t| !(bash && t.escapes));
+            if closely && cfg!(windows) {
+                closely::without_switches(&mut words);
+            }
             if words.is_empty() {
                 continue;
             }
@@ -227,7 +291,7 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
             // Behind a starter that was added later, all words still count, as they did when it was taken for the program.
             let reads = !writes
                 && !plain[..at].iter().enumerate().any(|(i, w)| !led(i, w))
-                && (READ.contains(&name) && !any(&|w| w == "-delete" || w == "-exec")
+                && ((READ.contains(&name) || (closely && READ_TOO.contains(&name))) && !any(&|w| w == "-delete" || w == "-exec")
                     || name == "sed"
                     || (name == "git" && READ_GIT.contains(&next)));
             // It may also stand behind an option that takes a value, as in `sudo -u root mv a b`.
@@ -251,6 +315,11 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
             // Whether a variable or another command gives it some of its names, and whether they all stand there as they are.
             let hides = lost || cut || given.iter().any(|w| w.contains(['$', '`']) || (w.contains(' ') && w.contains(['(', '{'])));
             lost |= hides && matches!(name, "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location");
+            // Folders of which it is known what is changed in them.
+            let sought = if closely && !hides { closely::sought(&given) } else { None };
+            let (places_sought, names_sought) = sought.unwrap_or_default();
+            let starts_sought: HashSet<String> = given[places_sought.clone()].iter().flat_map(|w| parts(w)).collect();
+            starts_sought.iter().for_each(|w| finds.entry(w.clone()).or_default().extend(names_sought.iter().cloned()));
             let is_plain = !cut && !given.iter().any(|w| w.contains(['$', '`', '(', ')', '{', '}', '[', '%']));
             all.extend(given.iter().flat_map(|w| parts(w)));
             for &at in &places {
@@ -289,17 +358,19 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
             answers = name == "yes" || (name == "echo" && matches!(next, "y" | "n" | "yes" | "no"));
             let all_places: Vec<_> = std::iter::once(at).chain(others).take(MOST_PLACES).filter(|i| *i < args.len()).collect();
             let takes_out = all_places.iter().any(|i| unpacks(program(&plain[*i]), &args[i + 1..]));
-            let finds = all_places.iter().any(|i| program(&plain[*i]) == "find");
+            let is_find = all_places.iter().any(|i| program(&plain[*i]) == "find");
             // Where a list in braces cuts find off from what it does, that stands later in the text.
-            anywhere |= hides && (takes_out || (finds && ["-delete", "-exec", "-ok"].iter().any(|o| text.contains(o)) && (cut || lets_change(&plain))));
+            anywhere |= hides && (takes_out || (is_find && ["-delete", "-exec", "-ok"].iter().any(|o| text.contains(o)) && (cut || lets_change(&plain))));
             anywhere |= name == "parallel" && any(&moves);
-            if takes_out || (finds && lets_change(&plain)) {
+            if takes_out || (is_find && lets_change(&plain)) {
                 // The folder may stand right after its option, as in `-C/a` and `--directory=/a`.
                 let value = |w: &str| match w.split_once(['=', ':']).filter(|_| w.starts_with('-')) {
                     Some((_, value)) => value.to_string(),
                     None => ["-C", "-d", "-o"].iter().find_map(|o| w.strip_prefix(o)).unwrap_or(w).to_string(),
                 };
-                doubt.extend(given.iter().map(|w| value(w)).filter(|w| !w.is_empty()));
+                let is_put = |w: &str| is_find && only_put && w == "*";
+                let some = given.iter().enumerate().filter(|(i, w)| !places_sought.contains(i) && !is_put(w));
+                doubt.extend(some.map(|(_, w)| value(w)).filter(|w| !w.is_empty()));
             }
             if matches!(name, "curl" | "wget") {
                 // As in `-o/a/b` and `-sLo/a/b`.
@@ -319,8 +390,9 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
                 let inner = t.text.split(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '(' | ')')).flat_map(parts);
                 let names: Vec<_> = parts(&t.text).chain(inner).collect();
                 if replaces && !t.file {
-                    moved.extend(names.iter().cloned());
-                    whole.extend(names.iter().cloned());
+                    let all = || names.iter().filter(|n| !starts_sought.contains(*n)).cloned();
+                    moved.extend(all());
+                    whole.extend(all());
                 }
                 if code.contains(&i) {
                     from_code.extend(names.iter().cloned());
@@ -355,7 +427,7 @@ pub(crate) fn changes(text: &str, bash: bool) -> Changes {
         doubt.append(&mut all);
     }
     gets.retain(|file, _| !whole.contains(file));
-    Changes { files: unique(found), moved, wild, gets, doubt: unique(doubt) }
+    Changes { files: unique(found), moved, wild, gets, doubt: unique(doubt), finds }
 }
 
 /// Whether find hands what it finds to a program that may change it.
@@ -759,7 +831,7 @@ struct Token {
     piped: bool,
     /// After it, a list in braces or a command within this one begins, so the rest of this command is not known.
     cut: bool,
-    /// It is only the backslash of a `\;` that stands by itself, read as PowerShell does.
+    /// It is only the backslash of a `\;` or `\(` that stands by itself, or of one at the end of a line, read as PowerShell does.
     escapes: bool,
 }
 
@@ -790,6 +862,8 @@ fn read(text: &str, escape: char, exact: bool) -> (Vec<Vec<Token>>, bool) {
     let (mut quote, mut file, mut heres): (Option<char>, bool, Vec<(String, bool, bool)>) = Default::default();
     let (mut sum_to, mut piped) = (0, false);
     while let Some((at, c)) = chars.next() {
+        // For `Token::escapes`.
+        let escapes = |w: &Token| w.text == "\\" && text[..at].ends_with('\\') && !text[..at].ends_with("\\\\");
         let start = |file: &mut bool| Token { file: std::mem::take(file), sum: at < sum_to, ..Token::default() };
         if c == escape && quote != Some('\'') {
             match chars.next() {
@@ -818,9 +892,10 @@ fn read(text: &str, escape: char, exact: bool) -> (Vec<Vec<Token>>, bool) {
             last = c;
             quote = Some(c);
             word.get_or_insert_with(|| start(&mut file));
-        } else if c == '#' && word.is_none() {
+        } else if c == '#' && word.is_none() && !text[..at].ends_with("${") && !(escape == '\\' && text[..at].ends_with(['{', '}'])) {
             while chars.next_if(|(_, c)| *c != '\n').is_some() {}
         } else if c.is_whitespace() && c != '\n' {
+            word.iter_mut().for_each(|w| w.escapes = c == '\r' && escapes(w));
             words.extend(word.take());
         } else if c == '<' && text[at..].starts_with("<<<") {
             // The word after it is what the command reads, not a file, and no here-document begins.
@@ -862,7 +937,7 @@ fn read(text: &str, escape: char, exact: bool) -> (Vec<Vec<Token>>, bool) {
             }
             last = c;
             if let Some(w) = &mut word {
-                w.escapes = c == ';' && w.text == "\\" && text[..at].ends_with('\\') && !text[..at].ends_with("\\\\");
+                w.escapes = escapes(w);
             }
             words.extend(word.take());
             file = false;

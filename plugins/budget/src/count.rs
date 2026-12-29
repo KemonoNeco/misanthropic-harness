@@ -44,6 +44,9 @@ pub struct Used {
     /// Requests whose tokens the service told, and what they cost.
     pub requests: u64,
     pub usage: Usage,
+    /// The service said for one of them how much came from its cache. Older builds wrote a 0 there also if it never did, and don't write
+    /// this.
+    pub cache_told: bool,
     pub cost: Money,
     /// Requests that failed, were cut or are still open, so that nobody knows what they cost. They count at their highest
     /// price.
@@ -72,7 +75,7 @@ impl fmt::Display for Month {
         write!(f, "{}: {} of {}", self.month, self.spent(), self.limit)?;
         for (name, u) in &self.models {
             write!(f, "\n- {name} ({}): {} for {} requests, ", u.at, u.cost, u.requests)?;
-            match u.usage.cached.map(|c| c.min(u.usage.input)) {
+            match u.usage.cached.filter(|c| *c > 0 || u.cache_told).map(|c| c.min(u.usage.input)) {
                 Some(cached) => write!(f, "{} tokens in, {cached} from the cache", u.usage.input - cached)?,
                 None => write!(f, "{} tokens in, not known how many from the cache", u.usage.input)?,
             }
@@ -246,6 +249,7 @@ fn add(used: &mut Used, usage: Usage, cost: Money) {
     // What is known to come from the cache. The rest was charged as new. It stays not known until the service says a number.
     if let Some(cached) = usage.cached {
         used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
+        used.cache_told = true;
     }
     used.usage.output = used.usage.output.saturating_add(usage.output);
     used.cost = used.cost.plus(cost);

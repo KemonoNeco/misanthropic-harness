@@ -83,6 +83,22 @@ fn your_own_settings_win_and_the_plan_says_what_they_hold_back() {
     assert!(t.all.iter().all(|t| t.option != "ubatch-size") && t.not.iter().any(|l| l.why.contains("You set ubatch-size 256")));
 }
 
+/// Q14: the size counts for all conversations together, unless they share it.
+#[test]
+fn a_size_for_several_conversations_is_planned_for_each() {
+    let f = facts(&Llama, 0, 16, 16);
+    let size = |all: &[(&str, &str)]| {
+        let p = plan(&Llama, &f, &yours(all));
+        let why = p.lines.iter().find(|l| l.option == "ctx-size").unwrap().why.clone();
+        (p.options.get("ctx-size").and_then(|v| v.parse::<u64>().ok()), why)
+    };
+    let one = size(&[]).0.unwrap();
+    let (four, why) = size(&[("parallel", "4")]);
+    let each = four.unwrap() / 4;
+    assert!(each >= 4096 && each <= one && why.contains(&format!("4 conversations, so each has room for {each} tokens")), "{four:?} {why}");
+    assert_eq!(size(&[("parallel", "1")]).0, Some(one));
+}
+
 /// Q15: a setting that stands in the way does so under each of its names, but not where it says the opposite.
 #[test]
 fn a_setting_in_the_way_counts_by_all_of_its_names() {

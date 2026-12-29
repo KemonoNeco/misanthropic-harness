@@ -111,7 +111,10 @@ impl Sizes {
 impl Http {
     /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
     pub fn new(api: Api, base: &str, model: &str) -> Http {
-        let client = reqwest::Client::builder()
+        // What goes to a model on this computer is nothing for a proxy, which would get the conversation and the key.
+        let is_here = Url::parse(base).is_ok_and(|u| u.host_str().is_some_and(crate::guard::is_here));
+        let client = reqwest::Client::builder();
+        let client = if is_here { client.no_proxy() } else { client }
             .connect_timeout(Duration::from_secs(10))
             // A local model may read a long prompt for minutes before its first word.
             .read_timeout(Duration::from_secs(600))

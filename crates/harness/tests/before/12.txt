@@ -226,17 +226,17 @@ store/open/ID
 store/sessions/db
 ID | - | - | - | 0 | 8 | go
 ID |  | message | {"User":"go"}
-ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"Bash","input":{"command":"echo hi > a.txt"}}],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"Bash","input":{"command":"echo hi > a.txt"}}],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID |  | done | [0,{"id":"id0","text":"The user declined this Bash call. They said: Never write a.txt.\nGo by that, and don't try a variant of the call unless they ask for it.","error":true}]
 ID |  | message | {"Results":[{"id":"id0","text":"The user declined this Bash call. They said: Never write a.txt.\nGo by that, and don't try a variant of the call unless they ask for it.","error":true}]}
-ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","options":[{"label":"a"},{"label":"b"}]}]}}],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"AskUserQuestion","input":{"questions":[{"question":"Which one?","options":[{"label":"a"},{"label":"b"}]}]}}],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID |  | started | 0
 ID |  | done | [0,{"id":"id0","text":"Which one?\nAnswer: Spaces and not tabs","error":false}]
 ID |  | message | {"Results":[{"id":"id0","text":"Which one?\nAnswer: Spaces and not tabs","error":false}]}
-ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"Bash","input":{"command":"echo hi > a.txt"}}],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"Bash","input":{"command":"echo hi > a.txt"}}],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID |  | done | [0,{"id":"id0","text":"The user declined this same call. Don't repeat it or try a variant. Go on without it, or ask the user how to.","error":true}]
 ID |  | message | {"Results":[{"id":"id0","text":"The user declined this same call. Don't repeat it or try a variant. Go on without it, or ask the user how to.","error":true}]}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0,"cache_not_told":true},"first":null,"native":null,"full":false}}
 ID | agent | {"replies":4,"tokens":0,"counted":0,"kept":[0,0],"next_try":0,"summed":false,"last_summary":"","halted":null,"told":[],"loaded":[]}
 ID | agents | []
 ID | facts | {"all":[],"dropped":0}

@@ -660,6 +660,10 @@ fn worse(saved: &Measured, now: &Measured) -> Option<String> {
     if let Some((aim, name)) = slower {
         return Some(format!("The model {name} at {:.0}% of the saved speed.", 100.0 * b.of(aim) / a.of(aim)));
     }
+    // It is as fast, but gives the agent less room. A little less comes from what else held memory at the start.
+    if let Some((a, b)) = saved.context.zip(now.context).filter(|(a, b)| (*b as f64) < KEEPS * *a as f64) {
+        return Some(format!("A conversation can only have {b} tokens, and could have {a}."));
+    }
     let (a, b) = (saved.memory_mb?, now.memory_mb?);
     (b as f64 > MEMORY * a as f64 && b > a + UNSURE_MB).then(|| format!("The server takes {b} MB of memory and took {a} MB."))
 }

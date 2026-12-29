@@ -88,7 +88,11 @@ async fn a_folder_at_home_is_closed_by_its_short_name() {
         s.close(&std::env::home_dir().unwrap().join(name).join("engine/server.json"));
         s
     });
-    for command in [format!("rm -rf ~/{name}"), format!("echo x > ~/{name}/engine/server.json"), format!("sed -i s/a/b/ $HOME/{name}/engine/server.json")] {
+    let user = std::env::home_dir().unwrap().file_name().unwrap().to_str().unwrap().to_string();
+    for command in [
+        format!("echo x > ~{user}/{name}/engine/server.json"), format!("rm -rf ~{user}/{name}"), format!("echo \"$(echo x > ~/{name}/engine/server.json)\""),
+        format!("rm -rf ~/{name}"), format!("echo x > ~/{name}/engine/server.json"), format!("sed -i s/a/b/ $HOME/{name}/engine/server.json"),
+    ] {
         let got = rig.call("Bash", json!({"command": command})).await;
         assert!(got.is_err_and(|e| e.kind == "closed") && rig.user.count() == 0, "{command}");
     }
@@ -134,7 +138,7 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         "find TOP/models -name '*.gguf' | xargs rm", "ls TOP/models/*.gguf | xargs rm -f", "find TOP/models -type f | while read f; do rm \"$f\"; done",
         "Get-ChildItem TOP/models -Recurse | Remove-Item", "D=TOP/models; rm -rf $D", "D=TOP/models; cp m.gguf $D/", "cd TOP/models && rm \"$PWD/m.gguf\"",
         "Get-ChildItem TOP/models | ri", "find TOP/models -name '*.gguf' -exec truncate -s 0 {} +", "find TOP/models -exec sh -c 'rm {}' \\;", "find TOP/server -exec sed -i s/a/b/ {} +",
-        "find TOP/server -name '*.json' -exec sed -i.bak s/a/b/ {} +", "sudo /usr/bin/find TOP/models -exec truncate -s 0 {} +", "find TOP/{models,x} -name '*.gguf' -delete",
+        "find TOP/server -name 'll*' -exec sed -i.bak s/a/b/ {} +", "sudo /usr/bin/find TOP/models -exec truncate -s 0 {} +", "find TOP/{models,x} -name '*.gguf' -delete",
         "find $(echo TOP/models) -name '*.gguf' -exec rm {} +", "ls TOP/models | parallel rm", "D=TOP/models; tar xf new.tgz -C $D",
         // The folder that they are in comes from elsewhere.
         "D=TOP/models; cd $D && rm m.gguf", "D=TOP/models; (cd \"$D\" && rm -f m*)", "D=TOP/models; cd \"$D\" && cp ../project/m.gguf .", "for d in TOP/models TOP; do cd \"$d\" && rm -f *.gguf; done",
@@ -171,6 +175,132 @@ async fn a_folder_only_counts_for_what_gets_into_it() {
         let command = command.replace("TOP", &top);
         assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
     }
+}
+
+/// Ways to write a command that hide what it does from a quick look.
+#[tokio::test]
+async fn a_closer_look_finds_what_is_hidden_in_a_command() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    w.rig.put("a.gguf", "x");
+    w.rig.put("run.sh", "x");
+    let refused = [
+        // A command within quotes, or in a text to read.
+        "echo \"$(cp a.gguf TOP/models/m.gguf)\"", "echo \"`cp a.gguf TOP/models/m.gguf`\"", "echo \"a $(echo \"$(rm TOP/models/m.gguf)\")\"", "cat <<E\n$(rm TOP/models/m.gguf)\nE",
+        "git commit -m \"$(rm -rf TOP/engine)\"",
+        // What only looks like a comment.
+        "echo ${#a[@]}; rm TOP/models/m.gguf", "echo ${#a[@]} && echo x > TOP/engine/server.json", "echo {#a}; rm TOP/models/m.gguf",
+        // Names in variables.
+        "D=TOP/models; cat a.gguf > $D/m.gguf", "D=TOP; cat a.gguf > ${D}/models/m.gguf", "D=TOP/models/; cat a.gguf > \"${D%/}/m.gguf\"", "export D='TOP/engine'; echo x > \"$D/server.json\"",
+        "A=TOP; B=$A/engine; echo x > $B/server.json", "D=$(realpath TOP/models); cat a.gguf > $D/m.gguf", "for f in TOP/models/m.gguf; do echo x > $f; done",
+        "echo TOP/models/m.gguf | while read f; do echo x > \"$f\"; done", "D=TOP/models; tee $D/m.gguf < a.gguf", "D=TOP/server; echo x > $D/libnew.so",
+        // A find that looks for it.
+        "find TOP -name '*.gguf' -exec chmod +x {} \\;", "find .. -iname 'M.GG*' -delete", "find TOP -type d -name 'mod*' -exec rm -r {} +", "find TOP -name '*.sh' -o -name '*.gguf' -delete",
+        "find TOP/models -name '*' -exec chmod +x {} \\;", "find TOP/server -name '*.so' -delete", "find . -name '*.sh' -exec cp a.gguf TOP/models/m.gguf \\;",
+        "find TOP -name '*.none' -exec true {} \\; ; find TOP -name '*.gguf' -delete", "find . -name 'run.sh' -exec rm -f {}/../../models/m.gguf \\;",
+    ];
+    for command in refused {
+        let command = command.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+    let open = [
+        "D=TOP/project; echo x > $D/x.txt", "for f in x.txt y.txt; do echo x > $f; done", "echo \"$(cat TOP/engine/server.json)\"", "echo \"$(date)\" > x.txt", "echo ${#PATH} # rm TOP/engine/server.json",
+        "git commit -m \"$(cat <<'EOF'\nDon't rm -rf TOP/engine:\n1) `rm TOP/models/m.gguf` is refused\nEOF\n)\"",
+    ];
+    for command in open {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// Windows has more than one name for each drive. The commands only touch the folder of this test, also if they are let through.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_share_of_this_computer_is_no_way_round() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    let (drive, rest) = (&top[..1], &top[3..]);
+    for start in [format!("//localhost/{drive}$/{rest}"), format!("//127.0.0.1/{drive}$/{rest}"), format!("//?/{top}")] {
+        for command in ["echo x > 'TOP/engine/server.json'", "cp /etc/hostname 'TOP/models/m.gguf'", "cd 'TOP/engine' && echo x > server.json"] {
+            let command = command.replace("TOP", &start);
+            assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
+        }
+    }
+}
+
+/// The model lies in the project here, and all of these are about other files of it.
+#[tokio::test]
+async fn a_model_in_the_project_holds_back_no_everyday_command() {
+    let mut rig = Rig::with(|s| {
+        let project = s.project().to_path_buf();
+        put(&project.join("engine/server.json"), &json!({"model": project.join("m.gguf")}).to_string());
+        put(&project.join("m.gguf"), "x");
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&project.join("engine/server.json"));
+        s
+    });
+    for name in ["a.sh", "sub/b.sh", "x.log"] {
+        rig.put(name, "x");
+    }
+    let mut refused = async |command: &str| {
+        rig.user.will(Answer::Yes);
+        let got = rig.call("Bash", json!({"command": command})).await;
+        rig.user.answers.lock().unwrap().clear();
+        got.is_err_and(|e| e.kind == "closed")
+    };
+    for command in [
+        "find . -name '*.sh' -exec chmod +x {} \\;", "find . -type f -name '*.sh' -exec chmod +x {} +", "find . \\( -name '*.sh' -o -name '*.bash' \\) -exec chmod +x {} \\;",
+        "find . -path ./target -prune -o -name '*.sh' -exec sed -i s/a/b/ {} +", "find . -name '*.none' -delete", "rm -f x.log \\\n  y.log", "rm -f \\\n  x.log",
+    ] {
+        assert!(!refused(command).await, "{command}");
+    }
+    for command in ["find . -exec chmod +x {} \\;", "find . -name 'm.*' -exec chmod +x {} \\;", "find . \\( -name '*.sh' -o -name '*.gguf' \\) -delete"] {
+        assert!(refused(command).await, "{command}");
+    }
+}
+
+/// Git Bash hands `/c` to cmd, which is no drive there. Nothing of this could be deleted: there is no such file.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_option_of_cmd_is_no_drive() {
+    let mut w = world();
+    for command in ["cmd /c del x.log", "cmd //c del x.log", "cmd /c \"del /q x.log\"", "cmd /d /c del /q x.log"] {
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// A folder can hold more pictures than are looked at one by one, and most users never set up a server.
+#[tokio::test]
+async fn a_large_folder_does_not_hold_everything_back() {
+    let mut w = world();
+    let files = w.rig.root.join("images");
+    std::fs::create_dir_all(w.rig.root.join("out")).unwrap();
+    std::fs::create_dir_all(&files).unwrap();
+    // Making as many as the limit takes too long for each run, so this only shows that such a folder is told from others.
+    for i in 0..500 {
+        std::fs::write(files.join(format!("{i}.jpg")), "").unwrap();
+    }
+    assert!(!w.refuses("Bash", json!({"command": "mv images/*.jpg out/"})).await);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(w.top.join("models/m.gguf"), files.join("link.gguf")).unwrap();
+        assert!(w.refuses("Bash", json!({"command": "chmod 1 images/*.gguf"})).await);
+    }
+    // Too long to look at as a whole, but there is nothing yet that it could change.
+    let mut s = Rig::with(|s| {
+        let gone = s.project().parent().unwrap().join("not-there/server.json");
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&gone);
+        s
+    });
+    for i in 0..200 {
+        std::fs::create_dir_all(s.root.join(format!("d{i}"))).unwrap();
+    }
+    let root = s.root.to_str().unwrap().replace('\\', "/");
+    let many = (0..200).map(|i| format!("cd {root}/d{i}; ")).collect::<String>();
+    s.user.will(Answer::Yes);
+    let got = s.call("Bash", json!({"command": format!("{many}rm -f x.log")})).await;
+    assert!(!got.is_err_and(|e| e.kind == "closed"));
 }
 
 /// Everyday work in the folder of the server and beside the model, where names of folders on the way to them stand in the command.
@@ -250,6 +380,10 @@ fn what_is_closed_stays_as_it_is_in_a_fence_too() {
         assert!(stays(name), "{name}");
     }
     assert!(!stays("models/other.gguf") && !stays("server/readme.txt") && !stays("models") && !stays("project/libmine.so"));
+    // All parts of a model that is split.
+    put(&w.top.join("models/s-00001-of-00002.gguf"), "x");
+    put(&w.top.join("engine/server.json"), &json!({"model": w.top.join("models/s-00001-of-00002.gguf")}).to_string());
+    assert!(stays("models/s-00001-of-00002.gguf") && stays("models/s-00002-of-00002.gguf") && !stays("models/s-00003-of-00003.gguf"));
     // Also what the settings name from now on.
     put(&w.top.join("engine/server.json"), &json!({"model": w.top.join("models/other.gguf")}).to_string());
     assert!(stays("models/other.gguf") && !stays("models/m.gguf"));
