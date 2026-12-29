@@ -6,7 +6,7 @@ use std::time::Duration;
 
 const TABLES: &[&str] = &["
     CREATE TABLE shared(name TEXT PRIMARY KEY, data TEXT NOT NULL);
-    CREATE TABLE steps(id TEXT PRIMARY KEY, answer TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now());
+    CREATE TABLE answers(id TEXT PRIMARY KEY, answer TEXT NOT NULL, at TIMESTAMPTZ NOT NULL DEFAULT now());
 "];
 /// Beside the name in the lock for a new text. A lock of two small numbers is never one of [`Database::hold`], which has one large.
 const NEW: i32 = 0x6d69_7361;
@@ -103,7 +103,7 @@ impl Shared {
             // First, since the first try can still be about to be saved. It has the row until then, so only after that it is certain
             // whether its number is there.
             let data = w.rows("SELECT data FROM shared WHERE name = $1 FOR UPDATE", &[&self.name])?;
-            if let Some(done) = w.rows("SELECT answer FROM steps WHERE id = $1", &[&id])?.first() {
+            if let Some(done) = w.rows("SELECT answer FROM answers WHERE id = $1", &[&id])?.first() {
                 return Ok(done.get(0));
             }
             if let Some(held) = held {
@@ -112,10 +112,10 @@ impl Shared {
             let (new, answer) = step(data.first().ok_or_else(|| gone(&self.name))?.get(0))?;
             if let Some(new) = new {
                 w.run("UPDATE shared SET data = $2 WHERE name = $1", &[&self.name, &new])?;
-                w.run("INSERT INTO steps(id, answer) VALUES($1, $2)", &[&id, &answer])?;
+                w.run("INSERT INTO answers(id, answer) VALUES($1, $2)", &[&id, &answer])?;
                 // Without waiting for others, who delete the same ones.
-                let old = "DELETE FROM steps WHERE id IN
-                           (SELECT id FROM steps WHERE at < now() - INTERVAL '1 day' FOR UPDATE SKIP LOCKED)";
+                let old = "DELETE FROM answers WHERE id IN
+                           (SELECT id FROM answers WHERE at < now() - INTERVAL '1 day' FOR UPDATE SKIP LOCKED)";
                 w.run(old, &[])?;
             }
             Ok::<_, Error>(answer)

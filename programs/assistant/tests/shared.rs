@@ -1,0 +1,274 @@
+//! What several programs of one home share in its database, and what a user meets at the first start. The programs here are the
+//! real ones, each with the real server in its home.
+
+mod common;
+
+use common::serves;
+use futures::future::BoxFuture;
+use misan_assistant::{Assistant, Base, Choices};
+use misan_database::testing;
+use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
+use misan_harness::session;
+use misan_plugin_growth::Reviews;
+use misan_testkit::{calls, says};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+
+fn command(home: &Path, words: &[&str]) -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_misan-assistant"));
+    c.args(words).arg("--home").arg(home).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c
+}
+
+fn text(done: &Output) -> (String, String) {
+    (String::from_utf8_lossy(&done.stdout).into_owned(), String::from_utf8_lossy(&done.stderr).into_owned())
+}
+
+/// What it printed. It has to work.
+fn run(home: &Path, words: &[&str]) -> String {
+    let done = command(home, words).output().unwrap();
+    let (out, err) = text(&done);
+    assert!(done.status.success(), "{words:?}: {out}{err}");
+    out
+}
+
+/// What it said about why it can't.
+fn fails(home: &Path, words: &[&str]) -> String {
+    let done = command(home, words).output().unwrap();
+    let (out, err) = text(&done);
+    assert!(!done.status.success(), "{words:?}: {out}{err}");
+    err
+}
+
+fn pid(home: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(home.join("sessions-database/data/postmaster.pid")).ok()?;
+    text.lines().next()?.trim().parse().ok()
+}
+
+/// The folders in the home with a database, but for the files of the program that the test put there.
+fn databases(home: &Path) -> Vec<PathBuf> {
+    let all = std::fs::read_dir(home).into_iter().flatten().map(|e| e.unwrap().path());
+    all.filter(|p| p.to_string_lossy().contains("database") && (p.join("data").exists() || p.is_file())).collect()
+}
+
+/// Reads one file in each turn, and then says so.
+struct Reads(Mutex<Vec<String>>, Mutex<Vec<PathBuf>>);
+
+impl Model for Reads {
+    fn name(&self) -> &str {
+        "reads"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.0.lock().unwrap().push(format!("{}{:?}", r.system, r.messages));
+        let is_new = matches!(r.messages.last(), Some(Message::User(_)));
+        let next = if is_new { self.1.lock().unwrap().pop() } else { None };
+        let reply = next.map_or_else(|| says("Done."), |f| calls(&[("Read", json!({"file_path": f}))]));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+/// 1.7. This test is one program, and the others are started from here.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_programs_share_clearance_and_upkeep() {
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let (home, dir) = (home.path(), folder.path().canonicalize().unwrap());
+    let name = dir.to_str().unwrap();
+    let files = ["QUARTZ", "GARNET", "TOPAZ"].map(|word| {
+        std::fs::write(dir.join(word), format!("It says {word}!")).unwrap();
+        dir.join(word)
+    });
+    run(home, &["clear", "--model", "m", "--url", "https://far.example/v1", "--clear", name]);
+    let model = Arc::new(Reads(Mutex::default(), Mutex::new(files.into_iter().rev().collect())));
+    let base = Base::start(home, None, &[], &|_| ()).unwrap();
+    let mut c = Choices::read(home).unwrap();
+    assert!(c.cleared.contains(&dir));
+    c.cleared.push(home.join("workspace"));
+    let a = Assistant::open(&base, c, None, model.clone(), Some(&dir), Reviews::default()).unwrap();
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    agent.say("one", &mut |_| {}).await.unwrap();
+    let sent = || std::mem::take(&mut *model.0.lock().unwrap()).concat();
+    assert!(sent().contains("It says QUARTZ!"));
+
+    // Another program takes the folder back, and the next call here is held to it.
+    let left = run(home, &["unclear", "far.example", name]);
+    assert!(!left.contains(name), "{left}");
+    let _ = agent.say("two", &mut |_| {}).await;
+    assert!(!sent().contains("It says GARNET!"));
+    // Also when the server was killed. This asks again or says no, but never goes on without an answer.
+    testing::kill(pid(home).unwrap());
+    let _ = agent.say("three", &mut |_| {}).await;
+    assert!(!sent().contains("It says TOPAZ!"));
+    drop((agent, a, base));
+    // Nor does the folder come back with the next start, which has a server again.
+    let left = run(home, &["clear"]);
+    assert!(!left.contains(name), "{left}");
+    assert_eq!(pid(home), None, "the last program stops the server");
+}
+
+/// Something to go over, and a task whose time has come.
+async fn with_work(home: &Path, url: String) -> String {
+    let c = Choices { url: Some(url), model: Some("m".into()), quiet: Some((0, 0)), ..Choices::default() };
+    c.save(home).unwrap();
+    let base = Base::start(home, None, &[], &|_| ()).unwrap();
+    let model = Arc::new(Reads(Mutex::default(), Mutex::default()));
+    let a = Assistant::open(&base, c, None, model, None, Reviews::default()).unwrap();
+    session::start(a.conversation(None).unwrap()).await.unwrap().say("I bought a boat!", &mut |_| {}).await.unwrap();
+    drop(a);
+    let place = base.shared().place();
+    testing::beside(place, "UPDATE misan.sessions SET created = created - 3600000, updated = updated - 3600000");
+    let state = home.join("agents/assistant/learned/reviewed.json");
+    let mut began: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    began["began"] = json!(began["began"].as_u64().unwrap() - 3600);
+    std::fs::write(&state, began.to_string()).unwrap();
+    let task = json!({"name": "masts", "goal": "Know masts.", "done_when": "There is a list.", "next": "Look.", "every_hours": 1});
+    std::fs::write(home.join("heartbeat/tasks/masts.json"), task.to_string()).unwrap();
+    testing::ask(place, "SELECT id FROM misan.sessions").remove(0)
+}
+
+/// How often the model was asked to begin this work.
+fn begun(heard: &Mutex<Vec<String>>, what: &str) -> usize {
+    heard.lock().unwrap().iter().filter(|h| h.starts_with("POST") && h.contains(what) && !h.contains("\"role\":\"tool\"")).count()
+}
+
+/// 1.7. What is due is done by one of the programs that start at the same moment, and once.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_programs_that_look_at_once_each_due_round_is_done_by_one() {
+    let home = misan_testkit::home();
+    let home = home.path();
+    let (url, heard) = serves();
+    let id = with_work(home, url).await;
+    let all: Vec<_> = (0..3).map(|_| command(home, &["upkeep", "--due"]).spawn().unwrap()).collect();
+    let mut said = String::new();
+    for program in all {
+        let done = program.wait_with_output().unwrap();
+        let (out, err) = text(&done);
+        assert!(done.status.success(), "{out}{err}");
+        said += &out;
+    }
+    // Whoever came too late may have left something for the next time.
+    said += &run(home, &["upkeep", "--due"]);
+    assert_eq!(said.matches(&format!("Done: review {id}")).count(), 1, "{said}");
+    assert_eq!(said.matches("masts").count(), 1, "{said}");
+    assert!(!said.contains("Failed"), "{said}");
+    assert_eq!((begun(&heard, "I bought a boat!"), begun(&heard, "Know masts.")), (1, 1), "{said}");
+    assert_eq!(run(home, &["upkeep", "--due"]), "");
+    assert_eq!(pid(home), None);
+}
+
+/// Each file below a folder with its bytes.
+fn bytes(folder: &Path, all: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    for e in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+        if e.is_dir() { bytes(&e, all) } else { drop(all.insert(e.clone(), std::fs::read(&e).unwrap())) }
+    }
+}
+
+/// 1.8 and 1.11, as somebody meets it who had the version before.
+#[test]
+fn the_first_start_takes_over_all_that_the_version_before_kept_and_leaves_its_files() {
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let (home, dir) = (home.path(), folder.path().canonicalize().unwrap());
+    let put = |name: &str, bytes: &[u8]| {
+        std::fs::create_dir_all(home.join(name).parent().unwrap()).unwrap();
+        std::fs::write(home.join(name), bytes).unwrap();
+    };
+    put("sessions/sessions.db", include_bytes!("../../../crates/import/tests/old-sessions.db"));
+    let month = jiff::Timestamp::now().to_string()[..7].to_string();
+    // A picodollar is what it counts in.
+    let used = json!({"at": "far.example", "requests": 2, "cost": 7_000_000_000_000_u64});
+    put("budget/budget.json", json!({"months": {&month: {"models": {"big": used}, "told": false}}, "open": {}, "next": 2}).to_string().as_bytes());
+    put("clearance/book.json", json!({"cleared": {"far.example": [dir]}, "read": []}).to_string().as_bytes());
+    put("upkeep/upkeep.json", json!({"day": 0, "since": 0, "jobs": {"review": {"runs": 3, "tokens": 50}}}).to_string().as_bytes());
+    let report = json!({"id": 3, "at": 6, "about": "masts", "text": "It is done."});
+    put("heartbeat/state.json", json!({"began": 5, "last": 6, "reports": [report], "next_report": 3}).to_string().as_bytes());
+    let mut before = BTreeMap::new();
+    ["sessions", "budget", "clearance", "upkeep", "heartbeat"].iter().for_each(|f| bytes(&home.join(f), &mut before));
+    put("cloud.json", json!({"model": "big", "url": "https://far.example/v1", "window": 100_000, "dollars": {"input": 1.0, "output": 5.0}}).to_string().as_bytes());
+
+    // Anything that starts the database takes over the conversations, and says so.
+    let done = command(home, &["costs"]).output().unwrap();
+    let (costs, told) = text(&done);
+    assert!(done.status.success() && told.contains("Setting up the database") && told.contains("2 sessions were taken over."), "{told}");
+    assert!(costs.contains("$7"), "{costs}");
+    let cleared = run(home, &["clear"]);
+    assert!(cleared.contains("far.example may see:") && cleared.contains(dir.to_str().unwrap()), "{cleared}");
+    let base = Base::start(home, None, &[], &|t| panic!("{t}")).unwrap();
+    let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+    let a = Assistant::open(&base, c, None, Arc::new(Reads(Mutex::default(), Mutex::default())), None, Reviews::default()).unwrap();
+    assert_eq!(a.heartbeat().unwrap().reports().unwrap()[0].text, "It is done.");
+    let names = testing::ask(base.shared().place(), "SELECT name FROM misan.shared ORDER BY name");
+    assert_eq!(names, ["budget", "clearance", "heartbeat", "upkeep"]);
+    let upkeep = testing::ask(base.shared().place(), "SELECT data FROM misan.shared WHERE name = 'upkeep'").remove(0);
+    assert!(upkeep.contains("\"runs\":3"), "{upkeep}");
+    drop((a, base));
+    for (file, was) in before {
+        assert!(std::fs::read(&file).unwrap() == was, "{}", file.display());
+    }
+}
+
+/// A user who only wants to look something up waits for no server, and nothing is fetched for it.
+#[test]
+fn what_saves_nothing_needs_no_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let help = run(&home, &["--help"]);
+    assert!(help.contains("--database DIR") && !home.exists());
+    for words in [&["stats"][..], &["rules"], &["report"], &["clear"], &["report", "--model", "m", "--url", "http://127.0.0.1:1/v1"]] {
+        let done = command(&home, words).output().unwrap();
+        assert!(done.status.success() && done.stderr.is_empty(), "{words:?}: {}", text(&done).1);
+        assert!(databases(&home).is_empty(), "{words:?}: {:?}", databases(&home));
+    }
+    assert_eq!(Choices::read(&home).unwrap().model.as_deref(), Some("m"));
+    // What Windows starts each hour has nobody who reads what a first start tells.
+    let why = fails(&home, &["upkeep", "--due"]);
+    assert!(why.contains("Start it once by hand") && databases(&home).is_empty(), "{why}");
+    let why = fails(&home, &["stats", "--database", dir.path().join("other").to_str().unwrap()]);
+    assert!(why.contains("needs no database"), "{why}");
+}
+
+/// What the options change only counts once it is all there.
+#[test]
+fn if_the_database_does_not_start_nothing_is_remembered_and_the_reason_is_told() {
+    let (dir, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, project) = (dir.path().join("work/home"), dir.path().join("work"));
+    std::fs::create_dir_all(&project).unwrap();
+    let (project, folder) = (project.to_str().unwrap(), folder.path().to_str().unwrap());
+    let why = fails(&home, &["--model", "m", "--url", "https://far.example/v1", "--clear", folder, "--project", project]);
+    assert!(why.contains("must not lie in the folder that it works in") && why.contains("Nothing was remembered"), "{why}");
+    assert!(databases(&home).is_empty() && Choices::read(&home).unwrap() == Choices::default());
+}
+
+#[test]
+fn another_folder_for_the_database_is_named_once() {
+    let (home, other) = (misan_testkit::home(), misan_testkit::home());
+    let there = other.path().join("sessions-database");
+    run(home.path(), &["clear", "far.example", other.path().to_str().unwrap(), "--database", there.to_str().unwrap()]);
+    assert!(run(home.path(), &["clear"]).contains("far.example may see"));
+    assert!(there.join("data").is_dir() && !home.path().join("sessions-database/data").exists());
+}
+
+/// The server runs on after the program that started it, if another one still uses it, and an agent can look at what it was given.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_gets_no_key() {
+    let home = misan_testkit::home();
+    let home = home.path();
+    let (url, heard) = serves();
+    with_work(home, url).await;
+    let cloud = json!({"model": "big", "url": "https://far.example/v1", "key_env": "FAR_KEY", "window": 100_000, "dollars": {"input": 1.0, "output": 5.0}});
+    std::fs::write(home.join("cloud.json"), cloud.to_string()).unwrap();
+    let keys = [("NEAR_KEY", "pebble-1"), ("FAR_KEY", "pebble-2"), ("ANTHROPIC_API_KEY", "pebble-3")];
+    let mut c = command(home, &["upkeep", "--due", "--key-env", "NEAR_KEY"]);
+    let mut program = c.envs(keys).spawn().unwrap();
+    let mut seen = None;
+    while program.try_wait().unwrap().is_none() {
+        let environment = pid(home).and_then(|pid| std::fs::read(format!("/proc/{pid}/environ")).ok());
+        seen = environment.filter(|e| !e.is_empty()).or(seen);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(program.wait().unwrap().success() && begun(&heard, "I bought a boat!") == 1);
+    let seen = String::from_utf8_lossy(&seen.expect("the server was there")).into_owned();
+    assert!(!seen.contains("pebble"), "{seen}");
+}

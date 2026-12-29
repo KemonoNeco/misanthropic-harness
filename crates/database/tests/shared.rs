@@ -224,10 +224,10 @@ fn of_two_programs_no_change_is_lost_or_counts_twice_while_the_server_is_killed(
 fn old_answers_go_and_new_ones_stay() {
     let (_dir, place) = place();
     let shared = Database::open(place.clone()).unwrap().shared("count", zero).unwrap();
-    beside(&place, "INSERT INTO misan.steps VALUES('old', '', now() - INTERVAL '25 hours'), ('new', '', now() - INTERVAL '23 hours')");
+    beside(&place, "INSERT INTO misan.answers VALUES('old', '', now() - INTERVAL '25 hours'), ('new', '', now() - INTERVAL '23 hours')");
     shared.change(add).unwrap();
-    assert_eq!(ask(&place, "SELECT id FROM misan.steps WHERE id IN ('old', 'new')"), ["new"]);
-    assert_eq!(ask(&place, "SELECT count(*)::text FROM misan.steps"), ["2"]);
+    assert_eq!(ask(&place, "SELECT id FROM misan.answers WHERE id IN ('old', 'new')"), ["new"]);
+    assert_eq!(ask(&place, "SELECT count(*)::text FROM misan.answers"), ["2"]);
 }
 
 #[test]

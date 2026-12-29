@@ -1,5 +1,8 @@
 //! The parts together: a conversation, what is learned from it later, and the next conversation.
 
+mod common;
+
+use common::serves;
 use futures::future::BoxFuture;
 use misan_assistant::{Assistant, Base, Choices, Part};
 use misan_harness::guard::{Answer, Approver, Choice, Question};
@@ -446,60 +449,31 @@ async fn a_skill_from_a_folder_that_is_not_cleared_reaches_no_service() {
     assert!(at(&other, None).conversation(None).is_err() && sent().is_empty());
 }
 
-/// A server for models on this computer, as `llama-server` is one. It says that its model is loaded, so nobody asks about the graphics card. In
-/// a review, the model calls one tool.
-fn serves() -> (String, Arc<Mutex<Vec<String>>>) {
-    use std::io::{BufRead, BufReader, Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let (url, heard) = (format!("http://{}/v1", listener.local_addr().unwrap()), Arc::new(Mutex::new(vec![])));
-    let all = heard.clone();
-    std::thread::spawn(move || {
-        for mut c in listener.incoming().flatten() {
-            let mut from = BufReader::new(c.try_clone().unwrap());
-            let (mut head, mut length) = (String::new(), 0);
-            while from.read_line(&mut head).is_ok_and(|n| n > 2) {
-                let last = head.lines().last().unwrap_or_default().to_lowercase();
-                length = last.strip_prefix("content-length:").map_or(length, |n| n.trim().parse().unwrap());
-            }
-            let mut body = vec![0; length];
-            from.read_exact(&mut body).unwrap();
-            let body = String::from_utf8(body).unwrap();
-            let (code, answer) = if head.starts_with("GET /v1/models ") {
-                ("200 OK", json!({"data": [{"id": "m", "owned_by": "llamacpp"}]}).to_string())
-            } else if head.starts_with("POST /v1/chat/completions ") {
-                let input = json!({"what": "together", "text": "We talked about boats.", "reason": "It was fun."}).to_string();
-                let call = json!({"tool_calls": [{"index": 0, "id": "a", "function": {"name": "SelfChange", "arguments": input}}]});
-                let (delta, end) = if body.contains("\"role\":\"tool\"") { (json!({"content": "Done."}), "stop") } else { (call, "tool_calls") };
-                let piece = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": end}], "usage": {"prompt_tokens": 500, "completion_tokens": 20}});
-                ("200 OK", format!("data: {piece}\n\ndata: [DONE]\n\n"))
-            } else {
-                ("404 Not Found", "{}".to_string())
-            };
-            all.lock().unwrap().push(format!("{} {body}", head.lines().next().unwrap_or_default()));
-            let _ = write!(c, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());
-        }
-    });
-    (url, heard)
-}
-
 /// K4. What Windows would start each hour, started here with exactly that line, from another folder. The Task Scheduler itself is left alone.
-#[cfg(windows)]
+/// Other systems have no such line, so they get the same words one by one.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
-    use std::os::windows::process::CommandExt;
-    let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (dir, elsewhere) = (misan_testkit::home(), tempfile::tempdir().unwrap());
     let home = dir.path().join("my & own home");
+    misan_database::testing::bring_programs(&home.join("sessions-database")).unwrap();
     let (url, heard) = serves();
     let c = Choices { url: Some(url), model: Some("m".into()), ..Choices::default() };
     std::fs::create_dir_all(&home).unwrap();
     c.save(&home).unwrap();
-    let a = Assistant::open(&base(&home), c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
+    // The database of the program itself.
+    let own = Base::start(&home, None, &[], &|_| ()).unwrap();
+    let a = Assistant::open(&own, c, None, Arc::new(Friend::default()), None, Reviews::default()).unwrap();
     say(&a, None, "I bought a boat!").await;
     drop(a);
     let start = || {
         let (program, line) = misan_assistant::hourly(Path::new(env!("CARGO_BIN_EXE_misan-assistant")), &home).unwrap().starts().unwrap();
         assert!(line.starts_with("upkeep --due --home \""), "{line}");
-        let done = std::process::Command::new(program).raw_arg(line).current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
+        let mut program = std::process::Command::new(program);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::raw_arg(&mut program, line);
+        #[cfg(not(windows))]
+        program.args(["upkeep", "--due", "--home"]).arg(&home);
+        let done = program.current_dir(&elsewhere).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         String::from_utf8_lossy(&done.stdout).into_owned()
     };
@@ -508,9 +482,9 @@ async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
     assert!(heard.lock().unwrap().is_empty());
     // An hour later.
     let id = {
-        let db = rusqlite::Connection::open(home.join("sessions/sessions.db")).unwrap();
-        db.execute("UPDATE sessions SET created = created - 3600000, updated = updated - 3600000", []).unwrap();
-        db.query_row("SELECT id FROM sessions", [], |r| r.get::<_, String>(0)).unwrap()
+        let place = own.shared().place();
+        misan_database::testing::beside(place, "UPDATE misan.sessions SET created = created - 3600000, updated = updated - 3600000");
+        misan_database::testing::ask(place, "SELECT id FROM misan.sessions").remove(0)
     };
     let state = home.join("agents/assistant/learned/reviewed.json");
     let mut began: serde_json::Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
@@ -528,8 +502,8 @@ async fn the_line_that_windows_starts_each_hour_does_what_is_due() {
 /// The program itself, with options that need no model.
 #[test]
 fn a_folder_that_was_taken_back_from_a_service_stays_so_at_the_next_start() {
-    let (home, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let (at, dir) = (home.path().join("home"), folder.path().to_str().unwrap());
+    let (home, folder) = (misan_testkit::home(), tempfile::tempdir().unwrap());
+    let (at, dir) = (home.path().to_path_buf(), folder.path().to_str().unwrap());
     let run = |words: &[&str]| {
         let done = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant")).args(words).arg("--home").arg(&at).output().unwrap();
         assert!(done.status.success(), "{words:?}: {}", String::from_utf8_lossy(&done.stderr));
@@ -598,7 +572,7 @@ impl Approver for Second {
 /// G8. The fence can't start, since its folder can't be made. What it says then is the same for every reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_fence_commands_ask_as_before_and_the_user_is_told_why() {
-    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (home, project) = (misan_testkit::home(), tempfile::tempdir().unwrap());
     std::fs::write(home.path().join("fence"), "in the way").unwrap();
     let run = |name: &str| calls(&[("Bash", json!({"command": format!("echo x > {name}")}))]);
     // The last call comes first.

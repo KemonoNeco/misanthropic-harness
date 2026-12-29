@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 /// Who still uses SQLite besides the import, until all programs are off it. Whoever takes it out of one of them takes the name
 /// out here too, and nothing may be added.
-const STILL: [&str; 2] = ["misan-assistant", "misan-harness"];
+const STILL: [&str; 1] = ["misan-harness"];
 
 fn at(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)

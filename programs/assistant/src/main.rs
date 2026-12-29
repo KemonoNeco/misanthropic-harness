@@ -509,6 +509,10 @@ fn start() -> Result<(), Failure> {
         _ => None,
     };
     let base = database(&home, &args).map_err(forgets)?;
+    if !is_changed && matches!(args.what, What::Report | What::Costs) {
+        // They only look, so a list that can't be read is not in their way.
+        return with_database(&args, &base, &choices);
+    }
     let chosen = remember(&base, &changes)?;
     if !is_same_but_cleared(&choices, &chosen) {
         return Err("Another program changed the choices while this one started. Start again.".into());
