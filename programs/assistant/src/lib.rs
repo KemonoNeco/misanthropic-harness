@@ -63,7 +63,7 @@ pub struct Choices {
     pub key_env: Option<String>,
     pub window: Option<u64>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
-    /// conversation, which are in the database: see [`Choices::join`].
+    /// conversation, which are in the database: see [`Choices::share`].
     pub cleared: Vec<PathBuf>,
     /// Folders that it may always work in, besides the project.
     pub working: Vec<PathBuf>,
@@ -82,9 +82,9 @@ pub struct Choices {
     /// What the service says that its models can hold. It is asked again at each start.
     #[serde(skip)]
     pub sizes: Sizes,
-    /// The database has the lists of what is cleared, so `cleared` is a copy, and only what the lists have counts. Without this, a
-    /// folder that was taken back would be cleared again by a copy that nobody could change any more.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    /// `cleared` is what the lists in the database had, so nothing of it has to be cleared there. Not in the file: an earlier version
+    /// writes that anew, and the database itself knows whether it took over the list there.
+    #[serde(skip)]
     pub shared: bool,
 }
 
@@ -153,38 +153,32 @@ impl Choices {
         Ok(file)
     }
 
-    /// Puts in the folders that were cleared for its service in whatever way.
-    pub fn join(&mut self, base: &Base) -> io::Result<()> {
-        if self.shared {
-            self.cleared.clear();
-        }
-        self.cleared.extend(self.cleared_before(base)?);
-        self.cleared.sort();
-        self.cleared.dedup();
+    /// Puts in the folders that are cleared for its service in the database. The first time, those of the file go there. After that, the
+    /// file only has a copy, so a folder that was taken back is not cleared again by it.
+    pub fn share(&mut self, base: &Base) -> io::Result<()> {
+        Choices::lists(base)?.begin(self.service().as_deref(), &self.cleared)?;
+        (self.cleared, self.shared) = (self.cleared_before(base)?, true);
         Ok(())
     }
 
-    /// Lets the service of the model see just these folders, for all programs of the home.
-    pub fn share(&mut self, base: &Base) -> io::Result<()> {
-        if let Some(service) = self.service() {
-            let all = Choices::lists(base)?;
-            let before = all.cleared()?.remove(&service).unwrap_or_default();
-            // One after the other, so that nothing goes that another program clears just now.
-            for f in before.iter().filter(|f| !self.cleared.contains(f)) {
-                all.take_back(&service, f)?;
-            }
-            for f in self.cleared.iter().filter(|f| !before.contains(*f)) {
-                allow(&all, &service, f)?;
-            }
+    /// Clears for the service of the model what was put in since it had these folders, and takes back what was taken out. What other
+    /// programs change at the same time stays.
+    pub fn change(&self, base: &Base, had: &[PathBuf]) -> io::Result<()> {
+        let Some(service) = self.service() else { return Ok(()) };
+        let all = Choices::lists(base)?;
+        for f in had.iter().filter(|f| !self.cleared.contains(f)) {
+            all.take_back(&service, f)?;
         }
-        self.shared = true;
-        Ok(())
+        self.cleared.iter().filter(|f| !had.contains(f)).try_for_each(|f| allow(&all, &service, f))
     }
 
     /// Which service may see which folder.
     pub fn lists(base: &Base) -> io::Result<Clearance> {
-        let home = &base.home;
-        Clearance::open(&base.shared, "clearance", Some(&home.join("clearance")), std::slice::from_ref(home))
+        Choices::lists_in(&base.home, &base.shared)
+    }
+
+    pub(crate) fn lists_in(home: &Path, db: &Database) -> io::Result<Clearance> {
+        Clearance::open(db, "clearance", Some(&home.join("clearance")), &[home.into()])
     }
 
     /// The service that the model belongs to, or nothing for one on this computer.
@@ -215,7 +209,7 @@ impl Choices {
         Ok(Choices::lists(base)?.cleared()?.remove(&service).into_iter().flatten().collect())
     }
 
-    /// Writes the file. What is cleared counts for all programs only after [`Choices::share`].
+    /// Writes the file. What is cleared counts for all programs only after [`Choices::change`].
     pub fn save(&self, home: &Path) -> io::Result<()> {
         std::fs::create_dir_all(home)?;
         cloud::write(&home.join(CHOICES), &serde_json::to_string_pretty(self)?)
@@ -309,6 +303,8 @@ struct Parts {
     home: PathBuf,
     /// The database, for what programs share.
     shared: Database,
+    /// As long as this is there, the home gets no other database.
+    _used: Option<Arc<File>>,
     choices: Choices,
     key: Option<String>,
     model: Arc<dyn Model>,
@@ -432,7 +428,7 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -550,7 +546,7 @@ impl Assistant {
         if let Some(first) = own.iter().chain(&learned).next() {
             let service = self.service().unwrap_or_default();
             let first = misan_harness::settings::display(first);
-            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\""));
+            return Err(format!("{service} may not see what is in {first}, which this conversation needs. Close the assistant, and allow it with: misan-assistant clear {service} \"{first}\" --home \"{}\"", misan_harness::settings::display(&p.home)));
         }
         let project = self.project(resume)?;
         let mut c = p.config(&project)?;
@@ -722,6 +718,7 @@ impl Parts {
         settings.guard(&self.home.join(CHOICES));
         // It says who gets what is searched for, and a key.
         settings.guard(&self.home.join(search::FILE));
+        settings.guard(&self.home.join(base::ID));
         // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
         if let Some(folder) = misan_plugin_engine::home::usual() {
             settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
