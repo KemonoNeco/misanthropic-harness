@@ -40,7 +40,8 @@ fn none(why: &str) -> io::Error {
 
 /// Takes over all sessions in the old file of this folder, once. Nothing if there is no such file, or if that was done before and
 /// nothing was saved there since. If an earlier version did save something there, that is taken over too. A session that went on in
-/// both stores stays as it is here, and the user is told of it.
+/// both stores stays as it is here, and the user is told of it. If an earlier version is still open, that is an error of the kind
+/// [`io::ErrorKind::WouldBlock`], but after the first time, the user only hears that the rest comes later.
 /// Each session arrives whole or not at all, and one that is damaged holds up no other. Only its search text may be missing, or
 /// what nobody can say any more whose it was, such as work of sub-agents. If this breaks off, for example since the database can't be
 /// reached, the next time goes on with the rest. Do this before anything else uses the new store, and `tell` the user what it
@@ -59,7 +60,14 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
         return Ok(None);
     }
     let again = before.is_some();
-    in_use(&folder.join("open"))?;
+    match in_use(&folder.join("open")) {
+        // What was there is here already, so nobody has to wait for the rest.
+        Err(e) if again && e.kind() == io::ErrorKind::WouldBlock => {
+            tell(&format!("{e} Until then, what it saved after they were taken over is only in the old file, {name}."));
+            return Ok(None);
+        }
+        free => free?,
+    }
     let db = Connection::open_with_flags(&file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(failed)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     // All of it as it is at one moment.
@@ -157,7 +165,7 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
     if !all.is_empty() && !again {
         tell(&format!("Taking over {} sessions of an earlier version", all.len()));
     }
-    let room = store.room_for(name, &all.iter().cloned().collect::<Vec<_>>(), numbers.highest)?;
+    let room = store.room_for(name, &numbers.of, numbers.highest)?;
     let (mut taken, mut less) = (Taken::default(), Less::default());
     for id in all {
         let done = whole(db, &id, &numbers).and_then(|(whole, unfound)| match store.take_over(&whole, &room) {
@@ -176,7 +184,7 @@ fn sessions(db: &Connection, (store, name, again): (&Store, &str, bool), tell: &
                     Arrived::Before if again => continue,
                     _ => {}
                 }
-                less.moved |= room.has_moved();
+                less.moved |= room.moves(&whole);
                 taken.sessions += 1;
                 taken.events += whole.events.len();
                 taken.states += whole.states.len();

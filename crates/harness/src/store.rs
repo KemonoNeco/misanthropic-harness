@@ -21,7 +21,7 @@ use crate::talk::Talk;
 use crate::tools::output::{private_file, private_folder};
 use crate::tools::cut;
 use db::{values, Db, Row, Step, Wrong};
-use misan_database::{lock_until, Database, Held, Place, Work};
+use misan_database::{Database, Held, Place, Work};
 use rusqlite::{Connection, ErrorCode, TransactionBehavior};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -31,8 +31,7 @@ use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
 pub use whole::{Arrived, Part, Room, Whole};
@@ -44,11 +43,9 @@ const VERSION: i64 = 1;
 const FIRST: usize = 200;
 /// How long to wait while another process writes.
 const BUSY: Duration = Duration::from_secs(5);
-/// How long async work may be held up to save something. What takes longer is saved beside it. Until that worked, only a moment is
-/// tried, so that an outage holds it up once.
-const SOON: Duration = Duration::from_millis(700);
-const MOMENT: Duration = Duration::from_millis(50);
-/// After this time without an answer, the user hears of it.
+/// How long async work is held up at most until something is saved. What takes longer goes on beside it.
+const SOON: Duration = Duration::from_millis(300);
+/// After this time without an answer, the user hears of it. The end of a program waits no longer than this either.
 const LATE: Duration = Duration::from_secs(10);
 /// How long to wait before looking again whether something can be saved, at first and at most.
 pub(crate) const PAUSE: Duration = Duration::from_millis(250);
@@ -163,7 +160,11 @@ pub struct Found {
 struct Inner {
     folder: PathBuf,
     db: Db,
+    open: Mutex<HashMap<String, There>>,
 }
+
+/// Whether the agent of a session that this program opened is there, and whether the session is still open.
+type There = (Weak<()>, Weak<()>);
 
 /// The saved sessions of a folder. Copies share it, and other processes can use the same folder at the same time.
 #[derive(Clone)]
@@ -249,7 +250,7 @@ impl Store {
             v => return Err(io::Error::other(format!("The saved sessions in {} are of a later version, {v}.", folder.display()))),
         }
         t.commit().map_err(failed)?;
-        Ok(Store(Arc::new(Inner { folder, db: Db::Lite(Mutex::new(db)) })))
+        Ok(Store(Arc::new(Inner { folder, db: Db::Lite(Mutex::new(db)), open: Mutex::default() })))
     }
 
     /// The store in this PostgreSQL database. Only long output is still kept in files, in this folder.
@@ -258,7 +259,7 @@ impl Store {
         let folder = folder.canonicalize()?;
         let db = Database::open(place)?;
         db.migrate("sessions", STEPS)?;
-        let store = Store(Arc::new(Inner { folder, db: Db::Postgres(db) }));
+        let store = Store(Arc::new(Inner { folder, db: Db::Postgres(db), open: Mutex::default() }));
         // Of sessions that others deleted, who could not reach this folder. What can't be deleted now stays noted.
         let sql = "SELECT session FROM outputs WHERE folder = $1 AND NOT EXISTS (SELECT 1 FROM sessions WHERE id = session)";
         let gone = store.db().look(|t| t.rows(sql, values![&*store.folder_name()], |r| r.text(0))).map_err(failed)?;
@@ -376,6 +377,7 @@ impl Store {
     /// does this, and a program should only do it when its user says so.
     pub fn delete(&self, id: &str) -> io::Result<()> {
         self.get(id)?;
+        self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
             let which = if t.is_postgres() { "session = $1" } else { "rowid IN (SELECT id FROM events WHERE session = $1)" };
@@ -464,7 +466,7 @@ impl Store {
         let _ = private_file(&path);
         let file = OpenOptions::new().write(true).open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Lock::File { _file: file }),
+            Ok(()) => Ok(Lock::File(file)),
             Err(TryLockError::Error(e)) => Err(e),
             Err(TryLockError::WouldBlock) => Err(taken()),
         }
@@ -473,16 +475,36 @@ impl Store {
     pub(crate) fn begin(&self, project: &Path, agent: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
         let id = new_id();
         let new = New { path: self.lock_file(&id), agent: agent.map(String::from), project: project_name(project) };
-        let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)) };
+        let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)), there: Arc::default() };
         Ok(self.saver(id, open, hidden))
     }
 
     fn saver(&self, id: String, open: Open, hidden: Hidden) -> Saver {
-        let lock = Arc::new(open);
-        let open = Arc::downgrade(&lock);
+        let (lock, agent) = (Arc::new(open), Arc::default());
+        let (open, here) = (Arc::downgrade(&lock), Arc::downgrade(&agent));
+        let mut all = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|_, (_, there)| there.strong_count() > 0);
+        all.insert(id.clone(), (here.clone(), Arc::downgrade(&lock.there)));
+        drop(all);
         let (store, saved, tried) = (self.clone(), Arc::default(), Arc::default());
-        let (told, events, aside, is_slow) = (Arc::default(), None, Arc::default(), Arc::default());
-        Saver { store, session: id, agent: String::new(), hidden, saved, tried, aside, is_slow, open, told, events, _held: Some(lock) }
+        let (told, events, aside, _held) = (Arc::default(), None, Arc::default(), Some((lock, agent)));
+        Saver { store, session: id, agent: String::new(), hidden, saved, tried, aside, open, here, told, events, _held }
+    }
+
+    /// Waits as long as this program still saves a session whose agent is gone, and says so once if that takes long.
+    pub(crate) fn until_saved(&self, id: &str, is_late: &dyn Fn()) {
+        let is_left = || {
+            let all = self.0.open.lock().unwrap_or_else(PoisonError::into_inner);
+            all.get(id).is_some_and(|(agent, there)| agent.strong_count() == 0 && there.strong_count() > 0)
+        };
+        let (start, mut told) = (Instant::now(), false);
+        while is_left() {
+            if !told && start.elapsed() >= LATE {
+                is_late();
+                told = true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// What was said and done in a session, also before it was summed up. It may be open meanwhile. Why the user declined a call
@@ -519,7 +541,7 @@ impl Store {
                 let _ = std::fs::remove_file(self.lock_file(id));
             }
         })?;
-        let saver = self.saver(id.into(), Open { lock, new: Mutex::new(None) }, hidden);
+        let saver = self.saver(id.into(), Open { lock, new: Mutex::new(None), there: Arc::default() }, hidden);
         let old = self.read(session)?;
         self.db().work(|t| self.note_folder(t, id)).map_err(failed)?;
         saver.known().last = old.states.clone();
@@ -815,11 +837,6 @@ impl Unsaved {
     fn silent() -> Unsaved {
         misan_database::Error::Away("it doesn't answer".into()).into()
     }
-
-    /// Whether it can work later.
-    fn passes(&self) -> bool {
-        matches!(self.trouble, Trouble::Away | Trouble::Busy)
-    }
 }
 
 impl From<Wrong> for Unsaved {
@@ -853,14 +870,14 @@ pub(crate) struct Saver {
     saved: Arc<Mutex<Known>>,
     tried: Arc<Mutex<Tries>>,
     aside: Arc<Aside>,
-    /// Whether the last that was saved soon took too long.
-    is_slow: Arc<AtomicBool>,
     open: Weak<Open>,
+    /// Whether the main agent is there.
+    here: Weak<()>,
     /// What the user was told last, by whichever agent or helper noticed it first.
     told: Arc<Mutex<Told>>,
     events: Option<Listener>,
     /// Keeps the session open. Only the main agent's does, since a sub-agent's task can outlive it for a moment.
-    _held: Option<Arc<Open>>,
+    _held: Option<(Arc<Open>, Arc<()>)>,
 }
 
 #[derive(Default)]
@@ -885,19 +902,25 @@ struct Tries {
     cleans: bool,
 }
 
-/// What an agent saves on another thread, since it took too long. One after the other, so that nothing older comes later.
+/// What an agent saves, on another thread. One after the other, so that nothing older comes later.
 #[derive(Default)]
 struct Aside {
     now: Mutex<AtWork>,
+    /// Both say that nothing is at work any more: to a thread, and to async work.
+    done: Condvar,
     bell: Notify,
 }
 
 #[derive(Default)]
 struct AtWork {
     is_busy: bool,
+    /// Somebody waited for it in vain, so nobody else tries that.
+    is_late: bool,
     /// What comes next. It holds all that is not saved yet, so a newer one takes its place.
     next: Option<Job>,
-    /// What came of the last, until the agent asks.
+    /// States for whoever is no agent.
+    states: Vec<Box<dyn Fn() -> States + Send>>,
+    /// What came of the last step, until the agent asks.
     done: Option<Result<Vec<Line>, Trouble>>,
     /// What this agent told of last.
     told: Option<Trouble>,
@@ -906,6 +929,10 @@ struct AtWork {
 impl Aside {
     fn lock(&self) -> MutexGuard<'_, AtWork> {
         self.now.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, now: MutexGuard<'a, AtWork>, most: Duration) -> MutexGuard<'a, AtWork> {
+        self.done.wait_timeout(now, most).unwrap_or_else(PoisonError::into_inner).0
     }
 }
 
@@ -917,22 +944,24 @@ struct Job {
     states: Arc<Collect>,
 }
 
-/// If the thread ends in any other way, such as with the runtime before it began, nobody must wait for it.
+/// Says that the thread is done, also if it broke off.
 struct Ends(Arc<Aside>);
 
 impl Drop for Ends {
     fn drop(&mut self) {
         let mut now = self.0.lock();
-        if now.is_busy {
-            (now.is_busy, now.next, now.done) = (false, None, Some(Err(Trouble::Away)));
+        // Else another can be at work already.
+        if std::thread::panicking() {
+            *now = AtWork { done: Some(Err(Trouble::Away)), told: now.told, ..AtWork::default() };
         }
         drop(now);
+        self.0.done.notify_all();
         self.0.bell.notify_waiters();
     }
 }
 
 enum Lock {
-    File { _file: File },
+    File(File),
     Held(Held),
 }
 
@@ -941,6 +970,8 @@ struct Open {
     lock: Lock,
     /// It has no message yet, so it is not in the store.
     new: Mutex<Option<New>>,
+    /// Comes after the lock, so that this is gone only once that is given back.
+    there: Arc<()>,
 }
 
 struct New {
@@ -951,6 +982,10 @@ struct New {
 
 impl Drop for Open {
     fn drop(&mut self) {
+        // Only closing it is not enough: a program that another thread starts just now has the file too, for a moment.
+        if let Lock::File(file) = &self.lock {
+            let _ = file.unlock();
+        }
         if let Some(n) = self.new.get_mut().unwrap_or_else(PoisonError::into_inner) {
             let _ = std::fs::remove_file(&n.path);
         }
@@ -993,37 +1028,24 @@ fn without_keys(json: &str, hidden: &Hidden) -> String {
     v.to_string()
 }
 
-/// How long something may take to be saved.
-enum Way {
-    /// As long as it needs.
-    Here,
-    /// The same, and whoever wants it doesn't hear of it at once.
-    Beside,
-    Until(Instant),
+/// Asks the store on a thread of its own, since a database can take minutes to say that it isn't there. That holds up neither other
+/// async work nor the end of the program.
+pub(crate) async fn aside<T: Send + 'static>(ask: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+    let (tell, hear) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new().name("store".into()).spawn(move || drop(tell.send(ask())))?;
+    hear.await.map_err(|_| io::Error::other("The work with the saved sessions stopped unexpectedly."))
 }
 
-impl Way {
-    fn lock<'a, T>(&self, m: &'a Mutex<T>) -> Result<MutexGuard<'a, T>, Unsaved> {
-        match self {
-            Way::Until(end) => lock_until(m, *end).ok_or_else(Unsaved::silent),
-            _ => Ok(m.lock().unwrap_or_else(PoisonError::into_inner)),
+/// Waits for what is saved beside the runtime, so that the program doesn't end before. Not for long once the agent is gone.
+fn watch(aside: &Aside, here: &Weak<()>, events: Option<Listener>, id: &str) {
+    let (mut now, mut left) = (aside.lock(), None);
+    while now.is_busy {
+        if here.strong_count() == 0 && left.get_or_insert_with(Instant::now).elapsed() >= LATE {
+            let why = format!("What the session {id} did last is not saved yet, since the database doesn't answer. It is lost if the \
+                               program ends before.");
+            return events.iter().for_each(|l| l.hear(&Event::NotSaved { why: why.clone() }));
         }
-    }
-
-    /// How long to wait for a table. Less than for an answer, so that the server says that it is busy.
-    fn waits(&self) -> Duration {
-        match self {
-            Way::Until(end) => (end.saturating_duration_since(Instant::now()) / 2).max(Duration::from_millis(1)),
-            _ => BUSY,
-        }
-    }
-}
-
-/// Does this where it holds up no async work.
-fn off(work: impl FnOnce() + Send + 'static) {
-    match tokio::runtime::Handle::try_current() {
-        Ok(runtime) => drop(runtime.spawn_blocking(work)),
-        Err(_) => work(),
+        now = aside.wait(now, Duration::from_millis(100));
     }
 }
 
@@ -1130,8 +1152,8 @@ impl Saver {
         loop {
             // It may start the database again, which takes a while.
             let (saver, times) = (Saver { _held: None, ..self.clone() }, self.told().times);
-            let could = tokio::task::spawn_blocking(move || saver.could_save());
-            let Err(e) = self.patiently(could).await.unwrap_or(Ok(())) else {
+            let could = self.patiently(aside(move || saver.could_save())).await;
+            let Err(e) = could.unwrap_or_else(|e| Err(misan_database::Error::Away(e.to_string()).into())) else {
                 self.worked(times);
                 return Ok(());
             };
@@ -1184,29 +1206,84 @@ impl Saver {
         deleted(t, &self.session)
     }
 
-    /// Saves this for an agent, which may not be held up. If the database doesn't do it soon, it goes on beside the agent, and this
-    /// says why. What came of it is in [`Saver::came_of`], and [`Saver::settled`] waits for it. The user is told of what fails.
-    pub fn save(&self, lines: &[Line], states: Arc<Collect>) -> Result<(), Trouble> {
-        let job = || Job { lines: lines.to_vec(), states: states.clone() };
-        {
-            let mut now = self.aside.lock();
-            if now.is_busy {
-                now.next = Some(job());
-                return Err(Trouble::Away);
+    /// Saves this for an agent, and waits a moment for it. If the database takes longer, that goes on beside the agent. What came of it
+    /// is in [`Saver::came_of`], and [`Saver::settled`] waits for it. The user is told of what fails.
+    pub fn save(&self, lines: &[Line], states: Arc<Collect>) {
+        let mut now = self.aside.lock();
+        (now.next, now.done) = (Some(Job { lines: lines.to_vec(), states }), None);
+        self.run(now);
+    }
+
+    /// Saves some states of the session, for whoever is no agent, as they are when it is their turn. What fails comes with the next
+    /// step of the agent.
+    pub fn save_states(&self, states: impl Fn() -> States + Send + 'static) {
+        let mut now = self.aside.lock();
+        now.states.push(Box::new(states));
+        self.run(now);
+    }
+
+    /// Always on another thread, so that a step can take its time. Cut short, its line would go, and the lock of the session with it.
+    fn run(&self, mut now: MutexGuard<AtWork>) {
+        if !now.is_busy {
+            // It keeps the session open until all is saved, also if the agent goes away.
+            let (saver, open) = (Saver { _held: None, ..self.clone() }, self.open.upgrade());
+            let run = std::thread::Builder::new().name("save".into()).spawn(move || saver.save_all(open));
+            if run.is_err() {
+                (now.next, now.done) = (None, Some(Err(Trouble::Away)));
+                return;
             }
-            // It ended just now. This step finds what is there.
-            now.done = None;
+            now.is_busy = true;
         }
-        match self.write_soon(lines, |saved| states(saved)) {
-            Ok(()) => {
-                self.aside.lock().told = None;
-                Ok(())
+        let (runtime, until) = (tokio::runtime::Handle::try_current(), Instant::now() + SOON);
+        while now.is_busy && !now.is_late {
+            let left = until.saturating_duration_since(Instant::now());
+            match &runtime {
+                // The program must not end meanwhile, so something of its runtime waits too.
+                Ok(runtime) if left.is_zero() => {
+                    now.is_late = true;
+                    let saver = Saver { _held: None, ..self.clone() };
+                    let (aside, here, events, id) = (saver.aside, saver.here, saver.events, saver.session);
+                    runtime.spawn_blocking(move || watch(&aside, &here, events, &id));
+                }
+                Ok(_) => now = self.aside.wait(now, left),
+                // Without one, there is nothing that this could hold up.
+                Err(_) => now = self.aside.wait(now, LATE),
             }
-            Err(e) if e.passes() => {
-                self.aside.lock().is_busy = true;
-                let (saver, job, ends) = (self.beside(), job(), Ends(self.aside.clone()));
-                off(move || saver.save_all(job, ends));
-                Err(e.trouble)
+        }
+    }
+
+    fn save_all(self, open: Option<Arc<Open>>) {
+        let aside = self.aside.clone();
+        let _ends = Ends(aside.clone());
+        let mut done = None;
+        loop {
+            let mut now = aside.lock();
+            if let Some(job) = now.next.take() {
+                drop(now);
+                done = Some(self.save_step(job));
+            } else if !now.states.is_empty() {
+                let states = std::mem::take(&mut now.states);
+                drop(now);
+                let _ = self.write(&[], |_| states.iter().flat_map(|s| s()).collect());
+            } else {
+                // First, since the last one to go stops the server, and whoever waits for this can end the program.
+                drop((self, open));
+                now.done = done.or(now.done.take());
+                (now.is_busy, now.is_late) = (false, false);
+                return;
+            }
+        }
+    }
+
+    fn save_step(&self, job: Job) -> Result<Vec<Line>, Trouble> {
+        match self.write_step(&job.lines, |saved| (job.states)(saved)) {
+            Ok(step) => {
+                self.aside.lock().told = None;
+                if !job.lines.is_empty() {
+                    // The agent hears of it later, and may save something before.
+                    self.tries().unheard.push(Tried { step, lines: job.lines.clone() });
+                }
+                Ok(job.lines)
             }
             Err(e) => {
                 let trouble = e.trouble;
@@ -1216,44 +1293,8 @@ impl Saver {
         }
     }
 
-    /// Saves some states of the session at once, for whoever is no agent. If that takes too long, it goes on beside them, and
-    /// then it takes them as they are when it is its turn. What fails comes with the next step of the agent.
-    pub fn save_states(&self, states: impl Fn() -> States + Send + 'static) {
-        if self.write_soon(&[], |_| states()).is_err_and(|e| e.passes()) {
-            let saver = self.beside();
-            off(move || _ = saver.write(&[], |_| states()));
-        }
-    }
-
-    /// For another thread. It keeps the session open until all is saved, also if the agent goes away.
-    fn beside(&self) -> Saver {
-        Saver { _held: self.open.upgrade(), ..self.clone() }
-    }
-
-    fn save_all(&self, mut job: Job, ends: Ends) {
-        loop {
-            let done = self.write_by(&job.lines, |saved| (job.states)(saved), &Way::Beside);
-            let done = match done {
-                Ok(()) => {
-                    // It answers, so the next one is given more than a moment again.
-                    self.is_slow.store(false, Ordering::SeqCst);
-                    self.aside.lock().told = None;
-                    Ok(std::mem::take(&mut job.lines))
-                }
-                Err(e) => {
-                    let trouble = e.trouble;
-                    self.tell_once(e);
-                    Err(trouble)
-                }
-            };
-            let mut now = self.aside.lock();
-            let Some(next) = now.next.take() else {
-                (now.is_busy, now.done) = (false, Some(done));
-                break;
-            };
-            job = next;
-        }
-        drop(ends);
+    fn tries(&self) -> MutexGuard<'_, Tries> {
+        self.tried.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Waits until nothing is saved beside the agent any more.
@@ -1282,7 +1323,7 @@ impl Saver {
                 return Err(Trouble::Away);
             }
             unsaved.drain(..lines.len());
-            *self.tried.lock().unwrap_or_else(PoisonError::into_inner) = Tries::default();
+            *self.tries() = Tries::default();
             Ok(())
         }))
     }
@@ -1295,57 +1336,48 @@ impl Saver {
     /// Saves all of this in one step, or nothing. This can take minutes if the database doesn't answer, so async work uses
     /// [`Saver::save`].
     pub fn write(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), Unsaved> {
-        self.write_by(lines, states, &Way::Here)
-    }
-
-    fn write_soon(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<(), Unsaved> {
-        if let Db::Lite(_) = self.store.db() {
-            return self.write(lines, states);
-        }
-        let most = if self.is_slow.load(Ordering::SeqCst) { MOMENT } else { SOON };
-        let done = self.write_by(lines, states, &Way::Until(Instant::now() + most));
-        self.is_slow.store(done.as_ref().is_err_and(Unsaved::passes), Ordering::SeqCst);
-        done
+        self.write_step(lines, states).map(drop)
     }
 
     /// Saves all of this in one step, or nothing. States that did not change are not written again. Once the main agent is
-    /// gone, a sub-agent saves nothing, and that is no failure.
+    /// gone, a sub-agent saves nothing, and that is no failure. Gives the name of the step.
     ///
     /// Many write at the same time: each agent, and each plugin that keeps something. So the states are only collected
     /// once it is this one's turn, else an older one could be written over a newer one. Locks are taken in this order:
     /// `saved`; then, to collect, the locks of what is collected, one at a time; then `open.new`; then the database.
     /// So nothing may be locked by whoever calls this.
-    fn write_by(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States, way: &Way) -> Result<(), Unsaved> {
-        let Some(open) = self.open.upgrade() else { return Ok(()) };
-        let mut known = way.lock(&self.saved)?;
+    fn write_step(&self, lines: &[Line], states: impl FnOnce(&Saved) -> States) -> Result<String, Unsaved> {
+        let step = new_id();
+        let Some(open) = self.open.upgrade() else { return Ok(step) };
+        let mut known = self.known();
         let states = states(&known.last);
         let states: Vec<_> = states.into_iter().map(|(k, t)| (k, without_keys(&t, &self.hidden))).collect();
         let is_new = |k: &String, t: &String| known.unsure.contains(k) || known.last.get(k) != Some(t);
         let states: Vec<_> = states.into_iter().filter(|(k, t)| is_new(k, t)).collect();
         if lines.is_empty() && states.is_empty() {
-            return Ok(());
+            return Ok(step);
         }
         let now = millis(SystemTime::now());
-        let mut new = way.lock(&open.new)?;
+        let mut new = open.new.lock().unwrap_or_else(PoisonError::into_inner);
         // A session begins with its first message.
         if new.is_some() && lines.is_empty() {
-            return Ok(());
+            return Ok(step);
         }
         // Not without lines, since whoever only saves a state must not hold up an agent.
         let mut none = Tries::default();
-        let mut own = if lines.is_empty() { None } else { Some(way.lock(&self.tried)?) };
+        let mut own = if lines.is_empty() { None } else { Some(self.tries()) };
         let tries = own.as_deref_mut().unwrap_or(&mut none);
         // Taken back since a step that nobody heard of or that was undone.
         let differs = |was: &[Line]| was.iter().zip(lines).any(|(was, is)| was.data != is.data);
         let cleans = tries.cleans || differs(&tries.undone) || tries.unheard.iter().any(|t| differs(&t.lines));
         tries.cleans = cleans;
         let tried = &tries.unheard;
-        let (step, times, mut runs) = (new_id(), self.told().times, 0);
+        let (times, mut runs) = (self.told().times, 0);
         let write = |t: &mut Step| {
             if let (Step::Postgres(w), Lock::Held(held)) = (&mut *t, &open.lock) {
                 held.check(w)?;
-                // This blocks whoever saves. Waiting longer than that goes better without.
-                w.batch(&format!("SET LOCAL lock_timeout = '{}ms'", way.waits().as_millis()))?;
+                // All sessions of the program share this line. Waiting longer than that goes better without.
+                w.batch(&format!("SET LOCAL lock_timeout = '{}ms'", BUSY.as_millis()))?;
             }
             // This runs again if the line broke off, perhaps only after all of it was saved. An earlier try may have been too.
             runs += 1;
@@ -1404,8 +1436,7 @@ impl Saver {
                 _ => Ok(()),
             }
         };
-        let done = if let Way::Until(end) = way { self.store.db().work_until(*end, write) } else { self.store.db().work(write) };
-        match done {
+        match self.store.db().work(write) {
             Ok(()) => {
                 *new = None;
                 self.worked(times);
@@ -1416,14 +1447,10 @@ impl Saver {
                 if !lines.is_empty() {
                     *tries = Tries::default();
                 }
-                if let (Way::Beside, false) = (way, lines.is_empty()) {
-                    // The agent hears of it later, and may save something before.
-                    tries.unheard.push(Tried { step, lines: lines.to_vec() });
-                }
                 if cleans || lines.iter().any(|l| l.kind == "forget") {
                     self.store.clean_up();
                 }
-                Ok(())
+                Ok(step)
             }
             Err(e) => {
                 let e = Unsaved::from(e);
@@ -1929,6 +1956,23 @@ mod tests {
         });
     }
 
+    /// Whoever starts a program on another thread shares all open files with it for a moment, also the one with the lock.
+    #[test]
+    fn a_session_is_free_again_though_a_new_program_still_has_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let id = saver.session().to_string();
+        let open = saver.open.upgrade().unwrap();
+        // As if it had a message, since the file of an empty session goes with it.
+        *open.new.lock().unwrap() = None;
+        let Lock::File(file) = &open.lock else { unreachable!() };
+        let shared = file.try_clone().unwrap();
+        drop((open, saver));
+        store.lock(&id).unwrap();
+        drop(shared);
+    }
+
     /// With a server that writes through to the disk, as that of a user does.
     #[test]
     fn saving_a_step_takes_at_most_fifty_milliseconds() {
@@ -1945,9 +1989,14 @@ mod tests {
                 let words = |n: usize| (0..n).map(|w| format!("word{} ", (w * 31 + i) % 5_000)).collect::<String>();
                 let lines = [line(&words(60)), line(&words(400))];
                 let state = |k: &str, n| (k.to_string(), json(&format!("{i} {}", words(n))));
+                let states = vec![state("agent", 20), state("words", 100), state("facts", 200)];
+                // As an agent does it, which waits for a moment.
                 let start = Instant::now();
-                saver.write(&lines, |_| vec![state("agent", 20), state("words", 100), state("facts", 200)]).unwrap();
-                start.elapsed()
+                saver.save(&lines, Arc::new(move |_: &Saved| states.clone()));
+                while saver.aside.lock().is_busy {}
+                let took = start.elapsed();
+                assert_eq!(saver.came_of(&mut lines.to_vec()), Some(Ok(())));
+                took
             };
             // What else runs on the computer can hold up one round. A store that is too slow is so in each.
             let is_quick = |_| {

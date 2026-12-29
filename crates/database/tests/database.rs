@@ -199,7 +199,8 @@ fn a_clean_up_that_was_not_done_is_done_when_it_is_opened_again() {
     drop(db);
     let (db, start) = (Database::open(place).unwrap(), Instant::now());
     while count(&db, "SELECT count(*) FROM deletions") > 0 {
-        assert!(start.elapsed() < SOON);
+        // It waits for whoever still reads, also in the databases of other tests.
+        assert!(start.elapsed() < Duration::from_secs(60));
         std::thread::sleep(Duration::from_millis(20));
     }
 }

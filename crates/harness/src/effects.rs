@@ -115,25 +115,54 @@ pub(crate) fn with_slashes(path: &str, root: bool) -> Option<String> {
     counts.then(|| path.replace('\\', "/"))
 }
 
-/// Whether a backslash stands alone as a word in this text, as in `Remove-Item \`. Right before a sign or the end of a line it
-/// only takes the meaning of that away in Bash, as in the `\;` and `\(` of find.
+/// Whether a backslash stands alone as a word in this text, as in `Remove-Item \`. Right before a sign or the end of a line, one
+/// only takes the meaning of that away in Bash, as in the `\;` and `\(` of find. So there it only counts if there is more than
+/// one, or if it stands in quotes, where PowerShell and cmd.exe may get it.
 pub(crate) fn names_root(text: &str) -> bool {
-    let begins = |c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '=' | ',' | ';' | '(' | '{' | '|' | '&');
-    let ends = |c: char| c.is_whitespace() && !matches!(c, '\r' | '\n');
-    let (mut from, mut before) = (None, None);
+    let sign = |c: char| matches!(c, ';' | '(' | ')' | '{' | '}' | '|' | '&' | ',' | '<' | '>' | '\r' | '\n');
+    let begins = |c: char| c.is_whitespace() || sign(c) || matches!(c, '\'' | '"' | '`' | '=' | '@' | ':');
+    let shell = mentions(&text.to_lowercase(), &["pwsh", "powershell", "cmd.exe"]);
+    // Where it is not sure which quotes are open, all count as open.
+    let mut unsure = has_text_to_read(text) || text.contains("$'");
+    // `comment` says whether it surely is one, since it begins a line. `run` is the number of backslashes right before `c`.
+    let (mut quote, mut comment, mut run, mut before) = (None, None, 0, '\n');
     let mut chars = text.chars().chain([' ', ' ']).peekable();
     while let Some(c) = chars.next() {
         if c == '\\' {
-            from = from.or(Some(before.is_none_or(begins)));
-        } else {
-            // A quote behind it only ends the word if nothing else follows, unlike in `-name \"*.exe\"`.
-            let closes = matches!(c, '\'' | '"')
-                && chars.peek().is_none_or(|c| c.is_whitespace() || matches!(c, '\'' | '"' | ')' | ';'));
-            if from.take() == Some(true) && (ends(c) || closes) {
+            run += 1;
+            continue;
+        }
+        let escaped = run % 2 == 1 && quote != Some('\'');
+        if run > 0 && begins(before) {
+            let next = *chars.peek().unwrap_or(&' ');
+            let root = match c {
+                // A quote behind it only ends the word if nothing else follows, unlike in `-name \"*.exe\"`.
+                '\'' | '"' => next.is_whitespace() || matches!(next, '\'' | '"' | ')' | ';')
+                    || (sign(next) && (unsure || c == '\'' || !escaped)),
+                // A pattern, as in `"-split '\|'"` or `\(\)`.
+                _ if sign(c) && run == 1
+                    && (before == '(' || (matches!(before, '\'' | '"') && quote.is_some_and(|q| q != before))) => false,
+                _ if sign(c) && shell => run > 1 || unsure || quote.is_some(),
+                // `bash -c "find -exec x \\;"` hands on one of the two.
+                ';' | '(' | ')' => (if quote == Some('"') { (run + 1) / 2 } else { run }) % 2 == 0,
+                _ if sign(c) => run > 1,
+                _ => c.is_whitespace(),
+            };
+            if root {
                 return true;
             }
         }
-        before = Some(c);
+        match c {
+            '\n' => comment = None,
+            '#' if quote.is_none() => comment = comment.or(Some(run == 0 && before == '\n')),
+            '\'' | '"' if !escaped && comment != Some(true) && quote.is_none_or(|q| q == c) => {
+                unsure |= comment.is_some();
+                quote = if quote.is_some() { None } else { Some(c) };
+            }
+            _ => {}
+        }
+        // An escape there makes the line go on.
+        (run, before) = (0, if c == '\n' && escaped { ' ' } else { c });
     }
     false
 }
@@ -982,7 +1011,7 @@ struct Reader<'a> {
     /// Its program, once that was looked for. It is only looked for once, so that a long command doesn't take long.
     program: Option<Option<String>>,
     before: char,
-    /// From the first quote on, it may not be known where quotes end, as with `# it's`. Then no program is sure.
+    /// From the first quote or joined line on, it may not be known where these end, as with `# it's`. Then no program is sure.
     unsure: usize,
 }
 
@@ -991,7 +1020,8 @@ impl<'a> Reader<'a> {
         let unsure = if has_text_to_read(text) {
             0
         } else if text.contains('#') || text.contains("$'") {
-            text.find(['\'', '"']).unwrap_or(text.len())
+            // At the end of a comment, a backslash joins no lines, so the next one is a command of its own.
+            [text.find(['\'', '"']), text.find("\\\n")].into_iter().flatten().min().unwrap_or(text.len())
         } else {
             text.len()
         };
