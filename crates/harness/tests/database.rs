@@ -12,9 +12,11 @@ use misan_harness::plugin::{Called, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::store::{Store, Which};
+use misan_harness::steer::When;
+use misan_harness::store::{Part, Store, Which};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
+use std::future::Future;
 use std::io::{self, BufRead, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -456,8 +458,7 @@ async fn a_table_that_is_written_anew_is_waited_for() {
         let place = testing::place(&folder);
         let sql = format!("BEGIN; LOCK TABLE misan.words IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep({seconds}); COMMIT");
         let thread = std::thread::spawn(move || testing::beside(&place, &sql));
-        let there = "SELECT mode FROM pg_locks WHERE relation = 'misan.words'::regclass AND granted AND mode LIKE 'AccessEx%'";
-        while testing::ask(&testing::place(&folder), there).is_empty() {
+        while testing::ask(&testing::place(&folder), LOCKS).is_empty() {
             std::thread::sleep(Duration::from_millis(20));
         }
         thread
@@ -491,6 +492,8 @@ async fn a_table_that_is_written_anew_is_waited_for() {
     held.join().unwrap();
 }
 
+/// Whoever writes the table anew.
+const LOCKS: &str = "SELECT mode FROM pg_locks WHERE relation = 'misan.words'::regclass AND granted AND mode LIKE 'AccessEx%'";
 /// How long, in seconds. Longer than a save waits for a table.
 const LOCKED: u32 = 14;
 
@@ -528,6 +531,285 @@ async fn a_call_that_waited_for_the_database_and_was_stopped_did_not_start() {
     assert!(!file.exists());
     let last = format!("{:?}", a.messages().last().unwrap());
     assert!(last.contains("did not start"), "{last}");
+}
+
+/// What the user says while a call waits for the database counts as before one that has not started: nothing runs, and nobody is
+/// asked about it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_came_while_a_call_waited_for_the_database_keeps_it_from_starting() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("a-no-meanwhile");
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let file = dir.path().join("outside");
+    let write = ("Write", json!({"file_path": file, "content": "x"}));
+    // One that can run beside others. The answer would be no.
+    let fetch = ("WebFetch", json!({"url": "https://example.com/", "prompt": "p"}));
+    // The line is cut at the question about the call, or before it.
+    for before in [false, true] {
+        let list = if before { vec![("Cut", json!({})), fetch.clone()] } else { vec![write.clone()] };
+        let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&list), says("ok")]), ..Fake::default() });
+        let mut c = config(&root, store.clone(), model.clone(), None);
+        c.settings = Settings::new(&root).unwrap();
+        c.plugins.push(Arc::new(CutsAtCall(wire.clone(), true)));
+        let script = Arc::new(Script::default());
+        c.approver = if before { script.clone() } else { Arc::new(SaysYes(wire.clone())) };
+        let mut a = session::start(c).await.unwrap();
+        let steer = a.steer();
+        let late = async {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+            steer.say(When::Now, "No, don't write that file!");
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            wire.mend();
+        };
+        let mut hear = |_: &str| {};
+        assert_eq!(tokio::join!(a.say("write", &mut hear), late).0.unwrap(), Ended::Answer("ok".into()));
+        assert!(!file.exists() && script.count() == 0, "{before}: {}", script.count());
+        let sent = format!("{:?}", model.sent.lock().unwrap()[1]);
+        assert!(sent.contains("did not start, since a new message") && sent.contains("don't write"), "{sent}");
+        assert_eq!(a.is_saved(), Some(true));
+        // Whenever the program ended after it, it was known that the call did not start.
+        let id = store.list(&Which::default()).unwrap().remove(0).id;
+        let events = store.whole(&id).unwrap().events;
+        let at = events.iter().rposition(|e| e.kind == "started").filter(|_| !before);
+        let done = at.map(|at| events[at + 1].clone());
+        let is_told = |e: Part| e.kind == "done" && e.data.contains("did not start");
+        assert!(done.is_none_or(is_told) && at.is_none() == before, "{events:?}");
+    }
+}
+
+type Work = Arc<dyn Fn(Job) -> BoxFuture<'static, Output> + Send + Sync>;
+
+/// A tool that does this, beside others.
+struct Side(Spec, Work);
+
+impl Tool for Side {
+    fn spec(&self) -> &Spec {
+        &self.0
+    }
+    fn plan(&self, _: &Value, _: &Path) -> Result<Plan, String> {
+        Ok(Access::Own.into())
+    }
+    fn parallel(&self) -> bool {
+        true
+    }
+    fn run(&self, job: Job) -> BoxFuture<'static, Output> {
+        (self.1)(job)
+    }
+}
+
+/// Tools by their names.
+struct Sides(Vec<(&'static str, Work)>);
+
+impl Plugin for Sides {
+    fn name(&self) -> &str {
+        "sides"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        self.0.iter().for_each(|(n, w)| to.tool(Side(Spec::new(n, "Works.", json!({"type": "object"})), w.clone())));
+        Ok(())
+    }
+}
+
+fn work<F: Future<Output = Output> + Send + 'static>(f: impl Fn(Job) -> F + Send + Sync + 'static) -> Work {
+    Arc::new(move |job| Box::pin(f(job)))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calls_at_work_go_on_while_one_that_a_tool_made_waits_for_the_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("others-go-on");
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let nap = |ms: u64| tokio::time::sleep(Duration::from_millis(ms));
+    let ran_cut = Arc::new(AtomicUsize::new(0));
+    let (cuts, inner_line, ran) = (wire.clone(), wire.clone(), ran_cut.clone());
+    // `Cuts` ends just after the line is cut, so that something can't be saved. `Late` makes a call then, which has to wait.
+    // `Early` made one before, which ends meanwhile. `Steady` has a time limit.
+    let tools = Sides(vec![
+        ("Cuts", work(move |_| {
+            let wire = cuts.clone();
+            async move {
+                nap(300).await;
+                wire.cut();
+                Output::ok("cut")
+            }
+        })),
+        ("Late", work(move |job| async move {
+            nap(600).await;
+            Output::ok(job.caller().unwrap().call("Counts", json!({})).await.text)
+        })),
+        ("Early", work(move |job| async move {
+            let start = Instant::now();
+            let text = job.caller().unwrap().call("Second", json!({})).await.text;
+            Output::ok(format!("{text}, {}", if start.elapsed() < Duration::from_millis(3_000) { "soon" } else { "late" }))
+        })),
+        ("Steady", work(move |_| async move {
+            let steps = async {
+                for _ in 0..10 {
+                    nap(100).await;
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_millis(3_000), steps).await;
+            Output::ok(if done.is_ok() { "steady is done" } else { "steady ran out of time" })
+        })),
+        ("Second", work(move |_| async move {
+            nap(1_000).await;
+            Output::ok("a second passed")
+        })),
+        ("Counts", work(move |_| {
+            if inner_line.is_cut() {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+            async { Output::ok("counted") }
+        })),
+    ]);
+    let list = ["Cuts", "Late", "Early", "Steady"].map(|n| (n, json!({})));
+    let model = Arc::new(Fake { replies: Mutex::new(vec![calls(&list), says("ok")]), ..Fake::default() });
+    let mut c = config(&root, store, model.clone(), None);
+    c.plugins.push(Arc::new(tools));
+    let mut a = session::start(c).await.unwrap();
+    let late = async {
+        nap(4_000).await;
+        wire.mend();
+    };
+    let mut hear = |_: &str| {};
+    assert_eq!(tokio::join!(a.say("work", &mut hear), late).0.unwrap(), Ended::Answer("ok".into()));
+    let sent = format!("{:?}", model.sent.lock().unwrap()[1].last().unwrap());
+    assert!(["\"counted\"", "a second passed, soon", "steady is done"].iter().all(|t| sent.contains(t)), "{sent}");
+    assert_eq!((ran_cut.load(Ordering::SeqCst), a.is_saved()), (0, Some(true)), "no call starts while the line is cut");
+}
+
+/// The same if another program takes over the session meanwhile. Then such a call never starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_a_tool_made_does_not_start_once_the_session_was_taken_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let own = Own::new("inner-taken-over");
+    let direct = Store::in_database(&folder, own.place()).unwrap();
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&folder, Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let ran = Arc::new(AtomicUsize::new(0));
+    let (cuts, counts) = (wire.clone(), ran.clone());
+    let tools = Sides(vec![
+        ("Cuts", work(move |_| {
+            cuts.cut();
+            async { Output::ok("cut") }
+        })),
+        ("Late", work(|job| async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Output::ok(job.caller().unwrap().call("Counts", json!({})).await.text)
+        })),
+        ("Counts", work(move |_| {
+            counts.fetch_add(1, Ordering::SeqCst);
+            async { Output::ok("counted") }
+        })),
+    ]);
+    let list = ["Cuts", "Late"].map(|n| (n, json!({})));
+    let mut c = config(&root, store, Arc::new(Fake { replies: Mutex::new(vec![calls(&list)]), ..Fake::default() }), None);
+    c.plugins.push(Arc::new(tools));
+    let mut a = session::start(c).await.unwrap();
+    let other = async {
+        while !wire.is_cut() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let id = direct.list(&Which::default()).unwrap().remove(0).id;
+        while let Err(e) = session::start(config(&root, direct.clone(), Arc::new(Fake::default()), Some(&id))).await {
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{e}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        wire.mend();
+    };
+    let mut hear = |_: &str| {};
+    let e = tokio::join!(a.say("work", &mut hear), other).0.unwrap_err();
+    let last = format!("{:?}", a.messages().last().unwrap());
+    assert!(e.message.contains("took over") && last.contains("took over") && ran.load(Ordering::SeqCst) == 0, "{e}, {last}");
+}
+
+/// A stop while the database is waited for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_is_free_as_soon_as_its_agent_is_gone_also_after_a_stopped_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, folder) = (project(&dir), dir.path().join("store"));
+    let store = shared(&folder);
+    let model = Arc::new(Fake { replies: Mutex::new(vec![says("1")]), ..Fake::default() });
+    let mut a = session::start(config(&root, store.clone(), model, None)).await.unwrap();
+    a.say("one", &mut |_| {}).await.unwrap();
+    let id = store.list(&Which::default()).unwrap().remove(0).id;
+    for ms in [100, 400, 700, 1_000] {
+        let place = testing::place(&folder);
+        let sql = "BEGIN; LOCK TABLE misan.words IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(2); COMMIT";
+        let held = std::thread::spawn(move || testing::beside(&place, sql));
+        while testing::ask(&testing::place(&folder), LOCKS).is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let steer = a.steer();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            steer.stop();
+        };
+        assert_eq!(tokio::join!(a.compact(""), stop).0, Compacting::Stopped);
+        drop(a);
+        let again = session::start(config(&root, store.clone(), Arc::new(Fake::default()), Some(&id))).await;
+        a = again.unwrap_or_else(|e| panic!("after {ms} ms: {e}"));
+        held.join().unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_user_hears_once_of_an_outage_that_several_agents_meet() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("told-once");
+    let wire = Arc::new(Wire::to(own.port()));
+    let store = Store::in_database(&dir.path().join("store"), Place::named(&own.address(wire.port)).unwrap()).unwrap();
+    let is_over = Arc::new(AtomicUsize::new(0));
+    let over = is_over.clone();
+    let model = Does::new(move |r, _| {
+        let is_main = matches!(&r.messages[0], Message::User(t) if t.contains("all of you"));
+        let task = || ("Agent", json!({"description": "d", "prompt": "nap"}));
+        match r.messages.len() {
+            1 if is_main => calls(&[(); 8].map(|()| task())),
+            _ if is_main || over.load(Ordering::SeqCst) == 1 => says("done"),
+            // Never the same twice, which would be stopped.
+            n => calls(&[("Nap", json!({"n": n}))]),
+        }
+    });
+    let events = Arc::new(Mutex::new(vec![]));
+    let to = events.clone();
+    let mut c = config(&root, store, model.clone(), None);
+    c.options.max_steps = 10_000;
+    c.options.events = Some(Listener::new(move |e: &Event| to.lock().unwrap().push(e.clone())));
+    let nap = work(|_| async {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        Output::ok("slept")
+    });
+    c.plugins.push(Arc::new(Sides(vec![("Nap", nap)])));
+    let mut a = session::start(c).await.unwrap();
+    let outages = async {
+        let nap = |ms| tokio::time::sleep(Duration::from_millis(ms));
+        for n in 1..=6 {
+            // Until all of them are at work.
+            let was = model.count();
+            while model.count() < was + 40 {
+                nap(10).await;
+            }
+            wire.cut();
+            while not_saved(&events).len() < n {
+                nap(10).await;
+            }
+            nap(400).await;
+            let told = not_saved(&events);
+            assert_eq!(told.len(), n, "{told:?}");
+            wire.mend();
+        }
+        is_over.store(1, Ordering::SeqCst);
+    };
+    let mut hear = |_: &str| {};
+    assert_eq!(tokio::join!(a.say("all of you", &mut hear), outages).0.unwrap(), Ended::Answer("done".into()));
 }
 
 /// The store of a folder that a test and the programs it starts share.

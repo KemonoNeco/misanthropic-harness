@@ -632,6 +632,11 @@ impl Agent {
         }
     }
 
+    /// Whether calls need not wait for the store. What it refused stays unsaved, however long one waits.
+    fn may_start(&self) -> bool {
+        matches!(self.behind, None | Some(Trouble::Refused))
+    }
+
     /// If something is not saved yet, that comes first: until then no model is asked and no call runs, since what comes of it
     /// could be lost. An error if another program has the session now, which waiting doesn't change.
     async fn wait_for_store(&mut self) -> Result<(), ModelError> {
@@ -1493,13 +1498,13 @@ impl Agent {
             if self.ended_by.is_some() {
                 return;
             }
-            if self.steer.has_now() {
-                self.skipped = true;
-                break;
-            }
             // The guard may ask a reviewer.
             if self.wait_for_store().await.is_err() {
                 return;
+            }
+            if self.steer.has_now() {
+                self.skipped = true;
+                break;
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
             match clear(&mut self.guard, tool, &self.specs, &call, self.replies).await {
@@ -1536,6 +1541,14 @@ impl Agent {
         if self.wait_for_store().await.is_err() {
             ready.clear();
         }
+        // The same if one arrived meanwhile. That they start is saved already, so this is too.
+        if !ready.is_empty() && self.steer.has_now() {
+            self.skipped = true;
+            for (i, call, _) in ready.drain(..) {
+                self.give(i, ToolResult { id: call.id, text: SKIPPED.into(), error: true, images: vec![], loaded: vec![] });
+            }
+            self.save();
+        }
         for (i, call, cleared) in ready.drain(..) {
             self.open[i] = Open::Started;
             at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
@@ -1543,7 +1556,8 @@ impl Agent {
         // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         loop {
-            while let Some(ask) = waiting.pop_front() {
+            // None starts before all is saved.
+            while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
                 if inner > 0 && (alone || !parallel) {
                     waiting.push_front(ask);
@@ -1554,10 +1568,6 @@ impl Agent {
                 }
                 let call = ToolCall { id: "inner".into(), name: ask.tool, input: ask.input };
                 let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
-                if let Err(e) = self.wait_for_store().await {
-                    let _ = to.send(Answered { text: e.message, error: true, images: vec![], ran: false });
-                    continue;
-                }
                 // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
                 let cleared = {
                     let clearing = clear(&mut self.guard, tool, &self.specs, &call, self.replies);
@@ -1588,8 +1598,19 @@ impl Agent {
                 inner -= self.take_ended();
                 self.save();
             }
+            let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !waiting.is_empty() && !self.may_start());
+            let back = async {
+                tokio::time::sleep(PAUSE).await;
+                if let Some(s) = &store { s.ready().await } else { Ok(()) }
+            };
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
+                back = back, if store.is_some() => match back {
+                    Ok(()) => self.save(),
+                    Err(e) => for ask in waiting.drain(..) {
+                        let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false });
+                    }
+                },
                 ran = at_work.next() => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;

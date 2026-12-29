@@ -88,8 +88,8 @@ impl Store {
         let whole = whole.clone().plain();
         let (s, ms) = (&whole.session, super::millis);
         let add = |t: &mut Step| {
-            // Two programs can take over the same.
-            t.alone(&format!("take in {}", s.id))?;
+            // Two programs can take over the same, or different ones with the same numbers.
+            t.alone("take in")?;
             let mark = format!("taken in {}", s.id);
             if t.row("SELECT 1 FROM state WHERE session = '' AND key = $1", values![&mark], |_| Ok(()))?.is_some() {
                 return Ok(());

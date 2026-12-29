@@ -294,7 +294,11 @@ impl Store {
 
     /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original.
     pub fn branch(&self, id: &str) -> io::Result<String> {
-        let (old, new) = (self.get(id)?, new_id());
+        let old = self.get(id)?;
+        let new = match self.db() {
+            Db::Postgres(db) => db.look(|w| beside(w, id))?,
+            Db::Lite(_) => new_id(),
+        };
         let now = millis(SystemTime::now());
         let copy = |t: &mut Step| {
             let ids = values![&old.id, &new];
@@ -501,6 +505,18 @@ fn set(t: &mut Step, session: &str, key: &str, data: &str) -> Result<(), Wrong> 
 fn agent_name(name: &str) -> String {
     const MOST: usize = 1_000;
     if name.len() <= MOST { name.into() } else { format!("{} {:016x}", cut(name, MOST), crate::guard::stamp(name.as_bytes())) }
+}
+
+/// An id for a copy of this session, whose text lies in the same parts of the tables. A copy that breaks off leaves its text there
+/// without a trace, and only this way, it goes when the session is deleted.
+fn beside(w: &mut Work, session: &str) -> Result<String, misan_database::Error> {
+    let there = texts(w, session)?;
+    loop {
+        let id = new_id();
+        if texts(w, &id)? == there {
+            return Ok(id);
+        }
+    }
 }
 
 /// Notes that text was deleted, for [`Store::clean_up`].
@@ -767,10 +783,17 @@ pub(crate) struct Saver {
     tried: Arc<Mutex<Vec<Tried>>>,
     open: Weak<Open>,
     /// What the user was told last, by whichever agent or helper noticed it first.
-    told: Arc<Mutex<Option<Trouble>>>,
+    told: Arc<Mutex<Told>>,
     events: Option<Listener>,
     /// Keeps the session open. Only the main agent's does, since a sub-agent's task can outlive it for a moment.
     _held: Option<Arc<Open>>,
+}
+
+#[derive(Default)]
+struct Told {
+    last: Option<Trouble>,
+    /// How often there was something to tell.
+    times: u64,
 }
 
 /// A step of which nobody knows whether it was saved, since the line to the database broke off meanwhile.
@@ -873,30 +896,49 @@ impl Saver {
         self.agent.is_empty()
     }
 
-    fn told(&self) -> MutexGuard<'_, Option<Trouble>> {
+    fn told(&self) -> MutexGuard<'_, Told> {
         self.told.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Tells the user, once for all who meet the same outage. A refusal can be of one agent alone.
+    /// Tells the user, once for all who meet the same outage. A refusal can be of one agent alone, and ends no outage.
     pub fn tell(&self, e: Unsaved) {
-        let is_new = self.told().replace(e.trouble) != Some(e.trouble);
-        if let Some(l) = self.events.as_ref().filter(|_| is_new || e.trouble == Trouble::Refused) {
+        let is_new = e.trouble == Trouble::Refused || {
+            let mut told = self.told();
+            told.times += 1;
+            told.last.replace(e.trouble) != Some(e.trouble)
+        };
+        if let Some(l) = self.events.as_ref().filter(|_| is_new) {
             l.hear(&Event::NotSaved { why: e.why });
+        }
+    }
+
+    /// Something worked, so the next trouble is a new one. Not if another agent met it since this began, when it had been told
+    /// so many `times`: then the outage came after that.
+    fn worked(&self, times: u64) {
+        let mut told = self.told();
+        if told.times == times {
+            told.last = None;
         }
     }
 
     /// Whether something could be saved just now. A file always can be written to, or says so when it is.
     pub fn could_save(&self) -> Result<(), Unsaved> {
-        let (Some(open), Db::Postgres(db)) = (self.open.upgrade(), self.store.db()) else { return Ok(()) };
+        let (Db::Postgres(db), 1..) = (self.store.db(), self.open.strong_count()) else { return Ok(()) };
+        let mut last = None;
         let look = |w: &mut Work| {
-            if let Lock::Held(held) = &open.lock {
-                held.check(w)?;
-            }
             // One that is written anew just now lets nobody in.
             let all = texts(w, &self.session)?.join(", ");
-            w.batch(&format!("SET LOCAL lock_timeout = '1s'; LOCK TABLE {all}, steps IN ROW EXCLUSIVE MODE"))
+            w.batch(&format!("SET LOCAL lock_timeout = '1s'; LOCK TABLE {all}, steps IN ROW EXCLUSIVE MODE"))?;
+            // Only now: the wait can be long, and meanwhile this would keep the session open after its agent is gone.
+            let Some(open) = self.open.upgrade() else { return Ok(()) };
+            let is_ours = if let Lock::Held(held) = &open.lock { held.check(w) } else { Ok(()) };
+            // If its agent went just now, it is freed after the look, since both need the same line.
+            last = Arc::into_inner(open);
+            is_ours
         };
-        db.look(look).map_err(|e: misan_database::Error| e.into())
+        let could = db.look(look).map_err(|e: misan_database::Error| e.into());
+        drop(last);
+        could
     }
 
     /// Waits until what comes next could be saved, however long that takes, and tells the user of it. An error if it never will.
@@ -907,9 +949,9 @@ impl Saver {
         let mut pause = PAUSE;
         loop {
             // It may start the database again, which takes a while.
-            let saver = Saver { _held: None, ..self.clone() };
+            let (saver, times) = (Saver { _held: None, ..self.clone() }, self.told().times);
             let Err(e) = tokio::task::spawn_blocking(move || saver.could_save()).await.unwrap_or(Ok(())) else {
-                *self.told() = None;
+                self.worked(times);
                 return Ok(());
             };
             let trouble = e.trouble;
@@ -985,7 +1027,7 @@ impl Saver {
             return Ok(());
         }
         let mut tried = self.tried.lock().unwrap_or_else(PoisonError::into_inner);
-        let (step, mut runs) = (new_id(), 0);
+        let (step, times, mut runs) = (new_id(), self.told().times, 0);
         let write = |t: &mut Step| {
             if let (Step::Postgres(w), Lock::Held(held)) = (&mut *t, &open.lock) {
                 held.check(w)?;
@@ -1048,7 +1090,7 @@ impl Saver {
         match self.store.db().work(write) {
             Ok(()) => {
                 *new = None;
-                *self.told() = None;
+                self.worked(times);
                 for (k, t) in states {
                     known.unsure.remove(&k);
                     known.last.insert(k, t);
@@ -1392,6 +1434,32 @@ mod tests {
                        WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p') AND attstattarget IS DISTINCT FROM 0
                        AND attname IN ('data', 'text', 'found', 'first', 'name') AND relname <> 'holders' AND relname <> 'claims'";
         assert_eq!(misan_database::testing::ask(&place, sampled), Vec::<String>::new());
+    }
+
+    /// Nothing says any more that it was there, so it has to go with that of the original.
+    #[test]
+    fn the_text_of_a_copy_that_broke_off_goes_with_the_original() {
+        let dir = tempfile::tempdir().unwrap();
+        let place = misan_database::testing::place(&dir.path().join("postgres"));
+        let store = Store::in_database(&dir.path().join("postgres"), place.clone()).unwrap();
+        let holds = || {
+            let files = std::fs::read_dir(misan_database::testing::files(&place)).unwrap().map(|e| e.unwrap().path());
+            files.filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(6).any(|w| w == b"walnut"))).count()
+        };
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let text = (0..2_000).map(|_| format!("walnut{} ", new_id())).collect::<String>();
+        saver.write(&[line(&text)], |_| vec![("k".into(), json(&text))]).unwrap();
+        // Once the events are copied.
+        misan_database::testing::beside(&place, "
+            CREATE FUNCTION misan.breaks() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'broke off'; END $$;
+            CREATE TRIGGER breaks BEFORE INSERT ON misan.words FOR EACH ROW EXECUTE FUNCTION misan.breaks()");
+        let id = saver.session().to_string();
+        for _ in 0..3 {
+            store.branch(&id).unwrap_err();
+        }
+        drop(saver);
+        store.delete(&id).unwrap();
+        assert_eq!(holds(), 0);
     }
 
     #[test]
