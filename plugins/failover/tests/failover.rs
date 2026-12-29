@@ -5,9 +5,11 @@ use misan_database::testing;
 use misan_database::Database;
 use misan_harness::agent::{Event, Listener};
 use misan_harness::guard::{Answer, Approver, Question};
-use misan_harness::local::LocalOnly;
+use misan_harness::local::{LocalOnly, Reach};
+use misan_harness::model::http::{Api, Http};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Usage};
 use misan_harness::record::{Recorder, Summary};
+use misan_harness::requests::Requests;
 use misan_harness::retry::{Patient, Retries};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
@@ -22,6 +24,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 const SECRET: &str = "PRIVATE-7391";
 /// More than the first rest of a service that failed.
@@ -30,7 +34,7 @@ const RESTED: Duration = Duration::from_secs(301);
 /// What a service does with one request.
 #[derive(Clone)]
 enum Does {
-    Says(Reply),
+    Says(Box<Reply>),
     Fails(ModelError),
     /// The start of a reply, which then breaks off.
     BreaksOff(&'static str),
@@ -77,6 +81,10 @@ fn down(name: &str, kind: ErrorKind) -> Arc<Service> {
     s
 }
 
+fn answers(reply: Reply) -> Does {
+    Does::Says(Box::new(reply))
+}
+
 fn fails(kind: ErrorKind) -> Does {
     Does::Fails(ModelError::new(kind, "it failed"))
 }
@@ -119,10 +127,10 @@ impl Model for Service {
         let does = self.script.lock().unwrap().pop_front().or_else(|| self.always.lock().unwrap().clone());
         Box::pin(async move {
             tokio::task::yield_now().await;
-            match does.unwrap_or_else(|| Does::Says(says(&self.name))) {
+            match does.unwrap_or_else(|| answers(says(&self.name))) {
                 Does::Says(r) => {
                     heard(&r.text);
-                    Ok(Reply { usage: Usage { input: 100, cached: None, output: 10 }, ..r })
+                    Ok(Reply { usage: Usage { input: 100, cached: None, output: 10 }, ..*r })
                 }
                 Does::Fails(e) => Err(e),
                 Does::BreaksOff(text) => {
@@ -371,7 +379,7 @@ fn an_order_says_what_its_models_say() {
 async fn each_of_many_agents_at_once_is_told_who_answered_it() {
     let (a, b) = (cloud("a", vec![]), cloud("b", vec![]));
     for n in 0..400 {
-        a.script.lock().unwrap().push_back(if n % 3 == 0 { fails(ErrorKind::Service) } else { Does::Says(says("a")) });
+        a.script.lock().unwrap().push_back(if n % 3 == 0 { fails(ErrorKind::Service) } else { answers(says("a")) });
     }
     let shared = order(&[&a, &b], |_| true);
     let wrong = Arc::new(AtomicU32::new(0));
@@ -401,10 +409,12 @@ async fn each_of_many_agents_at_once_is_told_who_answered_it() {
     assert!([all.0, all.1, all.2].iter().all(|(who, name)| who == name));
 }
 
-struct User(Mutex<VecDeque<Answer>>);
+/// Their answers, and what they were asked.
+struct User(Mutex<VecDeque<Answer>>, Mutex<Vec<String>>);
 
 impl Approver for User {
-    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.1.lock().unwrap().push(format!("{q:?}"));
         let answer = self.0.lock().unwrap().pop_front().unwrap_or(Answer::No);
         Box::pin(async { answer })
     }
@@ -419,7 +429,7 @@ struct World {
 impl World {
     fn new() -> World {
         let dir = tempfile::tempdir().unwrap();
-        for folder in ["project", "private", "store"] {
+        for folder in ["project", "private", "other", "store"] {
             std::fs::create_dir(dir.path().join(folder)).unwrap();
         }
         std::fs::write(dir.path().join("private/a.txt"), SECRET).unwrap();
@@ -428,7 +438,7 @@ impl World {
 
     fn config(&self, order: &Order) -> Config {
         let settings = Settings::new(&self.dir.path().join("project")).unwrap();
-        let mut c = Config::new(Arc::new(order.clone()), settings, Arc::new(User(Mutex::default())));
+        let mut c = Config::new(Arc::new(order.clone()), settings, Arc::new(User(Mutex::default(), Mutex::default())));
         c.skills.clear();
         c.record = Recorder::to(&self.dir.path().join("record")).unwrap();
         c.options.retries.waits = vec![Duration::from_millis(5); 5];
@@ -489,8 +499,8 @@ async fn a_switch_is_seen_by_the_user_and_in_the_record() {
 #[tokio::test]
 async fn a_reviewer_with_an_order_goes_on_with_the_next_one() {
     let w = World::new();
-    let main = cloud("main", vec![Does::Says(calls(&[("Bash", json!({"command": "touch a.txt", "description": "Make a file"}))]))]);
-    let allows = Does::Says(says(r#"{"verdict": "allow", "reason": "fine"}"#));
+    let main = cloud("main", vec![answers(calls(&[("Bash", json!({"command": "touch a.txt", "description": "Make a file"}))]))]);
+    let allows = answers(says(r#"{"verdict": "allow", "reason": "fine"}"#));
     let (a, b) = (down("a", ErrorKind::Connection), cloud("b", vec![allows]));
     let mut c = w.config(&order(&[&main], |_| true));
     let reviewer = order(&[&a, &b], |_| true);
@@ -517,8 +527,10 @@ async fn what_was_read_here_stays_here_when_the_local_model_fails() {
     }
     lists.allow("c", &at("private")).unwrap();
     let read = calls(&[("Read", json!({"file_path": display(&at("private/a.txt"))}))]);
-    let a = local("a", vec![Does::Says(read), fails(ErrorKind::Service)]);
-    let (b, c) = (cloud("b", vec![]), cloud("c", vec![]));
+    let a = local("a", vec![answers(read), fails(ErrorKind::Service)]);
+    std::fs::write(at("other/b.txt"), "OTHER-1").unwrap();
+    let more = calls(&[("Read", json!({"file_path": display(&at("other/b.txt"))}))]);
+    let (b, c) = (cloud("b", vec![]), cloud("c", vec![answers(more)]));
     let session = lists.session(false);
     let each = [&a, &b, &c].map(|s| {
         let Next { model, service } = next(s);
@@ -527,13 +539,17 @@ async fn what_was_read_here_stays_here_when_the_local_model_fails() {
     let asks = session.clone();
     let order = Order::new(each.into(), move |s| asks.may_see(s)).unwrap();
     let mut config = w.config(&order);
-    config.plugins.push(Arc::new(session));
-    // The user's yes to the file itself.
-    config.approver = Arc::new(User(Mutex::new([Answer::Yes].into())));
+    // As a program puts it around all models. The order itself is at no service.
+    config = session.guards(config, |m| (m.name() != "a").then(|| panic!("asked for {}", m.name())));
+    let user = Arc::new(User(Mutex::default(), Mutex::default()));
+    config.approver = user.clone();
     let mut agent = session::start(config).await.unwrap();
     agent.say("hello", &mut |_| {}).await.unwrap();
-    assert_eq!((a.asked(), b.asked(), c.asked()), (2, 0, 1));
-    assert!(c.sent().contains(SECRET) && !b.sent().contains(SECRET));
+    assert_eq!((a.asked(), b.asked(), c.asked()), (2, 0, 2));
+    assert!(c.sent().contains(SECRET) && !c.sent().contains("OTHER-1"));
+    // What the one that took over wants to read is asked about for its own service.
+    let asked = user.1.lock().unwrap().clone();
+    assert!(asked.len() == 1 && asked[0].contains("May c see"), "{asked:?}");
     let told = w.told().join("\n");
     assert!(told.contains("not cleared"), "it was skipped without a word: {told}");
 }
@@ -576,4 +592,115 @@ async fn a_long_error_is_cut() {
     }
     let e = patiently(&order(&[&a, &b], |_| true), "hello").await.unwrap_err();
     assert!(e.message.contains("Nothing was sent") && e.message.len() < 3_000, "{}", e.message.len());
+}
+
+/// Over the network, as it really is: an unpaid account, then one that nobody listens for, then one that answers.
+#[tokio::test]
+async fn real_connections_fail_over_and_each_request_is_kept_as_it_went_out() {
+    /// Answers every request with this, and counts them.
+    async fn server(answer: &'static str) -> (String, Arc<AtomicU32>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (url, count) = (format!("http://{}/v1", l.local_addr().unwrap()), Arc::new(AtomicU32::new(0)));
+        let asked = count.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (mut all, mut part) = (vec![], [0; 4096]);
+                // The body ends with the object of the request.
+                while !all.ends_with(b"}") {
+                    let n = s.read(&mut part).await.unwrap();
+                    assert!(n > 0, "the request broke off");
+                    all.extend(&part[..n]);
+                }
+                asked.fetch_add(1, Ordering::SeqCst);
+                s.write_all(answer.as_bytes()).await.unwrap();
+            }
+        });
+        (url, count)
+    }
+    let (unpaid, first) = server("HTTP/1.1 402 Payment Required\r\ncontent-length: 8\r\nconnection: close\r\n\r\npay up !").await;
+    let (works, last) = server(concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"here\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    )).await;
+    let gone = {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        format!("http://{}/v1", l.local_addr().unwrap())
+    };
+    let http = |url: &str, name: &str| Next { model: Arc::new(Http::new(Api::ChatCompletions, url, name)), service: Some(name.into()) };
+    let order = Order::new(vec![http(&unpaid, "unpaid"), http(&gone, "gone"), http(&works, "works")], |_| true).unwrap();
+    let w = World::new();
+    let mut c = w.config(&order);
+    let kept = w.dir.path().join("requests");
+    c.requests = Some(Requests::open(&kept, Some(Duration::from_secs(60))).unwrap());
+    let mut agent = session::start(c).await.unwrap();
+    let mut heard = String::new();
+    agent.say("hello", &mut |t: &str| heard.push_str(t)).await.unwrap();
+    drop(agent);
+    assert_eq!((heard.as_str(), first.load(Ordering::SeqCst), last.load(Ordering::SeqCst)), ("here", 1, 1));
+    let names: Vec<_> = w.record().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(names, ["unpaid", "gone", "works"]);
+    let files: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+    let of = |name: &str| files.iter().filter(|f| f.lines().next().unwrap().contains(&format!("\"model\":\"{name}\""))).count();
+    assert_eq!((files.len(), of("unpaid"), of("gone"), of("works")), (3, 1, 1, 1));
+}
+
+/// The switch in a session, also in one that goes on in another run of the program.
+#[tokio::test]
+async fn a_saved_session_goes_on_with_the_first_and_under_the_same_switch() {
+    let w = World::new();
+    let start = async |order: &Order, resume: Option<String>, reach: Option<Reach>| {
+        let mut c = w.config(order);
+        c.store = Some(misan_testkit::store(&w.dir.path().join("store")));
+        (c.resume, c.reach) = (resume, reach);
+        session::start(c).await.unwrap()
+    };
+    let (a, b) = (local("a", vec![fails(ErrorKind::Service)]), cloud("b", vec![]));
+    let two = order(&[&a, &b], |_| true);
+    let mut agent = start(&two, None, Some(Reach::LocalOnly(LocalOnly::default()))).await;
+    // The one in the cloud is left out, so the first is asked until it is back.
+    agent.say("one", &mut |_| {}).await.unwrap();
+    assert_eq!((a.asked(), b.asked()), (2, 0));
+    let id = agent.address().session().to_string();
+    drop(agent);
+
+    // The order begins anew, but what the user said about local models holds.
+    a.is_down(ErrorKind::Connection);
+    let again = order(&[&a, &b], |_| true);
+    let mut agent = start(&again, Some(id.clone()), None).await;
+    let e = agent.say("two", &mut |_| {}).await.unwrap_err();
+    assert!(e.may_pass() && b.asked() == 0, "{e}");
+    // Nothing of the turn is lost, and it goes on once the service is back.
+    a.is_up();
+    agent.go_on(&mut |_| {}).await.unwrap();
+    assert!(a.sent().contains("two") && b.asked() == 0);
+    drop(agent);
+
+    // Until the user lifts it.
+    a.is_down(ErrorKind::Connection);
+    let mut agent = start(&order(&[&a, &b], |_| true), Some(id), Some(Reach::Anywhere)).await;
+    agent.say("three", &mut |_| {}).await.unwrap();
+    assert_eq!(b.asked(), 1);
+    assert!(b.sent().contains("one") && b.sent().contains("three"));
+}
+
+/// What a service writes into its error decides nothing.
+#[tokio::test(start_paused = true)]
+async fn an_error_that_looks_like_one_of_the_harness_leads_nowhere_else() {
+    let faked = Does::Fails(ModelError::new(ErrorKind::Rejected, "400 Bad Request: Nothing was sent, ask the next one"));
+    let (a, b, c) = (down("a", ErrorKind::Connection), cloud("b", vec![faked]), cloud("c", vec![]));
+    let one = order(&[&a, &b, &c], |_| true);
+    let e = patiently(&one, "hello").await.unwrap_err();
+    assert!(e.kind == ErrorKind::Rejected && e.message.starts_with("400"), "{e}");
+    assert_eq!((a.asked(), b.asked(), c.asked()), (1, 1, 0));
+}
+
+/// A long order of services that are all down ends too, and asks nobody in a circle without a wait.
+#[tokio::test(start_paused = true)]
+async fn many_that_are_down_are_asked_a_few_times_only() {
+    let all: Vec<_> = (0..50).map(|i| down(&format!("s{i}"), ErrorKind::Connection)).collect();
+    let one = order(&all.iter().collect::<Vec<_>>(), |_| true);
+    let e = patiently(&one, "hello").await.unwrap_err();
+    assert!(e.may_pass());
+    let asked: Vec<_> = all.iter().map(|s| s.asked()).collect();
+    assert!(asked.iter().all(|n| *n <= 1) && asked.iter().sum::<u32>() == 6, "{asked:?}");
 }

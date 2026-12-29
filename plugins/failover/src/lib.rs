@@ -3,25 +3,28 @@
 //! ```no_run
 //! # use misan_plugin_failover::{Next, Order}; use misan_harness::{model::Model, session::Config}; use std::sync::Arc;
 //! # fn f(mut config: Config, here: Arc<dyn Model>, cloud: Arc<dyn Model>, may_see: fn(&str) -> bool) -> Result<(), String> {
-//! let order = Order::new(vec![Next { model: here, service: None }, Next { model: cloud, service: Some("example.com".into()) }], may_see)?;
+//! // In the order in which the user named them. A model on this computer has no service.
+//! let all = vec![Next { model: here, service: None }, Next { model: cloud, service: Some("example.com".into()) }];
+//! let order = Order::new(all, may_see)?;
 //! // As the model of a session, and as the plugin that tells the user of each switch.
 //! config.model = Arc::new(order.clone());
 //! config.plugins.push(Arc::new(order));
 //! # Ok(()) }
 //! ```
 //!
-//! **One request goes to one model.** If its service fails, the request ends with an error that says at once to ask again, and the next
-//! model gets it then. So whoever asks counts each request under the model that had it, as a session does. Outside of a session, use
-//! [`Patient`](misan_harness::retry::Patient).
+//! **One request goes to one model.** If its service fails, the request ends with an error that says at once to ask again, and
+//! the next model gets it then. So whoever asks counts each request under the model that had it, as a session does. Outside of
+//! a session, use [`Patient`](misan_harness::retry::Patient).
 //!
-//! **Nobody gets it who may not.** A model behind the first is left out if its service isn't cleared for what was read, or if the switch
-//! for local models only is against it. Both are looked at again before each switch, also back to the first one. What goes around each model, such
-//! as the clearance and the budget, belongs inside the order, so it still has the last word.
+//! **Nobody gets it who may not.** A model behind the first is left out if its service isn't cleared for what was read, or if
+//! the switch for local models only is against it. Both are looked at again before each switch, also back to the first one.
+//! What goes around each model, such as the clearance and the budget, belongs inside the order, so it still has the last word.
 //!
-//! **A refusal is no failure.** What the service rejects, or the budget, the clearance or the switch holds back, goes to nobody else: at
-//! the first model, whoever asked is told. At one that took over, the work waits for those before it.
+//! **A refusal is no failure.** What the service rejects, or the budget, the clearance or the switch holds back, goes to nobody
+//! else: at the first model, whoever asked is told. At one that took over, the work waits for those before it.
 //!
-//! If none is left, the error is one that may pass, so the work waits and nothing is lost. Which service failed is only kept in memory.
+//! If none is left, the error is one that may pass, so the work waits and nothing is lost. Which service failed is only kept in
+//! memory.
 
 use futures::future::BoxFuture;
 use misan_harness::local::LocalOnly;
@@ -36,7 +39,8 @@ use std::time::Duration;
 use tokio::task;
 use tokio::time::Instant;
 
-/// How long a service that failed is left alone while there is another. It doubles each time that it fails again, up to the longest.
+/// How long a service that failed is left alone while there is another. It doubles each time that it fails again, up to the
+/// longest.
 const REST: Duration = Duration::from_secs(300);
 const LONGEST_REST: Duration = Duration::from_secs(3_600);
 /// A service that only wants this much time gets it, since going elsewhere costs more: the other one has nothing in its cache.
@@ -59,8 +63,8 @@ pub struct Next {
     pub service: Option<String>,
 }
 
-/// The models of the user, for one session. It is itself a model, and also the plugin that tells the user of each switch. Copies share
-/// what they know of the services.
+/// The models of the user, for one session. It is itself a model, and also the plugin that tells the user of each switch.
+/// Copies share what they know of the services.
 #[derive(Clone)]
 pub struct Order(Arc<Inner>);
 
@@ -108,7 +112,8 @@ enum Why {
     Lasting,
     /// It asked for the time.
     Asked,
-    /// Something around it refused the request, such as the budget. Then none behind it gets the request either, who may cost more.
+    /// Something around it refused the request, such as the budget. Then none behind it gets the request either, who may cost
+    /// more.
     Refused,
 }
 
@@ -126,8 +131,8 @@ impl State {
         self.health[i].rest.as_ref().filter(|r| r.until > now)
     }
 
-    /// The first is what the user chose. As long as it did not fail, it is asked without a look at who may be. If it may not be, what
-    /// goes around it says so, and the user hears it.
+    /// The first is what the user chose. As long as it did not fail, it is asked without a look at who may be. If it may not
+    /// be, what goes around it says so, and the user hears it.
     fn is_as_chosen(&self) -> bool {
         self.active == 0 && self.health[0].rest.is_none()
     }
@@ -152,8 +157,9 @@ thread_local! {
     static HAD: Cell<Option<(u64, Option<task::Id>, usize)>> = const { Cell::new(None) };
 }
 
-/// A request on its way. Once it ends, also if it is dropped, those who ask for the name get that of the model that had it. Several agents
-/// can share an order, so each has to be told its own: they look right after the end, before anything else can run on the thread.
+/// A request on its way. Once it ends, also if it is dropped, those who ask for the name get that of the model that had it.
+/// Several agents can share an order, so each has to be told its own: they look right after the end, before anything else can
+/// run on the thread.
 struct Had<'a>(&'a Inner, usize);
 
 impl Drop for Had<'_> {
@@ -163,12 +169,13 @@ impl Drop for Had<'_> {
     }
 }
 
-/// The start of a text by a service, cut between two letters.
+/// The start of a text by a service. It ends behind a whole word, since half of a key is not recognised as one and so not hidden.
 fn cut(text: &str) -> String {
     if text.len() <= ERROR {
         return text.into();
     }
-    format!("{} [...]", &text[..text.floor_char_boundary(ERROR)])
+    let start = &text[..text.floor_char_boundary(ERROR)];
+    format!("{} [...]", start.rfind(char::is_whitespace).map_or("", |i| &start[..i]))
 }
 
 /// Whether something around the model held the request back. Those say this, and what a service says stands behind its status.
@@ -266,7 +273,8 @@ impl Inner {
 
     fn none_left(&self, state: &State, against: &[Against], now: Instant) -> ModelError {
         // If one of them said when to come back, that is worth more than a guess.
-        let asked = (0..self.all.len()).filter(|i| against[*i].is_none()).filter_map(|i| state.rest(i, now)).filter(|r| r.why == Why::Asked);
+        let rests = (0..self.all.len()).filter(|i| against[*i].is_none()).filter_map(|i| state.rest(i, now));
+        let asked = rests.filter(|r| r.why == Why::Asked);
         let wait = asked.map(|r| r.until - now).min().filter(|w| *w <= WAITED_FOR);
         let text = format!("Nothing was sent, since no model of the order can be asked now. {}.", self.reasons(state, against, now));
         ModelError { retry_after: wait, unread: true, ..ModelError::new(ErrorKind::Service, text) }
@@ -309,12 +317,12 @@ impl Inner {
         let kind = if e.may_pass() { e.kind } else { ErrorKind::Service };
         match state.pick(&against, now) {
             Some(Pick { fresh: true, .. }) => {
-                let message = format!("{} The next one in the order is asked.", cut(&e.message));
+                let message = format!("{} The next one in the order is asked.", e.message);
                 ModelError { kind, message, retry_after: Some(Duration::ZERO), unread }
             }
             _ if self.all.len() == 1 => ModelError { kind, unread, ..e },
             _ => {
-                let message = format!("{} No other model can be asked now. {}.", cut(&e.message), self.reasons(&state, &against, now));
+                let message = format!("{} No other model can be asked now. {}.", e.message, self.reasons(&state, &against, now));
                 ModelError { kind, message, unread, retry_after: e.retry_after }
             }
         }
@@ -322,9 +330,9 @@ impl Inner {
 }
 
 impl Order {
-    /// `all` stand in the order in which they are asked. Take it from nobody but the user: a model that costs money gets requests as soon as
-    /// those before it fail. `may` says whether a service may see all that the session read, such as `Session::may_see` of the
-    /// clearance, and whatever else a switch to it needs. It may wait for a database.
+    /// `all` stand in the order in which they are asked. Take it from nobody but the user: a model that costs money gets
+    /// requests as soon as those before it fail. `may` says whether a service may see all that the session read, such as
+    /// `Session::may_see` of the clearance, and whatever else a switch to it needs. It may wait for a database.
     pub fn new(all: Vec<Next>, may: impl Fn(&str) -> bool + Send + Sync + 'static) -> Result<Order, String> {
         static NUMBER: AtomicU64 = AtomicU64::new(0);
         if all.is_empty() {
@@ -332,7 +340,8 @@ impl Order {
         }
         // Else nobody would ask whether it is cleared.
         if let Some(n) = all.iter().find(|n| n.service.is_none() && !n.model.is_local()) {
-            return Err(format!("{} does not say that it runs on this computer, so the order needs the name of its service.", n.model.behind()));
+            let name = n.model.behind();
+            return Err(format!("{name} does not say that it runs on this computer, so the order needs the name of its service."));
         }
         let state = State { health: vec![Health::default(); all.len()], active: 0, last: 0 };
         let id = NUMBER.fetch_add(1, Ordering::Relaxed);

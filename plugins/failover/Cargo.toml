@@ -17,7 +17,7 @@ misan-plugin-budget = { path = "../budget" }
 misan-plugin-clearance = { path = "../clearance" }
 misan-testkit = { path = "../../crates/testkit" }
 tempfile = "3.27.0"
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "test-util"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "test-util"] }
 
 [lints.rust]
 unsafe_code = "forbid"
