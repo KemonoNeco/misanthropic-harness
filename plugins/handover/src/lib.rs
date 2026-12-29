@@ -69,7 +69,8 @@ impl Plugin for Handover {
             state.set(json!({}));
         }
         let (jobs, notices) = (to.jobs(), to.notices());
-        to.main_tool(HandToClaude { spec: spec(), with: self.clone(), jobs, notices, state, running: Arc::default() });
+        let local_only = to.local_only().is_some();
+        to.main_tool(HandToClaude { spec: spec(), with: self.clone(), local_only, jobs, notices, state, running: Arc::default() });
         Ok(())
     }
 }
@@ -77,6 +78,8 @@ impl Plugin for Handover {
 struct HandToClaude {
     spec: Spec,
     with: Handover,
+    /// The user wants no model from elsewhere, and nothing here can see where Claude Code connects to.
+    local_only: bool,
     jobs: Arc<Jobs>,
     notices: Notices,
     /// Where the task that runs now has its copy.
@@ -152,6 +155,11 @@ impl Tool for HandToClaude {
     }
 
     fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        if self.local_only {
+            return Err("Nothing was handed over, since only local models may be used here, and Claude Code asks one elsewhere. Only the user can \
+                        change that."
+                .into());
+        }
         let a: Args = args(NAME, input)?;
         if a.task.trim().is_empty() {
             return Err("The task is empty.".into());

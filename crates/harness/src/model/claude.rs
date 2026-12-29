@@ -60,6 +60,10 @@ impl Claude {
 
     /// The models that the service has, the newest first.
     pub async fn models(&self) -> Result<Vec<String>, ModelError> {
+        // The library connects by itself, so nothing here could hold it to the switch.
+        if let Some(e) = refused() {
+            return Err(e);
+        }
         let list = self.client.models().list(ModelListParams::new()).max_retries(0).timeout(LISTS).await;
         Ok(list.map_err(call_failed)?.iter().map(|m| m.id.clone()).collect())
     }
@@ -273,6 +277,12 @@ fn stream_failed(e: StreamError) -> ModelError {
     }
 }
 
+/// Under the switch for local models only, this is never asked, whatever the list of the user says.
+fn refused() -> Option<ModelError> {
+    let why = "Nothing was sent, since only local models may be used here, and Claude through its own API is none. Only the user can change that.";
+    LocalOnly::now().map(|_| ModelError::new(ErrorKind::NotAllowed, why))
+}
+
 impl Model for Claude {
     fn name(&self) -> &str {
         &self.model
@@ -284,6 +294,9 @@ impl Model for Claude {
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(Note::keeps(&self.model, async move |note| {
+            if let Some(e) = refused() {
+                return Err(e);
+            }
             let start = Instant::now();
             let rejected = |e: serde_json::Error| failed(ErrorKind::Rejected, e);
             let (body, after) = self.body(&r);

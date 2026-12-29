@@ -5,6 +5,7 @@
 
 use super::output::Keeper;
 use super::*;
+use crate::local::LocalOnly;
 use crate::model::{stopped, Message, Model, Request, Stop};
 use encoding_rs::{Encoding, UTF_8, WINDOWS_1252};
 use reqwest::header;
@@ -372,6 +373,12 @@ pub struct Hit {
 
 /// A search service. The harness has none of its own.
 pub trait Search: Send + Sync {
+    /// Where it is, such as `http://127.0.0.1:8888`. Without this, it is not asked in a session that may only use what is on this
+    /// computer. One that is on the user's list, or here, has to connect by [`Clients`](crate::local::Clients).
+    fn address(&self) -> Option<String> {
+        None
+    }
+
     /// With `allowed`, only finds pages of these hosts and those below them. Finds none of `blocked`. What a service
     /// can't leave out itself is left out afterwards. The error is for the model.
     fn search<'a>(
@@ -389,7 +396,7 @@ const TITLE_BYTES: usize = 200;
 const SNIPPET_BYTES: usize = 500;
 const ERROR_BYTES: usize = 1000;
 
-pub struct WebSearch(Spec, Arc<dyn Search>);
+pub struct WebSearch(Spec, Arc<dyn Search>, Option<LocalOnly>);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -418,7 +425,19 @@ impl WebSearch {
             "additionalProperties": false
         });
         let text = "Searches the web. Gives titles, addresses and short extracts. Read a page with WebFetch.";
-        WebSearch(Spec::new("WebSearch", text, schema), service)
+        WebSearch(Spec::new("WebSearch", text, schema), service, None)
+    }
+
+    /// Only asks a service that this allows.
+    pub fn only(mut self, local: Option<LocalOnly>) -> WebSearch {
+        self.2 = local;
+        self
+    }
+
+    fn may_search(&self) -> Result<(), String> {
+        let Some(local) = &self.2 else { return Ok(()) };
+        // One that says nothing is refused for that.
+        local.check(&self.1.address().unwrap_or_default()).map_err(|why| format!("{why}."))
     }
 }
 
@@ -482,17 +501,24 @@ impl Tool for WebSearch {
     }
     fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
         let a = search_args(input)?;
+        // Before the user is asked about it.
+        self.may_search()?;
         let sends = [vec![a.query], a.allowed_domains, a.blocked_domains].concat().join("\n");
         Ok(Plan { sends: Some(sends), ..Access::Outside.into() })
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let service = self.1.clone();
+        let (service, may, local) = (self.1.clone(), self.may_search(), self.2.clone());
         Box::pin(async move {
-            let a = match search_args(job.input()) {
+            let a = match may.and_then(|()| search_args(job.input())) {
                 Ok(a) => a,
                 Err(e) => return Output::error(e),
             };
-            match timeout(WAIT, service.search(&a.query, &a.allowed_domains, &a.blocked_domains)).await {
+            let search = async { timeout(WAIT, service.search(&a.query, &a.allowed_domains, &a.blocked_domains)).await };
+            let found = match &local {
+                Some(l) => l.hold(search).await,
+                None => search.await,
+            };
+            match found {
                 Ok(Ok(hits)) => Output::ok(list(hits, &a)),
                 Ok(Err(e)) => {
                     let e = cut(&e, ERROR_BYTES);

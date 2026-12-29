@@ -229,6 +229,7 @@ async fn what_the_service_turned_away_costs_nothing_and_what_broke_off_counts() 
         (ErrorKind::RateLimit, "", true),
         (ErrorKind::Auth, "", true),
         (ErrorKind::Rejected, "", true),
+        (ErrorKind::NotAllowed, "", true),
         (ErrorKind::Rejected, "The", false),
         (ErrorKind::Service, "", false),
         (ErrorKind::Connection, "", false),

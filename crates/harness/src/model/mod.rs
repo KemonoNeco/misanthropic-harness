@@ -5,6 +5,7 @@ pub mod claude;
 pub mod http;
 pub mod ollama;
 
+use crate::local::LocalOnly;
 use crate::record::Counts;
 use crate::requests::Requests;
 use crate::tools::{Image, Spec};
@@ -168,6 +169,8 @@ pub enum ErrorKind {
     Rejected,
     Connection,
     Service,
+    /// The user does not want this model to be asked, see [`LocalOnly`]. Nothing was sent.
+    NotAllowed,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +222,12 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Where its service is, for one on another computer that can be [listed](crate::local::LocalOnly) by the user. One that passes
+    /// requests on says what the other says. Only a connection that keeps to [`LocalOnly::now`] by itself may say this.
+    fn address(&self) -> Option<String> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
 }
 
@@ -237,25 +246,32 @@ pub struct Asker {
     pub requests: Option<Requests>,
     /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
     pub counts: Option<Counts>,
+    /// What the user said about models elsewhere, which holds for all that is asked here.
+    pub local: Option<LocalOnly>,
 }
 
 impl Asker {
     /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent, and its
-    /// requests are kept where those of that work are. What it starts as tasks of their own does not count.
+    /// requests are kept where those of that work are. A [`LocalOnly`] around it holds on. What it starts as tasks of their own
+    /// does not count.
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
         if let Some(outer) = Asker::now() {
             self.urgent |= outer.urgent;
             self.requests = self.requests.or(outer.requests);
             self.counts = self.counts.or(outer.counts);
+            self.local = match (outer.local, self.local) {
+                (Some(a), Some(b)) => Some(a.and(&b)),
+                (a, b) => a.or(b),
+            };
         }
         ASKER.scope(self, work).await
     }
 
     /// For work that starts beside this and may go on after it, and that nobody waits for, such as a second reviewer. Its requests
-    /// are kept where those of this work are, and count under this name.
+    /// are kept where those of this work are, and count under this name. It is held to the same switch for local models only.
     pub fn beside(role: &str) -> Asker {
         let now = Asker::now().unwrap_or_default();
-        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), ..Asker::default() }
+        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, ..Asker::default() }
     }
 
     pub fn now() -> Option<Asker> {

@@ -5,13 +5,15 @@
 //!
 //! What it takes and sends is described in `docs/api.md` and `api/types.go` of <https://github.com/ollama/ollama>.
 
-use super::http::{on_this_computer, push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
+use super::http::{push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
+use crate::local::{self, on_this_computer, LocalOnly};
 use crate::requests::Note;
 use reqwest::Url;
 use serde_json::{json, Map};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::oneshot;
 
@@ -44,13 +46,14 @@ pub struct Ollama {
     parallel: usize,
     stall: Option<Duration>,
     line: Arc<Line>,
+    /// The server said that it does not pass this model on. Only asked under the switch for local models only.
+    runs_it: AtomicBool,
 }
 
 impl Ollama {
     /// `base` is the address of the server, such as `http://127.0.0.1:11434`. The one of its OpenAI-style interface does too.
     pub fn new(base: &str, model: &str) -> Ollama {
-        let base = base.trim_end_matches('/');
-        let base = ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/');
+        let base = root(base);
         Ollama {
             service: Service::new(base, "api/chat"),
             line: Line::to(base),
@@ -64,6 +67,7 @@ impl Ollama {
             sizes: Sizes::default(),
             parallel: 1,
             stall: None,
+            runs_it: AtomicBool::new(false),
         }
     }
 
@@ -156,9 +160,28 @@ impl Ollama {
         let _ = self.most(SIZE).await;
     }
 
+    /// What the server says about the model.
+    async fn about(&self, wait: Duration) -> Result<Value, ModelError> {
+        // A newer server would ask its maker about such a model.
+        local::cloud_by_name(&self.model)?;
+        let q = self.service.client()?.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
+        self.in_time(self.service.json(q, "a description of the model"), wait).await
+    }
+
+    /// Under the switch for local models only, the server first has to say that it runs the model itself. It says where it passes
+    /// requests on to, whatever the user called the model.
+    async fn runs_it(&self) -> Result<(), ModelError> {
+        local::cloud_by_name(&self.model)?;
+        if LocalOnly::now().is_none() || self.runs_it.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let about = self.about(LISTS).await?;
+        self.runs_it.store(local::runs_itself(&self.model, &about)?, Ordering::Relaxed);
+        Ok(())
+    }
+
     async fn most(&self, wait: Duration) -> Result<Option<u64>, ModelError> {
-        let q = self.service.client.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
-        let about = self.in_time(self.service.json(q, "a description of the model"), wait).await?;
+        let about = self.about(wait).await?;
         let info = &about["model_info"];
         let most = match info["general.architecture"].as_str() {
             Some(kind) => info[format!("{kind}.context_length")].as_u64(),
@@ -176,7 +199,7 @@ impl Ollama {
     }
 
     async fn get(&self, what: &str, name: &str, wait: Duration) -> Result<Value, ModelError> {
-        self.in_time(self.service.json(self.service.client.get(format!("{}/api/{what}", self.base)), name), wait).await
+        self.in_time(self.service.json(self.service.client()?.get(format!("{}/api/{what}", self.base)), name), wait).await
     }
 
     async fn in_time(&self, ask: impl Future<Output = Result<Value, ModelError>>, wait: Duration) -> Result<Value, ModelError> {
@@ -216,6 +239,12 @@ impl Ollama {
         }
         body
     }
+}
+
+/// The address of a server, given the one of either of its interfaces.
+pub(super) fn root(base: &str) -> &str {
+    let base = base.trim_end_matches('/');
+    ["/v1", "/api"].iter().find_map(|end| base.strip_suffix(end)).unwrap_or(base).trim_end_matches('/')
 }
 
 /// For Ollama, a number is seconds, and one below zero means for good.
@@ -364,8 +393,13 @@ impl Model for Ollama {
         on_this_computer(&self.base)
     }
 
+    fn address(&self) -> Option<String> {
+        self.service.at()
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(Note::keeps(&self.model, async move |note| {
+            self.runs_it().await?;
             let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
             // Only now, since the size may have been found meanwhile.
             let (body, most, mut parts) = (self.body(&r), self.most_of(&r), State::default());

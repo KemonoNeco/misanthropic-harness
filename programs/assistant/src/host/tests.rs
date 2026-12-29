@@ -1049,6 +1049,48 @@ async fn an_error_is_told_from_an_answer() {
     assert_eq!(t.host.hear(THREAD, said(GUEST, "Hi")).await, (NOTHING.into(), true));
 }
 
+/// Both in the conversations that everyone reads and at work, where the assistant does it.
+#[tokio::test]
+async fn a_model_elsewhere_gets_nothing_when_only_local_ones_may_be_used() {
+    use misan_harness::local::{LocalOnly, Reach};
+    use misan_harness::model::http::{Api, Http};
+    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
+    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+    let l = std::net::TcpListener::bind((me.local_addr().unwrap().ip(), 0)).unwrap();
+    l.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/v1", l.local_addr().unwrap());
+    for works in [false, true] {
+        let elsewhere = |reach: Option<Reach>| {
+            let url = url.clone();
+            move |s: &mut Setup| {
+                s.model = Arc::new(Http::new(Api::ChatCompletions, &url, "far"));
+                (s.choices.url, s.choices.reach) = (Some(url), reach);
+            }
+        };
+        let start = |dir, reach| if works { work_in(dir, elsewhere(reach)) } else { open_with(dir, OWNER, elsewhere(reach)) };
+        let t = start(tempfile::tempdir().unwrap(), Some(Reach::LocalOnly(LocalOnly::default())));
+        // Whatever connects there gets no answer.
+        let long = Duration::from_secs(30);
+        let (text, is_none) = tokio::time::timeout(long, t.host.hear(THREAD, said(OWNER, "Hi"))).await.expect("it was asked");
+        assert!(is_none && text.contains("only local models"), "{text}");
+        // It is not told where that is, since others can read this.
+        assert!(!text.contains("http") && !text.contains(&url[7..12]), "{text}");
+        let Test { dir, host, .. } = t;
+        drop(host);
+        // The saved conversation goes on under it, and a word of the user lifts it.
+        let t = start(dir, None);
+        assert!(tokio::time::timeout(long, t.hear(OWNER, "Hi")).await.expect("it was asked").contains("only local models"));
+        assert!(l.accept().is_err(), "somebody was there");
+        let Test { dir, host, .. } = t;
+        drop(host);
+        let t = start(dir, Some(Reach::Anywhere));
+        let _ = tokio::time::timeout(Duration::from_secs(2), t.hear(OWNER, "Hi")).await;
+        assert!(l.accept().is_ok(), "else this shows nothing");
+        while l.accept().is_ok() {}
+    }
+}
+
 #[tokio::test]
 async fn news_comes_later_if_the_model_could_not_be_reached() {
     let model = Arc::new(Fails(ErrorKind::Connection, Mutex::new(0), Arc::default()));

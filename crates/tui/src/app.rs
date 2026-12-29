@@ -7,6 +7,7 @@ use crate::menu::{Menu, Of, Row, Then};
 use crate::terminal::Pressed;
 use crossterm::event::{Event as Input, KeyCode, KeyModifiers};
 use misan_harness::agent::{Agent, Compacting, Ended, Event};
+use misan_harness::local::LocalOnly;
 use misan_harness::model::Message;
 use misan_harness::plugin::Who;
 use misan_harness::settings::display;
@@ -71,6 +72,8 @@ pub struct App {
     pub effort: Option<String>,
     /// The model that the user chose here, for the sessions after this one.
     pub chosen: Option<String>,
+    /// The switch for local models only, if the session is under it.
+    pub local: Option<LocalOnly>,
     pub project: String,
     /// The id of the session, if it has a store.
     pub session: Option<String>,
@@ -120,6 +123,7 @@ impl App {
             model: agent.model().name().into(),
             effort: side.program.as_ref().and_then(|p| p.effort()),
             chosen: None,
+            local: agent.local_only().cloned(),
             project: side.project.file_name().unwrap_or_default().to_string_lossy().into(),
             session: agent.is_saved().map(|_| agent.address().session().to_string()),
             items: vec![],
@@ -646,8 +650,13 @@ impl App {
         };
         let effort = self.effort.as_deref().unwrap_or(DEFAULT);
         let project = display(&self.side.project);
+        let local = match self.local.as_ref().map(|l| l.also()) {
+            None => String::new(),
+            Some(also) if also.is_empty() => "\nLocal only    on: only models on this computer".into(),
+            Some(also) => format!("\nLocal only    on: only models on this computer and {}", also.join(", ")),
+        };
         self.note(format!(
-            "Model         {}\nEffort        {effort}\nProject       {project}\nSession       {session}\nConversation  {full}",
+            "Model         {}\nEffort        {effort}\nProject       {project}\nSession       {session}\nConversation  {full}{local}",
             self.model
         ));
     }
@@ -680,10 +689,14 @@ impl App {
     /// The service answers in its own time, and the window goes on meanwhile.
     fn ask_for_models(&mut self) {
         let Some(program) = self.side.program.clone() else { return };
-        let to = self.side.to.clone();
+        let (to, local) = (self.side.to.clone(), self.local.clone());
         self.note("Asks the service for its models.");
         tokio::spawn(async move {
-            let _ = to.send(News::Models(program.models().await));
+            let models = match local {
+                Some(l) => l.hold(program.models()).await,
+                None => program.models().await,
+            };
+            let _ = to.send(News::Models(models));
         });
     }
 

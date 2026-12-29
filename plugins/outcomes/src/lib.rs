@@ -286,7 +286,8 @@ impl Plugin for Outcomes {
             log: inner.log.clone(),
             session: to.session().into(),
             store: o.store.clone(),
-            judge: judge.map(|(m, _)| m.clone()),
+            // It is asked beside the session, so the switch for local models only has to go along.
+            judge: judge.map(|(m, _)| to.local_only().map_or_else(|| m.clone(), |l| l.model(m.clone()))),
             version: o.version.clone(),
             clean: o.clean.with_known(&project),
             project,

@@ -761,6 +761,7 @@ impl<F: Front> Host<F> {
         c.off.push(Feature::LoopGuard);
         c.options.max_steps = STEPS;
         c.store = Some(self.store.clone());
+        c.reach = self.setup.choices.reach.clone();
         if self.assistant.is_some() {
             // It learns from this conversation, too. None of what it knows is in here, since others hear it.
             (c.agents, c.agent) = (Some(self.setup.data.join(format!("assistant-{}", self.setup.owner)).join("agents")), Some(AGENT.into()));
@@ -1167,6 +1168,7 @@ fn said_after<S: Stage>(thread: u64, agent: &Agent, before: usize, stage: &S, an
             eprintln!("Thread {thread}: {e}");
             match e.kind {
                 ErrorKind::Rejected => format!("The service of the model did not take this conversation. {anew}"),
+                ErrorKind::NotAllowed => "I can't ask this model, since only local models may be used here. Only my owner can change that.".into(),
                 _ => "I can't reach the model right now. Try again later.".into(),
             }
         }

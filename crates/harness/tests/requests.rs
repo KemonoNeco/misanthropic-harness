@@ -2,10 +2,12 @@
 mod common;
 use common::*;
 use misan_harness::agent::Ended;
+use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::ollama::Ollama;
 use misan_harness::model::*;
-use misan_harness::record::Recorder;
+use misan_harness::record::{Recorder, Summary};
+use misan_harness::review::ModelReviewer;
 use misan_harness::requests::Requests;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
@@ -456,4 +458,91 @@ async fn requests_to_claude_are_kept_as_its_library_sends_them() {
     assert!(sent.json().to_string().contains("a-key-for-this-test") && !format!("{all:?}").contains("a-key-for-this-test"), "{all:?}");
     assert_eq!(all[0][1]["reply"]["text"], "a [hidden: a key that is not saved]");
     assert!(!format!("{all:?}").contains("a1b2a1b2"));
+}
+
+/// What the switch for local models only refuses never goes out. The user still finds it, as refused, once for each request.
+#[tokio::test]
+async fn what_the_switch_for_local_models_refuses_is_kept_and_counted_as_refused() {
+    // The first question is whether the service passes the model on.
+    let first = (404, Some("{}".into()));
+    let s = service(vec![first, (200, Some(does("Bash", json!({"command": "touch x"})))), (200, Some(said(&["ok"], true)))]).await;
+    let p = place();
+    let far = |name: &str| Http::new(Api::ChatCompletions, "http://192.0.2.1:9/v1", name).key("the-key-of-this-service");
+    let log = p.dir.path().join("log");
+    let on = || Some(Reach::LocalOnly(LocalOnly::default()));
+    // By the address, before the model is asked, and by what the model is called, in the connection itself.
+    let cloud = Http::new(Api::ChatCompletions, "http://127.0.0.1:9/v1", "big:cloud");
+    for (model, name) in [(far("far"), "far"), (cloud, "big:cloud")] {
+        let mut c = p.config(model, p.on(DAY));
+        (c.reach, c.record) = (on(), Recorder::to(&log).unwrap());
+        let mut a = session::start(c).await.unwrap();
+        a.say("a private text", &mut |_| {}).await.unwrap_err();
+        drop(a);
+        let all = kept(&p.folder());
+        let last = all.last().unwrap();
+        assert!(last.len() == 2 && last[0]["model"] == name && last[0]["refused"] == true && last[0]["body"].is_null(), "{last:?}");
+        assert!(last[1]["error"].as_str().unwrap().contains("Nothing was sent"), "{last:?}");
+    }
+    assert_eq!((count(&p.folder()), Summary::read(&log).unwrap().model_errors), (2, 2));
+    // A reviewer elsewhere that brings its own model, while the one here is asked as usual.
+    let p = place();
+    let mut c = p.config(Http::new(Api::ChatCompletions, &s.url, "here"), p.on(DAY));
+    c.reviewer = Some(Arc::new(ModelReviewer::new(Arc::new(far("judge")))));
+    (c.reach, c.record) = (on(), Recorder::to(&log).unwrap());
+    let mut a = session::start(c).await.unwrap();
+    a.say("a private text", &mut |_| {}).await.unwrap();
+    drop(a);
+    let all = kept(&p.folder());
+    let what: Vec<_> = all.iter().map(|f| (f[0]["model"].as_str().unwrap(), f[0].get("refused").is_some(), f[1].get("reply").is_some())).collect();
+    assert_eq!(what, [("here", false, true), ("judge", true, false), ("here", false, true)]);
+    assert_eq!(Summary::read(&log).unwrap().model_errors, 3);
+}
+
+/// Under the switch, the service is first asked whether it passes the model on. If that fails or is stopped, the request itself
+/// never goes out. It counts as failed, so the user finds it here too, and it is told apart from a refused one.
+#[tokio::test]
+async fn what_fails_before_it_went_out_is_kept_as_not_sent() {
+    let p = place();
+    let key = "the-key-of-this-service";
+    let log = p.dir.path().join("log");
+    let busy = || (503, Some(format!("{{\"error\": \"loading, not with {key}\"}}")));
+    let s = service(vec![busy(), busy(), (200, None), (200, None)]).await;
+    let models = |url: &str| -> [(&str, Arc<dyn Model>); 2] {
+        let http = Http::new(Api::ChatCompletions, url, "one").key(key);
+        [("one", Arc::new(http)), ("two", Arc::new(Ollama::new(url.trim_end_matches("/v1"), "two")))]
+    };
+    let start = async |model: &Arc<dyn Model>| {
+        let mut c = p.config(Fake::default(), p.on(DAY));
+        (c.model, c.reach, c.record) = (model.clone(), Some(Reach::LocalOnly(LocalOnly::default())), Recorder::to(&log).unwrap());
+        session::start(c).await.unwrap()
+    };
+    let mut n = 0;
+    let mut check = |name: &str, how: &str| {
+        n += 1;
+        assert_eq!((count(&p.folder()), Summary::read(&log).unwrap().model_errors), (n, n), "{name} {how}");
+        let last = kept(&p.folder()).pop().unwrap();
+        assert!(last.len() == 2 && last[0]["model"] == name && last[0]["sent"] == false && last[0]["body"].is_null(), "{last:?}");
+        assert!(last[0].get("refused").is_none() && last[1].to_string().contains(how), "{how}: {last:?}");
+        // Only the first one knows that this is a key.
+        assert!(name == "two" || !format!("{last:?}").contains(key), "{last:?}");
+    };
+    for (url, how) in [("http://127.0.0.1:9/v1", "Can't reach"), (&s.url, "503")] {
+        for (name, model) in models(url) {
+            let mut a = start(&model).await;
+            a.say("a private text", &mut |_| {}).await.unwrap_err();
+            drop(a);
+            check(name, how);
+        }
+    }
+    // The user stops while the service says nothing.
+    for (at, (name, model)) in models(&s.url).into_iter().enumerate() {
+        let (mut a, mut hear) = (start(&model).await, |_: &str| {});
+        tokio::select! {
+            _ = a.say("a private text", &mut hear) => panic!("it never ends"),
+            _ = async { while s.got.lock().unwrap().len() < 3 + at { tokio::time::sleep(Duration::from_millis(5)).await } } => {}
+        }
+        drop(a);
+        check(name, "stopped");
+    }
+    assert!(!format!("{:?}", s.got.lock().unwrap()).contains("a private text"));
 }
