@@ -597,8 +597,8 @@ fn arguments(_: u32) -> Option<String> {
     None
 }
 
-/// The real path of a folder that need not be there yet.
-fn real(folder: &Path) -> io::Result<PathBuf> {
+/// The real path of a folder that need not be there yet, as PostgreSQL understands it.
+pub fn real(folder: &Path) -> io::Result<PathBuf> {
     let folder = std::path::absolute(folder)?;
     let mut missing = vec![];
     for around in folder.ancestors() {
