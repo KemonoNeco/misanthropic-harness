@@ -24,8 +24,10 @@ tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal",
 
 [dev-dependencies]
 jiff = "1.1"
+misan-database = { path = "../../crates/database", features = ["testing"] }
 misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
+misan-testkit = { path = "../../crates/testkit" }
 tokio = { version = "1.55.0", features = ["test-util"] }
 tempfile = "3.27.0"
 

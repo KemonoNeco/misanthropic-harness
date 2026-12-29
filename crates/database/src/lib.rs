@@ -5,6 +5,7 @@
 //! - **Tables** change in numbered steps, by one program at a time ([`Database::migrate`]).
 //! - **Locks** last as long as the program ([`Database::hold`]), and **claims** as long as they are renewed
 //!   ([`Database::claim`]), so the work of a crashed program becomes free again.
+//! - **Shared texts** are changed by several programs, one at a time and each change once ([`Database::shared`]).
 //! - **Wake-ups** tell other programs that something changed ([`Work::wake`], [`Database::listen`]).
 //! - **Deleted text** is taken out of the files too ([`Work::deleted_from`]).
 //!
@@ -13,11 +14,13 @@
 mod files;
 mod link;
 mod server;
+mod shared;
 mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
 pub use server::Server;
+pub use shared::Shared;
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;
 
@@ -27,7 +30,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_postgres::config::Host;
@@ -116,7 +119,8 @@ fn left(until: Option<Instant>) -> Duration {
     until.map_or(MOST, |u| u.saturating_duration_since(Instant::now()).min(MOST))
 }
 
-fn random() -> String {
+/// For names that nobody else has.
+pub fn random() -> String {
     getrandom::u64().map(|n| format!("{n:016x}")).unwrap_or_else(|_| format!("{:?}", Instant::now()))
 }
 
@@ -213,7 +217,11 @@ struct Inner {
     had: AtomicBool,
     held: Mutex<HashMap<String, Arc<Hold>>>,
     cleaning: Mutex<Vec<Cleaning>>,
+    /// A new line that is made for those who can't wait for it, and what came of that.
+    mending: Mutex<Option<Mending>>,
 }
+
+type Mending = Arc<OnceLock<Result<(), Error>>>;
 
 /// A database in use. Copies share one line.
 #[derive(Clone)]
@@ -337,10 +345,15 @@ impl Database {
         &self.0.place
     }
 
+    /// Where our own server lies. Whoever can read this folder has all that is saved. Nothing for a server that the user named.
+    pub fn folder(&self) -> Option<&Path> {
+        self.0.place.folder()
+    }
+
     fn on(place: Place) -> Database {
         let name = format!("misan {}", random());
-        let (link, had, held, cleaning) = (Mutex::new(None), false.into(), Mutex::default(), Mutex::default());
-        Database(Arc::new(Inner { place, name, link, had, held, cleaning }))
+        let (link, had, held) = (Mutex::new(None), false.into(), Mutex::default());
+        Database(Arc::new(Inner { place, name, link, had, held, cleaning: Mutex::default(), mending: Mutex::default() }))
     }
 
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use
@@ -389,6 +402,58 @@ impl Database {
             *line = None;
             Err(away(broke.why))
         })
+    }
+
+    /// Like [`Database::look`], but gives up with [`Error::Away`] after this time. If the line broke off, a new one is made
+    /// meanwhile, and that goes on for whoever comes next.
+    pub fn look_within<T, E: From<Error> + Display>(
+        &self, most: Duration, mut look: impl FnMut(&mut Work) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let until = Instant::now() + most;
+        let mut once = || {
+            let line = lock_until(&self.0.link, until);
+            let mut line = line.ok_or_else(|| Broke { why: "it doesn't answer".into(), unheard: false })?;
+            self.once(&mut line, true, Some(until), &mut look).inspect_err(|_| *line = None)
+        };
+        let away = |broke: Broke| Err(Error::Away(broke.why).into());
+        match once() {
+            Ok(done) => done,
+            Err(broke) if Instant::now() >= until => away(broke),
+            Err(_) => {
+                self.mend(until)?;
+                once().unwrap_or_else(away)
+            }
+        }
+    }
+
+    /// Makes a new line in a thread of its own, since that can take as long as the start of a server. Many who wait share one.
+    fn mend(&self, until: Instant) -> Result<(), Error> {
+        let mending = {
+            let mut last = locked(&self.0.mending);
+            match last.as_ref().filter(|m| m.get().is_none()) {
+                Some(under_way) => under_way.clone(),
+                None => {
+                    let new = Mending::default();
+                    let (db, tell) = (self.clone(), new.clone());
+                    let run = move || {
+                        let done = db.is_there();
+                        // First, so that whoever ends the program then has the last one, and with it stops the server.
+                        drop(db);
+                        let _ = tell.set(done);
+                    };
+                    let thread = std::thread::Builder::new().name("mend".into()).spawn(run);
+                    thread.map_err(|e| Error::Away(e.to_string()))?;
+                    last.insert(new).clone()
+                }
+            }
+        };
+        loop {
+            match mending.get() {
+                Some(done) => return done.clone(),
+                None if Instant::now() >= until => return Err(Error::Away("no new line could be made in time".into())),
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
     }
 
     fn both<T, E: From<Error> + Display>(

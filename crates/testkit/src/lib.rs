@@ -15,18 +15,39 @@
 //! ```
 
 use futures::future::BoxFuture;
+use misan_database::testing;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
 use misan_harness::plugin::Plugin;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
+use misan_harness::store::Store;
 use serde_json::Value;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 const TASK: &str = "Do the work.";
+
+/// The store of this folder, on the server of the tests. Whoever opens the same folder again gets the same store, also in another
+/// program.
+pub fn store(folder: &Path) -> Store {
+    Store::in_database(folder, testing::place(folder)).expect("the store of a test")
+}
+
+/// A new home for a program that a test starts, with a server of its own as the user has it. The program files are there already,
+/// so nothing is fetched. This holds for sessions in `sessions`, whose server lies in `sessions-database`.
+pub fn home() -> tempfile::TempDir {
+    let _server = testing::server();
+    let mut new = tempfile::Builder::new();
+    // As root, the server runs as another user, who can't enter most temporary folders.
+    #[cfg(unix)]
+    new.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o711));
+    let home = new.prefix("home-").tempdir_in(testing::folder()).expect("a home");
+    testing::bring_programs(&home.path().join("sessions-database")).expect("the program files");
+    home
+}
 
 /// A reply that calls these tools.
 pub fn calls(list: &[(&str, Value)]) -> Reply {

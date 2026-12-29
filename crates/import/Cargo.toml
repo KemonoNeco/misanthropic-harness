@@ -6,6 +6,7 @@ publish.workspace = true
 description = "Takes over the sessions that earlier versions of the harness saved with SQLite."
 
 [dependencies]
+misan-database = { path = "../database" }
 misan-harness = { path = "../harness" }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1.0.157"

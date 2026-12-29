@@ -13,7 +13,7 @@ use tar::Unpacked;
 const VERSION: &str = "18.7.0";
 const FROM: &str = "https://github.com/theseus-rs/postgresql-binaries/releases/download";
 /// The umask for the folders of the program files. All may look into them.
-const OPEN: &str = "022";
+pub(crate) const OPEN: &str = "022";
 /// How long to wait for the next piece of the download.
 const PAUSE: Duration = Duration::from_secs(60);
 
@@ -34,16 +34,26 @@ fn build() -> Option<(&'static str, &'static str)> {
     })
 }
 
+/// The name of the folder with the program files.
+pub(crate) fn name() -> String {
+    format!("postgresql-{VERSION}")
+}
+
+/// The program files in this folder, if they are there.
+pub(crate) fn there(folder: &Path) -> Option<PathBuf> {
+    Some(folder.join(name())).filter(|f| can_be_used(f))
+}
+
 /// The folder with the program files, inside this one. Fetches them if they are not there. Without a network, the user can put
 /// the archive into the folder themselves. Whoever calls this makes sure that only one program does so at a time.
 pub(crate) fn get(folder: &Path, tell: &dyn Fn(&str)) -> Result<PathBuf, Error> {
-    let files = folder.join(format!("postgresql-{VERSION}"));
-    if can_be_used(&files) {
-        return Ok(files);
+    if let Some(there) = there(folder) {
+        return Ok(there);
     }
+    let files = folder.join(name());
     let none = || Error::Other(format!("There is no PostgreSQL for this system ({}). Name a server.", std::env::consts::OS));
     let (target, sum) = build().ok_or_else(none)?;
-    let name = format!("postgresql-{VERSION}-{target}.tar.gz");
+    let name = format!("{}-{target}.tar.gz", name());
     let archive = match std::fs::read(folder.join(&name)) {
         Ok(there) => there,
         Err(_) => {
