@@ -19,9 +19,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+type Offered = (Used, Arc<dyn Model>);
+
 /// Keeps what the session offers to a plugin.
 #[derive(Clone, Default)]
-struct Meter(Arc<Mutex<Option<(Used, Arc<dyn Model>)>>>);
+struct Meter(Arc<Mutex<Option<Offered>>>);
 
 impl Plugin for Meter {
     fn name(&self) -> &str {
