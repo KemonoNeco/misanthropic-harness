@@ -71,7 +71,7 @@ fn prompts(f: &Facts, o: &Options) -> Choice {
     match most.min(left / 1024 * 1024) {
         PROMPTS_MB => Choice::leave(format!("The {PROMPTS_MB} MB for earlier prompts are fine here. They bring a conversation back after a side task.")),
         n if n == most => Choice::set(n, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, which is too much for a computer with {mb} MB.")),
-        0 => Choice::set(0, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the {mb} MB of this computer. After a side task, the server can have to read the conversation again then.")),
+        0 => Choice::set(0, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the {mb} MB of this computer. So after a side task, the server may need to read the conversation again.")),
         n => Choice::set(n, format!("The server would keep up to {PROMPTS_MB} MB of earlier prompts, but the model, a conversation and the system leave only {left} MB of the {mb} MB of this computer.")),
     }
 }

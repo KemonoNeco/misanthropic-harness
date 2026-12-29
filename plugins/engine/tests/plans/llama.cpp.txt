@@ -288,7 +288,7 @@ Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, no card, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -336,7 +336,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## mixture-30b-q4, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -384,7 +384,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## mixture-30b-q4, a card with 12 GB, 16 GB of memory
 chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -576,7 +576,7 @@ Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, no card, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -624,7 +624,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-32b-q5, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -672,7 +672,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-32b-q5, a card with 12 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -720,7 +720,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-32b-q5, a card with 16 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -864,7 +864,7 @@ Tuning could try: ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, no card, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -880,7 +880,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, no card, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -912,7 +912,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 8 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -928,7 +928,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 8 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -960,7 +960,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 12 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -976,7 +976,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 12 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -1008,7 +1008,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 16 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -1024,7 +1024,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 16 GB, 32 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 32768 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
@@ -1056,7 +1056,7 @@ Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8
 
 ## dense-70b-q4, a card with 24 GB, 16 GB of memory
 left    ctx-size: The model and a conversation of 16384 tokens don't fit into the memory of this computer.
-chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer.
+chosen  cache-ram 0: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave less than 1024 MB of the 16384 MB of this computer. So after a side task, the server may need to read the conversation again.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
 left    threads: What it brings depends on the computer, so tuning tries it.
