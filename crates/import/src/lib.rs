@@ -97,6 +97,11 @@ pub fn folders(sessions: &Path, database: Option<&Path>) -> io::Result<(PathBuf,
     Ok((sessions, folder))
 }
 
+/// Where the database of these sessions was last if nobody names another folder, also if it isn't there any more.
+pub fn last(sessions: &Path) -> io::Result<Option<PathBuf>> {
+    lies_in(&real(sessions)?)
+}
+
 /// Where the database of these sessions was last, if there was one.
 fn lies_in(sessions: &Path) -> io::Result<Option<PathBuf>> {
     let around = sessions.parent().unwrap_or(sessions);

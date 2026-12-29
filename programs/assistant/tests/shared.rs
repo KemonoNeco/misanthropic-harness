@@ -303,6 +303,48 @@ fn a_home_that_knows_something_without_a_list_of_where_from_gives_it_to_no_servi
     }
 }
 
+#[test]
+fn if_the_database_is_gone_for_good_accepting_a_new_one_is_enough_and_the_message_says_so() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    let name = home.to_str().unwrap();
+    // There was none before, so nothing is lost with this one.
+    let done = command(home, &["--accept-database"]).output().unwrap();
+    let (_, told) = text(&done);
+    assert!(done.status.success() && told.contains("had no database so far") && !told.contains("nothing changed"), "{told}");
+    run(home, &["clear", "far.example", name]);
+    std::fs::rename(&at, home.join("lost")).unwrap();
+    for words in [&["costs"][..], &["clear"], &["report"], &["upkeep", "--due"], &["--model", "m", "--url", "http://127.0.0.1:1/v1"]] {
+        let why = fails(home, words);
+        assert!(why.contains("Bring it back") && why.contains("start once with --accept-database") && !why.contains("name a folder for a new"), "{why}");
+    }
+    testing::bring_programs(&at).unwrap();
+    let done = command(home, &["--accept-database"]).output().unwrap();
+    let (_, told) = text(&done);
+    assert!(done.status.success() && told.contains("No folder is cleared for a service any more"), "{told}");
+    assert!(at.join("data").exists() && !run(home, &["clear"]).contains(name));
+}
+
+/// They only read or write files. The task of Windows would else fail each hour, and could not be turned off.
+#[test]
+fn without_its_database_all_that_needs_none_still_works() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    run(home, &["clear", "far.example", home.to_str().unwrap(), "--model", "m", "--url", "http://127.0.0.1:1/v1"]);
+    std::fs::rename(&at, home.join("lost")).unwrap();
+    for words in [&["stats"][..], &["rules"], &["stats", "--quiet", "22-7"]] {
+        run(home, words);
+    }
+    assert_eq!(Choices::read(home).unwrap().quiet, Some((22, 7)));
+    // Only what they are for can still be missing.
+    for words in [&["upkeep", "--hourly", "off"][..], &["finish", "no-proof"]] {
+        let done = command(home, words).output().unwrap();
+        assert!(!text(&done).1.contains("The database"), "{words:?}: {}", text(&done).1);
+    }
+    // What is cleared is in it, so that can't change without it.
+    assert!(fails(home, &["stats", "--url", "https://far.example/v1"]).contains("Bring it back"));
+}
+
 /// It has the right name, but what was read, taken back and spent since is missing in it.
 #[cfg(unix)]
 #[test]

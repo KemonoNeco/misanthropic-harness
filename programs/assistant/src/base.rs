@@ -45,6 +45,24 @@ fn sessions(home: &Path) -> PathBuf {
     home.join("sessions")
 }
 
+/// The folder that the user named for the database. If they named none, the last one has to be there, unless they accept a new one in
+/// its place.
+fn named(home: &Path, database: Option<&Path>, accept: bool) -> io::Result<Option<PathBuf>> {
+    let gone = misan_import::last(&sessions(home))?.filter(|l| database.is_none() && !misan_import::has_data(l));
+    match gone {
+        Some(gone) if !accept => {
+            let why = format!(
+                "The database of the sessions in {} was in {}, and isn't there any more. Bring it back, or name the folder where it is now \
+                 with --database. Only if it is gone for good, start once with --accept-database. That makes a new and empty one there, \
+                 says what that means, and ends.",
+                display(&sessions(home)), display(&gone)
+            );
+            Err(io::Error::new(io::ErrorKind::NotFound, why))
+        }
+        gone => Ok(database.map(Path::to_path_buf).or(gone)),
+    }
+}
+
 impl Base {
     /// Starts the server of this home if it doesn't run yet. The first time, this fetches PostgreSQL and takes over what an earlier
     /// version saved, and `tell` hears of it. `database` is the folder for it if the user named one, which is remembered. Neither it
@@ -61,6 +79,8 @@ impl Base {
     }
 
     fn begin(home: &Path, database: Option<&Path>, projects: &[&Path], accept: bool, tell: &dyn Fn(&str)) -> io::Result<Base> {
+        let database = &named(home, database, accept)?;
+        let database = database.as_deref();
         let (saved, server) = misan_import::folders(&sessions(home), database)?;
         // A session refuses that too, but only once all is set up there.
         for project in projects {
@@ -93,7 +113,8 @@ impl Base {
 
     /// Whether the database of this home was set up already, also if it is gone. Makes nothing.
     pub fn is_there(home: &Path, database: Option<&Path>) -> io::Result<bool> {
-        Ok(misan_import::has_data(&misan_import::folders(&sessions(home), database)?.1) || id(home)?.is_some())
+        let database = named(home, database, false)?;
+        Ok(misan_import::has_data(&misan_import::folders(&sessions(home), database.as_deref())?.1) || id(home)?.is_some())
     }
 
     /// Whether an earlier version saved conversations here, whether they were taken over or not.
@@ -159,6 +180,7 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     }
     if accept {
         tell(&match belongs {
+            true if ours.is_none() => format!("This home had no database so far. Now it has the one in {}.", display(server)),
             true => format!("The database in {} is the one of this home already, so nothing changed.", display(server)),
             false => format!(
                 "From now on, {} is the database of this home. No folder is cleared for a service any more. What the assistant learned so \
