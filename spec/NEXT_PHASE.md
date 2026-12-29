@@ -1012,8 +1012,10 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
 - Q22: if the power goes off while `server.json` is written and you then edit it, all that is in it counts as set by you, and `undo` refuses.
 - Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
   that is more than the 5%.
-- Q25: a script that the agent wrote and you let run can still change files, as with everything else you allow. A command that hands the program or the model to a program
-  that the guard does not know is refused too, since it could change them. Of what Strata starts, that holds for the files that its run config names by a whole path.
+- Q25: a script that the agent wrote and you let run can still change files, as with everything else you allow. So can a program that changes files which the command does
+  not name, such as `make` in the folder of the server. In doubt, a command is refused: also one that copies from the program or the model, starts the program, or hands
+  either to a program that the guard does not know. Of what Strata starts, that holds for the files that its run config names by a whole path.
+- Q25: the programs of the harness only know the usual folder, so with `--home` nothing there is held back.
 - Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest
   stays the same. A summary of the conversation starts a new one, too.
 

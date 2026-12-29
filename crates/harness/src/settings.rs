@@ -1,12 +1,12 @@
 //! The user's own rules, and which files need care.
 
-use crate::effects;
+use crate::effects::{self, Changes};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -541,9 +541,6 @@ impl Settings {
     /// agent wrote and the user lets run is not held back.
     pub fn close(&mut self, file: &Path) {
         self.closing.push(file.into());
-        // A command that names too much to look at asks at least.
-        let now = Closed::now(std::slice::from_ref(&file.to_path_buf()));
-        self.guarding.extend(now.paths);
     }
 
     /// The first of these files that is closed, see [`Settings::close`].
@@ -553,8 +550,8 @@ impl Settings {
         }
         let closed = Closed::now(&self.closing);
         match access {
-            Access::Change(paths) => paths.both().find_map(|p| closed.on(p, true)),
-            Access::Shell(command) => self.command_hits(command, &|p, holds| closed.on(p, holds)).0.into_iter().next(),
+            Access::Change(paths) => paths.both().find_map(|p| closed.on(p, &Reach::Holds)),
+            Access::Shell(command) => self.command_hits(command, &|p, reach| closed.on(p, reach)).0.into_iter().next(),
             _ => None,
         }
     }
@@ -577,10 +574,14 @@ impl Settings {
         }
     }
 
-    /// Whether changing this always asks, wherever it is: it holds keys, or says what agents or other programs do, or a rule of the
-    /// user says so. For what works on many files in one call, see [`Access::Within`](crate::tools::Access::Within).
+    /// Whether changing this always asks, wherever it is, or is refused: it holds keys, or says what agents or other programs do, or a rule
+    /// of the user says so, or it is [closed](Settings::close). For what works on many files in one call, see
+    /// [`Access::Within`](crate::tools::Access::Within).
     pub fn stays_as_it_is(&self, path: &Path) -> bool {
-        self.is_protected(path) || self.on_agent(path, false).is_some() || self.is_ruled(path, &["Read", "Edit", "Write"])
+        self.is_protected(path)
+            || self.on_agent(path, false).is_some()
+            || self.is_ruled(path, &["Read", "Edit", "Write"])
+            || (!self.closing.is_empty() && Closed::now(&self.closing).on(path, &Reach::Own).is_some())
     }
 
     /// The same for reading it.
@@ -605,16 +606,15 @@ impl Settings {
     /// The same for a command, by the files that it names, from each folder that it may be in. This runs while others
     /// wait, so like `decide_reading_from` it asks the disk as little as it can, and only so often.
     pub(crate) fn command_changes_agent(&self, command: &str) -> Vec<XEffect> {
-        let (mut found, all) = self.command_hits(command, &|p, holds| self.on_agent(p, holds));
+        let (mut found, all) = self.command_hits(command, &|p, reach| self.on_agent(p, matches!(reach, Reach::Holds | Reach::Gets(_, true))));
         // What is too much to look at counts as a change.
         found.extend((!all).then_some(XEffect::WeakenOwnGuard));
         found
     }
 
-    /// What `on` says about the files that a command may change, and whether all of them were looked at. Its second argument is
-    /// whether a folder also counts for what is in it.
-    fn command_hits<T>(&self, command: &str, on: &dyn Fn(&Path, bool) -> Option<T>) -> (Vec<T>, bool) {
-        let (mut files, mut moved, wild) = effects::changed_files(command);
+    /// What `on` says about the files that a command may change, and whether all of them were looked at.
+    fn command_hits<T>(&self, command: &str, on: &dyn Fn(&Path, &Reach) -> Option<T>) -> (Vec<T>, bool) {
+        let Changes { mut files, mut moved, wild, gets } = effects::changes(command);
         if files.is_empty() {
             return (vec![], true);
         }
@@ -642,10 +642,14 @@ impl Settings {
         let (mut folders, mut left) = (Folders::default(), MOST_LOOKS);
         let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
         // No such file lies above or below a folder that is far from them.
-        let near = |t: &String| on(Path::new(t), true).is_some();
+        let near = |t: &String| on(Path::new(t), &Reach::Holds).is_some();
         let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
         for file in &files {
-            let holds = moved.contains(file);
+            let reach = match gets.get(file) {
+                Some(names) => Reach::Gets(names, moved.contains(file)),
+                None if moved.contains(file) => Reach::Holds,
+                None => Reach::Own,
+            };
             let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
             let below = plain_below(&text);
             for (i, start) in starts.iter().take(if is_whole(&text) { 1 } else { starts.len() }).enumerate() {
@@ -662,7 +666,7 @@ impl Settings {
                     Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
                     None => self.leads(start.folder, &text, &mut folders),
                 };
-                found.extend(texts.iter().filter_map(|t| on(Path::new(t), holds)));
+                found.extend(texts.iter().filter_map(|t| on(Path::new(t), &reach)));
             }
         }
         (found, all_seen)
@@ -1514,6 +1518,16 @@ pub fn is_library(path: &Path) -> bool {
     [".dll", ".so", ".dylib"].iter().any(|end| name.ends_with(end)) || name.contains(".so.")
 }
 
+/// What happens to a file or folder.
+enum Reach<'a> {
+    /// Only itself, so a folder does not count for what is in it.
+    Own,
+    /// All that is in it, too.
+    Holds,
+    /// Things with these names get into it if it is a folder that is there. Otherwise, whether it is replaced as a whole.
+    Gets(&'a HashSet<String>, bool),
+}
+
 /// What [`Settings::close`] closes, as the files say it now.
 struct Closed {
     paths: Vec<PathBuf>,
@@ -1548,12 +1562,26 @@ impl Closed {
         }
     }
 
-    /// With `holds`, a folder also counts for what is in it.
-    fn on(&self, path: &Path, holds: bool) -> Option<PathBuf> {
+    fn on(&self, path: &Path, reach: &Reach) -> Option<PathBuf> {
         let folded = fold(&display(path));
         let own = Path::new(&folded);
-        let hit = self.paths.iter().any(|p| own.starts_with(p) || (holds && p.starts_with(own)))
-            || (is_library(own) && own.parent().is_some_and(|d| self.beside.iter().any(|b| b == d)));
+        let is_beside = |folder: &Path| self.beside.iter().any(|b| b == folder);
+        let is_own = self.paths.iter().any(|p| own.starts_with(p)) || (is_library(own) && own.parent().is_some_and(is_beside));
+        let holds = || self.paths.iter().any(|p| p.starts_with(own));
+        let hit = is_own || match reach {
+            Reach::Own => false,
+            Reach::Holds => holds(),
+            Reach::Gets(names, _) if holds() && path.is_dir() => {
+                let next: Vec<_> = self.paths.iter().filter_map(|p| p.strip_prefix(own).ok()?.iter().next()?.to_str()).collect();
+                names.iter().map(|n| fold(n)).any(|name| {
+                    let fits = cased(&name, false, cfg!(windows)).ok();
+                    // With a wildcard at the end, it can be a library, too.
+                    let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
+                    next.iter().any(|n| *n == name || fits.as_ref().is_some_and(|f| f.is_match(n))) || (is_beside(own) && (any_end || is_library(Path::new(&name))))
+                })
+            }
+            Reach::Gets(_, whole) => *whole && holds(),
+        };
         hit.then(|| path.into())
     }
 }

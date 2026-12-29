@@ -141,6 +141,26 @@ const MOST_PLACES: usize = 16;
 /// The second part holds those that a program moves, deletes or replaces, for which a folder also stands for what is in it.
 /// The third holds those in which some shell or program may take `*`, `?` and `[` for wildcards.
 pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
+    let all = changes(text);
+    (all.files, all.moved, all.wild)
+}
+
+/// What a command may change, see [`changed_files`].
+pub(crate) struct Changes {
+    pub files: Vec<String>,
+    pub moved: HashSet<String>,
+    pub wild: HashSet<String>,
+    /// The names, also with wildcards, that things get in these if they are folders that are there already. What is in such a folder
+    /// under other names stays.
+    pub gets: Names,
+}
+
+type Names = HashMap<String, HashSet<String>>;
+
+/// With more names in one command, it holds a text, and they say little about what gets into a folder.
+const MOST_NAMES: usize = 64;
+
+pub(crate) fn changes(text: &str) -> Changes {
     const READ: &[&str] = &[
         "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
         "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
@@ -157,6 +177,8 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
     // The braces that find and xargs put a name in don't end the command, and could be any name.
     let text = homes(text).replace("{}", "*");
     let (mut found, mut moved, mut wild) = (Vec::new(), HashSet::new(), HashSet::new());
+    // Those that are moved, deleted or replaced as a whole.
+    let (mut gets, mut whole) = (Names::new(), HashSet::new());
     for escape in ['\\', '`'] {
         // Names from code count as wildcards after all if what the code prints may get to a command that changes files.
         let outside = outside(&text, escape).filter(|o| is_clear(o));
@@ -208,17 +230,35 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
                     || (name == "git" && matches!(next, "mv" | "rm"))
                     || (name == "find" && (any(&|w| w == "-delete")
                         || plain.windows(2).any(|w| (w[0].starts_with("-exec") || w[0].starts_with("-ok")) && moves(&w[1]))));
+                let mut into = Names::new();
                 let puts = match name {
-                    "git" if next == "mv" => Some(replaced("mv", &args[(at + 2).min(args.len())..])),
+                    "git" if next == "mv" => Some(replaced("mv", &args[(at + 2).min(args.len())..], &mut into)),
                     "cp" | "mv" | "rsync" | "ln" | "install" | "move" | "move-item" | "mi" | "copy" | "copy-item" | "cpi"
-                    | "xcopy" | "robocopy" => Some(replaced(name, &args[at + 1..])),
+                    | "xcopy" | "robocopy" => Some(replaced(name, &args[at + 1..], &mut into)),
                     _ => None,
                 };
                 replaces |= takes && puts.is_none();
                 for file in puts.into_iter().flatten() {
                     found.push(file.clone());
                     wild.insert(file.clone());
+                    match into.remove(&file) {
+                        Some(names) => gets.entry(file.clone()).or_default().extend(names),
+                        None => _ = whole.insert(file.clone()),
+                    }
                     moved.insert(file);
+                }
+            }
+            // Any other program may put things in a folder that it is told, by the names that it is told. One that unpacks takes any name.
+            if !reads && !replaces && !moves(name) {
+                let unpacks = match name {
+                    "tar" | "bsdtar" => (next.contains('x') && !next.starts_with("--")) || any(&|w| short(w, 'x') || w.starts_with("--ex") || w == "--get"),
+                    "7z" | "7za" | "7zz" | "unrar" => matches!(next, "x" | "e"),
+                    _ => matches!(name, "unzip" | "expand-archive"),
+                };
+                let told: Vec<_> = words.iter().filter(|t| !t.file).flat_map(|t| parts(&t.text)).take(MOST_NAMES + 1).collect();
+                let names = if unpacks { vec!["*"] } else { told.iter().filter_map(|w| last_of(w)).collect() };
+                if told.len() <= MOST_NAMES {
+                    told.iter().for_each(|w| gets.entry(w.clone()).or_default().extend(names.iter().map(|n| n.to_string())));
                 }
             }
             let is = |names: &[&str]| places.iter().any(|at| names.contains(&program(&plain[*at])));
@@ -233,6 +273,7 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
                 let names: Vec<_> = parts(&t.text).chain(inner).collect();
                 if replaces && !t.file {
                     moved.extend(names.iter().cloned());
+                    whole.extend(names.iter().cloned());
                 }
                 if code.contains(&i) {
                     from_code.extend(names.iter().cloned());
@@ -263,7 +304,15 @@ pub fn changed_files(text: &str) -> (Vec<String>, HashSet<String>, HashSet<Strin
             wild.extend(from_code);
         }
     }
-    (unique(found), moved, wild)
+    gets.retain(|file, _| !whole.contains(file));
+    Changes { files: unique(found), moved, wild, gets }
+}
+
+/// The last name of a path, also with wildcards. None if it does not say which name the file has.
+fn last_of(path: &str) -> Option<&str> {
+    let last = path.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next()?;
+    let known = last.contains(|c: char| c.is_alphanumeric() || matches!(c, '*' | '?')) && !last.contains(['$', '%', '`', '(', '{', '}']);
+    known.then_some(last)
 }
 
 /// The words of a command, by number, that are code in which `*`, `?` and `[` stand for no files, as in
@@ -388,8 +437,9 @@ fn sum(text: &str) -> Option<usize> {
     (begins && rest[inner.len()..].starts_with("))")).then_some(inner.len() + 5)
 }
 
-/// What a program that copies or moves may replace or take away, by its arguments: where it puts things, and what it moves.
-fn replaced(name: &str, args: &[&str]) -> Vec<String> {
+/// What a program that copies or moves may replace or take away, by its arguments: where it puts things, and what it moves. `gets` also
+/// tells which names they get there, if that is known.
+fn replaced(name: &str, args: &[&str], gets: &mut Names) -> Vec<String> {
     let moves = matches!(name, "mv" | "move" | "move-item" | "mi");
     let unix = matches!(name, "cp" | "mv" | "ln" | "install");
     // Programs of Windows have options such as `/Y`.
@@ -417,21 +467,28 @@ fn replaced(name: &str, args: &[&str]) -> Vec<String> {
     }
     // With these the content of a folder, or more than the last name of a path, goes there.
     let more = matches!(name, "xcopy" | "robocopy")
-        || args.iter().any(|w| ["--no-t", "--parents", "--relative"].iter().any(|o| w.starts_with(o)))
+        || args.iter().any(|w| ["--no-t", "--parents", "--relative", "--files-from"].iter().any(|o| w.starts_with(o)))
         || args.iter().any(|w| (unix && short(w, 'T')) || (name == "rsync" && short(w, 'R')));
+    // With these, a link to a folder is replaced itself.
+    let links = args.iter().any(|w| matches!(name, "ln" | "mv") && (w.starts_with("--no-d") || short(w, 'h') || (name == "ln" && short(w, 'n'))));
     let targets: HashSet<&str> = to.iter().copied().collect();
     let from: Vec<_> = plain.iter().filter(|w| !targets.contains(*w)).flat_map(|w| parts(w)).collect();
+    // With a slash at the end, rsync and the cp of macOS copy what is in the folder.
+    let content = |w: &str| w.ends_with('/') && (name == "rsync" || (name == "cp" && cfg!(target_os = "macos")));
+    let to_one = !more && to.len() == 1 && !from.is_empty();
+    let into: Option<HashSet<_>> = from.iter().map(|w| last_of(w).filter(|_| !content(w)).map(String::from)).collect();
+    if let Some(into) = into.filter(|_| to_one && !links) {
+        gets.extend(parts(to[0]).map(|w| (w, into.clone())));
+    }
     // The name that each gets there, unless that is not known or it stands for what is in a folder.
     let named = |w: &String| {
-        // With a slash at the end, rsync and the cp of macOS copy what is in the folder.
-        let content = w.ends_with('/') && (name == "rsync" || (name == "cp" && cfg!(target_os = "macos")));
         let last = w.trim_end_matches(['/', '\\']).rsplit(['/', '\\', ':']).next().unwrap_or("");
         let known = last.contains(char::is_alphanumeric) && !last.contains(['*', '?', '[', '$', '%']);
-        (known && !content).then(|| last.to_string())
+        (known && !content(w)).then(|| last.to_string())
     };
     let names: Option<Vec<_>> = from.iter().map(named).collect();
     // More than one place is a mistake, and all names in all places could be very many.
-    let names = names.filter(|n| !more && !n.is_empty() && to.len() == 1);
+    let names = names.filter(|_| to_one);
     let mut found = Vec::new();
     for to in to {
         match &names {

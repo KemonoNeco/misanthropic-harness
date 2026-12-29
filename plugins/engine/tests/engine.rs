@@ -581,7 +581,7 @@ async fn an_agent_can_not_change_settings_evidence_or_the_program() {
     }
     assert!(all(w.dir.path()) == before);
     // Words that only name it, and its own project, are still open to it.
-    for command in ["git commit -m 'Describe misan-engine in the README'", "grep -rn misan-engine .", "echo .misan/engine"] {
+    for command in ["git commit -m 'Describe misan-engine in the README'", "grep -rn misan-engine .", "echo .misan/engine", "ls -l ~/.cargo/bin/misan-engine", "git commit -m 'Fix /opt/misan-engine undo'"] {
         let run = kit.run([calls(&[("Bash", json!({"command": command}))])], [Answer::Yes]).await;
         assert!(!run.results[0].text.contains("refused") && !run.results[0].text.contains("no agent"), "{command}: {:?}", run.results);
     }

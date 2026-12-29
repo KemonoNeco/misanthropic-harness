@@ -109,6 +109,58 @@ async fn no_tool_for_files_opens_what_is_closed() {
     }
 }
 
+/// A folder with something closed in it still gets other files, however a program is told where to put them.
+#[tokio::test]
+async fn a_folder_only_counts_for_what_gets_into_it() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for name in ["m.gguf", "new.gguf", "llama", "libnew.so", "a.txt", "b.txt", "new.tgz", "engine/server.json"] {
+        w.rig.put(name, "x");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.top.join("models"), w.top.join("link")).unwrap();
+    let refused = [
+        "mv m.gguf TOP/models/", "mv m.gguf TOP/models", "cp new.gguf m.gguf TOP/models", "cp -t TOP/models m.gguf", "sudo cp ./m.gguf TOP/models/", "cp *.gguf TOP/models",
+        "cp m.* TOP/models", "cp m.ggu? TOP/models", "cp * ..", "cp -r engine ..", "mv engine TOP", "cp -r engine TOP/", "cp llama TOP/server", "install -m755 llama TOP/server/",
+        "cp libnew.so TOP/server", "cp *.so TOP/server/", "cp lib* TOP/server/", "ln -sf new.gguf TOP/models/m.gguf", "ln -sfn new.gguf TOP/models", "cp -T new.gguf TOP/models",
+        "rsync -a ./ TOP/models/", "rsync --files-from=a.txt . TOP/models", "cp $X TOP/models", "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf",
+        "mv engine/server.json TOP/not-there/ && mv engine TOP", "scp host:m.gguf TOP/models/", "wget -P TOP/models https://example.com/a/m.gguf", "tar -xzf new.tgz -C TOP/models",
+        "tar xf new.tgz -C TOP", "unzip new.zip -d TOP/server", "7z x new.7z -oTOP/server TOP/server", "fetch --to TOP/models m.gguf", "cd TOP && cp project/m.gguf models",
+        "cp m.gguf TOP/link/", "cp m.gguf TOP/project/../models/",
+    ];
+    for command in refused {
+        let command = command.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+    // These run, so they only touch the folders of this test, and the ones for the network end at an option.
+    let open = [
+        "mv new.gguf TOP/models/", "cp new.gguf TOP/models", "cp -t TOP/models new.gguf", "env cp new.gguf TOP/models/", "install -m755 a.txt TOP/server/", "cp *.txt TOP/server/", "cp *.txt ..",
+        "cp -r engine TOP/models", "cp a.txt b.txt TOP", "mv a.txt ..", "rsync -a new.gguf TOP/models/", "scp -Z host:new.gguf TOP/models/", "wget --version -P TOP/models https://example.com/a/new.gguf",
+        "tar -czf new.tgz -C TOP models/new.gguf", "tar -xzf new.tgz", "tar -xzf new.tgz -C .", "ln -s TOP/models/other.gguf .", "fetch --to TOP/models new.gguf", "make -C TOP/server install",
+        "cp m.gguf TOP/server/", "mv TOP/models/other.gguf .",
+    ];
+    for command in open {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// What works on many files in one call, such as a script in a fence, asks this about each. It does not run without that.
+#[test]
+fn what_is_closed_stays_as_it_is_in_a_fence_too() {
+    let w = world();
+    let mut s = misan_harness::settings::Settings::new(&w.top).unwrap();
+    s.close(&w.top.join("engine/server.json"));
+    let stays = |name: &str| s.stays_as_it_is(&w.top.join(name));
+    for name in ["engine", "engine/server.json", "engine/results/tune-1.json", "server/llama", "server/libggml.so", "server/libnew.so", "models/m.gguf"] {
+        assert!(stays(name), "{name}");
+    }
+    assert!(!stays("models/other.gguf") && !stays("server/readme.txt") && !stays("models") && !stays("project/libmine.so"));
+    // Also what the settings name from now on.
+    put(&w.top.join("engine/server.json"), &json!({"model": w.top.join("models/other.gguf")}).to_string());
+    assert!(stays("models/other.gguf") && !stays("models/m.gguf"));
+}
+
 /// Everything that only reads or is about something else goes on as before.
 #[tokio::test]
 async fn all_else_stays_open() {

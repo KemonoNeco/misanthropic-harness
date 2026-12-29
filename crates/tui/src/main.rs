@@ -190,8 +190,8 @@ impl Args {
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
     settings.close(&folder.join("server.json"));
-    // Also with the folder where it lies. By itself it only shows its help.
-    for command in ["misan-engine *", "misan-engine.exe *", "*/misan-engine *", "*/misan-engine.exe *"] {
+    // This also holds with the folder where it lies. By itself it only shows its help.
+    for command in ["misan-engine *", "misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
             settings = settings.deny(&format!("{tool}({command})"))?;
         }
@@ -380,18 +380,36 @@ mod tests {
         let path = |p: PathBuf| p.to_str().unwrap().replace('\\', "/");
         let (json, server) = (path(home.join("server.json")), path(dir.path().join("server")));
         let mut calls = vec![];
-        for command in [format!("echo x > {json}"), format!("cp /etc/hostname {server}"), "misan-engine undo".into(), "/opt/misan-engine apply plan".into(), "cd x && misan-engine.exe undo".into()] {
+        for command in [format!("echo x > {json}"), format!("cp /etc/hostname {server}"), "misan-engine undo".into(), "/opt/misan-engine apply plan".into(), "~/bin/misan-engine.exe undo".into(), "cd x && misan-engine.exe undo".into()] {
             calls.push(("Bash", serde_json::json!({"command": command}), true));
         }
         for (file, refused) in [(json, true), (server, true), (path(home.join("results/tune-1.json")), true), (path(project.join("other")), false)] {
             calls.push(("Write", serde_json::json!({"file_path": file, "content": "y"}), refused));
         }
-        calls.push(("Bash", serde_json::json!({"command": "echo misan-engine"}), false));
+        for command in ["echo misan-engine", "ls -l ~/.cargo/bin/misan-engine", "echo 'Fix /opt/misan-engine undo'"] {
+            calls.push(("Bash", serde_json::json!({"command": command}), false));
+        }
         for (i, (name, input, refused)) in calls.into_iter().enumerate() {
             let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
             let call = ToolCall { id: format!("c{i}"), name: name.into(), input };
             let got = guard.clear(tool, &call, i as u64 + 1).await;
             assert_eq!(got.is_err(), refused, "{:?}: {:?}", call.input, got.err().map(|e| e.message));
+        }
+    }
+
+    /// Every session that the options give has that.
+    #[tokio::test]
+    async fn every_session_is_closed_to_the_model_server_of_the_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = read(&["--model", "m", "--project", dir.path().to_str().unwrap(), "--allow", "Bash", "--allow", "Write"]).unwrap();
+        let mut guard = misan_harness::guard::Guard::new(Program::config(&args, None).unwrap().settings, Arc::new(Agrees));
+        guard.new_turn("do the work");
+        let file = std::env::home_dir().unwrap().join(".misan").join("engine").join("server.json");
+        // These are only judged, and never run.
+        for (i, (name, input)) in [("Write", serde_json::json!({"file_path": file, "content": "{}"})), ("Bash", serde_json::json!({"command": "misan-engine undo"}))].into_iter().enumerate() {
+            let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
+            let call = ToolCall { id: format!("c{i}"), name: name.into(), input };
+            assert!(guard.clear(tool, &call, i as u64 + 1).await.is_err(), "{:?}", call.input);
         }
     }
 

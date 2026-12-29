@@ -617,6 +617,10 @@ impl Parts {
         let mut settings = settings.refuse_keys(&self.choices.key_files);
         // It says what may be spent.
         settings.guard(&self.home.join(cloud::FILE));
+        // Whatever can be switched off, no agent of any kind sets up the model server, also none that works in the background.
+        if let Some(folder) = misan_plugin_engine::home::usual() {
+            settings = misan_plugin_engine::Engine::new(folder).keeps_from(settings)?;
+        }
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         cloud::agent(&self.home, self.cloud.get())?;
         (c.agents, c.agent) = (Some(self.home.join("agents")), Some(AGENT.into()));
@@ -624,8 +628,6 @@ impl Parts {
         c.shapes_self = true;
         c.utc_offset = Some(now().utc_offset);
         c.record = Recorder::to(&self.home.join("record")).map_err(|e| e.to_string())?;
-        // Whatever can be switched off, no agent of any kind sets up the model server.
-        c.plugins.extend(misan_plugin_engine::home::usual().map(|folder| Arc::new(misan_plugin_engine::Engine::new(folder)) as _));
         Ok(c)
     }
 

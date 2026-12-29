@@ -188,7 +188,7 @@ back to the byte. End your server before you measure, since both would need the 
 - `bench` measures once and names everything that the result depends on. `compare` refuses results from different set-ups.
 - After an update of the server, the model or the driver, `recheck` measures whether your settings are still as good.
 - No agent of `misan`, the assistant or the Discord bot can change these settings, the results, or the program that is started, also not with your yes. A
-  script that an agent wrote and you let run is not held back.
+  script that an agent wrote and you let run is not held back, and nothing is if you keep all this in another folder with `--home`.
 
 It was tried with a build of llama.cpp for the processor. On a graphics card, and with Strata, it was not run yet.
 
