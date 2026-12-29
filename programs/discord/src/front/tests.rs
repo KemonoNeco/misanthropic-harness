@@ -1061,3 +1061,36 @@ async fn the_end_of_the_work_loses_nothing_that_is_on_its_way() {
     let drafts = lock(&fake.0.drafts).clone();
     assert!(drafts.len() == 2 && drafts[1] == "deleted 99", "{drafts:?}");
 }
+
+/// Issue 159: the terminal showed these, and Discord did not.
+#[test]
+fn a_question_shows_where_a_call_leads_and_why_it_is_asked() {
+    use misan_harness::guard::Why;
+    use misan_harness::plugin::XEffect;
+    let input = json!({"file_path": "docs/a.md", "content": "x"});
+    let q = Question { paths: vec!["/elsewhere/a`b.md".into()], effects: vec![XEffect::PermanentDelete], ..Question::new("Write", input, Why::DeclinedBefore) };
+    for text in [crate::ask::plain(&q).unwrap(), crate::ask::shown(&q).unwrap()] {
+        assert!(text.contains("It really leads to: `/elsewhere/a\\u0060b.md`") && text.contains("PermanentDelete") && text.contains("declined this same call before"), "{text}");
+    }
+    // Nothing is said twice.
+    let same = Question { paths: vec!["/w/a.md".into()], ..Question::new("Read", json!({"file_path": "/w/a.md"}), Why::NoReviewer) };
+    assert_eq!(crate::ask::plain(&same).unwrap(), "May I run **Read**?\nfile_path:\n```\n/w/a.md\n```");
+}
+
+/// The same for one that is too long for a message.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_long_call_through_a_link_shows_where_it_leads() {
+    let t = at_work();
+    std::fs::create_dir(t.dir.path().join("real")).unwrap();
+    std::os::unix::fs::symlink(t.dir.path().join("real"), t.dir.path().join("work/link")).unwrap();
+    let long = "line\n".repeat(1_000);
+    t.replies([call("Write", json!({"file_path": t.dir.path().join("work/link/a.txt"), "content": long}))]);
+    let answer = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("call.txt") && text.contains("It really leads to:") && text.contains("/real/a.txt"), "{text}");
+        assert!(lock(&t.channel.sent)[0].contains("where it really leads"));
+        t.desk.click(OWNER, &id, false);
+    };
+    tokio::join!(t.hear(OWNER, "Write it"), answer);
+}

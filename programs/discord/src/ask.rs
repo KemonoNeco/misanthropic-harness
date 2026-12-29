@@ -4,7 +4,8 @@ use crate::media::Emoji;
 use crate::poll::Poll;
 use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Why};
+use misan_harness::settings::display;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -173,6 +174,10 @@ impl Desk {
         if let Some(says) = &q.says {
             all += &format!("\n===== what it does =====\n{}\n", visible(says));
         }
+        let leads = leads(q);
+        if !leads.is_empty() {
+            all += &format!("\n===== where it really leads =====\n{}\n", visible(&leads.join("\n")));
+        }
         self.channel.file(thread, "call.txt", all.into_bytes()).await.map_err(|e| eprintln!("A call could not be posted: {e}")).ok()?;
         let mut text = format!("May I run **{}**? It is too long to show here: **call.txt** above has all of it.", q.tool);
         for name in ["file_path", "description"] {
@@ -180,7 +185,13 @@ impl Desk {
                 text += &format!("\n{name}: `{}`", exact(&line(v, 300)));
             }
         }
-        Some(text + others(q))
+        // Many or long paths don't fit into the message, but they are in the file.
+        let short = |p: &String| format!("\nIt really leads to: `{}`", exact(&line(p, 200)));
+        text.extend(leads.iter().take(3).map(short));
+        if leads.len() > 3 {
+            text += &format!("\nIt leads to {} more places, which are in the file.", leads.len() - 3);
+        }
+        Some(text + &about(q))
     }
 
     /// Has the owner choose. Gives the labels that they picked.
@@ -234,21 +245,46 @@ pub(crate) fn plain(q: &Question) -> Option<String> {
     if let Some(says) = &q.says {
         text += &format!("\n```\n{}\n```", exact(says));
     }
-    text += others(q);
+    text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)
 }
 
-fn others(q: &Question) -> &'static str {
-    if q.heard_others { "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted." } else { "" }
+/// Where the call leads, unless it says so itself: the real files behind links and short names.
+fn leads(q: &Question) -> Vec<String> {
+    let said: Vec<&str> = q.input.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).collect();
+    q.paths.iter().map(|p| display(p)).filter(|p| !said.contains(&p.as_str())).collect()
+}
+
+fn shown_leads(q: &Question) -> String {
+    leads(q).iter().map(|p| format!("\nIt really leads to: `{}`", exact(p))).collect()
+}
+
+/// What else the owner has to know: what is known of its effects, why they are asked, and who else had a say.
+fn about(q: &Question) -> String {
+    let mut text = String::new();
+    if !q.effects.is_empty() {
+        text += &format!("\nKnown effects: **{:?}**", q.effects);
+    }
+    text += match q.why {
+        Why::DeclinedBefore => "\n**You declined this same call before.**",
+        Why::AskRule => "\nOne of your rules says to ask.",
+        Why::ReviewerStuck => "\nThe reviewer blocked too much, so you decide.",
+        Why::NoVerdict => "\nThe reviewer gave no clear answer.",
+        _ => "",
+    };
+    if q.heard_others {
+        text += "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted.";
+    }
+    text
 }
 
 /// The whole call, or nothing if it does not fit: nobody should agree to what they can't see.
-fn shown(q: &Question) -> Option<String> {
+pub(crate) fn shown(q: &Question) -> Option<String> {
     let mut text = format!("May I run **{}** with exactly this?\n```json\n{}\n```", q.tool, exact(&q.input.to_string()));
     if let Some(says) = &q.says {
         text += &format!("\n```\n{}\n```", exact(says));
     }
-    text += others(q);
+    text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)
 }
 
