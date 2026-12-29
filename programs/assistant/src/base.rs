@@ -153,6 +153,10 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
         // First, since this has to be done again if it breaks off before the ids are the same.
         Choices::lists_in(home, db)?.start_over(home)?;
     }
+    // An earlier version kept no list of what it read, or it is gone. If it comes back, all in it counts too.
+    if ours.is_none() && knows(home)? && !home.join("clearance/book.json").exists() {
+        Choices::lists_in(home, db)?.distrust(home)?;
+    }
     if accept {
         tell(&match belongs {
             true => format!("The database in {} is the one of this home already, so nothing changed.", display(server)),
@@ -180,6 +184,27 @@ fn meet(home: &Path, db: &Database, server: &Path, accept: bool, tell: &dyn Fn(&
     // Nobody took it meanwhile, since they come one by one.
     used.lock_shared()?;
     Ok(used)
+}
+
+/// Whether anything was learned here, which is a text in one of these folders.
+fn knows(home: &Path) -> io::Result<bool> {
+    let mut folders = vec![home.join("memory"), home.join("agents")];
+    while let Some(folder) = folders.pop() {
+        let all = match std::fs::read_dir(&folder) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            all => all?,
+        };
+        for e in all {
+            let e = e?;
+            if e.path().extension().is_some_and(|e| e == "md") {
+                return Ok(true);
+            }
+            if e.file_type()?.is_dir() {
+                folders.push(e.path());
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn json(id: &Id) -> Result<String, Error> {

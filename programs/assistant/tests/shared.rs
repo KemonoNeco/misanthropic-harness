@@ -286,6 +286,23 @@ fn with_another_database_nothing_starts_until_the_user_said_what_holds() {
     assert!(fails(third.path(), &["clear", "far.example", name, "--database", other_name]).contains("--accept-database"));
 }
 
+/// An earlier version learned something, and the list of what it read was damaged and moved away before this one came.
+#[test]
+fn a_home_that_knows_something_without_a_list_of_where_from_gives_it_to_no_service_unasked() {
+    for (file, is_known) in [("memory/plan.md", true), ("agents/assistant/SELF.md", true), ("choices.json", false)] {
+        let home = misan_testkit::home();
+        let home = home.path();
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), "{}").unwrap();
+        // The second start knows it from the database.
+        for _ in 0..2 {
+            let base = Base::start(home, None, &[], &|_| ()).unwrap();
+            let read = Choices::lists(&base).unwrap().withheld("far.example").unwrap();
+            assert_eq!(read, if is_known { vec![home.canonicalize().unwrap()] } else { vec![] }, "{file}");
+        }
+    }
+}
+
 /// It has the right name, but what was read, taken back and spent since is missing in it.
 #[cfg(unix)]
 #[test]
