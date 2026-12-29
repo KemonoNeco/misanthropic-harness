@@ -788,6 +788,11 @@ async fn work_that_a_game_cut_off_goes_on_after_it() {
         let t = open_with(tempfile::tempdir().unwrap(), OWNER, |s, _| (s.model, s.pause) = (model.clone(), pause.clone()));
         let said = Said { show: Show::Steps, ..said(OWNER, "what is it") };
         let hours = async {
+            // The clock doesn't wait for the start of the session, which has a thread of its own.
+            while !pause.is_on() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::thread::yield_now();
+            }
             tokio::time::sleep(Duration::from_secs(3 * 60 * 60)).await;
             assert_eq!(*lock(&model.0), 1);
             assert!(lock(&t.channel.drafts).last().unwrap().contains("graphics card is busy"), "{:?}", lock(&t.channel.drafts));

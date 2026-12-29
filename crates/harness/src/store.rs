@@ -466,7 +466,7 @@ impl Store {
         let _ = private_file(&path);
         let file = OpenOptions::new().write(true).open(path)?;
         match file.try_lock() {
-            Ok(()) => Ok(Lock::File { _file: file }),
+            Ok(()) => Ok(Lock::File(file)),
             Err(TryLockError::Error(e)) => Err(e),
             Err(TryLockError::WouldBlock) => Err(taken()),
         }
@@ -961,7 +961,7 @@ impl Drop for Ends {
 }
 
 enum Lock {
-    File { _file: File },
+    File(File),
     Held(Held),
 }
 
@@ -982,6 +982,10 @@ struct New {
 
 impl Drop for Open {
     fn drop(&mut self) {
+        // Only closing it is not enough: a program that another thread starts just now has the file too, for a moment.
+        if let Lock::File(file) = &self.lock {
+            let _ = file.unlock();
+        }
         if let Some(n) = self.new.get_mut().unwrap_or_else(PoisonError::into_inner) {
             let _ = std::fs::remove_file(&n.path);
         }
@@ -1950,6 +1954,23 @@ mod tests {
             store.talk(two.session()).unwrap();
             assert!(one.could_save().is_err_and(|e| e.trouble == Trouble::Busy), "the part of the first was free");
         });
+    }
+
+    /// Whoever starts a program on another thread shares all open files with it for a moment, also the one with the lock.
+    #[test]
+    fn a_session_is_free_again_though_a_new_program_still_has_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
+        let id = saver.session().to_string();
+        let open = saver.open.upgrade().unwrap();
+        // As if it had a message, since the file of an empty session goes with it.
+        *open.new.lock().unwrap() = None;
+        let Lock::File(file) = &open.lock else { unreachable!() };
+        let shared = file.try_clone().unwrap();
+        drop((open, saver));
+        store.lock(&id).unwrap();
+        drop(shared);
     }
 
     /// With a server that writes through to the disk, as that of a user does.
