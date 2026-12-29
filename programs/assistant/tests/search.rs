@@ -80,7 +80,8 @@ impl Approver for Yes {
 async fn say(home: &Path, key: Option<&str>, replies: Vec<Reply>) -> (Vec<String>, String, Vec<String>) {
     let (model, user) = (Script::new(replies), Arc::new(Yes::default()));
     let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
-    let mut a = Assistant::open(home, c, None, model.clone(), None, Reviews::default()).unwrap();
+    let base = misan_assistant::Base::at(home, misan_database::testing::place(&home.join("sessions"))).unwrap();
+    let mut a = Assistant::open(&base, c, None, model.clone(), None, Reviews::default()).unwrap();
     if let Some((service, name)) = search::read(home, |_| key.map(String::from)).unwrap() {
         assert_eq!(name.as_deref(), Some("BRAVE"));
         a = a.with_search(service);

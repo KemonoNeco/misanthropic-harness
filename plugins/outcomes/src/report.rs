@@ -4,7 +4,7 @@
 use crate::log::{By, Line, Log, Session, Signal, Task, Turned};
 use crate::queue::{About, Queue};
 use crate::words::{Kind, Said};
-use misan_harness::record::{By as Who, Decided, Entry};
+use misan_harness::record::{By as Who, Decided, Entry, Summary};
 use misan_harness::store::Store;
 use misan_harness::talk::What;
 use std::collections::{BTreeMap, HashSet};
@@ -95,6 +95,8 @@ pub struct Report {
     /// How often each model's answer was the better one, of the comparisons that were decided.
     pub better: BTreeMap<String, Rate>,
     pub unclear: usize,
+    /// The tokens of each role, and how often each tool ran and failed, as the record says.
+    pub used: Summary,
     pub unreadable: usize,
 }
 
@@ -134,6 +136,10 @@ impl Report {
         r.grades(&Queue::of(log), &sessions)?;
         if let Some(folder) = record {
             r.blocks = blocks(folder)?;
+            if folder.is_dir() {
+                r.used = Summary::read(folder)?;
+                r.unreadable += r.used.unreadable;
+            }
         }
         Ok(r)
     }
@@ -322,6 +328,10 @@ impl fmt::Display for Report {
         }
         if self.unclear > 0 {
             writeln!(f, "Cases that the evaluator could not tell: {}", self.unclear)?;
+        }
+        let used = self.used.used().to_string();
+        if !used.is_empty() {
+            writeln!(f, "{}", used.trim_start())?;
         }
         if self.unreadable > 0 {
             writeln!(f, "Lines that could not be read: {}", self.unreadable)?;

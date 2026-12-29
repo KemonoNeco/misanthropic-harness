@@ -5,6 +5,8 @@ pub mod claude;
 pub mod http;
 pub mod ollama;
 
+use crate::record::Counts;
+use crate::requests::Requests;
 use crate::tools::{Image, Spec};
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -231,14 +233,29 @@ pub struct Asker {
     pub session: Option<Arc<str>>,
     /// Someone waits for the reply, so it goes before work that can wait.
     pub urgent: bool,
+    /// Where the request is kept as it goes out, if the user wants that.
+    pub requests: Option<Requests>,
+    /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
+    pub counts: Option<Counts>,
 }
 
 impl Asker {
-    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent. What it starts as
-    /// tasks of their own does not count.
+    /// Does this work as this one. Within work that someone waits for, it is urgent too, as with a sub-agent, and its
+    /// requests are kept where those of that work are. What it starts as tasks of their own does not count.
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
-        self.urgent |= Asker::now().is_some_and(|a| a.urgent);
+        if let Some(outer) = Asker::now() {
+            self.urgent |= outer.urgent;
+            self.requests = self.requests.or(outer.requests);
+            self.counts = self.counts.or(outer.counts);
+        }
         ASKER.scope(self, work).await
+    }
+
+    /// For work that starts beside this and may go on after it, and that nobody waits for, such as a second reviewer. Its requests
+    /// are kept where those of this work are, and count under this name.
+    pub fn beside(role: &str) -> Asker {
+        let now = Asker::now().unwrap_or_default();
+        Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), ..Asker::default() }
     }
 
     pub fn now() -> Option<Asker> {

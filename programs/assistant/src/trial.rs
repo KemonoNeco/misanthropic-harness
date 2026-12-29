@@ -4,7 +4,7 @@
 
 use misan_database::{random, Database, Held};
 use misan_harness::agent::Ended;
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Settings};
 use misan_plugin_clearance::Clearance;
@@ -65,6 +65,8 @@ pub async fn next(
     }
     let mut c = Config::new(model, settings, Arc::new(Commands(commands)));
     c.skills.clear();
+    // Whoever starts this says whether they are kept.
+    c.requests = Asker::now().and_then(|a| a.requests);
     let mut texts = String::new();
     for file in run.text.iter().flatten() {
         let text = std::fs::read_to_string(file).map_err(said)?;

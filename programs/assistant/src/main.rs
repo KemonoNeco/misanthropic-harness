@@ -3,10 +3,11 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
-use misan_assistant::{search, Assistant, Base, Choices, Part};
+use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
 use misan_harness::model::http::{Api, Http};
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::record::Summary;
+use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
 use misan_plugin_growth::Reviews;
@@ -29,7 +30,11 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
-misan-assistant stats              how fast the models were, and how much came from their cache
+misan-assistant stats              how fast the models were, how much came from their cache, the tokens of each role, and how often
+                                   each tool ran and failed
+misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
+                                   turns that on for so many days (default: 7), and off turns it off, both from the next
+                                   start. Keys are left out, but all else is in there. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
                                    service to search the web with: see programs/assistant/src/search.rs
@@ -91,6 +96,8 @@ enum What {
     Report,
     Stats,
     Costs,
+    /// To turn it on for so many days, or off. Nothing only shows it.
+    Requests(Option<Option<u16>>),
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     /// The one to forget, or nothing to see them all.
@@ -160,6 +167,18 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             args.what = What::Rules(match from.next_if(|w| w == "forget") {
                 Some(_) => Some(from.next_if(|r| !r.starts_with('-')).ok_or("After rules forget comes the rule, in quotes.")?),
                 None => None,
+            });
+        }
+        Some("requests") => {
+            from.next();
+            args.what = What::Requests(match from.next_if(|w| !w.starts_with('-')).as_deref() {
+                None => None,
+                Some("off") => Some(None),
+                Some("on") => Some(Some(match from.next_if(|w| !w.starts_with('-')) {
+                    Some(days) => misan_tui::requests::days(&days)?,
+                    None => requests::DAYS,
+                })),
+                Some(_) => return Err("After requests comes on, with a number of days, or off.".into()),
             });
         }
         Some("costs") => {
@@ -248,7 +267,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
             _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
@@ -468,7 +487,7 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
         What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
         What::Costs => cloud::has_old_count(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
         What::Clear(None) => has_lists(home, args)? || lists()?,
-        What::Hourly(_) | What::Stats | What::Rules(_) | What::Finish(_) => lists()?,
+        What::Hourly(_) | What::Stats | What::Rules(_) | What::Requests(_) | What::Finish(_) => lists()?,
     })
 }
 
@@ -582,6 +601,12 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
         What::Costs => println!("{}", misan_tui::clean(&cloud::costs(home, None, offset())?)),
         What::Clear(_) => show_cleared(choices.service().map(|s| (s, choices.cleared.iter().cloned().collect())).into_iter().collect()),
         What::Stats => println!("{}", misan_tui::clean(&stats(home)?)),
+        What::Requests(to) => {
+            if let Some(days) = to {
+                requests::set(home, *days)?;
+            }
+            println!("{}", misan_tui::clean(&requests::status(home)?));
+        }
         What::Finish(proof) => println!("{}", misan_tui::clean(&misan_assistant::trial::finish(home, proof)?)),
         What::Rules(forget) => {
             let habits = Habits::open(&home.join("habits"))?;
@@ -593,7 +618,7 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
             let all = habits.rules()?;
             println!("{}", if all.is_empty() { "You agreed to no rules.".into() } else { misan_tui::clean(&all.iter().map(|r| r.to_string()).collect::<Vec<_>>().join("\n")) });
         }
-        What::Try(proof) => try_proof(proof, args.commands.clone(), choices, Keys::take(home, choices)?, None)?,
+        What::Try(proof) => try_proof(proof, args.commands.clone(), choices, Keys::take(home, choices)?, home, None)?,
         What::Talk | What::Due | What::Retry => return Err("This needs the database.".into()),
     }
     Ok(())
@@ -639,7 +664,7 @@ struct Keys {
     model: Arc<dyn Model>,
     cloud: Option<Cloud>,
     reviewers: Option<Reviewers>,
-    search: Option<search::Service>,
+    search: Option<misan_plugin_search::Service>,
 }
 
 impl Keys {
@@ -673,7 +698,7 @@ fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread().enable_all().build()
 }
 
-fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys, base: Option<&Base>) -> Result<(), Failure> {
+fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys, home: &Path, base: Option<&Base>) -> Result<(), Failure> {
     let runtime = runtime()?;
     runtime.block_on(choices.find_size(keys.key.as_deref()));
     let key = choices.key_env.as_deref().zip(keys.key.as_deref());
@@ -683,7 +708,11 @@ fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys,
     let clearance = base.map(|b| choices.clearance(b).map(|c| c.map(|c| (b, c)))).transpose()?.flatten();
     let service = choices.service();
     let cleared = clearance.as_ref().zip(service.as_deref()).map(|((b, c), s)| (b.shared(), c, s));
-    match runtime.block_on(misan_assistant::trial::next(proof, keys.model, key, commands, cleared))? {
+    let kept = requests::open(home)?;
+    let next = Asker { requests: kept.clone(), ..Asker::default() }.asks(misan_assistant::trial::next(proof, keys.model, key, commands, cleared));
+    let next = runtime.block_on(next);
+    tell(kept);
+    match next? {
         None => println!("All runs are done."),
         Some(t) => {
             let rules = t.rules.map_or("none".into(), |r| r.display().to_string());
@@ -695,7 +724,7 @@ fn try_proof(proof: &Path, commands: Vec<String>, choices: &Choices, keys: Keys,
 
 fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: bool) -> Result<(), Failure> {
     if let What::Try(proof) = &args.what {
-        return try_proof(proof, args.commands.clone(), &choices, keys, Some(base));
+        return try_proof(proof, args.commands.clone(), &choices, keys, base.home(), Some(base));
     }
     let Keys { key, model, cloud, reviewers, search } = keys;
     if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
@@ -726,6 +755,7 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
             return Ok(());
         }
     }
+    let kept = assistant.requests().cloned();
     let done = runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
@@ -745,7 +775,15 @@ fn with_model(args: Args, base: &Base, choices: Choices, keys: Keys, is_new: boo
     });
     // What still waits for a database that doesn't answer is not waited for much longer than for the last step of a conversation.
     runtime.shutdown_timeout(ENDS);
+    tell(kept);
     done
+}
+
+/// Says what went wrong with keeping requests to models, once all is written.
+fn tell(kept: Option<Requests>) {
+    if let Some(what) = kept.and_then(|k| k.trouble()) {
+        eprintln!("{}", misan_tui::clean(&what));
+    }
 }
 
 /// Minutes east of UTC.

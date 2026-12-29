@@ -6,9 +6,10 @@ use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http, Sizes};
 use misan_harness::model::ollama::Ollama;
-use misan_harness::model::Model;
+use misan_harness::model::{Asker, Model};
 use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
+use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_import::Opened;
@@ -42,7 +43,11 @@ misan --model NAME [options]
   --resume ID       go on with this session
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
                     fast the model was. Known keys are left out
-  --stats DIR       show how fast the models in such a record were and how much came from their cache, and end
+  --stats DIR       show how fast the models in such a record were, how much came from their cache, the tokens of each role
+                    and how often each tool ran and failed, and end
+  --requests DAYS   keep each request to a model as it goes out, with the reply, for so many days (1 to 365), in
+                    .misan/requests in your own folder. Keys are left out, but all else is in there. Off without this. Each
+                    start deletes what is too old
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text";
@@ -66,6 +71,8 @@ struct Args {
     database: Option<PathBuf>,
     record: Option<PathBuf>,
     stats: Option<PathBuf>,
+    /// For how many days requests are kept.
+    requests: Option<u16>,
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
@@ -74,6 +81,8 @@ struct Args {
     sizes: Sizes,
     /// The sessions, once for the whole program: its server ends with it.
     opened: OnceLock<Opened>,
+    /// Where requests are kept, or were before.
+    kept: Option<Requests>,
 }
 
 impl Args {
@@ -96,6 +105,7 @@ impl Args {
                 "--database" => a.database = Some(value()?.into()),
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
+                "--requests" => a.requests = Some(misan_tui::requests::days(&value()?)?),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "-p" | "--print" => a.print = Some(value()?),
@@ -238,11 +248,15 @@ impl Args {
         if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
             settings = closed(settings, &home.join(".misan").join("engine"))?;
         }
+        if let Some(folder) = kept_in() {
+            settings = misan_tui::requests::keeps_from(settings, &folder)?;
+        }
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let model = self.model(name, self.effort.as_deref())?;
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
+        config.requests = self.kept.clone();
         if let Some(folder) = &self.sessions {
             let store = self.store(folder, config.settings.project())?;
             config.resume = resume.map(String::from);
@@ -255,6 +269,11 @@ impl Args {
         }
         Ok(config)
     }
+}
+
+/// Where requests to models are kept, if the user wants that.
+fn kept_in() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("requests"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
@@ -346,7 +365,23 @@ fn shown(text: String, on: impl IsTerminal) -> String {
     if on.is_terminal() { misan_tui::clean(&text) } else { text }
 }
 
-async fn run(args: Args) -> Result<ExitCode, Failed> {
+/// Deletes the kept requests whose time is over, and keeps new ones if the user wants that. Afterwards it says what went wrong.
+async fn run(mut args: Args) -> Result<ExitCode, Failed> {
+    match kept_in() {
+        Some(folder) => args.kept = misan_tui::requests::open(&folder, args.requests)?,
+        None if args.requests.is_some() => return Err("Requests can't be kept, since your own folder is not known.".into()),
+        None => {}
+    }
+    let kept = args.kept.clone();
+    // Also what no session asks, such as --check.
+    let done = Asker { requests: kept.clone(), ..Asker::default() }.asks(work(args)).await;
+    if let Some(what) = kept.and_then(|k| k.trouble()) {
+        eprintln!("{}", shown(what, std::io::stderr()));
+    }
+    done
+}
+
+async fn work(args: Args) -> Result<ExitCode, Failed> {
     if args.check {
         let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
         let found = args.ollama(name, args.effort.as_deref()).check().await?;
@@ -428,6 +463,23 @@ mod tests {
         a.take_key().unwrap();
         assert_eq!(a.key.as_deref(), Some("some words"));
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
+    }
+
+    #[test]
+    fn requests_are_kept_for_as_many_days_as_the_user_says_and_not_without() {
+        assert!(read(&["--model", "m"]).unwrap().requests.is_none());
+        assert_eq!(read(&["--requests", "7"]).unwrap().requests, Some(7));
+        for wrong in ["0", "366", "-1", "a week", "99999999999", ""] {
+            assert!(read(&["--requests", wrong]).err().unwrap().contains("1 to 365"), "{wrong}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("requests");
+        assert!(misan_tui::requests::open(&folder, None).unwrap().is_none() && !folder.exists());
+        assert!(misan_tui::requests::open(&folder, Some(1)).unwrap().unwrap().is_on() && folder.is_dir());
+        // Without the switch, it only deletes.
+        std::fs::write(folder.join("until-1000-1-1-1.jsonl"), "old").unwrap();
+        assert!(!misan_tui::requests::open(&folder, None).unwrap().unwrap().is_on());
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     }
 
     #[test]

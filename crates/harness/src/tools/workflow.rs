@@ -132,13 +132,14 @@ impl Drop for Stop {
     }
 }
 
-/// Runs a script to its end, with the agents it asks for. Returns what the notice says after the workflow's name.
-async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
+/// Runs a script to its end, with the agents it asks for. Returns what the notice says after the workflow's name, and whether
+/// it failed.
+async fn lead(crew: Crew, script: String, args: Option<String>) -> (String, bool) {
     let (to, mut events) = tokio::sync::mpsc::unbounded_channel();
     let (answer, answers) = std::sync::mpsc::channel();
     let stop = Stop(Arc::default());
     if let Err(e) = script::start(script, args, to, answers, stop.0.clone()) {
-        return format!("did not finish: its thread did not start: {e}.");
+        return (format!("did not finish: its thread did not start: {e}."), true);
     }
     let keeper = crew.keeper.clone();
     let mut at_work = FuturesUnordered::new();
@@ -166,6 +167,7 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
             _ = sleep_until(heard + PATIENCE), if turns > 0 => break (Err(script::too_long()), String::new()),
         }
     };
+    let failed = result.is_err();
     let mut text = match result {
         Ok(r) if r.is_empty() => format!("is done, with {asked} agents. It returned nothing.\n"),
         Ok(r) => {
@@ -180,7 +182,7 @@ async fn lead(crew: Crew, script: String, args: Option<String>) -> String {
     if !log.is_empty() {
         text.push_str(&format!("Its log:\n{log}"));
     }
-    text
+    (text, failed)
 }
 
 pub struct Workflow {
@@ -336,8 +338,12 @@ impl Tool for Workflow {
             let crew = Crew { make, settings, name: format!("{name} {id}").into(), slots, shared, keeper, roles: self.roles.clone() };
             let (notices, what) = (self.notices.clone(), format!("workflow {name}: {}", cut(&description, 100)));
             let work = lead(crew, text, a.args.map(|v| v.to_string()));
+            let jobs = self.jobs.clone();
             self.jobs.start(id, what, async move {
-                let end = work.await;
+                let (end, failed) = work.await;
+                if failed {
+                    jobs.failed("Workflow", &end);
+                }
                 notices.send(format!("Workflow {name} (task {id}) {end}"));
             });
             let text = format!("The workflow runs in the background as task {id}. A notice will bring its result.");

@@ -162,8 +162,8 @@ impl Team {
         }
     }
 
-    /// Lets an agent work in the background. A notice brings its answer.
-    fn send_off(self: &Arc<Team>, name: String, agent: Agent, text: String) -> u64 {
+    /// Lets an agent work in the background for a call of this tool. A notice brings its answer.
+    fn send_off(self: &Arc<Team>, tool: &'static str, name: String, agent: Agent, text: String) -> u64 {
         let id = self.jobs.number();
         if let Some(m) = self.members().all.get_mut(&name) {
             m.job = Some(id);
@@ -172,8 +172,11 @@ impl Team {
         self.jobs.start(id, format!("agent {name}"), async move {
             let at = At { name: name.clone(), job: Some(id) };
             let mut lost = Lost(Some((at.clone(), team.clone())));
-            let (text, error) = team.work(at, agent, text).await;
+            let (text, error) = team.clone().work(at, agent, text).await;
             lost.0 = None;
+            if error {
+                team.jobs.failed(tool, &text);
+            }
             let how = if error { "did not finish" } else { "is done" };
             notices.send(format!("Agent {name} (task {id}) {how}. Its report:\n{text}"));
         });
@@ -304,7 +307,7 @@ impl Tool for AgentTool {
                 m.steer = Some(agent.steer());
             }
             if a.run_in_background {
-                let id = team.send_off(name.clone(), agent, a.prompt);
+                let id = team.send_off("Agent", name.clone(), agent, a.prompt);
                 let text = format!("Agent {name} works in the background as task {id}. A notice will bring its report.");
                 return Output { started: vec![id], ..Output::ok(text) };
             }
@@ -393,7 +396,7 @@ impl Tool for SendMessage {
                     }
                 }
             };
-            let id = team.send_off(a.to.clone(), agent, a.message);
+            let id = team.send_off("SendMessage", a.to.clone(), agent, a.message);
             Output { started: vec![id], ..Output::ok(format!("{} goes on as task {id}.{place}", a.to)) }
         })
     }

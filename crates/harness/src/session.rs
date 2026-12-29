@@ -9,7 +9,8 @@ use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
-use crate::record::{About, Entry, Recorder};
+use crate::record::{About, Counts, Entry, Recorder};
+use crate::requests::Requests;
 use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
@@ -35,6 +36,9 @@ pub struct Config {
     /// Decides on calls that no rule covers. Without one, the user is asked.
     pub reviewer: Option<Arc<dyn Reviewer>>,
     pub record: Recorder,
+    /// Keeps the requests to models as they went out, with the replies, if it is on. The agent can't read them nor change
+    /// anything about it, also not what an earlier session left there. Only the program can set this, for its user. Default: none.
+    pub requests: Option<Requests>,
     pub options: Options,
     /// Tools whose schema the model only gets when it asks for it through ToolSearch. This keeps requests small. But
     /// each time a tool is loaded, most services can't use their cache for the next request, and the whole conversation
@@ -125,6 +129,7 @@ impl Config {
             approver,
             reviewer: None,
             record: Recorder::off(),
+            requests: None,
             options: Options::default(),
             hold_back: HELD.iter().map(|s| s.to_string()).collect(),
             skills,
@@ -220,6 +225,7 @@ impl Model for Helper {
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         let model = self.model();
         Box::pin(async move {
+            Counts::is_done();
             let name = Some(self.name.into());
             let mut attempt = 0;
             let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
@@ -383,6 +389,14 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         c.settings.guard_instructions(folder);
     }
     let hidden = c.settings.env.hidden.clone();
+    if let Some(r) = &c.requests {
+        let project = c.settings.project().canonicalize()?;
+        if r.is_on() && r.folder().starts_with(&project) {
+            return Err(wrong(format!("Kept requests must not lie in the project, but {} does.", display(r.folder()))));
+        }
+        c.settings.lock_away(r.folder()).map_err(wrong)?;
+        r.hides(&hidden);
+    }
     let (saver, old) = match (&c.store, &c.resume) {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
         (None, None) => (None, None),
@@ -481,13 +495,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let user: Arc<dyn Approver> = questions.clone();
     let id = over.as_ref().map(|(_, _, id)| id.clone());
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
-    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
+    let record = Arc::new(c.record);
+    let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default()).keeping(c.requests, Counts::of(&record, "reviewer"));
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     let mut settings = Arc::new(c.settings);
-    let record = Arc::new(c.record);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();
-    let running = Arc::new(jobs::Jobs::default());
+    let running = Arc::new(jobs::Jobs::counted_in(&record));
     let mut unstarted = Unstarted(Some(running.clone()));
     // Before a plugin can start a task, so that it gets no number of an earlier run.
     let jobs_before: Option<(u64, Vec<String>)> = old.as_ref().map(|o| o.state("jobs")).transpose()?.flatten();
