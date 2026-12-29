@@ -3,7 +3,7 @@
 
 use super::line;
 use futures::future::BoxFuture;
-use jiff::{civil::DateTime, tz::TimeZone, Span, Timestamp, ZonedDateTime};
+use jiff::{civil::{DateTime, Time}, tz::TimeZone, Span, Timestamp, ZonedDateTime};
 use misan_harness::guard::Job;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,9 @@ pub struct Reminder {
     /// What the owner wrote when they asked for the task. The text above is by the agent.
     #[serde(default)]
     pub asked: Option<String>,
+    /// The local time of day of one that repeats. On a day that skips this time, `at` is later.
+    #[serde(default)]
+    pub clock: Option<Time>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -87,7 +90,7 @@ impl Reminders {
         }
         all.last += 1;
         let id = all.last;
-        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked });
+        all.open.push(Reminder { id, thread, who, at, text: text.into(), every, task, asked, clock: None });
         if let Err(e) = self.save(&all) {
             all.open.pop();
             return Err(format!("It could not be saved: {e}"));
@@ -139,18 +142,20 @@ impl Reminders {
             None => None,
         };
         // In local time, so that 9:00 stays 9:00 when the clocks change.
-        let mut next = step.map(|s| (s, all.open[at].at.to_zoned_datetime(self.zone.clone())));
-        while let Some((step, zoned)) = &mut next {
-            match zoned.checked_add(*step) {
-                Ok(later) => *zoned = later,
-                Err(_) => next = None,
+        let local = all.open[at].at.to_zoned_datetime(self.zone.clone()).datetime();
+        let clock = all.open[at].clock.unwrap_or(local.time());
+        let next = step.and_then(|step| {
+            let mut day = local.date();
+            loop {
+                day = day.checked_add(step).ok()?;
+                let next = day.to_datetime(clock).to_zoned_datetime(self.zone.clone()).ok()?.timestamp();
+                if next > now {
+                    return Some(next);
+                }
             }
-            if next.as_ref().is_some_and(|(_, z)| z.timestamp() > now) {
-                break;
-            }
-        }
+        });
         match next {
-            Some((_, zoned)) => all.open[at].at = zoned.timestamp(),
+            Some(next) => (all.open[at].at, all.open[at].clock) = (next, Some(clock)),
             None => drop(all.open.remove(at)),
         }
         self.save(&all)
@@ -308,6 +313,18 @@ mod tests {
         r.done(1, now).unwrap();
         assert!(r.due(at("2026-03-31T06:59:00Z")).is_empty());
         assert_eq!(r.due(at("2026-03-31T07:00:00Z")).len(), 1);
+    }
+
+    #[test]
+    fn a_time_that_one_day_skips_is_back_on_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        // 2:30 in Berlin, which 29 March 2026 does not have.
+        open(&dir).add(1, 7, at("2026-03-28T01:30:00Z"), "tea", Some(Every::Day), false, None).unwrap();
+        for (now, next) in [("2026-03-28T01:30:00Z", "2026-03-29T01:30:00Z"), ("2026-03-29T01:30:00Z", "2026-03-30T00:30:00Z")] {
+            // Also over a restart.
+            open(&dir).done(1, at(now)).unwrap();
+            assert_eq!(open(&dir).due(at("2030-01-01T00:00:00Z"))[0].at, at(next));
+        }
     }
 
     #[test]
