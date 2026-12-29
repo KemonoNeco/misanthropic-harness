@@ -4,8 +4,8 @@
 //! deleted in the new store later.
 
 use misan_harness::store::{Part, Session, Store, Whole};
-use rusqlite::{Connection, OpenFlags, Row};
-use std::collections::BTreeMap;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::TryLockError;
 use std::io;
 use std::path::Path;
@@ -31,9 +31,11 @@ fn failed(e: rusqlite::Error) -> io::Error {
 }
 
 /// Takes over all sessions in the old file of this folder, once. Nothing if there is no such file, or if that was done before.
-/// Each session arrives whole or not at all, and one that is damaged holds up no other. If this breaks off, for example since
-/// the database can't be reached, the next time goes on with the rest. Do this before anything else uses the new store, and
-/// `tell` the user what it says: also which sessions are missing.
+/// Each session arrives whole or not at all, and one that is damaged holds up no other. Only its search text may be missing, or
+/// work of sub-agents if nobody can say any more whose it was. If this breaks off, for example since the database can't be
+/// reached, the next time goes on with the rest. Do this before anything else uses the new store, and `tell` the user what it
+/// says: also what is missing. If not one session arrived, that is an error of the kind [`io::ErrorKind::InvalidData`], to tell
+/// the user too. A program can go on without them, and the next time tries it again.
 pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Result<Option<Taken>> {
     let file = folder.join(FILE);
     if !file.is_file() {
@@ -48,20 +50,26 @@ pub fn take_over(folder: &Path, store: &Store, tell: &dyn Fn(&str)) -> io::Resul
     db.busy_timeout(Duration::from_secs(5)).map_err(failed)?;
     // All of it as it is at one moment.
     db.execute_batch("BEGIN").map_err(failed)?;
-    let (mut taken, mut missing) = (Taken::default(), vec![]);
+    let (mut taken, mut less) = (Taken::default(), Less::default());
     match db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)).map_err(failed)? {
         // Nothing was ever saved.
         0 => {}
-        VERSION => (taken, missing) = sessions(&db, store, tell)?,
+        VERSION => (taken, less) = sessions(&db, store, tell)?,
         v => return Err(io::Error::other(format!("The old sessions in {name} are of another version, {v}."))),
     }
     // Also with some missing, else they would be tried again at each start.
-    store.keep_for_all(TAKEN, BTreeMap::from([(name.clone(), format!("{taken:?}, missing: {missing:?}"))]))?;
+    let Less { missing, unfound } = less;
+    let note = format!("{taken:?}, missing: {missing:?}, without some search text: {unfound:?}");
+    store.keep_for_all(TAKEN, BTreeMap::from([(name.clone(), note)]))?;
     drop(db);
     if taken.sessions + missing.len() > 0 {
         let mut text = format!("{} sessions were taken over.", taken.sessions);
         if !missing.is_empty() {
             text += &format!(" {} are missing, and are only in the old file: {}.", missing.len(), missing.join(", "));
+        }
+        if !unfound.is_empty() {
+            let ids = unfound.join(", ");
+            text += &format!(" In {}, a search doesn't find everything, since their search text could not be read: {ids}.", unfound.len());
         }
         // SQLite may have left text beside the file, and does put files there when it is read.
         let files = ["", "-wal", "-shm"].map(|end| format!("{name}{end}")).into_iter().filter(|f| Path::new(f).is_file());
@@ -84,8 +92,128 @@ fn in_use(locks: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Also gives the ids of those that could not be taken over.
-fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(Taken, Vec<String>)> {
+/// What became of the sessions besides the numbers, by their ids.
+#[derive(Default)]
+struct Less {
+    missing: Vec<String>,
+    /// Those that arrived without some of their search text.
+    unfound: Vec<String>,
+}
+
+fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(Taken, Less)> {
+    let numbers = Numbers::read(db);
+    let id = |r: &Row| r.get::<_, String>(0);
+    let (all, wrong) = rows(db, "SELECT id FROM sessions ORDER BY id", [], id);
+    let mut all: BTreeSet<_> = all.into_iter().collect();
+    if wrong.is_some() {
+        // Those behind the damaged place, and the names of those in it.
+        all.extend(rows(db, "SELECT id FROM sessions ORDER BY id DESC", [], id).0);
+        all.extend(numbers.of.keys().cloned());
+    }
+    if !all.is_empty() {
+        tell(&format!("Taking over {} sessions of an earlier version", all.len()));
+    }
+    store.leave_room(numbers.highest)?;
+    let (mut taken, mut less) = (Taken::default(), Less::default());
+    for id in all {
+        let done = whole(db, &id, &numbers).and_then(|(whole, unfound)| match store.take_in(&whole) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
+            done => Ok(done.map(|()| (whole, unfound))),
+        });
+        match done {
+            Ok(done) => {
+                // The database itself failed, which says nothing about this session.
+                let (whole, unfound) = done?;
+                taken.sessions += 1;
+                taken.events += whole.events.len();
+                taken.states += whole.states.len();
+                if unfound {
+                    less.unfound.push(id);
+                }
+            }
+            Err(why) => {
+                tell(&format!("The session {id} could not be taken over: {why}"));
+                less.missing.push(id);
+            }
+        }
+    }
+    if taken.sessions == 0 && (wrong.is_some() || !less.missing.is_empty()) {
+        let why = wrong.map(|e| format!(" ({e})")).unwrap_or_default();
+        let text = format!(
+            "None of the old sessions in {FILE} could be taken over{why}. The next start tries it again, until this file is moved away."
+        );
+        return Err(io::Error::new(io::ErrorKind::InvalidData, text));
+    }
+    if numbers.lost {
+        let more = if wrong.is_some() { " Others can be missing without being named here." } else { "" };
+        tell(&format!("What was in the damaged part of {FILE} is not known. Some sessions can lack work of their sub-agents.{more}"));
+    }
+    // Some of it can be damaged too, which must not hold up the rest at each start.
+    let (for_all, wrong) = states(db, "");
+    if let Some(e) = wrong {
+        tell(&format!("Not all of what was kept for all sessions could be taken over: {e}"));
+    }
+    for (key, text) in for_all {
+        let Ok(all) = serde_json::from_str(&text) else { continue };
+        store.keep_for_all(&key, all)?;
+        taken.states += 1;
+    }
+    Ok((taken, less))
+}
+
+/// All rows that can be read, and what was wrong with the first of the others. Those behind a damaged page don't come.
+fn rows<T>(
+    db: &Connection, sql: &str, values: impl Params, read: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> (Vec<T>, Option<rusqlite::Error>) {
+    let (mut all, mut wrong) = (vec![], None);
+    let read_all = || -> rusqlite::Result<()> {
+        for row in db.prepare_cached(sql)?.query_map(values, read)? {
+            match row {
+                Ok(row) => all.push(row),
+                Err(e) => drop(wrong.get_or_insert(e)),
+            }
+        }
+        Ok(())
+    };
+    let done = read_all();
+    (all, wrong.or(done.err()))
+}
+
+/// The numbers of the events of each session. They come from the table itself, since an index that is damaged could hide some,
+/// and in one go, since that reads all of it.
+struct Numbers {
+    of: BTreeMap<String, BTreeSet<i64>>,
+    /// New events get higher ones.
+    highest: i64,
+    /// Whether there are more, of which nobody knows whose they are.
+    lost: bool,
+}
+
+impl Numbers {
+    fn read(db: &Connection) -> Numbers {
+        let one = |r: &Row| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?));
+        let (mut all, mut wrong) = rows(db, "SELECT session, id FROM events NOT INDEXED ORDER BY id", [], one);
+        if wrong.is_some() {
+            // Those behind the damaged place, and with the index those in it.
+            all.extend(rows(db, "SELECT session, id FROM events NOT INDEXED ORDER BY id DESC", [], one).0);
+            let more;
+            (more, wrong) = rows(db, "SELECT session, id FROM events INDEXED BY by_session", [], one);
+            all.extend(more);
+        }
+        let mut of = BTreeMap::<String, BTreeSet<i64>>::new();
+        let mut highest = 0;
+        for (session, id) in all {
+            of.entry(session).or_default().insert(id);
+            highest = highest.max(id);
+        }
+        let lost = wrong.is_some();
+        // Saved searches name events by their numbers, also those that are lost. No store has as many as this.
+        Numbers { of, highest: highest + if lost { 1 << 32 } else { 0 }, lost }
+    }
+}
+
+/// A session as it was saved, and whether some of its search text could not be read. That is no reason to go without it.
+fn whole(db: &Connection, id: &str, numbers: &Numbers) -> Result<(Whole, bool), String> {
     let time = |ms: i64| UNIX_EPOCH + Duration::from_millis(ms.max(0) as u64);
     let session = |r: &Row| {
         Ok(Session {
@@ -101,61 +229,36 @@ fn sessions(db: &Connection, store: &Store, tell: &dyn Fn(&str)) -> io::Result<(
             first: r.get(9)?,
         })
     };
-    let ids = |sql: &str| -> rusqlite::Result<Vec<String>> { db.prepare(sql)?.query_map([], |r| r.get(0))?.collect() };
-    let all = ids("SELECT id FROM sessions ORDER BY created, id").map_err(failed)?;
-    if !all.is_empty() {
-        tell(&format!("Taking over {} sessions of an earlier version", all.len()));
-    }
-    let highest = db.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0)).map_err(failed)?;
-    store.leave_room(highest)?;
-    let whole = |id: &str| -> rusqlite::Result<Whole> {
-        let sql = "SELECT id, parent, agent, project, name, created, updated, archived, messages, first FROM sessions
-                   WHERE id = ?1";
-        let session = db.prepare_cached(sql)?.query_row([id], session)?;
-        Ok(Whole { session, events: events(db, id)?, states: states(db, id)?.into_iter().collect::<Result<_, _>>()? })
-    };
-    let (mut taken, mut missing) = (Taken::default(), vec![]);
-    for id in all {
-        let done = whole(&id).map_err(|e| e.to_string()).and_then(|whole| match store.take_in(&whole) {
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => Err(e.to_string()),
-            done => Ok(done.map(|()| whole)),
-        });
-        match done {
-            Ok(whole) => {
-                // The database itself failed, which says nothing about this session.
-                let whole = whole?;
-                taken.sessions += 1;
-                taken.events += whole.events.len();
-                taken.states += whole.states.len();
-            }
-            Err(why) => {
-                tell(&format!("The session {id} could not be taken over: {why}"));
-                missing.push(id);
-            }
-        }
-    }
-    // What can't be read here was as good as gone before.
-    for (key, text) in states(db, "").map_err(failed)?.into_iter().flatten() {
-        let Ok(all) = serde_json::from_str(&text) else { continue };
-        store.keep_for_all(&key, all)?;
-        taken.states += 1;
-    }
-    Ok((taken, missing))
-}
-
-fn events(db: &Connection, session: &str) -> rusqlite::Result<Vec<Part>> {
-    let sql = "SELECT e.id, e.agent, e.at, e.kind, e.data, w.text FROM events e LEFT JOIN words w ON w.rowid = e.id
-               WHERE e.session = ?1 ORDER BY e.id";
+    let sql = "SELECT id, parent, agent, project, name, created, updated, archived, messages, first FROM sessions WHERE id = ?1";
+    let session = db.prepare_cached(sql).and_then(|mut q| q.query_row([id], session)).map_err(|e| e.to_string())?;
     let part = |r: &Row| {
-        Ok(Part { id: r.get(0)?, agent: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, data: r.get(4)?, words: r.get(5)? })
+        Ok(Part { id: r.get(0)?, agent: r.get(1)?, at: r.get(2)?, kind: r.get(3)?, data: r.get(4)?, words: None })
     };
-    db.prepare_cached(sql)?.query_map([session], part)?.collect()
+    // Not from the table for the search as such: that needs all of its parts, and most can be damaged without a loss.
+    let words = |id: i64| -> rusqlite::Result<Option<String>> {
+        db.prepare_cached("SELECT c0 FROM words_content WHERE id = ?1")?.query_row([id], |r| r.get(0)).optional().map(Option::flatten)
+    };
+    let (mut events, mut unfound) = (vec![], false);
+    for n in numbers.of.get(id).into_iter().flatten() {
+        let sql = "SELECT id, agent, at, kind, data FROM events NOT INDEXED WHERE id = ?1";
+        let mut event = db.prepare_cached(sql).and_then(|mut q| q.query_row([n], part)).map_err(|e| e.to_string())?;
+        match words(*n) {
+            Ok(words) => event.words = words,
+            Err(_) => unfound = true,
+        }
+        events.push(event);
+    }
+    let said = events.iter().filter(|e| e.agent.is_empty() && e.kind == "message").count() as u64;
+    if numbers.lost && said < session.messages {
+        return Err(format!("only {said} of its {} messages can be read", session.messages));
+    }
+    // Without these, a "no" of the user would be forgotten.
+    match states(db, id) {
+        (_, Some(e)) => Err(e.to_string()),
+        (states, None) => Ok((Whole { session, events, states: states.into_iter().collect() }, unfound)),
+    }
 }
 
-/// Each by itself, since one that is damaged says nothing about the others.
-fn states(db: &Connection, session: &str) -> rusqlite::Result<Vec<rusqlite::Result<(String, String)>>> {
-    let sql = "SELECT key, data FROM state WHERE session = ?1 ORDER BY key";
-    let mut q = db.prepare_cached(sql)?;
-    let all = q.query_map([session], |r| Ok((r.get(0)?, r.get(1)?)))?.collect();
-    Ok(all)
+fn states(db: &Connection, session: &str) -> (Vec<(String, String)>, Option<rusqlite::Error>) {
+    rows(db, "SELECT key, data FROM state WHERE session = ?1 ORDER BY key", [session], |r| Ok((r.get(0)?, r.get(1)?)))
 }

@@ -1,7 +1,7 @@
 //! Old stores are made here by hand, with the tables of the version that used SQLite.
 
 use misan_database::testing;
-use misan_harness::store::{Store, Which};
+use misan_harness::store::{Store, Which, Whole};
 use misan_import::{take_over, Taken, FILE};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -145,6 +145,8 @@ fn what_can_not_be_read_or_saved_holds_up_nothing_else() {
     // A name of any length, which a model gave.
     let name: String = (0..400).map(|n| format!("{:x?}", Sha256::digest([n as u8, 7]).as_slice())).collect();
     db.execute("UPDATE events SET agent = ?1 WHERE id = 54", [&name]).unwrap();
+    // The same as the name of a state, which the new database refuses.
+    db.execute("INSERT INTO state VALUES('s20', ?1, '1')", [&name]).unwrap();
     // Text that is none, in an event, in a session itself, and in what is kept for all.
     let no_text = "CAST(x'7b22ff22' AS TEXT)";
     db.execute_batch(&format!(
@@ -156,18 +158,19 @@ fn what_can_not_be_read_or_saved_holds_up_nothing_else() {
     let new = Store::in_database(&folder, own.place()).unwrap();
     let tell = |t: &str| told.lock().unwrap().push(t.to_string());
     let taken = take_over(&folder, &new, &tell).unwrap().unwrap();
-    assert_eq!((taken.sessions, taken.events), (28, 280));
+    assert_eq!((taken.sessions, taken.events), (27, 270));
     let text = heard(&told);
-    for wanted in ["s10 ", "s12 ", "invalid utf-8", "28 sessions", "2 are missing"] {
+    let refused = "The session s20 could not be taken over: The saved sessions: The database: ";
+    for wanted in ["s10 ", "s12 ", "invalid utf-8", refused, "(54000)", "27 sessions", "3 are missing", "kept for all sessions"] {
         assert!(text.contains(wanted), "{wanted}: {text}");
     }
-    assert!(new.get("s10").is_err() && new.get("s12").is_err());
+    assert!(["s10", "s12", "s20"].iter().all(|id| new.get(id).is_err()));
     assert_eq!(new.search("1129999", 10).unwrap()[0].session, "s04");
     assert_eq!(new.kept_for_all().unwrap()["mcp"]["b"], "old");
     // It isn't tried again at each start.
     assert_eq!(take_over(&folder, &new, &tell).unwrap(), None);
     let noted = format!("{:?}", new.kept_for_all().unwrap()["taken over"]);
-    assert!(noted.contains("s10") && noted.contains("s12"), "{noted}");
+    assert!(["s10", "s12", "s20"].iter().all(|id| noted.contains(id)), "{noted}");
 }
 
 #[test]
@@ -217,6 +220,139 @@ fn all_files_that_still_hold_the_old_text_are_named() {
     // With what follows, since each is the beginning of the next.
     let named = |f: &PathBuf| [",", "\n"].iter().any(|end| (text.clone() + "\n").contains(&format!("{}{end}", f.display())));
     assert!(files.iter().all(named), "{text}");
+}
+
+/// A store with all indexes and many small pages, so that each kind of them is there more than once.
+fn small(folder: &Path) -> Connection {
+    std::fs::create_dir_all(folder).unwrap();
+    let db = Connection::open(folder.join(FILE)).unwrap();
+    db.execute_batch(&format!("PRAGMA page_size = {PAGE}; PRAGMA synchronous = OFF")).unwrap();
+    db.execute_batch(&TABLES.replace("WAL", "MEMORY")).unwrap();
+    db.execute_batch(
+        "CREATE INDEX by_time ON sessions(archived, updated);
+         CREATE INDEX by_session ON events(session, agent, id);
+         CREATE INDEX by_start ON events(session, agent, id) WHERE kind = 'fresh';
+         INSERT INTO state VALUES('', 'mcp', '{\"a\": \"old\"}')"
+    ).unwrap();
+    for i in 0..SMALL {
+        let id = format!("s{i:02}-with-a-longer-name");
+        let sql = "INSERT INTO sessions VALUES(?1, NULL, NULL, '/p', NULL, ?2, ?2, 0, 6, ?3)";
+        db.execute(sql, (&id, 1_000 + i, format!("the walnut {i} {}", "and more ".repeat(12)))).unwrap();
+        db.execute("INSERT INTO state VALUES(?1, 'refused', ?2)", (&id, format!("[\"{}\"]", "no ".repeat(60)))).unwrap();
+    }
+    // Side by side, as with several at work.
+    for n in 0..8 {
+        for i in 0..SMALL {
+            let text = format!("walnut {i} {n} {}", "some more words ".repeat(if n == 5 { 100 } else { 4 }));
+            let sql = "INSERT INTO events(session, agent, at, kind, data) VALUES(?1, ?2, ?3, 'message', json_object('User', ?4))";
+            let by = if n % 4 == 3 { "bob" } else { "" };
+            db.execute(sql, (format!("s{i:02}-with-a-longer-name"), by, 3_000 + n, &text)).unwrap();
+            db.execute("INSERT INTO words(rowid, text) VALUES(?1, ?2)", (db.last_insert_rowid(), &text)).unwrap();
+        }
+    }
+    db
+}
+
+/// The sessions in it, with 8 events each, and the bytes of a page.
+const SMALL: i64 = 12;
+const PAGE: usize = 1024;
+
+/// The number, the table or index, and the kind of each page.
+fn pages(db: &Connection) -> Vec<(usize, String, String)> {
+    let mut q = db.prepare("SELECT pageno, name, pagetype FROM dbstat ORDER BY pageno").unwrap();
+    let row = |r: &rusqlite::Row| Ok((r.get::<_, i64>(0)? as usize, r.get(1)?, r.get(2)?));
+    q.query_map([], row).unwrap().map(Result::unwrap).collect()
+}
+
+/// Copies an old store to another folder, with these pages damaged.
+fn damaged(from: &Path, to: &Path, pages: &[usize]) {
+    let mut bytes = std::fs::read(from.join(FILE)).unwrap();
+    pages.iter().for_each(|n| bytes[(n - 1) * PAGE..n * PAGE].fill(0xff));
+    std::fs::create_dir_all(to).unwrap();
+    std::fs::write(to.join(FILE), bytes).unwrap();
+}
+
+/// Wherever the damage is, what can still be read arrives as it was, and the user hears of the rest.
+#[test]
+fn a_damaged_page_costs_only_what_is_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let sound = dir.path().join("sound");
+    let pages = pages(&small(&sound));
+    // What arrives of a file with these pages damaged. Nothing if it isn't noted as done.
+    let taken = |bad: &[usize]| -> (Option<BTreeMap<String, Whole>>, String) {
+        let dir = tempfile::tempdir_in(dir.path()).unwrap();
+        damaged(&sound, dir.path(), bad);
+        // The new one is SQLite here too, which is quicker. It can't have the same name.
+        let new = Store::open(&dir.path().join("new")).unwrap();
+        let told = Mutex::new(vec![]);
+        let done = take_over(dir.path(), &new, &|t| told.lock().unwrap().push(t.to_string()));
+        let all = new.list(&Which::default()).unwrap().into_iter().map(|s| (s.id.clone(), new.whole(&s.id).unwrap()));
+        let all: BTreeMap<_, _> = all.collect();
+        let is_noted = new.kept_for_all().unwrap().contains_key("taken over");
+        assert_eq!((done.is_ok(), all.is_empty()), (is_noted, !is_noted), "{bad:?}: {done:?}");
+        let text = heard(&told) + &done.as_ref().err().map(ToString::to_string).unwrap_or_default();
+        (is_noted.then_some(all), text)
+    };
+    let was = taken(&[]).0.unwrap();
+    assert_eq!((was.len() as i64, was.values().map(|w| w.events.len()).sum::<usize>()), (SMALL, 96));
+    let index = pages.iter().find(|(_, name, _)| name == "by_session").unwrap().0;
+    let mut arrived = BTreeMap::<&str, Vec<usize>>::new();
+    for (n, name, kind) in &pages {
+        let place = format!("page {n}, {kind} of {name}");
+        let (all, text) = taken(&[*n]);
+        let all = all.unwrap_or_default();
+        arrived.entry(name.trim_end_matches(char::is_numeric)).or_default().push(all.len());
+        for (id, was) in &was {
+            let Some(is) = all.get(id) else {
+                assert!(text.contains(id.as_str()) || name == "sqlite_schema", "{place}: {id} is missing without a word: {text}");
+                let holds = ["sqlite_schema", "sessions", "events", "state"];
+                assert!(holds.contains(&name.as_str()), "{place}: {id} is missing: {text}");
+                continue;
+            };
+            let mut is = is.clone();
+            for (is, was) in is.events.iter_mut().zip(&was.events).filter(|(is, was)| is.words.is_none() && was.words.is_some()) {
+                assert!(name == "words_content" && text.contains("search text"), "{place}: {text}");
+                is.words = was.words.clone();
+            }
+            assert_eq!(&is, was, "{place}");
+        }
+        // Even if nobody can say any more whose the lost lines were.
+        if name == "events" {
+            let (all, text) = taken(&[*n, index]);
+            for (id, is) in all.unwrap_or_default() {
+                let said = |w: &Whole| w.events.iter().filter(|e| e.agent.is_empty()).cloned().collect::<Vec<_>>();
+                assert_eq!(said(&is), said(&was[&id]), "{place}, and the index");
+                assert!(is == was[&id] || text.contains("sub-agents"), "{place}, and the index: {text}");
+            }
+        }
+    }
+    // Most of them arrive also when a table itself is damaged, unless it is its first page.
+    for table in ["events", "sessions", "state"] {
+        let mut all = arrived[table].clone();
+        all.sort();
+        assert!(all[1] > 0 && all[all.len() / 2] >= SMALL as usize / 2, "{arrived:?}");
+    }
+}
+
+/// Something saved can still name them.
+#[test]
+fn the_numbers_of_events_that_are_lost_are_not_given_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = small(&dir.path().join("sound"));
+    let number = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    let leaves = "SELECT pageno FROM dbstat WHERE name = 'events' AND pagetype = 'leaf'";
+    let last = number(&format!("{leaves} ORDER BY path DESC LIMIT 1")) as usize;
+    let index = number("SELECT MIN(pageno) FROM dbstat WHERE name = 'by_session'") as usize;
+    let all = number("SELECT MAX(id) FROM events");
+    for bad in [&[last][..], &[last, index]] {
+        let folder = dir.path().join(format!("bad{}", bad.len()));
+        damaged(&dir.path().join("sound"), &folder, bad);
+        let (new, told) = (store(&folder), Mutex::new(vec![]));
+        let taken = take_over(&folder, &new, &|t| told.lock().unwrap().push(t.to_string())).unwrap().unwrap();
+        assert!(taken.sessions > 0 && taken.events < 96, "{bad:?}: {taken:?}, {}", heard(&told));
+        let branch = new.branch(&new.list(&Which::default()).unwrap()[0].id).unwrap();
+        assert!(new.whole(&branch).unwrap().events[0].id > all, "{bad:?}");
+    }
 }
 
 /// As long as the harness can still make one.
