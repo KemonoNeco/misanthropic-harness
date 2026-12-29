@@ -27,7 +27,7 @@ use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tokio_postgres::config::Host;
@@ -40,6 +40,8 @@ const ANSWER: Duration = Duration::from_secs(60);
 const MOST: Duration = Duration::from_secs(75);
 /// How long to wait for a server that starts or stops just now, and for a lock of our own old line to be freed.
 const RETURN: Duration = Duration::from_secs(10);
+/// How long whoever is done with a lock waits until it is given back. After that, it is given back beside them.
+const GIVES_BACK: Duration = Duration::from_secs(2);
 /// How long the end of the program waits for a clean-up.
 const ENDS: Duration = Duration::from_secs(5);
 /// How long a clean-up waits for others to end what they do.
@@ -95,6 +97,23 @@ impl From<Error> for std::io::Error {
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Waits for this lock at most until then.
+pub fn lock_until<T>(m: &Mutex<T>, until: Instant) -> Option<MutexGuard<'_, T>> {
+    loop {
+        match m.try_lock() {
+            Ok(is) => return Some(is),
+            Err(TryLockError::Poisoned(e)) => return Some(e.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() >= until => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+}
+
+/// How long an answer may take, for whoever can only wait until then, or for as long as it needs.
+fn left(until: Option<Instant>) -> Duration {
+    until.map_or(MOST, |u| u.saturating_duration_since(Instant::now()).min(MOST))
 }
 
 fn random() -> String {
@@ -206,6 +225,7 @@ pub struct Work<'a> {
     known: &'a mut HashMap<String, Statement>,
     /// The first error, since those after it only say that the step has ended. If the line broke, that.
     wrong: Option<Error>,
+    until: Option<Instant>,
 }
 
 type Values<'a> = &'a [&'a (dyn ToSql + Sync)];
@@ -223,7 +243,7 @@ impl Work<'_> {
         if let Some(s) = self.known.get(sql) {
             return Ok(s.clone());
         }
-        let read = wait(self.t.prepare(sql), MOST);
+        let read = wait(self.t.prepare(sql), left(self.until));
         let s = self.answer(read)?;
         self.known.insert(sql.into(), s.clone());
         Ok(s)
@@ -232,19 +252,19 @@ impl Work<'_> {
     /// Changes something, and says how many rows.
     pub fn run(&mut self, sql: &str, values: Values) -> Result<u64, Error> {
         let s = self.statement(sql)?;
-        let done = wait(self.t.execute(&s, values), MOST);
+        let done = wait(self.t.execute(&s, values), left(self.until));
         self.answer(done)
     }
 
     pub fn rows(&mut self, sql: &str, values: Values) -> Result<Vec<Row>, Error> {
         let s = self.statement(sql)?;
-        let done = wait(self.t.query(&s, values), MOST);
+        let done = wait(self.t.query(&s, values), left(self.until));
         self.answer(done)
     }
 
     /// Several statements without values.
     pub fn batch(&mut self, sql: &str) -> Result<(), Error> {
-        let done = wait(self.t.batch_execute(sql), MOST);
+        let done = wait(self.t.batch_execute(sql), left(self.until));
         self.answer(done)
     }
 
@@ -357,11 +377,25 @@ impl Database {
         self.both(true, look)
     }
 
+    /// The same for whoever can't wait, such as async work: only on the line that is there, once, and at most until then. With
+    /// [`Error::Away`], [`Database::work`] can still do it, somewhere where it may take its time.
+    pub fn work_until<T, E: From<Error> + Display>(
+        &self, until: Instant, mut work: impl FnMut(&mut Work) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let away = |why: String| E::from(Error::Away(why));
+        let mut line = lock_until(&self.0.link, until).ok_or_else(|| away("it doesn't answer".into()))?;
+        let done = self.once(&mut line, false, Some(until), &mut work);
+        done.unwrap_or_else(|broke| {
+            *line = None;
+            Err(away(broke.why))
+        })
+    }
+
     fn both<T, E: From<Error> + Display>(
         &self, only_look: bool, mut work: impl FnMut(&mut Work) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut line = locked(&self.0.link);
-        let mut once = || self.once(&mut line, only_look, &mut work).inspect_err(|_| *line = None);
+        let mut once = || self.once(&mut line, only_look, None, &mut work).inspect_err(|_| *line = None);
         let first = match once() {
             Ok(done) => return done,
             Err(broke) => broke,
@@ -376,20 +410,24 @@ impl Database {
     }
 
     fn once<T, E: From<Error>>(
-        &self, line: &mut Option<Link>, only_look: bool, work: &mut impl FnMut(&mut Work) -> Result<T, E>,
+        &self, line: &mut Option<Link>, only_look: bool, until: Option<Instant>, work: &mut impl FnMut(&mut Work) -> Result<T, E>,
     ) -> Result<Result<T, E>, Broke> {
+        // Another line can take long to make, and a server to start.
+        if until.is_some() && line.as_ref().is_none_or(|l| l.client.is_closed()) {
+            return Err(Broke { why: "the line broke off".into(), unheard: false });
+        }
         let link = match self.0.connected(line) {
             Ok(link) => link,
             Err(e) => return Ok(Err(e.into())),
         };
         let level = if only_look { IsolationLevel::RepeatableRead } else { IsolationLevel::ReadCommitted };
         let begun = link.client.build_transaction().isolation_level(level).read_only(only_look).start();
-        let t = match answered(wait(begun, MOST)) {
+        let t = match answered(wait(begun, left(until))) {
             Ok(t) => t,
             Err(Error::Away(why)) => return Err(Broke { why, unheard: false }),
             Err(e) => return Ok(Err(e.into())),
         };
-        let mut w = Work { t, known: &mut link.known, wrong: None };
+        let mut w = Work { t, known: &mut link.known, wrong: None, until };
         let v = match (work(&mut w), w.wrong) {
             (_, Some(Error::Away(why))) => return Err(Broke { why, unheard: false }),
             (Err(e), _) => return Ok(Err(e)),
@@ -397,7 +435,7 @@ impl Database {
             (Ok(_), Some(e)) => return Ok(Err(e.into())),
             (Ok(v), None) => v,
         };
-        match answered(wait(w.t.commit(), MOST)) {
+        match answered(wait(w.t.commit(), left(until))) {
             Err(Error::Away(why)) => Err(Broke { why, unheard: !only_look }),
             done => Ok(done.map(|()| v).map_err(E::from)),
         }
@@ -645,16 +683,35 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // In this order, so that a new line in between doesn't lock it again.
-        let mut line = locked(&self.db.0.link);
-        locked(&self.db.0.held).remove(&self.name);
-        let is_ours = self.hold.taken.load(Ordering::SeqCst) && !self.hold.lost.load(Ordering::SeqCst);
-        if let Some(l) = line.as_mut().filter(|l| is_ours && !l.client.is_closed()) {
-            let values: Values = &[&self.name, &self.hold.id];
-            let _ = wait(l.client.execute("DELETE FROM holders WHERE name = $1 AND holder = $2", values), MOST);
-            let _ = wait(l.client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", &[&self.name]), MOST);
+        if give_back(&self.db, &self.name, &self.hold, Some(Instant::now() + GIVES_BACK)) {
+            return;
+        }
+        // The line is in use, or the server doesn't answer. Whoever is done with this may be async work, which can't wait for it.
+        let (db, name, hold) = (self.db.clone(), self.name.clone(), self.hold.clone());
+        let beside = move || _ = give_back(&db, &name, &hold, None);
+        if std::thread::Builder::new().name("give back".into()).spawn(beside).is_err() {
+            locked(&self.db.0.held).remove(&self.name);
         }
     }
+}
+
+/// Unlocks a name. False if the line was in use until then, and nothing was done.
+fn give_back(db: &Database, name: &str, hold: &Hold, until: Option<Instant>) -> bool {
+    // In this order, so that a new line in between doesn't lock it again.
+    let line = until.map_or_else(|| Some(locked(&db.0.link)), |u| lock_until(&db.0.link, u));
+    let Some(mut line) = line else { return false };
+    locked(&db.0.held).remove(name);
+    let is_ours = hold.taken.load(Ordering::SeqCst) && !hold.lost.load(Ordering::SeqCst);
+    let Some(l) = line.as_mut().filter(|l| is_ours && !l.client.is_closed()) else { return true };
+    let values: Values = &[&name, &hold.id];
+    let noted = wait(l.client.execute("DELETE FROM holders WHERE name = $1 AND holder = $2", values), left(until));
+    let done = noted.is_some()
+        && wait(l.client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", &[&name]), left(until)).is_some();
+    if !done {
+        // The lock ends with the line, and the next one ends what is left of this.
+        *line = None;
+    }
+    true
 }
 
 /// Something taken for a limited time.

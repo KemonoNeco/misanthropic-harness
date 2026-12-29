@@ -179,7 +179,8 @@ impl Address {
         self.shared.adopt(&job.shared().refusals());
         if let Some(s) = self.saver.as_ref().and_then(Weak::upgrade) {
             // If that fails, the next step saves it.
-            let _ = s.write(&[], |_| vec![("refused".into(), json(&self.shared.refusals()))]);
+            let shared = self.shared.clone();
+            s.save_states(move || vec![("refused".into(), json(&shared.refusals()))]);
         }
         Ok(self.steer.add(when, Word::Letter(job.sender(), text.into())))
     }

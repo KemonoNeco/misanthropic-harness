@@ -558,8 +558,16 @@ pub(crate) async fn connect_with(
             notes.push(format!("The MCP server {} has {} tools. Only the first {TOOLS} are here.", s.name, list.len()));
             list.truncate(TOOLS);
         }
-        let mut changed = match store.map(|store| changes(store, format!("mcp:{place}:{}", s.name), &list, env)).transpose() {
-            Ok(found) => found.unwrap_or_default(),
+        let found = if let Some(store) = store {
+            let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.clone());
+            // A database can take minutes to say that it isn't there.
+            let found = tokio::task::spawn_blocking(move || changes(&store, key, &tools, &env)).await;
+            found.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+        } else {
+            Ok(HashMap::new())
+        };
+        let mut changed = match found {
+            Ok(found) => found,
             Err(e) => {
                 let text = "can't be used in this session, since it is not known whether its tools changed";
                 notes.push(format!("The MCP server {} {text}: {e}", s.name));

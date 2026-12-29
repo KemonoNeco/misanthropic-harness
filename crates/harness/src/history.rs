@@ -44,6 +44,31 @@ pub(crate) fn indexed(all: &[ToolResult]) -> Option<String> {
     Some(texts.join("\n")).filter(|t| !t.trim().is_empty())
 }
 
+/// Gives the messages that results of searches name their new numbers, wherever such a result is in this. Says whether there were any.
+/// Only the line that the harness wrote above each message counts, since text that was found can begin with a number too.
+pub(crate) fn renumber(v: &mut serde_json::Value, new: &dyn Fn(i64) -> i64) -> bool {
+    match v {
+        serde_json::Value::String(text) if text.starts_with(HEAD) => {
+            let is_head = |after: &str| {
+                let form = "0000-00-00 00:00, ";
+                after.len() > form.len() && form.bytes().zip(after.bytes()).all(|(f, b)| if f == b'0' { b.is_ascii_digit() } else { f == b })
+            };
+            let line = |l: &str| {
+                let (number, after) = l.strip_prefix('[')?.split_once("] ")?;
+                is_head(after).then_some(())?;
+                Some(format!("[{}] {after}", new(number.parse().ok()?)))
+            };
+            let moved = text.split('\n').map(|l| line(l).unwrap_or_else(|| l.into())).collect::<Vec<_>>().join("\n");
+            let is_new = moved != *text;
+            *text = moved;
+            is_new
+        }
+        serde_json::Value::Array(all) => all.iter_mut().map(|v| renumber(v, new)).filter(|is| *is).count() > 0,
+        serde_json::Value::Object(all) => all.values_mut().map(|v| renumber(v, new)).filter(|is| *is).count() > 0,
+        _ => false,
+    }
+}
+
 /// Text for the model, and the parts of it that others wrote.
 pub(crate) type Told = (String, Vec<(XOrigin, String)>);
 

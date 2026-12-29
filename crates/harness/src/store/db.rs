@@ -6,6 +6,7 @@ use misan_database::{Database, Work};
 use rusqlite::types::{Assign, Null};
 use rusqlite::{Connection, ToSql, Transaction, TransactionBehavior};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 pub(crate) enum Db {
     Lite(Mutex<Connection>),
@@ -323,6 +324,14 @@ impl Db {
                 t.commit()?;
                 Ok(done)
             }
+        }
+    }
+
+    /// The same for whoever can't wait: see [`Database::work_until`]. SQLite, which goes soon, has its own limit.
+    pub fn work_until<T>(&self, until: Instant, mut work: impl FnMut(&mut Step) -> Result<T, Wrong>) -> Result<T, Wrong> {
+        match self {
+            Db::Postgres(db) => db.work_until(until, |w| work(&mut Step::Postgres(w))),
+            Db::Lite(_) => self.work(work),
         }
     }
 

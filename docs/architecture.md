@@ -107,8 +107,24 @@ Linux) and checks it against a sum that is in the source. Someone without a netw
 no network is needed. The server belongs to this folder and this user. It only listens on this computer, on another port each time, and
 asks for a password that is made at random and lies in the folder. Before each connection, a program reads the port from the server's own
 file, and it only goes on if the other side can check the password without being told it. So whoever listens on the port of a server that is
-gone learns nothing. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
+gone learns nothing. A copy of the folder names the same port and has the same password. So a program also gives the server's file
+`postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
+old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
+they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
 is killed, the server goes on until the next one ends. A program can also name a server that is there already, on this computer only.
+
+**One server for the data.** Two containers that share the folder see neither each other's processes nor ports, and two servers on the same
+data would destroy them. So the server holds a lock on the file `runs` as long as one of its processes lives, which all containers on the same
+Linux system see. If it is taken and the server can't be reached, the start waits 10 seconds and then says so. For another system, the file
+`started-on` says where the server was started last. After a crash, a program starts it again by itself on the same system, or on the same
+computer after a restart. In any other case it refuses, and says which file to delete if the server surely doesn't run any more. A container
+that is made anew with another name needs that after a crash of the whole computer. With a fixed name (`--hostname`) it starts by itself.
+
+**What the agent can't reach.** The folder of our own server holds a password that opens all sessions. So a call that names something in it to
+read is refused, whatever else is allowed. A command that reads all below a folder further up, such as `grep -r`, asks. A change asks or is
+refused, and the folder can't lie in the project. As with files that hold keys, a command only counts by its text: braces that split the
+name, or a script that the user lets run, still get there. The folder of a server that the user named isn't guarded, since the program
+doesn't know where it is.
 
 Where it can fail, and says so:
 - On Windows it needs Microsoft's Visual C++ Redistributable, which many programs bring along. The error says where to get it.
@@ -118,19 +134,27 @@ Where it can fail, and says so:
   everyone, but not listed.
 - The tools of PostgreSQL start its server through a shell. So a folder with `$`, a backquote, `"`, a backslash or a line break in its name is
   refused, and on Windows one with `%`.
-- On Windows, a server that was killed isn't started again as long as another PostgreSQL has the number that its process had.
+- The locks lie beside the folder `data`. So a `data` that is a link is refused, since two folders could lead to the same data. To keep the
+  data on another disk, move the whole folder and name it there, or leave a link to it.
+- On Windows, a server that was killed isn't started again as long as another PostgreSQL has the number that its process had, unless that is
+  the server of the folder that this one was copied from.
+- On Windows, if the password doesn't fit while the server runs, the start can take about half a minute to say so.
 
-**The connection.** Each step is written through to the disk before the next, as before. The lock of a session belongs to the connection,
+**The connection.** Each step is written through to the disk before the next, as before. On Windows, PostgreSQL's own default can leave what
+was saved in the cache of the disk, so `wal_sync_method` is set to `fsync` there. The lock of a session belongs to the connection,
 so it is free as soon as the program is gone, however it ended. If the server or the line breaks off, the line is made again and the
 lock taken back, before anything is saved. A step that was saved while the answer got lost is not saved twice. Meanwhile, no request goes to
 a model, be it for a turn, a summary, a review or a helper, and no call runs: the agent waits, tells the user so once, and goes on by itself.
-Calls that are at work already go on. What the user writes meanwhile counts as written before the next call, so that one doesn't run.
+Calls that are at work already go on. If the database is only slow, saving goes on in another thread after a moment, so that other work goes
+on and a stop is heard at once. After ten seconds without an answer, the user is told. What the user writes meanwhile counts as written before the next call, so that one doesn't run.
 The user can stop the turn while it waits. If another program took over the session, the turn ends instead, since nothing more could be saved.
 
 **What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the text around it is written
 anew, and the old files are emptied. The tables with text are split into 16 parts by session, and only the parts of this session are written.
 Whoever needs one of them waits meanwhile, and all other sessions go on. A copy of a session lies in the same parts as the original, so what a
-copy that broke off left there goes with it. This is what stays:
+copy that broke off left there goes with it. The long output of a session lies in files, in the folder of the program that ran it. The
+database notes these folders, so it goes with the session whichever program deletes that. If a folder can't be reached then, it goes when
+that program starts next. This is what stays:
 - The log of the database (`pg_wal`) can hold the text for a while. Our own server is told to delete the finished parts of its log at
   once. With a server that the user named, its settings decide.
 - As with any file that is deleted, the disk can still hold the bytes until something else is written there.
@@ -148,6 +172,13 @@ only read. If it is damaged:
   the work of sub-agents then. Nobody can say any more which session that is, so the user is told that it can be so.
 - If not one session arrives, `take_over` gives an error of the kind `InvalidData`, and the next start tries it again until the old file is
   moved away. A program can go on without them.
+
+Each old store counted its messages from 1. If a second one comes into the same database, its messages get other numbers. Results of history
+searches in saved conversations are changed to match, and plugins still get the old numbers, so what they noted stays right. A number that
+an agent wrote in its own words is not changed, and the program says so once.
+
+If an earlier version of the program goes on saving to the old file, the next start notices it. A session that went on only there gets the rest.
+One that also changed in the database, is open or was deleted there is only named, and deleted text doesn't come back.
 
 ## Memory
 
