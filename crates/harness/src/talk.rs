@@ -32,7 +32,8 @@ pub enum What {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Part {
-    /// The number of the message in the store. 0 for what is not read from there.
+    /// The number of the message in the store. 0 for what is not read from there. A session that was taken over from an old store keeps
+    /// the numbers that it had there, so what was noted by them stays right.
     pub id: i64,
     pub at: SystemTime,
     pub what: What,

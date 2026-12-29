@@ -357,6 +357,11 @@ fn works_in(place: &worktree::Place) -> Option<Option<PathBuf>> {
     Some(place.as_ref().map(|t| t.path().to_path_buf()))
 }
 
+/// Asks the store where that holds up no other async work, since a database can take minutes to say that it isn't there.
+async fn aside<T: Send + 'static>(ask: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
+    tokio::task::spawn_blocking(ask).await.map_err(io::Error::other)?
+}
+
 pub async fn start(mut c: Config) -> io::Result<Agent> {
     // What there is of the session already.
     if let Some(s) = &c.store {
@@ -375,7 +380,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
         (None, None) => (None, None),
         (Some(s), Some(id)) => {
-            let (saver, old) = s.resume(id, hidden)?;
+            let (s, which) = (s.clone(), id.clone());
+            let (saver, old) = aside(move || s.resume(&which, hidden)).await?;
             let saver = saver.telling(c.options.events.clone());
             let project = project_name(c.settings.project());
             let session = old.session.as_ref().ok_or(io::ErrorKind::NotFound)?;
@@ -390,7 +396,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
         (Some(_), None) if c.over.is_some() => (None, None),
         (Some(s), None) => {
-            let saver = s.begin(c.settings.project(), c.agent.as_deref(), hidden)?;
+            let (s, project, agent) = (s.clone(), c.settings.project().to_path_buf(), c.agent.clone());
+            let saver = aside(move || s.begin(&project, agent.as_deref(), hidden)).await?;
             (Some(Arc::new(saver.telling(c.options.events.clone()))), None)
         }
     };
@@ -398,12 +405,16 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let over = match (&c.store, &c.over) {
         (_, None) => None,
         (Some(s), Some(id)) if old.is_none() => {
-            let session = s.get(id)?;
+            let (s, which) = (s.clone(), id.clone());
+            let (session, over, talk) = aside(move || {
+                let session = s.get(&which)?;
+                Ok((session.clone(), s.read(session)?, s.talk(&which)?))
+            }).await?;
             if session.project != project_name(c.settings.project()) {
                 return Err(wrong(format!("The session {id} belongs to the project {}.", session.project)));
             }
             c.agent = session.agent.clone();
-            Some((s.read(session)?, s.talk(id)?, id.clone()))
+            Some((over, talk, id.clone()))
         }
         _ => return Err(wrong("To go over a session, its store is needed, and none to go on with.".into())),
     };
@@ -710,7 +721,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         Arc::new(move || {
             if let Some(s) = saver.as_ref().and_then(Weak::upgrade) {
                 // If that fails, the next step saves it.
-                let _ = s.write(&[], |_| works_in(&place).map(|p| ("worktree".into(), json(&p))).into_iter().collect());
+                let place = place.clone();
+                s.save_states(move || works_in(&place).map(|p| ("worktree".into(), json(&p))).into_iter().collect());
             }
         })
     };
@@ -783,14 +795,21 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
 
     // As a note and not in the system prompt: it is neither the user's word nor the harness's.
     let mut remembered = memory.map(|m| m.index()).filter(|t| !t.is_empty());
+    let hear = |old: Old| {
+        let (shared, past) = (shared.clone(), past.clone());
+        aside(move || {
+            old.heard_others(&shared, past.as_deref());
+            Ok(old)
+        })
+    };
+    let old = if let Some(old) = old { Some(hear(old).await?) } else { None };
     if let Some(old) = &old {
-        old.heard_others(&shared, past.as_deref());
         // The conversation may have it already.
         remembered = remembered.filter(|t| !old.has_heard(t));
     }
 
     if let Some((over, talk, _)) = over {
-        over.heard_others(&shared, past.as_deref());
+        let over = hear(over).await?;
         restore(&shared, &over)?;
         shared.plan_mode.store(false, Ordering::SeqCst);
         shared.goes_over(talk);
@@ -810,7 +829,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         }
         restore(&shared, &old)?;
         if let (Some(store), Some(s)) = (&c.store, &old.session) {
-            shared.told_before(store.talk(&s.id)?);
+            let (store, id) = (store.clone(), s.id.clone());
+            shared.told_before(aside(move || store.talk(&id)).await?);
         }
         let text = since_then(&old, jobs_before, &untold, worktree.as_ref(), c.utc_offset);
         team.were_there(gone);

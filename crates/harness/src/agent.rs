@@ -10,7 +10,7 @@ use crate::origin::LETTER;
 use crate::retry::{self, Retries, Tries};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
-use crate::store::{self, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
+use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Spec, Tool};
@@ -545,7 +545,7 @@ impl Agent {
 
     /// Whether everything so far is saved. `None` if the session has no store.
     pub fn is_saved(&self) -> Option<bool> {
-        self.keep.as_ref().map(|_| self.behind.is_none() && self.unheard.is_none())
+        self.keep.as_ref().map(|k| (self.behind.is_none() || k.saver.has_saved(&self.unsaved)) && self.unheard.is_none())
     }
 
     /// Saves the agent from here on.
@@ -586,49 +586,55 @@ impl Agent {
         Ok(self)
     }
 
-    /// Saves what is new. If that fails, the program hears of it, and the agent goes on.
+    /// Saves what is new. If that takes too long, it goes on beside the agent, and what comes next waits for it. If it fails, the
+    /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
-        // Each try would block for a while.
-        if self.behind == Some(Trouble::Busy) && keep.saver.could_save().is_err() {
-            return;
+        let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
+        self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+        let mut own = vec![];
+        // No one goes on with a sub-agent.
+        if saver.is_main() {
+            let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
+            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
+            let rest = Rest {
+                replies: self.replies,
+                tokens: self.tokens,
+                counted: self.counted,
+                kept: self.kept,
+                next_try: self.next_try,
+                summed: self.summed,
+                last_summary: self.last_summary.clone(),
+                halted: self.halted.clone(),
+                told: self.told.clone(),
+                loaded,
+            };
+            own = vec![("agent".into(), json(&rest)), ("words".into(), json(&self.words)), ("facts".into(), json(&self.facts))];
         }
-        let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
-        let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
-        let rest = Rest {
-            replies: self.replies,
-            tokens: self.tokens,
-            counted: self.counted,
-            kept: self.kept,
-            next_try: self.next_try,
-            summed: self.summed,
-            last_summary: self.last_summary.clone(),
-            halted: self.halted.clone(),
-            told: self.told.clone(),
-            loaded,
-        };
-        let states = |saved: &Saved| {
-            let mut states = (keep.more)(!self.first.is_empty(), saved);
-            // No one goes on with a sub-agent.
-            if keep.saver.is_main() {
-                let text = |v: serde_json::Result<String>| v.unwrap_or_default();
-                states.push(("agent".into(), text(serde_json::to_string(&rest))));
-                states.push(("words".into(), text(serde_json::to_string(&self.words))));
-                states.push(("facts".into(), text(serde_json::to_string(&self.facts))));
-            }
-            states
-        };
+        let states = Arc::new(move |saved: &Saved| more(untold, saved).into_iter().chain(own.iter().cloned()).collect());
         // What can't be saved now waits for the next time.
-        match keep.saver.write(&self.unsaved, states) {
+        self.behind = match saver.save(&self.unsaved, states) {
             Ok(()) => {
-                self.behind = None;
                 self.unsaved.clear();
+                None
             }
-            Err(e) => {
-                if self.behind.replace(e.trouble) != Some(e.trouble) {
-                    keep.saver.tell(e);
-                }
-            }
+            // Without a runtime, it was not beside this but at once.
+            Err(why) => saver.came_of(&mut self.unsaved).unwrap_or(Err(why)).err(),
+        };
+    }
+
+    /// Waits for what is saved beside the agent. The program was told if it failed.
+    async fn settle(&mut self) {
+        let Some(saver) = self.keep.as_ref().map(|k| k.saver.clone()) else { return };
+        saver.settled().await;
+        self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+    }
+
+    /// The same at the end of a turn, but not longer than the user wants to wait.
+    async fn settle_unless_stopped(&mut self) {
+        let steer = self.steer.clone();
+        if steer.clone().unless_stopped(self.settle()).await.is_none() {
+            steer.begin();
         }
     }
 
@@ -641,14 +647,14 @@ impl Agent {
     /// could be lost. An error if another program has the session now, which waiting doesn't change.
     async fn wait_for_store(&mut self) -> Result<(), ModelError> {
         let mut pause = PAUSE;
-        while let Some(saver) = self.keep.as_ref().filter(|_| self.behind.is_some()).map(|k| k.saver.clone()) {
+        self.settle().await;
+        // What it refused doesn't change by waiting either. The user knows, and the next step tries it again.
+        while let Some(saver) = self.keep.as_ref().filter(|_| !self.may_start()).map(|k| k.saver.clone()) {
             saver.ready().await?;
             self.save();
-            match self.behind {
-                Some(Trouble::Away | Trouble::Busy) => tokio::time::sleep(pause).await,
-                Some(Trouble::Taken) => {}
-                // It is there and says no, which waiting doesn't change either. The user knows.
-                Some(Trouble::Refused) | None => return Ok(()),
+            self.settle().await;
+            if let Some(Trouble::Away | Trouble::Busy) = self.behind {
+                tokio::time::sleep(pause).await;
             }
             pause = (pause * 2).min(LONGEST_PAUSE);
         }
@@ -986,6 +992,9 @@ impl Agent {
             }
         };
         self.save();
+        if !matches!(end, Ok(Ended::Stopped)) {
+            self.settle_unless_stopped().await;
+        }
         end
     }
 
@@ -1138,6 +1147,7 @@ impl Agent {
 
     /// Lets hooks look at an answer that would end the turn. Says whether one of them sends the agent back to work.
     async fn sent_back(&mut self, answer: &str) -> bool {
+        self.settle().await;
         let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
         let mut back = false;
         for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
@@ -1209,6 +1219,7 @@ impl Agent {
         let shorter = steer.unless_stopped(shorter).await;
         if let Some(Some(shorter)) = shorter {
             self.replace(shorter);
+            self.settle_unless_stopped().await;
             return Compacting::Done;
         }
         (self.no_summary, self.next_try) = before;
@@ -1621,13 +1632,20 @@ impl Agent {
             }
             let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !waiting.is_empty() && !self.may_start());
             let back = async {
+                let Some(s) = &store else { return Ok(()) };
+                s.settled().await;
                 tokio::time::sleep(PAUSE).await;
-                if let Some(s) = &store { s.ready().await } else { Ok(()) }
+                s.ready().await
             };
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
                 back = back, if store.is_some() => match back {
-                    Ok(()) => self.save(),
+                    Ok(()) => {
+                        self.settle().await;
+                        if !self.may_start() {
+                            self.save();
+                        }
+                    }
                     Err(e) => for ask in waiting.drain(..) {
                         let _ = ask.to.send(Answered { text: e.message.clone(), error: true, images: vec![], ran: false });
                     }
@@ -1707,10 +1725,11 @@ impl Agent {
 
     /// Lets hooks look at the calls that are over. Their results are safe by now, also if the turn is dropped here.
     async fn look_back(&mut self) {
-        let over = std::mem::take(&mut self.over);
-        if over.is_empty() {
+        if self.over.is_empty() {
             return;
         }
+        self.settle().await;
+        let over = std::mem::take(&mut self.over);
         let (plugins, who, project) = (self.guard.hooks(), self.guard.who.clone(), self.guard.project());
         for o in &over {
             let call = Called {
