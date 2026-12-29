@@ -1004,6 +1004,11 @@ and Q29 ([prefix.rs](../crates/harness/tests/prefix.rs)). They use a stand-in fo
 tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphics card, on Windows, or with Strata.
 
 **Limits of what is built**
+- Q7, Q12: a setting whose start takes so long that no time is left to check it with what won before is left out, and the reason is shown.
+- Q11: what a server took is one sum for the cards and all other memory. If most of it is beside the card, a tune can wait up to 10 minutes for memory on the card that
+  it does not need.
+- Q20: which engine Strata starts is asked with `strata doctor`, which was only read in its source.
+- Q22: if the power goes off while `server.json` is written and you then edit it, all that is in it counts as set by you, and `undo` refuses.
 - Q23: memory is seen from what is free on the whole computer. A difference below 256 MB says nothing there, so it does not count. For a server that takes less than 5 GB,
   that is more than the 5%.
 - Q25: a script that the agent wrote and you let run can still change files, as with everything else you allow. A command that hands the program or the model to a program

@@ -46,7 +46,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Reading in larger parts"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("What it brings depends on the computer. Tuning can try it."),
+        choose: |_| Choice::Measure,
         tries: |f| {
             let large = f.computer.cards.iter().flatten().any(|c| c.memory_mb >= 24_000);
             if large { vec!["auto:16384".into(), "auto:32768".into()] } else { vec![] }
@@ -60,7 +60,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/strata.md#Guessing ahead"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave("What it brings depends on the computer. Tuning can try it."),
+        choose: |_| Choice::Measure,
         tries: |_| vec!["3".into(), "4".into()],
     },
 ];

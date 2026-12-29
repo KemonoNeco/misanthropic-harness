@@ -61,8 +61,6 @@ fn prompts(f: &Facts) -> Choice {
     }
 }
 
-const TUNE: &str = "What it brings depends on the computer. Tuning can try it.";
-
 fn none(_: &Facts) -> Vec<String> {
     vec![]
 }
@@ -83,7 +81,7 @@ fn if_processor(f: &Facts, values: impl FnOnce(u64, u64) -> Vec<u64>) -> Vec<Str
 }
 
 fn threads(f: &Facts) -> Choice {
-    Choice::leave(if on_processor(f) == Some(false) { "The whole model is on the card, so the processor has little to do." } else { TUNE })
+    if on_processor(f) == Some(false) { Choice::leave("The whole model is on the card, so the processor has little to do.") } else { Choice::Measure }
 }
 
 const REVIEW: &str = "2027-06-30";
@@ -164,7 +162,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Batch size"],
         review: REVIEW,
         blocked_by: &["batch-size"],
-        choose: |_| Choice::leave(TUNE),
+        choose: |_| Choice::Measure,
         // The server takes no more than `batch-size`, which is 2048.
         tries: |_| some(&["1024", "2048"]),
     },
@@ -176,7 +174,7 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Guessing ahead"],
         review: REVIEW,
         blocked_by: &[],
-        choose: |_| Choice::leave(TUNE),
+        choose: |_| Choice::Measure,
         // A model without layers for it does not start with `draft-mtp`.
         tries: |f| if f.model.guesses { some(&["ngram-mod", "draft-mtp"]) } else { some(&["ngram-mod"]) },
     },
@@ -188,11 +186,11 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Experts"],
         review: REVIEW,
         blocked_by: &["n-cpu-moe", "cpu-moe", "override-tensor"],
-        choose: |f| Choice::leave(match (f.model.experts, on_processor(f)) {
-            (false, _) => "The model is not a mixture of experts.",
-            (true, Some(false)) => "All experts fit on the card.",
-            _ => TUNE,
-        }),
+        choose: |f| match (f.model.experts, on_processor(f)) {
+            (false, _) => Choice::leave("The model is not a mixture of experts."),
+            (true, Some(false)) => Choice::leave("All experts fit on the card."),
+            _ => Choice::Measure,
+        },
         tries: |f| if f.model.experts && on_processor(f) == Some(true) && cards_mb(f) > Some(0) { some(&[""]) } else { vec![] },
     },
     Optimization {

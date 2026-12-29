@@ -416,3 +416,23 @@ fn nothing_but_its_own_file_knows_a_server_by_name() {
         assert!(!text.contains("llama") && !text.contains("strata"), "{path} names a server");
     }
 }
+
+/// What only a measurement can judge is not said to be tried where it is not.
+#[test]
+fn a_plan_says_of_each_setting_whether_tuning_tries_it() {
+    let mut seen = [0; 3];
+    for server in servers::all() {
+        let server = server.as_ref();
+        for (name, facts) in all_facts(server) {
+            for line in plan(server, &facts, &Now::default()).lines {
+                let tried = |also: &[String]| tries(server, &facts, &Now::default(), also).all.iter().any(|t| t.option == line.option);
+                let (alone, agreed) = (tried(&[]), tried(std::slice::from_ref(&line.option)));
+                let said = ["so tuning tries it", &format!("--also {}", line.option), "no value is known"].map(|s| line.why.contains(s));
+                assert_eq!((said[0], said[1]), (alone, agreed && !alone), "{name}: {line}");
+                assert!(!(said[2] && agreed), "{name}: {line}");
+                (0..3).for_each(|i| seen[i] += said[i] as u32);
+            }
+        }
+    }
+    assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+}

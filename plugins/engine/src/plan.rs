@@ -135,6 +135,16 @@ fn outdated(server: &dyn Server, facts: &Facts, now: &Now, option: &str, value: 
     (!counts).then(|| format!("It was only set along with {}, which tuning would not try with this model and computer. ", with.option))
 }
 
+/// What a plan says about a setting that only a measurement can judge.
+fn to_measure(facts: &Facts, o: &Optimization) -> String {
+    let how = match (o.answers, (o.tries)(facts).is_empty()) {
+        (_, true) => "and no value is known that could be better on this one.".into(),
+        (Answers::CanChange, _) => format!("and it can change answers. Tuning tries it with --also {}.", o.option),
+        _ => "so tuning tries it.".into(),
+    };
+    format!("What it brings depends on the computer, {how}")
+}
+
 pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
     let yours = &now.yours;
     let mut plan = Plan { lines: vec![], options: yours.clone() };
@@ -173,6 +183,7 @@ pub fn plan(server: &dyn Server, facts: &Facts, now: &Now) -> Plan {
         };
         match (out, choice) {
             (Some(why), _) | (None, Choice::Leave { why }) => line(None, State::Declined, past + &why),
+            (None, Choice::Measure) => line(None, State::Declined, past + &to_measure(facts, o)),
             (None, Choice::Use { value, .. }) if harmful(server, o.option, &value).is_some() => {
                 line(None, State::Declined, harmful(server, o.option, &value).unwrap_or_default().into());
             }
@@ -221,6 +232,7 @@ pub fn tries(server: &dyn Server, facts: &Facts, now: &Now, also: &[String]) -> 
         if values.is_empty() {
             let why = match (o.choose)(facts) {
                 Choice::Use { why, .. } | Choice::Leave { why } => why,
+                Choice::Measure => to_measure(facts, o),
             };
             not(None, State::Declined, format!("There is nothing to try. {why}"));
             continue;

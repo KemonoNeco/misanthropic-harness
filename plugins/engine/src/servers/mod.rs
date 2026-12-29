@@ -103,6 +103,8 @@ pub enum Aim {
 pub enum Choice {
     Use { value: String, why: String },
     Leave { why: String },
+    /// Only a measurement can tell.
+    Measure,
 }
 
 impl Choice {

@@ -334,7 +334,7 @@ impl fmt::Display for Identity {
 impl fmt::Display for Finding {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         writeln!(f, "{}", self.identity)?;
-        writeln!(f, "Noise:    {:.1}%", self.noise * 100.0)?;
+        writeln!(f, "Noise:    {:.1}% between the passes", self.noise * 100.0)?;
         let known = |s: Option<f64>| s.map_or("not known".into(), |c| format!("{:.0}%", c * 100.0));
         writeln!(f, "Memory:   {}", self.measured.memory_mb.map_or("not known".into(), |n| format!("{n} MB")))?;
         writeln!(f, "From the cache: {} for a follow-up, {} after a side task", known(self.measured.cached), known(self.measured.cached_after))?;
