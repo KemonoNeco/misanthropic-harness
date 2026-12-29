@@ -632,3 +632,195 @@ fn a_plan_says_of_each_setting_whether_tuning_tries_it() {
     }
     assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
 }
+
+/// The facts with the names that build 4ce0974 of llama-server has for what these tests set.
+fn real(mut f: Facts) -> Facts {
+    let names = [
+        "c ctx-size", "ngl gpu-layers n-gpu-layers", "dev device", "sm split-mode", "mg main-gpu", "fit", "fitc fit-ctx", "np parallel",
+        "kvu kv-unified no-kvu no-kv-unified", "kvo kv-offload nkvo no-kv-offload", "swa-full", "b batch-size", "ub ubatch-size",
+        "ctk cache-type-k", "ctv cache-type-v", "cmoe cpu-moe", "ncmoe n-cpu-moe",
+    ];
+    let names: Vec<Vec<String>> = names.iter().map(|all| all.split(' ').map(String::from).collect()).collect();
+    f.program.options.retain(|old| !names.iter().any(|new| new.contains(&old[0])));
+    f.program.options.extend(names);
+    f
+}
+
+fn need(f: &Facts, own: &[(&str, &str)]) -> u64 {
+    servers::need_mb(&Llama, f, &options(own)).unwrap()
+}
+
+/// The reason for a setting.
+fn why(f: &Facts, own: &[(&str, &str)], option: &str) -> String {
+    plan(&Llama, f, &yours(own)).lines.into_iter().find(|l| l.option == option).unwrap().why
+}
+
+fn size(f: &Facts, own: &[(&str, &str)]) -> Option<String> {
+    plan(&Llama, f, &yours(own)).options.remove("ctx-size")
+}
+
+/// Q11: without a size, the server begins with all that the model was made for. Only what is too much for a card, or for all memory
+/// of the computer, makes it take less.
+#[test]
+fn a_server_that_is_not_told_how_much_counts_with_what_it_would_take() {
+    let of = |model, card, memory| real(facts(&Llama, model, card, memory));
+    // The model, 131072 tokens with 128 KB each, and the work.
+    let all = 4_693 + 16_384 + 512;
+    assert_eq!(need(&of(0, 0, 32), &[]), all);
+    // All memory less one gigabyte, with a size in steps of 256 tokens. So much is hardly ever free.
+    for (model, memory) in [(0, 16), (1, 32), (2, 32)] {
+        let most = memory * 1024 - 1024;
+        let need = need(&of(model, 0, memory), &[]);
+        assert!((most - 65..=most).contains(&need), "{need} of {most}");
+    }
+    // It goes no lower than 4096 tokens, or what you say, and starts even if that does not fit.
+    assert_eq!(need(&of(3, 0, 16), &[]), 40_552 + 1_280 + 512);
+    assert_eq!(need(&of(3, 0, 16), &[("fit-ctx", "32768")]), 40_552 + 10_240 + 512);
+    // A card makes it smaller, unless you say how many layers go there. Then only their part has to fit.
+    assert_eq!(need(&of(0, 24, 16), &[]), 4_693 + 512 + 512);
+    assert_eq!((need(&of(0, 24, 16), &[("ngl", "0")]), need(&of(0, 24, 16), &[("ngl", "99")])), (all, all));
+    // 20 of 33 layers with 29952 tokens take 5113 MB, and 5120 MB of the card can be used.
+    assert_eq!(need(&of(0, 8, 32), &[("ngl", "20")]), 4_693 + 3_744 + 512);
+    // The conversation is beside the card, so it does not matter for it.
+    assert_eq!(need(&of(0, 24, 16), &[("nkvo", "")]), all);
+    // Without the card, all memory counts again. The same goes for a build that finds none.
+    let mut blind = of(0, 24, 16);
+    blind.program.devices = Some(vec![]);
+    assert_eq!((need(&of(0, 24, 16), &[("dev", "none")]), need(&blind, &[])), (need(&of(0, 0, 16), &[]), need(&of(0, 0, 16), &[])));
+    blind.model.experts = true;
+    assert_eq!(why(&blind, &[], "moe-cache-fit"), "This build of the server finds no graphics card.");
+    // Nothing is made smaller if you turn that off, or ask for all of it.
+    for own in [("fit", "off"), ("sm", "tensor"), ("ctx-size", "0"), ("c", "0")] {
+        assert_eq!((need(&of(0, 0, 16), &[own]), need(&of(0, 24, 16), &[own])), (all, all), "{own:?}");
+    }
+    // With a number of conversations, each gets as much, unless they share it.
+    assert_eq!(need(&of(0, 0, 64), &[("np", "2")]), 4_693 + 2 * 16_384 + 512);
+    assert_eq!((need(&of(0, 0, 64), &[("np", "2"), ("kvu", "")]), need(&of(0, 0, 64), &[("np", "2"), ("fit", "off")])), (all, all));
+    // What is not known is not made up.
+    let mut unknown = of(0, 24, 32);
+    unknown.computer.cards = None;
+    assert_eq!(need(&unknown, &[]), 4_693 + 512 + 512);
+    // A plan sets a size that fits also here, and says what would come without it.
+    assert_eq!(size(&of(1, 0, 32), &[]).as_deref(), Some("32768"));
+    assert!(why(&of(1, 0, 32), &[], "ctx-size").ends_with("Without it, the server makes room for 144128 tokens and does not look at how much memory is free."));
+    // On a card it does look.
+    for own in [&[][..], &[("ngl", "99")]] {
+        assert!(why(&of(0, 12, 32), own, "ctx-size").ends_with("shrinks the conversation to as little as 4096 tokens if memory is short."));
+    }
+}
+
+/// Q14: 0 is all that the model was made for, so it leaves nothing for earlier prompts here.
+#[test]
+fn a_size_of_0_is_the_largest_one() {
+    let f = real(facts(&Llama, 1, 0, 32));
+    assert_eq!(need(&f, &[("ctx-size", "0")]), need(&f, &[("ctx-size", "262144")]));
+    assert_eq!(why(&f, &[("ctx-size", "0")], "cache-ram"), why(&f, &[("ctx-size", "262144")], "cache-ram"));
+    assert_eq!(plan(&Llama, &f, &yours(&[("ctx-size", "0")])).options["cache-ram"], "0");
+}
+
+/// Q11 and Q14 with the sizes of Gemma 3 27B: 10 of 62 layers look back all the way, and the others over 1024 tokens.
+#[test]
+fn layers_with_a_window_keep_only_a_little_of_a_long_conversation() {
+    let mut f = real(facts(&Llama, 0, 24, 32));
+    (f.model.bytes, f.model.layers, f.model.token_bytes) = (16_896 * MB, Some(62), Some(62 * 8_192));
+    (f.model.window, f.model.window_bytes) = (1_024, 52 * 8_192);
+    let talk = |own: &[(&str, &str)]| need(&f, own) - 16_896 - 512;
+    // Four conversations share it, and 512 tokens are read in one go: 4608 tokens.
+    assert_eq!(talk(&[("c", "131072")]), 10_240 + 1_872);
+    assert_eq!((talk(&[("c", "4096")]), talk(&[("c", "131072"), ("swa-full", "")])), (62 * 32, 62 * 1_024));
+    // More that is read in one go, but no more than `batch-size`.
+    assert_eq!(talk(&[("c", "131072"), ("ub", "2048")]), 10_240 + 6_144 * 52 / 128);
+    assert_eq!(talk(&[("c", "131072"), ("ub", "2048"), ("b", "1024")]), 10_240 + 5_120 * 52 / 128);
+    // Two that share nothing keep 1536 tokens each, and one has no other beside it.
+    assert_eq!((talk(&[("c", "131072"), ("np", "2")]), talk(&[("c", "131072"), ("np", "1")])), (10_240 + 1_248, 10_240 + 624));
+    // It takes half with a type of half the size.
+    assert_eq!(talk(&[("c", "131072"), ("ctk", "f8_e4m3"), ("ctv", "f8_e4m3")]), 5_120 + 936);
+    // 32768 tokens fit on the card beside the model, so the processor has nothing to do.
+    assert_eq!((size(&f, &[]).as_deref(), why(&f, &[], "threads").as_str()), (Some("32768"), "The whole model is on the card, so the processor has little to do."));
+    // The smaller one with a long conversation leaves the memory of the computer alone.
+    (f.model.bytes, f.model.layers, f.model.token_bytes, f.model.window_bytes) = (7_475 * MB, Some(48), Some(393_216), 40 * 8_192);
+    f.computer.memory_mb = Some(16_384);
+    assert_eq!((size(&f, &[]).as_deref(), need(&f, &[("c", "131072")])), (Some("131072"), 7_475 + 8_192 + 1_440 + 512));
+    assert_eq!(plan(&Llama, &f, &yours(&[("c", "131072")])).options["cache-ram"], "2048");
+}
+
+/// Q11 and Q14: a conversation that you keep off the card fills the memory of the computer.
+#[test]
+fn a_conversation_that_you_keep_off_the_card_is_not_counted_as_on_it() {
+    let f = real(facts(&Llama, 0, 24, 16));
+    for own in ["no-kv-offload", "nkvo"] {
+        // 12288 MB are left beside the system, and 32768 tokens take 4096 MB of that.
+        assert_eq!(size(&f, &[(own, "")]).as_deref(), Some("32768"));
+        assert!(why(&f, &[(own, "")], "ctx-size").starts_with("Your settings keep the conversation off the card, so more would be slow to read."));
+        assert_eq!(Llama.on_cards(&f, &options(&[(own, ""), ("c", "32768")])), 4_693.0 / (4_693.0 + 4_096.0));
+        assert_eq!(tries(&Llama, &f, &yours(&[(own, "")]), &[]).all.iter().filter(|t| t.option.starts_with("threads")).count(), 3);
+    }
+    // These say that it is on the card.
+    for own in ["kvo", "kv-offload"] {
+        assert_eq!((size(&f, &[(own, "")]).as_deref(), Llama.on_cards(&f, &options(&[(own, "")]))), (Some("131072"), 1.0));
+    }
+    // All experts are on the card, wherever the conversation is.
+    let experts = |card| why(&real(facts(&Llama, 1, card, 64)), &[("nkvo", "")], "moe-cache-fit");
+    assert_eq!(experts(24), "All experts fit on the card.");
+    assert!(experts(16).contains("--also moe-cache-fit"));
+    // Where the model does not fit there, that is the reason.
+    assert!(why(&real(facts(&Llama, 1, 16, 64)), &[("nkvo", "")], "ctx-size").starts_with("Part of the model is not on a card"));
+}
+
+/// Q11 and Q14: what your settings leave out does not help.
+#[test]
+fn only_cards_that_the_server_may_use_count() {
+    let with = |model, cards: &[u64], devices: Option<&[(&str, u64)]>| {
+        let mut f = real(facts(&Llama, model, 24, 32));
+        let one = f.computer.cards.as_ref().unwrap()[0].clone();
+        f.computer.cards = Some(cards.iter().map(|gb| misan_plugin_engine::computer::Card { memory_mb: gb * 1024, ..one.clone() }).collect());
+        f.program.devices = devices.map(|all| all.iter().map(|(name, gb)| (name.to_string(), gb * 1024)).collect());
+        f
+    };
+    // A model with 22150 MB and 256 KB for each token. Both cards hold all of it, and one does not.
+    let two = with(2, &[24, 24], None);
+    assert_eq!(size(&two, &[]).as_deref(), Some("40960"));
+    for own in [&[("device", "CUDA0")][..], &[("dev", "CUDA1")], &[("split-mode", "none")], &[("sm", "none"), ("mg", "1")]] {
+        let one = with(2, &[24], None);
+        assert_eq!((size(&two, own), why(&two, own, "threads")), (size(&one, &[]), why(&one, &[], "threads")), "{own:?}");
+        // Of the 22150 + 8192 MB, no more than 24576 can be on that card.
+        let mut own = options(own);
+        own.insert("c".into(), "32768".into());
+        assert_eq!(Llama.on_cards(&two, &own), 24_576.0 / 30_342.0);
+    }
+    for own in [&[("device", "CUDA0,CUDA1")][..], &[("sm", "layer")], &[("mg", "1")]] {
+        assert_eq!((size(&two, own).as_deref(), Llama.on_cards(&two, &options(own))), (Some("40960"), 1.0), "{own:?}");
+    }
+    // The driver counts them in another order than the server, so the names tell which is which. Without them, the smaller one counts.
+    let devices = [("CUDA0", 24), ("CUDA1", 8)];
+    let (named, unnamed) = (with(0, &[8, 24], Some(&devices)), with(0, &[8, 24], None));
+    let sizes = |f: &Facts| [&[("dev", "CUDA0")][..], &[("dev", "CUDA1")], &[("sm", "none")], &[("sm", "none"), ("mg", "1")]].map(|own| size(f, own).unwrap());
+    assert_eq!(sizes(&named), ["131072", "32768", "131072", "32768"]);
+    assert_eq!(sizes(&unnamed), ["32768"; 4]);
+    assert_eq!(size(&named, &[]), size(&unnamed, &[]));
+}
+
+/// Q14: what is not known is no lack of memory.
+#[test]
+fn a_card_that_is_not_known_is_the_reason_also_if_you_keep_experts_off_it() {
+    let mut f = real(facts(&Llama, 1, 24, 64));
+    f.program.options.push(vec!["ot".into(), "override-tensor".into()]);
+    f.computer.cards = None;
+    for own in [&[][..], &[("cpu-moe", "")], &[("ncmoe", "20")], &[("ot", "exps=CPU")]] {
+        assert_eq!(why(&f, own, "ctx-size"), "How much memory this computer has could not be found out.", "{own:?}");
+    }
+}
+
+/// Q11: the setup of Strata can put the table and the experts into files of their own.
+#[test]
+fn what_lies_apart_from_the_model_file_is_held_too() {
+    let mut f = facts(&Strata, 0, 24, 128);
+    // The sizes of a real one: 5714 MB, a table with 48828 MB and experts with 64800 MB.
+    (f.model.bytes, f.model.table_bytes, f.model.token_bytes) = ((5_714 + 48_828 + 64_800) * MB, 48_828 * MB, None);
+    let need = |f: &Facts, own: &[(&str, &str)]| servers::need_mb(&Strata, f, &options(own)).unwrap() - 512;
+    assert_eq!((need(&f, &[]), need(&f, &[("ple-io", "ram")])), (5_714 + 64_800, 5_714 + 48_828 + 64_800));
+    // The table is no expert, so what is said for those does not hold for it.
+    assert_eq!(need(&f, &[("resident-budget-gib", "47")]), 47 * 1_024);
+    assert_eq!(need(&f, &[("resident-budget-gib", "47"), ("ple-io", "ram")]), 48_828 + 47 * 1_024);
+    assert_eq!(need(&f, &[("mmap-experts", ""), ("ple-io", "ram")]), 48_828);
+}

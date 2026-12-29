@@ -528,6 +528,9 @@ fn memory_on_a_card_that_the_settings_do_not_use_is_neither_counted_nor_waited_f
     let (off, on) = (went(0.0, taken).0, went(1.0, taken).0);
     assert_eq!((off.outcome, off.waited), (Outcome::Faster, 0));
     assert_eq!(on.waited, 600);
+    // Not even the gigabyte that a server leaves there is needed.
+    let small = went(0.0, [(0, 31_700, 1_700), (50, 31_000, 1_000)]).0;
+    assert_eq!((small.outcome, small.waited), (Outcome::Faster, 0));
 }
 
 /// Q11, for a server that fits itself to the card. It takes more than was worked out before, so on a card with less room it would

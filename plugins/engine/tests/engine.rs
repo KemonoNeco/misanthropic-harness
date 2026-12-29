@@ -7,7 +7,8 @@ use misan_plugin_engine::engine::Bench;
 use misan_plugin_engine::gguf::Model;
 use misan_plugin_engine::home::Home;
 use misan_plugin_engine::servers::{self, Facts, Options, Program};
-use misan_plugin_engine::tune::{Measured, Speeds};
+use misan_plugin_engine::tune::{Broke, Effort, Lab, Look, Measured, Speeds};
+use futures::future::BoxFuture;
 use misan_harness::guard::Answer;
 use misan_harness::model::Message;
 use misan_harness::settings::display;
@@ -397,9 +398,91 @@ fn the_needed_memory_is_the_model_its_conversations_and_the_work() {
     assert_eq!(need(&facts, &[("c", "32768")]), Some(4000 + 2048 + 512));
     assert_eq!(need(&facts, &[("ctx-size", "16384"), ("cache-type-k", "q8_0")]), Some(4000 + 784 + 512));
     assert_eq!(need(&facts, &[("ctx-size", "16384"), ("ctk", "q8_0"), ("ctv", "q8_0")]), Some(4000 + 544 + 512));
-    // Without a size of its own, the server makes do with 4096 tokens if it has to.
-    assert_eq!((need(&facts, &[]), need(&facts, &[("ctx-size", "0")])), (Some(4000 + 256 + 512), Some(4000 + 256 + 512)));
+    // Each of these numbers takes one byte, and nothing comes along.
+    assert_eq!(need(&facts, &[("ctx-size", "16384"), ("ctk", "f8_e4m3"), ("ctv", "f8_e4m3")]), Some(4000 + 512 + 512));
+    // Without a size of its own, the server makes do with 4096 tokens if it has to. But 0 asks for all that the model was made for.
+    let facts = Facts { model: Model { context: Some(131_072), ..facts.model }, ..facts };
+    assert_eq!((need(&facts, &[]), need(&facts, &[("ctx-size", "0")])), (Some(4000 + 256 + 512), Some(4000 + 8192 + 512)));
     assert_eq!(need(&Facts { model: Model::default(), ..facts }, &[("ctx-size", "16384")]), None);
+}
+
+/// A computer without a card, on which so much is free. It only counts what is started.
+struct Free {
+    mb: u64,
+    busy: Option<String>,
+    starts: Vec<Options>,
+}
+
+impl Lab for Free {
+    fn now(&self) -> Duration {
+        Duration::ZERO
+    }
+    fn look(&mut self) -> BoxFuture<'_, Look> {
+        let look = Look { busy: self.busy.clone(), free_mb: Some(self.mb), card_free_mb: None };
+        Box::pin(async move { look })
+    }
+    fn wait(&mut self, _: Duration) -> BoxFuture<'_, bool> {
+        panic!("it waits for memory that will never be free")
+    }
+    fn measure<'a>(&'a mut self, options: &'a Options, _: Duration) -> BoxFuture<'a, Result<Measured, Broke>> {
+        self.starts.push(options.clone());
+        Box::pin(async { Ok(Measured { samples: vec![Speeds { read: 100.0, write: 10.0, turn: 5.0 }; 3], ..Measured::default() }) })
+    }
+}
+
+/// Q11: without a card, a server that is not told how long a conversation can be fills the memory of the computer, whatever is free.
+/// What to do about it is said, and it works.
+#[tokio::test]
+async fn a_server_that_would_fill_the_memory_is_not_started_and_the_plan_helps() {
+    let w = World::new();
+    let open = async |own: Value| {
+        w.set(own);
+        let mut b = Bench::open(Home::new(w.home()), servers::all()).await.unwrap();
+        b.facts.computer = Computer { cards: Some(vec![]), memory_mb: Some(32_768), cores: Some(8), threads: Some(16), ..Computer::default() };
+        b.facts.model = Model { bytes: 4693 * 1_048_576, layers: Some(32), context: Some(131_072), token_bytes: Some(131_072), ..Model::default() };
+        b.facts.program.options.push(vec!["fit".into()]);
+        b
+    };
+    let b = open(json!({})).await;
+    let mut lab = Free { mb: 12_000, busy: None, starts: vec![] };
+    let why = "The server needs about 21589 MB of memory, and only 12000 MB are free. Nothing was started. Without ctx-size, it makes room for a conversation \
+        of 131072 tokens. This sets ctx-size 32768, which fits: misan-engine apply plan";
+    assert_eq!(b.bench(&mut lab).await.unwrap_err(), why);
+    assert_eq!(b.tune(&mut lab, Effort::QUICK, &[]).await.unwrap_err(), why);
+    assert!(lab.starts.is_empty());
+    // What keeps the computer busy can end, so a tune still waits for that.
+    lab.busy = Some("a game runs".into());
+    assert!(b.bench(&mut lab).await.unwrap_err().contains("a game runs"));
+    lab.busy = None;
+    // It does what was said, and then there is something to measure.
+    b.apply(&mut lab, b.from_plan().unwrap()).await.unwrap();
+    assert_eq!((lab.starts.len(), &lab.starts[0]["ctx-size"]), (1, &"32768".to_string()));
+    assert_eq!(w.options()["ctx-size"], "32768");
+    // If you asked for all of it, only you can change that.
+    let b = open(json!({"-c": 0})).await;
+    let why = b.bench(&mut lab).await.unwrap_err();
+    assert!(why.ends_with("With c 0, it makes room for a conversation of 131072 tokens. Set a ctx-size in server.json that fits."), "{why}");
+    // Where not even a short conversation fits, its length is not to blame.
+    let b = open(json!({})).await;
+    lab.mb = 5_000;
+    assert!(b.bench(&mut lab).await.unwrap_err().ends_with("and only 5000 MB are free. Nothing was started."));
+    // It starts where there is enough.
+    lab.mb = 22_000;
+    b.bench(&mut lab).await.unwrap();
+}
+
+/// Q15: people write options as they know them from the server, which takes no short name with two dashes.
+#[tokio::test(flavor = "multi_thread")]
+async fn short_names_reach_the_server_as_it_knows_them() {
+    let w = World::new();
+    w.set(json!({"-c": 8192, "t": 3, "threads-batch": 3}));
+    let said = w.run("bench").await.unwrap();
+    assert!(said.contains("Settings: c 8192, t 3, threads-batch 3") && said.contains("8192"), "{said}");
+    assert!(w.starts()[0].ends_with(" -c 8192 -t 3 --threads-batch 3"), "{:?}", w.starts());
+    // The file keeps what you wrote.
+    w.run("apply plan").await.unwrap();
+    assert!(w.options()["c"] == "8192" && w.options().get("ctx-size").is_none(), "{}", w.options());
+    assert!(w.starts()[1].contains(" -c 8192 "), "{:?}", w.starts());
 }
 
 /// Q9 and Q11 with a real process.

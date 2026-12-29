@@ -314,7 +314,8 @@ impl<'a> Tuning<'a> {
         // Other memory can't make up for a full card, since the server would only get slower. With less than it had, a server that
         // fits itself to the card also gets another context. How much of it goes on the cards is not known before the first start.
         let on_card = enough.map(|mb| (mb as f64 * on_cards) as u64 + LEAVES_MB);
-        let had_card = self.had.as_ref().and_then(|had| had.card_free_mb);
+        // Settings that keep all of it off the cards need nothing there.
+        let had_card = self.had.as_ref().filter(|_| on_cards > 0.0).and_then(|had| had.card_free_mb);
         let card = had_card.and_then(|had| lacks(on_card, Some(had), look.card_free_mb, "memory on the graphics card"));
         let enough = enough.or(need);
         let free = |look: &Look| look.free_for(enough.unwrap_or(u64::MAX), on_cards);

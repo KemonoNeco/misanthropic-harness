@@ -218,7 +218,7 @@ const CONTEXT: [&str; 4] = ["max-context", "max-ctx", "ctx", "context"];
 /// All names that look like options. The engine lists them in free text.
 fn options_in(help: &str) -> Vec<Vec<String>> {
     let words = help.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).filter_map(|w| w.strip_prefix("--"));
-    let all: std::collections::BTreeSet<_> = words.map(|w| w.trim_end_matches('-')).filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase())).collect();
+    let all: BTreeSet<_> = words.map(|w| w.trim_end_matches('-')).filter(|w| w.starts_with(|c: char| c.is_ascii_lowercase())).collect();
     let (context, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|w| CONTEXT.contains(w));
     let context = context.first().map(|_| CONTEXT.map(String::from).to_vec());
     rest.into_iter().map(|w| vec![w.to_string()]).chain(context).collect()
@@ -243,7 +243,7 @@ impl Server for Strata {
             // Strata only starts the engine, and the run config says how. A result depends on both, and nothing else names them.
             let engine = tokio::task::spawn_blocking(move || crate::home::program(&engine)).await.map_err(|e| e.to_string())??;
             let build = format!("{build}, engine {}, run config {}", &engine.sha256[..12], &stands_for(own)[..12]);
-            Ok(Program { build, options, given, written })
+            Ok(Program { build, options, given, written, ..Program::default() })
         })
     }
 
@@ -251,6 +251,24 @@ impl Server for Strata {
         let config = config(model)?;
         // `--pack` is a folder with what Strata made from it.
         file(&config, model, &["--native", "--model"]).ok_or("The run config does not name the file of the model.".into())
+    }
+
+    /// The table can lie in a file of its own, and the experts in the folder that Strata made from the model.
+    fn whole(&self, model: &Path, mut read: Model) -> Model {
+        let Ok(config) = config(model) else { return read };
+        let parts = self.weights(model).map(|first| gguf::parts(&first)).unwrap_or_default();
+        let size = |file: &Path| file.metadata().map_or(0, |m| m.len());
+        // A table in the file of the model is not used if another one is named.
+        if let Some(table) = file(&config, model, &["--ple-gguf"]).filter(|f| read.table_bytes == 0 && !parts.contains(f)) {
+            let bytes = gguf::read(&table).map(|t| t.table_bytes).ok().filter(|b| *b > 0).unwrap_or_else(|| size(&table));
+            read.table_bytes = bytes;
+            read.bytes += bytes;
+        }
+        // Where the file of the model has experts, the pack can hold a copy of them. Only one of the two is read.
+        if let Some(pack) = file(&config, model, &["--pack"]).filter(|_| !read.experts_inside) {
+            read.bytes += size(&pack.join("experts.bin"));
+        }
+        read
     }
 
     fn files(&self, model: &Path) -> Result<Vec<PathBuf>, String> {
@@ -264,23 +282,24 @@ impl Server for Strata {
     fn held(&self, facts: &Facts, options: &Options) -> u64 {
         let said = |option: &str| facts.program.value(option, options);
         // It reads the table from the disk, or through a cache that the system takes back, unless it is told to keep it in memory.
-        let table = if matches!(said("ple-io"), Some("ram" | "anon")) { 0 } else { facts.model.table_bytes };
-        let all = facts.model.bytes - table;
+        let table = if matches!(said("ple-io"), Some("ram" | "anon")) { facts.model.table_bytes } else { 0 };
+        let rest = facts.model.bytes - facts.model.table_bytes;
         // On a computer with little memory, the setup lets it read experts from the disk too. So many gigabytes of them stay in memory.
         if let Some(gb) = said("resident-budget-gib").or_else(|| said("ram-experts-gb")).and_then(|v| v.parse::<f64>().ok()) {
-            return all.min((gb * 1_073_741_824.0) as u64);
+            return table + rest.min((gb * 1_073_741_824.0) as u64);
         }
         // Or as many as there is room for, which can be none.
-        if ["mmap-experts", "ssd-experts", "resident-experts"].iter().any(|option| said(option).is_some()) { 0 } else { all }
+        if ["mmap-experts", "ssd-experts", "resident-experts"].iter().any(|option| said(option).is_some()) { table } else { table + rest }
     }
 
-    fn share(&self, facts: &Facts, options: &Options) -> f64 {
+    fn conversation(&self, facts: &Facts, options: &Options, tokens: u64) -> u64 {
         // How exactly it is kept. The last stands for those with about four bits (`setup.py`, `UD_FIT_KV_BYTES`).
-        match facts.program.value("kv", options) {
+        let share = match facts.program.value("kv", options) {
             None | Some("fp16" | "bf16") => 1.0,
             Some("int8" | "fp8" | "k8v8" | "q8_0" | "auto") => 0.5,
             Some(_) => 0.27,
-        }
+        };
+        (facts.model.token_bytes.unwrap_or(0) as f64 * tokens as f64 * share) as u64
     }
 
     fn context(&self) -> &'static str {
@@ -372,7 +391,7 @@ mod tests {
         assert_eq!(Strata.weights(&model).unwrap(), dir.path().join("packs/m.gguf"));
         let scratch = tempfile::tempdir().unwrap();
         let options = Options::from([("spec".into(), "3".into()), ("kv-grow".into(), String::new())]);
-        let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: scratch.path() }).unwrap();
+        let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, short: &BTreeSet::new(), scratch: scratch.path() }).unwrap();
         assert_eq!((&all[0], &all[1], &all[3], &all[4]), (&"serve".into(), &"--config".into(), &"--port".into(), &"5".into()));
         let copy: Value = serde_json::from_str(&std::fs::read_to_string(&all[2]).unwrap()).unwrap();
         assert_eq!((&copy["user_args"], &copy["other"], &copy["cwd"]), (&json!(["--kv-grow", "--spec", "3"]), &json!(1), &json!(dir.path())));
@@ -399,6 +418,37 @@ mod tests {
         assert_eq!(files(json!(["--native", "m-00001-of-00002.gguf"])), parts);
         assert_eq!(files(json!(["--native", "m-00001-of-00002.gguf", "--ple-gguf", "m-00002-of-00002.gguf"])), parts);
         assert_eq!(files(json!(["--native", "trunk.gguf", "--ple-gguf", "m-00002-of-00002.gguf"])), [at("trunk.gguf"), at("m-00002-of-00002.gguf")]);
+    }
+
+    /// Q11: with the paths that the setup writes for a pack that is ready made. It has experts in no other file.
+    #[test]
+    fn a_table_and_experts_in_files_of_their_own_belong_to_the_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let size = |name: &str, bytes: u64| {
+            std::fs::create_dir_all(at(name).parent().unwrap()).unwrap();
+            std::fs::File::create(at(name)).unwrap().set_len(bytes).unwrap();
+        };
+        size("pack/experts.bin", 68_000);
+        size("ple.gguf", 29_000);
+        let model = at("strata-m.json");
+        let whole = |more: Value, read: Model| {
+            let args = [json!(["--pack", "pack", "--native", "dense.gguf"]), more].iter().flat_map(|a| a.as_array().unwrap().clone()).collect::<Vec<_>>();
+            std::fs::write(&model, json!({"args": args}).to_string()).unwrap();
+            let m = Strata.whole(&model, read);
+            (m.bytes, m.table_bytes)
+        };
+        let dense = Model { bytes: 6_000, ..Model::default() };
+        let table = json!(["--native-dense-gguf", "dense.gguf", "--ple-gguf", "ple.gguf"]);
+        assert_eq!(whole(table.clone(), dense.clone()), (6_000 + 29_000 + 68_000, 29_000));
+        assert_eq!(whole(json!([]), dense.clone()), (6_000 + 68_000, 0));
+        // The file of the model can have both, and the others are copies then, or the same file.
+        let all = Model { bytes: 103_000, table_bytes: 29_000, experts_inside: true, ..Model::default() };
+        assert_eq!(whole(table, all.clone()), (103_000, 29_000));
+        assert_eq!(whole(json!(["--ple-gguf", "dense.gguf"]), Model { table_bytes: 0, ..all }), (103_000, 0));
+        // What is not there is not counted.
+        std::fs::remove_file(at("pack/experts.bin")).unwrap();
+        assert_eq!(whole(json!(["--ple-gguf", "gone.gguf"]), dense), (6_000, 0));
     }
 
     /// Q15: what somebody or a calibration set in the run config is told, so that a plan can leave it alone. It was refused once.
@@ -437,7 +487,7 @@ mod tests {
         let copy = |config: Value, options: &[(&str, &str)]| -> Value {
             std::fs::write(&model, config.to_string()).unwrap();
             let options = options.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect();
-            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: dir.path() }).unwrap();
+            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, short: &BTreeSet::new(), scratch: dir.path() }).unwrap();
             serde_json::from_str(&std::fs::read_to_string(&all[2]).unwrap()).unwrap()
         };
         let written = json!(["--native", "m.gguf", "--spec", "4", "--mtp"]);
@@ -597,7 +647,7 @@ mod tests {
             let options = Options::from([("max-context".into(), "4096".into())]);
             assert_eq!(tokens(&Strata, &facts, &options), Some(4096));
             let model = w.model();
-            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, scratch: w.0.path() }).unwrap();
+            let all = Strata.arguments(&Start { model: &model, port: 5, options: &options, short: &BTreeSet::new(), scratch: w.0.path() }).unwrap();
             let copy: Value = serde_json::from_str(&std::fs::read_to_string(&all[2]).unwrap()).unwrap();
             assert_eq!(copy["user_args"], json!([format!("--{name}"), "4096"]));
         }

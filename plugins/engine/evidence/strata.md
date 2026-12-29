@@ -26,8 +26,12 @@ Some models bring a table with one row for each token, in the second part of the
 on the disk and reads the rows that it needs, unless `--ple-io` is `ram` or `anon`. So it does not count for the memory. A result still depends on it, so its hash is
 part of the result.
 
+For the ready NVFP4 models, `--native` is a small file without experts. The table is a file of its own, and the experts lie in `experts.bin` in the folder of `--pack`
+(`terminal/setup.py`, `NVFP4_REPOS`). Both belong to the size of the model then. If the file of the model has experts itself, `experts.bin` is a copy and is not counted
+(`docs/DETAILS.md`). The file of `--embd-gguf` with 1.3 GB and the folder of `--mtp` with about 1 GB are not counted. The number is too low by that.
+
 On a computer with little memory, the setup also lets the engine read experts from the disk (`terminal/setup.py`). With `--resident-budget-gib` or `--ram-experts-gb`, only as
-many gigabytes as that count. With `--mmap-experts`, `--ssd-experts` or `--resident-experts`, how much is held is not known, so none of the model counts. The number is
+many gigabytes as that count, and the table if it is held. With `--mmap-experts`, `--ssd-experts` or `--resident-experts`, how much is held is not known, so nothing but such a table counts. The number is
 too low then, but nothing is refused that would run. Strata can also choose such a mode by itself at a start, which the harness does not see.
 
 `--kv` says how exactly a conversation is kept. `int8` and what is like it takes half of the memory, and the smaller kinds about a quarter.

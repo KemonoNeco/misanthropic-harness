@@ -11,7 +11,7 @@ use misan_harness::env::Env;
 use misan_harness::model::http::Api;
 use misan_harness::settings::{display, native};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -36,6 +36,10 @@ pub struct Program {
     pub build: String,
     /// The options that it knows. Names that mean the same option stand together.
     pub options: Vec<Vec<String>>,
+    /// Those of the names that it only takes with one dash.
+    pub short: BTreeSet<String>,
+    /// The graphics cards that it finds, as it names them, with their MB. `None` if it does not say.
+    pub devices: Option<Vec<(String, u64)>>,
     pub given: Given,
     /// All that this file sets, whoever chose it. What its setup chose is no wish of yours, so a plan and a tune may change it, but the
     /// server gets it all the same.
@@ -60,8 +64,12 @@ impl Program {
 
     /// The same, but not if one of them turns on what the other turns off.
     pub fn means(&self, a: &str, b: &str) -> bool {
-        let off = |name: &str| name.starts_with("no-");
-        off(a) == off(b) && self.same(a, b)
+        self.off(a) == self.off(b) && self.same(a, b)
+    }
+
+    /// Whether this name turns an option off, such as `no-kv-offload`, or `nkvo` where `kvo` turns it on.
+    fn off(&self, name: &str) -> bool {
+        name.starts_with("no-") || name.strip_prefix('n').is_some_and(|on| !on.is_empty() && self.same(name, on))
     }
 
     pub fn has(&self, option: &str) -> bool {
@@ -78,10 +86,23 @@ impl Program {
         self.given.options.iter().find(|(name, _)| self.same(name, option)).map(|(name, value)| (name.as_str(), value.as_deref()))
     }
 
-    /// The value that the server gets for this option: that of `options`, or else that of its own file, whoever chose it there.
+    /// The name and the value that the server gets for this option: those of `options`, or else those of its own file, whoever chose
+    /// them there.
+    fn gets<'a>(&'a self, option: &str, options: &'a Options) -> Option<(&'a str, &'a str)> {
+        self.set(option, options).or_else(|| match self.in_file(option) {
+            Some((name, value)) => Some((name, value?)),
+            None => self.set(option, &self.written),
+        })
+    }
+
+    /// The value that the server gets for this option.
     pub fn value<'a>(&'a self, option: &str, options: &'a Options) -> Option<&'a str> {
-        let value = |all| self.set(option, all).map(|(_, value)| value);
-        value(options).or_else(|| self.in_file(option).map_or_else(|| value(&self.written), |(_, value)| value))
+        self.gets(option, options).map(|(_, value)| value)
+    }
+
+    /// Whether this switch is turned on or off. `None` if nothing says so.
+    pub fn switch(&self, option: &str, options: &Options) -> Option<bool> {
+        self.gets(option, options).map(|(name, _)| self.off(name) == self.off(option))
     }
 }
 
@@ -171,6 +192,8 @@ pub struct Start<'a> {
     pub model: &'a Path,
     pub port: u16,
     pub options: &'a Options,
+    /// See [`Program::short`].
+    pub short: &'a BTreeSet<String>,
     /// A folder for files that the server needs only while it runs.
     pub scratch: &'a Path,
 }
@@ -185,6 +208,11 @@ pub trait Server: Send + Sync {
     /// The file with the weights. For a server that takes another file, that one names it.
     fn weights(&self, model: &Path) -> Result<PathBuf, String> {
         Ok(model.into())
+    }
+
+    /// The model with what lies apart from that file and is held in memory too.
+    fn whole(&self, _model: &Path, read: Model) -> Model {
+        read
     }
 
     /// All files that a result depends on, also those that are not held in memory.
@@ -234,9 +262,14 @@ pub trait Server: Send + Sync {
         1.0
     }
 
-    /// How much of [`Model::token_bytes`] a token takes with these settings: 1 if it is all of it.
-    fn share(&self, _facts: &Facts, _options: &Options) -> f64 {
-        1.0
+    /// How many bytes a conversation of so many tokens takes with these settings.
+    fn conversation(&self, facts: &Facts, _options: &Options, tokens: u64) -> u64 {
+        facts.model.token_bytes.unwrap_or(0).saturating_mul(tokens)
+    }
+
+    /// For how many tokens it makes room if [`Server::context`] is not set. Most make do with little if memory is short.
+    fn unsaid(&self, _facts: &Facts, _options: &Options) -> u64 {
+        LITTLE
     }
 
     /// Whether what it printed says that it had not enough memory.
@@ -266,25 +299,31 @@ pub fn tokens(server: &dyn Server, facts: &Facts, options: &Options) -> Option<u
     facts.program.value(server.context(), options)?.parse().ok().filter(|n| *n > 0)
 }
 
+/// What a server makes room for that is not told how much, and finds little memory.
+pub(crate) const LITTLE: u64 = 4_096;
+
+/// How many tokens a start makes room for.
+pub(crate) fn room(server: &dyn Server, facts: &Facts, options: &Options) -> u64 {
+    tokens(server, facts, options).unwrap_or_else(|| server.unsaid(facts, options))
+}
+
 /// What the model and a conversation of so many tokens hold with these settings, in bytes.
 pub(crate) fn holds(server: &dyn Server, facts: &Facts, options: &Options, tokens: u64) -> u64 {
-    let token = facts.model.token_bytes.unwrap_or(0) as f64 * server.share(facts, options);
-    server.held(facts, options) + (token * tokens as f64) as u64
+    server.held(facts, options).saturating_add(server.conversation(facts, options, tokens))
 }
+
+/// For the work itself.
+pub(crate) const WORK_MB: u64 = 512;
 
 /// How much memory a start needs, on the cards and beside them. `None` if the model does not say how large it is.
 pub fn need_mb(server: &dyn Server, facts: &Facts, options: &Options) -> Option<u64> {
-    /// For the work itself.
-    const WORK_MB: u64 = 512;
-    /// A server that is not told how much to hold makes do with little if memory is short.
-    const LITTLE: u64 = 4_096;
-    let tokens = tokens(server, facts, options).unwrap_or(LITTLE);
-    (facts.model.bytes > 0).then(|| holds(server, facts, options, tokens) / 1_048_576 + WORK_MB)
+    (facts.model.bytes > 0).then(|| holds(server, facts, options, room(server, facts, options)) / 1_048_576 + WORK_MB)
 }
 
-/// The options in arguments: `--name value`, or only `--name` for a switch.
-pub(crate) fn written(options: &Options) -> Vec<OsString> {
-    options.iter().flat_map(|(name, value)| [Some(format!("--{name}").into()), (!value.is_empty()).then(|| value.into())]).flatten().collect()
+/// The options in arguments: `--name value`, or only `--name` for a switch. A name in `short` gets one dash.
+pub(crate) fn written(options: &Options, short: &BTreeSet<String>) -> Vec<OsString> {
+    let dashes = |name: &String| if short.contains(name) { "-" } else { "--" };
+    options.iter().flat_map(|(name, value)| [Some(format!("{}{name}", dashes(name)).into()), (!value.is_empty()).then(|| value.into())]).flatten().collect()
 }
 
 fn variables() -> std::env::VarsOs {

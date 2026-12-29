@@ -22,7 +22,8 @@ const MEMORY: [u64; 3] = [16, 32, 64];
 /// A build that has all options that the harness knows.
 fn program(server: &dyn Server) -> Program {
     let known = server.optimizations().iter().map(|o| o.option).chain(server.harms().iter().map(|h| h.option));
-    Program { build: "1".into(), options: known.map(|o| vec![o.to_string()]).collect(), ..Program::default() }
+    // What a server does by itself depends on this one.
+    Program { build: "1".into(), options: known.chain(["fit"]).map(|o| vec![o.to_string()]).collect(), ..Program::default() }
 }
 
 pub fn facts(server: &dyn Server, model: usize, card: u64, memory: u64) -> Facts {

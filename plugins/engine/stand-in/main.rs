@@ -106,6 +106,13 @@ fn answer(to: &mut TcpStream, machine: &mut Machine) -> std::io::Result<()> {
     write!(to, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
 }
 
+/// The long name of an option, if it is written as `HELP` has it. As the real one, it takes no short name with two dashes.
+fn known(word: &str) -> Option<String> {
+    let names = |line: &str| line.split_whitespace().take_while(|w| w.starts_with('-')).map(|w| w.trim_end_matches(',').to_string()).collect::<Vec<_>>();
+    let all = HELP.lines().filter(|l| l.starts_with('-')).map(names).find(|all| all.iter().any(|name| name == word))?;
+    all.iter().find_map(|name| name.strip_prefix("--")).map(String::from)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args[0].as_str() {
@@ -115,13 +122,12 @@ fn main() {
     }
     let mut options = vec![];
     let mut all = args.iter().peekable();
-    while let Some(name) = all.next() {
-        let name = name.strip_prefix("--").unwrap_or_else(|| panic!("{name}"));
-        if !HELP.contains(&format!("--{name} ")) {
-            eprintln!("error: invalid argument: --{name}");
+    while let Some(word) = all.next() {
+        let Some(name) = known(word) else {
+            eprintln!("error: invalid argument: {word}");
             std::process::exit(1);
-        }
-        options.push((name.to_string(), all.next_if(|v| !v.starts_with("--")).cloned().unwrap_or_default()));
+        };
+        options.push((name, all.next_if(|v| known(v).is_none() && !v.starts_with("--")).cloned().unwrap_or_default()));
     }
     let of = |name: &str| options.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
     let model = of("model").unwrap();

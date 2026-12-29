@@ -3,6 +3,7 @@
 
 use futures::future::BoxFuture;
 use misan_plugin_engine::engine::Bench;
+use misan_plugin_engine::gguf::Model;
 use misan_plugin_engine::home::{Home, Own};
 use misan_plugin_engine::servers::*;
 use misan_plugin_engine::tune::{Broke, Effort, Lab, Look, Measured, Outcome, Speeds};
@@ -66,6 +67,10 @@ impl Server for Quill {
     fn files(&self, model: &Path) -> Result<Vec<PathBuf>, String> {
         let words = model.with_file_name("words.quill");
         Ok(std::iter::once(model.to_path_buf()).chain(Some(words).filter(|w| w.exists())).collect())
+    }
+    fn whole(&self, model: &Path, read: Model) -> Model {
+        let words = std::fs::metadata(model.with_file_name("words.quill")).map_or(0, |m| m.len());
+        Model { bytes: read.bytes + words, ..read }
     }
     fn on_cards(&self, facts: &Facts, options: &Options) -> f64 {
         facts.program.value("aside", options).map_or(1.0, |_| 0.0)
@@ -224,6 +229,11 @@ async fn a_result_hashes_each_file_that_belongs_to_the_model() {
     let one = hash().await;
     std::fs::write(dir.path().join("words.quill"), "another").unwrap();
     assert!(alone != one && one != hash().await);
+    // Its bytes belong to the size of the model.
+    let bytes = async || opened(&dir).await.facts.model.bytes;
+    let with = bytes().await;
+    std::fs::remove_file(dir.path().join("words.quill")).unwrap();
+    assert_eq!(with, bytes().await + 7);
 }
 
 /// Q20 and Q23: what nobody could find out, then or now, is no change. It neither keeps a tune from being used nor asks for a

@@ -179,7 +179,7 @@ pub async fn run_busy(args: &[String], servers: Vec<Box<dyn Server>>, agrees: &m
         show(&format!("The server is started without {}, since server.json holds its settings.", names.join(", ")));
     }
     let own = &b.settings.own;
-    let target = Target { program: own.program.clone(), model: own.model.clone(), port: own.port };
+    let target = Target { program: own.program.clone(), model: own.model.clone(), port: own.port, short: b.facts.program.short.clone() };
     if words == ["plan"] {
         show(&b.plan().to_string());
         return Ok(());

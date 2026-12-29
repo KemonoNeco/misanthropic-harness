@@ -5,8 +5,8 @@ use crate::computer::Computer;
 use crate::gguf::{self, Model};
 use crate::home::{self, Change, Home, Settings, Step};
 use crate::plan::{plan, shown, tries, Line, Now, Plan, State, Tries, Try};
-use crate::servers::{need_mb, tokens, Aim, Answers, Facts, Options, Server};
-use crate::tune::{recheck, tune, Broke, Effort, Lab, Measured, Need, Outcome, Recheck, Report};
+use crate::servers::{need_mb, tokens, Aim, Answers, Facts, Options, Server, LITTLE};
+use crate::tune::{recheck, tune, Broke, Effort, Lab, Look, Measured, Need, Outcome, Recheck, Report};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -54,6 +54,7 @@ impl Bench {
             }
             Err(e) => return Err(format!("The model {} can't be read: {e}.", misan_harness::settings::display(&weights))),
         };
+        let model = server.whole(&own.model, model);
         let facts = Facts { computer: Computer::look().await, model, program };
         let now = home.now(&settings, &facts.program)?;
         Ok(Bench { home, server, settings, facts, now })
@@ -123,6 +124,40 @@ impl Bench {
         })
     }
 
+    /// Why a start with these settings does not fit into what is free now.
+    fn too_large(&self, options: &Options, look: &Look) -> Option<String> {
+        let need = self.need(options)?;
+        let free = look.free_for(need.mb, need.on_cards).filter(|free| *free < need.mb)?;
+        let rest = if Some(free) < look.free_mb { " that it can use with these settings" } else { "" };
+        Some(format!("The server needs about {} MB of memory, and only {free} MB are free{rest}. Nothing was started.", need.mb))
+    }
+
+    /// The same if only the length of a conversation is to blame, which the server chose itself. Then waiting does not help, but this
+    /// says what does.
+    fn talks_too_long(&self, options: &Options, look: &Look) -> Option<String> {
+        let (server, facts, option) = (self.server.as_ref(), &self.facts, self.server.context());
+        let why = self.too_large(options, look).filter(|_| look.busy.is_none() && tokens(server, facts, options).is_none())?;
+        let with = |size: &str| {
+            let rest = options.iter().filter(|(name, _)| !facts.program.same(name, option));
+            rest.map(|(n, v)| (n.clone(), v.clone())).chain([(option.to_string(), size.to_string())]).collect::<Options>()
+        };
+        if self.too_large(&with(&LITTLE.to_string()), look).is_some() {
+            return None;
+        }
+        let room = server.unsaid(facts, options);
+        let begins = match facts.program.set(option, options) {
+            Some((name, value)) => format!("With {}, it", shown(name, value)),
+            None => format!("Without {option}, it"),
+        };
+        // The plan only sets it if you did not.
+        let planned = self.plan().options.get(option).cloned().filter(|size| *size != "0" && self.too_large(&with(size), look).is_none());
+        let what = match planned.filter(|_| facts.program.set(option, options).is_none()) {
+            Some(size) => format!("This sets {option} {size}, which fits: misan-engine apply plan"),
+            None => format!("Set a {option} in server.json that fits."),
+        };
+        Some(format!("{why} {begins} makes room for a conversation of {room} tokens. {what}"))
+    }
+
     /// Measures these settings once, after a look whether the computer is free and has enough memory.
     async fn once(&self, lab: &mut dyn Lab, options: &Options) -> Result<Measured, String> {
         let look = lab.look().await;
@@ -132,10 +167,8 @@ impl Bench {
         if look.free_mb.is_none() {
             return Err("How much memory is free could not be found out, so nothing was started.".into());
         }
-        let need = self.need(options);
-        if let Some((mb, free)) = need.and_then(|n| Some((n.mb, look.free_for(n.mb, n.on_cards).filter(|free| *free < n.mb)?))) {
-            let rest = if Some(free) < look.free_mb { " that it can use with these settings" } else { "" };
-            return Err(format!("The server needs about {mb} MB of memory, and only {free} MB are free{rest}. Nothing was started."));
+        if let Some(why) = self.talks_too_long(options, &look).or_else(|| self.too_large(options, &look)) {
+            return Err(why);
         }
         lab.measure(options, LONGEST).await.map_err(|b| match b {
             Broke::NoMemory(why) => format!("The server ran out of memory. {why}"),
@@ -163,6 +196,9 @@ impl Bench {
         }
         let _lock = self.home.lock()?;
         let options = &self.settings.own.options;
+        if let Some(why) = self.talks_too_long(options, &lab.look().await) {
+            return Err(why);
+        }
         // Before the first start, since the files could be replaced while it runs.
         let mut identity = self.identity(options, None).await?;
         let report = tune(lab, effort, options, &all, self.need(options)).await;
@@ -250,6 +286,9 @@ impl Bench {
         let last = self.measured()?;
         let _lock = self.home.lock()?;
         let options = &self.settings.own.options;
+        if let Some(why) = self.talks_too_long(options, &lab.look().await) {
+            return Err(why);
+        }
         let (verdict, measured) = recheck(lab, options, &last.measured, self.need(options)).await;
         if let (Recheck::Keep, Some(m)) = (&verdict, &measured) {
             self.home.rechecked(&self.settings, self.identity(options, m.context).await?)?;

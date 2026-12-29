@@ -20,21 +20,101 @@ const PROMPTS_MB: u64 = 8_192;
 
 const MB: u64 = 1_048_576;
 
-fn cards_mb(f: &Facts) -> Option<u64> {
-    Some(f.computer.cards.as_ref()?.iter().map(|c| c.memory_mb.saturating_sub(BESIDES_MB)).sum())
+/// Whether this build of the server sees no card, whatever the computer has.
+fn blind(f: &Facts) -> bool {
+    f.program.devices.as_ref().is_some_and(Vec::is_empty)
+}
+
+/// Whether the server uses no card at all.
+fn no_card(f: &Facts, o: &Options) -> bool {
+    f.program.value("device", o) == Some("none") || blind(f)
+}
+
+/// The memory of each card that the server may use. `None` if it is not known.
+fn cards(f: &Facts, o: &Options) -> Option<Vec<u64>> {
+    if no_card(f, o) {
+        return Some(vec![]);
+    }
+    let names = f.program.value("device", o).map(|all| all.split(',').map(str::trim).collect::<Vec<_>>());
+    let one = f.program.value("split-mode", o) == Some("none");
+    let all: Option<Vec<u64>> = f.computer.cards.as_ref().map(|all| all.iter().map(|c| c.memory_mb).collect());
+    if names.is_none() && !one {
+        return all;
+    }
+    // Only the server knows which card has which name. The driver can count them in another order.
+    if let Some(devices) = &f.program.devices {
+        let named = |name: &&str| devices.iter().find(|(n, _)| n == name).map(|(_, mb)| *mb);
+        let mut some: Vec<u64> = names.map_or_else(|| devices.iter().map(|(_, mb)| *mb).collect(), |names| names.iter().filter_map(named).collect());
+        if one {
+            let main = f.program.value("main-gpu", o).and_then(|v| v.parse().ok()).unwrap_or(0);
+            some = some.get(main).copied().into_iter().collect();
+        }
+        return Some(some);
+    }
+    let mut all = all?;
+    all.sort();
+    all.truncate(if one { 1 } else { names.map_or(0, |n| n.len()) });
+    Some(all)
+}
+
+fn cards_mb(f: &Facts, o: &Options) -> Option<u64> {
+    Some(cards(f, o)?.iter().map(|mb| mb.saturating_sub(BESIDES_MB)).sum())
+}
+
+/// How much of the layers can be on the cards with these settings, from 0 to 1.
+fn layers(f: &Facts, o: &Options) -> f64 {
+    if no_card(f, o) {
+        return 0.0;
+    }
+    // The first layer only goes there if the number is higher than that of all layers, since the end of the model counts as one.
+    layers_said(f, o).map_or(1.0, |n| (n as f64 / f.model.layers.map_or(1.0, |all| all as f64 + 1.0)).min(1.0))
+}
+
+/// It can also be `auto` or `all`, and a negative number means one of the two.
+fn layers_said(f: &Facts, o: &Options) -> Option<i64> {
+    f.program.value("n-gpu-layers", o)?.parse().ok().filter(|n| *n >= 0)
+}
+
+/// Whether your settings keep the conversation off the cards, also that of the layers that are there.
+fn talks_beside(f: &Facts, o: &Options) -> bool {
+    f.program.switch("no-kv-offload", o) == Some(true)
+}
+
+/// How many bytes of the model and a conversation of so many tokens can be on the cards, however large those are.
+fn for_cards(f: &Facts, o: &Options, tokens: u64) -> u64 {
+    (holds(&Llama, f, o, if talks_beside(f, o) { 0 } else { tokens }) as f64 * layers(f, o)) as u64
+}
+
+/// How many conversations are kept at once, and whether they share all the room.
+fn slots(f: &Facts, o: &Options) -> (u64, bool) {
+    match f.program.value("parallel", o).and_then(|v| v.parse().ok()).filter(|n| *n > 0) {
+        Some(n) => (n, f.program.switch("kv-unified", o) == Some(true)),
+        None => (4, true),
+    }
+}
+
+/// How many tokens a layer keeps that looks back only over a window: for each conversation that long, and for what is read in one go.
+fn within(f: &Facts, o: &Options, tokens: u64) -> u64 {
+    if f.program.switch("swa-full", o) == Some(true) {
+        return tokens;
+    }
+    let number = |option: &str| f.program.value(option, o).and_then(|v| v.parse::<u64>().ok()).filter(|n| *n > 0);
+    let at_once = number("ubatch-size").unwrap_or(512).min(number("batch-size").unwrap_or(2_048));
+    let (slots, shared) = slots(f, o);
+    let (rooms, each) = if shared { (1, slots) } else { (slots, 1) };
+    (tokens / rooms).min(f.model.window.saturating_mul(each).saturating_add(at_once).div_ceil(256).saturating_mul(256)) * rooms
 }
 
 /// How many tokens the conversation has that is reckoned with.
 fn size(f: &Facts, o: &Options) -> u64 {
-    tokens(&Llama, f, o).unwrap_or(LEAST)
+    tokens(&Llama, f, o).unwrap_or_else(|| Llama.unsaid(f, o).max(LEAST))
 }
 
 /// How many bytes of the model and a conversation of so many tokens are not on the cards.
 fn beside(f: &Facts, o: &Options, tokens: u64) -> Option<u64> {
-    let (all, share) = (holds(&Llama, f, o, tokens), Llama.on_cards(f, o));
     // If you keep all of it off the cards, it does not matter how large they are.
-    let room = if share == 0.0 { 0 } else { cards_mb(f)? * MB };
-    Some(all - ((all as f64 * share) as u64).min(room))
+    let room = if layers(f, o) == 0.0 { 0 } else { cards_mb(f, o)? * MB };
+    Some(holds(&Llama, f, o, tokens) - for_cards(f, o, tokens).min(room))
 }
 
 /// Whether the processor works on a part of the model.
@@ -44,19 +124,33 @@ fn on_processor(f: &Facts, o: &Options, tokens: u64) -> Option<bool> {
     if kept { Some(true) } else { beside(f, o, tokens).map(|bytes| bytes > 0) }
 }
 
+/// The same for the model without its conversation, if that is kept beside the cards anyway.
+fn model_on_processor(f: &Facts, o: &Options) -> Option<bool> {
+    on_processor(f, o, if talks_beside(f, o) { 0 } else { size(f, o) })
+}
+
 fn context(f: &Facts, o: &Options) -> Choice {
     let (Some(most), Some(_)) = (f.model.context, f.model.token_bytes.filter(|b| *b > 0)) else {
         return Choice::leave("The model file does not say how much the model can hold.");
     };
-    let (Some(slow), Some(memory)) = (on_processor(f, o, LEAST), f.computer.memory_mb) else {
+    let (Some(slow), Some(_), Some(memory)) = (on_processor(f, o, LEAST), beside(f, o, LEAST), f.computer.memory_mb) else {
         return Choice::leave("How much memory this computer has could not be found out.");
     };
     let (room, limit) = if slow { (memory.saturating_sub(SYSTEM_MB) * MB, SLOW_MOST) } else { (0, u64::MAX) };
     let sizes = [262_144, 131_072, 65_536, SLOW_MOST, LEAST].into_iter().filter(|s| *s < most).chain([most]);
     match sizes.filter(|s| *s <= limit && beside(f, o, *s).is_some_and(|bytes| bytes <= room)).max() {
         Some(size) => {
-            let place = if slow { "Part of the model is not on a card, so more would be slow to read." } else { "This is the most that fits on the card beside the model." };
-            Choice::set(size, format!("{place} Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short."))
+            let place = match slow {
+                true if talks_beside(f, o) && model_on_processor(f, o) == Some(false) => "Your settings keep the conversation off the card, so more would be slow to read.",
+                true => "Part of the model is not on a card, so more would be slow to read.",
+                false => "This is the most that fits on the card beside the model.",
+            };
+            let without = match Llama.unsaid(f, o) {
+                // What goes on a card is made to fit there.
+                most if most > size && beside(f, o, most) > Some(0) => format!("makes room for {most} tokens and does not look at how much memory is free."),
+                _ => "shrinks the conversation to as little as 4096 tokens if memory is short.".into(),
+            };
+            Choice::set(size, format!("{place} Without it, the server {without}"))
         }
         None => Choice::leave(format!("The model and a conversation of {} tokens don't fit into the memory of this computer.", LEAST.min(most))),
     }
@@ -207,14 +301,15 @@ const OPTIMIZATIONS: &[Optimization] = &[
         evidence: &["evidence/llama-cpp.md#Experts"],
         review: REVIEW,
         blocked_by: &["n-cpu-moe", "cpu-moe", "override-tensor"],
-        choose: |f, o| match (f.model.experts, on_processor(f, o, size(f, o))) {
+        choose: |f, o| match (f.model.experts, model_on_processor(f, o)) {
             (false, _) => Choice::leave("The model is not a mixture of experts."),
             (true, Some(false)) => Choice::leave("All experts fit on the card."),
-            _ if Llama.on_cards(f, o) == 0.0 => Choice::leave("Your settings keep all of the model off the card."),
+            _ if blind(f) => Choice::leave("This build of the server finds no graphics card."),
+            _ if layers(f, o) == 0.0 => Choice::leave("Your settings keep all of the model off the card."),
             _ => Choice::Measure,
         },
         tries: |f, o| {
-            let part = on_processor(f, o, size(f, o)) == Some(true) && Llama.on_cards(f, o) > 0.0 && cards_mb(f) > Some(0);
+            let part = model_on_processor(f, o) == Some(true) && layers(f, o) > 0.0 && cards_mb(f, o) > Some(0);
             if f.model.experts && part { some(&[""]) } else { vec![] }
         },
     },
@@ -272,8 +367,9 @@ const HARMS: &[Harm] = &[
     Harm { option: "spec-synth-rates", values: &[], why: "It is only for measuring, and its answers are wrong." },
 ];
 
-/// The names in the lines of `--help` that begin an option, such as `-c,    --ctx-size N   size of the prompt context`.
-fn options_in(help: &str) -> Vec<Vec<String>> {
+/// The names in the lines of `--help` that begin an option, such as `-c,    --ctx-size N   size of the prompt context`. They
+/// keep their dashes.
+fn names_in(help: &str) -> Vec<Vec<String>> {
     let mut all: Vec<Vec<String>> = vec![];
     let lines: Vec<&str> = help.lines().collect();
     for (i, line) in lines.iter().enumerate().filter(|(_, l)| l.starts_with('-') && !l.starts_with("-----")) {
@@ -284,8 +380,8 @@ fn options_in(help: &str) -> Vec<Vec<String>> {
         }
         let mut names = vec![];
         for word in line.split_whitespace() {
-            let name = word.trim_end_matches(',').trim_start_matches('-');
-            if !word.starts_with('-') || name.is_empty() {
+            let name = word.trim_end_matches(',');
+            if !word.starts_with('-') || without_dashes(name).is_empty() {
                 break;
             }
             names.push(name.to_string());
@@ -296,6 +392,33 @@ fn options_in(help: &str) -> Vec<Vec<String>> {
         all.push(names);
     }
     all
+}
+
+fn without_dashes(name: &str) -> String {
+    name.trim_start_matches('-').into()
+}
+
+fn options_in(help: &str) -> Vec<Vec<String>> {
+    names_in(help).iter().map(|all| all.iter().map(|name| without_dashes(name)).collect()).collect()
+}
+
+/// The server takes no name with other dashes than those that stand there, and has some with either.
+fn short_in(help: &str) -> BTreeSet<String> {
+    let (long, short): (BTreeSet<String>, BTreeSet<String>) = names_in(help).into_iter().flatten().partition(|name| name.starts_with("--"));
+    let short = short.iter().map(|name| without_dashes(name));
+    short.filter(|name| !long.contains(&format!("--{name}"))).collect()
+}
+
+/// The cards in what `--list-devices` prints, such as `  CUDA0: NVIDIA GeForce RTX 4090 (24080 MiB, 23000 MiB free)`. One without
+/// memory is no card but a library for the processor.
+fn devices_in(text: &str) -> Option<Vec<(String, u64)>> {
+    let lines = text.lines().skip_while(|l| l.trim() != "Available devices:").skip(1);
+    let device = |line: &str| {
+        let (name, rest) = line.strip_prefix("  ")?.split_once(": ")?;
+        let mb = rest.rsplit_once(" (")?.1.split_once(" MiB, ")?.0.parse().ok()?;
+        Some((name.to_string(), mb))
+    };
+    text.contains("Available devices:").then(|| lines.filter_map(device).filter(|(_, mb)| *mb > 0).collect())
 }
 
 /// From a line such as `version: 1.2.0-dev (build 9210, commit 4ce0974)`.
@@ -315,11 +438,17 @@ impl Server for Llama {
                 return Err(also_reads(&file));
             }
             let build = build_in(&version).ok_or("The server did not say which version it is.")?;
-            let options = options_in(&printed(self, program, &["--help"], &[]).await?);
+            let help = printed(self, program, &["--help"], &[]).await?;
+            let (options, short) = (options_in(&help), short_in(&help));
             if !options.iter().flatten().any(|n| n == "ctx-size") {
                 return Err("The server did not say which options it has. Is this llama-server?".into());
             }
-            Ok(Program { build, options, ..Program::default() })
+            let mut p = Program { build, options, short, ..Program::default() };
+            if p.has("list-devices") {
+                // Without an answer, the driver still says which cards there are.
+                p.devices = printed(self, program, &["--list-devices"], &[]).await.ok().and_then(|text| devices_in(&text));
+            }
+            Ok(p)
         })
     }
 
@@ -343,7 +472,7 @@ impl Server for Llama {
 
     fn arguments(&self, start: &Start) -> Result<Vec<OsString>, String> {
         let mut all: Vec<OsString> = vec!["--model".into(), start.model.into(), "--port".into(), start.port.to_string().into()];
-        all.extend(written(start.options));
+        all.extend(written(start.options, start.short));
         Ok(all)
     }
 
@@ -383,25 +512,77 @@ impl Server for Llama {
     }
 
     fn on_cards(&self, facts: &Facts, options: &Options) -> f64 {
-        if facts.program.value("device", options) == Some("none") {
-            return 0.0;
+        let (layers, tokens) = (layers(facts, options), room(self, facts, options));
+        let all = holds(self, facts, options, tokens).max(1) as f64;
+        let part = if talks_beside(facts, options) { layers * self.held(facts, options) as f64 / all } else { layers };
+        // What is free on cards that your settings leave out is of no use.
+        let sum = |cards: Vec<u64>| cards.iter().sum::<u64>();
+        let has = facts.computer.cards.iter().flatten().map(|c| c.memory_mb).sum();
+        match cards(facts, options).map(sum) {
+            Some(some) if some < has => part.min((some * MB) as f64 / all),
+            _ => part,
         }
-        // It can also be `auto` or `all`, and a negative number means one of the two.
-        let layers = facts.program.value("n-gpu-layers", options).and_then(|v| v.parse::<i64>().ok()).filter(|n| *n >= 0);
-        // The first layer only goes there if the number is higher than that of all layers, since the end of the model counts as one.
-        layers.map_or(1.0, |n| (n as f64 / facts.model.layers.map_or(1.0, |all| all as f64 + 1.0)).min(1.0))
     }
 
-    fn share(&self, facts: &Facts, options: &Options) -> f64 {
+    fn conversation(&self, facts: &Facts, options: &Options, tokens: u64) -> u64 {
         // With what comes along for each block of 32 numbers.
         let of = |option: &str| match facts.program.value(option, options) {
             Some("f32") => 2.0,
+            Some("f8_e4m3") => 0.5,
             Some("q8_0") => 34.0 / 64.0,
             Some("q5_0" | "q5_1") => 24.0 / 64.0,
             Some("q4_0" | "q4_1" | "iq4_nl") => 20.0 / 64.0,
             _ => 1.0,
         };
-        (of("cache-type-k") + of("cache-type-v")) / 2.0
+        let share = (of("cache-type-k") + of("cache-type-v")) / 2.0;
+        let (all, some) = (facts.model.token_bytes.unwrap_or(0), facts.model.window_bytes);
+        let bytes = all.saturating_sub(some) as f64 * tokens as f64 + some as f64 * within(facts, options, tokens) as f64;
+        (bytes * share) as u64
+    }
+
+    /// `--fit` begins with all that the model was made for, and only takes less if that is too much for the cards. Without a card, it
+    /// compares with all memory of the computer, however much of that is free (`common/fit.cpp`).
+    fn unsaid(&self, facts: &Facts, options: &Options) -> u64 {
+        let value = |option: &str| facts.program.value(option, options);
+        let Some(made_for) = facts.model.context else { return LITTLE };
+        // This says that you want all of it, and nothing is taken off then.
+        let all = value(self.context()) == Some("0");
+        if !facts.program.has("fit") {
+            // What such a build does by itself is not known.
+            return if all { made_for } else { LITTLE };
+        }
+        if matches!(value("fit"), Some("off" | "disabled" | "false" | "0")) || value("split-mode") == Some("tensor") {
+            return made_for;
+        }
+        let (slots, shared) = slots(facts, options);
+        let rooms = if shared { 1 } else { slots };
+        let full = made_for.saturating_mul(rooms);
+        if all {
+            return full;
+        }
+        let least = value("fit-ctx").and_then(|v| v.parse().ok()).unwrap_or(LITTLE).saturating_mul(rooms).min(full);
+        let no_card = no_card(facts, options) || (facts.computer.cards.as_ref().is_some_and(Vec::is_empty) && facts.program.devices.is_none());
+        let (left, used): (_, &dyn Fn(u64) -> u64) = if no_card {
+            // It leaves 1 GB of it, and the work takes some too.
+            let Some(memory) = facts.computer.memory_mb else { return full };
+            (memory.saturating_sub(1_024 + WORK_MB), &|tokens| holds(self, facts, options, tokens))
+        } else if layers_said(facts, options).is_some() || talks_beside(facts, options) {
+            // It only looks at what goes on the cards, so what you keep beside them is not made smaller.
+            let Some(left) = cards_mb(facts, options) else { return least };
+            (left, &|tokens| for_cards(facts, options, tokens))
+        } else {
+            return least;
+        };
+        let (left, low, high) = (left * MB, used(least), used(full));
+        if high <= left {
+            full
+        } else if low >= left {
+            least
+        } else {
+            // It takes the memory to grow evenly between the two.
+            let more = (full - least) as f64 * (left - low) as f64 / (high - low) as f64;
+            (least + more as u64) / (256 * rooms) * (256 * rooms)
+        }
     }
 
     fn no_memory(&self, printed: &str) -> bool {
@@ -440,6 +621,31 @@ mod tests {
         assert_eq!(names, ["h help usage", "kvo kv-offload nkvo no-kv-offload", "ot override-tensor", "c ctx-size", "cpu-strict", "spec-type", "context-shift no-context-shift"]);
         assert!(p.has("ctx-size") && p.same("c", "ctx-size") && !p.has("draft-max") && !p.has("other-option"));
         assert_eq!(build_in("warn: x\nversion: 1.2.0-dev (build 1, commit 4ce0974)\nbuilt with GNU").as_deref(), Some("1.2.0-dev (build 1, commit 4ce0974)"));
+    }
+
+    /// Q15: this server takes `-c` and `--ctx-size`, but not `--c`.
+    #[test]
+    fn each_name_is_sent_with_the_dashes_that_the_help_gives_it() {
+        let help = "-c,    --ctx-size N                     size of the prompt context\n\
+            -ngl,  --gpu-layers, --n-gpu-layers N   how many layers\n\
+            -fit,  --fit [on|off]                   whether to adjust\n\
+            -kvo,  --kv-offload, -nkvo, --no-kv-offload\n                                        whether to enable KV cache offloading\n";
+        let short = short_in(help);
+        assert_eq!(short.iter().collect::<Vec<_>>(), ["c", "kvo", "ngl", "nkvo"]);
+        let options = [("c", "4096"), ("ngl", "20"), ("fit", "off"), ("nkvo", ""), ("n-gpu-layers", "3")].map(|(n, v)| (n.to_string(), v.to_string())).into();
+        let all = Llama.arguments(&Start { model: Path::new("m.gguf"), port: 1, options: &options, short: &short, scratch: Path::new("s") }).unwrap();
+        assert_eq!(all, ["--model", "m.gguf", "--port", "1", "-c", "4096", "--fit", "off", "--n-gpu-layers", "3", "-ngl", "20", "-nkvo"]);
+        // A short name can turn off what another one turns on.
+        let p = Program { options: options_in(help), ..Program::default() };
+        assert!(p.means("nkvo", "no-kv-offload") && p.means("kvo", "kv-offload") && !p.means("nkvo", "kvo") && p.means("ngl", "n-gpu-layers"));
+    }
+
+    #[test]
+    fn the_cards_of_a_build_are_read_from_its_list() {
+        let list = "ggml: loaded\nAvailable devices:\n  CUDA0: NVIDIA GeForce RTX 4090 (24080 MiB, 23000 MiB free)\n  Vulkan1: AMD: a (b) (8176 MiB, 1 MiB free)\n  BLAS: OpenBLAS (0 MiB, 0 MiB free)\n";
+        assert_eq!(devices_in(list), Some(vec![("CUDA0".into(), 24_080), ("Vulkan1".into(), 8_176)]));
+        assert_eq!(devices_in("Available devices:\n  (none)\n"), Some(vec![]));
+        assert_eq!(devices_in("error"), None);
     }
 
     #[test]

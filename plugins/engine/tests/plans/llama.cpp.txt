@@ -1,5 +1,5 @@
 ## dense-8b-q4, no card, 16 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 81152 tokens and does not look at how much memory is free.
 chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, which is too much for a computer with 16384 MB.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -15,7 +15,7 @@ The server would get: cache-ram 2048, ctx-size 32768
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, no card, 32 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 131072 tokens and does not look at how much memory is free.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -31,7 +31,7 @@ The server would get: ctx-size 32768
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-8b-q4, no card, 64 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 131072 tokens and does not look at how much memory is free.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -303,7 +303,7 @@ The server would get: cache-ram 0
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, no card, 32 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 144128 tokens and does not look at how much memory is free.
 chosen  cache-ram 7168: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 7903 MB of the 32768 MB of this computer.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -319,7 +319,7 @@ The server would get: cache-ram 7168, ctx-size 32768
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## mixture-30b-q4, no card, 64 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 262144 tokens and does not look at how much memory is free.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -591,7 +591,7 @@ The server would get: cache-ram 0
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, no card, 32 GB of memory
-chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 16384: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 36096 tokens and does not look at how much memory is free.
 chosen  cache-ram 2048: The server would keep up to 8192 MB of earlier prompts, but the model, a conversation and the system leave only 2426 MB of the 32768 MB of this computer.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -607,7 +607,7 @@ The server would get: cache-ram 2048, ctx-size 16384
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-32b-q5, no card, 64 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 40960 tokens and does not look at how much memory is free.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.
@@ -895,7 +895,7 @@ The server would get: cache-ram 0
 Tuning could try: threads 6 with threads-batch 8, threads 4 with threads-batch 8, threads-batch 16, ubatch-size 1024, ubatch-size 2048, spec-type ngram-mod
 
 ## dense-70b-q4, no card, 64 GB of memory
-chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server shrinks the conversation to as little as 4096 tokens if memory is short.
+chosen  ctx-size 32768: Part of the model is not on a card, so more would be slow to read. Without it, the server makes room for 75008 tokens and does not look at how much memory is free.
 left    cache-ram: The 8192 MB for earlier prompts are fine here. They bring a conversation back after a side task.
 left    parallel: By itself, the server keeps four that share all the room, so a side task does not push out the main one.
 left    n-gpu-layers: By itself, the server puts as many on the card as fit, and moves the experts of a mixture first.

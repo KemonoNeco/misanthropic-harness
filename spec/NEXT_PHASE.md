@@ -1009,6 +1009,13 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
 - Q11: what a server took is one sum for the cards and all other memory. If the server itself puts most of it beside the card, a tune can wait up to 10 minutes for memory
   on the card that it does not need. Then the search ends, and it can wait as long once more before it checks what won. Layers that your settings keep off the card
   are not waited for, but experts that they keep off it are, since their size is not known.
+- Q11: some memory that a server takes is not counted, so a start can still run out of it: with llama.cpp the states that it keeps of a conversation with a model
+  that looks back only over a window or keeps a state of a fixed size (up to 32 for each slot, after the start), and a second model that guesses ahead. With Strata the
+  embedding and the draft layer in files of their own, and how many experts it holds with `--mmap-experts`, `--ssd-experts` or `--resident-experts`.
+- Q11: Llama 4 also looks back only over a window in most layers, but its header does not say so and the harness does not know it. All layers count in full, so a start with a long
+  conversation can be refused that would fit. `--fit-target` and `--kv-unified-per-slot` are not looked at.
+- Q11: how much llama.cpp takes without `ctx-size` is worked out as its `--fit` does, but with all memory of the cards instead of what is free there. A build without `--fit` counts with
+  4096 tokens, and so does one whose cards are not known.
 - Q11: a server that something else ended with a kill counts as out of memory, which is only the most likely reason. Windows ends no program for that, so there only
   what the server printed counts.
 - Q20: which engine Strata starts is asked with `strata doctor`, which was only read in its source.

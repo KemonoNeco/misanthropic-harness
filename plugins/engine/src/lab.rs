@@ -8,7 +8,7 @@ use futures::future::BoxFuture;
 use misan_harness::settings::{display, native};
 use misan_harness::tools::shell::kill;
 use process_wrap::tokio::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -33,6 +33,8 @@ pub struct Target {
     pub program: PathBuf,
     pub model: PathBuf,
     pub port: u16,
+    /// The names of options that take one dash.
+    pub short: BTreeSet<String>,
 }
 
 /// Whether something ended it that a program can't resist. Linux does that to one that takes much memory once that runs out. Then nothing
@@ -87,7 +89,7 @@ impl Printed {
 /// The command that starts the server with these settings. `own` gives it a group of its own, which can be killed as a whole.
 pub fn command(server: &dyn Server, target: &Target, options: &Options, scratch: &Path) -> Result<CommandWrap, String> {
     std::fs::create_dir_all(scratch).map_err(|e| format!("The folder {} can't be made: {e}.", display(scratch)))?;
-    let arguments = server.arguments(&Start { model: &target.model, port: target.port, options, scratch })?;
+    let arguments = server.arguments(&Start { model: &target.model, port: target.port, options, short: &target.short, scratch })?;
     Ok(CommandWrap::with_new(native(&target.program), |c| {
         c.args(arguments).stdin(Stdio::null());
         apart(server, &target.program, c);
@@ -292,7 +294,7 @@ mod tests {
     /// Q11: a card that does not say what is free is taken to be free, and known to be a card.
     #[test]
     fn what_is_free_on_the_cards_is_told_apart_also_if_the_driver_does_not_say_it() {
-        let target = Target { program: "p".into(), model: "m".into(), port: 1 };
+        let target = Target { program: "p".into(), model: "m".into(), port: 1, short: BTreeSet::new() };
         let cards = vec![Card { name: "Card".into(), memory_mb: 8_192, driver: "1".into() }];
         let server = crate::servers::all().remove(0);
         let lab = |cards| RealLab::new(server.as_ref(), target.clone(), Computer { cards, ..Computer::default() }, "s".into(), watch::channel(false).1);
