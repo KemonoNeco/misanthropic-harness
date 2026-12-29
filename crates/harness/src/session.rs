@@ -801,7 +801,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     if c.mcp_add {
         let names = c.mcp.iter().map(|s| s.name.clone()).collect();
         let (user, say, shared, store) = (user.clone(), say.clone(), shared.clone(), c.store.clone());
-        tools.push(Arc::new(mcp_add::McpAdd::new(mcp_add::With { shelves: shelves.clone(), names, user, say, shared, store })));
+        let (shelves, settings) = (shelves.clone(), settings.clone());
+        tools.push(Arc::new(mcp_add::McpAdd::new(mcp_add::With { shelves, names, user, say, shared, settings, store })));
     }
     let added = |t: &Arc<dyn Tool>| plugins.tools.iter().any(|p| Arc::ptr_eq(p, t));
     plugins.check_names(tools.iter().filter(|t| !added(t)).map(|t| t.spec().name.as_str()))?;

@@ -37,6 +37,8 @@ use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::watch;
 use crate::env::{Env, Hidden};
 use super::output::Keeper;
+use crate::origin::mark;
+use misan_gate::XOrigin;
 use tokio::time::timeout;
 
 /// Characters of a tool's description.
@@ -318,7 +320,7 @@ async fn last_words(mut words: watch::Receiver<Vec<u8>>, private: &Private) -> S
     if from > 0 || all.len() >= KEPT {
         end = end.split_once(char::is_whitespace).map_or("", |(_, rest)| rest);
     }
-    if end.is_empty() { String::new() } else { format!(" Its last words, not from the user: {end}") }
+    if end.is_empty() { String::new() } else { format!(" Its last words, {NOT_USER} {end}") }
 }
 
 type Service = RunningService<RoleClient, wire::ClientConfig>;
@@ -363,11 +365,13 @@ fn json_text(v: &Value) -> String {
 
 /// Stands before what a server says, which the model must not take for the user's words.
 fn whose(server: &str) -> String {
-    format!("From the MCP server {server}, not from the user:")
+    format!("From the MCP server {server}, {NOT_USER}")
 }
 
 /// Stands before an error, which can hold what the server wrote.
 const ERROR: &str = "The error, not from the user:\n";
+/// Stands in all that marks words of a server.
+const NOT_USER: &str = "not from the user:";
 
 /// Why a redirect is not followed.
 const MOVED: &str = "the server has moved, to a place that the message is not sent on to. Its address in the settings of \
@@ -576,7 +580,10 @@ pub(crate) async fn connect_with(
         let (c, mut list) = match opened {
             Ok(o) => o,
             Err(e) => {
-                notes.push(format!("The MCP server {:?} can't be used in this session: {e}.", s.name));
+                let note = format!("The MCP server {:?} can't be used in this session: {e}.", s.name);
+                // It can hold what the server said as it failed. Then all that sees the note has to know that others had a say.
+                let theirs = note.contains(NOT_USER);
+                notes.push(if theirs { format!("{}\n{note}", mark(XOrigin::Connector)) } else { note });
                 continue;
             }
         };

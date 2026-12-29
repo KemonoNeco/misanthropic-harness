@@ -11,7 +11,7 @@ use crate::effects;
 use crate::env::Env;
 use crate::guard::{hides, Approver, Shared};
 use crate::plugin::Say;
-use crate::settings::{display, native};
+use crate::settings::{clean, display, native, Settings};
 use crate::store::Store;
 use reqwest::Url;
 use serde::Deserialize;
@@ -37,6 +37,7 @@ pub(crate) struct With {
     pub user: Arc<dyn Approver>,
     pub say: Arc<Say>,
     pub shared: Arc<Shared>,
+    pub settings: Arc<Settings>,
     pub store: Option<Store>,
 }
 
@@ -97,11 +98,16 @@ impl With {
         if a.command.iter().chain(&a.args).chain(&a.url).any(|t| unseen(&t)) {
             return Err("The command, its args and the url must not hold line breaks or signs that can't be seen.".into());
         }
-        let (server, access, says) = match (&a.command, &a.url) {
+        let (server, access, mut says) = match (&a.command, &a.url) {
             (Some(program), None) => self.program(&name, program, a.args, project)?,
             (None, Some(url)) if a.args.is_empty() => self.address(&name, url)?,
             _ => return Err("Give either command, with its args, or url.".into()),
         };
+        // They go by the name, which the agent picked. The user may have made them for another server that had it.
+        let rules = self.settings.allowing_server(&name);
+        if !rules.is_empty() {
+            says += &format!("\nBy your rules, these tools of it can run without a question: {}", rules.join(", "));
+        }
         Ok(Proposal { server: Server { connect_time: CONNECT, deferred: Some(true), ..server }, access, says })
     }
 
@@ -123,7 +129,15 @@ impl With {
             if list.is_empty() { " none" } else { &list },
             display(&folder)
         );
-        let own = |p: &Path| p.canonicalize().is_ok_and(|p| project.canonicalize().is_ok_and(|all| p.starts_with(all)));
+        // Told, so that a link that leads elsewhere after the question is noticed. It is still started by its own path, which the
+        // Python of a virtual environment needs.
+        let real = found.canonicalize().map(|p| display(&p)).unwrap_or_default();
+        if real != display(&found) {
+            says += &format!("\nThis leads to: {real}");
+        }
+        let lies = |p: &Path| p.canonicalize().is_ok_and(|p| project.canonicalize().is_ok_and(|all| p.starts_with(all)));
+        // A link in the project counts too, wherever it leads, since the project says where that is.
+        let own = |p: &Path| lies(p) || clean(p).ancestors().any(lies);
         if own(&found) || args.iter().any(|a| own(&folder.join(a)) && folder.join(a).is_file()) {
             says += "\nPart of it is a file of the project, which an agent may have written.";
         }
@@ -244,7 +258,7 @@ impl Tool for McpAdd {
             // The answer may have taken long. The question can hold more, by plugins, and then its keys are hidden.
             let asked = job.says().unwrap_or_default();
             if !asked.ends_with(&p.says) && !asked.ends_with(&job.settings().env.hidden.hide(p.says.clone())) {
-                let text = "The program is another one now than the user was asked about, so it did not start. Propose it again.";
+                let text = "This is not what the user was asked about any more, so it did not start. Propose it again.";
                 return Output::error(text);
             }
             with.add(p.server, job).await.into()

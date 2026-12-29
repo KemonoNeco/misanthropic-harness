@@ -423,6 +423,15 @@ fn may_allow(r: &Rule, tool: &str) -> bool {
     !is_added(tool) || is_added(&r.name)
 }
 
+/// Whether a rule that lets tools run can be for one of this MCP server. One with a wildcard counts if that can stand for the rest.
+fn may_serve(r: &Rule, server: &str) -> bool {
+    let (rule, all) = (r.name.to_lowercase(), format!("mcp__{server}__").to_lowercase());
+    let sure = rule.split(['*', '?', '[', '{', '\\']).next().unwrap_or_default();
+    let open = sure.len() < rule.len() && all.starts_with(sure);
+    // Tools of a server get no path or command that a pattern could fit.
+    r.pattern.is_none() && may_allow(r, &all) && (open || sure.starts_with(&all) || format!("{rule}__") == all)
+}
+
 /// Characters that can start a second command, or send output to a file.
 fn is_simple(command: &str) -> bool {
     !command.contains([';', '|', '&', '\n', '\r', '`', '$', '(', ')', '{', '}', '<', '>'])
@@ -990,6 +999,12 @@ impl Settings {
         let rule = self.rule(rule, false)?;
         self.added.write().unwrap_or_else(PoisonError::into_inner).push(rule);
         Ok(())
+    }
+
+    /// The rules that can let tools of this MCP server run without a question, as the user wrote them.
+    pub(crate) fn allowing_server(&self, server: &str) -> Vec<String> {
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        self.allow.iter().chain(added.iter()).filter(|r| may_serve(r, server)).map(|r| r.text.clone()).collect()
     }
 
     pub fn ask(mut self, rule: &str) -> Result<Settings, String> {
@@ -1598,7 +1613,7 @@ fn leads_away(path: &Path, hops: u32) -> bool {
 }
 
 /// Removes `.` and `..` from the text of a path, as Windows does, so that a missing folder can't hide where it leads.
-fn clean(path: &Path) -> PathBuf {
+pub(crate) fn clean(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for c in path.components() {
         match c {
