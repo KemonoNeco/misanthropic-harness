@@ -1,0 +1,579 @@
+//! Services that fail on demand, and what then happens to the work. Nothing here goes to a network.
+
+use futures::future::BoxFuture;
+use misan_database::testing;
+use misan_database::Database;
+use misan_harness::agent::{Event, Listener};
+use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::local::LocalOnly;
+use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Usage};
+use misan_harness::record::{Recorder, Summary};
+use misan_harness::retry::{Patient, Retries};
+use misan_harness::review::Review;
+use misan_harness::session::{self, Config};
+use misan_harness::settings::{display, Settings};
+use misan_plugin_budget::{Budget, Money, Paid, Price};
+use misan_plugin_clearance::Clearance;
+use misan_plugin_failover::{Next, Order};
+use misan_testkit::{calls, says};
+use serde_json::json;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const SECRET: &str = "PRIVATE-7391";
+/// More than the first rest of a service that failed.
+const RESTED: Duration = Duration::from_secs(301);
+
+/// What a service does with one request.
+#[derive(Clone)]
+enum Does {
+    Says(Reply),
+    Fails(ModelError),
+    /// The start of a reply, which then breaks off.
+    BreaksOff(&'static str),
+    Hangs,
+}
+
+/// A service that does what its script says, then answers with its name. It keeps all that it was sent.
+struct Service {
+    name: String,
+    window: Option<u64>,
+    local: bool,
+    address: Option<String>,
+    script: Mutex<VecDeque<Does>>,
+    /// What it does when the script is over, instead of an answer.
+    always: Mutex<Option<Does>>,
+    asked: AtomicU32,
+    sent: Mutex<String>,
+}
+
+fn service(name: &str, script: Vec<Does>) -> Service {
+    Service {
+        name: name.into(),
+        window: None,
+        local: false,
+        address: None,
+        script: Mutex::new(script.into()),
+        always: Mutex::default(),
+        asked: AtomicU32::new(0),
+        sent: Mutex::default(),
+    }
+}
+
+fn cloud(name: &str, script: Vec<Does>) -> Arc<Service> {
+    Arc::new(service(name, script))
+}
+
+fn local(name: &str, script: Vec<Does>) -> Arc<Service> {
+    Arc::new(Service { local: true, ..service(name, script) })
+}
+
+fn down(name: &str, kind: ErrorKind) -> Arc<Service> {
+    let s = cloud(name, vec![]);
+    s.is_down(kind);
+    s
+}
+
+fn fails(kind: ErrorKind) -> Does {
+    Does::Fails(ModelError::new(kind, "it failed"))
+}
+
+fn busy(seconds: u64) -> Does {
+    Does::Fails(ModelError { retry_after: Some(Duration::from_secs(seconds)), ..ModelError::new(ErrorKind::RateLimit, "too much") })
+}
+
+impl Service {
+    fn asked(&self) -> u32 {
+        self.asked.load(Ordering::SeqCst)
+    }
+    fn sent(&self) -> String {
+        self.sent.lock().unwrap().clone()
+    }
+    fn is_down(&self, kind: ErrorKind) {
+        *self.always.lock().unwrap() = Some(fails(kind));
+    }
+    fn is_up(&self) {
+        *self.always.lock().unwrap() = None;
+    }
+}
+
+impl Model for Service {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn window(&self) -> Option<u64> {
+        self.window
+    }
+    fn is_local(&self) -> bool {
+        self.local
+    }
+    fn address(&self) -> Option<String> {
+        self.address.clone()
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        *self.sent.lock().unwrap() += &format!("{}\n{:?}\n", r.system, r.messages);
+        let does = self.script.lock().unwrap().pop_front().or_else(|| self.always.lock().unwrap().clone());
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            match does.unwrap_or_else(|| Does::Says(says(&self.name))) {
+                Does::Says(r) => {
+                    heard(&r.text);
+                    Ok(Reply { usage: Usage { input: 100, cached: None, output: 10 }, ..r })
+                }
+                Does::Fails(e) => Err(e),
+                Does::BreaksOff(text) => {
+                    heard(text);
+                    Err(ModelError::new(ErrorKind::Connection, "it broke off"))
+                }
+                Does::Hangs => std::future::pending().await,
+            }
+        })
+    }
+}
+
+/// Those of them that aren't here have a service with their own name.
+fn next(s: &Arc<Service>) -> Next {
+    Next { model: s.clone(), service: (!s.local).then(|| s.name.clone()) }
+}
+
+fn order(all: &[&Arc<Service>], may: impl Fn(&str) -> bool + Send + Sync + 'static) -> Order {
+    Order::new(all.iter().map(|s| next(s)).collect(), may).unwrap()
+}
+
+async fn ask(model: &dyn Model, text: &str) -> Result<Reply, ModelError> {
+    let messages = [Message::User(text.into())];
+    model.reply(Request { system: "", tools: &[], messages: &messages, max_output: None }, &mut |_: &str| {}).await
+}
+
+/// As each request of a session is asked, with the waits of the harness.
+async fn patiently(order: &Order, text: &str) -> Result<Reply, ModelError> {
+    ask(&Patient::new(Arc::new(order.clone()), Retries::default()), text).await
+}
+
+/// 4.7, first half.
+#[tokio::test(start_paused = true)]
+async fn with_the_first_service_down_the_second_gets_the_request_once() {
+    for kind in [ErrorKind::Connection, ErrorKind::Service, ErrorKind::Auth, ErrorKind::Credit] {
+        let (a, b, c) = (down("a", kind), cloud("b", vec![]), cloud("c", vec![]));
+        let order = order(&[&a, &b, &c], |_| true);
+        let since = tokio::time::Instant::now();
+        assert_eq!(patiently(&order, "hello").await.unwrap().text, "b", "{kind:?}");
+        assert_eq!((a.asked(), b.asked(), c.asked()), (1, 1, 0), "{kind:?}");
+        assert!(b.sent().contains("hello") && since.elapsed() < Duration::from_millis(100));
+        // It stays with the second for a while, and then the first gets another chance.
+        patiently(&order, "again").await.unwrap();
+        assert_eq!((a.asked(), b.asked()), (1, 2));
+        a.is_up();
+        tokio::time::sleep(RESTED).await;
+        assert_eq!(patiently(&order, "later").await.unwrap().text, "a");
+        assert_eq!((a.asked(), b.asked(), c.asked()), (2, 2, 0));
+    }
+}
+
+/// 4.7, the middle.
+#[tokio::test(start_paused = true)]
+async fn a_service_that_is_not_cleared_is_skipped() {
+    let (a, b, c) = (down("a", ErrorKind::Connection), cloud("b", vec![]), cloud("c", vec![]));
+    let cleared = Arc::new(Mutex::new(BTreeSet::from(["a".to_string(), "c".into()])));
+    let list = cleared.clone();
+    let order = order(&[&a, &b, &c], move |s| list.lock().unwrap().contains(s));
+    assert_eq!(patiently(&order, "hello").await.unwrap().text, "c");
+    assert_eq!((a.asked(), b.asked(), c.asked()), (1, 0, 1));
+    // It is asked again before each request, since the conversation goes on reading.
+    cleared.lock().unwrap().remove("c");
+    let e = patiently(&order, "again").await.unwrap_err();
+    assert!(e.may_pass() && b.asked() == 0 && c.asked() == 1, "{e}");
+    // Going back to the first is a switch too.
+    *cleared.lock().unwrap() = BTreeSet::from(["c".into()]);
+    a.is_up();
+    tokio::time::sleep(RESTED * 100).await;
+    let before = a.asked();
+    assert_eq!(patiently(&order, "later").await.unwrap().text, "c");
+    assert_eq!((a.asked(), b.asked()), (before, 0));
+}
+
+/// 4.7, the end.
+#[tokio::test(start_paused = true)]
+async fn with_none_left_the_work_waits() {
+    let (a, b) = (down("a", ErrorKind::Connection), cloud("b", vec![]));
+    // One request at a time, to see what whoever asks is told.
+    let one = order(&[&a, &b], |s| s == "a");
+    let e = ask(&one, "hello").await.unwrap_err();
+    assert!(e.may_pass() && e.retry_after.is_none(), "{e:?}");
+    // It waits, and goes on by itself once the service is back.
+    let wakes = a.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        wakes.is_up();
+    });
+    let since = tokio::time::Instant::now();
+    assert_eq!(patiently(&one, "hello").await.unwrap().text, "a");
+    assert!(since.elapsed() >= Duration::from_secs(5) && b.asked() == 0);
+
+    // If it would not even help to ask them, nothing goes out, and it still is no error for good.
+    let (a, b) = (down("a", ErrorKind::Auth), down("b", ErrorKind::Credit));
+    let two = order(&[&a, &b], |_| true);
+    let e = patiently(&two, "hello").await.unwrap_err();
+    assert!(e.kind == ErrorKind::Service && e.may_pass() && e.unread, "{e:?}");
+    assert!(e.message.contains("Nothing was sent") && e.message.contains("a: Auth") && e.message.contains("b: Credit"), "{e}");
+    assert_eq!((a.asked(), b.asked()), (1, 1));
+    // And later on they are.
+    b.is_up();
+    tokio::time::sleep(RESTED).await;
+    assert_eq!(patiently(&two, "hello").await.unwrap().text, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_wrong_request_or_a_refusal_goes_to_nobody_else() {
+    for kind in [ErrorKind::Rejected, ErrorKind::NotAllowed] {
+        let (a, b) = (cloud("a", vec![fails(kind)]), cloud("b", vec![]));
+        let order = order(&[&a, &b], |_| true);
+        let e = patiently(&order, "hello").await.unwrap_err();
+        assert!(e.kind == kind && e.message == "it failed", "{e}");
+        assert_eq!((a.asked(), b.asked()), (1, 0));
+        // It is no failure of the service, so the next request goes there again.
+        assert_eq!(patiently(&order, "hello").await.unwrap().text, "a");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_rest_that_the_service_asks_for_is_waited_for_and_a_long_one_is_not() {
+    let (a, b) = (cloud("a", vec![busy(30)]), cloud("b", vec![]));
+    assert_eq!(patiently(&order(&[&a, &b], |_| true), "hello").await.unwrap().text, "a");
+    assert_eq!((a.asked(), b.asked()), (2, 0));
+
+    let (a, b) = (cloud("a", vec![busy(900)]), cloud("b", vec![]));
+    let one = order(&[&a, &b], |_| true);
+    assert_eq!(patiently(&one, "hello").await.unwrap().text, "b");
+    tokio::time::sleep(RESTED).await;
+    assert_eq!(patiently(&one, "hello").await.unwrap().text, "b");
+    tokio::time::sleep(Duration::from_secs(700)).await;
+    assert_eq!(patiently(&one, "hello").await.unwrap().text, "a");
+
+    // One that never has time, but does not say how long, is no better.
+    let (a, b) = (down("a", ErrorKind::RateLimit), cloud("b", vec![]));
+    assert_eq!(patiently(&order(&[&a, &b], |_| true), "hello").await.unwrap().text, "b");
+    assert_eq!((a.asked(), b.asked()), (3, 1));
+
+    // Alone, the wait that it asked for holds, whatever number it sends.
+    let a = cloud("a", vec![busy(120)]);
+    let (alone, since) = (order(&[&a], |_| true), tokio::time::Instant::now());
+    assert_eq!(patiently(&alone, "hello").await.unwrap().text, "a");
+    assert!(since.elapsed() >= Duration::from_secs(120) && a.asked() == 2);
+    let (a, b) = (cloud("a", vec![busy(u64::MAX)]), cloud("b", vec![]));
+    assert_eq!(patiently(&order(&[&a, &b], |_| true), "hello").await.unwrap().text, "b");
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_that_fails_again_and_again_gets_ever_longer_rests() {
+    let (a, b) = (down("a", ErrorKind::Connection), cloud("b", vec![]));
+    let order = order(&[&a, &b], |_| true);
+    for _ in 0..24 * 60 {
+        patiently(&order, "hello").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+    // Once in 5 minutes would be 288 times in a day.
+    assert!((20..=30).contains(&a.asked()), "{}", a.asked());
+}
+
+#[tokio::test(start_paused = true)]
+async fn half_a_reply_is_void_and_the_next_one_answers() {
+    let (a, b) = (cloud("a", vec![Does::BreaksOff("The answ")]), cloud("b", vec![]));
+    let order = order(&[&a, &b], |_| true);
+    let messages = [Message::User("hello".into())];
+    let mut heard = String::new();
+    let r = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    // Within one request, only one of them is heard.
+    order.reply(r, &mut |t: &str| heard.push_str(t)).await.unwrap_err();
+    assert_eq!((heard.as_str(), b.asked()), ("The answ", 0));
+    assert_eq!(ask(&order, "hello").await.unwrap().text, "b");
+}
+
+/// The home of a budget and its price, where each token costs a cent.
+fn paid(home: &Path, model: Arc<Service>, limit: Money) -> Arc<Paid> {
+    let budget = Budget::open(&Database::open(testing::place(home)).unwrap(), &home.join("budget"), limit, 0).unwrap();
+    const CENT: u64 = 10_000_000_000;
+    let price = Price { input: CENT, cached: CENT, output: CENT };
+    Arc::new(Paid::new("cloud", &model.name.clone(), model, budget, price).holds(1_000).replies(100))
+}
+
+/// A refusal by the budget is no failure of the service. The dearer one behind it gets nothing, and the work waits for the first.
+#[tokio::test]
+async fn a_budget_that_is_used_up_leads_to_nobody_who_costs_more() {
+    let home = tempfile::tempdir().unwrap();
+    let (a, b, c) = (local("a", vec![fails(ErrorKind::Connection)]), cloud("b", vec![]), cloud("c", vec![]));
+    let dear = Next { model: paid(home.path(), b.clone(), Money::cents(1)), service: Some("b".into()) };
+    let one = Order::new(vec![next(&a), dear.clone(), next(&c)], |_| true).unwrap();
+    // The first is down, and the second may not be paid.
+    assert!(ask(&one, "hello").await.unwrap_err().may_pass());
+    let e = ask(&one, "hello").await.unwrap_err();
+    assert!(e.may_pass() && e.unread && e.message.contains("can cost"), "{e:?}");
+    assert_eq!((a.asked(), b.asked(), c.asked()), (1, 0, 0));
+    // So the first one is asked again as soon as whoever asks has waited.
+    assert_eq!(ask(&one, "hello").await.unwrap().text, "a");
+    assert_eq!((b.asked(), c.asked()), (0, 0));
+
+    // In the first place, it is what the user has to hear, and nobody takes over.
+    let one = Order::new(vec![dear, next(&c)], |_| true).unwrap();
+    let e = patiently(&one, "hello").await.unwrap_err();
+    assert!(e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent") && e.message.contains("can cost"), "{e}");
+    assert_eq!((b.asked(), c.asked()), (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_switch_for_local_models_holds_for_each_model_of_the_order() {
+    let switch = LocalOnly::new(["192.168.0.7"]).unwrap();
+    let (a, b) = (local("a", vec![]), cloud("b", vec![]));
+    let mut box_ = service("c", vec![]);
+    box_.address = Some("http://192.168.0.7:8080/v1".into());
+    let c = Arc::new(box_);
+    let one: Arc<dyn Model> = Arc::new(order(&[&a, &b, &c], |_| true));
+    let held = Patient::new(switch.model(one.clone()), Retries::default());
+    assert_eq!(ask(&held, "hello").await.unwrap().text, "a");
+    a.is_down(ErrorKind::Connection);
+    assert_eq!(ask(&held, "hello").await.unwrap().text, "c");
+    assert_eq!(switch.hold(async { (one.address(), one.is_local()) }).await, (c.address.clone(), false));
+    c.is_down(ErrorKind::Connection);
+    let e = ask(&held, "hello").await.unwrap_err();
+    assert!(e.may_pass() && b.asked() == 0, "{e}");
+    // Without the switch, the one in the cloud is fine.
+    assert_eq!(ask(&Patient::new(one, Retries::default()), "hello").await.unwrap().text, "b");
+
+    // If the first may not be asked at all, the user hears of that and nobody takes over.
+    let (b, a) = (cloud("b", vec![]), local("a", vec![]));
+    let e = switch.hold(patiently(&order(&[&b, &a], |_| true), "hello")).await.unwrap_err();
+    assert!(e.kind == ErrorKind::NotAllowed && e.message.contains("Nothing was sent"), "{e}");
+    assert_eq!((a.asked(), b.asked()), (0, 0));
+}
+
+#[test]
+fn an_order_says_what_its_models_say() {
+    let sized = |name, window| Arc::new(Service { window, ..service(name, vec![]) });
+    let (a, b, c) = (sized("a", Some(200_000)), sized("b", None), sized("c", Some(32_000)));
+    // A conversation that fits into the first has to fit into the next too.
+    let one = order(&[&a, &b, &c], |_| true);
+    assert_eq!((one.window(), one.name(), one.behind()), (Some(32_000), "a", "a".into()));
+    assert_eq!(order(&[&b], |_| true).window(), None);
+    assert!(order(&[&local("a", vec![]), &b], |_| true).is_local());
+
+    assert!(Order::new(vec![], |_| true).is_err());
+    // Without the name of its service, nobody would ask whether it is cleared.
+    let e = Order::new(vec![next(&a), Next { model: b, service: None }], |_| true).err().unwrap();
+    assert!(e.contains('b'), "{e}");
+}
+
+/// Agents that work at the same time share the order, and each is told the one that answered it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_of_many_agents_at_once_is_told_who_answered_it() {
+    let (a, b) = (cloud("a", vec![]), cloud("b", vec![]));
+    for n in 0..400 {
+        a.script.lock().unwrap().push_back(if n % 3 == 0 { fails(ErrorKind::Service) } else { Does::Says(says("a")) });
+    }
+    let shared = order(&[&a, &b], |_| true);
+    let wrong = Arc::new(AtomicU32::new(0));
+    let all = (0..16).map(|_| {
+        let (order, wrong) = (shared.clone(), wrong.clone());
+        tokio::spawn(async move {
+            for _ in 0..25 {
+                if let Ok(r) = ask(&order, "hello").await {
+                    wrong.fetch_add((order.name() != r.text || order.behind() != r.text) as u32, Ordering::SeqCst);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    });
+    futures::future::join_all(all).await.into_iter().for_each(|r| r.unwrap());
+    assert_eq!(wrong.load(Ordering::SeqCst), 0);
+
+    // The same within one task, where the requests are only polled in turn.
+    let (a, b) = (cloud("a", vec![fails(ErrorKind::Service)]), cloud("b", vec![]));
+    let order = order(&[&a, &b], |_| true);
+    let named = async || {
+        let r = ask(&order, "hello").await;
+        (r.map_or("a".into(), |r| r.text), order.name().to_string())
+    };
+    ask(&order, "hello").await.unwrap_err();
+    let all = futures::join!(named(), named(), named());
+    assert!([all.0, all.1, all.2].iter().all(|(who, name)| who == name));
+}
+
+struct User(Mutex<VecDeque<Answer>>);
+
+impl Approver for User {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        let answer = self.0.lock().unwrap().pop_front().unwrap_or(Answer::No);
+        Box::pin(async { answer })
+    }
+}
+
+/// A session in a project of its own, with what it told the user.
+struct World {
+    dir: tempfile::TempDir,
+    told: Arc<Mutex<Vec<String>>>,
+}
+
+impl World {
+    fn new() -> World {
+        let dir = tempfile::tempdir().unwrap();
+        for folder in ["project", "private", "store"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        std::fs::write(dir.path().join("private/a.txt"), SECRET).unwrap();
+        World { dir, told: Arc::default() }
+    }
+
+    fn config(&self, order: &Order) -> Config {
+        let settings = Settings::new(&self.dir.path().join("project")).unwrap();
+        let mut c = Config::new(Arc::new(order.clone()), settings, Arc::new(User(Mutex::default())));
+        c.skills.clear();
+        c.record = Recorder::to(&self.dir.path().join("record")).unwrap();
+        c.options.retries.waits = vec![Duration::from_millis(5); 5];
+        let told = self.told.clone();
+        c.options.events = Some(Listener::new(move |e| match e {
+            Event::Plugin { plugin, text, .. } => told.lock().unwrap().push(format!("{plugin}: {text}")),
+            Event::Restarted { why, .. } => told.lock().unwrap().push(format!("again: {why}")),
+            _ => {}
+        }));
+        c.plugins.push(Arc::new(order.clone()));
+        c
+    }
+
+    fn told(&self) -> Vec<String> {
+        std::mem::take(&mut self.told.lock().unwrap())
+    }
+
+    /// The lines of the record that are about models: what kind, and which model.
+    fn record(&self) -> Vec<(String, String)> {
+        let mut found = vec![];
+        for file in std::fs::read_dir(self.dir.path().join("record")).unwrap() {
+            for line in std::fs::read_to_string(file.unwrap().path()).unwrap().lines() {
+                let v: serde_json::Value = serde_json::from_str(line).unwrap();
+                let kind = v["kind"].as_str().unwrap();
+                if ["reply", "model_error"].contains(&kind) {
+                    found.push((kind.into(), v["model"].as_str().unwrap().into()));
+                }
+            }
+        }
+        found
+    }
+}
+
+/// R6: the user hears of a switch, there and back, and the record has each request once, under the model that got it.
+#[tokio::test]
+async fn a_switch_is_seen_by_the_user_and_in_the_record() {
+    let w = World::new();
+    let (a, b) = (cloud("a", vec![fails(ErrorKind::Credit)]), cloud("b", vec![]));
+    let order = order(&[&a, &b], |_| true);
+    let c = w.config(&order);
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("hello", &mut |_| {}).await.unwrap();
+    let told = w.told();
+    assert!(told.len() == 2 && told[0].starts_with("again: ") && told[0].contains("it failed"), "{told:?}");
+    assert!(told[1].starts_with("failover: ") && told[1].contains("b") && told[1].contains("it failed"), "{told:?}");
+    // No second word while it stays there.
+    agent.say("hello", &mut |_| {}).await.unwrap();
+    assert!(w.told().is_empty());
+    drop(agent);
+    let r = |kind: &str, model: &str| (kind.to_string(), model.to_string());
+    assert_eq!(w.record(), [r("model_error", "a"), r("reply", "b"), r("reply", "b")]);
+    let s = Summary::read(&w.dir.path().join("record")).unwrap();
+    assert_eq!((s.input_tokens, s.output_tokens, s.model_errors), (200, 20, 1));
+    assert_eq!((a.asked(), b.asked()), (1, 2));
+}
+
+/// The reviewer, a judge and summaries go through the same: an order for each, or that of the session.
+#[tokio::test]
+async fn a_reviewer_with_an_order_goes_on_with_the_next_one() {
+    let w = World::new();
+    let main = cloud("main", vec![Does::Says(calls(&[("Bash", json!({"command": "touch a.txt", "description": "Make a file"}))]))]);
+    let allows = Does::Says(says(r#"{"verdict": "allow", "reason": "fine"}"#));
+    let (a, b) = (down("a", ErrorKind::Connection), cloud("b", vec![allows]));
+    let mut c = w.config(&order(&[&main], |_| true));
+    let reviewer = order(&[&a, &b], |_| true);
+    c.review = Some(Review::By(Arc::new(reviewer.clone())));
+    c.plugins.push(Arc::new(reviewer));
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("hello", &mut |_| {}).await.unwrap();
+    drop(agent);
+    assert_eq!((a.asked(), b.asked()), (1, 1));
+    assert!(w.dir.path().join("project/a.txt").is_file());
+    let models: Vec<_> = w.record().into_iter().map(|(_, m)| m).collect();
+    assert_eq!(models, ["main", "a", "b", "main"]);
+    assert!(w.told().iter().any(|t| t.starts_with("failover: ")));
+}
+
+/// With the lists of the user: what a model here read on its own is kept from the service that would take over.
+#[tokio::test]
+async fn what_was_read_here_stays_here_when_the_local_model_fails() {
+    let w = World::new();
+    let at = |name: &str| w.dir.path().canonicalize().unwrap().join(name);
+    let lists = Clearance::open(&Database::open(testing::place(w.dir.path())).unwrap(), "clearance", None, &[at("store")]).unwrap();
+    for service in ["b", "c"] {
+        lists.allow(service, &at("project")).unwrap();
+    }
+    lists.allow("c", &at("private")).unwrap();
+    let read = calls(&[("Read", json!({"file_path": display(&at("private/a.txt"))}))]);
+    let a = local("a", vec![Does::Says(read), fails(ErrorKind::Service)]);
+    let (b, c) = (cloud("b", vec![]), cloud("c", vec![]));
+    let session = lists.session(false);
+    let each = [&a, &b, &c].map(|s| {
+        let Next { model, service } = next(s);
+        Next { model: session.main_model(model, service.as_deref()), service }
+    });
+    let asks = session.clone();
+    let order = Order::new(each.into(), move |s| asks.may_see(s)).unwrap();
+    let mut config = w.config(&order);
+    config.plugins.push(Arc::new(session));
+    // The user's yes to the file itself.
+    config.approver = Arc::new(User(Mutex::new([Answer::Yes].into())));
+    let mut agent = session::start(config).await.unwrap();
+    agent.say("hello", &mut |_| {}).await.unwrap();
+    assert_eq!((a.asked(), b.asked(), c.asked()), (2, 0, 1));
+    assert!(c.sent().contains(SECRET) && !b.sent().contains(SECRET));
+    let told = w.told().join("\n");
+    assert!(told.contains("not cleared"), "it was skipped without a word: {told}");
+}
+
+/// A stop by the user is no failure of the service.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_was_given_up_changes_nothing() {
+    let (a, b) = (cloud("a", vec![Does::Hangs]), cloud("b", vec![]));
+    let one = order(&[&a, &b], |_| true);
+    assert!(tokio::time::timeout(Duration::from_secs(9), ask(&one, "hello")).await.is_err());
+    assert_eq!((one.name(), ask(&one, "hello").await.unwrap().text.as_str()), ("a", "a"));
+
+    // Also in the record: what was stopped stands under the model that had it, not the first.
+    let w = World::new();
+    let (a, b) = (down("a", ErrorKind::Connection), cloud("b", vec![Does::Hangs]));
+    let two = order(&[&a, &b], |_| true);
+    let mut agent = session::start(w.config(&two)).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(9), agent.say("hello", &mut |_| {})).await;
+    drop(agent);
+    let r = |model: &str| ("model_error".to_string(), model.to_string());
+    assert_eq!(w.record(), [r("a"), r("b")]);
+}
+
+/// A list that can't be asked clears nobody.
+#[tokio::test(start_paused = true)]
+async fn an_answer_about_clearance_that_fails_is_a_no() {
+    let (a, b, c) = (down("a", ErrorKind::Connection), cloud("b", vec![]), local("c", vec![]));
+    let one = order(&[&a, &b, &c], |_| panic!("the lists are away"));
+    assert_eq!(patiently(&one, "hello").await.unwrap().text, "c");
+    assert_eq!(b.asked(), 0);
+}
+
+/// Long errors by a service neither fill the record nor break off in the middle of a letter.
+#[tokio::test(start_paused = true)]
+async fn a_long_error_is_cut() {
+    let long = Does::Fails(ModelError::new(ErrorKind::Auth, "\u{e4}".repeat(100_000)));
+    let (a, b) = (cloud("a", vec![]), cloud("b", vec![]));
+    for s in [&a, &b] {
+        *s.always.lock().unwrap() = Some(long.clone());
+    }
+    let e = patiently(&order(&[&a, &b], |_| true), "hello").await.unwrap_err();
+    assert!(e.message.contains("Nothing was sent") && e.message.len() < 3_000, "{}", e.message.len());
+}

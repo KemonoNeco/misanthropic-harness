@@ -2350,6 +2350,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-failover"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-database",
+ "misan-harness",
+ "misan-plugin-budget",
+ "misan-plugin-clearance",
+ "misan-testkit",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-fence"
 version = "0.1.0"
 dependencies = [
