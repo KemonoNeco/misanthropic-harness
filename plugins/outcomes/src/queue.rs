@@ -248,7 +248,8 @@ impl Queue {
 
     fn put(&self, case: &Case, key: &Key) -> io::Result<()> {
         let to = self.key(&case.id).ok_or_else(|| wrong("Only the program can add cases.".into()))?;
-        for folder in [Some(self.folder.join(CASES)), Some(self.folder.join(RESULTS)), self.keys.as_ref().map(|[ours, _]| ours.clone())].into_iter().flatten() {
+        let ours = self.keys.as_ref().map(|[ours, _]| ours.clone());
+        for folder in [Some(self.folder.join(CASES)), Some(self.folder.join(RESULTS)), ours].into_iter().flatten() {
             private_folder(&folder)?;
         }
         // The key first. A case without one could not be used or deleted.

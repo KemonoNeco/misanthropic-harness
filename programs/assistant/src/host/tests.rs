@@ -1132,3 +1132,46 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     assert_eq!(*lock(&t.front.posted), ["Tidied.", "Notes sorted."]);
     assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
 }
+
+/// For someone who talks with it elsewhere, whose program has no other way to ask.
+#[test]
+fn another_database_begins_only_once_the_owner_said_so() {
+    let home = misan_testkit::home();
+    let (dir, work) = (home.path(), tempfile::tempdir().unwrap());
+    let setup = |database: Option<&str>| Setup {
+        owner: OWNER,
+        model: Arc::new(Scripted::default()),
+        data: dir.join("data"),
+        database: database.map(|d| dir.join(d)),
+        project: None,
+        work: Some(work.path().into()),
+        mcp: vec![],
+        allow: vec![],
+        choices: Choices::default(),
+        web: false,
+        keys: vec![],
+        thinks: None,
+        efforts: vec![],
+        pause: Pause::default(),
+    };
+    for folder in ["first", "other"] {
+        misan_database::testing::bring_programs(&dir.join(folder).join("assistant-1")).unwrap();
+    }
+    let lists = |base: &Base| Choices::lists(base).unwrap().cleared().unwrap();
+    let base = setup(Some("first")).start(&|_| ()).unwrap();
+    Choices::lists(&base).unwrap().allow("far.example", work.path()).unwrap();
+    drop(base);
+    let why = setup(Some("other")).start(&|_| ()).err().unwrap().to_string();
+    assert!(why.contains("--accept-database") && !dir.join("other/assistant-1/data").exists(), "{why}");
+    // The one before is still the right one, also without its name.
+    assert_eq!(lists(&setup(None).start(&|_| ()).unwrap())["far.example"].len(), 1);
+
+    let told = Mutex::new(String::new());
+    drop(setup(Some("other")).accept(&|t| lock(&told).push_str(t)).unwrap());
+    let told = told.into_inner().unwrap();
+    assert!(told.contains("No folder is cleared") && told.contains(&setup(None).home().display().to_string()), "{told}");
+    let base = setup(None).start(&|_| ()).unwrap();
+    assert!(lists(&base).values().all(|all| all.is_empty()));
+    drop(base);
+    assert!(setup(Some("first")).start(&|_| ()).is_err());
+}

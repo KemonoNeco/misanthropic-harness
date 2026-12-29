@@ -103,7 +103,8 @@ pub(crate) enum End {
     Failed(String),
 }
 
-/// How a run ended, if that could not be saved in time, since the database was away or another program works now. Else it would count as a crash later.
+/// How a run ended, if that could not be saved in time, since the database was away or another program works now. Else it would
+/// count as a crash later.
 #[derive(Clone, Debug)]
 pub(crate) struct Unsaved {
     pub running: Running,
