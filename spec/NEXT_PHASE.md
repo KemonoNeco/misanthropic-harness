@@ -103,7 +103,7 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N62 | Traffic recording | N50, N65 | large | plugin | |
 | N63 | Approval history | N44, N65 | small | base | |
 | N64 | Security testing | N55, N62 | large | plugin, normally off | |
-| N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | |
+| N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | N65a, N65b and N65d, not yet run on Windows |
 
 ## Base and plugins
 

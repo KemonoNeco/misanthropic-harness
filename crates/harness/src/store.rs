@@ -939,7 +939,11 @@ impl Saver {
         let Some((at, _)) = all.into_iter().find(|(_, data)| without_keys(data, &self.hidden) == message) else { return Ok(()) };
         let change = "UPDATE events SET data = $3 WHERE id = $1 AND session = $2";
         t.run(change, values![at, &self.session, &json(&Message::User(String::new()))])?;
-        let which = if t.is_postgres() { "event = $1 AND session = $2" } else { "rowid IN (SELECT id FROM events WHERE id = $1 AND session = $2)" };
+        let which = if t.is_postgres() {
+            "event = $1 AND session = $2"
+        } else {
+            "rowid IN (SELECT id FROM events WHERE id = $1 AND session = $2)"
+        };
         t.run(&format!("DELETE FROM words WHERE {which}"), values![at, &self.session])?;
         let sql = "SELECT id, data FROM events WHERE session = $1 AND agent = $2 AND kind = 'fresh' AND id > $3";
         for (id, data) in t.rows(sql, values![&self.session, &self.agent, at], row)? {
@@ -1412,7 +1416,9 @@ mod tests {
             s.spawn(|| misan_database::testing::beside(&place, &format!(
                 "BEGIN; LOCK TABLE {of_one} IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(4); COMMIT"
             )));
-            let locked = format!("SELECT mode FROM pg_locks WHERE relation = '{of_one}'::regclass AND granted AND mode LIKE 'AccessEx%'");
+            let locked = format!(
+                "SELECT mode FROM pg_locks WHERE relation = '{of_one}'::regclass AND granted AND mode LIKE 'AccessEx%'"
+            );
             while misan_database::testing::ask(&place, &locked).is_empty() {
                 std::thread::sleep(Duration::from_millis(10));
             }

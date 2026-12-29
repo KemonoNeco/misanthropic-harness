@@ -300,8 +300,8 @@ $env:RUSTFLAGS = "-Clink-arg=/DEBUG"; $env:CARGO_PROFILE_DEV_DEBUG = "line-table
 One of the tests, `tests/layers.rs`, fails if the base ever depends on a plugin. There is no CI, so run the tests before
 merging, `scripts/base-alone.sh` to see that the base works without the crates for learning, and the proof below after a change to `crates/gate` or `spec/tool_rules.rs`.
 
-The harness is developed on Windows. On Linux it builds and most tests pass, but 13 tests in `guard.rs` and `tools.rs`
-fail there: most need PowerShell or Windows paths.
+The harness is developed on Windows. On Linux the tests pass too. `esc_stops_the_turn_and_a_message_steers_it` in `crates/tui` can fail there
+at random while others run beside it.
 
 The proof of the rule check needs Verus:
 

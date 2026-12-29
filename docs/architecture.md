@@ -105,28 +105,37 @@ wake-ups.
 **The server.** The user has nothing to install. At its first start, a program fetches a fixed version of PostgreSQL from GitHub (30 MB on
 Linux) and checks it against a sum that is in the source. Someone without a network can put the same archive into the folder. After that,
 no network is needed. The server belongs to this folder and this user. It only listens on this computer, on another port each time, and
-asks for a password that is made at random and lies in the folder. The first program starts it, others join, and the last one stops it. If
-a program is killed, the server goes on until the next one ends. On Windows it needs Microsoft's Visual C++ Redistributable, which many
-programs bring along. If that is missing, the error says where to get it. A program can also name a server that is there already, on this
-computer only.
+asks for a password that is made at random and lies in the folder. Before each connection, a program reads the port from the server's own
+file, and it only goes on if the other side can check the password without being told it. So whoever listens on the port of a server that is
+gone learns nothing. The first program starts the server, others join, and the last one stops it. If a program is killed, the server goes on
+until the next one ends. A program can also name a server that is there already, on this computer only.
+
+Where it can fail, and says so:
+- On Windows it needs Microsoft's Visual C++ Redistributable, which many programs bring along. The error says where to get it.
+- On Windows, letters in the name of the folder that the system's code page lacks can keep it from starting. Then another folder helps.
+- PostgreSQL refuses to run as root. So for root, it runs as the owner of the folder, or as `postgres` or `nobody`. That user has to be able
+  to enter the folder above it, so a folder below `/root` doesn't work.
 
 **The connection.** Each step is written through to the disk before the next, as before. The lock of a session belongs to the connection,
 so it is free as soon as the program is gone, however it ended. If the server or the line breaks off, the line is made again and the
 lock taken back, before anything is saved. A step that was saved while the answer got lost is not saved twice. Meanwhile, no request goes to
-a model and no call runs: the agent waits, tells the user so, and goes on by itself.
+a model, be it for a turn, a summary, a review or a helper, and no call runs: the agent waits, tells the user so once, and goes on by itself.
+The user can stop the turn while it waits. If another program took over the session, the turn ends instead, since nothing more could be saved.
 
-**What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the tables with text are written
-anew, and the old files are emptied. This is what stays:
+**What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the text around it is written
+anew, and the old files are emptied. The tables with text are split into 16 parts by session, and only the parts of this session are written.
+Whoever needs one of them waits meanwhile, and all other sessions go on. This is what stays:
 - The log of the database (`pg_wal`) can hold the text for a while. Our own server is told to delete the finished parts of its log at
   once. With a server that the user named, its settings decide.
 - As with any file that is deleted, the disk can still hold the bytes until something else is written there.
 - Rows are kept as long as another program is in the middle of something that it began before the deletion. The clean-up waits for that,
   for up to an hour. If it can't be done, or the program ends before, it is noted and done at the next start.
-- Others have to wait while a table is written anew, which takes longer the more was saved.
-- The old `sessions.db` keeps all of its text until the user deletes it.
+- If the clean-up fails, for example because the disk is full, that is noted too, and nobody is told.
+- The old `sessions.db`, and `sessions.db-wal` and `sessions.db-shm` if they are there, keep all of their text until the user deletes them.
 
-**Old sessions.** `crates/import` takes over a `sessions.db` once. Each session is read back and compared before it counts as arrived. The
-old file is only read.
+**Old sessions.** `crates/import` takes over a `sessions.db` once. Each session is read back and compared before it counts as arrived. One that
+can't be read is named with the reason, and the others arrive all the same. A session that was deleted since doesn't come back. The old file is
+only read.
 
 ## Memory
 

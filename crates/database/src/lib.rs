@@ -302,7 +302,8 @@ impl Database {
 
     fn on(place: Place) -> Database {
         let name = format!("misan {}", random());
-        Database(Arc::new(Inner { place, name, link: Mutex::new(None), had: false.into(), held: Mutex::default(), cleaning: Mutex::default() }))
+        let (link, had, held, cleaning) = (Mutex::new(None), false.into(), Mutex::default(), Mutex::default());
+        Database(Arc::new(Inner { place, name, link, had, held, cleaning }))
     }
 
     /// Makes the tables of this part of the harness, or brings them to the last of these steps. A step that was once in use

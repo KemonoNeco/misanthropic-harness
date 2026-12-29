@@ -241,7 +241,11 @@ impl Step<'_, '_> {
 
     /// How to ask whether a line of `words` belongs to the event `e`. With its session, only one part of the table is looked at.
     pub fn of_event(&self, words: &str) -> String {
-        if self.is_postgres() { format!("{words}.event = e.id AND {words}.session = e.session") } else { format!("{words}.rowid = e.id") }
+        if self.is_postgres() {
+            format!("{words}.event = e.id AND {words}.session = e.session")
+        } else {
+            format!("{words}.rowid = e.id")
+        }
     }
 
     /// The places of these words, the best first. `which` limits them to some events `e` in sessions `s`, with its values from
@@ -266,8 +270,10 @@ impl Step<'_, '_> {
             return Ok(vec![]);
         }
         // Rare words say more than common ones.
-        let sql = "SELECT (SELECT count(*) FROM words WHERE found @@ q::tsquery)::float8, (SELECT greatest(sum(greatest(reltuples, 0)), 1)::float8
-                   FROM pg_class WHERE oid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'words'::regclass)) FROM unnest($1::text[]) WITH ORDINALITY t(q, n) ORDER BY n";
+        let sql = "SELECT (SELECT count(*) FROM words WHERE found @@ q::tsquery)::float8,
+                          (SELECT greatest(sum(greatest(reltuples, 0)), 1)::float8 FROM pg_class
+                           WHERE oid IN (SELECT inhrelid FROM pg_inherits WHERE inhparent = 'words'::regclass))
+                   FROM unnest($1::text[]) WITH ORDINALITY t(q, n) ORDER BY n";
         let counts = w.rows(sql, &[&queries])?.iter().map(|r| (r.get(0), r.get(1))).collect::<Vec<(f64, f64)>>();
         let weights: Vec<f64> = counts.iter().map(|(n, all)| (1.0 + (all.max(*n) - n + 0.5) / (n + 0.5)).ln()).collect();
         // The words may be in different parts of a long text.
