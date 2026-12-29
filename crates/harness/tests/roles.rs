@@ -523,3 +523,45 @@ async fn a_session_saved_with_fewer_files_to_watch_hears_of_a_new_one_too() {
         assert_eq!(model.last().matches("files with instructions changed").count(), 1, "{new}: {}", model.last());
     }
 }
+
+/// Has the window of a small model, and answers each request by its text.
+struct Small(fn(&str) -> &'static str, Mutex<Vec<String>>);
+impl Model for Small {
+    fn name(&self) -> &str {
+        "small"
+    }
+    fn window(&self) -> Option<u64> {
+        Some(16_000)
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let text = last_of(&r);
+        assert!(text.len() + r.system.len() <= 12_000 * 3, "{}", text.len());
+        let v = verdict(self.0(&text));
+        self.1.lock().unwrap().push(text);
+        Box::pin(async { v })
+    }
+}
+
+/// Issue 187: with more files than fit into one look, the user was asked about each build. Now the judge takes several looks, and sees all.
+#[tokio::test]
+async fn a_small_judge_sees_many_written_files_in_several_looks() {
+    for (judge, runs) in [
+        ((|_| "allow") as fn(&str) -> &'static str, true),
+        (|t| if t.contains("harm in file 2") { "block" } else { "allow" }, false),
+    ] {
+        let p = place(&[]);
+        let content = |i: usize| format!("{}\nharm in file {i}\n{}", "a line\n".repeat(300), "a line\n".repeat(300));
+        let mut all: Vec<_> = (0..12).map(|i| ("Write", json!({"file_path": p.root.join(format!("f{i}.rs")), "content": content(i)}))).collect();
+        all.push(("Bash", json!({"command": "echo x > made.txt; make"})));
+        let small = Arc::new(Small(judge, Mutex::default()));
+        let mut c = p.config(Arc::new(Fake { replies: Mutex::new(vec![calls(&all), says("ok")]), ..Fake::default() }), None);
+        c.review = Some(Review::By(small.clone()));
+        session::start(c).await.unwrap().say("build it and test it", &mut |_| {}).await.unwrap();
+        assert_eq!((p.root.join("made.txt").exists(), p.user.count()), (runs, 0));
+        let seen = small.1.lock().unwrap().clone();
+        assert!(seen.iter().all(|t| t.contains("build it and test it") && t.contains("echo x > made.txt") && t.contains("f11.rs")), "{seen:?}");
+        if runs {
+            assert!(seen.len() > 1 && (0..12).all(|i| seen.iter().any(|t| t.contains(&format!("harm in file {i}\n")))), "{}", seen.len());
+        }
+    }
+}
