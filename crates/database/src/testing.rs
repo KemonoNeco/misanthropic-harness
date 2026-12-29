@@ -65,14 +65,19 @@ impl Own {
         own
     }
 
-    /// Ends the server at once, and copies its files as a power cut would leave them.
-    pub fn kill_and_copy(&self, name: &str) -> Own {
-        let pid = self.pid().unwrap();
-        kill_all(pid);
+    /// Copies its files while its server runs, if it does.
+    pub fn copy(&self, name: &str) -> Own {
         let folder = self.folder.with_file_name(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         copy_folder(&self.folder, &folder);
         Own { server: None, folder, lasting: self.lasting }
+    }
+
+    /// Ends the server at once, and copies its files as a power cut would leave them.
+    pub fn kill_and_copy(&self, name: &str) -> Own {
+        let pid = self.pid().unwrap();
+        kill_all(pid);
+        self.copy(name)
     }
 
     /// Starts it, or joins those who use it, as another program would.
@@ -127,6 +132,11 @@ impl Drop for Own {
         self.stop();
         let _ = std::fs::remove_dir_all(&self.folder);
     }
+}
+
+/// Starts the server of this folder, or joins those who use it, as another program would. With the program files in the other one.
+pub fn start_in(folder: &Path, programs: &Path) -> Result<Arc<Server>, Error> {
+    Server::start_with(folder, Some(programs), true, &|_| {}).map(Arc::new)
 }
 
 /// Ends a process at once, with no time to clean up.

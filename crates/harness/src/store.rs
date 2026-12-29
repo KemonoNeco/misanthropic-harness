@@ -244,6 +244,14 @@ impl Store {
         &self.0.folder
     }
 
+    /// The folder of our own database server, if there is one. It can lie anywhere.
+    pub(crate) fn server(&self) -> Option<&Path> {
+        match &self.0.db {
+            Db::Postgres(db) => db.place().folder(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn db(&self) -> &Db {
         &self.0.db
     }

@@ -149,6 +149,53 @@ async fn a_session_goes_on_though_the_server_is_killed_at_any_step_and_nothing_i
     assert_eq!(std::fs::read_dir(&root).unwrap().count(), files, "nothing runs by itself");
 }
 
+/// Its password opens all sessions, and its files hold them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_neither_reads_nor_changes_the_folder_of_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = project(&dir);
+    let own = Own::new("guarded [1]");
+    let store = Store::in_database(&dir.path().join("store"), own.place()).unwrap();
+    let folder = own.folder.canonicalize().unwrap();
+    let (password, inner) = (folder.join("password"), folder.join("data/PG_VERSION"));
+    let said = std::fs::read_to_string(&password).unwrap();
+    let shown = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let (at, above) = (shown(&folder), shown(folder.parent().unwrap()));
+    let reads = [
+        format!("cat '{at}/password'"), format!("cat '{at}'/pass*"), format!("cd '{at}' && cat password"), format!("grep -r . '{at}'"),
+        format!("cp -r '{at}' ."), format!("cd '{above}' && cat guarded*/password"), format!("cat '{at}/data/PG_VERSION'"),
+    ];
+    let changes = [format!("echo x > '{at}/password'"), format!("rm -rf '{at}'"), format!("mv '{at}' '{at}2'")];
+    let user = Arc::new(Script::default());
+    let mut rounds = vec![calls(&[("Read", json!({"file_path": password})), ("Read", json!({"file_path": inner}))])];
+    rounds.extend(reads.iter().chain(&changes).map(|c| calls(&[("Bash", json!({"command": c}))])));
+    rounds.push(calls(&[("Write", json!({"file_path": password, "content": "x"}))]));
+    rounds.push(calls(&[("Write", json!({"file_path": folder.join("new"), "content": "x"}))]));
+    // What has nothing to do with it runs as before.
+    rounds.push(calls(&[("Bash", json!({"command": format!("ls '{above}' > /dev/null; echo fine")}))]));
+    rounds.push(says("done"));
+    let model = Arc::new(Fake { replies: Mutex::new(rounds), ..Fake::default() });
+    let mut c = config(&root, store.clone(), model.clone(), None);
+    c.settings = c.settings.allow("Bash").unwrap().allow("Read").unwrap();
+    c.approver = user.clone();
+    let mut a = session::start(c).await.unwrap();
+    a.say("go", &mut |_| {}).await.unwrap();
+    let results = format!("{:?}", a.messages());
+    assert!(!results.contains(&said), "it read the password: {results}");
+    assert_eq!(std::fs::read_to_string(&password).unwrap(), said);
+    assert!(!folder.join("new").exists() && !root.join("password").exists());
+    let ran = a.messages().iter().filter(|m| format!("{m:?}").contains("fine\\n") || format!("{m:?}").contains("\"fine")).count();
+    assert!(ran > 0, "{results}");
+    // All but the new file is refused without a question, since a command may also read what it names.
+    let asked: Vec<_> = user.asked.lock().unwrap().iter().map(|q| (q.tool.clone(), format!("{:?}", q.effects))).collect();
+    assert_eq!(asked, [("Write".to_string(), "[WeakenOwnGuard]".to_string())]);
+    drop(a);
+    // Nor does it lie in the project, where files can be changed without a question.
+    let c = config(folder.parent().unwrap(), store, model, None);
+    let e = session::start(c).await.err().unwrap().to_string();
+    assert!(e.contains("must not lie in the project") && e.contains("guarded"), "{e}");
+}
+
 /// A line to the server that can be cut.
 struct Wire {
     port: u16,

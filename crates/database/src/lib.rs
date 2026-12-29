@@ -13,6 +13,7 @@
 mod files;
 mod link;
 mod server;
+mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
@@ -23,6 +24,7 @@ pub use tokio_postgres::Row;
 use link::{text, wait, Fault};
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -131,6 +133,11 @@ impl Place {
         Ok(Place { server: None, named: Some(config), database })
     }
 
+    /// The folder of our own server. Whoever can read it has all that is saved there.
+    pub fn folder(&self) -> Option<&Path> {
+        self.server.as_ref().map(|s| s.folder())
+    }
+
     fn config(&self, name: &str, limits: &str) -> Config {
         let mut c = match (&self.server, &self.named) {
             (Some(s), _) => s.config(&self.database),
@@ -145,15 +152,20 @@ impl Place {
     fn connect(&self, name: &str, limits: &str, wakes: Option<std::sync::mpsc::Sender<Notification>>) -> Result<Client, Error> {
         let (start, mut revived) = (Instant::now(), false);
         loop {
-            match link::connect(&self.config(name, limits), self.server.is_some(), wakes.clone()) {
+            let config = self.config(name, limits);
+            let line = match &self.server {
+                Some(s) => s.connect(&config, wakes.clone()),
+                None => link::connect(&config, false, wakes.clone()),
+            };
+            match line {
                 Ok(c) => return Ok(c),
                 Err(Fault::Busy(_)) if start.elapsed() < RETURN => std::thread::sleep(Duration::from_millis(50)),
-                Err(Fault::Busy(why) | Fault::Refused(why) | Fault::Other(why)) => match &self.server {
+                Err(e) => match &self.server {
                     Some(s) if !revived => {
                         s.revive().map_err(|e| Error::Away(e.to_string()))?;
                         revived = true;
                     }
-                    _ => return Err(Error::Away(why)),
+                    _ => return Err(Error::Away(e.why())),
                 },
             }
         }
@@ -298,6 +310,11 @@ impl Database {
             db.clean_up(Duration::ZERO);
         }
         Ok(db)
+    }
+
+    /// Where it is.
+    pub fn place(&self) -> &Place {
+        &self.0.place
     }
 
     fn on(place: Place) -> Database {
