@@ -22,6 +22,7 @@ pub use tokio_postgres::Row;
 
 use link::{text, wait, Fault};
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -41,8 +42,9 @@ const RETURN: Duration = Duration::from_secs(10);
 const ENDS: Duration = Duration::from_secs(5);
 /// How long a clean-up waits for others to end what they do.
 const PATIENCE: Duration = Duration::from_secs(3600);
-/// Any number that nothing else locks.
+/// Any numbers that nothing else locks.
 const CHANGES: i64 = 0x6d69_7361_6e01;
+const CLEANS: i64 = 0x6d69_7361_6e02;
 
 const OWN: &[&str] = &["
     CREATE TABLE holders(name TEXT PRIMARY KEY, holder TEXT NOT NULL);
@@ -64,7 +66,7 @@ pub enum Error {
     Other(String),
 }
 
-impl std::fmt::Display for Error {
+impl Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
             Error::Away(why) => write!(f, "The database can't be reached: {why}"),
@@ -184,25 +186,23 @@ struct Inner {
 #[derive(Clone)]
 pub struct Database(Arc<Inner>);
 
-/// One step of work: all of it is saved, or nothing.
+/// One step of work: all of it is saved, or nothing. An error in it ends the step, also if the work passes over it.
 pub struct Work<'a> {
     t: Transaction<'a>,
     known: &'a mut HashMap<String, Statement>,
-    away: bool,
+    /// The first error, since those after it only say that the step has ended. If the line broke, that.
+    wrong: Option<Error>,
 }
 
 type Values<'a> = &'a [&'a (dyn ToSql + Sync)];
 
 impl Work<'_> {
     fn answer<T>(&mut self, done: Option<Result<T, tokio_postgres::Error>>) -> Result<T, Error> {
-        let e = match done {
-            Some(Ok(v)) => return Ok(v),
-            Some(Err(e)) if !broke(&e) => return Err(no(&e)),
-            Some(Err(e)) => text(&e),
-            None => "it doesn't answer".into(),
-        };
-        self.away = true;
-        Err(Error::Away(e))
+        answered(done).inspect_err(|e| {
+            if self.wrong.is_none() || matches!(e, Error::Away(_)) {
+                self.wrong = Some(e.clone());
+            }
+        })
     }
 
     fn statement(&mut self, sql: &str) -> Result<Statement, Error> {
@@ -260,9 +260,27 @@ fn broke(e: &tokio_postgres::Error) -> bool {
     e.is_closed() || why.any(|e| e.is::<std::io::Error>())
 }
 
-/// What it said when it didn't do something.
+/// What it said when it didn't do something. A statement that waits for several tables, one after the other, can also run out of
+/// the time for all of it.
 fn no(e: &tokio_postgres::Error) -> Error {
-    if e.code() == Some(&SqlState::LOCK_NOT_AVAILABLE) { Error::Busy(text(e)) } else { Error::Refused(text(e)) }
+    let late = [&SqlState::LOCK_NOT_AVAILABLE, &SqlState::QUERY_CANCELED];
+    if e.code().is_some_and(|c| late.contains(&c)) { Error::Busy(text(e)) } else { Error::Refused(text(e)) }
+}
+
+fn answered<T>(done: Option<Result<T, tokio_postgres::Error>>) -> Result<T, Error> {
+    match done {
+        Some(Ok(v)) => Ok(v),
+        Some(Err(e)) if broke(&e) => Err(Error::Away(text(&e))),
+        Some(Err(e)) => Err(no(&e)),
+        None => Err(Error::Away("it doesn't answer".into())),
+    }
+}
+
+/// The line broke in the middle of a step.
+struct Broke {
+    why: String,
+    /// The step was to be saved just then, so perhaps it is.
+    unheard: bool,
 }
 
 impl Database {
@@ -305,49 +323,59 @@ impl Database {
     }
 
     /// Does this in one step. If the line breaks off, it is done again from the start, once. That can also happen after it was
-    /// saved, so doing it twice must give the same as doing it once.
-    pub fn work<T, E: From<Error>>(&self, work: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
+    /// saved, so doing it twice must give the same as doing it once. Only with [`Error::Away`] it can be saved all the same.
+    pub fn work<T, E: From<Error> + Display>(&self, work: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
         self.both(false, work)
     }
 
     /// Only reads, and sees everything as it was at one moment.
-    pub fn look<T, E: From<Error>>(&self, look: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
+    pub fn look<T, E: From<Error> + Display>(&self, look: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
         self.both(true, look)
     }
 
-    fn both<T, E: From<Error>>(&self, only_look: bool, mut work: impl FnMut(&mut Work) -> Result<T, E>) -> Result<T, E> {
+    fn both<T, E: From<Error> + Display>(
+        &self, only_look: bool, mut work: impl FnMut(&mut Work) -> Result<T, E>,
+    ) -> Result<T, E> {
         let mut line = locked(&self.0.link);
-        let mut again = true;
-        loop {
-            let link = self.0.connected(&mut line)?;
-            let level = if only_look { IsolationLevel::RepeatableRead } else { IsolationLevel::ReadCommitted };
-            let begun = link.client.build_transaction().isolation_level(level).read_only(only_look).start();
-            let (done, away) = match wait(begun, MOST) {
-                Some(Ok(t)) => {
-                    let mut w = Work { t, known: &mut link.known, away: false };
-                    match work(&mut w) {
-                        Err(e) => {
-                            let away = w.away;
-                            (Err(e), away)
-                        }
-                        Ok(v) => match wait(w.t.commit(), MOST) {
-                            Some(Ok(())) => (Ok(v), false),
-                            Some(Err(e)) if !broke(&e) => (Err(no(&e).into()), false),
-                            Some(Err(e)) => (Err(Error::Away(text(&e)).into()), true),
-                            None => (Err(Error::Away("it doesn't answer".into()).into()), true),
-                        },
-                    }
-                }
-                Some(Err(e)) => (Err(Error::Away(text(&e)).into()), true),
-                None => (Err(Error::Away("it doesn't answer".into()).into()), true),
-            };
-            if !away {
-                return done;
-            }
-            *line = None;
-            if !std::mem::take(&mut again) {
-                return done;
-            }
+        let mut once = || self.once(&mut line, only_look, &mut work).inspect_err(|_| *line = None);
+        let first = match once() {
+            Ok(done) => return done,
+            Err(broke) => broke,
+        };
+        let why = match once() {
+            Ok(Err(e)) if first.unheard => e.to_string(),
+            Ok(done) => return done,
+            Err(second) if first.unheard => second.why,
+            Err(second) => return Err(Error::Away(second.why).into()),
+        };
+        Err(Error::Away(format!("{}. Whether this step was saved is not known. It was tried again: {why}", first.why)).into())
+    }
+
+    fn once<T, E: From<Error>>(
+        &self, line: &mut Option<Link>, only_look: bool, work: &mut impl FnMut(&mut Work) -> Result<T, E>,
+    ) -> Result<Result<T, E>, Broke> {
+        let link = match self.0.connected(line) {
+            Ok(link) => link,
+            Err(e) => return Ok(Err(e.into())),
+        };
+        let level = if only_look { IsolationLevel::RepeatableRead } else { IsolationLevel::ReadCommitted };
+        let begun = link.client.build_transaction().isolation_level(level).read_only(only_look).start();
+        let t = match answered(wait(begun, MOST)) {
+            Ok(t) => t,
+            Err(Error::Away(why)) => return Err(Broke { why, unheard: false }),
+            Err(e) => return Ok(Err(e.into())),
+        };
+        let mut w = Work { t, known: &mut link.known, wrong: None };
+        let v = match (work(&mut w), w.wrong) {
+            (_, Some(Error::Away(why))) => return Err(Broke { why, unheard: false }),
+            (Err(e), _) => return Ok(Err(e)),
+            // PostgreSQL would undo it all at the COMMIT, and not call that an error.
+            (Ok(_), Some(e)) => return Ok(Err(e.into())),
+            (Ok(v), None) => v,
+        };
+        match answered(wait(w.t.commit(), MOST)) {
+            Err(Error::Away(why)) => Err(Broke { why, unheard: !only_look }),
+            done => Ok(done.map(|()| v).map_err(E::from)),
         }
     }
 
@@ -369,11 +397,16 @@ impl Database {
         }
         let held = Held { db: self.clone(), name: name.into(), hold: hold.clone() };
         let taken = self.work(|w| {
-            hold.taken.store(false, Ordering::SeqCst);
-            if !w.rows("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", &[&name])?[0].get::<_, bool>(0) {
-                return Ok(false);
+            // When this runs again on a new line, `hold_again` may have locked it already. A second lock would have to be given
+            // back twice. It counts as taken before the answer comes, since that can get lost while the old line has the lock,
+            // and `hold_again` only ends the old line for what is taken.
+            if hold.lost.swap(false, Ordering::SeqCst) || !hold.taken.swap(true, Ordering::SeqCst) {
+                let is_free = w.rows("SELECT pg_try_advisory_lock(hashtextextended($1, 0))", &[&name])?[0].get(0);
+                hold.taken.store(is_free, Ordering::SeqCst);
+                if !is_free {
+                    return Ok(false);
+                }
             }
-            hold.taken.store(true, Ordering::SeqCst);
             let sql = "INSERT INTO holders VALUES($1, $2) ON CONFLICT (name) DO UPDATE SET holder = excluded.holder";
             w.run(sql, &[&name, &hold.id]).map(|_| true)
         })?;
@@ -398,7 +431,8 @@ impl Database {
     }
 
     /// Takes the text of rows that were deleted or changed out of the files, and waits for that at most as long as this. The
-    /// rest happens meanwhile, or when the database is opened again. While it runs, others wait for these tables.
+    /// rest happens meanwhile, or when the database is opened again. While it runs, others wait for these tables, and the
+    /// clean-ups of other programs for this one.
     pub fn clean_up(&self, most: Duration) {
         let (tell, done) = std::sync::mpsc::channel();
         let (place, stop) = (self.0.place.clone(), Arc::new(Stop::default()));
@@ -451,20 +485,35 @@ impl Drop for Inner {
 
 fn clean(place: Place, stop: &Stop) -> Result<(), Error> {
     let db = Database::on(place);
+    // On a line of its own, since this is no step of work.
+    let client = db.0.place.connect("misan clean up", "-c lock_timeout=30s", None)?;
+    *locked(&stop.token) = Some(client.cancel_token());
+    let run = |sql: &str| answered(wait(client.batch_execute(sql), Duration::from_secs(3600)));
+    let stopped = || stop.now.load(Ordering::SeqCst);
+    let start = Instant::now();
+    // Waits a moment for others. If it was too long already, what is left stays noted.
+    let may_wait = || {
+        let may = !stopped() && start.elapsed() < PATIENCE;
+        if may {
+            std::thread::sleep(Duration::from_millis(if start.elapsed() < ENDS { 20 } else { 500 }));
+        }
+        may
+    };
+    // One at a time, else each would write the same tables anew. Whoever is at it may have read the list before the last
+    // deletion was noted, so this waits for them, and only then reads it.
+    while !answered(wait(client.query_one("SELECT pg_try_advisory_lock($1)", &[&CLEANS]), MOST))?.get::<_, bool>(0) {
+        if !may_wait() {
+            return Ok(());
+        }
+    }
+    // A table that is gone took its files with it. A step that gives one another name has to note it again.
+    let gone = format!("DELETE FROM deletions WHERE to_regclass(format('{SCHEMA}.%I', of)) IS NULL");
+    db.work(|w| w.run(&gone, &[]))?;
     let noted = db.look(|w| w.rows("SELECT of, at::text FROM deletions", &[]))?;
     if noted.is_empty() {
         return Ok(());
     }
-    // On a line of its own, since this is no step of work.
-    let client = db.0.place.connect("misan clean up", "-c lock_timeout=30s", None)?;
-    *locked(&stop.token) = Some(client.cancel_token());
-    let run = |sql: String| match wait(client.batch_execute(&sql), Duration::from_secs(3600)) {
-        Some(done) => done.map_err(|e| no(&e)),
-        None => Err(Error::Away("it doesn't answer".into())),
-    };
-    let start = Instant::now();
-    'tables: for row in noted {
-        let (table, at): (String, String) = (row.get(0), row.get(1));
+    let one = |table: String, at: String| {
         // The rows are kept for whoever still reads as of before the deletion. That is also how anyone reads who begins now, as
         // long as a step that began before it runs, be it in another database of this server.
         let sql = "SELECT pg_snapshot_xmin(pg_current_snapshot()) <= at OR EXISTS(
@@ -473,27 +522,32 @@ fn clean(place: Place, stop: &Stop) -> Result<(), Error> {
                    FROM deletions WHERE of = $1 AND at = $2::text::xid8";
         loop {
             match db.look(|w| w.rows(sql, &[&table, &at]))?.first() {
-                // Another program did it, or deleted more since and does it.
-                None => continue 'tables,
+                // Another program deleted more since, and does it.
+                None => return Ok(()),
                 Some(r) if !r.get::<_, bool>(0) => break,
-                // It stays noted.
-                _ if stop.now.load(Ordering::SeqCst) || start.elapsed() > PATIENCE => return Ok(()),
-                _ => std::thread::sleep(Duration::from_millis(if start.elapsed() < ENDS { 20 } else { 500 })),
+                _ if !may_wait() => return Ok(()),
+                _ => {}
             }
         }
-        if stop.now.load(Ordering::SeqCst) {
+        if stopped() {
             return Ok(());
         }
         // Writes the table and its indexes anew. The old files are emptied.
-        run(format!("VACUUM (FULL) {SCHEMA}.\"{}\"", table.replace('"', "\"\"")))?;
-        db.work(|w| w.run("DELETE FROM deletions WHERE of = $1 AND at = $2::text::xid8", &[&table, &at]))?;
+        run(&format!("VACUUM (FULL) {SCHEMA}.\"{}\"", table.replace('"', "\"\"")))?;
+        db.work(|w| w.run("DELETE FROM deletions WHERE of = $1 AND at = $2::text::xid8", &[&table, &at])).map(|_| ())
+    };
+    // One that fails, perhaps each time, keeps no other from it.
+    let mut first = Ok(());
+    for row in noted {
+        if !stopped() {
+            first = first.and(one(row.get(0), row.get(1)));
+        }
     }
     // On our own server, the log can be emptied too. Elsewhere this usually isn't allowed.
-    if db.0.place.server.is_some() {
-        run("SELECT pg_switch_wal()".into())?;
-        run("CHECKPOINT".into())?;
+    if db.0.place.server.is_some() && !stopped() {
+        first = first.and(run("SELECT pg_switch_wal()")).and(run("CHECKPOINT"));
     }
-    Ok(())
+    first
 }
 
 impl Inner {
@@ -515,9 +569,10 @@ impl Inner {
         if held.is_empty() {
             return Ok(());
         }
-        let ask = |sql: &str, values: Values| match wait(client.query(sql, values), MOST) {
-            Some(done) => done.map_err(|e| Error::Away(text(&e))),
-            None => Err(Error::Away("it doesn't answer".into())),
+        let ask = |sql: &str, values: Values| match answered(wait(client.query(sql, values), MOST)) {
+            // Without the locks there is no line either.
+            Err(Error::Refused(why)) => Err(Error::Away(why)),
+            done => done,
         };
         // The server may not have noticed yet that our old line is gone.
         let sql = "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = $1 AND pid <> pg_backend_pid()";
