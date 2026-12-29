@@ -8,7 +8,7 @@
 //! It is saved with the session, and only the user lifts it, through [`Config::reach`](crate::session::Config::reach).
 //!
 //! What it can't see: programs that run on this computer, such as commands or an MCP server that is started as a program, and a model
-//! server here that passes requests on to somewhere else. WebFetch loads pages as before, since it asks no service: only the model that
+//! server here that passes requests on to somewhere else. Of Ollama it is known how that shows, so its models in the cloud are refused. WebFetch loads pages as before, since it asks no service: only the model that
 //! reads them has to be here.
 
 use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
@@ -71,7 +71,9 @@ impl Host {
             Some((name, port)) if !port.contains(']') => (name, Some(port.parse().map_err(|_| wrong())?)),
             _ => (text, None),
         };
-        if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.[]:".contains(c)) {
+        // Said here, since an address leaves out a second port if it is the usual one.
+        let more = if name.starts_with('[') { !name.ends_with(']') } else { name.contains(':') };
+        if name.is_empty() || more || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.[]:".contains(c)) {
             return Err(wrong());
         }
         // In the form that the address of a request gets, too, such as for numbers written in another way.
@@ -208,6 +210,21 @@ fn refusal(why: &str) -> String {
 
 pub(crate) fn error(why: String) -> ModelError {
     ModelError::new(ErrorKind::NotAllowed, format!("{why}."))
+}
+
+/// Where Ollama passes requests on to for the models that it does not run itself.
+pub(crate) const OLLAMA: &str = "https://ollama.com";
+
+/// Refuses a model that Ollama would pass on to `place`, unless the user trusts that.
+pub(crate) fn passed_on(model: &str, place: &str) -> Result<(), ModelError> {
+    let refused = |why| error(format!("{why}. Ollama does not run {model} itself but passes it on there"));
+    LocalOnly::now().map_or(Ok(()), |l| l.check(place)).map_err(refused)
+}
+
+/// The same for one whose name says it, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. It holds whatever interface it is asked by.
+pub(crate) fn cloud_by_name(model: &str) -> Result<(), ModelError> {
+    let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.to_lowercase());
+    if tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud")) { passed_on(model, OLLAMA) } else { Ok(()) }
 }
 
 /// Asks the model, unless a switch that this runs under says no.
@@ -354,7 +371,7 @@ mod tests {
 
     #[test]
     fn a_list_that_can_not_be_meant_is_refused() {
-        for text in ["", " ", "*", "*.example", "http://box", "box/v1", "box:", "box:99999", "a b", "me@box", "box:80:80", "box?x", ":80", "[::1", "b\u{f6}x"] {
+        for text in ["", " ", "*", "*.example", "http://box", "box/v1", "box:", "box:99999", "a b", "me@box", "box:80:80", "[::1]:80:80", "fd00::1", "box?x", ":80", "[::1", "b\u{f6}x"] {
             assert!(LocalOnly::new([text]).is_err(), "{text:?}");
         }
         // Also in what was saved, so that a damaged file does not allow more or less without a word.

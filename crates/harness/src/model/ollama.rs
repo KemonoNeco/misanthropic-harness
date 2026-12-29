@@ -7,11 +7,12 @@
 
 use super::http::{push_user, stop_for, Parts, Service, Silence, Sizes, LISTS, SIZE, START};
 use super::*;
-use crate::local::on_this_computer;
+use crate::local::{self, on_this_computer, LocalOnly};
 use reqwest::Url;
 use serde_json::{json, Map};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError, Weak};
 use tokio::sync::oneshot;
 
@@ -44,6 +45,8 @@ pub struct Ollama {
     parallel: usize,
     stall: Option<Duration>,
     line: Arc<Line>,
+    /// The server said that it does not pass this model on. Only asked under the switch for local models only.
+    runs_it: AtomicBool,
 }
 
 impl Ollama {
@@ -64,6 +67,7 @@ impl Ollama {
             sizes: Sizes::default(),
             parallel: 1,
             stall: None,
+            runs_it: AtomicBool::new(false),
         }
     }
 
@@ -156,9 +160,32 @@ impl Ollama {
         let _ = self.most(SIZE).await;
     }
 
-    async fn most(&self, wait: Duration) -> Result<Option<u64>, ModelError> {
+    /// What the server says about the model.
+    async fn about(&self, wait: Duration) -> Result<Value, ModelError> {
+        // A newer server would ask its maker about such a model.
+        local::cloud_by_name(&self.model)?;
         let q = self.service.client()?.post(format!("{}/api/show", self.base)).json(&json!({"model": self.model}));
-        let about = self.in_time(self.service.json(q, "a description of the model"), wait).await?;
+        self.in_time(self.service.json(q, "a description of the model"), wait).await
+    }
+
+    /// Under the switch for local models only, the server first has to say that it runs the model itself. It says where it passes
+    /// requests on to, whatever the user called the model.
+    async fn runs_it(&self) -> Result<(), ModelError> {
+        local::cloud_by_name(&self.model)?;
+        if LocalOnly::now().is_none() || self.runs_it.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let about = self.about(LISTS).await?;
+        let said = |field: &str| about[field].as_str().filter(|t| !t.is_empty());
+        match (said("remote_host"), said("remote_model")) {
+            (None, None) => self.runs_it.store(true, Ordering::Relaxed),
+            (at, _) => local::passed_on(&self.model, at.unwrap_or(local::OLLAMA))?,
+        }
+        Ok(())
+    }
+
+    async fn most(&self, wait: Duration) -> Result<Option<u64>, ModelError> {
+        let about = self.about(wait).await?;
         let info = &about["model_info"];
         let most = match info["general.architecture"].as_str() {
             Some(kind) => info[format!("{kind}.context_length")].as_u64(),
@@ -370,6 +397,7 @@ impl Model for Ollama {
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
+            self.runs_it().await?;
             let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
             // Only now, since the size may have been found meanwhile.
             let (body, most, mut parts) = (self.body(&r), self.most_of(&r), State::default());

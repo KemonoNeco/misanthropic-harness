@@ -419,3 +419,45 @@ async fn lists_of_models_and_their_sizes_are_held_to_it_too() {
     assert_eq!(count.load(Ordering::SeqCst), 0);
     assert!(http.models().await.is_err() && count.load(Ordering::SeqCst) == 1);
 }
+
+/// Ollama passes some models on to its maker's computers. The connection itself then only shows an address of this computer.
+#[tokio::test]
+async fn a_model_that_ollama_passes_on_does_not_count_as_local() {
+    let messages = [Message::User("Hello".into())];
+    let r = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    let (off, maker) = (LocalOnly::default(), LocalOnly::new(["ollama.com"]).unwrap());
+    let refused = |m: Result<Reply, ModelError>| m.is_err_and(|e| e.kind == ErrorKind::NotAllowed && e.message.contains("ollama.com"));
+    // Its name says it, so nothing at all is asked, by whichever interface.
+    let (url, asked) = server([127, 0, 0, 1].into(), (200, String::new(), REPLY)).await;
+    for name in ["gpt-oss:120b-cloud", "kimi-k2:cloud", "me/Glm:CLOUD"] {
+        let model = Http::new(Api::ChatCompletions, &format!("{url}/v1"), name);
+        assert!(refused(off.hold(model.reply(r, &mut |_| {})).await), "{name}");
+        let ollama = Ollama::new(&url, name);
+        assert!(refused(off.hold(ollama.reply(r, &mut |_| {})).await), "{name}");
+        off.hold(ollama.find_size()).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
+        // Not without the switch, or if the user trusts that place.
+        model.reply(r, &mut |_| {}).await.unwrap();
+        maker.hold(model.reply(r, &mut |_| {})).await.unwrap();
+        assert_eq!(asked.swap(0, Ordering::SeqCst), 2);
+    }
+    for name in ["cloud", "cloud/m:7b", "host:80/cloud", "m:cloudy", "m:7b"] {
+        off.hold(Http::new(Api::ChatCompletions, &format!("{url}/v1"), name).reply(r, &mut |_| {})).await.unwrap();
+    }
+    // A copy can have any name, but Ollama says what it is. It gets one question about that, and never the conversation.
+    for about in [r#"{"remote_model":"gpt-oss:120b","remote_host":"https://ollama.com:443"}"#, r#"{"remote_model":"gpt-oss:120b"}"#] {
+        let (url, asked) = server([127, 0, 0, 1].into(), (200, String::new(), about)).await;
+        let ollama = Ollama::new(&url, "mine");
+        for n in 1..3 {
+            assert!(refused(off.hold(ollama.reply(r, &mut |_| {})).await), "{about}");
+            assert_eq!(asked.load(Ordering::SeqCst), n, "{about}");
+        }
+        // The user trusts that place, so the conversation goes there too.
+        let _ = maker.hold(ollama.reply(r, &mut |_| {})).await;
+        assert_eq!(asked.load(Ordering::SeqCst), 4, "{about}");
+    }
+    // If it does not say, nobody knows.
+    let (url, asked) = server([127, 0, 0, 1].into(), (500, String::new(), "{}")).await;
+    assert!(off.hold(Ollama::new(&url, "mine").reply(r, &mut |_| {})).await.is_err());
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+}

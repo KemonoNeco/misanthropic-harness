@@ -524,6 +524,7 @@ impl Model for Http {
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
+            local::cloud_by_name(&self.model)?;
             let (body, silence) = (self.body(&r), Silence { before: START.max(self.stall), between: self.stall });
             let ((first, speed), reply) = match self.api {
                 Api::Responses => {
