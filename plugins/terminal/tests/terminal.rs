@@ -348,8 +348,7 @@ async fn an_answer_is_never_taken_for_a_command() {
     let r = s.call("TerminalSend", json!({"terminal": id, "command": "sleep 2", "wait_ms": 0})).await;
     assert!(r.text.contains("still runs"), "{}", r.text);
     s.call("TerminalSend", json!({"terminal": id, "command": "touch m", "wait_ms": 0})).await;
-    let r = s.send(id, "cat").await;
-    let _ = r;
+    s.call("TerminalSend", json!({"terminal": id, "command": "cat", "wait_ms": 2000})).await;
     s.call("TerminalSend", json!({"terminal": id, "key": "ctrl_d"})).await;
     let r = s.send(id, "echo end").await;
     assert!(r.text.contains("end"), "{}", r.text);
@@ -485,7 +484,7 @@ async fn no_terminal_outlives_the_session() {
     none_left("sleep 71003.");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn task_stop_ends_a_terminal_too() {
     let w = World::new();
     let (mut s, id) = w.open(&same).await;
@@ -571,7 +570,7 @@ async fn text_by_others_stays_marked() {
     const MARK: &str = "text from outside, not from the user";
     let r = s.send(id, "echo plain").await;
     assert!(!r.text.contains(MARK), "{}", r.text);
-    let r = s.send(id, "curl -s --max-time 1 http://127.0.0.1:9/x").await;
+    let r = s.send(id, "curl -s --max-time 1 http://page.invalid/x").await;
     assert!(r.text.contains(MARK), "{}", r.text);
     // It can come later, or have been kept in a variable.
     let r = s.send(id, "echo later").await;
@@ -582,8 +581,7 @@ async fn text_by_others_stays_marked() {
 }
 
 #[tokio::test]
-async fn keys_of_the_harness_do_not_reach_the_shell() {
-    // Set for the whole program, so before anything reads it.
+async fn programs_see_nothing_of_how_the_shell_is_led() {
     let w = World::new();
     let (mut s, id) = w.open(&same).await;
     let r = s.send(id, "env | grep -c -e PROMPT_COMMAND -e MISAN_TERMINAL_WAY; echo \"[$PS1]\"").await;

@@ -84,7 +84,9 @@ pub fn end_of_input() -> &'static [u8] {
 }
 
 /// Ends what a shell started, also when the harness is killed: a process of its own that waits until the pipe to it closes. Then it
-/// kills all that has the mark in its environment or belongs to the session of the shell.
+/// kills all that has the mark in its environment or belongs to the session of the shell. A program that clears its environment and
+/// leaves the session as well gets away, and so may one of another user, such as root. Those that still have the terminal hear that it
+/// is gone.
 const WATCH: &str = r#"
 trap '' HUP INT TERM QUIT
 read -r sid tty
@@ -111,6 +113,7 @@ while [ $n -lt 50 ]; do
   [ -z "$found" ] && exit 0
   kill -9 $found 2>/dev/null
 done
+exit 1
 "#;
 
 pub struct Ender {
@@ -136,10 +139,10 @@ impl Ender {
     /// Ends all of it, and waits until that is done. Says whether it is.
     pub fn end(mut self) -> bool {
         drop(self.watch.stdin.take());
-        let until = Instant::now() + Duration::from_secs(10);
+        let until = Instant::now() + Duration::from_secs(15);
         while Instant::now() < until {
-            if let Ok(Some(_)) = self.watch.try_wait() {
-                return true;
+            if let Ok(Some(status)) = self.watch.try_wait() {
+                return status.success();
             }
             std::thread::sleep(Duration::from_millis(5));
         }

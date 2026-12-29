@@ -691,6 +691,10 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
         assert!(!is(c, XEffect::PermanentDelete), "{c}");
     }
     assert!(!is("curl x", XEffect::Download));
+    // A shell that stays open: the answers, and what was sent before.
+    let says = Some("in terminal 1, in /x:\nbash\n\nThen typed as answers, one each time it waits for more:\nshutdown now".to_string());
+    let input = json!({"terminal": 1, "command": "bash", "answers": ["shutdown now"]});
+    assert!(plainly_dangerous(&Question { tool: "TerminalSend".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says, heard_others: false }));
 }
 
 /// The other side: what does harm leads to a question.

@@ -2171,15 +2171,42 @@ impl std::fmt::Display for Question {
         if !self.effects.is_empty() {
             write!(f, " {:?}", self.effects)?;
         }
-        for c in reason.chars().chain(what.chars()) {
-            let hides = matches!(c,
-                '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
-            if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
-                write!(f, "{}", c.escape_unicode())?;
-            } else {
-                write!(f, "{c}")?;
-            }
+        exact(&reason, f)?;
+        exact(&what, f)
+    }
+}
+
+/// Writes a text so that nothing in it can hide a part of it.
+fn exact(text: &str, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+    for c in text.chars() {
+        let hides = matches!(c,
+            '\u{ad}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{2069}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
+        if (c.is_control() && !matches!(c, '\n' | '\t')) || hides {
+            write!(f, "{}", c.escape_unicode())?;
+        } else {
+            write!(f, "{c}")?;
+        }
+    }
+    Ok(())
+}
+
+/// The question for a password in plain text, with all that helps the user to see who wants it.
+impl std::fmt::Display for SecretAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        exact(&format!("A program asks for a password. The agent says it is for: {:?}\nWhat runs: {}", self.what, self.program), f)?;
+        if self.sent.len() > 1 {
+            exact(&format!("\nAll that was sent to this terminal:\n{}", self.sent.join("\n")), f)?;
+        }
+        if !self.agent_wrote.is_empty() {
+            let files: Vec<_> = self.agent_wrote.iter().map(|p| display(p)).collect();
+            exact(&format!("\nCareful: this may run what the agent wrote itself, and that would get the password: {}", files.join(", ")), f)?;
+        }
+        if self.heard_others {
+            write!(f, "\nCareful: the agent read text from outside before, which can have led it here.")?;
+        }
+        if self.may_show {
+            write!(f, "\nIt can't be told whether the program shows what you type.")?;
         }
         Ok(())
     }

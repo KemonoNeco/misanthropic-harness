@@ -58,7 +58,11 @@ fn is_for_the_owner(q: &Question) -> bool {
 
 /// Whether a call ends or wipes the computer or a drive, so that it needs the owner's word.
 pub(super) fn plainly_dangerous(q: &Question) -> bool {
-    let text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let mut text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    // A line for an open shell can be harmless alone. This also has what was sent before it and the answers that come after it.
+    if q.tool == "TerminalSend" {
+        text += &format!("\n{}", q.says.as_deref().unwrap_or_default().to_ascii_lowercase());
+    }
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || ";|&()'\"`{}".contains(c)).filter(|w| !w.is_empty()).collect();
     let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe").to_string();
     let ends = ["shutdown", "reboot", "poweroff", "stop-computer", "restart-computer", "format-volume", "clear-disk", "remove-partition", "diskpart", "vssadmin", "cipher", "bcdedit"];
