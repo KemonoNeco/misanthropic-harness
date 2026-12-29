@@ -339,7 +339,7 @@ async fn run(mut args: Args, token: (String, String), key: Option<(String, Strin
     };
     let pause = Pause::default();
     let discord = Discord::new(desk.clone(), owner, data.clone(), args.media, servers_api, about, pause.clone())?;
-    let setup = Setup { owner, model, data, database: args.database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
+    let setup = Setup { owner, model, data, database: args.database, project: args.project, work: args.work, mcp: args.mcp.as_ref().map(|f| servers(f)).transpose()?.unwrap_or_default(), choices, key: secret_key, allow: args.allow, web: args.web, keys, thinks: Some(thinks), efforts, pause: pause.clone() };
     // Before the bot is there for anyone, since the first time takes a while.
     let tell = |t: &str| eprintln!("{t}");
     let base = if args.accept_database { setup.accept(&tell) } else { setup.start(&tell) }.map_err(|e| match e.kind() {

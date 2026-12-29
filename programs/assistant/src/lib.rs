@@ -337,6 +337,8 @@ struct Parts {
     cloud: OnceLock<cloud::Cloud>,
     /// The same for searching the web.
     search: OnceLock<misan_plugin_search::Service>,
+    /// The folder of the program around it, which keeps more there, such as the homes of others.
+    around: OnceLock<PathBuf>,
 }
 
 /// What keeps the state of files, and the fence for scripts.
@@ -440,12 +442,19 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), _used: base.used.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new(), around: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
         };
         Ok(Assistant { parts, upkeep, project, log: Arc::default(), session: Arc::default(), apart: false, reviewers: None, habits: Arc::default() })
+    }
+
+    /// Says that the home lies in this folder, where a program keeps all that it knows. Work by itself that can load web pages reads
+    /// nothing in there.
+    pub fn within(&self, data: &Path) -> io::Result<()> {
+        let _ = self.parts.around.set(data.canonicalize()?);
+        Ok(())
     }
 
     /// The long tasks. Nothing if they are off.
@@ -772,14 +781,24 @@ impl Parts {
         c.missing(&service, folder, true).is_ok_and(|m| m.is_empty()) && c.withheld(&service).is_ok_and(|w| w.is_empty())
     }
 
-    /// All that the assistant keeps, such as memories and conversations, but for where this folder lies.
+    /// All that the assistant and the program around it keep, such as memories and conversations, but for where this folder lies.
     fn own_files(&self, but: &Path) -> std::io::Result<Vec<PathBuf>> {
         let home = self.home.canonicalize()?;
-        if !but.starts_with(&home) {
-            return Ok(vec![home]);
+        let mut at = self.around.get().filter(|a| home.starts_with(a)).unwrap_or(&home).clone();
+        if !but.starts_with(&at) {
+            return Ok(vec![at]);
         }
-        let all = std::fs::read_dir(&home)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
-        Ok(all.into_iter().filter(|p| !but.starts_with(p)).collect())
+        let mut closed = vec![];
+        loop {
+            let all = std::fs::read_dir(&at)?.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()?;
+            let (around, others): (Vec<_>, Vec<_>) = all.into_iter().partition(|p| but.starts_with(p));
+            closed.extend(others);
+            // Down to the home, if the folder lies in that.
+            match around.into_iter().find(|p| home.starts_with(p)) {
+                Some(next) => at = next,
+                None => return Ok(closed),
+            }
+        }
     }
 
     fn kept(&self) -> Result<Kept, String> {
@@ -843,6 +862,22 @@ mod tests {
             assert!(c.is_local() && c.service().is_none() && c.model(None, None).unwrap().is_local(), "{name}");
         }
         assert_eq!(new("https://api.example.com/v1", "a:cloud").service().as_deref(), Some("api.example.com"));
+    }
+
+    /// Issue 184. A write that was cut off made each later start fail.
+    #[test]
+    fn the_choices_stay_whole_if_they_can_not_be_written() {
+        let home = tempfile::tempdir().unwrap();
+        let named = |name: &str| super::Choices { model: Some(name.into()), ..Default::default() };
+        named("one").save(home.path()).unwrap();
+        // In the way of the new file, which takes the place of the old one only once it is whole.
+        let way = home.path().join(format!("choices.{}.new", std::process::id()));
+        std::fs::create_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap_err();
+        assert!(super::Choices::read(home.path()).unwrap() == named("one"));
+        std::fs::remove_dir(&way).unwrap();
+        named("two").save(home.path()).unwrap();
+        assert!(super::Choices::read(home.path()).unwrap() == named("two") && std::fs::read_dir(home.path()).unwrap().count() == 1);
     }
 
     #[test]

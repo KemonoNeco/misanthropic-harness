@@ -83,6 +83,8 @@ pub struct Setup {
     pub work: Option<PathBuf>,
     /// What the user chose for the assistant that works there: the service of the model, and parts that are off.
     pub choices: Choices,
+    /// The key of the model, if its service wants one. What works by itself asks a server on this computer with it which model is loaded.
+    pub key: Option<String>,
     /// MCP servers for the agent that works.
     pub mcp: Vec<Server>,
     /// What may run there without asking, as rules of the harness.
@@ -334,7 +336,8 @@ impl<F: Front> Host<F> {
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
                 let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
-                let all = Assistant::open(base, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                let all = Assistant::open(base, choices, setup.key.clone(), model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                all.within(&setup.data)?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
             }

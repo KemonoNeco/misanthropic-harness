@@ -217,6 +217,7 @@ fn open_at(front: Arc<Fake>, dir: tempfile::TempDir, owner: u64, change: impl Fn
         mcp: vec![],
         allow: vec![],
         choices: Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() },
+        key: None,
         web: true,
         keys: vec![],
         thinks: None,
@@ -1204,6 +1205,31 @@ async fn what_is_due_happens_by_itself_and_waits_while_the_model_is_off() {
     assert!(t.host.reminders.due(later()).is_empty() && t.host.heartbeat().unwrap().reports().unwrap().is_empty());
 }
 
+/// Issue 171. Without it, the server says no when it is asked for its models, and reviews and long tasks wait for ever.
+#[test]
+fn work_by_itself_asks_the_local_server_with_its_key() {
+    let t = work_in(tempfile::tempdir().unwrap(), |s| s.key = Some("sk-local-one".into()));
+    assert_eq!(t.host.assistant.as_ref().unwrap().parts.local_model().unwrap().key.as_deref(), Some("sk-local-one"));
+}
+
+/// Issue 167. Beside the home of the assistant lie the reminders, and the homes of other owners.
+#[test]
+fn a_round_with_web_pages_reads_nothing_that_the_bot_keeps() {
+    let t = at_work();
+    let data = t.dir.path().join("data").canonicalize().unwrap();
+    std::fs::create_dir_all(data.join("assistant-9/memory")).unwrap();
+    std::fs::write(data.join("reminders.json"), "{}").unwrap();
+    let parts = &t.host.assistant.as_ref().unwrap().parts;
+    let closed = |but: &Path, file: &str| parts.own_files(but).unwrap().iter().any(|c| data.join(file).starts_with(c));
+    let kept = ["reminders.json", "assistant-9/memory/a.md", "assistant-1/heartbeat/a.json", "assistant-1/agents/x"];
+    let own = data.join("assistant-1/workspace");
+    for but in [&t.dir.path().join("work").canonicalize().unwrap(), &own] {
+        assert!(kept.iter().all(|f| closed(but, f)), "{but:?}: {:?}", parts.own_files(but));
+    }
+    // It can read where it works.
+    assert!(!closed(&own, "assistant-1/workspace/list.md"));
+}
+
 /// For someone who talks with it elsewhere, whose program has no other way to ask.
 #[test]
 fn another_database_begins_only_once_the_owner_said_so() {
@@ -1219,6 +1245,7 @@ fn another_database_begins_only_once_the_owner_said_so() {
         mcp: vec![],
         allow: vec![],
         choices: Choices::default(),
+        key: None,
         web: false,
         keys: vec![],
         thinks: None,
