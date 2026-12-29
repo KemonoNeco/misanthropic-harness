@@ -75,7 +75,7 @@ impl Own {
 
     /// Ends the server at once, and copies its files as a power cut would leave them.
     pub fn kill_and_copy(&self, name: &str) -> Own {
-        self.kill_all();
+        self.kill();
         self.copy(name)
     }
 
@@ -114,13 +114,8 @@ impl Own {
         format!("postgresql://{}:{password}@127.0.0.1:{port}/postgres", config.get_user().unwrap())
     }
 
-    /// As in a crash.
+    /// As in a crash, with all of its processes. Else a line that is there already can go on for a moment.
     pub fn kill(&self) {
-        kill(self.pid().unwrap());
-    }
-
-    /// The same with all of its processes. Else a line that is there already can go on for a moment.
-    pub fn kill_all(&self) {
         kill_all(self.pid().unwrap());
     }
 
