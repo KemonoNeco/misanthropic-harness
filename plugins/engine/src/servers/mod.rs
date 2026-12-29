@@ -67,9 +67,16 @@ impl Program {
         self.off(a) == self.off(b) && self.same(a, b)
     }
 
-    /// Whether this name turns an option off, such as `no-kv-offload`, or `nkvo` where `kvo` turns it on.
+    /// Whether this name turns an option off, such as `no-kv-offload`, or `nkvo` where `kvo` turns it on. Some builds only have names
+    /// that turn it off.
     fn off(&self, name: &str) -> bool {
-        name.starts_with("no-") || name.strip_prefix('n').is_some_and(|on| !on.is_empty() && self.same(name, on))
+        let only_off = |all: &&Vec<String>| {
+            let mut off = all.iter().filter_map(|n| n.strip_prefix("no-")).peekable();
+            off.peek().is_some() && off.all(|on| !all.iter().any(|n| n == on))
+        };
+        name.starts_with("no-")
+            || name.strip_prefix('n').is_some_and(|on| !on.is_empty() && self.same(name, on))
+            || self.options.iter().find(|all| all.iter().any(|n| n == name)).filter(only_off).is_some()
     }
 
     pub fn has(&self, option: &str) -> bool {

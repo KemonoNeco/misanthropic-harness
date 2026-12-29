@@ -1026,7 +1026,7 @@ tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphi
   gets only the folder, or no name at all: `make` or `curl -O` in the folder of the server, `gzip -r` on it, or a list that a pipe hands to a program that the guard does
   not know. `start` says if the program or the model changed since your settings were measured.
 - Q25: in doubt, a command is refused, also with your yes. That holds for one that copies from the program or the model, starts the program, or hands either to a program
-  that the guard does not know, and for one that moves or deletes what a variable, a list or another command names while it also names such a folder. Of what Strata
+  that the guard does not know, and for one that moves or deletes what a variable, a list or another command names while such a folder stands anywhere in the text. Of what Strata
   starts, all this holds for the files that its run config names by a whole path.
 - Q25: the programs of the harness only know the usual folder, so with `--home` nothing there is held back.
 - Q26: a tool that is held back until it is needed, such as those of large MCP servers, changes the list of tools once when it is loaded. It comes last, and the rest

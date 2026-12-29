@@ -767,6 +767,44 @@ fn a_conversation_that_you_keep_off_the_card_is_not_counted_as_on_it() {
     assert!(why(&real(facts(&Llama, 1, 16, 64)), &[("nkvo", "")], "ctx-size").starts_with("Part of the model is not on a card"));
 }
 
+/// Q11 and Q14: some builds have no name that turns it on.
+#[test]
+fn a_switch_that_only_has_names_to_turn_it_off_is_known_by_all_of_them() {
+    let mut f = real(facts(&Llama, 0, 24, 16));
+    f.program.options.retain(|all| all[0] != "kvo");
+    f.program.options.push(vec!["nkvo".into(), "no-kv-offload".into()]);
+    for own in ["no-kv-offload", "nkvo"] {
+        assert_eq!(size(&f, &[(own, "")]).as_deref(), Some("32768"), "{own}");
+    }
+}
+
+/// Q14: the server moves no layer off the card if you say how many go there, so a plan only sets what fits beside them.
+#[test]
+fn layers_that_you_put_on_the_card_stay_there() {
+    let of = |model, card, memory| real(facts(&Llama, model, card, memory));
+    for all in ["99", "all", "-2"] {
+        let own = &[("ngl", all)][..];
+        // 4693 MB and 2048 MB for 16384 tokens don't fit into the 5120 MB that can be used.
+        assert_eq!(size(&of(0, 8, 32), own), None, "{all}");
+        assert_eq!(
+            why(&of(0, 8, 32), own, "ctx-size"),
+            "The layers that you put on the card don't fit there with a conversation of 16384 tokens. With fewer, or without n-gpu-layers, there is room for more."
+        );
+        assert_eq!((size(&of(0, 12, 32), own).as_deref(), size(&of(0, 24, 32), own).as_deref()), (Some("32768"), Some("131072")));
+        assert!(why(&of(0, 12, 32), own, "ctx-size").starts_with("This is the most that fits on the card beside the model."));
+        // The processor has no part of it.
+        assert!(!tries(&Llama, &of(0, 8, 32), &yours(own), &[]).all.iter().any(|t| t.option.starts_with("threads")), "{all}");
+    }
+    // 20 of 33 layers with 16384 tokens take 4085 MB, and with 32768 tokens 5327 MB.
+    assert_eq!((size(&of(0, 8, 32), &[("ngl", "20")]).as_deref(), size(&of(0, 8, 32), &[("ngl", "28")])), (Some("16384"), None));
+    // The server moves layers where you leave that to it, and experts that you keep off make room.
+    for own in [&[][..], &[("ngl", "auto")], &[("ngl", "-1")]] {
+        assert_eq!(size(&of(0, 8, 32), own).as_deref(), Some("32768"), "{own:?}");
+    }
+    assert_eq!(size(&of(1, 16, 64), &[("ngl", "99")]), None);
+    assert_eq!(size(&of(1, 16, 64), &[("ngl", "99"), ("cmoe", "")]).as_deref(), Some("32768"));
+}
+
 /// Q11 and Q14: what your settings leave out does not help.
 #[test]
 fn only_cards_that_the_server_may_use_count() {

@@ -69,7 +69,8 @@ for an agent with side tasks than any number.
 ## Fit
 
 Without `--n-gpu-layers`, `--fit` works out how many layers go on the card, and moves the experts of a mixture off it before whole layers. If the user sets
-`--n-gpu-layers`, `--tensor-split`, `--n-cpu-moe` or a tensor override, it leaves the layers alone and only warns (`common/fit.cpp`).
+`--n-gpu-layers`, `--tensor-split`, `--n-cpu-moe` or a tensor override, it leaves the layers alone and only warns (`common/fit.cpp`). So with a number of layers, or `all`,
+a plan only sets a size that fits on the card beside them.
 
 A plan reckons with the layers that you keep off the card. The last layers go there first, and the output counts as one more. So all of a model with 32 layers is only
 there with 33 or more (`src/llama-model.cpp`, `i_gpu_start`). A negative number, `auto` and `all` keep nothing off, and `--device none` keeps everything off. Each

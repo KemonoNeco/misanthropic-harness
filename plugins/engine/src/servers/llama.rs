@@ -75,6 +75,16 @@ fn layers_said(f: &Facts, o: &Options) -> Option<i64> {
     f.program.value("n-gpu-layers", o)?.parse().ok().filter(|n| *n >= 0)
 }
 
+/// Whether your settings keep a part of the model beside the cards. How large it is is not known.
+fn keeps_beside(f: &Facts, o: &Options) -> bool {
+    ["cpu-moe", "n-cpu-moe", "n-cpu-ffn", "override-tensor"].iter().any(|option| f.program.value(option, o).is_some_and(|v| v != "0"))
+}
+
+/// Whether you say how many layers go on the cards. The server then moves none of them off, and doesn't start if they don't fit.
+fn is_fixed(f: &Facts, o: &Options) -> bool {
+    f.program.value("n-gpu-layers", o).is_some_and(|v| v != "auto" && v != "-1") && layers(f, o) > 0.0
+}
+
 /// Whether your settings keep the conversation off the cards, also that of the layers that are there.
 fn talks_beside(f: &Facts, o: &Options) -> bool {
     f.program.switch("no-kv-offload", o) == Some(true)
@@ -114,14 +124,19 @@ fn size(f: &Facts, o: &Options) -> u64 {
 fn beside(f: &Facts, o: &Options, tokens: u64) -> Option<u64> {
     // If you keep all of it off the cards, it does not matter how large they are.
     let room = if layers(f, o) == 0.0 { 0 } else { cards_mb(f, o)? * MB };
+    // What you put there stays there. Only what you keep off makes room, and it is not known how much.
+    let room = if is_fixed(f, o) && !keeps_beside(f, o) { u64::MAX } else { room };
     Some(holds(&Llama, f, o, tokens) - for_cards(f, o, tokens).min(room))
+}
+
+/// Whether the layers that you put on the cards have room there with a conversation of so many tokens.
+fn has_room(f: &Facts, o: &Options, tokens: u64) -> bool {
+    !is_fixed(f, o) || keeps_beside(f, o) || cards_mb(f, o).is_some_and(|mb| for_cards(f, o, tokens) <= mb * MB)
 }
 
 /// Whether the processor works on a part of the model.
 fn on_processor(f: &Facts, o: &Options, tokens: u64) -> Option<bool> {
-    // With these you keep a part there yourself. How large it is is not known.
-    let kept = ["cpu-moe", "n-cpu-moe", "n-cpu-ffn", "override-tensor"].iter().any(|option| f.program.value(option, o).is_some_and(|v| v != "0"));
-    if kept { Some(true) } else { beside(f, o, tokens).map(|bytes| bytes > 0) }
+    if keeps_beside(f, o) { Some(true) } else { beside(f, o, tokens).map(|bytes| bytes > 0) }
 }
 
 /// The same for the model without its conversation, if that is kept beside the cards anyway.
@@ -138,7 +153,7 @@ fn context(f: &Facts, o: &Options) -> Choice {
     };
     let (room, limit) = if slow { (memory.saturating_sub(SYSTEM_MB) * MB, SLOW_MOST) } else { (0, u64::MAX) };
     let sizes = [262_144, 131_072, 65_536, SLOW_MOST, LEAST].into_iter().filter(|s| *s < most).chain([most]);
-    match sizes.filter(|s| *s <= limit && beside(f, o, *s).is_some_and(|bytes| bytes <= room)).max() {
+    match sizes.filter(|s| *s <= limit && has_room(f, o, *s) && beside(f, o, *s).is_some_and(|bytes| bytes <= room)).max() {
         Some(size) => {
             let place = match slow {
                 true if talks_beside(f, o) && model_on_processor(f, o) == Some(false) => "Your settings keep the conversation off the card, so more would be slow to read.",
@@ -152,6 +167,9 @@ fn context(f: &Facts, o: &Options) -> Choice {
             };
             Choice::set(size, format!("{place} Without it, the server {without}"))
         }
+        None if !has_room(f, o, LEAST.min(most)) => Choice::leave(format!(
+            "The layers that you put on the card don't fit there with a conversation of {} tokens. With fewer, or without n-gpu-layers, there is room for more.", LEAST.min(most),
+        )),
         None => Choice::leave(format!("The model and a conversation of {} tokens don't fit into the memory of this computer.", LEAST.min(most))),
     }
 }
@@ -566,7 +584,7 @@ impl Server for Llama {
             // It leaves 1 GB of it, and the work takes some too.
             let Some(memory) = facts.computer.memory_mb else { return full };
             (memory.saturating_sub(1_024 + WORK_MB), &|tokens| holds(self, facts, options, tokens))
-        } else if layers_said(facts, options).is_some() || talks_beside(facts, options) {
+        } else if is_fixed(facts, options) || layers(facts, options) == 0.0 || talks_beside(facts, options) {
             // It only looks at what goes on the cards, so what you keep beside them is not made smaller.
             let Some(left) = cards_mb(facts, options) else { return least };
             (left, &|tokens| for_cards(facts, options, tokens))
