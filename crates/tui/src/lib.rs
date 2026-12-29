@@ -49,6 +49,36 @@ use terminal::Pressed;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
+/// Whether whoever started this wants it to go on without a terminal, as `nohup` does.
+#[cfg(unix)]
+fn outlives_the_terminal() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    match status.lines().find_map(|l| l.strip_prefix("SigIgn:")).and_then(|n| u64::from_str_radix(n.trim(), 16).ok()) {
+        Some(ignored) => ignored & 1 == 1,
+        // Elsewhere, nobody says so. `nohup` always leads what is printed away from the terminal.
+        None => !io::IsTerminal::is_terminal(&io::stdout()),
+    }
+}
+
+/// Returns once the system wants this program to end, or its terminal was closed. Whoever calls this ends in good order then, since
+/// nothing else ends it by these signals any more. Without it, a database server of its own would go on. On Windows, it never returns.
+#[doc(hidden)]
+pub async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = if outlives_the_terminal() { None } else { signal(SignalKind::hangup()).ok() };
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        std::future::poll_fn(|c| {
+            let mut came = |s: &mut Option<tokio::signal::unix::Signal>| s.as_mut().is_some_and(|s| s.poll_recv(c).is_ready());
+            if came(&mut hangup) || came(&mut terminate) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
+}
+
 /// Time between two pictures. A fast model sends far more pieces than anyone can see.
 const FRAME: Duration = Duration::from_millis(16);
 /// How long an agent gets to end its turn when the window closes.
@@ -221,6 +251,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
     let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
     let mut worktrees = vec![];
     let mut lost = false;
+    let mut told = std::pin::pin!(told_to_end());
     let result = loop {
         match (app.wants.take(), &program) {
             (Some(Want::Copy(text)), _) => {
@@ -259,6 +290,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                 break Err(io::Error::other("The agent stopped unexpectedly."));
             }
             r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() => ready = Some(r),
+            () = &mut told => break Ok(()),
             () = tokio::time::sleep(wait) => {}
         }
         if let Some(r) = ready {

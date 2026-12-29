@@ -19,7 +19,7 @@ mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
-pub use server::{real, Server};
+pub use server::{all_let_go, real, Server};
 pub use shared::Shared;
 pub use tokio_postgres::types::ToSql;
 pub use tokio_postgres::Row;

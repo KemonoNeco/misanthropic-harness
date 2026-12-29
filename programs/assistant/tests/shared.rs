@@ -540,6 +540,73 @@ fn the_first_start_takes_over_all_that_the_version_before_kept_and_leaves_its_fi
     }
 }
 
+/// The home for the program below, if this is it.
+const ENDS: &str = "MISAN_TEST_ENDS";
+
+/// A program that ends right after a message, as the bot does when its owner stops it.
+#[test]
+fn a_program_that_ends_soon() {
+    let Some(home) = std::env::var_os(ENDS) else { return };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let base = Base::start(Path::new(&home), None, &[], &|_| ()).unwrap();
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+        let a = Assistant::open(&base, c, None, Arc::new(Reads(Mutex::default(), Mutex::default())), None, Reviews::default()).unwrap();
+        a.upkeep().unwrap().busy("somebody");
+    });
+    drop(runtime);
+    misan_assistant::let_go();
+    // At once, as after the end of `main`.
+    std::process::exit(0);
+}
+
+/// Threads beside the work can have the last copy of the database, and nobody but them would stop the server.
+#[test]
+fn a_program_that_ends_right_after_a_message_leaves_no_server() {
+    let home = misan_testkit::home();
+    for round in 0..5 {
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let done = program.args(["--exact", "a_program_that_ends_soon", "--nocapture"]).env(ENDS, home.path()).output().unwrap();
+        assert!(done.status.success(), "{:?}", text(&done));
+        assert_eq!(pid(home.path()), None, "round {round}");
+    }
+}
+
+/// Somebody closes the terminal, or the system ends the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_is_closed_or_told_to_end_leaves_no_server() {
+    for signal in ["-HUP", "-TERM"] {
+        let home = misan_testkit::home();
+        let home = home.path();
+        let (program, at) = (env!("CARGO_BIN_EXE_misan-assistant"), home.display());
+        // Gives it a terminal.
+        let line = format!("exec '{program}' --model m --url http://127.0.0.1:1/v1 --window 9000 --home '{at}'");
+        let log = home.join("shown");
+        let mut script = Command::new("script");
+        script.args(["-qfec", &line]).arg(&log).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut script = script.env("TERM", "xterm").spawn().unwrap();
+        let find = || {
+            let done = Command::new("pgrep").args(["-f", "--", &format!("^{program} .*--home {at}$")]).output().unwrap();
+            text(&done).0.trim().parse::<u32>().ok()
+        };
+        let until = |what: &str, holds: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !holds() {
+                assert!(start.elapsed().as_secs() < 60, "{signal}, {what}: {:?}", std::fs::read_to_string(&log));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // This is how it takes the whole terminal.
+        until("no window", &|| std::fs::read(&log).is_ok_and(|b| b.windows(8).any(|w| w == b"\x1b[?1049h")));
+        assert!(pid(home).is_some());
+        assert!(Command::new("kill").args([signal, &find().unwrap().to_string()]).status().unwrap().success());
+        until("still there", &|| find().is_none());
+        assert_eq!(pid(home), None, "{signal}");
+        script.wait().unwrap();
+    }
+}
+
 /// A user who only wants to look something up waits for no server, and nothing is fetched for it.
 #[test]
 fn what_saves_nothing_needs_no_database() {

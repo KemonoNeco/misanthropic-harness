@@ -349,6 +349,8 @@ async fn run(args: Args, token: (String, String), key: Option<(String, String)>)
         } => Ok(()),
         // Each step is saved as it happens, so nothing has to be done here.
         _ = tokio::signal::ctrl_c() => Ok(()),
+        // Also if a service manager ends it, else its database would go on.
+        () = misan_assistant::told_to_end() => Ok(()),
     }
 }
 
@@ -369,7 +371,10 @@ fn start() -> Result<(), Failed> {
 }
 
 fn main() -> ExitCode {
-    match start() {
+    let done = start();
+    // Before anything is printed, which fails if the terminal is gone.
+    misan_assistant::let_go();
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{e}");

@@ -20,6 +20,7 @@ use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::Sender;
 #[cfg(unix)]
 use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio_postgres::{Client, Config, Notification};
 
@@ -43,6 +44,36 @@ const VARIABLES: &[&str] = if cfg!(windows) {
 /// From here on, a start begins a new file for the messages of the server.
 const LOG: u64 = 1 << 20;
 
+/// How many servers this program uses just now.
+static USED: Mutex<usize> = Mutex::new(0);
+static LET_GO: Condvar = Condvar::new();
+
+#[derive(Debug)]
+struct Uses;
+
+impl Uses {
+    fn new() -> Uses {
+        *USED.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Uses
+    }
+}
+
+impl Drop for Uses {
+    fn drop(&mut self) {
+        *USED.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        LET_GO.notify_all();
+    }
+}
+
+/// For the end of a program that has let go of all that it knows of: waits until no thread uses a database of ours any more either,
+/// at most this long. Whoever has the last copy stops the server, and could not do that once the program has ended. Says whether it
+/// came to that.
+pub fn all_let_go(most: Duration) -> bool {
+    let used = USED.lock().unwrap_or_else(PoisonError::into_inner);
+    let used = LET_GO.wait_timeout_while(used, most, |n| *n > 0).unwrap_or_else(PoisonError::into_inner).0;
+    *used == 0
+}
+
 /// What a program needs in order to use the server of a folder.
 #[derive(Debug)]
 pub struct Server {
@@ -54,6 +85,8 @@ pub struct Server {
     /// It doesn't wait until the disk has what was saved. That survives a crash of the server, but not one of the computer. For
     /// tests.
     quick: bool,
+    /// Goes only after the server was stopped, if nobody else uses it.
+    _uses: Uses,
 }
 
 fn other(what: &str, e: impl std::fmt::Display) -> Error {
@@ -132,7 +165,7 @@ impl Server {
             std::os::unix::fs::chown(&folder, Some(user), Some(group)).map_err(wrong)?;
         }
         let in_use = to_lock(&folder.join("in-use")).map_err(wrong)?;
-        server = Server { bin: files.join("bin"), password: String::new(), in_use, quick, folder };
+        server = Server { bin: files.join("bin"), password: String::new(), in_use, quick, folder, _uses: Uses::new() };
         server.with_data(tell)?;
         server.in_use.lock_shared().map_err(|e| other("The lock of the database", e))?;
         server.run()?;
@@ -707,7 +740,7 @@ mod tests {
         let in_use = to_lock(&dir.path().join("in-use")).unwrap();
         let (folder, bin) = (dir.path().to_path_buf(), dir.path().to_path_buf());
         // Not dropped, since it would look for a server to stop.
-        let server = std::mem::ManuallyDrop::new(Server { folder, bin, password: String::new(), in_use, quick: false });
+        let server = std::mem::ManuallyDrop::new(Server { folder, bin, password: String::new(), in_use, quick: false, _uses: Uses::new() });
         assert!(server.settings(true).ends_with(" -c wal_sync_method=fsync"), "{}", server.settings(true));
         assert!(!server.settings(false).contains("wal_sync_method"));
     }

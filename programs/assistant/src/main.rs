@@ -757,7 +757,10 @@ fn offset() -> i32 {
 }
 
 fn main() -> ExitCode {
-    match start() {
+    let done = start();
+    // Before anything is printed, which fails if the terminal is gone.
+    misan_assistant::let_go();
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", misan_tui::clean(&e.to_string()));
