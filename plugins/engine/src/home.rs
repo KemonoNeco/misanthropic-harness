@@ -7,7 +7,7 @@ use crate::bench::{hex, Exact, Identity};
 use crate::plan::Now;
 use crate::servers::{Options, Program};
 use crate::tune::Measured;
-use misan_harness::settings::display;
+use misan_harness::settings::{display, is_library};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -431,11 +431,7 @@ pub fn program(path: &Path) -> Result<Exact, String> {
     let bad = |e: std::io::Error| format!("{} can't be read: {e}.", display(path));
     // Libraries lie beside the real file, not beside a link to it.
     let real = path.canonicalize().map_err(bad)?;
-    let library = |p: &PathBuf| {
-        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-        p.is_file() && (name.ends_with(".dll") || name.ends_with(".so") || name.contains(".so.") || name.ends_with(".dylib"))
-    };
-    let mut beside: Vec<_> = real.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(library).collect();
+    let mut beside: Vec<_> = real.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file() && is_library(p)).collect();
     beside.sort();
     let mut all = String::new();
     let mut bytes = 0;
