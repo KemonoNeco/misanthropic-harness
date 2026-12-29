@@ -35,7 +35,7 @@ impl Model for Service {
         let output = u64::from(r.max_output.expect("a limit for the reply"));
         // As many tokens as there can be: one for each byte.
         let input = r.messages.iter().map(|m| if let Message::User(t) = m { t.len() as u64 } else { 0 }).sum();
-        let usage = Usage { input, cached: 0, output };
+        let usage = Usage { input, cached: Some(0), output };
         {
             let mut bill = self.bill.lock().unwrap();
             *bill = [*bill, PRICE.of(usage)].into_iter().sum();
@@ -109,7 +109,7 @@ async fn h4_no_request_goes_out_that_could_pass_the_limit_also_with_several_sess
 #[tokio::test]
 async fn h4_a_reply_is_never_unlimited() {
     let home = tempfile::tempdir().unwrap();
-    let service = Arc::new(Service { says: Some(Usage { input: 1, cached: 0, output: 1 }), ..Service::default() });
+    let service = Arc::new(Service { says: Some(Usage { input: 1, cached: Some(0), output: 1 }), ..Service::default() });
     let paid = paid(home.path(), Money::dollars(1), &service);
     for most in [None, Some(50), Some(1_000_000)] {
         ask(&paid, "a", most).await.unwrap();
@@ -120,7 +120,7 @@ async fn h4_a_reply_is_never_unlimited() {
 #[tokio::test]
 async fn h5_the_month_shows_what_the_model_cost() {
     let home = tempfile::tempdir().unwrap();
-    let service = Arc::new(Service { says: Some(Usage { input: 100_000, cached: 60_000, output: 1_000 }), ..Service::default() });
+    let service = Arc::new(Service { says: Some(Usage { input: 100_000, cached: Some(60_000), output: 1_000 }), ..Service::default() });
     let dear = Price { input: 5_000_000, cached: 500_000, output: 25_000_000 };
     let paid = Paid::new("cloud", "s.example", service, budget(home.path(), Money::dollars(50)), dear);
     for _ in 0..2 {
@@ -133,8 +133,23 @@ async fn h5_the_month_shows_what_the_model_cost() {
 }
 
 #[tokio::test]
+async fn what_may_have_come_from_the_cache_costs_the_full_price() {
+    let home = tempfile::tempdir().unwrap();
+    let service = Arc::new(Service { says: Some(Usage { input: 100_000, cached: None, output: 1_000 }), ..Service::default() });
+    let dear = Price { input: 5_000_000, cached: 500_000, output: 25_000_000 };
+    let paid = Paid::new("cloud", "s.example", service, budget(home.path(), Money::dollars(50)), dear);
+    ask(&paid, "a", None).await.unwrap();
+    // $0.50 for what was read, $0.025 for what was written.
+    let month = budget(home.path(), Money::dollars(50)).this_month().unwrap();
+    assert_eq!(month.models["cloud"].cost, Money::micros(525_000));
+    // It is neither saved nor shown as 0.
+    assert_eq!(month.models["cloud"].usage.cached, None);
+    assert!(month.to_string().contains("100000 tokens in, not known how many from the cache, 1000 out"), "{month}");
+}
+
+#[tokio::test]
 async fn the_agent_can_not_change_the_count() {
-    let (home, service) = (tempfile::tempdir().unwrap(), Arc::new(Service { says: Some(Usage { input: 4_500, cached: 0, output: 4_500 }), ..Service::default() }));
+    let (home, service) = (tempfile::tempdir().unwrap(), Arc::new(Service { says: Some(Usage { input: 4_500, cached: Some(0), output: 4_500 }), ..Service::default() }));
     // One cent holds 10,000 tokens.
     let one = paid(home.path(), Money::cents(1), &service).replies(5_000);
     let plugin = one.clone();

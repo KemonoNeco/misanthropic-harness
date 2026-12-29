@@ -53,12 +53,46 @@ pub enum Stop {
     Refused(String),
 }
 
-/// `input` counts all input tokens, and `cached` the part of them that was read from a cache.
+/// `input` counts all input tokens, and `cached` the part of them that was read from a cache. `None` if the service did not
+/// say, which is not the same as nothing.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Usage {
     pub input: u64,
-    pub cached: u64,
+    pub cached: Option<u64>,
     pub output: u64,
+}
+
+/// What the server itself measured while it made a reply. Nothing here comes from the clock of the harness, whose times also
+/// hold the way to the server and the wait for its turn.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct Speed {
+    /// Tokens of the input that were read, without those from a cache, and the milliseconds that took.
+    pub read: u64,
+    pub read_ms: f64,
+    /// Tokens that were written, and the milliseconds that took.
+    pub wrote: u64,
+    pub wrote_ms: f64,
+    /// Tokens that were guessed ahead, and how many of them were right. `None` if the server guessed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drafted: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted: Option<u64>,
+}
+
+impl Speed {
+    /// Tokens read in a second. `None` if there were none to read, as when all came from the cache.
+    pub fn reads(&self) -> Option<f64> {
+        rate(self.read, self.read_ms)
+    }
+
+    /// Tokens written in a second.
+    pub fn writes(&self) -> Option<f64> {
+        rate(self.wrote, self.wrote_ms)
+    }
+}
+
+fn rate(tokens: u64, ms: f64) -> Option<f64> {
+    (tokens > 0 && ms > 0.0).then(|| tokens as f64 * 1000.0 / ms)
 }
 
 /// The reply as the service sent it. It goes back to the same model, which may need parts that the internal format has
@@ -76,6 +110,9 @@ pub struct Reply {
     pub calls: Vec<ToolCall>,
     pub stop: Stop,
     pub usage: Usage,
+    /// How fast it went, if the server says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Speed>,
     /// How long until the first part of the reply arrived.
     pub first: Option<Duration>,
     pub native: Option<Native>,

@@ -6,6 +6,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
 use reqwest::{StatusCode, Url};
 use serde_json::json;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -30,6 +32,8 @@ pub struct Http {
     key: Option<String>,
     extra: serde_json::Map<String, Value>,
     window: Option<u64>,
+    /// What the service said, for when nobody set a window.
+    sizes: Sizes,
     /// How long a reply that has begun may go on without a new part of it.
     stall: Duration,
 }
@@ -38,6 +42,8 @@ pub struct Http {
 pub(super) const STALL: Duration = Duration::from_secs(120);
 /// How long a service gets to list its models.
 pub(super) const LISTS: Duration = Duration::from_secs(20);
+/// The same when only the size of a model is wanted, for which the user waits at the start.
+const SIZE: Duration = Duration::from_secs(3);
 /// The most a service may send for one event. This keeps a broken service from filling the memory.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// The most read of the body of an error.
@@ -60,6 +66,48 @@ fn without_password(url: &str) -> (String, Vec<String>) {
     (u.into(), all)
 }
 
+/// How many tokens the models of a service can hold, as far as it said so. For one service only. Copies share what they know.
+#[derive(Clone, Debug, Default)]
+pub struct Sizes(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl PartialEq for Sizes {
+    fn eq(&self, other: &Sizes) -> bool {
+        // Not both at once, since they can be the same one.
+        let own = self.all().clone();
+        own == *other.all()
+    }
+}
+
+impl Sizes {
+    /// Asks for the size of the model of this connection. A service that does not say, or not soon, is no error.
+    pub async fn find(&self, model: &Http) {
+        let Ok(Ok(all)) = tokio::time::timeout(SIZE, model.listed()).await else { return };
+        let own = all.iter().find(|(name, _)| *name == model.model).or(match &all[..] {
+            // A server with one model answers with that, whatever name it is asked for.
+            [only] => Some(only),
+            _ => None,
+        });
+        if let Some(size) = own.and_then(|(_, size)| *size) {
+            self.all().insert(model.model.clone(), size);
+        }
+    }
+
+    /// The names of the models that the service has. Keeps the sizes that come with them.
+    pub async fn models(&self, service: &Http) -> Result<Vec<String>, ModelError> {
+        let all = service.listed().await?;
+        self.all().extend(all.iter().filter_map(|(name, size)| Some((name.clone(), (*size)?))));
+        Ok(all.into_iter().map(|(name, _)| name).collect())
+    }
+
+    pub fn of(&self, model: &str) -> Option<u64> {
+        self.all().get(model).copied()
+    }
+
+    fn all(&self) -> MutexGuard<'_, BTreeMap<String, u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl Http {
     /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
     pub fn new(api: Api, base: &str, model: &str) -> Http {
@@ -74,7 +122,7 @@ impl Http {
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
         let (address, password) = without_password(&url);
-        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, stall: STALL }
+        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, sizes: Sizes::default(), stall: STALL }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -82,10 +130,16 @@ impl Http {
         self
     }
 
-    /// How many tokens the model can hold, with its reply. The service does not say, and without it a conversation may
-    /// grow too long for the model before it is summed up.
+    /// How many tokens the model can hold, with its reply. Few services say so, see [`Sizes`], and without it a
+    /// conversation may grow too long for the model before it is summed up.
     pub fn window(mut self, tokens: u64) -> Http {
         self.window = Some(tokens);
+        self
+    }
+
+    /// Takes the window from these sizes unless one is set, also if they are only found later.
+    pub fn sizes(mut self, sizes: &Sizes) -> Http {
+        self.sizes = sizes.clone();
         self
     }
 
@@ -117,6 +171,11 @@ impl Http {
 
     /// The names of the models that the service has.
     pub async fn models(&self) -> Result<Vec<String>, ModelError> {
+        Ok(self.listed().await?.into_iter().map(|(name, _)| name).collect())
+    }
+
+    /// The same, with how many tokens each can hold here, if the service says so. llama.cpp does for a model that is loaded.
+    async fn listed(&self) -> Result<Vec<(String, Option<u64>)>, ModelError> {
         let ask = async {
             let r = self.checked(self.client.get(&self.list)).await?;
             let body = self.whole(r).await?;
@@ -126,7 +185,8 @@ impl Http {
             let Some(all) = v["data"].as_array() else {
                 return self.fail(ErrorKind::Service, "The service sent no list of models.");
             };
-            Ok(all.iter().filter_map(|m| m["id"].as_str()).map(String::from).collect())
+            let size = |m: &Value| m["meta"]["n_ctx"].as_u64().filter(|n| *n > 0);
+            Ok(all.iter().filter_map(|m| Some((m["id"].as_str()?.into(), size(m)))).collect())
         };
         let late = |_| self.fail(ErrorKind::Connection, "The service did not list its models in time.");
         tokio::time::timeout(LISTS, ask).await.unwrap_or_else(late)
@@ -284,7 +344,7 @@ impl Model for Http {
     }
 
     fn window(&self) -> Option<u64> {
-        self.window
+        self.window.or_else(|| self.sizes.of(&self.model))
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
@@ -293,6 +353,7 @@ impl Model for Http {
             let mut response = self.send(&self.body(&r)).await?;
             let mut events = Events::default();
             let mut first = None;
+            let mut speed = None;
             // When the last part of the reply came.
             let mut last_part = tokio::time::Instant::now();
             // Whether the model reasons out of sight: the service then opens a part and sends nothing of it until it is done.
@@ -338,6 +399,7 @@ impl Model for Http {
                         first.get_or_insert_with(|| start.elapsed());
                         last_part = tokio::time::Instant::now();
                     }
+                    speed = speed_in(&v).or(speed);
                     let last = matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"));
                     if last && !(v["response"].is_object() || v["response"].is_null()) {
                         return self.fail(ErrorKind::Service, "The service sent a final event that can't be read.");
@@ -366,11 +428,25 @@ impl Model for Http {
                 Api::ChatCompletions => chat.finish(&self.model),
             };
             match reply {
-                Some(r) => Ok(Reply { first, ..r }),
+                Some(r) => Ok(Reply { first, speed, ..r }),
                 None => self.fail(ErrorKind::Connection, "The reply ended before it was complete."),
             }
         })
     }
+}
+
+/// What llama.cpp measured. It goes along with the last event, beside what the format has, and is the same in both formats.
+fn speed_in(event: &Value) -> Option<Speed> {
+    let t = event.get("timings")?;
+    let ms = |f: &str| t[f].as_f64().filter(|ms| *ms >= 0.0);
+    Some(Speed {
+        read: t["prompt_n"].as_u64()?,
+        read_ms: ms("prompt_ms")?,
+        wrote: t["predicted_n"].as_u64()?,
+        wrote_ms: ms("predicted_ms")?,
+        drafted: t["draft_n"].as_u64(),
+        accepted: t["draft_n_accepted"].as_u64(),
+    })
 }
 
 /// Whether an event holds a part of the reply: text, reasoning or a call. Others only say that work has begun.
@@ -568,7 +644,7 @@ mod responses {
             let u = &end["usage"];
             r.usage = Usage {
                 input: u["input_tokens"].as_u64().unwrap_or(0),
-                cached: u["input_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                cached: u["input_tokens_details"]["cached_tokens"].as_u64(),
                 output: u["output_tokens"].as_u64().unwrap_or(0),
             };
             r.native = Some(Native { format: FORMAT.into(), model: model.into(), value: Value::Array(items) });
@@ -663,7 +739,7 @@ mod chat {
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 self.usage = Usage {
                     input: u["prompt_tokens"].as_u64().unwrap_or(0),
-                    cached: u["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0),
+                    cached: u["prompt_tokens_details"]["cached_tokens"].as_u64(),
                     output: u["completion_tokens"].as_u64().unwrap_or(0),
                 };
             }

@@ -9,7 +9,7 @@ use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
 use crate::plugin::{Base, Incoming, Plugin, Registry, States, RESERVED, STATE};
-use crate::record::{Entry, Recorder};
+use crate::record::{About, Entry, Recorder};
 use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
@@ -217,8 +217,10 @@ impl Model for Helper {
         let model = self.model();
         Box::pin(async move {
             let name = Some(self.name.into());
+            let mut attempt = 0;
             let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
-                self.record.write_for(name.as_ref(), || Entry::reply(model.name(), r, took));
+                attempt += 1;
+                self.record.write_for(name.as_ref(), || Entry::reply(model.name(), About::Helper, attempt, r, took));
             };
             let mut tries = Tries::default();
             let saver = self.saver.as_ref();
@@ -525,9 +527,13 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         m.knows(std::mem::take(&mut plugins.kinds));
     }
     let say = plugins.take_say();
-    if !plugins.guarded.is_empty() {
+    if [plugins.guarded.len(), plugins.closed.len(), plugins.denied.len()] != [0; 3] {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
+        plugins.closed.iter().for_each(|p| guarded.close(p));
+        for rule in &plugins.denied {
+            guarded = guarded.deny(rule).map_err(wrong)?;
+        }
         settings = Arc::new(guarded);
         settings.folders().never(&plugins.guarded);
     }

@@ -1208,6 +1208,14 @@ impl Guard {
                  task needs it, tell the user."
             ));
         }
+        if let Some(file) = self.settings.closed_by(&plan.access, name) {
+            self.refuse(&[&call.name], false, call, &plan);
+            return refused("closed", format!(
+                "This {name} call would change {}, or it can't be told that it doesn't. It belongs to what the user starts beside you, which no agent changes, also not \
+                 with a yes. {ROUND} Tell the user what to do instead.",
+                display(&file)
+            ));
+        }
         let sent = match &plan.access {
             Access::Shell(c) if effects::uses_network(c) => Some(c.as_str()),
             Access::Web(url) => Some(plan.sends.as_deref().unwrap_or(url)),

@@ -141,7 +141,7 @@ AskUserQuestion | Asks the user to choose, when only they can decide. They can a
 ToolSearch | Loads tools that are not in your list yet, so that you can call them. Query: "select:Name,Name" for exact names, or words to search for; +word must be in the name. Available: NotebookEdit, Monitor, EnterWorktree, ExitWorktree, Workflow | {"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"Default: 5"}},"required":["query"],"additionalProperties":false}
 --
 User("go")
-Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "Agent", input: Object {"description": String("d"), "prompt": String("look it up")} }], stop: Done, usage: Usage { input: 0, cached: 0, output: 0 }, first: None, native: None, full: false })
+Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "Agent", input: Object {"description": String("d"), "prompt": String("look it up")} }], stop: Done, usage: Usage { input: 0, cached: None, output: 0 }, speed: None, first: None, native: None, full: false })
 Results([ToolResult { id: "id0", text: "Report of agent agent-1:\ndone", error: false, images: [], loaded: [] }])
 --
 agents/ada/AGENTS/md

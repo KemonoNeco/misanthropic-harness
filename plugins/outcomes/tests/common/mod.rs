@@ -68,12 +68,12 @@ impl Model for Script {
 }
 
 pub fn says(text: &str) -> Reply {
-    Reply { text: text.into(), usage: Usage { input: 100, cached: 50, output: 10 }, ..Reply::default() }
+    Reply { text: text.into(), usage: Usage { input: 100, cached: Some(50), output: 10 }, ..Reply::default() }
 }
 
 pub fn call(tool: &str, input: Value) -> Reply {
     let calls = vec![ToolCall { id: "c".into(), name: tool.into(), input }];
-    Reply { calls, stop: Stop::Tools, usage: Usage { input: 100, cached: 50, output: 10 }, ..Reply::default() }
+    Reply { calls, stop: Stop::Tools, usage: Usage { input: 100, cached: Some(50), output: 10 }, ..Reply::default() }
 }
 
 pub fn write(file: &str, text: &str) -> Reply {

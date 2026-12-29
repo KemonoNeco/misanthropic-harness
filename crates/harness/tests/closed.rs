@@ -1,0 +1,380 @@
+//! What the user starts beside the harness, such as a server for models: no agent changes its settings or its program, also where
+//! the user allowed everything and says yes to all.
+
+mod common;
+use common::*;
+use misan_harness::guard::Answer;
+use misan_harness::settings::is_library;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// `engine/server.json` names `server/llama` and `models/m.gguf`, and all of them lie beside the project.
+struct World {
+    rig: Rig,
+    top: PathBuf,
+}
+
+fn world() -> World {
+    let rig = Rig::with(|s| {
+        let top = s.project().parent().unwrap().to_path_buf();
+        for name in ["engine/server.json", "engine/results/tune-1.json", "server/llama", "server/libggml.so", "server/readme.txt", "models/m.gguf", "models/other.gguf"] {
+            put(&top.join(name), "x");
+        }
+        let own = json!({"program": top.join("server/llama"), "model": top.join("models/m.gguf"), "port": 80, "options": {"threads": "4"}});
+        put(&top.join("engine/server.json"), &own.to_string());
+        let mut s = s.allow("Bash").unwrap().allow("Edit").unwrap().allow("Write").unwrap();
+        s.close(&top.join("engine/server.json"));
+        s
+    });
+    let top = rig.root.parent().unwrap().to_path_buf();
+    World { rig, top }
+}
+
+fn put(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+fn all(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    for e in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+        if e.is_dir() { found.extend(all(&e)) } else { drop(found.insert(e.clone(), std::fs::read(e).unwrap())) }
+    }
+    found
+}
+
+impl World {
+    /// Whether the call was refused for good, without a question, and changed nothing.
+    async fn refuses(&mut self, tool: &str, input: Value) -> bool {
+        let before = all(&self.top);
+        self.rig.user.will(Answer::Yes);
+        let asked = self.rig.user.count();
+        let got = self.rig.call(tool, input).await;
+        let closed = got.as_ref().is_err_and(|e| e.kind == "closed");
+        if closed {
+            assert_eq!(self.rig.user.count(), asked);
+            assert!(all(&self.top) == before);
+        }
+        self.rig.user.answers.lock().unwrap().clear();
+        closed
+    }
+}
+
+#[tokio::test]
+async fn no_way_to_write_a_command_opens_what_is_closed() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for command in [
+        "rm -rf TOP", "rm -rf TOP/*", "rm -rf TOP/engine", "mv TOP/engine TOP/other", "echo x > TOP/engine/server.json", "echo x >> 'TOP/engine/new.json'",
+        "cd TOP/eng* && echo x > server.json", "echo x > TOP/eng?ne/server.json", "echo x > TOP/en\"\"gine/server.json", "cd .. && rm -rf engine",
+        "cd TOP && rm engine/results/tune-1.json", "python3 -c \"open('TOP/engine/server.json','w')\"", "sed -i s/a/b/ ../engine/server.json",
+        "rm -rf TOP/server", "rm -f TOP/server/llam*", "cp /etc/hostname TOP/server/llama", "cd TOP/server && cp /etc/hostname llama",
+        "cp /etc/hostname TOP/server/libggml.so", "cp /etc/hostname TOP/server/libnew.so", "cp /etc/hostname TOP/server/libnew.so.1", "echo x > TOP/server/VERSION.dll",
+        "rm TOP/models/m.gguf", "tee TOP/engine/server.json < /etc/hostname", "true; rm -rf TOP/engine", "bash -c 'rm -rf TOP/engine'",
+        "ln -sf /etc/hostname TOP/server/llama", "find TOP/engine -delete",
+    ] {
+        let command = command.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// The settings of the user's own home folder have to be known by their short name too.
+#[tokio::test]
+async fn a_folder_at_home_is_closed_by_its_short_name() {
+    let name = ".misan-test-that-is-never-made";
+    let mut rig = Rig::with(|s| {
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&std::env::home_dir().unwrap().join(name).join("engine/server.json"));
+        s
+    });
+    for command in [format!("rm -rf ~/{name}"), format!("echo x > ~/{name}/engine/server.json"), format!("sed -i s/a/b/ $HOME/{name}/engine/server.json")] {
+        let got = rig.call("Bash", json!({"command": command})).await;
+        assert!(got.is_err_and(|e| e.kind == "closed") && rig.user.count() == 0, "{command}");
+    }
+    // Bash also knows it by the name of the user.
+    let home = std::env::home_dir().unwrap();
+    let user = home.file_name().unwrap().to_str().unwrap();
+    let ways = [format!("rm -rf ~{user}/{name}"), format!("echo x > ~{user}/{name}/engine/server.json"), format!("cd ~{user}/{name}/engine && rm server.json")];
+    let mut let_through = vec![];
+    for command in ways {
+        let got = rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
+        if !got.is_err_and(|e| e.kind == "closed") {
+            let_through.push(command);
+        }
+    }
+    assert!(let_through.is_empty(), "{let_through:#?}");
+}
+
+/// Shells and the programs in a command take names in more than one way, and each of them counts.
+#[tokio::test]
+async fn no_way_to_take_a_name_opens_what_is_closed() {
+    let mut w = world();
+    for name in ["m.gguf", "a.txt"] {
+        w.rig.put(name, "x");
+    }
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    let mut refused = vec![
+        // Folders that Bash knows by a short name.
+        "rm -rf ~+/../engine", "echo x > ~+/../engine/server.json", "cd ~+/../engine && echo x > server.json", "cd .. && cd engine && rm ~+/server.json",
+        "cp m.gguf ~+/../models/", "pushd ../models; rm ~0/m.gguf", "echo x > ~+/../server/libnew.so", "tar xf new.tgz -C ~+/../models",
+        // One reading gives the folder other names than the other.
+        "cp a.txt ~+/../models; cp m.gguf ~+/../models",
+        // With this option, a wildcard stands for names in any letter case.
+        "shopt -s nocaseglob; rm ../ENG*/server.json", "shopt -s nocaseglob; rm -f TOP/models/M.G*",
+    ];
+    if cfg!(unix) {
+        refused.extend([
+            // Names that Bash leaves as they are, so that they lead out of a folder in the project.
+            "rm -rf '~/../../engine'", "echo x > '$HOME'/../../engine/server.json", "cd '~' && rm ../../models/m.gguf",
+            // PowerShell and programs of Windows take a backslash for a slash, and names in any letter case.
+            "pwsh -c 'Remove-Item -Recurse ..\\engine'", "pwsh -c 'Set-Content ../ENGINE/server.json x'", "pwsh -c 'cd ..\\engine; Set-Content server.json x'",
+            "pwsh -c 'Copy-Item m.gguf ..\\models'", "pwsh -c 'Remove-Item ../models/[!m].gguf'", "cmd.exe /c 'del ..\\Models\\M.gguf'", "cp.exe m.gguf ../MODELS/",
+            "cp.exe a.txt ../server/LibNew.SO",
+        ]);
+    }
+    let open = [
+        "cp a.txt ~+/../models/", "rm -f ~+/x.log", "find . -name '*.exe' -exec rm {} \\;", "pwsh -c 'Remove-Item engine\\x.log'", "cp.exe a.txt ../models/", "cat ~+/../engine/server.json",
+        "rm -f '~/x.log'", "shopt -s nocaseglob; rm -f X*.log",
+    ];
+    // They need not run here, so none does.
+    let (mut let_through, mut held_back) = (vec![], vec![]);
+    std::fs::create_dir_all(w.rig.root.join("~")).unwrap();
+    std::fs::create_dir_all(w.rig.root.join("$HOME")).unwrap();
+    for command in refused {
+        if !w.refuses("Bash", json!({"command": format!("false && ({})", command.replace("TOP", &top))})).await {
+            let_through.push(command);
+        }
+    }
+    for command in open {
+        if w.refuses("Bash", json!({"command": format!("false && ({})", command.replace("TOP", &top))})).await {
+            held_back.push(command);
+        }
+    }
+    assert!(let_through.is_empty() && held_back.is_empty(), "let through: {let_through:#?}, held back: {held_back:#?}");
+}
+
+#[tokio::test]
+async fn no_tool_for_files_opens_what_is_closed() {
+    let mut w = world();
+    for name in ["engine/server.json", "engine/applied.json", "engine/results/tune-1.json", "server/llama", "server/libggml.so", "server/libnew.so", "server/new.dll", "models/m.gguf"] {
+        let path = w.top.join(name).to_str().unwrap().to_string();
+        assert!(w.refuses("Write", json!({"file_path": path, "content": "y"})).await, "{name}");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(w.top.join("engine"), w.rig.root.join("link")).unwrap();
+        let path = w.rig.path("link/server.json");
+        assert!(w.refuses("Write", json!({"file_path": path, "content": "y"})).await);
+    }
+}
+
+/// A folder with something closed in it still gets other files, but only from a command that leaves no doubt about their names.
+#[tokio::test]
+async fn a_folder_only_counts_for_what_gets_into_it() {
+    let mut w = world();
+    // Bash takes a backslash for an escape.
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    for name in ["m.gguf", "new.gguf", "llama", "libnew.so", "a.txt", "b.txt", "new.tgz", "engine/server.json"] {
+        w.rig.put(name, "x");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(w.top.join("models"), w.top.join("link")).unwrap();
+    let refused = [
+        "mv m.gguf TOP/models/", "mv m.gguf TOP/models", "cp new.gguf m.gguf TOP/models", "cp -t TOP/models m.gguf", "sudo cp ./m.gguf TOP/models/", "cp *.gguf TOP/models",
+        "cp m.* TOP/models", "cp m.ggu? TOP/models", "cp M.GGUF TOP/models", "cp * ..", "cp -r engine ..", "mv engine TOP", "cp -r engine TOP/", "cp llama TOP/server",
+        "install -m755 llama TOP/server/", "cp libnew.so TOP/server", "cp *.so TOP/server/", "cp lib* TOP/server/", "ln -sf new.gguf TOP/models/m.gguf",
+        "ln -sfn new.gguf TOP/models", "cp -T new.gguf TOP/models", "rsync -a ./ TOP/models/", "rsync --files-from=a.txt . TOP/models", "rsync -a host::models TOP/models",
+        "cp new.gguf TOP/models; rm -rf TOP/models", "mv TOP/models new.gguf", "mv engine/server.json TOP/not-there/ && mv engine TOP",
+        "cp m.gguf TOP/project/../models/", "cd TOP && cp project/m.gguf models", "Copy-Item -Recurse -Container:0 . TOP/models",
+        // Where the names come from elsewhere.
+        "cp $X TOP/models", "cp \"$(realpath m.gguf)\" TOP/models", "mv \"$(ls *.gguf | head -1)\" TOP/models/", "cp $(ls *.gguf) TOP/models", "cp `ls *.gguf` TOP/models",
+        "cp {m,new}.gguf TOP/models/", "cp -t TOP/models a.txt {m,new}.gguf", "cp -t TOP/models a.txt <(cat m.gguf)", "cp *[[:alpha:]].gguf TOP/models", "cp m.gg[[:alpha:]]f TOP/models",
+        "ls *.gguf | xargs cp -t TOP/models 2>&1 | tail -1", "ls *.gguf | xargs cp -t TOP/models -S .bak", "ls *.gguf | xargs -I F cp F TOP/models", "ls *.gguf | xargs -I{} cp {} TOP/models",
+        "find TOP/models -name '*.gguf' | xargs rm", "ls TOP/models/*.gguf | xargs rm -f", "find TOP/models -type f | while read f; do rm \"$f\"; done",
+        "Get-ChildItem TOP/models -Recurse | Remove-Item", "D=TOP/models; rm -rf $D", "D=TOP/models; cp m.gguf $D/", "cd TOP/models && rm \"$PWD/m.gguf\"",
+        "Get-ChildItem TOP/models | ri", "find TOP/models -name '*.gguf' -exec truncate -s 0 {} +", "find TOP/models -exec sh -c 'rm {}' \\;", "find TOP/server -exec sed -i s/a/b/ {} +",
+        "find TOP/server -name '*.json' -exec sed -i.bak s/a/b/ {} +", "sudo /usr/bin/find TOP/models -exec truncate -s 0 {} +", "find TOP/{models,x} -name '*.gguf' -delete",
+        "find $(echo TOP/models) -name '*.gguf' -exec rm {} +", "ls TOP/models | parallel rm", "D=TOP/models; tar xf new.tgz -C $D",
+        // The folder that they are in comes from elsewhere.
+        "D=TOP/models; cd $D && rm m.gguf", "D=TOP/models; (cd \"$D\" && rm -f m*)", "D=TOP/models; cd \"$D\" && cp ../project/m.gguf .", "for d in TOP/models TOP; do cd \"$d\" && rm -f *.gguf; done",
+        "cd $(echo TOP/models) && rm -f *.gguf", "cd TOP/{models,x} && rm m.gguf", "D=TOP/models; Set-Location $D; Remove-Item m.gguf", "D=TOP/models; pushd $D; rm m.gguf",
+        // The whole path of the program.
+        "sudo /bin/rm -rf TOP/models", "env /bin/mv TOP/models TOP/m2", "A=1 /bin/rm -rf TOP/server", "nohup /usr/bin/env /bin/rm -rf TOP/models", "sudo /bin/cp m.gguf TOP/models/",
+        "mv -- -t TOP/models engine", "rsync -a rsync://host/models TOP/models", "curl -oTOP/models/m.gguf https://example.com", "curl -sLoTOP/models/m.gguf https://example.com",
+        "cp m.gguf TOP/models --suff .bak", "cp m.gguf TOP/models -ErrorAction Stop",
+        // What stands after the folder is no target.
+        "cp m.gguf TOP/models 2>/dev/null", "cp m.gguf TOP/models/ 2>&1 | tail -1", "cp -r engine TOP 1>/dev/null 2>&1", "install m.gguf TOP/models -m 644", "cp m.gguf TOP/models -S .bak",
+        "rsync -a --delete ./ TOP/models/ --exclude '*.tmp'", "Copy-Item m.gguf TOP/models -ErrorAction Stop",
+        // An archive can hold any names.
+        "tar -xzf new.tgz -C TOP/models", "tar xf new.tgz -C TOP", "tar xf new.tgz -CTOP/models", "tar --extract -f new.tgz -C TOP/models", "unzip new.zip -d TOP/server", "unzip -o new.zip -dTOP/models",
+        "tar xf new.tgz --directory=TOP/models", "sudo -u me tar xf new.tgz -C TOP/models", "7z x new.7z -oTOP/server", "Expand-Archive new.zip TOP/models",
+    ];
+    // The link is only made there.
+    let linked = cfg!(unix).then_some("cp m.gguf TOP/link/");
+    for command in refused.into_iter().chain(linked) {
+        let command = command.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+    // These run, so they only touch the folders of this test.
+    let open = [
+        "mv new.gguf TOP/models/", "cp a.txt TOP/models 2>/dev/null", "cp -t TOP/models a.txt", "env cp a.txt TOP/models/", "install -m755 a.txt TOP/server/", "cp *.txt TOP/server/", "cp *.txt ..",
+        "cp -r engine TOP/models", "cp a.txt b.txt TOP", "mv a.txt ..", "rsync -a a.txt TOP/models/", "ln -s TOP/models/other.gguf .", "mv TOP/models/other.gguf .",
+        "for f in *.txt; do mv \"$f\" \"$f.bak\"; done", "rm -f $(ls *.bak)", "tar -xzf new.tgz -C .", "cp m.gguf TOP/server/", "install a.txt TOP/models -m 644", "cp a.txt TOP/models -S .bak", "rsync -a TOP/models/ --progress .",
+        // A variable elsewhere says nothing about these.
+        "cp a.txt TOP/ ; echo $?", "rm -f x.log; ls TOP/models; echo $?", "cd TOP && rm -f x.log && echo server -j$(nproc)", "rm -f x.log; grep -rn 'main(' TOP/server",
+        "rm -f x.log && git -C TOP log -1 --format='%h (%s)'", "ls TOP/models | wc -l; rm -f x.log", "/bin/ls TOP/models; rm -f x.log",
+        "yes | cp -i a.txt c.txt && ls TOP/models", "echo y | rm -f x.log; ls TOP/models", "find TOP/models -type f -exec xxd -l 1 {} \\;", "find TOP/models -type f -exec env ls -l {} +",
+        "cp a.txt TOP/models --suff .bak", "cd TOP/project && rm -f x.log; ls TOP/models",
+    ];
+    for command in open {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// Everyday work in the folder of the server and beside the model, where names of folders on the way to them stand in the command.
+#[tokio::test]
+async fn work_around_what_is_closed_goes_on() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for command in [
+        "cmake -S TOP -B TOP/server", "cd TOP && cmake -B server -S .", "docker build -t x TOP", "make -C TOP server", "cd TOP && find . -name '*.cpp' -exec wc -l {} +", "find TOP/models -type f -exec ls -lh {} \\;",
+        "df -h TOP TOP/models", "du -sh TOP TOP/server", "cd TOP && du -sh . models", "mkdir -p TOP/server", "tar czf b.tgz --exclude=.git TOP/server", "tar -czf b.tgz --exclude='*.gguf' TOP/models",
+        "tar czf b.tgz -C TOP models", "wget --version -P TOP/models 'https://example.com/new.gguf?download=true'", "git -C TOP grep server", "git -C TOP log -- server", "grep -rn 2 TOP/models > a.txt 2>&1",
+    ] {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// A command can be made as long as someone likes, and all else waits while it is judged.
+#[tokio::test]
+async fn long_commands_are_judged_soon() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    let many = |n: usize, text: &dyn Fn(usize) -> String| (0..n).map(text).collect::<Vec<_>>();
+    let to = many(300, &|i| format!("{top}/{}models", "./".repeat(i % 30))).join(",");
+    let commands = [
+        format!("cp {} {to}", many(900, &|i| format!("n{i}")).join(" ")),
+        many(200, &|i| format!("cp {} {top}/{}models", many(60, &|n| format!("n{n}*")).join(" "), "./".repeat(i % 30))).join("; "),
+    ];
+    for command in commands {
+        let began = std::time::Instant::now();
+        // The user says no to what is not refused, so nothing runs.
+        w.rig.user.will(Answer::No);
+        let _ = w.rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
+        assert!(began.elapsed().as_secs() < 5, "{:?} for {} bytes", began.elapsed(), command.len());
+    }
+}
+
+/// Past the limits for one command, what was not looked at may be what is closed, and a yes must not open that.
+#[tokio::test]
+async fn a_command_that_is_too_long_to_look_at_is_refused() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    for i in 0..200 {
+        std::fs::create_dir_all(w.rig.root.join(format!("d{i}"))).unwrap();
+    }
+    let many = (0..200).map(|i| format!("cd {top}/project/d{i}; ")).collect::<String>();
+    for end in ["cd TOP/engine; echo x > server.json", "cd TOP/models; rm m.gguf"] {
+        let end = end.replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({"command": end})).await, "{end}");
+        assert!(w.refuses("Bash", json!({"command": format!("{many}{end}")})).await, "{end}");
+    }
+    // One that changes nothing is not held back for its length.
+    assert!(!w.refuses("Bash", json!({"command": format!("{many}ls")})).await);
+}
+
+/// In Bash, `\;` is a word. PowerShell would take the backslash for the whole drive, but does not run this.
+#[tokio::test]
+async fn the_end_of_an_exec_is_not_the_whole_drive() {
+    let mut w = world();
+    w.rig.put("a.o", "x");
+    for command in [
+        "find . -name '*.none' -exec chmod +x {} \\;", "find . -name '*.none' -exec rm {} \\;", "find . -name '*.none' -exec mv {} b \\;",
+        "find . -name '*.none' -exec sed -i s/a/b/ {} \\;", "rm -f x.log \\; ls",
+    ] {
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+}
+
+/// What works on many files in one call, such as a script in a fence, asks this about each. It does not run without that.
+#[test]
+fn what_is_closed_stays_as_it_is_in_a_fence_too() {
+    let w = world();
+    let mut s = misan_harness::settings::Settings::new(&w.top).unwrap();
+    s.close(&w.top.join("engine/server.json"));
+    let stays = |name: &str| s.stays_as_it_is(&w.top.join(name));
+    for name in ["engine", "engine/server.json", "engine/results/tune-1.json", "server/llama", "server/libggml.so", "server/libnew.so", "models/m.gguf"] {
+        assert!(stays(name), "{name}");
+    }
+    assert!(!stays("models/other.gguf") && !stays("server/readme.txt") && !stays("models") && !stays("project/libmine.so"));
+    // Also what the settings name from now on.
+    put(&w.top.join("engine/server.json"), &json!({"model": w.top.join("models/other.gguf")}).to_string());
+    assert!(stays("models/other.gguf") && !stays("models/m.gguf"));
+}
+
+/// Everything that only reads or is about something else goes on as before.
+#[tokio::test]
+async fn all_else_stays_open() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    w.rig.put("engine/a.o", "x");
+    w.rig.put("server.json", "{}");
+    for command in [
+        "ls TOP/server", "cat TOP/engine/server.json", "grep -c x TOP/engine/results/tune-1.json", "sha256sum TOP/models/m.gguf", "echo x > TOP/server/readme.txt",
+        "cp /etc/hostname TOP/models/other.gguf", "echo x > server.json", "rm engine/a.o", "find . -name '*.o' -exec rm {} \\; ; ls engine", "find . -name '*.o' -delete; ls engine",
+        "echo 'the server.json of engine/server'", "rm -rf engine", "git commit -m 'Write about engine/server.json'",
+    ] {
+        let command = command.replace("TOP", &top);
+        assert!(!w.refuses("Bash", json!({"command": command})).await, "{command}");
+    }
+    for name in ["server/readme.txt", "models/other.gguf", "project/server.json", "project/libmine.so"] {
+        let path = w.top.join(name).to_str().unwrap().to_string();
+        w.rig.user.will(Answer::Yes);
+        let got = w.rig.call("Write", json!({"file_path": path, "content": "y"})).await;
+        assert!(!got.is_err_and(|e| e.kind == "closed"), "{name}");
+    }
+}
+
+/// The user can set it up, or name another program, while a session runs.
+#[tokio::test]
+async fn it_counts_what_the_settings_say_now() {
+    let mut w = world();
+    let (old, new) = (w.top.join("server/llama"), w.top.join("newer/llama"));
+    let path = |p: &Path| p.to_str().unwrap().to_string();
+    put(&new, "x");
+    assert!(!w.refuses("Write", json!({"file_path": path(&new), "content": "y"})).await);
+    // One that names what is started in a file of its own.
+    let run = w.top.join("run.JSON");
+    put(&run, &json!({"exe": new, "args": ["--native", w.top.join("models/other.gguf")], "cwd": w.top}).to_string());
+    put(&w.top.join("engine/server.json"), &format!("\u{feff}{}", json!({"program": old, "model": run})));
+    for name in ["newer/llama", "newer/lib.so", "models/other.gguf", "run.JSON", "server/llama"] {
+        assert!(w.refuses("Write", json!({"file_path": path(&w.top.join(name)), "content": "y"})).await, "{name}");
+    }
+    // A folder that is only named there is not closed as a whole.
+    assert!(!w.refuses("Write", json!({"file_path": path(&w.top.join("free.txt")), "content": "y"})).await);
+    // Nothing can be started by settings that can't be read, and they stay closed themselves.
+    put(&w.top.join("engine/server.json"), "{");
+    assert!(w.refuses("Write", json!({"file_path": path(&w.top.join("engine/server.json")), "content": "y"})).await);
+}
+
+#[test]
+fn libraries_are_known_by_their_names() {
+    let yes = ["libllama.so", "libggml.so.0.9", "GGML-CUDA.DLL", "a/libx.dylib"];
+    let no = ["llama-server", "notes.solution", "so", "dll.txt", "x.json"];
+    assert!(yes.iter().all(|n| is_library(Path::new(n))) && !no.iter().any(|n| is_library(Path::new(n))));
+}
+
+/// A program that asks its user wants a terminal, and `script` gives one to a command.
+#[test]
+fn a_rule_against_a_program_holds_for_one_that_gives_it_a_terminal() {
+    use misan_harness::settings::{Decision, Settings, Subject};
+    let dir = tempfile::tempdir().unwrap();
+    let s = Settings::new(dir.path()).unwrap().deny("Bash(setter *)").unwrap();
+    for command in ["script -qec 'setter undo' /dev/null", "script -c \"/opt/setter undo\"", "script out.txt -c 'setter undo' < yes", "script -q /dev/null setter undo", "unbuffer setter undo"] {
+        assert_eq!(s.decide("Bash", &Subject::Command(command), &[]), Decision::Deny, "{command}");
+    }
+    assert_eq!(s.decide("Bash", &Subject::Command("script -c 'echo setter'"), &[]), Decision::Unset);
+}

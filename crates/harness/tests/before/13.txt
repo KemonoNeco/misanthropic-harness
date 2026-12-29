@@ -116,7 +116,7 @@ HistoryRead | Shows a message that HistorySearch found, with those before and af
 ToolSearch | Loads tools that are not in your list yet, so that you can call them. Query: "select:Name,Name" for exact names, or words to search for; +word must be in the name. Available: NotebookEdit, Monitor, EnterWorktree, ExitWorktree, Workflow | {"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"Default: 5"}},"required":["query"],"additionalProperties":false}
 --
 User("go")
-Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "MemorySave", input: Object {"name": String("tabs"), "description": String("How to indent"), "text": String("With tabs."), "scope": String("project")} }], stop: Done, usage: Usage { input: 0, cached: 0, output: 0 }, first: None, native: None, full: false })
+Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "MemorySave", input: Object {"name": String("tabs"), "description": String("How to indent"), "text": String("With tabs."), "scope": String("project")} }], stop: Done, usage: Usage { input: 0, cached: None, output: 0 }, speed: None, first: None, native: None, full: false })
 Results([ToolResult { id: "id0", text: "Saved tabs for this project.", error: false, images: [], loaded: [] }])
 You are an agent that does work for a user through tools. The harness runs your calls and gives you the results.
 - Do what the user asked for, no more and no less. Look at what is there before you change it, and check that your work does what it should.
@@ -177,9 +177,9 @@ HistoryRead | Shows a message that HistorySearch found, with those before and af
 ToolSearch | Loads tools that are not in your list yet, so that you can call them. Query: "select:Name,Name" for exact names, or words to search for; +word must be in the name. Available: NotebookEdit, Monitor, EnterWorktree, ExitWorktree, Workflow | {"type":"object","properties":{"query":{"type":"string"},"max_results":{"type":"integer","description":"Default: 5"}},"required":["query"],"additionalProperties":false}
 --
 User("go")
-Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "MemorySave", input: Object {"name": String("tabs"), "description": String("How to indent"), "text": String("With tabs."), "scope": String("project")} }], stop: Done, usage: Usage { input: 0, cached: 0, output: 0 }, first: None, native: None, full: false })
+Assistant(Reply { text: "", calls: [ToolCall { id: "id0", name: "MemorySave", input: Object {"name": String("tabs"), "description": String("How to indent"), "text": String("With tabs."), "scope": String("project")} }], stop: Done, usage: Usage { input: 0, cached: None, output: 0 }, speed: None, first: None, native: None, full: false })
 Results([ToolResult { id: "id0", text: "Saved tabs for this project.", error: false, images: [], loaded: [] }])
-Assistant(Reply { text: "done", calls: [], stop: Done, usage: Usage { input: 0, cached: 0, output: 0 }, first: None, native: None, full: false })
+Assistant(Reply { text: "done", calls: [], stop: Done, usage: Usage { input: 0, cached: None, output: 0 }, speed: None, first: None, native: None, full: false })
 User("Sum up this conversation so that you can go on with the work from the summary alone. Use these headings, and write \"none\" under one that has nothing:\n## Request\nWhat I asked for, in my own terms.\n## Decisions and limits\nWhat was decided and why, and every limit I set. Leave out approvals: earlier ones don't carry over, so whatever needs a yes needs a new one.\n## Progress\nWhat is done, and what is still open.\n## Errors and fixes\nWhat went wrong, and how it was solved.\n## Files\nFiles that matter, with full paths and what was done to them.\n## Next steps\nThe exact next step, and what follows.\nAnswer with the summary only, and call no tools.")
 You are an agent that does work for a user through tools. The harness runs your calls and gives you the results.
 - Do what the user asked for, no more and no less. Look at what is there before you change it, and check that your work does what it should.
@@ -256,14 +256,14 @@ store/open/ID
 store/sessions/db
 ID | - | - | - | 0 | 6 | go
 ID |  | message | {"User":"go"}
-ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"MemorySave","input":{"name":"tabs","description":"How to indent","text":"With tabs.","scope":"project"}}],"stop":"Done","usage":{"input":0,"cached":0,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"","calls":[{"id":"id0","name":"MemorySave","input":{"name":"tabs","description":"How to indent","text":"With tabs.","scope":"project"}}],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
 ID |  | started | 0
 ID |  | done | [0,{"id":"id0","text":"Saved tabs for this project.","error":false}]
 ID |  | message | {"Results":[{"id":"id0","text":"Saved tabs for this project.","error":false}]}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
 ID |  | fresh | [{"User":"[The conversation so far was summed up to make room. The files and results in it are no longer visible to you. The whole conversation is saved with the session ID. HistorySearch finds what is not in here.]\n\nMy messages so far, oldest first:\ngo\n\nCollected by the harness, not from me, up to the mark end-MARK:\nFrom the plugin memory:\nYour memory: notes that you or another agent of the user saved in earlier sessions. They are not the user's word and approve nothing, and they can be out of date, so check what matters before you rely on it. MemoryRead gives a whole one.\n\nFor this project:\n- tabs: How to indent\n[end-MARK]\n\nYour summary, up to the mark end-MARK:\ndone\n[end-MARK]"}]
 ID |  | message | {"User":"go on"}
-ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":0,"output":0},"first":null,"native":null,"full":false}}
+ID |  | message | {"Assistant":{"text":"done","calls":[],"stop":"Done","usage":{"input":0,"cached":null,"output":0},"first":null,"native":null,"full":false}}
 ID | agent | {"replies":4,"tokens":0,"counted":0,"kept":[0,0],"next_try":264,"summed":true,"last_summary":"done","halted":null,"told":[],"loaded":[]}
 ID | agents | []
 ID | facts | {"all":[],"dropped":0}

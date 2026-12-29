@@ -668,7 +668,7 @@ async fn a_new_model_is_there_for_new_agents_and_for_pages_and_pages_are_recorde
     let fetch = |p: &str| ("WebFetch", json!({"url": url, "prompt": p}));
     let list = calls(&[("Agent", json!({"description": "d", "prompt": "p"})), fetch("what?")]);
     let mut read = says("read by the new one").unwrap();
-    read.usage = Usage { input: 700, cached: 0, output: 30 };
+    read.usage = Usage { input: 700, cached: Some(0), output: 30 };
     let broken = Err(ModelError::new(ErrorKind::Service, "reader broke"));
     let list = vec![list, says("report by the new one"), Ok(read), calls(&[fetch("again?")]), broken, says("done")];
     let new = Arc::new(Fake { replies: Mutex::new(list), ..Fake::default() });
