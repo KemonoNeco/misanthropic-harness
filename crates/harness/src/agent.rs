@@ -132,6 +132,7 @@ const SAVERS: [&str; 3] = ["MemorySave", "TaskCreate", "TaskUpdate"];
 const NO_SAVERS: [&str; 2] = ["AskUserQuestion", "EnterPlanMode"];
 const WRAPPED_UP: &str = "The wrap-up of your last turn is over. All your tools work again, also for calls that did not run then.";
 const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
+const STOPPED: &str = "The turn was stopped before this call, so it did not start.";
 /// What a hook's remark says that it is about.
 const MESSAGE: &str = "about the last message";
 /// How long a service is taken to keep a conversation in its cache. Claude's does for this long, and few for less.
@@ -1364,7 +1365,7 @@ impl Agent {
             Some(Open::Done(r)) => r,
             Some(Open::Started) => failed(c, INTERRUPTED),
             Some(Open::Waits) | None if skipped => failed(c, SKIPPED),
-            Some(Open::Waits) | None => failed(c, "The turn was stopped before this call, so it did not start."),
+            Some(Open::Waits) | None => failed(c, STOPPED),
         };
         let results = r.calls.iter().map(one).collect();
         self.push(Message::Results(results));
@@ -1853,6 +1854,11 @@ impl Agent {
         loop {
             // None starts before all is saved.
             while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
+                // As with the calls of a reply: those that have not started wait for what the message wants.
+                if self.steer.has_now() {
+                    let _ = ask.to.send(Answered { text: SKIPPED.into(), error: true, images: vec![], ran: false });
+                    continue;
+                }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
                 if inner > 0 && (alone || !parallel) {
                     waiting.push_front(ask);
@@ -1882,7 +1888,11 @@ impl Agent {
                 // The answer to a question can bring a stop along, and nothing may start after it.
                 let is_stopped = self.is_stopped().await;
                 match cleared {
-                    Some(Ok(_)) if is_stopped => {}
+                    // The stop or the message came while the guard decided. Who made the call hears which.
+                    Some(Ok(_)) if is_stopped || self.steer.has_now() => {
+                        let text = if is_stopped { STOPPED } else { SKIPPED };
+                        let _ = to.send(Answered { text: text.into(), error: true, images: vec![], ran: false });
+                    }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
                         at_work.push(self.work(None, call, cleared, Some(to)));

@@ -655,6 +655,10 @@ impl Job {
     pub fn keeper(&self) -> Keeper {
         self.shared.outputs.keeper(&self.settings.env.hidden)
     }
+    /// Whether a key or password stands in this text, by its form or since it is one of the environment.
+    pub fn holds_key(&self, text: &str) -> bool {
+        has_secret(text) || self.settings.env.hidden.hide(text.into()) != text
+    }
     pub(crate) fn outputs(&self) -> &Folder {
         &self.shared.outputs
     }
@@ -1781,7 +1785,9 @@ impl Guard {
     /// Records what a call did, and hands its output on.
     pub fn finished(&mut self, mut done: Finished) -> Output {
         done.output.text = self.settings.env.hidden.hide(done.output.text);
-        if let Some(by) = done.by {
+        // A tool that gave back what others wrote may only say so by the mark, as a script does that called one for the web. The name
+        // of the tool does not count here: `by` knows more, such as that the text was held back.
+        if let Some(by) = done.by.or_else(|| origin::of_result(None, &done.output.text)) {
             self.shared.heard(by, &done.output.text);
         }
         for (path, s) in &done.output.read {
