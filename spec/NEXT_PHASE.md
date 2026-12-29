@@ -1004,6 +1004,7 @@ and Q29 ([prefix.rs](../crates/harness/tests/prefix.rs)). They use a stand-in fo
 tuned, set up and undone by hand, with a tiny model. Nothing was run on a graphics card, on Windows, or with Strata.
 
 **Limits of what is built**
+- Q37: the Discord bot does not ask for the size if `--picked` lets another model take the place of the first, since that could hold less.
 - Q7, Q12: a setting whose start takes so long that no time is left to check it with what won before is left out, and the reason is shown.
 - Q11: what a server took is one sum for the cards and all other memory. If most of it is beside the card, a tune can wait up to 10 minutes for memory on the card that
   it does not need.

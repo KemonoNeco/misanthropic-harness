@@ -30,6 +30,8 @@ struct Pc {
     now: Duration,
     /// How fast each setting makes reading and writing, as a factor.
     factors: BTreeMap<String, (f64, f64)>,
+    /// How fast each setting makes writing in each of the passes, beside that.
+    uneven: BTreeMap<String, [f64; 3]>,
     /// How much single passes and whole starts differ from each other.
     noise: f64,
     start_noise: f64,
@@ -73,6 +75,7 @@ impl Pc {
             dice: Dice(seed),
             now: Duration::from_secs(1000),
             factors: BTreeMap::new(),
+            uneven: BTreeMap::new(),
             noise: 0.0,
             start_noise: 0.0,
             passes: [1.0; 3],
@@ -162,12 +165,15 @@ impl Lab for Pc {
                 (read, write) = (read / 2.0, write / 2.0);
             }
             let all = (1.0 + self.start_noise * self.dice.bell()) * (1.0 + self.drift * self.now.as_secs_f64() / 3600.0);
-            let mut sample = |work: f64| {
+            let uneven = |pass: usize| names(options).iter().filter_map(|n| self.uneven.get(n)).map(|all| all[pass]).product::<f64>();
+            let mut sample = |pass: usize| {
+                let work = self.passes[pass];
+                let write = write * uneven(pass);
                 let mut one = |x: f64| x * work * all * (1.0 + self.noise * self.dice.bell());
                 let (read, write) = (one(read), one(write));
                 Speeds { read, write, turn: 3600.0 / (self.round.0 / read + self.round.1 / write) }
             };
-            let samples = self.passes.map(&mut sample).to_vec();
+            let samples = (0..3).map(&mut sample).collect();
             let took = on_card.map_or(self.takes_mb[(self.log.len() - 1) % self.takes_mb.len()], |(_, took)| took);
             Ok(Measured { samples, memory_mb: Some(took).filter(|mb| *mb > 0), context: on_card.map(|(_, took)| took), ..Measured::default() })
         })();
@@ -342,6 +348,24 @@ fn identical_settings_seldom_win_and_faster_ones_mostly_do() {
         }
         println!("{effort:?} {noise} {start_noise} {passes:?}: {lucky} and {lucky_alike} of 1000 by luck, {found} of 1000 found");
         assert!(lucky <= 50 && lucky_alike <= 50 && found >= least, "{lucky} and {lucky_alike} of 1000 won by luck, {found} of 1000 were found");
+    }
+}
+
+/// Q7 and Q8: guessing ahead helps where a model repeats itself, so it speeds up some passes more than others. That is no noise
+/// of the computer, and must not hide what it or another setting gains.
+#[test]
+fn a_setting_that_helps_some_passes_more_than_others_is_no_noise() {
+    let (guesses, even) = (("a", "1", Aim::Write), ("b", "1", Aim::Write));
+    for uneven in [[1.035, 1.391, 1.297], [1.10, 1.15, 1.60]] {
+        for order in [[guesses, even], [even, guesses]] {
+            for effort in [Effort::QUICK, Effort::THOROUGH] {
+                let mut pc = Pc::new(1).faster("b=1", 1.0, 1.1);
+                pc.uneven.insert("a=1".into(), uneven);
+                let r = run(&mut pc, effort, &Options::new(), &tries(&order));
+                assert_eq!((r.outcome.clone(), r.changes.clone()), (Outcome::Faster, options(&[("a", "1"), ("b", "1")])), "{r}");
+                assert!(r.compared.iter().all(|c| c.needed == GAIN), "{r}");
+            }
+        }
     }
 }
 

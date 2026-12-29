@@ -1,8 +1,8 @@
 //! The test requests, what a result says about how it came to be, and when two results may be compared.
 
 use crate::computer::Computer;
-use crate::servers::{is_key, Options, Server, HIDDEN};
-use crate::tune::{median, Measured, Speeds};
+use crate::servers::{is_key, Aim, Options, Server, HIDDEN};
+use crate::tune::{median, spread, Measured, Speeds};
 use misan_harness::model::http::{Http, Sizes};
 use misan_harness::model::{Message, Model as _, ModelError, Reply, Request, Speed};
 use serde::{Deserialize, Serialize, Serializer};
@@ -245,18 +245,19 @@ pub fn compare(a: &Finding, b: &Finding) -> Result<String, String> {
         return Err(format!("These can't be compared, since more than one setting differs:\n{}", differ.join("\n")));
     }
     let (x, y) = (a.measured.speeds(), b.measured.speeds());
-    // A difference can only be told from noise if it is larger than the noise of both.
-    let noise = 2.0 * a.noise.max(b.noise);
-    let line = |what: &str, a: f64, b: f64, unit: &str| {
-        let gain = b / a - 1.0;
-        let sure = if gain.abs() > noise { "" } else { ", which can be noise" };
-        format!("{what}: {a:.1} and {b:.1} {unit} ({:+.1}%{sure})", gain * 100.0)
+    let line = |what: &str, aim: Aim, unit: &str| {
+        // The passes don't do the same work, so each is compared with the same one of the other result. Gains that lie far from each
+        // other can be noise.
+        let gains = b.measured.passes_by(&a.measured, aim);
+        let gain = median(gains.iter().copied()) - 1.0;
+        let sure = if spread(&gains).is_some_and(|s| gain.abs() > 2.0 * s) { "" } else { ", which can be noise" };
+        format!("{what}: {:.1} and {:.1} {unit} ({:+.1}%{sure})", x.of(aim), y.of(aim), gain * 100.0)
     };
     Ok([
         settings.first().cloned().unwrap_or("The settings are the same.".into()),
-        line("Reads", x.read, y.read, "tokens/s"),
-        line("Writes", x.write, y.write, "tokens/s"),
-        line("Rounds of an agent", x.turn, y.turn, "in an hour"),
+        line("Reads", Aim::Read, "tokens/s"),
+        line("Writes", Aim::Write, "tokens/s"),
+        line("Rounds of an agent", Aim::Turn, "in an hour"),
     ]
     .join("\n"))
 }

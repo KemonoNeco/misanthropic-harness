@@ -87,6 +87,14 @@ pub fn median(all: impl IntoIterator<Item = f64>) -> f64 {
     }
 }
 
+/// How far these lie from each other, as a part of their middle. One alone says nothing about that.
+pub(crate) fn spread(all: &[f64]) -> Option<f64> {
+    let n = all.len() as f64;
+    let mean = all.iter().sum::<f64>() / n;
+    let sum: f64 = all.iter().map(|x| (x / mean - 1.0).powi(2)).sum();
+    (all.len() > 1).then(|| (sum / (n - 1.0)).sqrt())
+}
+
 impl Measured {
     pub fn speeds(&self) -> Speeds {
         let of = |aim| median(self.samples.iter().map(|s| s.of(aim)));
@@ -95,22 +103,19 @@ impl Measured {
 
     /// How much faster this is than `old`. The passes don't do the same work, so each is compared with the same one of the other.
     fn by(&self, old: &Measured, aim: Aim) -> f64 {
-        median(self.samples.iter().zip(&old.samples).map(|(new, old)| new.of(aim) / old.of(aim)))
+        median(self.passes_by(old, aim))
+    }
+
+    /// The same for each pass.
+    pub(crate) fn passes_by(&self, old: &Measured, aim: Aim) -> Vec<f64> {
+        self.samples.iter().zip(&old.samples).map(|(new, old)| new.of(aim) / old.of(aim)).collect()
     }
 
     /// How far the samples lie from each other, as a part of their middle: the largest of the three speeds. The passes don't do the
     /// same work, so a part of that is no noise of the computer.
     pub fn noise(&self) -> f64 {
-        let n = self.samples.len() as f64;
-        if n < 2.0 {
-            return 0.0;
-        }
-        let spread = |aim| {
-            let mean = self.samples.iter().map(|s| s.of(aim)).sum::<f64>() / n;
-            let sum: f64 = self.samples.iter().map(|s| (s.of(aim) / mean - 1.0).powi(2)).sum();
-            (sum / (n - 1.0)).sqrt()
-        };
-        SPEEDS.into_iter().map(spread).fold(0.0, f64::max)
+        let of = |aim| spread(&self.samples.iter().map(|s| s.of(aim)).collect::<Vec<_>>());
+        SPEEDS.into_iter().filter_map(of).fold(0.0, f64::max)
     }
 }
 
@@ -356,16 +361,20 @@ impl<'a> Tuning<'a> {
         Ok(m)
     }
 
-    /// Learns the noise of this computer from several starts. The passes of a start don't do the same work, so each is compared
-    /// with the same pass of the other starts. What makes one of them slower with all settings is no noise.
-    fn learn(&mut self, starts: &[&Measured]) {
+    /// Learns the noise of this computer from several starts with the same settings. The passes of a start don't do the same work,
+    /// so each is compared with the same pass of the other starts. What makes one of them slower each time is no noise. Neither is
+    /// what a setting does to some passes more than to others, which other settings would show.
+    fn learn(&mut self, starts: &[Measured]) {
+        // One start can stand for two rounds, but it is only worth one.
+        let mut starts: Vec<&Measured> = starts.iter().collect();
+        starts.dedup();
         let passes = starts.iter().map(|m| m.samples.len()).min().unwrap_or(0);
         if starts.len() < 2 || passes < 2 {
             return;
         }
         for (aim, all) in SPEEDS.into_iter().zip(&mut self.noise) {
             let mean = |all: &mut dyn Iterator<Item = f64>, n: usize| all.sum::<f64>() / n as f64;
-            // Each start as parts of its own middle, since its settings can be faster than others.
+            // Each start as parts of its own middle, since the computer can slowly get faster or slower.
             let starts: Vec<Vec<f64>> = starts.iter().map(|m| {
                 let speeds: Vec<f64> = m.samples[..passes].iter().map(|s| s.of(aim)).collect();
                 let middle = mean(&mut speeds.iter().copied(), passes);
@@ -422,7 +431,8 @@ impl<'a> Tuning<'a> {
                 break;
             }
         }
-        self.learn(&olds.iter().chain(&news).collect::<Vec<_>>());
+        self.learn(&olds);
+        self.learn(&news);
         // The old settings did not change, so what they gained or lost is the computer's.
         let drift = match (olds.first(), olds.last()) {
             (Some(a), Some(b)) => (b.by(a, aim) - 1.0).abs(),

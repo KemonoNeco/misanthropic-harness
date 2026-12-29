@@ -31,6 +31,8 @@ struct Machine {
     speed: f64,
     /// The size of a conversation, if it is not the one that it was told.
     context: Option<u64>,
+    /// Whether it says how much came from its cache.
+    tells_cached: bool,
     dies: bool,
 }
 
@@ -50,7 +52,10 @@ impl Machine {
         let reads = self.speed * if self.option("ubatch-size") == Some("2048") { 1500.0 } else { 1000.0 };
         let writes = self.speed * if self.option("spec-type") == Some("ngram-mod") { 60.0 } else { 40.0 };
         let timings = json!({"prompt_n": read, "prompt_ms": read as f64 * 1000.0 / reads, "predicted_n": write, "predicted_ms": write as f64 * 1000.0 / writes});
-        let usage = json!({"prompt_tokens": input, "completion_tokens": write, "prompt_tokens_details": {"cached_tokens": input - read}});
+        let mut usage = json!({"prompt_tokens": input, "completion_tokens": write});
+        if self.tells_cached {
+            usage["prompt_tokens_details"] = json!({"cached_tokens": input - read});
+        }
         vec![
             json!({"choices": [{"index": 0, "delta": {"content": "x"}}]}),
             json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "length"}], "usage": usage, "timings": timings}),
@@ -121,6 +126,7 @@ fn main() {
     let mut machine = Machine {
         speed: behaves["speed"].as_f64().unwrap_or(1.0),
         context: behaves["context"].as_u64(),
+        tells_cached: behaves["tells_cached"].as_bool().unwrap_or(true),
         dies: without_memory(&behaves["no_memory_with"]),
         seen: vec![],
         options: options.clone(),

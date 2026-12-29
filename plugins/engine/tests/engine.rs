@@ -7,7 +7,7 @@ use misan_plugin_engine::engine::Bench;
 use misan_plugin_engine::gguf::Model;
 use misan_plugin_engine::home::Home;
 use misan_plugin_engine::servers::{self, Facts, Options, Program};
-use misan_plugin_engine::tune::Measured;
+use misan_plugin_engine::tune::{Measured, Speeds};
 use misan_harness::guard::Answer;
 use misan_harness::model::Message;
 use misan_harness::settings::display;
@@ -138,6 +138,19 @@ async fn a_result_names_everything_that_it_depends_on() {
     assert!(!w.home().join("run").exists());
 }
 
+/// Q2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cache_that_the_server_says_nothing_about_stays_not_known() {
+    let w = World::new();
+    w.set(json!({}));
+    w.behaves(json!({"tells_cached": false}));
+    let said = w.run("bench").await.unwrap();
+    assert!(said.contains("From the cache: not known for a follow-up, not known after a side task"), "{said}");
+    let file = std::fs::read_dir(w.home().join("results")).unwrap().next().unwrap().unwrap().path();
+    let found: Finding = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert_eq!((found.measured.cached, found.measured.cached_after), (None, None));
+}
+
 /// Q5.
 #[test]
 fn the_requests_are_a_long_prompt_a_follow_up_an_edit_and_a_side_task() {
@@ -194,6 +207,29 @@ fn results_are_only_compared_if_nothing_but_one_setting_differs() {
     // Two that are not known are not the same.
     let unknown = found(|i| i.context = None);
     assert_eq!(differences(&unknown.identity, &unknown.identity), ["Context: not known and not known"]);
+}
+
+/// The passes do different work, so only what the same ones gained says whether a difference is noise.
+#[test]
+fn a_comparison_goes_by_the_same_passes_and_by_each_speed_alone() {
+    let with = |read: [f64; 3], write: [f64; 3]| {
+        let mut f = found(|_| {});
+        f.measured.samples = (0..3).map(|i| Speeds { read: read[i], write: write[i], turn: 5.0 }).collect();
+        f.noise = f.measured.noise();
+        f
+    };
+    let uneven = [51.0, 69.0, 64.0];
+    let said = compare(&with([1000.0; 3], uneven), &with([1200.0; 3], uneven.map(|w| w * 1.1))).unwrap();
+    assert!(said.contains("Reads: 1000.0 and 1200.0 tokens/s (+20.0%)") && said.contains("(+10.0%)"), "{said}");
+    // Nobody knows with these, nor with a single pass.
+    let said = compare(&with([1000.0; 3], uneven), &with([900.0, 1100.0, 1300.0], uneven)).unwrap();
+    assert!(said.contains("(+10.0%, which can be noise)"), "{said}");
+    let one = |read| {
+        let mut f = with([read; 3], uneven);
+        f.measured.samples.truncate(1);
+        f
+    };
+    assert!(compare(&one(1000.0), &one(1200.0)).unwrap().contains("(+20.0%, which can be noise)"));
 }
 
 /// Q21 and Q22.

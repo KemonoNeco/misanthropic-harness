@@ -30,7 +30,8 @@ misan-discord --owner ID --model NAME [options]
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
   --api KIND        responses or chat, whichever the service has (default: responses)
   --key-env NAME    the environment variable that holds the key for the service
-  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
+  --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does.
+                    With --picked it is not asked, since the models can differ)
   --claude          Claude through its own API, if built with the feature `claude`
 
   --project DIR     a folder that the agent can read. Everyone in the channel can have it read out

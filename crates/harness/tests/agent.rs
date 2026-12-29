@@ -873,7 +873,7 @@ async fn the_figures_tell_a_summary_and_another_try_from_the_conversation() {
     let speed = |read, wrote| Some(Speed { read, read_ms: 100.0, wrote, wrote_ms: 1000.0, ..Speed::default() });
     let mut big = says("one").unwrap();
     big.usage = Usage { input: 9000, cached: Some(0), output: 5 };
-    big.speed = speed(100, 50);
+    big.speed = speed(100, 50).map(|s| Speed { drafted: Some(4), accepted: Some(3), ..s });
     let mut sum = says("a summary").unwrap();
     sum.usage = Usage { input: 1000, cached: Some(900), output: 5 };
     let mut two = says("two").unwrap();
@@ -896,6 +896,8 @@ async fn the_figures_tell_a_summary_and_another_try_from_the_conversation() {
     assert_eq!((sums.replies, sums.retried, sums.cache_told, sums.cached, sums.speed_told), (1, 0, 1, 900, 0), "{all}");
     let text = all.to_string();
     assert!(text.contains("talk: 2 replies, 1 after another try; reads 2000.0 tokens/s, writes 100.0 tokens/s; 0% of the input from the cache (told for 1 of 2)"), "{text}");
+    // Only the first said how many tokens it had guessed.
+    assert!(text.contains("; 75% of the guessed tokens were right"), "{text}");
     assert!(text.contains("summaries: 1 reply; speed not known; 90% of the input from the cache"), "{text}");
     assert!(text.contains("Requests that failed: 1"), "{text}");
 }

@@ -71,10 +71,12 @@ impl fmt::Display for Month {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{}: {} of {}", self.month, self.spent(), self.limit)?;
         for (name, u) in &self.models {
-            let cached = u.usage.cached.unwrap_or(0).min(u.usage.input);
-            let new = u.usage.input - cached;
-            write!(f, "\n- {name} ({}): {} for {} requests", u.at, u.cost, u.requests)?;
-            write!(f, ", {new} tokens in, {cached} from the cache, {} out", u.usage.output)?;
+            write!(f, "\n- {name} ({}): {} for {} requests, ", u.at, u.cost, u.requests)?;
+            match u.usage.cached.map(|c| c.min(u.usage.input)) {
+                Some(cached) => write!(f, "{} tokens in, {cached} from the cache", u.usage.input - cached)?,
+                None => write!(f, "{} tokens in, not known how many from the cache", u.usage.input)?,
+            }
+            write!(f, ", {} out", u.usage.output)?;
             if u.unknown > 0 {
                 write!(f, ". At most {} more for {} requests whose cost is not known", u.at_most, u.unknown)?;
             }
@@ -241,8 +243,10 @@ impl Budget {
 fn add(used: &mut Used, usage: Usage, cost: Money) {
     used.requests += 1;
     used.usage.input = used.usage.input.saturating_add(usage.input);
-    // What is known to come from the cache. The rest was charged as new.
-    used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(usage.cached.unwrap_or(0)));
+    // What is known to come from the cache. The rest was charged as new. It stays not known until the service says a number.
+    if let Some(cached) = usage.cached {
+        used.usage.cached = Some(used.usage.cached.unwrap_or(0).saturating_add(cached));
+    }
     used.usage.output = used.usage.output.saturating_add(usage.output);
     used.cost = used.cost.plus(cost);
 }

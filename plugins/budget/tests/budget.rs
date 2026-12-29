@@ -140,7 +140,11 @@ async fn what_may_have_come_from_the_cache_costs_the_full_price() {
     let paid = Paid::new("cloud", "s.example", service, budget(home.path(), Money::dollars(50)), dear);
     ask(&paid, "a", None).await.unwrap();
     // $0.50 for what was read, $0.025 for what was written.
-    assert_eq!(budget(home.path(), Money::dollars(50)).this_month().unwrap().models["cloud"].cost, Money::micros(525_000));
+    let month = budget(home.path(), Money::dollars(50)).this_month().unwrap();
+    assert_eq!(month.models["cloud"].cost, Money::micros(525_000));
+    // It is neither saved nor shown as 0.
+    assert_eq!(month.models["cloud"].usage.cached, None);
+    assert!(month.to_string().contains("100000 tokens in, not known how many from the cache, 1000 out"), "{month}");
 }
 
 #[tokio::test]
