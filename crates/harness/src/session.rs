@@ -1,6 +1,6 @@
 //! Puts a session together: the tools, the guard and what they share.
 
-use crate::agent::{Agent, Keep, Options, Renew, Slot, Summaries};
+use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
 use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Reviewer, Shared, Verdict};
 use crate::model::{Heard, Model, ModelError, Reply, Request};
@@ -14,7 +14,7 @@ use crate::retry::{self, Retries, Tries};
 use crate::review::{ModelReviewer, Review};
 use crate::settings::{display, Settings};
 use crate::steer::{Address, Steer};
-use crate::store::{json, new_id, project_name, Old, Saved, Saver, Store};
+use crate::store::{aside, json, new_id, project_name, Old, Saved, Saver, Store};
 use crate::tools::{agents, background, computer, findings, history, jobs, lsp, mcp, memory as memory_tools, skill, talk, todo, web, workflow, worktree};
 use crate::tools::{cut, words, Output, Plan, Spec, Tool};
 use futures::future::BoxFuture;
@@ -359,11 +359,6 @@ fn works_in(place: &worktree::Place) -> Option<Option<PathBuf>> {
     Some(place.as_ref().map(|t| t.path().to_path_buf()))
 }
 
-/// Asks the store where that holds up no other async work, since a database can take minutes to say that it isn't there.
-async fn aside<T: Send + 'static>(ask: impl FnOnce() -> io::Result<T> + Send + 'static) -> io::Result<T> {
-    tokio::task::spawn_blocking(ask).await.map_err(io::Error::other)?
-}
-
 pub async fn start(mut c: Config) -> io::Result<Agent> {
     // What there is of the session already.
     if let Some(s) = &c.store {
@@ -386,8 +381,16 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (None, Some(_)) => return Err(wrong("To go on with a session, its store is needed.".into())),
         (None, None) => (None, None),
         (Some(s), Some(id)) => {
-            let (s, which) = (s.clone(), id.clone());
-            let (saver, old) = aside(move || s.resume(&which, hidden)).await?;
+            let (s, which, events) = (s.clone(), id.clone(), c.options.events.clone());
+            let resume = move || {
+                // Its last agent may just have gone.
+                s.until_saved(&which, &|| {
+                    let why = format!("This program is still saving what the session {which} did last. It opens once that is done.");
+                    events.iter().for_each(|l| l.hear(&Event::NotSaved { why: why.clone() }));
+                });
+                s.resume(&which, hidden)
+            };
+            let (saver, old) = aside(resume).await??;
             let saver = saver.telling(c.options.events.clone());
             let project = project_name(c.settings.project());
             let session = old.session.as_ref().ok_or(io::ErrorKind::NotFound)?;
@@ -403,7 +406,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (Some(_), None) if c.over.is_some() => (None, None),
         (Some(s), None) => {
             let (s, project, agent) = (s.clone(), c.settings.project().to_path_buf(), c.agent.clone());
-            let saver = aside(move || s.begin(&project, agent.as_deref(), hidden)).await?;
+            let saver = aside(move || s.begin(&project, agent.as_deref(), hidden)).await??;
             (Some(Arc::new(saver.telling(c.options.events.clone()))), None)
         }
     };
@@ -414,8 +417,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             let (s, which) = (s.clone(), id.clone());
             let (session, over, talk) = aside(move || {
                 let session = s.get(&which)?;
-                Ok((session.clone(), s.read(session)?, s.talk(&which)?))
-            }).await?;
+                io::Result::Ok((session.clone(), s.read(session)?, s.talk(&which)?))
+            }).await??;
             if session.project != project_name(c.settings.project()) {
                 return Err(wrong(format!("The session {id} belongs to the project {}.", session.project)));
             }
@@ -809,7 +812,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let (shared, past) = (shared.clone(), past.clone());
         aside(move || {
             old.heard_others(&shared, past.as_deref());
-            Ok(old)
+            old
         })
     };
     let old = if let Some(old) = old { Some(hear(old).await?) } else { None };
@@ -840,7 +843,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         restore(&shared, &old)?;
         if let (Some(store), Some(s)) = (&c.store, &old.session) {
             let (store, id) = (store.clone(), s.id.clone());
-            shared.told_before(aside(move || store.talk(&id)).await?);
+            shared.told_before(aside(move || store.talk(&id)).await??);
         }
         let text = since_then(&old, jobs_before, &untold, worktree.as_ref(), c.utc_offset);
         team.were_there(gone);
