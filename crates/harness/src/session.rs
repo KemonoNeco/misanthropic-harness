@@ -628,7 +628,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             words(&t.spec().schema, &mut text);
             let name = t.spec().name.as_str();
             let text = Incoming { tool: name, input: None, text: &text };
-            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden).await {
+            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden, |_, _| {}).await {
                 None => from_servers.push(t),
                 Some(no) => failures.push(format!(
                     "The tool {name} can't be used in this session, since a plugin found something in its description that may \

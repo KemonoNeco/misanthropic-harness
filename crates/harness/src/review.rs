@@ -3,7 +3,8 @@
 
 use crate::agent::shorten;
 use crate::compact::in_short;
-use crate::guard::{judge_saw, Case, Reviewer, Verdict};
+use crate::decisions::Decider;
+use crate::guard::{decided_by, judge_saw, Case, Reviewer, Verdict};
 use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use crate::record::Counts;
@@ -211,7 +212,10 @@ impl Reviewer for ModelReviewer {
             let reply = match tokio::time::timeout(limit, ask).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Some(Verdict::Failed(e.to_string())),
-                Err(_) => return Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32()))),
+                Err(_) => {
+                    decided_by(Decider::TimeLimit, &self.model());
+                    return Some(Verdict::Failed(format!("it took longer than {} seconds", limit.as_secs_f32())));
+                }
             };
             if reply.stop != Stop::Done { None } else { verdict(&reply.text, self.task) }
         })

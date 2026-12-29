@@ -157,7 +157,8 @@ impl Desk {
             Ok(Ok(Reply::Picked(p))) if p == [1] => Answer::Yes,
             Ok(Ok(Reply::Said(why))) if !why.is_empty() => Answer::NoBecause(why),
             Ok(Ok(_)) => Answer::No,
-            _ => Answer::Nobody,
+            Ok(Err(_)) => Answer::Nobody,
+            Err(_) => Answer::Late,
         }
     }
 }

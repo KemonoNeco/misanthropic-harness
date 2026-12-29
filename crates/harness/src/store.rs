@@ -9,6 +9,7 @@ mod whole;
 mod words;
 
 use crate::agent::{Event, Listener};
+use crate::decisions::{self, Made};
 use crate::env::Hidden;
 use crate::guard::Shared;
 use crate::layers::is_name;
@@ -85,12 +86,12 @@ const STEPS: &[&str] = &["
     CREATE TABLE outputs(session TEXT, folder TEXT, PRIMARY KEY(session, folder));
 ", "
     CREATE TABLE deleted(session TEXT PRIMARY KEY);
-"];
+", decisions::TABLE];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";
     let n: i32 = w.rows(sql, &[&session])?[0].get(0);
-    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}")])
+    Ok(vec!["sessions".into(), format!("events_{n}"), format!("state_{n}"), format!("words_{n}"), format!("decisions_{n}")])
 }
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
@@ -150,7 +151,7 @@ type There = (Weak<()>, Weak<()>);
 #[derive(Clone)]
 pub struct Store(Arc<Inner>);
 
-fn failed(e: impl Into<Wrong>) -> io::Error {
+pub(crate) fn failed(e: impl Into<Wrong>) -> io::Error {
     let e = e.into();
     let kind = match &e {
         Wrong::Database(misan_database::Error::Away(_)) => io::ErrorKind::NotConnected,
@@ -161,7 +162,7 @@ fn failed(e: impl Into<Wrong>) -> io::Error {
     io::Error::new(kind, format!("The saved sessions: {e}"))
 }
 
-fn millis(t: SystemTime) -> i64 {
+pub(crate) fn millis(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -272,7 +273,8 @@ impl Store {
         self.change(id, "archived", archived.into())
     }
 
-    /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original.
+    /// Makes a copy that goes its own way, and returns its id. Long output that was kept in files stays with the original, and so does
+    /// what was decided about its calls.
     pub fn branch(&self, id: &str) -> io::Result<String> {
         let old = self.get(id)?;
         let new = self.db().0.look(|w| beside(w, id))?;
@@ -314,7 +316,7 @@ impl Store {
         self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            for table in ["words", "events", "state", "steps"] {
+            for table in ["words", "events", "state", "decisions", "steps"] {
                 t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
             t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
@@ -552,6 +554,9 @@ pub(crate) fn new_id() -> String {
     format!("{:011x}-{:016x}", millis(now), RandomState::new().hash_one((now, std::process::id())))
 }
 
+/// The kind of the lines that go to the approval history.
+const DECIDED: &str = "decided";
+
 /// One thing that happened, ready to be saved.
 #[derive(Clone, PartialEq)]
 pub(crate) struct Line {
@@ -594,6 +599,11 @@ impl Line {
 
     pub fn done(i: usize, r: &ToolResult) -> Line {
         Line { kind: "done", data: json(&(i, r)), words: None, by_user: false }
+    }
+
+    /// Someone or something decided about a call.
+    pub fn decided(made: &Made) -> Line {
+        Line { kind: DECIDED, data: json(made), words: None, by_user: false }
     }
 
     /// These messages take the place of all before.
@@ -1289,6 +1299,10 @@ impl Saver {
                 }
                 count += i64::from(self.is_main() && l.kind == "message");
                 let data = without_keys(&l.data, &self.hidden);
+                if l.kind == DECIDED {
+                    decisions::insert(t, &self.session, &self.agent, &data)?;
+                    continue;
+                }
                 let sql = "INSERT INTO events(session, agent, at, kind, data) VALUES($1, $2, $3, $4, $5) RETURNING id";
                 let id = t.row(sql, values![&self.session, &self.agent, now, l.kind, &data], |r| r.number(0))?;
                 if let (Some(w), Some(id)) = (&l.words, id) {

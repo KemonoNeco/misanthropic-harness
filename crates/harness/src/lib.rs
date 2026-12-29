@@ -8,6 +8,7 @@
 
 pub mod agent;
 mod compact;
+pub mod decisions;
 pub mod effects;
 pub mod env;
 mod facts;

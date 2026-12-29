@@ -2,7 +2,8 @@
 
 use super::lock;
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
+use misan_harness::decisions::Decider;
+use misan_harness::guard::{decided_by, Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
 use misan_harness::model::Model;
 use misan_harness::plugin::{Called, Hooks, Then, Told};
 use misan_harness::review::ModelReviewer;
@@ -232,6 +233,7 @@ impl Approver for Judged {
             let answer = match verdict {
                 Some(Verdict::Allow) => {
                     eprintln!("Auto mode said yes to {} with {:?}.", q.tool, q.effects);
+                    decided_by(Decider::Model, &self.auto.model());
                     Answer::Yes
                 }
                 Some(Verdict::Block(why)) => self.owner.ask(&says(format!("Auto mode takes this for dangerous: {why}"))).await,

@@ -249,6 +249,9 @@ ID | words | ["go"]
 ID | worktree | null
 claims
 claims_pkey
+decisions
+decisions_by_session
+decisions_pkey
 deleted
 deleted_pkey
 deletions

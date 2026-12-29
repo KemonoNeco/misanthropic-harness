@@ -15,7 +15,8 @@
 
 use crate::log::{hash, now, private_folder, write_whole};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Question, Why};
+use misan_harness::decisions::Decider;
+use misan_harness::guard::{decided_by, Answer, Approver, Question, Why};
 use misan_harness::settings::{as_rule, display, Settings};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -229,7 +230,10 @@ impl Approver for Commands {
         // Not for one with an effect that the user would have to agree to.
         let plain = q.why == Why::AskRule && q.effects.is_empty() && matches!(q.tool.as_str(), "Bash" | "PowerShell");
         let answer = if named && plain { Answer::Yes } else { Answer::Nobody };
-        Box::pin(async move { answer })
+        Box::pin(async move {
+            decided_by(Decider::Rule, "commands of the proof");
+            answer
+        })
     }
 }
 

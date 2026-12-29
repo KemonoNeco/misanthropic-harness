@@ -113,6 +113,8 @@ pub enum Decided {
     Failed,
     /// No user was there.
     Nobody,
+    /// The user gave no answer in time.
+    Late,
     /// The reviewer left it to the user.
     Asked,
 }

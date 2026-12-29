@@ -358,13 +358,18 @@ async fn clear(
 ) -> Result<Cleared, Refused> {
     match tool {
         Some(t) => match waits(guard, t.as_ref(), call).filter(|_| wraps) {
-            Some(no) => Err(no),
+            Some(no) => {
+                guard.turned_down(call, &no);
+                Err(no)
+            }
             None => guard.clear(t, call, msg).await,
         },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
             let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
-            Err(Refused { kind: "unknown tool", message })
+            let no = Refused { kind: "unknown tool", message };
+            guard.turned_down(call, &no);
+            Err(no)
         }
     }
 }
@@ -658,6 +663,7 @@ impl Agent {
 
     /// Saves the agent from here on.
     pub(crate) fn kept_by(mut self, keep: Keep) -> Agent {
+        self.guard.decided = Some(vec![]);
         self.keep = Some(keep);
         self.save();
         self
@@ -698,6 +704,7 @@ impl Agent {
     /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&d)));
         let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
         self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
         let mut own = vec![];
@@ -1743,7 +1750,13 @@ impl Agent {
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
             match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies).await {
-                Ok(c) => ready.push((i, call, c)),
+                Ok(c) => {
+                    ready.push((i, call, c));
+                    // The next one can wait for an answer for long, and the program can end meanwhile.
+                    if parallel && self.guard.was_answered() {
+                        self.save();
+                    }
+                }
                 Err(e) => {
                     let id = call.id.clone();
                     let text = self.refused(call, e, false);
