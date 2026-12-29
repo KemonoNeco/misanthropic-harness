@@ -7,7 +7,6 @@ use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::settings::{display, Settings};
-use misan_harness::store::Store;
 use misan_plugin_clearance::Clearance;
 use misan_testkit::{calls, says};
 use serde_json::json;
@@ -265,7 +264,7 @@ async fn an_agent_with_a_model_elsewhere_gets_nothing_either() {
 #[tokio::test]
 async fn what_was_learned_there_does_not_reach_a_model_elsewhere_later() {
     let w = World::new();
-    let store = Store::open(&w.at("store").join("sessions")).unwrap();
+    let store = misan_testkit::store(&w.at("store").join("sessions"));
     let with = |m: &Arc<Scripted>| {
         let mut c = w.config(m);
         (c.store, c.memory) = (Some(store.clone()), Some(w.at("store").join("memory")));

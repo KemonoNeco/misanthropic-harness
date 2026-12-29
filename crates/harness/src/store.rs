@@ -47,8 +47,8 @@ const LATE: Duration = Duration::from_secs(10);
 pub(crate) const PAUSE: Duration = Duration::from_millis(250);
 pub(crate) const LONGEST_PAUSE: Duration = Duration::from_secs(10);
 
-/// The tables. Each entry is a step that was once in use, so changes come as new ones. PostgreSQL keeps nothing of the values of
-/// columns with text, since it would stay when they are deleted.
+/// The tables. Each entry is a step that was once in use, so changes come as new ones. PostgreSQL takes no samples of
+/// columns with text, since those would stay when the text is deleted.
 ///
 /// The large tables are split by session, so that a deletion only has to write the parts anew where that session was. The
 /// others can go on meanwhile.
@@ -312,9 +312,10 @@ impl Store {
         self.until_saved(id, &|| {});
         let _alone = self.lock(id)?;
         let delete = |t: &mut Step| {
-            for (table, column) in [("words", "session"), ("events", "session"), ("state", "session"), ("sessions", "id"), ("steps", "session")] {
-                t.run(&format!("DELETE FROM {table} WHERE {column} = $1"), values![id])?;
+            for table in ["words", "events", "state", "steps"] {
+                t.run(&format!("DELETE FROM {table} WHERE session = $1"), values![id])?;
             }
+            t.run("DELETE FROM sessions WHERE id = $1", values![id])?;
             deleted(t, id)
         };
         // Programs with folders of their own can share a database, and each keeps long output in its own.
