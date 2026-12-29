@@ -24,8 +24,8 @@ const FILES: usize = 100_000;
 /// The most changes that are named in the event for the user.
 const NAMED: usize = 100;
 /// Stands in place of a checksum, which has 64 signs.
-const UNREAD: &str = "unread";
-const TOO_MANY: &str = "too many";
+pub(crate) const UNREAD: &str = "unread";
+pub(crate) const TOO_MANY: &str = "too many";
 
 /// The path of a limit as it is kept, and its rule. Within the project it counts from there, so it also holds in a copy of the project.
 pub(crate) fn place(project: &Path, given: &str) -> Result<(String, String), String> {
@@ -64,7 +64,7 @@ fn hex(sum: impl AsRef<[u8]>) -> String {
 }
 
 /// The SHA-256 of a file.
-fn sum(path: &Path) -> io::Result<String> {
+pub(crate) fn sum(path: &Path) -> io::Result<String> {
     let (mut file, mut all, mut part) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 64 * 1024]);
     loop {
         match file.read(&mut part)? {
@@ -76,7 +76,7 @@ fn sum(path: &Path) -> io::Result<String> {
 
 /// The checksum of each file at or below a path, by its path from there, which is empty for the path itself. A link is not followed, and
 /// what it says counts. What can't be read is in it as [`UNREAD`].
-fn sums(root: &Path) -> BTreeMap<String, String> {
+pub(crate) fn sums(root: &Path) -> BTreeMap<String, String> {
     let (mut found, mut left) = (BTreeMap::new(), vec![root.to_path_buf()]);
     // A link on the way to it would show other files.
     if let Ok(other) = root.canonicalize().map_err(drop).and_then(|r| if r == root { Err(()) } else { Ok(r) }) {
@@ -112,7 +112,7 @@ fn sums(root: &Path) -> BTreeMap<String, String> {
 }
 
 /// What is different, a line for each file.
-fn differences(limit: &str, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
+pub(crate) fn differences(limit: &str, old: Option<&BTreeMap<String, String>>, now: &BTreeMap<String, String>) -> Vec<String> {
     let whole = |p: &String| if p.is_empty() { limit.to_string() } else if limit == "." { p.clone() } else { format!("{limit}/{p}") };
     let mut told = vec![];
     for (p, sum) in now {

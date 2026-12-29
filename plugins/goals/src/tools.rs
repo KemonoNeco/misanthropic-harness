@@ -206,12 +206,12 @@ impl Seen {
     }
 }
 
-fn folder_of(path: &Path) -> PathBuf {
+pub(crate) fn folder_of(path: &Path) -> PathBuf {
     if path.is_dir() { path.into() } else { path.parent().unwrap_or(path).into() }
 }
 
 /// The folders that a command names. Only a guess, since a program can read what doesn't stand there.
-fn named(command: &str, project: &Path) -> Vec<PathBuf> {
+pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
     let mut found = vec![];
     for word in command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=@".contains(c)).filter(|w| !w.is_empty()) {

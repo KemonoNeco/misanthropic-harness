@@ -33,6 +33,8 @@ mod types;
 mod worker;
 
 pub use claims::{Claim, Worker};
+pub use measure::Counted;
+pub use proof::{Came, Proofs, Prover, Tried};
 pub use graph::{Earlier, Task, View, CHANNEL};
 pub use misan_database::Error;
 pub use queue::Running;

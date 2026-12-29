@@ -1,7 +1,9 @@
 //! Reads and changes the graph of one task.
 
+use crate::frozen::Sums;
+use crate::proof::LONGEST;
 use crate::types::*;
-use crate::{claims, clean, lock, lock_graph, mark, note, wrong};
+use crate::{claims, clean, measure, lock, lock_graph, mark, note, wrong};
 use misan_database::{Database, Error, Row, Work};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -67,6 +69,13 @@ fn check(new: &NewTask) -> Result<(), Error> {
                 if tool.contains('\0') || command.contains('\0') || time.is_zero() {
                     return wrong("A check needs a time, and a command without a zero.");
                 }
+                if !matches!(tool.as_str(), "Bash" | "PowerShell") {
+                    return wrong("A check is a command for Bash or PowerShell.");
+                }
+                // It would be refused each time that the goal seems to be reached.
+                if *time > LONGEST {
+                    return wrong(format!("A check can take {} seconds at most.", LONGEST.as_secs()));
+                }
             }
             Proof::Measure { pattern, percent } => {
                 has_text("the pattern of a number", pattern)?;
@@ -103,6 +112,15 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     let frozen = folders(&new.frozen)?;
     let tokens = i64::try_from(new.budget.tokens).unwrap_or(i64::MAX);
     let (rounds, time) = (i64::from(new.budget.rounds), seconds(new.budget.time));
+    // Looked at before the step, since it can take a while. If the task is there already, what was looked at then stays.
+    let root = Path::new(&new.project);
+    let is_known = !db.look(|w| w.rows("SELECT 1 FROM goal_tasks WHERE by = $1", &[&new.by]))?.is_empty();
+    let sums = if is_known { Sums::default() } else { Sums::of(root, &new.frozen)?.watching(root, &new.frozen) };
+    let about = |proof: &Proof| match proof {
+        Proof::Measure { pattern, .. } if !is_known => measure::files(root, pattern),
+        _ => Ok(vec![]),
+    };
+    let about = new.goals.iter().map(|(_, proof)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
         let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
                    VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
@@ -143,7 +161,14 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
             let sql = "INSERT INTO goal_proofs(task, node, kind, tool, command, seconds, pattern, percent)
                        VALUES($1, $2, $3, $4, $5, $6, $7, $8)";
             w.run(sql, &[&id.0, &node, &kind, &tool, &command, &time, &pattern, &percent])?;
+            // The files that a number is about, so that none can be hidden later.
+            let sql = "INSERT INTO goal_things(task, what, name) SELECT $1, 'file', * FROM unnest($2::text[]) ON CONFLICT DO NOTHING";
+            w.run(sql, &[&id.0, &about[n]])?;
+            let sql = "INSERT INTO goal_about(task, node, thing) SELECT task, $3, id FROM goal_things
+                       WHERE task = $1 AND what = 'file' AND name = ANY($2)";
+            w.run(sql, &[&id.0, &about[n], &node])?;
         }
+        sums.insert(w, id)?;
         note(w, id, "user", "added", None, "")?;
         Ok(id)
     })
