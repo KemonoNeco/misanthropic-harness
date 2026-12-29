@@ -4,6 +4,7 @@
 use crate::agent::shorten;
 use crate::compact::in_short;
 use crate::guard::{judge_saw, Case, Reviewer, Verdict};
+use crate::local;
 use crate::model::{end_mark, Message, Model, Request, Stop};
 use crate::record::Counts;
 use futures::future::BoxFuture;
@@ -206,7 +207,7 @@ impl Reviewer for ModelReviewer {
             let request = Request { system: self.task, tools: &[], messages: &messages, max_output: Some(OUTPUT) };
             let limit = self.limit.unwrap_or(if self.model.is_local() { LOCAL_LIMIT } else { LIMIT });
             let mut hear = |_: &str| {};
-            let ask = Counts::one(self.model.behind(), self.model.reply(request, &mut hear));
+            let ask = Counts::one(self.model.behind(), local::ask(self.model.as_ref(), request, &mut hear));
             let reply = match tokio::time::timeout(limit, ask).await {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) => return Some(Verdict::Failed(e.to_string())),

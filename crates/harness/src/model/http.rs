@@ -3,6 +3,7 @@
 //! its [own interface](super::ollama), which shares how a service is reached and how its stream is read.
 
 use super::*;
+use crate::local::{self, on_this_computer, Clients, LocalOnly};
 use crate::requests::{address, in_query, Note};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
@@ -10,6 +11,7 @@ use reqwest::header::HeaderName;
 use reqwest::{StatusCode, Url};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -33,11 +35,15 @@ pub struct Http {
     window: Option<u64>,
     /// What the service said, for when nobody set a window.
     sizes: Sizes,
+    /// Where Ollama says whether it passes the model on.
+    show: String,
+    /// It does not pass the model on, or it is another service. Only asked under the switch for local models only.
+    runs_it: AtomicBool,
 }
 
 /// How a service is reached, whatever it speaks.
 pub(super) struct Service {
-    pub client: reqwest::Client,
+    clients: Clients,
     /// Where it takes a conversation.
     pub url: String,
     /// The address as messages name it, without user name, password and what stands behind a question mark.
@@ -155,8 +161,10 @@ impl Http {
     pub fn new(api: Api, base: &str, model: &str) -> Http {
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let list = format!("{}/models", base.trim_end_matches('/'));
-        let service = Service::new(base.trim_end_matches('/'), path);
-        Http { service, stall: STALL, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
+        let show = format!("{}/api/show", super::ollama::root(base));
+        let (service, runs_it) = (Service::new(base.trim_end_matches('/'), path), AtomicBool::new(false));
+        let (extra, sizes) = (Default::default(), Sizes::default());
+        Http { service, stall: STALL, api, list, model: model.into(), extra, window: None, sizes, show, runs_it }
     }
 
     pub fn key(mut self, key: &str) -> Http {
@@ -223,7 +231,7 @@ impl Http {
     async fn listed(&self) -> Result<Vec<(String, Option<u64>)>, ModelError> {
         let to = &self.service;
         let ask = async {
-            let v = to.json(to.client.get(&self.list), "a list of models").await?;
+            let v = to.json(to.client()?.get(&self.list), "a list of models").await?;
             let Some(all) = v["data"].as_array() else {
                 return to.fail(ErrorKind::Service, "The service sent no list of models.");
             };
@@ -232,6 +240,32 @@ impl Http {
         };
         let late = |_| to.fail(ErrorKind::Connection, "The service did not list its models in time.");
         tokio::time::timeout(LISTS, ask).await.unwrap_or_else(late)
+    }
+
+    /// Under the switch for local models only, this asks first whether Ollama is there and passes the model on, since nothing in this
+    /// interface tells. Any other service does not know the question, which is as good as a no.
+    async fn runs_it(&self) -> Result<(), ModelError> {
+        if local::cloud_by_name(&self.model)? || LocalOnly::now().is_none() || self.runs_it.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let to = &self.service;
+        let ask = async {
+            match to.checked(to.client()?.post(&self.show).json(&json!({"model": self.model})), None).await {
+                Ok(r) => Ok(serde_json::from_slice(&to.whole(r).await?).unwrap_or(Value::Null)),
+                Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::Auth) => Ok(Value::Null),
+                Err(e) if e.kind == ErrorKind::NotAllowed => Err(e),
+                // It may be Ollama and could not say it now.
+                Err(e) => {
+                    let message = format!("The service did not say whether it passes {} on to elsewhere, so nothing was sent. {}", self.model, e.message);
+                    Err(ModelError { message, ..e })
+                }
+            }
+        };
+        // As long as for a reply, since a small server may first finish another one.
+        let most = START.max(self.stall);
+        let about = tokio::time::timeout(most, ask).await.unwrap_or_else(|_| to.never_began(most))?;
+        self.runs_it.store(local::runs_itself(&self.model, &about)?, Ordering::Relaxed);
+        Ok(())
     }
 
     fn body(&self, r: &Request) -> Value {
@@ -276,12 +310,11 @@ impl Service {
         let url = format!("{base}/{path}");
         // What goes to a model on this computer is nothing for a proxy, which would get the conversation and the key.
         let is_here = Url::parse(&url).is_ok_and(|u| u.host_str().is_some_and(crate::guard::is_here));
-        let client = reqwest::Client::builder();
-        let client = if is_here { client.no_proxy() } else { client }
-            .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("the HTTP client has fixed settings");
+        let client = move || {
+            let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).redirect(reqwest::redirect::Policy::none());
+            if is_here { client.no_proxy() } else { client }
+        };
+        let clients = Clients::new(client).expect("the HTTP client has fixed settings");
         let (shown, mut password) = without_password(&url);
         password.extend(in_query(base).into_iter().chain(in_query(&url)));
         // The longest first, since one can be a part of another.
@@ -289,7 +322,17 @@ impl Service {
         let address = if shown.contains('?') { address(&shown) } else { shown };
         let (host, header) = OPENCODE;
         let is_it = Url::parse(&url).is_ok_and(|u| u.host_str() == Some(host));
-        Service { client, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
+        Service { clients, url, address, password, key: None, session: is_it.then(|| (header, outside())) }
+    }
+
+    /// The client for the next request, or why there may be none now. All addresses of a service are on the same host.
+    pub fn client(&self) -> Result<reqwest::Client, ModelError> {
+        self.clients.to(&self.url).map_err(|why| local::error(self.hide_key(why)))
+    }
+
+    /// Without the path, which nobody needs who only wants to know where it is.
+    pub fn at(&self) -> Option<String> {
+        Url::parse(&self.url).ok().filter(Url::has_host).map(|u| u.origin().ascii_serialization())
     }
 
     /// A short answer in JSON. `what` names it for an error. Whoever asks says how long it may take, since nothing here ends it.
@@ -364,7 +407,7 @@ impl Service {
 
     /// Sends the request once.
     async fn send(&self, body: &Value, most: Duration, note: &Note) -> Result<reqwest::Response, ModelError> {
-        let send = self.checked(self.client.post(&self.url).json(body), Some(note));
+        let send = self.checked(self.client()?.post(&self.url).json(body), Some(note));
         tokio::time::timeout(most, send).await.unwrap_or_else(|_| self.never_began(most))
     }
 
@@ -381,15 +424,16 @@ impl Service {
 
     /// Sends it with the key, and takes an answer only if it says that all is well. `note` gets what goes out.
     async fn checked(&self, q: reqwest::RequestBuilder, note: Option<&Note>) -> Result<reqwest::Response, ModelError> {
-        let q = match self.with_headers(q).build() {
-            Ok(q) => q,
-            Err(e) => return self.fail(ErrorKind::Connection, e.to_string()),
+        // The client that it was made with, since that one keeps to the switch for local models only.
+        let (client, q) = match self.with_headers(q).build_split() {
+            (client, Ok(q)) => (client, q),
+            (_, Err(e)) => return self.fail(ErrorKind::Connection, e.to_string()),
         };
         if let Some(note) = note {
             let body = q.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
             note.sent(q.method().as_str(), q.url().as_str(), q.headers(), body, self.secrets());
         }
-        match self.client.execute(q).await {
+        match client.execute(q).await {
             Ok(r) if r.status().is_success() => Ok(r),
             Ok(r) => {
                 let status = r.status();
@@ -399,6 +443,7 @@ impl Service {
                 let kind = if says_no_pictures(&text) { ErrorKind::Rejected } else { kind(status) };
                 self.fail(kind, text).map_err(|e| ModelError { retry_after, ..e })
             }
+            Err(e) if local::why_refused(&e).is_some() => Err(local::error(local::why_refused(&e).unwrap_or_default())),
             Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {}", self.address, e.without_url())),
             // The library would name the address with all that is in it.
             Err(e) => self.fail(ErrorKind::Connection, format!("{}: {}", self.address, e.without_url())),
@@ -519,14 +564,6 @@ fn kind_in_stream(error: &Value) -> ErrorKind {
     }
 }
 
-/// Whether this address is one of this computer, as far as its text says.
-pub(super) fn on_this_computer(url: &str) -> bool {
-    let url = Url::parse(url).ok();
-    let host = url.as_ref().and_then(Url::host_str).unwrap_or_default().to_lowercase();
-    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>();
-    host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
-}
-
 impl Model for Http {
     fn name(&self) -> &str {
         &self.model
@@ -540,8 +577,13 @@ impl Model for Http {
         on_this_computer(&self.service.url)
     }
 
+    fn address(&self) -> Option<String> {
+        self.service.at()
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(Note::keeps(&self.model, async move |note| {
+            self.runs_it().await?;
             let (body, silence) = (self.body(&r), Silence { before: START.max(self.stall), between: self.stall });
             let ((first, speed), reply) = match self.api {
                 Api::Responses => {
@@ -960,7 +1002,7 @@ mod tests {
     #[test]
     fn only_the_address_of_opencodes_gateway_brings_its_header() {
         let headers = |m: Http| {
-            let q = m.service.client.post(&m.service.url);
+            let q = m.service.client().unwrap().post(&m.service.url);
             m.service.with_headers(q).build().unwrap().headers().keys().map(ToString::to_string).filter(|h| h.contains("session")).collect::<Vec<_>>()
         };
         for api in [Api::Responses, Api::ChatCompletions] {

@@ -2,6 +2,7 @@
 
 use crate::guard::Job;
 use crate::guard::Shared;
+use crate::local::LocalOnly;
 use crate::store::{json, Saver};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -169,6 +170,10 @@ pub struct Address {
 impl Address {
     pub fn session(&self) -> &str {
         self.shared.session()
+    }
+
+    pub(crate) fn local(&self) -> Option<&LocalOnly> {
+        self.shared.local()
     }
 
     /// Delivers the text that this call hands over, see [`Plan::hands_over`](crate::tools::Plan::hands_over), so the

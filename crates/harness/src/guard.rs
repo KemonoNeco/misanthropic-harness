@@ -10,6 +10,7 @@
 
 use crate::agent::shorten;
 use crate::effects;
+use crate::local::LocalOnly;
 use crate::schema;
 use crate::secrets::{has_secret, unescaped, without_keys, LEFT_OUT};
 use crate::model::{Asker, Message, ToolCall};
@@ -181,6 +182,8 @@ pub struct Shared {
     requests: Option<Requests>,
     /// Where a reviewer that brings its own model is counted.
     counts: Option<Counts>,
+    /// The switch for local models only. It never changes while the session runs.
+    local: Option<LocalOnly>,
     book: Mutex<Book>,
 }
 
@@ -285,13 +288,23 @@ impl Shared {
         Shared { requests, counts: Some(counts), ..self }
     }
 
+    /// Holds all that the session asks a model to this.
+    pub(crate) fn only_local(self, local: Option<LocalOnly>) -> Shared {
+        Shared { local, ..self }
+    }
+
+    pub(crate) fn local(&self) -> Option<&LocalOnly> {
+        self.local.as_ref()
+    }
+
     pub(crate) fn asking_as(self, id: String) -> Shared {
         Shared { asks_as: Some(id.into()), ..self }
     }
 
     /// How requests to a model are sent.
     pub(crate) fn asker(&self, urgent: bool) -> Asker {
-        Asker { session: self.asks_as.clone(), urgent, requests: self.requests.clone(), counts: self.counts.clone() }
+        let (session, requests, counts, local) = (self.asks_as.clone(), self.requests.clone(), self.counts.clone(), self.local.clone());
+        Asker { session, urgent, requests, counts, local }
     }
 
     /// The id of the session.

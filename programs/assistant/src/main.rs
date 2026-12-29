@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
+use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http};
 use misan_harness::model::{Asker, Model};
 use misan_harness::record::Summary;
@@ -70,6 +71,9 @@ It remembers these, so you give them once:
                     to do by itself, only with a model on this computer)
   --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
+  --local-only WHAT on: only models on this computer are asked, for whatever it does, and no search service, MCP server or
+                    Claude Code elsewhere gets anything. HOST[:PORT],... is the same, with these other computers that you
+                    trust as much. off lifts it, also for conversations that were saved with it
   --handover on|off|PATH
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
@@ -246,6 +250,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 let hours = hours.ok_or(format!("--quiet needs two hours such as 23-8, not {text:?}."))?;
                 remembered.push(Box::new(move |c| c.quiet = Some(hours)));
             }
+            "--local-only" => { let r: Reach = value()?.parse()?; remembered.push(Box::new(move |c| c.reach = Some(r.clone()))) }
             "--on" => { let p = part(value()?)?; remembered.push(Box::new(move |c| c.off.retain(|o| *o != p))) }
             "--handover" => {
                 let claude = match value()?.as_str() {
@@ -978,6 +983,27 @@ mod tests {
         assert!(c.working.len() == 1 && c.key_files.len() == 1);
         let (_, _, c) = given(&["--unfolder", name, "--no-key-files"], c).unwrap();
         assert!(c.working.is_empty() && c.key_files.is_empty());
+    }
+
+    #[test]
+    fn local_models_only_is_remembered_until_the_user_lifts_it() {
+        let (_, _, c) = given(&["--local-only", "on"], Choices::default()).unwrap();
+        let home = tempfile::tempdir().unwrap();
+        c.save(home.path()).unwrap();
+        let c = Choices::read(home.path()).unwrap();
+        assert_eq!(c.local_only().map(|l| l.also()), Some(vec![]));
+        // Nothing that is said about other things changes it.
+        let (_, _, c) = given(&["--model", "b", "--url", "https://x.example"], c).unwrap();
+        assert!(c.local_only().is_some());
+        let (_, _, c) = given(&["--local-only", "box:80"], c).unwrap();
+        assert_eq!(c.local_only().unwrap().also(), ["box:80"]);
+        // Lifted is not the same as never said, since saved conversations have it too.
+        let (_, _, c) = given(&["--local-only", "off"], c).unwrap();
+        assert!(c.local_only().is_none() && c.reach == Some(Reach::Anywhere));
+        assert!(given(&["--local-only", "http://box"], c).is_err());
+        // A file with a list that can't be read does not start, rather than start without it.
+        std::fs::write(home.path().join("choices.json"), r#"{"reach":{"local_only":["*"]}}"#).unwrap();
+        assert!(Choices::read(home.path()).is_err());
     }
 
     #[test]

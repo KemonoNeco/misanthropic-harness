@@ -18,6 +18,7 @@ pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
 
 use crate::agent::Listener;
+use crate::local::LocalOnly;
 use crate::memory::Memory;
 use crate::model::Model;
 use crate::settings::Settings;
@@ -331,6 +332,12 @@ impl Registry {
     /// Where other sessions can write to this one. A plugin that lets them hands it to theirs.
     pub fn address(&self) -> Address {
         self.base.address.clone()
+    }
+
+    /// Set if only models and services on this computer may be used, or on the list in it. A plugin that asks a model by itself, or that
+    /// hands work to a program which does, has to keep to it.
+    pub fn local_only(&self) -> Option<&LocalOnly> {
+        self.base.address.local()
     }
 
     /// The model that judges whether something is done: one that the user chose for this, or the session's. Its requests go
