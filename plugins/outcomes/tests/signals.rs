@@ -205,6 +205,73 @@ async fn thirty_corrections_point_to_the_answers_before_and_after_and_go_with_th
     assert!(ids[..10].iter().all(|id| !text.contains(id) && log.session(id).unwrap().tasks.is_empty()));
 }
 
+/// One look at the store fails here, as it can when its server goes away. Nothing of the turn may be missing afterwards.
+#[tokio::test]
+async fn what_can_not_be_looked_up_now_is_looked_up_later() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    // Only a look at a whole session reads this, and it can't be read.
+    let row = format!("session = '' AND key = 'taken in {}'", s.id);
+    rig.beside(&format!(
+        "ALTER TABLE misan.state ALTER data DROP NOT NULL; INSERT INTO misan.state VALUES('', 'taken in {}', NULL)",
+        s.id
+    ));
+    assert!(rig.store.talk(&s.id).is_err());
+    s.say("Write a poem", [says("wrong")]).await;
+    s.say("No, a shorter one", [says("right")]).await;
+    assert!(s.kept().corrections.is_empty());
+    rig.beside(&format!("DELETE FROM misan.state WHERE {row}"));
+    s.say("Explain the compiler flags to me", [says("There are many.")]).await;
+
+    let (kept, text) = (s.kept(), |id: Option<i64>| text_of(&rig, &s.id, id.unwrap()));
+    let p = kept.corrections.values().next().expect("the correction");
+    assert_eq!((text(Some(p.before)), text(Some(p.words)), text(p.right)), ("wrong".into(), "No, a shorter one".into(), "right".into()));
+    let tasks: Vec<_> = kept.tasks.values().map(|t| (text(t.from), text(t.to))).collect();
+    let want = [("Write a poem", "right"), ("Explain the compiler flags to me", "There are many.")];
+    assert_eq!(tasks, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+/// They can wait long, if the first try to take them over broke off. Until then the store seems to have deleted them.
+#[tokio::test]
+async fn nothing_is_deleted_while_old_sessions_wait() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem", [says("one")]).await;
+    s.kept();
+    let (id, old) = (s.id.clone(), rig.store.folder().join("sessions.db"));
+    drop(s);
+    rig.store.delete(&id).unwrap();
+    std::fs::write(&old, "").unwrap();
+    assert_eq!((rig.log().tidy(&rig.store).unwrap(), rig.log().sessions(&rig.store).unwrap().len()), (0, 1));
+    // As crates/import notes it.
+    let name = old.canonicalize().unwrap().to_string_lossy().into_owned();
+    rig.store.keep("taken over", [(name, "done".to_string())].into()).unwrap();
+    assert_eq!((rig.log().tidy(&rig.store).unwrap(), rig.log().sessions(&rig.store).unwrap().len()), (1, 0));
+}
+
+/// Saving goes on beside the agent. A look at the store in the middle of it must not miss the answer that is just being saved.
+#[tokio::test]
+async fn the_last_answer_is_found_although_saving_it_is_slow() {
+    let rig = Rig::new();
+    let mut s = rig.start().await;
+    s.say("Write a poem", [says("one")]).await;
+    s.kept();
+    *s.model.takes.lock().unwrap() = Duration::from_secs(1);
+    let store = rig.dir.path().join("store");
+    let slow = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        // Reading goes on meanwhile.
+        let sql = "BEGIN; LOCK TABLE misan.sessions, misan.events IN SHARE MODE; SELECT pg_sleep(3); COMMIT";
+        misan_database::testing::beside(&misan_database::testing::place(&store), sql);
+    });
+    let start = Instant::now();
+    s.say("yes, go on", [says("two")]).await;
+    assert!(start.elapsed() > Duration::from_secs(2), "nothing held up the saving");
+    let to = s.kept().tasks[&1].to.unwrap();
+    assert_eq!(text_of(&rig, &s.id, to), "two");
+    slow.join().unwrap();
+}
+
 #[tokio::test]
 async fn a_session_that_goes_on_later_still_knows_its_task_and_its_open_correction() {
     let rig = Rig::new();
