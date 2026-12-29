@@ -2286,6 +2286,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-containers"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "globset",
+ "misan-gate",
+ "misan-harness",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-discord-server"
 version = "0.1.0"
 dependencies = [
