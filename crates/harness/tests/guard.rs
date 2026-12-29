@@ -1545,6 +1545,11 @@ async fn a_backslash_before_a_sign_or_at_the_end_of_a_line_is_not_the_root_of_th
         "find out \\( -name '*.exe' -o -name '*.dll' \\) -exec cp {} dist/ \\;", "cp *.exe \\\n  dist/", "cp *.exe \\\r\n  dist/",
         "bash -c 'find out -name \"*.exe\" -exec cp {} dist/ \\;'", "bash -c \"find out -name \\\"*.exe\\\" -exec cp {} dist/ \\;\"",
         "find out -name '*.ps1' -newer pwsh -exec cp {} dist/ \\;",
+        "find . -name '*.exe' -exec chmod +x {} \\;", "bash -c \"find out -name '*.exe' -exec cp {} dist/ \\\\;\"",
+        "ssh host find out -name '*.exe' -exec cp {} dist/ \\\\\\;", "# don't ask\nfind out -name '*.exe' -exec cp {} dist/ \\;",
+        "pwsh -File a.ps1 \\\n  -Release", "# build\npwsh -c 'x' \\\n  -Release", "pwsh -c \"x \\\n  -Release\"", "pwsh -c \"'a|b' -split '\\|'\"",
+        "pwsh -c 'x -replace \"[\\(\\)]\"'", "pwsh -c x; cp a.exe \\\n  dist/",
+        "# it's for pwsh\nfind out -name '*.ps1' -exec cp {} dist/ \\;", "pwsh a.ps1 # as 'x'\ncat a.exe \\\n | head",
     ] {
         assert_eq!(judge(&mut r, c).await, "ran", "{c}");
     }
@@ -1552,6 +1557,16 @@ async fn a_backslash_before_a_sign_or_at_the_end_of_a_line_is_not_the_root_of_th
     let asked = [
         ("pwsh -c 'Move-Item \\ x'", "WeakenOwnGuard"), ("cmd.exe /c 'rd /s /q \\'", "WeakenOwnGuard"),
         ("cmd.exe /c rd /s /q '\\'", "WeakenOwnGuard"), ("pwsh -c 'cd \\; ri -r *'", "PermanentDelete"),
+        // Bash passes these on.
+        ("pwsh -c Move-Item \\\\; ls", "WeakenOwnGuard"), ("pwsh -c Move-Item \\\\\nls", "WeakenOwnGuard"),
+        ("pwsh -c Move-Item \\\\&& ls", "WeakenOwnGuard"), ("(pwsh -c Move-Item \\\\)", "WeakenOwnGuard"),
+        ("pwsh -c Move-Item \\\\\\; ls", "WeakenOwnGuard"), ("pwsh -c Move-Item '\\;' ls", "WeakenOwnGuard"),
+        ("pwsh -c 'Copy-Item -Recurse sub \\\nls'", "WeakenOwnGuard"), ("pwsh -c \"Copy-Item -Recurse sub \\\\\nls\"", "WeakenOwnGuard"),
+        ("pwsh -c 'Move-Item \\; ls'", "WeakenOwnGuard"), ("pwsh -c \"Move-Item '\\',x sub\"", "WeakenOwnGuard"),
+        ("pwsh -c \"& {Move-Item '\\'}\"", "WeakenOwnGuard"), ("cmd.exe /c rd /s /q \\\\\necho done", "WeakenOwnGuard"),
+        ("# don't\npwsh -c 'Copy-Item -Recurse sub \\\nls'", "WeakenOwnGuard"),
+        ("pwsh -c x # it's\npwsh -c 'Copy-Item -Recurse sub \\\nls'", "WeakenOwnGuard"),
+        ("pwsh -c x\\\n#'\nMove-Item \\; ls'", "WeakenOwnGuard"),
     ];
     assert_eq!(missed(&mut r, &[], &asked).await, Vec::<String>::new());
     // Nor does it send a search for files with keys through the whole disk.
@@ -1560,7 +1575,13 @@ async fn a_backslash_before_a_sign_or_at_the_end_of_a_line_is_not_the_root_of_th
     for c in ["grep -r x sub --include=*.exe \\\n | head", "find sub -name '*.exe' -exec grep x {} \\;"] {
         assert_eq!(judge(&mut r, c).await, "ran", "{c}");
     }
-    assert_eq!(judge(&mut r, "pwsh -c 'gci -r \\ | gc'").await, "keys");
+    for c in [
+        "pwsh -c 'gci -r \\ | gc'", "pwsh -c 'gc (gci -r \\)'", "pwsh -c 'gc (gci -r -Path:\\)'", "pwsh -c 'gci -r \\| gc'",
+        "grep.exe -r key '\\'|cat", "grep.exe -r key \\\\\nls",
+        "bash -c 'grep.exe -r key \\\\; ls'", "bash -c \"grep.exe -r key \\\\\\\\; ls\"",
+    ] {
+        assert_eq!(judge(&mut r, c).await, "keys", "{c}");
+    }
 }
 
 #[cfg(unix)]
@@ -1580,14 +1601,17 @@ async fn only_the_program_that_runs_can_know_a_name_for_the_home_folder() {
         "cat ${x}cmd.exe", "{cat,cmd.exe}", "cat 2>&1 cmd.exe", "cat >&2 cmd.exe",
         // What Bash opens or runs before the program gets anything.
         "cmd.exe /c x <", "cmd.exe /c x `cat", "cmd.exe /c x $(cat", "cmd.exe /c x \"$(cat", "cmd.exe /c x # it's\ncat", "cmd.exe /c x # 5\"\ncat",
+        "cmd.exe /c dir # list C:\\\ncat", "cmd.exe /c x # \\\n\\\ncat",
         // Of these, only cmd.exe puts something there.
         "wsl.exe cat", "./a.exe",
     ].iter().map(|c| format!("{c} {file}")).collect();
     denied.push("cat pwsh '$env:HOME/../secret/k.txt'".into());
+    denied.push("pwsh -c x # \\\ncat '$env:HOME/../secret/k.txt'".into());
     denied.push("sudo cat pwsh \\$env:HOME/../secret/k.txt".into());
     let denied: Vec<_> = denied.iter().map(String::as_str).collect();
     let asked = [
         ("tee cmd.exe %HOME%/../.claude/settings.json", "WeakenOwnGuard"), ("cp a.exe %HOME%/../CLAUDE.md", "StandingRule"),
+        ("cmd.exe /c x # \\\ntee %HOME%/../.claude/settings.json", "WeakenOwnGuard"), ("cmd.exe /c x # \\\ncp x %HOME%/../CLAUDE.md", "StandingRule"),
         ("cmd.exe /c x > %HOME%/../.claude/settings.json", "WeakenOwnGuard"), ("tee pwsh '$env:HOME/../.claude/settings.json'", "WeakenOwnGuard"),
     ];
     assert_eq!(missed(&mut r, &denied, &asked).await, Vec::<String>::new());
@@ -1596,7 +1620,7 @@ async fn only_the_program_that_runs_can_know_a_name_for_the_home_folder() {
     let place = "%USERPROFILE%\\..\\closed.txt";
     for c in [
         "cmd.exe", "CMD.EXE", "c\\md.ex\\e", "\"/mnt/c/Windows/System32/cmd.exe\"", "timeout 5 cmd.exe", "timeout -k 5 5 cmd.exe", "sudo -u root cmd.exe",
-        "env X=1 cmd.exe", "X=1 cmd.exe", "xargs cmd.exe", "if true; then cmd.exe", "{ cmd.exe", "cat a.exe && cmd.exe",
+        "env X=1 cmd.exe", "X=1 cmd.exe", "xargs cmd.exe", "if true; then cmd.exe", "{ cmd.exe", "cat a.exe && cmd.exe", "cmd.exe \\\n",
     ] {
         for c in [format!("{c} /c type {place}"), format!("{c} /c type \"{place}\"")] {
             assert_eq!(judge(&mut r, &c).await, "ran", "{c}");
