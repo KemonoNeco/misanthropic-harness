@@ -93,7 +93,7 @@ impl Front for Place {
     type Stage = Bare;
 
     fn post<'a>(&'a self, _: u64, text: &'a str) -> BoxFuture<'a, Result<(), String>> {
-        if self.0.closed.load(Ordering::SeqCst) {
+        if self.0.closed.load(Ordering::SeqCst) || text.contains("BLOCKED") {
             return Box::pin(async { Err("no".into()) });
         }
         lock(&self.0.posted).push(text.into());
@@ -114,7 +114,7 @@ impl Front for Place {
         Arc::new(Asks(self.0.clone()))
     }
     fn stage(&self, _: u64, _: bool, _: Speaker) -> Result<Bare, String> {
-        if self.0.broken.load(Ordering::SeqCst) { Err("broken".into()) } else { Ok(Bare) }
+        if self.0.broken.load(Ordering::SeqCst) { Err("broken".into()) } else { Ok(Bare::default()) }
     }
     fn shape(&self, _: u64, _: bool, mut c: Config) -> Result<Config, String> {
         c.options.system = self.instructions();
@@ -140,8 +140,9 @@ impl Front for Place {
     }
 }
 
-/// Shows and adds nothing.
-struct Bare;
+/// Shows nothing, and adds what plugins told.
+#[derive(Default)]
+struct Bare(Mutex<Vec<String>>);
 
 impl Plugin for Bare {
     fn name(&self) -> &str {
@@ -165,7 +166,9 @@ impl Stage for Bare {
     fn begins(&self, _: Show) {}
     fn heard(&self, _: &str) {}
     fn void(&self) {}
-    fn tell(&self, _: &str) {}
+    fn tell(&self, text: &str) {
+        lock(&self.0).push(text.into());
+    }
     fn during<T: Send>(&self, work: impl Future<Output = T> + Send) -> impl Future<Output = T> + Send {
         work
     }
@@ -176,7 +179,8 @@ impl Stage for Bare {
         false
     }
     fn ends(&self, answer: String) -> String {
-        answer
+        let told = std::mem::take(&mut *lock(&self.0));
+        [answer].into_iter().chain(told).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")
     }
 }
 
@@ -876,6 +880,20 @@ async fn nothing_overtakes_a_message_of_the_owner_whose_files_load() {
     assert_eq!((users(&t.sent()), known_words(&t)), (all.map(String::from).into(), all.map(String::from).into()));
 }
 
+#[tokio::test]
+async fn only_the_message_itself_gives_up_its_place_in_line() {
+    use misan_harness::plugin::{Hooks, Told, Who};
+    let t = at_work();
+    let known = Knows::default();
+    lock(&known).turn = Some(("Delete what is on this list".into(), t.host.in_order(THREAD).await));
+    let hears = Hears { owner: OWNER, known: known.clone() };
+    // One from before can still be unread, and is heard first.
+    for (text, waits) in [("Look at the files", true), ("Delete what is on this list", false)] {
+        hears.user_message(&Told { agent: &Who { id: 1, name: None }, project: Path::new("/"), text }).await;
+        assert_eq!(t.host.in_order(THREAD).now_or_never().is_none(), waits, "{text}");
+    }
+}
+
 /// Drafts of an earlier review are told while the conversation is opened.
 #[tokio::test]
 async fn drafts_that_wait_are_shown_to_the_owner_alone() {
@@ -895,12 +913,50 @@ async fn drafts_that_wait_are_shown_to_the_owner_alone() {
     assert!(posted.len() == 1 && posted[0].contains("if you agree") && posted[0].contains("sloops"), "{posted:?}");
     // The same news from each conversation that is open.
     let room = t.host.room(THREAD);
-    let config = t.host.config(THREAD, room.known.clone(), &Arc::new(Bare), &Arc::new(AtomicBool::new(true)), None).unwrap().0;
+    let config = t.host.config(THREAD, room.known.clone(), &Arc::new(Bare::default()), &Arc::new(AtomicBool::new(true)), None).unwrap().0;
     for (plugin, text) in [("upkeep", "Given up"), ("upkeep", "Given up"), ("growth", "Learned here")] {
         config.options.events.as_ref().unwrap().hear(&Event::Plugin { plugin: plugin.into(), text: text.into(), data: json!({}) });
     }
     t.host.tell_owner().await;
     assert_eq!(lock(&t.front.posted)[1..], ["Given up"]);
+}
+
+#[tokio::test]
+async fn news_that_can_not_be_posted_holds_no_other_up() {
+    let t = at_work();
+    *lock(&t.front.direct) = Some(77);
+    lock(&t.host.for_owner).waiting = ["one", "BLOCKED", "two"].map(String::from).into();
+    t.host.tell_owner().await;
+    t.host.tell_owner().await;
+    assert_eq!(*lock(&t.front.posted), ["one", "two"]);
+    assert_eq!(lock(&t.host.for_owner).waiting, ["BLOCKED"]);
+}
+
+/// Whatever comes of the telling: the owner stops it, or the agent has nothing to add.
+#[tokio::test]
+async fn what_plugins_told_stands_below_a_report_too() {
+    for text in ["[quiet]", "", "stops"] {
+        let t = at_work();
+        with_report(&t).await;
+        *lock(&t.front.direct) = Some(77);
+        t.host.keep_direct(77).unwrap();
+        t.host.hear(77, said(OWNER, "Hello")).await;
+        let stage = t.host.room(77).live.lock().await.as_ref().unwrap().stage.clone();
+        let question = json!({"questions": [{"question": "Which?", "header": "One", "options": [{"label": "A", "description": "a"}, {"label": "B", "description": "b"}], "multiSelect": false}]});
+        t.replies([call("AskUserQuestion", question), Reply { text: text.into(), ..Reply::default() }]);
+        let meanwhile = async {
+            let (id, _) = t.question().await;
+            stage.tell("Changed: likes sloops");
+            if text == "stops" {
+                assert!(t.host.stop(OWNER, 77));
+            } else {
+                t.front.answer(&id, Answer::Nobody);
+            }
+        };
+        tokio::join!(t.host.report(), meanwhile);
+        let posted = lock(&t.front.posted).clone();
+        assert!(posted.len() == 1 && posted[0].contains("The notes are sorted.") && posted[0].ends_with("\nChanged: likes sloops"), "{text}: {posted:?}");
+    }
 }
 
 #[tokio::test]

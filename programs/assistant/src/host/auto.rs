@@ -103,8 +103,8 @@ pub(super) struct Known {
     /// By the owner in this conversation, the newest last.
     pub said: VecDeque<String>,
     calls: VecDeque<(String, Value)>,
-    /// The place in line of the owner's message that the agent is about to hear.
-    pub turn: Option<super::Turn>,
+    /// The owner's message that the agent is about to hear, with its place in line.
+    pub turn: Option<(String, super::Turn)>,
 }
 
 impl Known {
@@ -134,11 +134,11 @@ pub(super) struct Hears {
 }
 
 impl Hooks for Hears {
-    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+    fn user_message<'a>(&'a self, told: &'a Told<'a>) -> BoxFuture<'a, Then> {
         let mut known = lock(&self.known);
         known.speaker = self.owner;
-        // What the owner wrote after it can follow now.
-        known.turn = None;
+        // What the owner wrote after it can follow now. One from before, which the agent hears first, leaves the line as it is.
+        known.turn.take_if(|(text, _)| text == told.text);
         drop(known);
         Box::pin(async { Then::GoOn })
     }

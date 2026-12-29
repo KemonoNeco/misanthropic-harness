@@ -468,14 +468,17 @@ impl<F: Front> Host<F> {
 
     /// Posts what plugins told while no message was answered, such as drafts that wait for a yes, in the owner's direct messages.
     pub async fn tell_owner(&self) {
+        // Each on its own, so that one that does not get through holds up no other.
         let all = lock(&self.for_owner).waiting.clone();
         if all.is_empty() {
             return;
         }
         let Some(at) = self.direct().await else { return };
-        match self.front.post(at, &all.join("\n\n")).await {
-            Ok(()) => drop(lock(&self.for_owner).waiting.drain(..all.len())),
-            Err(e) => eprintln!("Could not post in {at}: {e}"),
+        for text in all {
+            match self.front.post(at, &text).await {
+                Ok(()) => lock(&self.for_owner).waiting.retain(|t| *t != text),
+                Err(e) => eprintln!("Could not post in {at}: {e}"),
+            }
         }
     }
 
@@ -523,7 +526,7 @@ impl<F: Front> Host<F> {
         let room = self.room(at);
         let mut live = room.live.lock().await;
         let (head, text) = as_notice(all);
-        let said = match self.opened(at, &room, &mut live).await {
+        match self.opened(at, &room, &mut live).await {
             Ok(Live { agent, others, stage, beside, .. }) => {
                 others.send_by_others(&head, &text);
                 // Nobody wrote, so auto mode has no word of the owner to go by, and no tool works that is only for a message of theirs.
@@ -547,15 +550,20 @@ impl<F: Front> Host<F> {
                 if !is_alone {
                     self.speaks(at, self.setup.owner);
                 }
+                if let (Some(b), Ok(how)) = (beside, &ended) {
+                    b.ended(how);
+                }
                 // Any other end, such as a stop, says nothing of the report.
-                let is_answer = matches!(ended, Ok(Ended::Answer(_)));
-                let said = ended.is_ok().then(|| answer(at, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended));
-                said.filter(|_| is_answer)
+                let said = match ended {
+                    Ok(Ended::Answer(_)) => said_after(at, agent, before, stage.as_ref(), self.front.begins_anew(), ended).replace(QUIET, ""),
+                    _ => String::new(),
+                };
+                // Without words of the agent, the owner gets it as it is. What plugins told stands below either.
+                let said = said.trim();
+                stage.ends(if said.is_empty() || said == NOTHING { text } else { said.into() })
             }
-            Err(_) => None,
-        };
-        // Without the model, the owner gets it as it is.
-        said.filter(|s| !s.trim().is_empty() && !s.starts_with(NOTHING)).unwrap_or(text)
+            Err(_) => text,
+        }
     }
 
     pub fn learns(&self) -> bool {
@@ -838,7 +846,7 @@ impl<F: Front> Host<F> {
                 others.send_by_others("This came with the owner's message.", &came);
             }
             // One that is handed over before the agent hears this one would count as earlier.
-            lock(&room.known).turn = turn.filter(|_| !said.text.is_empty());
+            lock(&room.known).turn = turn.filter(|_| !said.text.is_empty()).map(|t| (said.text.into(), t));
             let mut heard = |t: &str| stage.heard(t);
             let work = async {
                 match said.text {
