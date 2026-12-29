@@ -135,7 +135,7 @@ struct Inner {
     place: Mutex<Option<Place>>,
     wish: Mutex<Option<Wish>>,
     wished: Notify,
-    waits: Vec<Duration>,
+    waits: Mutex<Vec<Duration>>,
 }
 
 /// Goal mode for one task that this program runs. Copies are the same. The task stays with this program until the last copy and the agent
@@ -243,7 +243,7 @@ impl Mode {
             place: Mutex::default(),
             wish: Mutex::default(),
             wished: Notify::new(),
-            waits: [60, 300, 900].map(Duration::from_secs).into(),
+            waits: Mutex::new([60, 300, 900].map(Duration::from_secs).into()),
             run,
         })))
     }
@@ -251,9 +251,8 @@ impl Mode {
     /// How long to wait before each new try when the model can't be reached. After the last one, the task is blocked. Default: 1, 5 and 15
     /// minutes, which count as time of the budget.
     pub fn waits(self, waits: Vec<Duration>) -> Mode {
-        let mut inner = Arc::try_unwrap(self.0).unwrap_or_else(|_| panic!("say it before the mode is used"));
-        inner.waits = waits;
-        Mode(Arc::new(inner))
+        *locked(&self.0.waits) = waits;
+        self
     }
 
     pub fn task(&self) -> &Task {
@@ -558,8 +557,8 @@ impl Inner {
                         s.away += 1;
                         s.away
                     };
-                    match self.waits.get(tries - 1) {
-                        Some(wait) => Next::Again(*wait),
+                    match locked(&self.waits).get(tries - 1).copied() {
+                        Some(wait) => Next::Again(wait),
                         None => self.blocked(&format!("The model can't be asked. {e}")),
                     }
                 }
@@ -734,17 +733,14 @@ impl Inner {
                         false => note(w, task.id(), "agent", "said", None, &crate::clean(&said)),
                     })?;
                 }
-                match end {
-                    Some(end) => {
-                        if let Err(e) = me.run.end(&end) {
-                            // The user can have ended it just now.
-                            if !task.view().info()?.state.has_ended() {
-                                return Err(e);
-                            }
-                        }
-                    }
-                    None if wish == Some(Wish::Pause) => task.pause("")?,
-                    None => {}
+                let done = match end {
+                    Some(end) => me.run.end(&end),
+                    None if wish == Some(Wish::Pause) => task.pause(""),
+                    None => Ok(()),
+                };
+                // The user can have ended it just now.
+                if let (Err(e), false) = (done, task.view().info()?.state.has_ended()) {
+                    return Err(e);
                 }
             }
             me.task().view().report()

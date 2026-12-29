@@ -126,3 +126,15 @@ fn an_older_version_or_list_does_not_come_back_over_a_newer_one() {
     assert_eq!(theirs.view().info().unwrap().todo.text, "new");
     assert_eq!(count(&b.own.place(), "SELECT count(*) FROM goal_events WHERE what = 'map'"), 2);
 }
+
+#[test]
+fn a_budget_that_the_user_set_since_is_not_replaced_by_the_one_before() {
+    let b = Broken::new("goals-lost-budget");
+    let (_run, ours, theirs) = b.task("a");
+    let of = |rounds| Budget { rounds, ..Budget::default() };
+    b.lose(|| ours.set_budget(&of(5)), || theirs.set_budget(&of(9)).unwrap()).0.unwrap();
+    assert_eq!(theirs.view().info().unwrap().budget.rounds, 9);
+    theirs.stop().unwrap();
+    b.lose(|| ours.go_on_with(&of(5)), || theirs.stop().unwrap()).0.unwrap();
+    assert_eq!((now(&theirs), theirs.view().info().unwrap().budget.rounds), (TaskState::Stopped, 5));
+}

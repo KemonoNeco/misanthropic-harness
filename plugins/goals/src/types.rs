@@ -172,7 +172,8 @@ impl Default for Budget {
 
 impl Display for Budget {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{} rounds, {} tokens, {}", self.rounds, in_threes(self.tokens), in_words(self.time))
+        let s = if self.rounds == 1 { "" } else { "s" };
+        write!(f, "{} round{s}, {} tokens, {}", self.rounds, in_threes(self.tokens), in_words(self.time))
     }
 }
 

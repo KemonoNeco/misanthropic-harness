@@ -3,9 +3,12 @@
 #![cfg(unix)]
 
 mod common;
+#[path = "../../../crates/database/tests/common/mod.rs"]
+mod line;
 use common::*;
 use futures::future::BoxFuture;
-use misan_database::testing::beside;
+use line::{Between, COMMIT};
+use misan_database::testing::{beside, Own};
 use misan_database::{Database, Place};
 use misan_harness::agent::Agent;
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict};
@@ -219,8 +222,8 @@ async fn a_goal_is_blocked_after_three_checks_that_fail_in_the_same_way() {
     let r = s.work(model.clone(), User::new(Answer::Yes)).await;
     assert_eq!((r.task.state, r.task.used.rounds), (TaskState::Blocked, 3), "{r}");
     assert!(r.task.why.contains("3 times") && r.task.why.contains("still missing"), "{}", r.task.why);
-    // It got the end of the output each time.
-    assert!(model.last().matches("still missing").count() == 2 && model.last().contains("Left of the budget: 28 of 30 rounds"), "{}", model.last());
+    // It got the output each time, beside the command itself at the start.
+    assert!(model.last().matches("still missing").count() == 3 && model.last().contains("Left of the budget: 28 of 30 rounds"), "{}", model.last());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -418,7 +421,7 @@ async fn a_goal_goes_on_after_a_crash_only_when_the_user_says_so_and_with_what_i
     let task = again.task(s.id, "user").unwrap().unwrap();
     let r = task.view().report().unwrap();
     assert_eq!((r.task.state, r.task.used.rounds), (TaskState::Paused, 1), "{r}");
-    assert!(r.task.used.tokens >= 43_000, "the one under way counts: {r}");
+    assert!(r.task.used.tokens >= 22_000 + 8_192, "the one under way counts: {r}");
     assert!(again.start_next(9).unwrap().is_none(), "nobody asked the user");
 
     task.go_on().unwrap();
@@ -598,9 +601,8 @@ async fn a_session_that_was_not_made_for_the_goal_does_not_work_on_it() {
     assert_eq!(model.count(), 0);
 }
 
-/// What it took can't be saved, so nothing goes out, and that is said.
 #[tokio::test(flavor = "multi_thread")]
-async fn without_the_database_no_request_goes_out() {
+async fn a_task_that_another_program_took_over_is_left_alone() {
     let s = S::new("true", Budget::default());
     let (place, model) = (s.place.clone(), Does::new(|_, n| Ok(took(100, 10, bash(&format!("echo {n}"))))));
     let mode = s.mode(s.checks());
@@ -609,9 +611,103 @@ async fn without_the_database_no_request_goes_out() {
     let mut agent = s.session(&mode, model.clone(), User::new(Answer::Yes), move |c| {
         c.plugins.push(Arc::new(Takes { place, id, db, held: Arc::default() }));
     }).await;
-    let r = mode.work(&mut agent, &mut |_| {}).await;
-    assert!(model.count() <= 2, "{} requests", model.count());
-    assert!(r.as_ref().map_or(true, |r| r.task.state != TaskState::OutOfBudget && r.task.state != TaskState::Done), "{r:?}");
+    let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    // The report shows the task as it is there, and nothing of ours was written into it since.
+    assert_eq!((r.task.state, model.count(), r.said.as_str()), (TaskState::Running, 1, ""), "{r}");
+}
+
+/// The line breaks in the middle of the work. No model is asked until it is back, and then the work goes on with the right sum.
+#[tokio::test(flavor = "multi_thread")]
+async fn work_waits_for_a_database_that_is_away() {
+    let own = Own::new("goals-away");
+    let between = Between::new(own.port());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("p")).unwrap();
+    let place = Place::named(&own.address(between.port)).unwrap();
+    let goals = open(&place);
+    let proof = Proof::Check { tool: "Bash".into(), command: "test -f made.txt".into(), time: Duration::from_secs(20) };
+    let id = goals.add(&NewTask { goals: vec![("There is a file.".into(), proof)], ..new("a file") }).unwrap();
+    let s = S { dir, place: own.place(), goals, id };
+    let (paused, swallow) = (between.paused.clone(), between.swallow.clone());
+    let model = Does::new(move |_, n| {
+        if n == 0 {
+            paused.store(true, SeqCst);
+            *swallow.lock().unwrap() = Some(COMMIT);
+        }
+        Ok(took(1_000, 10, if n == 0 { bash("touch made.txt") } else { says("There.") }))
+    });
+    let mode = s.mode(s.checks()).waits(vec![Duration::from_millis(300); 100]);
+    let mut agent = s.session(&mode, model.clone(), User::new(Answer::Yes), |_| {}).await;
+    let (paused, asked) = (between.paused.clone(), model.clone());
+    let back = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let count = asked.count();
+        paused.store(false, SeqCst);
+        count
+    });
+    let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    assert_eq!(back.await.unwrap(), 1, "nothing goes out that can't be saved");
+    assert_eq!((r.task.state, r.task.used.tokens), (TaskState::Done, 2_020), "{r}");
+}
+
+/// The program is gone while the agent wraps up. There is no second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crash_in_the_wrap_up_brings_no_other_one() {
+    let s = S::new("false", small(1, 2_000_000, 600));
+    let model = Does::slow(Duration::from_millis(200), |_, _| Ok(took(1_000, 10, says("Not yet."))));
+    let mode = s.mode(s.checks());
+    let mut agent = s.session(&mode, model.clone(), User::new(Answer::Yes), |_| {}).await;
+    {
+        let mut deaf = |_: &str| {};
+        let work = mode.work(&mut agent, &mut deaf);
+        tokio::pin!(work);
+        while model.count() < 2 {
+            tokio::select! { r = &mut work => panic!("{r:?}"), () = tokio::time::sleep(Duration::from_millis(5)) => {} }
+        }
+    }
+    drop((agent, mode));
+    let goals = open(&s.place);
+    assert_eq!(s.report().task.state, TaskState::Paused);
+    drop(goals);
+    s.task().go_on().unwrap();
+    let r = s.work(model.clone(), User::new(Answer::Yes)).await;
+    assert_eq!((r.task.state, model.count()), (TaskState::OutOfBudget, 2), "{r}");
+}
+
+/// An agent that waits for its helpers is at work, and they stop with the goal.
+#[tokio::test(flavor = "multi_thread")]
+async fn helpers_in_the_background_are_waited_for_and_end_with_the_goal() {
+    let s = S::new("test -f made.txt", Budget::default());
+    let task = |what: &str| ("Agent", json!({"description": what, "prompt": format!("helper: {what}"), "run_in_background": true}));
+    let model = Does::new(move |r, _| {
+        let text = |m: &Message| matches!(m, Message::User(t) | Message::Note(t) if t.contains("helper: ") && !t.contains("Goal 1"));
+        if r.messages.iter().any(text) {
+            let has_called = r.messages.iter().any(|m| matches!(m, Message::Results(_)));
+            let is_last = format!("{:?}", r.messages).contains("helper: last");
+            return Ok(if has_called { says("finished") } else { bash(if is_last { "sleep 1; touch made.txt" } else { "sleep 0.3" }) });
+        }
+        let has_called = r.messages.iter().any(|m| matches!(m, Message::Results(_)));
+        Ok(if has_called { says("I wait.") } else { calls(&[task("a"), task("b"), task("c"), task("last")]) })
+    });
+    let proof = s.checks();
+    let mode = s.mode(proof.clone());
+    let mut agent = s.session(&mode, model.clone(), User::new(Answer::Yes), |_| {}).await;
+    let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+    assert_eq!((r.task.state, proof.1.load(SeqCst)), (TaskState::Done, 1), "{r}");
+
+    let s = S::new("true", Budget::default());
+    let model = Does::new(move |r, _| {
+        let text = |m: &Message| matches!(m, Message::User(t) | Message::Note(t) if t.contains("helper: ") && !t.contains("Goal 1"));
+        if r.messages.iter().any(text) {
+            return Ok(bash("sleep 2; touch late.txt"));
+        }
+        let has_called = r.messages.iter().any(|m| matches!(m, Message::Results(_)));
+        Ok(if has_called { says("NEEDS THE USER: a word") } else { calls(&[task("a")]) })
+    });
+    let r = s.work(model, User::new(Answer::Yes)).await;
+    assert_eq!(r.task.state, TaskState::NeedsUser, "{r}");
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!s.dir.path().join("p/late.txt").exists());
 }
 
 /// Cuts the line once a call ran, and takes the lock of the task.
@@ -651,6 +747,35 @@ fn the_budget_is_shown_whenever_a_goal_is_set() {
     let text = s.report().to_string();
     assert!(text.contains("Budget: 30 rounds, 2,000,000 tokens, 2 h.") && text.contains("cargo test"), "{text}");
     for b in [small(1, 999, 59), small(1, 1_000, 3_661)] {
-        assert!([("1 rounds, 999 tokens, 59 s"), ("1 rounds, 1,000 tokens, 1 h 1 min 1 s")].contains(&b.to_string().as_str()), "{b}");
+        assert!([("1 round, 999 tokens, 59 s"), ("1 round, 1,000 tokens, 1 h 1 min 1 s")].contains(&b.to_string().as_str()), "{b}");
+    }
+}
+
+/// The user needs longer for the question of a check than a hook has otherwise, and longer than the budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_question_of_a_check_waits_for_the_user() {
+    let s = S::new("true", small(30, 2_000_000, 5));
+    let user = Arc::new(User { answer: Answer::Yes, after: Duration::from_secs(11), asked: Mutex::default() });
+    let r = s.work(Does::new(|_, _| Ok(says("Done."))), user).await;
+    assert_eq!((r.task.state, r.task.used.rounds), (TaskState::Done, 1), "{r}");
+    assert!(r.task.used.time <= Duration::from_secs(5), "{r}");
+}
+
+/// A proof that breaks, or never comes to an end, closes nothing and stops nobody for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proof_that_breaks_or_hangs_closes_nothing() {
+    struct Breaks(bool);
+    impl Proves for Breaks {
+        fn looks<'a>(&'a self, _: &'a Task, _: &'a Ending<'a>) -> BoxFuture<'a, Looked> {
+            assert!(self.0, "as the test wants");
+            Box::pin(std::future::pending())
+        }
+    }
+    for (hangs, state) in [(false, TaskState::Blocked), (true, TaskState::OutOfBudget)] {
+        let s = S::new("true", small(30, 2_000_000, 2));
+        let mode = s.mode(Arc::new(Breaks(hangs)));
+        let mut agent = s.session(&mode, Does::new(|_, _| Ok(says("Done."))), User::new(Answer::Yes), |_| {}).await;
+        let r = mode.work(&mut agent, &mut |_| {}).await.unwrap();
+        assert_eq!((r.task.state, r.goals[0].state), (state, State::Open), "{r}");
     }
 }
