@@ -1,4 +1,4 @@
-use crate::home::SETTINGS;
+use crate::home::{SETTINGS, STARTED};
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::settings::Settings;
 use std::io;
@@ -24,7 +24,7 @@ impl Engine {
     /// The same for a program that makes its settings itself. It then holds for each session that is started with them, also for one
     /// with other plugins, such as work in the background.
     pub fn keeps_from(&self, mut settings: Settings) -> Result<Settings, String> {
-        settings.close(&self.folder.join(SETTINGS));
+        [SETTINGS, STARTED].iter().for_each(|file| settings.close(&self.folder.join(file)));
         RUNS.iter().try_fold(settings, |s, rule| s.deny(rule))
     }
 }
@@ -35,7 +35,7 @@ impl Plugin for Engine {
     }
 
     fn register(&self, to: &mut Registry) -> io::Result<()> {
-        to.close(&self.folder.join(SETTINGS));
+        [SETTINGS, STARTED].iter().for_each(|file| to.close(&self.folder.join(file)));
         RUNS.iter().for_each(|rule| to.deny(rule));
         Ok(())
     }

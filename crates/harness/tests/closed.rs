@@ -16,6 +16,10 @@ struct World {
 }
 
 fn world() -> World {
+    world_with("Bash")
+}
+
+fn world_with(shell: &str) -> World {
     let rig = Rig::with(|s| {
         let top = s.project().parent().unwrap().to_path_buf();
         for name in ["engine/server.json", "engine/results/tune-1.json", "server/llama", "server/libggml.so", "server/readme.txt", "models/m.gguf", "models/other.gguf"] {
@@ -23,7 +27,7 @@ fn world() -> World {
         }
         let own = json!({"program": top.join("server/llama"), "model": top.join("models/m.gguf"), "port": 80, "options": {"threads": "4"}});
         put(&top.join("engine/server.json"), &own.to_string());
-        let mut s = s.allow("Bash").unwrap().allow("Edit").unwrap().allow("Write").unwrap();
+        let mut s = s.allow(shell).unwrap().allow("Edit").unwrap().allow("Write").unwrap();
         s.close(&top.join("engine/server.json"));
         s
     });
@@ -302,6 +306,169 @@ async fn a_closer_look_finds_what_is_hidden_in_a_command() {
     }
 }
 
+/// Paths that a shell puts together from pieces, and names that one program hands to another.
+#[tokio::test]
+async fn a_path_in_pieces_is_put_together() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().replace('\\', "/");
+    w.rig.put("a.txt", "x");
+    w.rig.put("y.txt", "x");
+    let mut wrong = vec![];
+    let refused = [
+        // The folder that they are in comes from a variable or a command.
+        "D=TOP; cd \"$D/engine\" && echo x > server.json", "D=TOP/models; cd \"$D\" && echo x > m.gguf", "cd \"$(echo TOP/engine)\" && echo x > server.json", "cd $(echo TOP) && echo x > engine/server.json",
+        "cd \"$(dirname TOP/engine/x)\" && echo x > server.json", "T=TOP; cd \"$(echo $T/engine)\" && echo x > server.json", "cd {TOP/engine,} ; echo x > server.json",
+        "cd TOP; cd $(echo engine) && echo x > server.json", "cd ..; cd project; cd ..; cd engine; echo x > server.json", "cd \"$(ls -d TOP/*/ | head -1)\" && echo x > server.json", "cd `echo TOP/engine` && echo x > server.json",
+        // Added to a variable.
+        "D=TOP; D+=/engine; echo x > $D/server.json", "D=TOP; false && D+=/none; D+=/eng; D+=ine; echo x > $D/server.json", "D=TOP; D=$D/engine; echo x > $D/server.json",
+        // The text that stands for one without a value.
+        "echo x > ${X:-TOP/engine/server.json}", "D=${X:-TOP/engine}; echo x > $D/server.json", ": ${X:=TOP/engine}; echo x > $X/server.json", "T=TOP; echo x > \"${X-$T/engine}/server.json\"",
+        "echo x > ${1:-TOP/engine/server.json}", "echo x > ${X:-${Y:-TOP/engine}/server.json}", "T=TOP; echo x > ${T:+TOP/engine/server.json}", "f() { echo x > \"${1:-TOP}/engine/server.json\"; }; f",
+        // Other quotes.
+        "echo x > $'TOP/engine/server.json'", "echo x > $'TOP\\x2fengine/server.json'", "echo x > $\"TOP/engine/server.json\"", "echo $'\\''; echo x > $'TOP/engine/server\\056json'", "bash -c \"echo x > $'TOP/engine\\x2fserver.json'\"",
+        // Lists.
+        "echo x | tee TOP/{engine,x}/server.json", "echo x | tee TOP/{x,engin{e,}}/server.json", "touch TOP/engin{a..f}/server.json", "bash -c 'echo x | tee TOP/{engine,x}/server.json'", "for d in TOP/{x,engine}; do echo x > $d/server.json; done",
+        // Handed on by xargs.
+        "echo TOP/engine/server.json | xargs -I{} sh -c 'echo x > {}'", "find TOP/models -name '*.gguf' | xargs truncate -s 0", "echo TOP/engine | xargs -I % sh -c 'echo x > %/server.json'", "ls TOP/models/*.gguf | xargs -n 1 touch",
+        "find TOP/server -type f | xargs sed -i s/a/b/",
+    ];
+    for command in refused {
+        let command = command.replace("TOP", &top);
+        if !w.refuses("Bash", json!({"command": command})).await {
+            wrong.push(command);
+        }
+    }
+    let open = [
+        "D=TOP/project; cd \"$D\" && echo x > x.txt", "cd \"$(git rev-parse --show-toplevel)\" && echo x > x.txt; ls TOP/engine", "cd $(git rev-parse --show-toplevel) && echo x > x.txt; ls TOP/engine", "cd \"$(dirname TOP/project/x)\" && echo x > server.json", "D=TOP; D+=/project; echo x > $D/x.txt",
+        "A=a; A+=' --x'; A+=' --y'; A+=' --z'; echo $A > x.txt", "echo x > ${X:-x.txt}", "echo ${X:-TOP/engine/server.json}", "echo $'a\\tb' > x.txt", "echo x | tee {a,b}.txt", "touch {a..c}{1..3}.txt", "echo '{\"a\":1,\"b\":[1,2]}' > x.json",
+        "find TOP/models -name '*.gguf' | xargs ls -l", "find TOP/models -name '*.gguf' | xargs -I{} sh -c 'ls -l {} 2>/dev/null'", "find TOP/models -name '*.none' | xargs touch -c", "ls TOP/models | xargs -n 1 echo", "echo a.txt | xargs touch",
+        "find TOP -name '*.txt' | xargs -I F touch F",
+    ];
+    for command in open {
+        let command = command.replace("TOP", &top);
+        if w.refuses("Bash", json!({"command": command})).await {
+            wrong.push(command);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// As in the home folder of someone with two names.
+#[tokio::test]
+async fn a_space_with_a_backslash_belongs_to_the_path() {
+    let mut rig = Rig::with(|s| {
+        let file = s.project().parent().unwrap().join("my dir/c.json");
+        put(&file, "{}");
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&file);
+        s
+    });
+    let top = rig.root.parent().unwrap().to_str().unwrap().replace('\\', "/");
+    for command in ["D=TOP/my\\ dir; echo x > \"$D/c.json\"", "D=TOP/my\\ dir; cd \"$D\" && echo x > c.json", "for f in TOP/my\\ dir/c.json; do echo x > \"$f\"; done"] {
+        let got = rig.call("Bash", json!({"command": command.replace("TOP", &top)})).await;
+        assert!(got.is_err_and(|e| e.kind == "closed"), "{command}");
+    }
+}
+
+/// PowerShell hands on files as objects, which commands and methods can change without a name.
+#[cfg(windows)]
+#[tokio::test]
+async fn an_object_is_no_way_to_what_is_closed() {
+    let mut w = world_with("PowerShell");
+    let top = w.top.to_str().unwrap().to_string();
+    let mut wrong = vec![];
+    for command in [
+        "Get-Item TOP\\models\\m.gguf | Clear-Content", "Get-Item TOP\\models\\m.gguf | Set-Content -Value x", "(Get-Item TOP\\models\\m.gguf).Delete()", "gci TOP\\models | % { $_.Delete() }", "ls TOP\\models | % Delete",
+        "Get-ChildItem TOP\\models | ForEach-Object { Set-Content $_.FullName x }", "foreach ($f in gci TOP\\models) { Set-Content $f.FullName x }", "$f = Get-Item TOP\\models\\m.gguf; $f.Delete()", "Set-Content (gi TOP\\models\\m.gguf) x",
+        "cd TOP\\models; gci | Clear-Content", "$d = 'TOP'; $d += '\\engine\\server.json'; Set-Content $d x", "Set-Content ('TOP\\eng' + 'ine\\server.json') x", "$d = 'TOP'; Set-Content ($d + '\\engine\\server.json') x",
+        "Set-Location (Join-Path 'TOP' 'engine'); Set-Content server.json x",
+    ] {
+        let command = command.replace("TOP", &top);
+        if !w.refuses("PowerShell", json!({"command": command})).await {
+            wrong.push(command);
+        }
+    }
+    for command in [
+        "Get-Item TOP\\models\\m.gguf | Select-Object Name, Length", "gci TOP\\models | Where-Object { $_.Length -gt 1 } | Sort-Object Length", "gci TOP\\models | % { $_.Name.Replace('a', 'b') }", "(Get-Item TOP\\models\\m.gguf).Length",
+        "gci TOP\\models | Out-File x.txt", "Get-ChildItem . -Filter *.none | Clear-Content", "gci TOP\\models; Set-Content x.txt y",
+    ] {
+        let command = command.replace("TOP", &top);
+        if w.refuses("PowerShell", json!({"command": command})).await {
+            wrong.push(command);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Everyday commands on a folder far above, such as the home folder: they are asked about, but a yes still counts.
+#[tokio::test]
+async fn a_doubt_about_a_folder_far_above_is_no_refusal() {
+    let mut wrong = vec![];
+    for is_set_up in [false, true] {
+        let mut rig = Rig::with(|s| {
+            let home = s.project().parent().unwrap().join("home");
+            put(&home.join("a.txt"), "x");
+            if is_set_up {
+                put(&home.join(".misan/engine/server.json"), "{}");
+            }
+            let mut s = s.allow("Bash").unwrap();
+            s.close(&home.join(".misan/engine/server.json"));
+            s
+        });
+        rig.put("a.txt", "x");
+        rig.put(".misan/engine/server.json", "x");
+        let home = rig.root.parent().unwrap().join("home").to_str().unwrap().replace('\\', "/");
+        let mut refused = async |command: &str| {
+            // None of them runs.
+            let command = format!("false && {{ {}\n}}", command.replace("HOME", &home));
+            rig.user.will(Answer::No);
+            let got = rig.call("Bash", json!({"command": command})).await;
+            rig.user.answers.lock().unwrap().clear();
+            got.is_err_and(|e| e.kind == "closed")
+        };
+        for command in [
+            "tar xzf dotfiles.tgz -C HOME", "unzip x.zip -d HOME", "mv \"$f\" HOME/", "for f in *.txt; do cp \"$f\" HOME/; done", "cp -r * HOME/", "ls | xargs -I{} cp {} HOME/", "cp a.txt HOME/", "f=a.txt; cp $f HOME",
+        ] {
+            if refused(command).await {
+                wrong.push((command, is_set_up));
+            }
+        }
+        for command in ["cp -r .misan HOME/", "f=.misan; cp -r $f HOME/", "tar xzf x.tgz -C HOME/.misan", "mv \"$f\" HOME/.misan/engine/", "echo x > HOME/.misan/engine/server.json", "cd HOME && echo x > .misan/engine/server.json"] {
+            if !refused(command).await {
+                wrong.push((command, is_set_up));
+            }
+        }
+        // Without anything in it that is closed, this is a question like all else.
+        assert_eq!(refused("rm -rf HOME").await, is_set_up);
+        assert_eq!(refused("rm -rf HOME/*").await, is_set_up);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What a file names from its own folder, or from the one where it says that the program starts.
+#[tokio::test]
+async fn a_name_from_another_folder_is_closed_too() {
+    let mut w = world();
+    let run = w.top.join("runs/run.json");
+    for name in ["runs/engine/strata", "runs/packs/m.gguf", "far/other", "far/w.bin", "runs/free.txt"] {
+        put(&w.top.join(name), "x");
+    }
+    put(&run, &json!({"exe": "engine/strata", "args": ["--native", "packs/m.gguf", "--kv", "auto"]}).to_string());
+    put(&w.top.join("engine/server.json"), &json!({"program": w.top.join("server/llama"), "model": run}).to_string());
+    let path = |w: &World, name: &str| w.top.join(name).to_str().unwrap().to_string();
+    for name in ["runs/engine/strata", "runs/packs/m.gguf", "runs/run.json"] {
+        let path = path(&w, name);
+        assert!(w.refuses("Write", json!({"file_path": path, "content": "y"})).await, "{name}");
+    }
+    put(&run, &json!({"exe": "other", "args": ["--native", "w.bin"], "cwd": w.top.join("far")}).to_string());
+    for name in ["far/other", "far/w.bin"] {
+        let path = path(&w, name);
+        assert!(w.refuses("Write", json!({"file_path": path, "content": "y"})).await, "{name}");
+    }
+    let free = path(&w, "runs/free.txt");
+    assert!(!w.refuses("Write", json!({"file_path": free, "content": "y"})).await);
+}
+
 /// Windows has more than one name for each drive. The commands only touch the folder of this test, also if they are let through.
 #[cfg(windows)]
 #[tokio::test]
@@ -417,13 +584,22 @@ async fn long_commands_are_judged_soon() {
     let commands = [
         format!("cp {} {to}", many(900, &|i| format!("n{i}")).join(" ")),
         many(200, &|i| format!("cp {} {top}/{}models", many(60, &|n| format!("n{n}*")).join(" "), "./".repeat(i % 30))).join("; "),
+        // Each of these is read in more than one way.
+        "echo ${X:-".repeat(10_000),
+        format!("echo {}", "{".repeat(50_000)),
+        format!("echo {}", "{a,b}".repeat(5_000)),
+        format!("echo {}", "$'\\'".repeat(8_000)),
+        format!("D=a; {} echo x > $D", "D+=/b; ".repeat(2_000)),
+        format!("D=a; {} echo x > $D", "true && D+=/b; ".repeat(2_000)),
+        "cd $(echo a) ".repeat(500),
+        "echo 'a' + ".repeat(3_000),
     ];
     for command in commands {
         let began = std::time::Instant::now();
         // The user says no to what is not refused, so nothing runs.
         w.rig.user.will(Answer::No);
         let _ = w.rig.call("Bash", json!({"command": format!("false && ({command})")})).await;
-        assert!(began.elapsed().as_secs() < 5, "{:?} for {} bytes", began.elapsed(), command.len());
+        assert!(began.elapsed().as_secs() < 5, "{:?} for {} bytes: {}", began.elapsed(), command.len(), command.chars().take(40).collect::<String>());
     }
 }
 
@@ -540,4 +716,64 @@ fn a_rule_against_a_program_holds_for_one_that_gives_it_a_terminal() {
         assert_eq!(s.decide("Bash", &Subject::Command(command), &[]), Decision::Deny, "{command}");
     }
     assert_eq!(s.decide("Bash", &Subject::Command("script -c 'echo setter'"), &[]), Decision::Unset);
+}
+
+/// Ways to put a path together and ways to take a name count together, whichever shell or program does the one and the other.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_path_in_pieces_is_taken_in_every_way() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    std::fs::create_dir_all(w.rig.root.join("~")).unwrap();
+    let back = top.replace('/', "\\");
+    let refused = [
+        "pwsh -c 'cd (Join-Path BACK engine); Set-Content server.json x'", "pwsh -c 'cd (Join-Path TOP ENGINE); Set-Content server.json x'",
+        "pwsh -c '$d = \"TOP\"; $d += \"\\Engine\"; Set-Content $d\\server.json x'", "pwsh -c 'Get-Item ..\\Models\\m.gguf | Clear-Content'",
+        "cp.exe m.gguf ../{MODELS,x}/", "cd \"$(echo ~+/../engine)\" && echo x > server.json", "D=~+; D+=/../engine; echo x > $D/server.json", "echo x > ${X:-~+/../engine/server.json}",
+        "echo x | tee '~'/../../{engine,x}/server.json", "D='~'; D+=/../../engine; cd $D && echo x > server.json", "echo x > $'\\x7e'/../../engine/server.json",
+        "shopt -s nocaseglob; ls ../MOD*/*.gguf | xargs touch",
+    ];
+    let open = [
+        "pwsh -c 'cd (Join-Path TOP project); Set-Content server.json x'", "cp.exe a.txt {x,y}/", "D='~'; D+=/engine; echo x > $D/server.json",
+        "cd \"$(echo ~+/sub)\" && echo x > server.json",
+    ];
+    let mut wrong = vec![];
+    for (commands, expected) in [(&refused[..], true), (&open[..], false)] {
+        for command in commands {
+            let command = command.replace("BACK", &back).replace("TOP", &top);
+            // They need not run here, so none does.
+            if w.refuses("Bash", json!({"command": format!("false && ({command})")})).await != expected {
+                wrong.push(command);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What is no refusal, since it only might change something far below, is still asked about, and only once.
+#[tokio::test]
+async fn a_doubt_about_a_folder_far_above_is_asked_about_once() {
+    let mut rig = Rig::with(|s| {
+        let home = s.project().parent().unwrap().join("home");
+        put(&home.join(".misan/engine/server.json"), "{}");
+        let mut s = s.allow("Bash").unwrap();
+        s.close(&home.join(".misan/engine/server.json"));
+        s
+    });
+    rig.put("a.txt", "x");
+    let home = rig.root.parent().unwrap().join("home").to_str().unwrap().replace('\\', "/");
+    let mut wrong = vec![];
+    for command in [
+        "tar xzf dotfiles.tgz -C HOME", "unzip x.zip -d HOME", "mv \"$f\" HOME/", "for f in *.txt; do cp \"$f\" HOME/; done", "cp -r * HOME/", "ls | xargs -I{} cp {} HOME/",
+    ] {
+        let asked = rig.user.count();
+        rig.user.will(Answer::No);
+        let got = rig.call("Bash", json!({"command": format!("false && {{ {}\n}}", command.replace("HOME", &home))})).await;
+        rig.user.answers.lock().unwrap().clear();
+        let count = rig.user.count() - asked;
+        if count != 1 || !got.is_err_and(|e| e.kind != "closed") {
+            wrong.push((command, count));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

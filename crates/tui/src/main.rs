@@ -225,7 +225,8 @@ impl Args {
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
-    settings.close(&folder.join("server.json"));
+    // The second names what the server starts besides itself.
+    ["server.json", "started.json"].iter().for_each(|file| settings.close(&folder.join(file)));
     // This also holds with the folder where it lies. By itself it only shows its help.
     for command in ["misan-engine *", "misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
