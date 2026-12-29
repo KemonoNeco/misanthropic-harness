@@ -107,24 +107,30 @@ Linux) and checks it against a sum that is in the source. Someone without a netw
 no network is needed. The server belongs to this folder and this user. It only listens on this computer, on another port each time, and
 asks for a password that is made at random and lies in the folder. Before each connection, a program reads the port from the server's own
 file, and it only goes on if the other side can check the password without being told it. So whoever listens on the port of a server that is
-gone learns nothing. The first program starts the server, others join, and the last one stops it. If a program is killed, the server goes on
-until the next one ends. A program can also name a server that is there already, on this computer only.
+gone learns nothing. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
+is killed, the server goes on until the next one ends. A program can also name a server that is there already, on this computer only.
 
 Where it can fail, and says so:
 - On Windows it needs Microsoft's Visual C++ Redistributable, which many programs bring along. The error says where to get it.
 - On Windows, letters in the name of the folder that the system's code page lacks can keep it from starting. Then another folder helps.
 - PostgreSQL refuses to run as root. So for root, it runs as the owner of the folder, or as `postgres` or `nobody`. That user has to be able
-  to enter the folder above it, so a folder below `/root` doesn't work.
+  to enter the folder above it, so a folder below `/root` doesn't work. The folders that a program makes above it as root can be entered by
+  everyone, but not listed.
+- The tools of PostgreSQL start its server through a shell. So a folder with `$`, a backquote, `"`, a backslash or a line break in its name is
+  refused, and on Windows one with `%`.
+- On Windows, a server that was killed isn't started again as long as another PostgreSQL has the number that its process had.
 
 **The connection.** Each step is written through to the disk before the next, as before. The lock of a session belongs to the connection,
 so it is free as soon as the program is gone, however it ended. If the server or the line breaks off, the line is made again and the
 lock taken back, before anything is saved. A step that was saved while the answer got lost is not saved twice. Meanwhile, no request goes to
 a model, be it for a turn, a summary, a review or a helper, and no call runs: the agent waits, tells the user so once, and goes on by itself.
+Calls that are at work already go on. What the user writes meanwhile counts as written before the next call, so that one doesn't run.
 The user can stop the turn while it waits. If another program took over the session, the turn ends instead, since nothing more could be saved.
 
 **What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the text around it is written
 anew, and the old files are emptied. The tables with text are split into 16 parts by session, and only the parts of this session are written.
-Whoever needs one of them waits meanwhile, and all other sessions go on. This is what stays:
+Whoever needs one of them waits meanwhile, and all other sessions go on. A copy of a session lies in the same parts as the original, so what a
+copy that broke off left there goes with it. This is what stays:
 - The log of the database (`pg_wal`) can hold the text for a while. Our own server is told to delete the finished parts of its log at
   once. With a server that the user named, its settings decide.
 - As with any file that is deleted, the disk can still hold the bytes until something else is written there.
@@ -135,7 +141,13 @@ Whoever needs one of them waits meanwhile, and all other sessions go on. This is
 
 **Old sessions.** `crates/import` takes over a `sessions.db` once. Each session is read back and compared before it counts as arrived. One that
 can't be read is named with the reason, and the others arrive all the same. A session that was deleted since doesn't come back. The old file is
-only read.
+only read. If it is damaged:
+- Only what is on the damaged pages is lost. A session whose search text can't be read comes without it, and the user is told which ones.
+- A session whose saved states can't be read stays out, since they hold what the user refused.
+- If both the events and their index are damaged, a session comes only if all messages of its main agent are there. It can lack a summary or
+  the work of sub-agents then. Nobody can say any more which session that is, so the user is told that it can be so.
+- If not one session arrives, `take_over` gives an error of the kind `InvalidData`, and the next start tries it again until the old file is
+  moved away. A program can go on without them.
 
 ## Memory
 
