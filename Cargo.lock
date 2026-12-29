@@ -2256,6 +2256,7 @@ version = "0.1.0"
 dependencies = [
  "misan-database",
  "misan-harness",
+ "misan-testkit",
  "rusqlite",
  "serde_json",
  "sha2 0.11.3",
