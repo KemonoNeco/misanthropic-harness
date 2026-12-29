@@ -189,14 +189,17 @@ async fn the_agent_can_not_lift_the_switch_in_silence() {
     let home = home.path().canonicalize().unwrap();
     let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), reach: Some(Reach::LocalOnly(LocalOnly::default())), ..Choices::default() };
     c.save(&home).unwrap();
-    let write = calls(&[("Write", json!({"file_path": home.join("choices.json"), "content": "{}"}))]);
-    let a = Assistant::open(&home, c.clone(), None, Arc::new(Here(Mutex::new(Some(write)), Mutex::default())), None, Reviews::default()).unwrap();
+    let file = home.join("choices.json");
+    // It has to know a file before it changes it.
+    let write = calls(&[("Read", json!({"file_path": file})), ("Write", json!({"file_path": file, "content": "{}"}))]);
+    let here = Arc::new(Here(Mutex::new(Some(write)), Mutex::default()));
+    let a = Assistant::open(&home, c.clone(), None, here.clone(), None, Reviews::default()).unwrap();
     let user = Arc::new(No::default());
     let mut config = a.conversation(None).unwrap();
     // Although a rule allows it to write.
-    config.settings = config.settings.allow("Write").unwrap();
+    config.settings = config.settings.allow("Write").unwrap().allow("Read").unwrap();
     config.approver = user.clone();
     session::start(config).await.unwrap().say("go", &mut |_| {}).await.unwrap();
-    assert_eq!(*user.0.lock().unwrap(), ["Write"]);
+    assert_eq!(*user.0.lock().unwrap(), ["Write"], "{}", here.1.lock().unwrap());
     assert_eq!(Choices::read(&home).unwrap(), c);
 }

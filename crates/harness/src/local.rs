@@ -8,8 +8,8 @@
 //! It is saved with the session, and only the user lifts it, through [`Config::reach`](crate::session::Config::reach).
 //!
 //! What it can't see: programs that run on this computer, such as commands or an MCP server that is started as a program, and a model
-//! server here that passes requests on to somewhere else. Of Ollama it is known how that shows, so its models in the cloud are refused. WebFetch loads pages as before, since it asks no service: only the model that
-//! reads them has to be here.
+//! server here that passes requests on to somewhere else. Of Ollama it is known how that shows, so its models in the cloud are refused.
+//! WebFetch loads pages as before, since it asks no service: only the model that reads them has to be here.
 
 use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
 use crate::store::{Old, Store};

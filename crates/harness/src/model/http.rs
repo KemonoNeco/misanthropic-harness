@@ -79,7 +79,7 @@ pub(super) trait Parts: Send {
 const OPENCODE: (&str, HeaderName) = ("opencode.ai", HeaderName::from_static("x-opencode-session"));
 
 /// How long a reply may pause, unless the program says otherwise.
-const STALL: Duration = Duration::from_secs(120);
+pub(super) const STALL: Duration = Duration::from_secs(120);
 /// How long until it begins. A local model may read a long prompt for minutes before its first word.
 pub(super) const START: Duration = Duration::from_secs(600);
 /// How long a service gets to list its models.

@@ -404,7 +404,12 @@ impl From<String> for NoStart {
     }
 }
 
-async fn greet(s: &Server, project: &Path, (inherited, only): (&Env, Option<&LocalOnly>), how: ClientLifecycleMode) -> Result<(Service, Option<Process>), NoStart> {
+async fn greet(
+    s: &Server,
+    project: &Path,
+    (inherited, only): (&Env, Option<&LocalOnly>),
+    how: ClientLifecycleMode,
+) -> Result<(Service, Option<Process>), NoStart> {
     let me = wire::Implementation::new("misan", env!("CARGO_PKG_VERSION"));
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
@@ -528,7 +533,8 @@ pub async fn connect(servers: &[Server], project: &Path) -> (Vec<Arc<dyn Tool>>,
 }
 
 /// The same with the user's choice of the keys that servers get from the environment. What a server is given by
-/// [`Server::with`] always reaches it. With [`LocalOnly`], servers on other computers are refused. The store remembers what the tools say about themselves.
+/// [`Server::with`] always reaches it. With [`LocalOnly`], servers on other computers
+/// are refused. The store remembers what the tools say about themselves.
 /// `window` is how many tokens the model can hold.
 pub(crate) async fn connect_with(
     servers: &[Server],

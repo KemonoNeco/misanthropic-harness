@@ -461,3 +461,22 @@ async fn a_model_that_ollama_passes_on_does_not_count_as_local() {
     assert!(off.hold(Ollama::new(&url, "mine").reply(r, &mut |_| {})).await.is_err());
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
+
+/// Its library connects by itself, so nothing here could hold it to the switch, not even with a list.
+#[cfg(feature = "claude")]
+#[tokio::test]
+async fn claude_through_its_own_api_is_never_local() {
+    let (url, count) = far().await;
+    let client = anthropic::Client::builder().api_key("k").base_url(&url).max_retries(0).build().unwrap();
+    let model = misan_harness::model::claude::Claude::new(client, "m");
+    let messages = [Message::User("Hello".into())];
+    let r = Request { system: "", tools: &[], messages: &messages, max_output: None };
+    let listed = LocalOnly::new([url.trim_start_matches("http://")]).unwrap();
+    for held in [LocalOnly::default(), listed] {
+        assert_eq!(held.hold(model.reply(r, &mut |_| {})).await.unwrap_err().kind, ErrorKind::NotAllowed);
+        assert_eq!(held.hold(model.models()).await.unwrap_err().kind, ErrorKind::NotAllowed);
+    }
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    let _ = model.reply(r, &mut |_| {}).await;
+    assert!(count.load(Ordering::SeqCst) > 0, "else this shows nothing");
+}
