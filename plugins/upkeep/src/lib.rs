@@ -1,8 +1,8 @@
 //! Does work that the program itself defines, such as looking back at finished conversations, when it is due.
 //!
 //! - **What is due** follows from what is saved, never from a timer. A crash or a computer that was off loses nothing.
-//! - **One at a time:** a lock keeps two programs from doing the same work, and the limits of a day count for all of them. Both are in
-//!   the database. If that can't be asked, no job begins and one that runs stops.
+//! - **One at a time:** a lock keeps two programs from doing the same work, and the limits of a day count for all of them.
+//!   Both are in the database. If that can't be asked, no job begins and one that runs stops.
 //! - **The user comes first:** a message stops a job at once, in whichever program the user writes it. The job starts over later.
 //! - **What keeps failing** is set aside after three times, and the user is told.
 //! - **Jobs come from the program's code alone.** They are given to [`Upkeep::open`], and nothing can add one later. The saved

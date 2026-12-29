@@ -340,6 +340,33 @@ async fn without_the_database_a_job_stops_and_that_is_no_failure() {
 }
 
 #[tokio::test]
+async fn a_database_that_hangs_holds_up_no_message_and_stops_the_job() {
+    let p = Place::new();
+    p.folder.add("a", START);
+    let job = Arc::new(made(&p.folder, PLENTY, |_| (Duration::from_secs(60), Ok(()))));
+    let upkeep = p.open(vec![job.clone()]);
+    let start = std::time::Instant::now();
+    let (looked, hangs) = tokio::join!(upkeep.run_due(), async {
+        until(&job, 1).await;
+        let place = testing::place(&p.state());
+        let sql = "BEGIN; LOCK TABLE misan.holders; SELECT pg_sleep(12); COMMIT";
+        let hangs = std::thread::spawn(move || testing::beside(&place, sql));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        hangs
+    });
+    assert!(!looked.problems.is_empty() && looked.done.is_empty() && start.elapsed() < Duration::from_secs(10), "{looked:?}");
+    let before = std::time::Instant::now();
+    upkeep.busy("talk");
+    upkeep.idle("talk");
+    assert!(before.elapsed() < Duration::from_millis(100) && !hangs.is_finished(), "{:?}", before.elapsed());
+    hangs.join().unwrap();
+    // It was stopped, and did not fail.
+    p.held("work", 0);
+    let state: serde_json::Value = serde_json::from_str(&p.saved()).unwrap();
+    assert_eq!((&state["running"], &state["jobs"]["look-back"]["trouble"]), (&json!(null), &json!({})));
+}
+
+#[tokio::test]
 async fn a_program_that_lost_the_right_to_work_stops_and_counts_nothing() {
     let p = Place::new();
     p.folder.add("a", START);
@@ -732,6 +759,8 @@ async fn an_item_that_fails_three_times_is_set_aside_and_the_user_is_told_once()
     kit.run([], []).await;
     let told = "upkeep: The job look-back failed 3 times for a and was set aside. The last time: no such file";
     assert_eq!(*events.lock().unwrap(), [told]);
+    // The user of that program doesn't wait any more.
+    p.held("waits", 0);
 
     // With something new about it, it gets another try by itself.
     p.folder.add("a", START + 41 * DAY);
@@ -870,7 +899,8 @@ async fn a_job_with_a_local_model_waits_until_that_is_loaded_or_the_card_is_free
         let job = Arc::new(Made { model, ..made(&p.folder, PLENTY, quick) });
         let cloud = Made { name: "cloud", ..made(&other, PLENTY, quick) };
         let jobs: Vec<Arc<dyn Job>> = vec![job.clone(), Arc::new(cloud)];
-        let upkeep = Upkeep::open(&p.database(), &p.state(), jobs, p.clock.read(), Arc::new(Pretend { loaded, cards: cards.clone() })).unwrap();
+        let computer = Arc::new(Pretend { loaded, cards: cards.clone() });
+        let upkeep = Upkeep::open(&p.database(), &p.state(), jobs, p.clock.read(), computer).unwrap();
         let looked = upkeep.run_due().await;
         assert_eq!(job.started.load(SeqCst), if runs { 2 } else { 0 }, "{loaded} {cards:?}");
         // It waits without a failure, and other jobs don't wait for it.
