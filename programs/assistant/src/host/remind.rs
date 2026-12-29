@@ -1,6 +1,7 @@
-//! Reminders that the agent keeps for the people in a thread. The bot posts them on time, or once it runs again.
+//! Reminders that the agent keeps for the people in a conversation, and tasks that it sets itself for a time. They come on time, or once
+//! the program runs again.
 
-use crate::text::line;
+use super::line;
 use futures::future::BoxFuture;
 use jiff::{civil::DateTime, tz::TimeZone, Span, Timestamp, ZonedDateTime};
 use misan_harness::guard::Job;
@@ -174,7 +175,7 @@ impl Reminders {
 }
 
 /// Sets a reminder, or shows and cancels those of a thread.
-pub struct RemindTool {
+pub(super) struct RemindTool {
     spec: Spec,
     sets: bool,
     /// Whether the agent has tools to do a task.
@@ -186,9 +187,9 @@ pub struct RemindTool {
 }
 
 /// Whose message is being answered, and what it says if it is by the owner.
-pub type Who = Arc<dyn Fn() -> (u64, Option<String>) + Send + Sync>;
+pub(super) type Who = Arc<dyn Fn() -> (u64, Option<String>) + Send + Sync>;
 
-pub fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders>) -> [RemindTool; 2] {
+pub(super) fn tools(thread: u64, works: bool, owner: u64, who: Who, all: &Arc<Reminders>) -> [RemindTool; 2] {
     let set = json!({
         "type": "object",
         "properties": {

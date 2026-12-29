@@ -3,6 +3,9 @@
 It talks in a Discord server like one of its members: it hears every message, and answers in the channel if it has something to say. For its owner,
 it is the whole harness, in the channels and in direct messages. Conversations go on after a restart.
 
+This program is only the way to Discord. The agent, with what it learns, its reminders and its long tasks, is the
+[assistant](../assistant), which knows nothing of Discord: see [how they fit together](../../docs/architecture.md#talking-with-the-assistant-from-elsewhere).
+
 ## Who is trusted
 
 Only the owner, known by their Discord user id.
