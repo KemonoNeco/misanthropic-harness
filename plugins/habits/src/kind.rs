@@ -7,7 +7,7 @@
 use misan_harness::effects;
 use misan_harness::guard::Question;
 use misan_harness::secrets::has_secret;
-use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
+use misan_harness::settings::{as_rule, display, Decision, Paths, Settings, Subject};
 
 /// The one command after which anything may follow.
 const WITH_ANYTHING: (&str, &str) = ("git", "status");
@@ -52,8 +52,7 @@ impl Kind {
                     return None;
                 }
                 let shown = display(file);
-                let slash = if cfg!(windows) { "" } else { "/" };
-                let kind = Kind { name: format!("changing {shown}"), rules: vec![format!("Edit({slash}{})", exactly(&shown))], project: None, note: "" };
+                let kind = Kind { name: format!("changing {shown}"), rules: vec![format!("Edit({})", as_rule(file))], project: None, note: "" };
                 let paths = Paths::of(settings.project(), [shown.as_str()]).ok()?;
                 kind.fits(&q.tool, &Subject::Paths(&paths), settings)
             }

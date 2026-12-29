@@ -6,7 +6,7 @@ use misan_harness::effects::of_command;
 use misan_harness::guard::*;
 use misan_harness::model::{Message, ToolCall, ToolResult};
 use misan_harness::session::{self, Config};
-use misan_harness::settings::{display, Decision, Paths, Settings, Subject};
+use misan_harness::settings::{as_rule, display, Decision, Paths, Settings, Subject};
 use misan_harness::tools::talk::AskUserQuestion;
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
@@ -1006,6 +1006,21 @@ async fn a_rule_that_leads_out_of_the_project_can_go_on_with_a_wildcard() {
         assert_eq!(decide(&s, "Read", "../top.pem"), Decision::Deny, "{name}");
         assert!(Settings::new(&root).unwrap().deny("Read(a*/../b)").is_err(), "nobody can say what that leaves out");
     }
+}
+
+#[tokio::test]
+async fn a_whole_path_made_into_a_rule_stands_for_itself_alone() {
+    let (form, path) = if cfg!(windows) { ("C:/a/b", r"C:\a\b") } else { ("//a/b", "/a/b") };
+    assert_eq!(as_rule(Path::new(path)), form);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let (project, closed, other) = (root.join("project"), root.join("kept[x]"), root.join("keptx"));
+    for folder in [&project, &closed, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+    }
+    let s = Settings::new(&project).unwrap().deny(&format!("Read({}/**)", as_rule(&closed))).unwrap();
+    assert_eq!(decide(&s, "Read", &display(&closed.join("k.txt"))), Decision::Deny);
+    assert_eq!(decide(&s, "Read", &display(&other.join("k.txt"))), Decision::Unset);
 }
 
 #[tokio::test]
