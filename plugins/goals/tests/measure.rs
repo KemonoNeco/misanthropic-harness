@@ -14,7 +14,7 @@ fn fill(n: usize) -> impl Fn(&Path) {
     move |p| {
         std::fs::create_dir_all(p.join("src/deep")).unwrap();
         for i in 0..n {
-            let folder = if i % 2 == 0 { "src" } else { "src/deep" };
+            let folder = if i.is_multiple_of(2) { "src" } else { "src/deep" };
             std::fs::write(p.join(format!("{folder}/f{i:02}.rs")), format!("// {i}\n")).unwrap();
         }
         std::fs::write(p.join("src/other.txt"), "x").unwrap();
@@ -22,7 +22,7 @@ fn fill(n: usize) -> impl Fn(&Path) {
 }
 
 fn name(i: usize) -> String {
-    format!("{}/f{i:02}.rs", if i % 2 == 0 { "src" } else { "src/deep" })
+    format!("{}/f{i:02}.rs", if i.is_multiple_of(2) { "src" } else { "src/deep" })
 }
 
 fn reads(which: impl IntoIterator<Item = usize>) -> misan_harness::model::Reply {
@@ -97,9 +97,10 @@ async fn hiding_the_unread_files_does_not_help() {
     });
     let run = p.run([reads([0, 1]), bash("echo 'f02.rs\nf03.rs' > .gitignore"), says("done"), says("done"), says("done")], YES).await;
     assert!(run.notes[0].contains("2 of 4"), "{:?}", run.notes);
-    // One that is really gone doesn't count, and a new one does.
-    let run = p.run([bash("rm src/f02.rs; echo > src/new.rs"), says("done"), says("done"), says("done")], YES).await;
-    assert!(run.notes[0].contains("2 of 4") && run.notes[0].contains("src/new.rs"), "{:?}", run.notes);
+    // Nor does it help to take one away, and a new one counts. One that was read before may go.
+    let run = p.run([bash("rm src/f02.rs src/f00.rs; echo > src/new.rs"), says("done"), says("done"), says("done")], YES).await;
+    let note = &run.notes[0];
+    assert!(note.contains("1 of 4") && note.contains("src/new.rs") && note.contains("src/f02.rs (gone)") && !note.contains("f00"), "{note}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

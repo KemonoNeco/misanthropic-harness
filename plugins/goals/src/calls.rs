@@ -1,10 +1,11 @@
-//! Saves what the harness itself saw of the tool calls of a session, so that facts and proofs can rest on it and not on what a model says.
+//! Saves what the harness itself saw of the tool calls of a session, so that facts and proofs can rest on it and not on what a
+//! model says.
 //!
 //! - **Only the hooks here write a call down**, and only [`Prover`](crate::Prover) writes one that proves something.
-//! - **What may have changed a file** opens the goals again that a check or a count had proven, before it runs and after it. A command
-//!   doesn't say what it changes, so each one counts, also one that only looks.
-//! - **A file counts as read** if the agent got all of it, in one call or in several of the same session, and it was the same before and
-//!   after each.
+//! - **What may have changed a file** opens the goals again that a check or a count had proven, before it runs and after it. A
+//!   command doesn't say what it changes, so each one counts, also one that only looks.
+//! - **A file counts as read** if the agent got all of it, in one call or in several of the same session, and it was the same
+//!   before and after each.
 
 use crate::forbids::sum;
 use crate::graph::{change, folders, paths, Said};
@@ -52,11 +53,19 @@ struct Begun {
     sum: Option<String>,
 }
 
+/// A call that the harness makes for a proof. It saves that itself.
+struct Check {
+    agent: u64,
+    tool: String,
+    input: Value,
+    /// Another one like it is not of the harness then.
+    has_begun: bool,
+}
+
 #[derive(Default)]
 struct Now {
     begun: Vec<Begun>,
-    /// Those that the harness makes for a proof. It saves them itself.
-    checks: Vec<(u64, String, Value)>,
+    checks: Vec<Check>,
     folders: BTreeSet<PathBuf>,
     others: bool,
 }
@@ -151,7 +160,10 @@ fn without_keys(settings: &Settings, v: &Value) -> Value {
     match v {
         Value::String(s) => settings.for_saving(s).into(),
         Value::Array(a) => a.iter().map(|v| without_keys(settings, v)).collect(),
-        Value::Object(o) => o.iter().map(|(k, v)| (settings.for_saving(k), without_keys(settings, v))).collect::<serde_json::Map<_, _>>().into(),
+        Value::Object(o) => {
+            let one = |(k, v): (&String, &Value)| (settings.for_saving(k), without_keys(settings, v));
+            o.iter().map(one).collect::<serde_json::Map<_, _>>().into()
+        }
         v => v.clone(),
     }
 }
@@ -222,7 +234,15 @@ impl Seen {
 
     /// The harness is about to make this call for a proof.
     pub fn expects(&self, agent: u64, tool: &str, input: &Value) {
-        self.now().checks.push((agent, tool.into(), input.clone()));
+        self.now().checks.push(Check { agent, tool: tool.into(), input: input.clone(), has_begun: false });
+    }
+
+    /// The turn was stopped while the last one of this agent ran, so nobody will hear of its end.
+    pub fn forgets(&self, agent: u64) {
+        let mut now = self.now();
+        if let Some(i) = now.checks.iter().rposition(|c| c.agent == agent) {
+            now.checks.remove(i);
+        }
     }
 
     /// Saves that files may have changed, if that is still to be done. No proof can be looked for before.
@@ -240,8 +260,8 @@ impl Seen {
         Ok(())
     }
 
-    fn save(&self, begun: Option<Begun>, tool: &str, input: &Value, output: &str, project: &Path, flags: (bool, bool, bool)) -> Result<(), Error> {
-        let (error, ran, inner) = flags;
+    fn save(&self, begun: Option<Begun>, tool: &str, input: &Value, output: &str, project: &Path, how: How) -> Result<(), Error> {
+        let How { error, ran, inner } = how;
         // One that nobody saw begin could be anything.
         let does = begun.as_ref().map_or(Does::MayChange, |b| b.does);
         let path = begun.as_ref().and_then(|b| b.path.as_deref());
@@ -249,15 +269,16 @@ impl Seen {
         let read = begun.as_ref().filter(|b| b.does == Does::Reads && ran && !error && !inner).and_then(|b| {
             let (path, before) = (b.path.as_deref()?, b.sum.as_deref()?);
             let bytes = std::fs::read(path).ok()?;
-            Some((before, part(output, input, &bytes)?)).filter(|_| sum(path).is_ok_and(|now| now == before))
+            let part = part(output, input, &bytes)?;
+            sum(path).is_ok_and(|now| now == before).then_some((before, part))
         });
         let (mark, name) = (mark()?, path.map(|p| name_of(project, p)));
         let input = shorter(&without_keys(&self.settings, input).to_string());
         let output = shorter(&self.settings.for_saving(output));
         let (from_others, folders) = self.heard()?;
         let tool = &clean(tool);
-        let path = name.as_deref();
-        let call = Saved { mark: &mark, tool, input: &input, output: &output, error, ran, inner, check: None, path, read, from_others, folders: &folders };
+        let (path, mark, input, output, folders) = (name.as_deref(), &mark, &input, &output, &folders);
+        let call = Saved { mark, tool, input, output, error, ran, inner, check: None, path, read, from_others, folders };
         let changes = ran && does == Does::MayChange;
         if changes {
             self.owed.store(true, Ordering::SeqCst);
@@ -284,12 +305,19 @@ fn opened(tool: &str) -> String {
     format!("Files may have changed since it was proven, by a {tool} call.")
 }
 
+/// How a call went.
+struct How {
+    error: bool,
+    ran: bool,
+    inner: bool,
+}
+
 /// Puts the calls of all agents of a session down.
 pub(crate) struct Sees(pub Arc<Seen>);
 
 impl Hooks for Sees {
     fn before_run<'a>(&'a self, call: &'a Look<'a>) -> BoxFuture<'a, Result<(), String>> {
-        let is_this = |c: &(u64, String, Value)| c.0 == call.agent.id && c.1 == call.tool && c.2 == *call.input;
+        let is_this = |c: &&mut Check| !c.has_begun && c.agent == call.agent.id && c.tool == call.tool && c.input == *call.input;
         let does = match call.access {
             Access::Own => Does::Own,
             Access::Read(_) if call.tool == "Read" => Does::Reads,
@@ -304,11 +332,12 @@ impl Hooks for Sees {
         };
         {
             let mut now = self.0.now();
-            if now.checks.iter().any(is_this) {
+            if let Some(c) = now.checks.iter_mut().find(is_this) {
+                c.has_begun = true;
                 return Box::pin(async { Ok(()) });
             }
             // This agent does something else, so what is left was cut off by a stop, and no word of its end will come.
-            now.checks.retain(|c| c.0 != call.agent.id);
+            now.checks.retain(|c| c.agent != call.agent.id);
             now.others |= call.leaves || matches!(call.access, Access::Web(_) | Access::Outside);
             now.folders.extend(folders);
         }
@@ -318,7 +347,10 @@ impl Hooks for Sees {
             let look = move || {
                 match does {
                     // Said first, so that no goal stands as proven while it runs, or after a crash.
-                    Does::MayChange => seen.note_change(&opened(&begun.tool)).map_err(|e| format!("It can't be saved that it may change files: {e}"))?,
+                    Does::MayChange => {
+                        let said = seen.note_change(&opened(&begun.tool));
+                        said.map_err(|e| format!("It can't be saved that it may change files: {e}"))?;
+                    }
                     Does::Reads => begun.sum = begun.path.as_deref().filter(|p| is_readable(p)).and_then(|p| sum(p).ok()),
                     Does::Own | Does::Looks => {}
                 }
@@ -336,7 +368,7 @@ impl Hooks for Sees {
     fn after_call<'a>(&'a self, call: &'a Called<'a>) -> BoxFuture<'a, Then> {
         let begun = {
             let mut now = self.0.now();
-            let is_check = |c: &(u64, String, Value)| c.0 == call.agent.id && c.1 == call.tool && c.2 == *call.input;
+            let is_check = |c: &Check| c.agent == call.agent.id && c.tool == call.tool && c.input == *call.input;
             if let Some(i) = now.checks.iter().position(is_check).filter(|_| call.inner) {
                 now.checks.remove(i);
                 return Box::pin(async { Then::GoOn });
@@ -351,12 +383,13 @@ impl Hooks for Sees {
             return Box::pin(async { Then::GoOn });
         }
         let (seen, tool, input, output) = (self.0.clone(), call.tool.to_string(), call.input.clone(), call.output.to_string());
-        let (project, flags) = (call.project.to_path_buf(), (call.error, call.ran, call.inner));
+        let (project, how) = (call.project.to_path_buf(), How { error: call.error, ran: call.ran, inner: call.inner });
         Box::pin(async move {
             let name = tool.clone();
-            let save = move || seen.save(begun, &tool, &input, &output, &project, flags).map_err(|e| e.to_string());
+            let save = move || seen.save(begun, &tool, &input, &output, &project, how).map_err(|e| e.to_string());
             let done = tokio::task::spawn_blocking(save).await.unwrap_or_else(|_| Err("it stopped unexpectedly".into()));
-            done.map_or_else(|e| Then::Note(format!("The {name} call was not saved for the task, so no fact can rest on it: {e}")), |()| Then::GoOn)
+            let Err(e) = done else { return Then::GoOn };
+            Then::Note(format!("The {name} call was not saved for the task, so no fact can rest on it: {e}"))
         })
     }
 

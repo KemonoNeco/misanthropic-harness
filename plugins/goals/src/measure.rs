@@ -21,7 +21,8 @@ pub struct Counted {
     /// Files that were read whole, and are as they were then.
     pub checked: usize,
     pub of: usize,
-    /// The others, by their names from the project folder.
+    /// The others, by their names from the project folder. One that was there when the user set the goal and is gone now is among
+    /// them, unless someone had read it before.
     pub missing: Vec<String>,
     /// How many files and folders are not in the count, since they hold credentials or the user's rules close them.
     pub closed: usize,
@@ -63,8 +64,8 @@ impl Counted {
     }
 }
 
-/// The files that a pattern stands for when the user sets the goal, by their names. An agent could hide some from the search later. Those
-/// whose names the map can't hold are only found by the search.
+/// The files that a pattern stands for when the user sets the goal, by their names. An agent could hide some from the search
+/// later. Those whose names the map can't hold are only found by the search.
 pub(crate) fn files(project: &Path, pattern: &str) -> Result<Vec<String>, Error> {
     // Whether the project is there is up to whoever starts the task.
     let Ok(settings) = Settings::new(project) else { return Ok(vec![]) };
@@ -93,11 +94,13 @@ impl View {
                    WHERE a.task = $1 AND a.node = $2 AND t.what = 'file'";
         let reads = "SELECT c.path, c.hash FROM goal_calls c JOIN goal_proofs p ON p.task = c.task AND p.node = $2
                      WHERE c.task = $1 AND c.tool = 'Read' AND c.ran AND NOT c.error AND c.hash IS NOT NULL AND c.at >= p.set_at";
-        let (first, reads) = self.db().look(|w| Ok::<_, Error>((w.rows(sql, &[&self.id().0, &goal.0])?, w.rows(reads, &[&self.id().0, &goal.0])?)))?;
-        let (at, mut hidden) = (Paths::project(&project), 0);
+        let ids: [&(dyn misan_database::ToSql + Sync); 2] = [&self.id().0, &goal.0];
+        let (first, reads) = self.db().look(|w| Ok::<_, Error>((w.rows(sql, &ids)?, w.rows(reads, &ids)?)))?;
+        let (at, mut hidden, mut gone) = (Paths::project(&project), 0, vec![]);
         for name in first.iter().map(|r| r.get::<_, String>(0)).filter(|n| !all.contains_key(n)).collect::<Vec<_>>() {
             let path = project.join(&name);
             if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                gone.push(name);
                 continue;
             }
             if settings.may_search("Glob", &at, Path::new(&name)) {
@@ -109,9 +112,12 @@ impl View {
         let read: HashSet<(String, String)> = reads.iter().map(|r| (r.get(0), r.get(1))).collect();
         let any: BTreeSet<&String> = read.iter().map(|(p, _)| p).collect();
         let is_checked = |name: &String, path: &Path| any.contains(name) && sum(path).is_ok_and(|now| read.contains(&(name.clone(), now)));
-        let missing: Vec<String> = all.iter().filter(|(n, p)| !is_checked(n, p)).map(|(n, _)| n.clone()).collect();
+        // Else an agent could take away what it didn't read.
+        gone.retain(|n| !any.contains(n));
+        let missing = all.iter().filter(|(n, p)| !is_checked(n, p)).map(|(n, _)| n.clone());
+        let missing: Vec<String> = missing.chain(gone.iter().map(|n| format!("{n} (gone)"))).collect();
         // The search may have met the same ones.
-        let (of, closed, is_partial) = (all.len(), found.closed.max(hidden), found.cut || found.failed > 0);
+        let (of, closed, is_partial) = (all.len() + gone.len(), found.closed.max(hidden), found.cut || found.failed > 0);
         Ok(Counted { checked: of - missing.len(), of, missing, closed, is_partial, pattern, percent })
     }
 }

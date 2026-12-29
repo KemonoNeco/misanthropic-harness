@@ -358,3 +358,73 @@ fn what_was_said_is_saved_once_though_its_answer_gets_lost() {
     assert_eq!(other.view().node(goal).unwrap().unwrap().state, State::Open, "the later word holds");
     assert_eq!(other.view().tries(goal).unwrap().len(), 2);
 }
+
+/// What can't be saved is not done, or is told, and never makes a proof.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_proven_or_changed_unseen_when_it_can_not_be_saved() {
+    let p = Proving::new(&[check(TEST)], &[], right);
+    p.run([says("done")], YES).await;
+    beside(&p.place, "ALTER TABLE goal_steps RENAME TO away");
+    let run = p.run([bash("echo wrong > src.txt"), read("src.txt")], YES).await;
+    assert!(run.results[0].error && run.results[0].text.contains("can't be saved"), "{:?}", run.results);
+    assert!(run.notes.iter().any(|n| n.contains("Read call was not saved")), "{:?}", run.notes);
+    assert_eq!((std::fs::read_to_string(p.project().join("src.txt")).unwrap(), p.states()), ("right\n".into(), vec![State::Proven]));
+    beside(&p.place, "ALTER TABLE away RENAME TO goal_steps; UPDATE goal_nodes SET state = 'open'; ALTER TABLE goal_results RENAME TO away");
+    p.run([says("done")], YES).await;
+    beside(&p.place, "ALTER TABLE away RENAME TO goal_results");
+    assert_eq!((p.states(), p.calls().iter().filter(|c| c.by_harness).count()), (vec![State::Open], 1), "all of it is saved, or nothing");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_still_runs_in_the_background_is_told_with_the_proof() {
+    let p = Proving::new(&[check(TEST)], &[], right);
+    p.run([one("Bash", json!({"command": "sleep 72.5", "run_in_background": true})), says("done")], YES).await;
+    assert_eq!(p.states(), [State::Proven]);
+    assert!(p.tries()[0].passed && p.tries()[0].said.contains("sleep 72.5"), "{:?}", p.tries());
+}
+
+/// An agent of the user that stops while the check runs, and goes on in the same session with that very command.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_in_the_check_proves_nothing_and_leaves_nothing_behind() {
+    use misan_harness::agent::Ended;
+    use misan_harness::session::{self, Config};
+    let p = Proving::new(&[check("touch begun; sleep 73.5; echo ok"), check("echo fine")], &[], |_| {});
+    let model = std::sync::Arc::new(Says);
+    let settings = misan_harness::settings::Settings::new(&p.project()).unwrap().allow("Bash").unwrap();
+    let mut c = Config::new(model, settings, std::sync::Arc::new(Nobody));
+    c.skills.clear();
+    c.plugins.push(std::sync::Arc::new(p.goals.proofs(p.id).unwrap()));
+    let mut agent = session::start(c).await.unwrap();
+    let (steer, begun) = (agent.steer(), p.project().join("begun"));
+    tokio::spawn(async move {
+        while !begun.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        steer.stop();
+    });
+    assert_eq!(agent.say("go", &mut |_| {}).await.unwrap(), Ended::Stopped);
+    assert_eq!((p.states(), p.tries().len()), (vec![State::Open, State::Open], 0));
+    let left = std::process::Command::new("pgrep").args(["-f", "sleep 73.5"]).output().unwrap();
+    assert!(left.stdout.is_empty(), "it still runs");
+}
+
+struct Says;
+impl misan_harness::model::Model for Says {
+    fn name(&self) -> &str {
+        "says"
+    }
+    fn reply<'a>(
+        &'a self,
+        _: misan_harness::model::Request<'a>,
+        _: &'a mut misan_harness::model::Heard<'a>,
+    ) -> futures::future::BoxFuture<'a, Result<misan_harness::model::Reply, misan_harness::model::ModelError>> {
+        Box::pin(async { Ok(says("done")) })
+    }
+}
+
+struct Nobody;
+impl misan_harness::guard::Approver for Nobody {
+    fn ask<'a>(&'a self, _: &'a misan_harness::guard::Question) -> futures::future::BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::Nobody })
+    }
+}

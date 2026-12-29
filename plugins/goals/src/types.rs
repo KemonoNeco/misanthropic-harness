@@ -387,7 +387,8 @@ pub struct Claimed {
     pub words: Words,
 }
 
-/// A tool call in this task, as the harness saw it. Long texts are cut in the middle, and keys are taken out.
+/// A tool call in this task, as the harness saw it. Long texts are cut in the middle, and keys are taken out,
+/// but for the command of a check, which stands there as the user gave it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub id: i64,

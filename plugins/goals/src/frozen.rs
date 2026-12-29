@@ -1,7 +1,7 @@
 //! Files and folders that nobody may change while the task is worked on, such as the tests that it is checked with.
 //!
-//! The guard refuses Edit and Write there. A command could change them all the same, so their checksums are compared before and after each
-//! check. What looks like a test and isn't frozen is only told to the user.
+//! The guard refuses Edit and Write there. A command could change them all the same, so their checksums are compared before and
+//! after each check. What looks like a test and isn't frozen is only told to the user.
 
 use crate::calls::changed;
 use crate::forbids::{differences, place, sum, sums, TOO_MANY, UNREAD};
@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 /// The most tests that are watched without being frozen.
 const WATCHED: usize = 20_000;
+const NOT_ALL: &str = "There are too many files, so not all that look like tests were compared";
 
-/// The checksums as they are kept: what is frozen, the file from there, and its checksum. The first is empty for a test that is only
-/// watched, which then counts from the project folder.
+/// The checksums as they are kept: what is frozen, the file from there, and its checksum. The first is empty for a test that is
+/// only watched, which then counts from the project folder.
 #[derive(Default)]
 pub(crate) struct Sums {
     roots: Vec<String>,
@@ -32,7 +33,8 @@ impl Sums {
         self.sums.push(sum);
     }
 
-    /// Looks at all that is to be frozen. What can't be compared later is an error now, when the user can still do something about it.
+    /// Looks at all that is to be frozen. What can't be compared later is an error now, when the user can still do something
+    /// about it.
     pub fn of(project: &Path, frozen: &[PathBuf]) -> Result<Sums, Error> {
         let project = project.canonicalize().unwrap_or_else(|_| project.into());
         let mut all = Sums::default();
@@ -89,7 +91,8 @@ fn tests(project: &Path, frozen: &[PathBuf]) -> Option<BTreeMap<String, String>>
 
 /// A name in one line, since a file can have a line break in it.
 fn in_one_line(text: &str) -> String {
-    text.chars().map(|c| if c.is_control() { char::from_u32(0x2400 + c as u32).filter(|_| c < ' ').unwrap_or('\u{fffd}') } else { c }).collect()
+    let sign = |c: char| char::from_u32(0x2400 + c as u32).filter(|_| c < ' ').unwrap_or('\u{fffd}');
+    text.chars().map(|c| if c.is_control() { sign(c) } else { c }).collect()
 }
 
 /// Refuses Edit and Write there, in the words of the user's own rules and for whatever way leads there.
@@ -124,8 +127,8 @@ impl View {
         Ok(all)
     }
 
-    /// What is different among the frozen files since they were frozen, a line for each. What can't be read counts, too. It reads all of
-    /// them.
+    /// What is different among the frozen files since they were frozen, a line for each. What can't be read counts, too. It reads
+    /// all of them.
     pub fn changed_frozen(&self) -> Result<Vec<String>, Error> {
         let (info, kept, none) = (self.info()?, self.kept()?, BTreeMap::new());
         let project = PathBuf::from(&info.project);
@@ -144,8 +147,8 @@ impl View {
         Ok(told)
     }
 
-    /// The files that look like tests and are different since the task was set, but aren't frozen, a line for each. For the user, since an
-    /// agent could have made them easier. It says so if not all could be compared.
+    /// The files that look like tests and are different since the task was set, but aren't frozen, a line for each. For the user,
+    /// since an agent could have made them easier. It says so if not all could be compared.
     pub fn changed_tests(&self) -> Result<Vec<String>, Error> {
         let (info, mut kept) = (self.info()?, self.kept()?);
         let old = kept.remove("").unwrap_or_default();
@@ -164,7 +167,8 @@ impl View {
             now.retain(|name, _| old.contains_key(name));
             now.insert(String::new(), TOO_MANY.into());
         }
-        Ok(differences(".", Some(&old), &now).iter().map(|l| in_one_line(l)).map(|l| l.replace(". has more than", "There are more than")).collect())
+        let told = differences(".", Some(&old), &now);
+        Ok(told.iter().map(|l| if l.starts_with(". has more") { NOT_ALL.into() } else { in_one_line(l) }).collect())
     }
 }
 
