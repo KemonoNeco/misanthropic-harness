@@ -13,7 +13,8 @@ static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
 /// The databases of this run, each with the folder that it is for.
 static MADE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
-fn folder() -> PathBuf {
+/// Where the server of this run lies, and the program files for all of them.
+pub fn folder() -> PathBuf {
     let program = std::env::current_exe().unwrap_or_default();
     // Cargo marks its folder with this file.
     let target = program.ancestors().find(|p| p.join("CACHEDIR.TAG").is_file()).map(PathBuf::from);
@@ -40,14 +41,19 @@ pub struct Own {
 
 impl Own {
     pub fn new(name: &str) -> Own {
+        let mut own = Own::empty(name);
+        own.start();
+        own
+    }
+
+    /// One that was never started, so its folder isn't there yet.
+    pub fn empty(name: &str) -> Own {
         // Has the program files, and a folder that the server can get to if the tests run as root.
         let shared = server();
         let folder = folder().join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         drop(shared);
-        let mut own = Own { server: None, folder, lasting: false };
-        own.start();
-        own
+        Own { server: None, folder, lasting: false }
     }
 
     /// One that is as slow as that of a user.
@@ -71,8 +77,12 @@ impl Own {
 
     /// Starts it, or joins those who use it, as another program would.
     pub fn another(&self) -> Arc<Server> {
-        let programs = folder();
-        Arc::new(Server::start_with(&self.folder, Some(&programs), !self.lasting, &|_| {}).unwrap())
+        self.try_start(&folder()).unwrap()
+    }
+
+    /// The same if it can fail, with the program files in this folder.
+    pub fn try_start(&self, programs: &Path) -> Result<Arc<Server>, Error> {
+        Server::start_with(&self.folder, Some(programs), !self.lasting, &|_| {}).map(Arc::new)
     }
 
     pub fn start(&mut self) {
@@ -133,7 +143,8 @@ fn kill_all(pid: u32) {
         assert!(done.status.success(), "{}", String::from_utf8_lossy(&done.stderr));
         return;
     }
-    let children = std::process::Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output().unwrap();
+    // An option for each column, since on macOS all after the first `=` is the heading.
+    let children = std::process::Command::new("ps").args(["-A", "-o", "pid=", "-o", "ppid="]).output().unwrap();
     let children = String::from_utf8_lossy(&children.stdout).into_owned();
     let of = |l: &str| l.trim().split_once(' ').filter(|(_, parent)| parent.trim() == pid.to_string()).map(|(p, _)| p.to_string());
     let all: Vec<String> = children.lines().filter_map(of).chain([pid.to_string()]).collect();
@@ -156,7 +167,7 @@ fn copy_folder(from: &Path, to: &Path) {
 }
 
 fn client(server: &Server) -> Client {
-    link::connect(&server.config("postgres"), None).unwrap()
+    link::connect(&server.config("postgres"), true, None).unwrap()
 }
 
 fn run(client: &Client, sql: &str) -> Result<(), Error> {
@@ -195,7 +206,7 @@ pub fn place(folder: &Path) -> Place {
 }
 
 fn aside(place: &Place) -> Client {
-    link::connect(&place.config("beside", ""), None).unwrap()
+    link::connect(&place.config("beside", ""), place.server.is_some(), None).unwrap()
 }
 
 /// Runs this beside everything else, as a program would that heeds no lock.

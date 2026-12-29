@@ -143,7 +143,7 @@ impl Place {
     fn connect(&self, name: &str, limits: &str, wakes: Option<std::sync::mpsc::Sender<Notification>>) -> Result<Client, Error> {
         let (start, mut revived) = (Instant::now(), false);
         loop {
-            match link::connect(&self.config(name, limits), wakes.clone()) {
+            match link::connect(&self.config(name, limits), self.server.is_some(), wakes.clone()) {
                 Ok(c) => return Ok(c),
                 Err(Fault::Busy(_)) if start.elapsed() < RETURN => std::thread::sleep(Duration::from_millis(50)),
                 Err(Fault::Busy(why) | Fault::Other(why)) => match &self.server {
@@ -440,7 +440,7 @@ impl Drop for Inner {
             while c.done.recv_timeout(most) == Err(RecvTimeoutError::Timeout) {
                 c.stop.now.store(true, Ordering::SeqCst);
                 if let Some(token) = locked(&c.stop.token).clone() {
-                    link::cancel(token);
+                    link::cancel(token, self.place.server.as_ref().and_then(|s| s.port()));
                 }
                 most = Duration::from_millis(200);
             }

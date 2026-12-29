@@ -1,0 +1,479 @@
+//! How our own server is set up, started and stopped if something is in the way: programs that fail, a crash, another program that
+//! has its number or its port by now, and a folder that others can write to.
+
+use misan_database::testing::{self, Own};
+use misan_database::{Database, Error, Place, Server};
+use std::io::{Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// For what takes a few seconds. Whatever waits for itself needs longer.
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// Does this in a thread, since a test that hangs says nothing.
+fn within<T: Send + 'static>(most: Duration, what: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tell, hear) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tell.send(what()));
+    hear.recv_timeout(most).expect("it failed or took too long")
+}
+
+/// Starts it with the program files in this folder and says what went wrong. The server is dropped within the time too.
+fn failure(own: Own, programs: &Path) -> (Own, String) {
+    let programs = programs.to_path_buf();
+    within(LIMIT, move || {
+        let e = own.try_start(&programs).expect_err("it started").to_string();
+        (own, e)
+    })
+}
+
+/// Changes a line of the file by which programs find the server: the first has its number, the fourth its port.
+fn set_line(own: &Own, line: usize, new: &str) {
+    let file = own.folder.join("data/postmaster.pid");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<_> = text.lines().enumerate().map(|(i, l)| if i == line { new } else { l }).collect();
+    std::fs::write(file, lines.join("\n") + "\n").unwrap();
+}
+
+#[test]
+fn a_start_without_the_password_says_so() {
+    let mut own = Own::new("no-password");
+    own.stop();
+    std::fs::remove_file(own.folder.join("password")).unwrap();
+    let (_own, e) = failure(own, &testing::folder());
+    assert!(e.contains("The password of the database"), "{e}");
+}
+
+#[test]
+fn a_server_that_refuses_its_settings_says_why() {
+    let mut own = Own::new("settings");
+    own.stop();
+    let file = own.folder.join("data/postgresql.conf");
+    let good = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, format!("{good}\nwalnut = 1\n")).unwrap();
+    let (own, e) = failure(own, &testing::folder());
+    assert!(e.contains("\"walnut\""), "{e}");
+    std::fs::write(&file, good).unwrap();
+    Database::open(Place::own(own.another())).unwrap();
+}
+
+#[test]
+fn the_server_has_our_settings_and_its_file_is_as_it_came() {
+    let own = Own::lasting("as-it-came");
+    let ask = |sql: &str| testing::ask(&own.place(), sql).join("|");
+    let is = ask("SELECT name || '=' || setting FROM pg_settings WHERE source = 'command line' ORDER BY name COLLATE \"C\"");
+    for one in [
+        "fsync=on",
+        "full_page_writes=on",
+        "jit=off",
+        "listen_addresses=127.0.0.1",
+        "log_checkpoints=off",
+        "log_error_verbosity=terse",
+        "log_min_error_statement=panic",
+        "log_min_messages=warning",
+        "log_parameter_max_length=0",
+        "log_parameter_max_length_on_error=0",
+        "max_wal_senders=0",
+        "synchronous_commit=on",
+        "unix_socket_directories=",
+        "wal_level=minimal",
+        "wal_recycle=off",
+    ] {
+        assert!(is.split('|').any(|s| s == one), "{one} is not in {is}");
+    }
+    let sizes = ["max_wal_size", "min_wal_size", "shared_buffers"].map(|s| ask(&format!("SELECT current_setting('{s}')")));
+    assert_eq!(sizes, ["256MB", "32MB", "64MB"]);
+    let data = own.folder.join("data");
+    assert!(!data.join("misan.conf").exists());
+    assert!(!std::fs::read_to_string(data.join("postgresql.conf")).unwrap().contains("misan"));
+}
+
+/// Answers each line to this port with these bytes, one by one. Keeps what comes after the first message.
+fn stranger(port: u16, answer: &'static [u8]) -> Arc<Mutex<Vec<Vec<u8>>>> {
+    // The old server can take a moment to be gone.
+    let start = Instant::now();
+    let listener = loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(l) => break l,
+            Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let heard = Arc::new(Mutex::new(vec![]));
+    let theirs = heard.clone();
+    std::thread::spawn(move || {
+        for mut line in listener.incoming().flatten() {
+            let _ = line.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut said = vec![0; 4096];
+            let _ = line.read(&mut said);
+            // Counted first, so that nobody can look too early.
+            theirs.lock().unwrap().push(vec![]);
+            let _ = line.write_all(answer);
+            let n = line.read(&mut said).unwrap_or(0);
+            theirs.lock().unwrap().last_mut().unwrap().extend(&said[..n]);
+        }
+    });
+    heard
+}
+
+const PLAIN: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 3];
+/// Welcome without a password, and ready for work.
+const WELCOME: &[u8] = &[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'];
+
+#[test]
+fn whoever_listens_on_the_port_of_a_dead_server_learns_nothing() {
+    let own = Own::new("port-start");
+    for answer in [PLAIN, WELCOME] {
+        // The file with the port stays behind, and a new program starts.
+        let another = own.another();
+        let port = own.port();
+        own.kill();
+        let heard = stranger(port, answer);
+        let db = Database::open(Place::own(own.another())).unwrap();
+        db.migrate("test", &["CREATE TABLE t(n BIGINT)"]).unwrap();
+        // The program that was there before.
+        Database::open(Place::own(another)).unwrap();
+        let heard: Vec<_> = heard.lock().unwrap().iter().map(|h| String::from_utf8_lossy(h).into_owned()).collect();
+        assert!(!heard.is_empty() && heard.iter().all(String::is_empty), "{heard:?}");
+        assert_ne!(own.port(), port);
+    }
+}
+
+#[test]
+fn a_program_that_runs_on_goes_to_the_new_port_after_another_one_started_the_server_again() {
+    let own = Own::new("port-again");
+    let db = Database::open(own.place()).unwrap();
+    let port = own.port();
+    own.kill();
+    let _another = own.another();
+    let heard = stranger(port, PLAIN);
+    db.is_there().unwrap();
+    assert_eq!(heard.lock().unwrap().len(), 0);
+}
+
+/// The first answer can come in pieces, and through the port that the file names now.
+#[test]
+fn a_first_answer_in_pieces_is_understood() {
+    let own = Own::new("pieces");
+    let port = own.port();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    set_line(&own, 3, &listener.local_addr().unwrap().port().to_string());
+    let lines = Arc::new(Mutex::new(0));
+    let count = lines.clone();
+    std::thread::spawn(move || {
+        for mut from in listener.incoming().flatten() {
+            *count.lock().unwrap() += 1;
+            let mut to = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+            let (mut back, mut there) = (to.try_clone().unwrap(), from.try_clone().unwrap());
+            std::thread::spawn(move || std::io::copy(&mut from, &mut to));
+            std::thread::spawn(move || {
+                there.set_nodelay(true).unwrap();
+                let mut byte = [0];
+                for n in 0.. {
+                    if !matches!(back.read(&mut byte), Ok(1)) || there.write_all(&byte).is_err() {
+                        return;
+                    }
+                    if n < 60 {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            });
+        }
+    });
+    let db = Database::open(own.place()).unwrap();
+    db.is_there().unwrap();
+    assert!(*lines.lock().unwrap() > 0);
+    drop(db);
+    set_line(&own, 3, &port.to_string());
+}
+
+/// A server that is about to start or stop is waited for, and not started once more.
+#[test]
+fn a_server_that_says_it_is_starting_is_waited_for() {
+    let own = Own::new("busy");
+    let port = own.port();
+    own.kill();
+    let start = Instant::now();
+    let listener = loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(l) => break l,
+            Err(e) => assert!(start.elapsed() < LIMIT, "{e}"),
+        }
+    };
+    let count = std::thread::spawn(move || {
+        let mut message = b"E\0\0\0\x00SFATAL\0VFATAL\0C57P03\0Mthe database system is starting up\0\0".to_vec();
+        message[4] = message.len() as u8 - 1;
+        for n in 0..3 {
+            let (mut line, _) = listener.accept().unwrap();
+            line.set_nodelay(true).unwrap();
+            let _ = line.read(&mut [0; 4096]);
+            for (i, byte) in message.iter().enumerate() {
+                // An error means that the other side has gone.
+                if line.write_all(&[*byte]).is_err() {
+                    return n;
+                }
+                if i < 12 {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        }
+        3
+    });
+    let another = own.another();
+    assert_eq!(count.join().unwrap(), 3);
+    Database::open(Place::own(another)).unwrap();
+}
+
+/// The clean-up waits for a table that another program uses. Without breaking that off, the end would take as long as the other
+/// program does.
+#[test]
+fn the_end_of_a_program_breaks_off_a_clean_up_that_waits() {
+    let own = Own::new("break-off");
+    let (db, other) = (Database::open(own.place()).unwrap(), Database::open(own.place()).unwrap());
+    db.migrate("test", &["CREATE TABLE t(n BIGINT)"]).unwrap();
+    db.work(|w| w.deleted_from(&["t"])).unwrap();
+    let (free, wait) = std::sync::mpsc::channel::<()>();
+    let (tell, hear) = std::sync::mpsc::channel();
+    let holds = std::thread::spawn(move || {
+        other.work(|w| {
+            w.batch("LOCK TABLE t IN ACCESS SHARE MODE")?;
+            tell.send(()).unwrap();
+            let _ = wait.recv_timeout(Duration::from_secs(25));
+            Ok::<_, Error>(())
+        })
+    });
+    hear.recv().unwrap();
+    db.clean_up(Duration::ZERO);
+    let waits = "SELECT 'x' FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'VACUUM%'";
+    let start = Instant::now();
+    while testing::ask(&own.place(), waits).is_empty() {
+        assert!(start.elapsed() < LIMIT);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let start = Instant::now();
+    drop(db);
+    assert!(start.elapsed() < Duration::from_secs(15), "{:?}", start.elapsed());
+    free.send(()).unwrap();
+    holds.join().unwrap().unwrap();
+}
+
+/// Where links, users and small programs in place of PostgreSQL's are as on Unix.
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::{chown, symlink, DirBuilderExt, MetadataExt, PermissionsExt};
+    use std::os::unix::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+
+    fn is_root() -> bool {
+        tempfile::tempfile().unwrap().metadata().unwrap().uid() == 0
+    }
+
+    /// A program of the user that the server runs as.
+    fn as_server(own: &Own, program: impl AsRef<std::ffi::OsStr>) -> Command {
+        let (mut c, of) = (Command::new(program), std::fs::metadata(&own.folder).unwrap());
+        if is_root() {
+            c.uid(of.uid()).gid(of.gid());
+        }
+        c
+    }
+
+    /// A folder with a program that does this in place of the one of PostgreSQL.
+    fn programs(own: &Own, name: &str, does: &str) -> PathBuf {
+        let real = std::fs::read_dir(testing::folder()).unwrap().flatten().map(|e| e.file_name());
+        let version = real.into_iter().find(|n| n.to_string_lossy().starts_with("postgresql-")).unwrap();
+        let folder = own.folder.with_extension("programs");
+        let _ = std::fs::remove_dir_all(&folder);
+        let bin = folder.join(version).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(name), format!("#!/bin/sh\n{does}\n")).unwrap();
+        std::fs::set_permissions(bin.join(name), PermissionsExt::from_mode(0o755)).unwrap();
+        folder
+    }
+
+    #[test]
+    fn a_set_up_that_fails_gives_its_error() {
+        let own = Own::empty("no-space");
+        let programs = programs(&own, "initdb", "echo 'initdb: error: no space' >&2; exit 1");
+        let (own, e) = failure(own, &programs);
+        assert!(e.starts_with("The database can't be set up. initdb: error: no space"), "{e}");
+        // Nothing of it is in the way of the next one.
+        Database::open(Place::own(own.another())).unwrap();
+        std::fs::remove_dir_all(programs).unwrap();
+    }
+
+    #[test]
+    fn a_start_that_only_seems_to_work_gives_up() {
+        let mut own = Own::new("seems");
+        own.stop();
+        let calls = own.folder.join("calls");
+        let programs = programs(&own, "pg_ctl", "echo $1 >> calls; exit 0");
+        let (_own, e) = failure(own, &programs);
+        assert!(e.starts_with("The database can't be started"), "{e}");
+        assert_eq!(std::fs::read_to_string(calls).unwrap(), "start\n".repeat(8));
+        std::fs::remove_dir_all(programs).unwrap();
+    }
+
+    fn sleeper(own: &Own) -> Child {
+        as_server(own, "sleep").arg("300").spawn().unwrap()
+    }
+
+    fn lives(child: &mut Child) -> bool {
+        // A signal takes a moment.
+        std::thread::sleep(Duration::from_millis(100));
+        child.try_wait().unwrap().is_none()
+    }
+
+    #[test]
+    fn the_end_leaves_alone_who_has_the_number_of_the_dead_server() {
+        let own = Own::new("not-ours");
+        let mut other = sleeper(&own);
+        own.kill();
+        set_line(&own, 0, &other.id().to_string());
+        let start = Instant::now();
+        let own = within(LIMIT, move || {
+            let mut own = own;
+            own.stop();
+            own
+        });
+        assert!(lives(&mut other), "it was ended");
+        assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
+        // A start that fails ends neither that program nor this one, which PostgreSQL finds in the file from then on.
+        let file = own.folder.join("data/postgresql.conf");
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&file, text + "\nwalnut = 1\n").unwrap();
+        let (own, e) = failure(own, &testing::folder());
+        assert!(e.contains("\"walnut\""), "{e}");
+        assert_eq!(own.pid(), Some(std::process::id()));
+        assert!(lives(&mut other), "it was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
+    }
+
+    const WAITS: &str = "MISAN_TEST_WAITS";
+
+    /// Tests nothing. The next test starts it as another program, with a thread that has a number.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn another_program_with_threads() {
+        if std::env::var_os(WAITS).is_some() {
+            // Past the test harness, which keeps what is printed.
+            let me = std::fs::read_link("/proc/thread-self").unwrap();
+            writeln!(std::io::stdout(), "\nthread {}", me.file_name().unwrap().to_string_lossy()).unwrap();
+            let _ = std::io::stdin().read(&mut [0]);
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_server_starts_again_though_a_thread_has_its_old_number() {
+        use std::io::BufRead;
+        let mut own = Own::new("thread");
+        let mut other = as_server(&own, std::env::current_exe().unwrap());
+        other.args(["another_program_with_threads", "--nocapture"]).env(WAITS, "1");
+        let mut other = other.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let said = std::io::BufReader::new(other.stdout.take().unwrap()).lines().map(Result::unwrap);
+        let thread = said.into_iter().find_map(|l| l.strip_prefix("thread ").map(String::from)).unwrap();
+        assert_ne!(thread, other.id().to_string());
+        own.kill();
+        own.stop();
+        set_line(&own, 0, &thread);
+        let own = within(LIMIT, move || {
+            Database::open(Place::own(own.another())).unwrap();
+            own
+        });
+        assert!(lives(&mut other), "it was ended");
+        other.kill().unwrap();
+        other.wait().unwrap();
+        drop(own);
+    }
+
+    /// Whoever has the account of the server can put a link where root writes.
+    #[test]
+    fn root_writes_through_no_link_in_the_folder() {
+        if !is_root() {
+            return;
+        }
+        let mut own = Own::empty("links");
+        std::fs::create_dir_all(&own.folder).unwrap();
+        let to = own.folder.with_extension("root");
+        let _ = std::fs::remove_dir_all(&to);
+        std::fs::create_dir(&to).unwrap();
+        let untouched = |at: &str| {
+            let is = std::fs::metadata(to.join("file")).unwrap();
+            assert_eq!((std::fs::read_to_string(to.join("file")).unwrap(), is.uid()), ("of root".into(), 0), "{at}");
+        };
+        std::fs::write(to.join("file"), "of root").unwrap();
+        // At the set-up.
+        symlink(to.join("file"), own.folder.join("password")).unwrap();
+        own.start();
+        untouched("password");
+        // At a start.
+        own.stop();
+        symlink(to.join("file"), own.folder.join("data/misan.conf")).unwrap();
+        own.start();
+        untouched("misan.conf");
+        // After a crash, with the number of another program.
+        let mut other = sleeper(&own);
+        own.kill();
+        own.stop();
+        set_line(&own, 0, &other.id().to_string());
+        let (file, copy) = (own.folder.join("data/postmaster.pid"), to.join("number"));
+        let text = std::fs::read_to_string(&file).unwrap();
+        std::fs::write(&copy, &text).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        symlink(&copy, &file).unwrap();
+        let (own, _) = failure(own, &testing::folder());
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        other.kill().unwrap();
+        other.wait().unwrap();
+        // A new file where a link leads.
+        std::fs::remove_file(own.folder.join("in-use")).unwrap();
+        symlink(to.join("new"), own.folder.join("in-use")).unwrap();
+        failure(own, &testing::folder());
+        assert!(!to.join("new").exists());
+        std::fs::remove_dir_all(to).unwrap();
+    }
+
+    /// Its files can belong to somebody who ran it before, or who only wants root to run what lies there.
+    #[test]
+    fn root_never_runs_the_programs_as_root() {
+        if !is_root() {
+            return;
+        }
+        let mut own = Own::new("whose");
+        own.stop();
+        let of = std::fs::metadata(&own.folder).unwrap();
+        chown(own.folder.join("starting"), Some(of.uid()), Some(of.gid())).unwrap();
+        let programs = programs(&own, "pg_ctl", "id -u > who; exit 1");
+        let (own, _) = failure(own, &programs);
+        assert_eq!(std::fs::read_to_string(own.folder.join("who")).unwrap().trim(), of.uid().to_string());
+        std::fs::remove_dir_all(programs).unwrap();
+        Database::open(Place::own(own.another())).unwrap();
+    }
+
+    #[test]
+    fn as_root_a_folder_that_the_server_can_not_enter_is_named_before_anything_is_fetched() {
+        if !is_root() {
+            return;
+        }
+        let closed = testing::folder().join(format!("closed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&closed);
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&closed).unwrap();
+        let folder = closed.join("database");
+        let (e, told) = within(LIMIT, move || {
+            let told = Mutex::new(vec![]);
+            let e = Server::start(&folder, &|t| told.lock().unwrap().push(t.to_string())).err().unwrap();
+            (e.to_string(), told.into_inner().unwrap())
+        });
+        for part in ["root", "can't enter", "closed-", "another folder"] {
+            assert!(e.contains(part), "{part}: {e}");
+        }
+        assert!(told.is_empty(), "{told:?}");
+        // It still belongs to whoever has it now.
+        assert_eq!(std::fs::metadata(closed.join("database")).unwrap().uid(), 0);
+        std::fs::remove_dir_all(closed).unwrap();
+    }
+}

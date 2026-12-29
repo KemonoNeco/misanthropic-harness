@@ -71,7 +71,7 @@ fn left(folder: &Path) -> Vec<String> {
         let what = "Get-CimInstance Win32_Process -Filter \"Name='postgres.exe'\" | ForEach-Object { \"$($_.ProcessId) $($_.ExecutablePath)\" }";
         Command::new("powershell").args(["-NoProfile", "-Command", what]).output()
     } else {
-        Command::new("ps").args(["-A", "-o", "pid=,args="]).output()
+        Command::new("ps").args(["-A", "-o", "pid=", "-o", "args="]).output()
     };
     let list = list.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     let here = folder.join("database").to_string_lossy().into_owned();

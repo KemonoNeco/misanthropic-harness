@@ -3,9 +3,11 @@
 use crate::Error;
 use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+use tar::Unpacked;
 
 const VERSION: &str = "18.7.0";
 const FROM: &str = "https://github.com/theseus-rs/postgresql-binaries/releases/download";
@@ -78,7 +80,8 @@ fn fetch(address: String) -> Result<Vec<u8>, String> {
     std::thread::scope(|s| s.spawn(run).join()).unwrap_or_else(|_| Err("the download broke off".into()))
 }
 
-/// Without the outermost folder, and without what the server doesn't need: headers, and tools in folders beside the programs.
+/// Without the outermost folder, and without what the server doesn't need: headers, and tools in folders beside the programs. All
+/// of it is on the disk afterwards. Else, a power cut soon after the folder got its name would leave it with empty files.
 fn unpack(archive: &[u8], to: &Path) -> io::Result<()> {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to)?;
@@ -98,16 +101,19 @@ fn unpack(archive: &[u8], to: &Path) -> io::Result<()> {
         if entry.header().entry_type().is_hard_link() {
             // Its target is named from the outermost folder on.
             let from: PathBuf = entry.link_name()?.unwrap_or_default().components().skip(1).collect();
-            std::fs::copy(to.join(from), place)?;
-        } else {
-            entry.unpack(place)?;
+            let (mut from, mut copy) = (File::open(to.join(from))?, File::create(place)?);
+            io::copy(&mut from, &mut copy)?;
+            copy.set_permissions(from.metadata()?.permissions())?;
+            copy.sync_all()?;
+        } else if let Unpacked::File(file) = entry.unpack(place)? {
+            file.sync_all()?;
         }
     }
     Ok(())
 }
 
-/// A virus scanner on Windows holds new programs for a moment, so this is tried again.
-fn moved(from: &Path, to: &Path) -> io::Result<()> {
+/// A virus scanner on Windows holds new files for a moment, so this is tried again.
+pub(crate) fn moved(from: &Path, to: &Path) -> io::Result<()> {
     let mut left = 100;
     loop {
         match std::fs::rename(from, to) {
