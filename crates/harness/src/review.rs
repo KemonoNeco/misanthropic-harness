@@ -267,6 +267,7 @@ mod tests {
             ("http://localhost.example.test/v1", false), ("http://localhost@example.test/v1", false), ("http://192.168.0.2/v1", false), ("127.0.0.1", false),
         ] {
             assert_eq!(Http::new(Api::ChatCompletions, url, "m").is_local(), local, "{url}");
+            assert_eq!(crate::model::ollama::Ollama::new(url, "m").is_local(), local, "{url}");
         }
     }
 

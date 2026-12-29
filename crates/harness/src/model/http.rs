@@ -1,9 +1,11 @@
 //! Services that speak one of the two OpenAI-style formats: Ollama, llama.cpp, vLLM, LM Studio, OpenAI and many others.
-//! The whole conversation goes along with each request, since not every service remembers it.
+//! The whole conversation goes along with each request, since not every service remembers it. Ollama has more settings through
+//! its [own interface](super::ollama), which shares how a service is reached and how its stream is read.
 
 use super::*;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
+use reqwest::header::HeaderName;
 use reqwest::{StatusCode, Url};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -19,31 +21,59 @@ pub enum Api {
 }
 
 pub struct Http {
-    client: reqwest::Client,
+    service: Service,
     api: Api,
-    url: String,
     /// Where the service lists its models.
     list: String,
-    /// The address as messages name it, without user name and password.
-    address: String,
-    /// The password in the address, in the forms a service could repeat it.
-    password: Vec<String>,
     model: String,
-    key: Option<String>,
     extra: serde_json::Map<String, Value>,
     window: Option<u64>,
     /// What the service said, for when nobody set a window.
     sizes: Sizes,
-    /// How long a reply that has begun may go on without a new part of it.
-    stall: Duration,
 }
+
+/// How a service is reached, whatever it speaks.
+pub(super) struct Service {
+    pub client: reqwest::Client,
+    /// Where it takes a conversation.
+    pub url: String,
+    /// The address as messages name it, without user name and password.
+    address: String,
+    /// The password in the address, in the forms a service could repeat it.
+    password: Vec<String>,
+    pub key: Option<String>,
+    /// How long a reply that has begun may go on without a new part of it.
+    pub stall: Duration,
+    /// The header that tells the service which requests belong together, and what it says outside of a session.
+    session: Option<(HeaderName, String)>,
+}
+
+/// What puts a reply together from the events of a stream.
+pub(super) trait Parts: Send {
+    /// Whether each line is an event, without the frame of server-sent events.
+    fn in_lines(&self) -> bool {
+        false
+    }
+    /// Whether an event holds a part of the reply: text, reasoning or a call. Others only say that work has begun.
+    fn has_content(&self, event: &Value) -> bool;
+    fn event(&mut self, event: Value, heard: &mut Heard);
+    /// Whether nothing comes after this event.
+    fn is_last(&self, event: &Value) -> bool;
+    /// Whether the service has said why the reply ended, though more may come.
+    fn ended(&self) -> bool {
+        false
+    }
+}
+
+/// The header that OpenCode's gateway wants, and turns requests down without.
+const OPENCODE: (&str, HeaderName) = ("opencode.ai", HeaderName::from_static("x-opencode-session"));
 
 /// How long a reply may pause, unless the program says otherwise.
 pub(super) const STALL: Duration = Duration::from_secs(120);
 /// How long a service gets to list its models.
 pub(super) const LISTS: Duration = Duration::from_secs(20);
 /// The same when only the size of a model is wanted, for which the user waits at the start.
-const SIZE: Duration = Duration::from_secs(3);
+pub(super) const SIZE: Duration = Duration::from_secs(3);
 /// The most a service may send for one event. This keeps a broken service from filling the memory.
 const EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// The most read of the body of an error.
@@ -103,7 +133,7 @@ impl Sizes {
         self.all().get(model).copied()
     }
 
-    fn all(&self) -> MutexGuard<'_, BTreeMap<String, u64>> {
+    pub(super) fn all(&self) -> MutexGuard<'_, BTreeMap<String, u64>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
@@ -111,22 +141,15 @@ impl Sizes {
 impl Http {
     /// `base` is the address up to and including the version, such as `http://127.0.0.1:11434/v1`.
     pub fn new(api: Api, base: &str, model: &str) -> Http {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(10))
-            // A local model may read a long prompt for minutes before its first word.
-            .read_timeout(Duration::from_secs(600))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("the HTTP client has fixed settings");
         let path = if api == Api::Responses { "responses" } else { "chat/completions" };
         let url = format!("{}/{path}", base.trim_end_matches('/'));
         let list = format!("{}/models", base.trim_end_matches('/'));
-        let (address, password) = without_password(&url);
-        Http { client, api, url, list, address, password, model: model.into(), key: None, extra: Default::default(), window: None, sizes: Sizes::default(), stall: STALL }
+        let service = Service::new(url);
+        Http { service, api, list, model: model.into(), extra: Default::default(), window: None, sizes: Sizes::default() }
     }
 
     pub fn key(mut self, key: &str) -> Http {
-        self.key = Some(key.into());
+        self.service.key = Some(key.into());
         self
     }
 
@@ -147,7 +170,18 @@ impl Http {
     /// that it counts as broken off, also if the service still sends signs of life, unless it said that the model reasons
     /// out of sight. Default: 2 minutes.
     pub fn stall(mut self, most: Duration) -> Http {
-        self.stall = most;
+        self.service.stall = most;
+        self
+    }
+
+    /// Sends a header of this name, which holds the same random ID in all requests of a session and another one in the next.
+    /// It says nothing else about the session. Only for a gateway that asks for it: OpenCode's gets it without this, and no
+    /// other service gets any.
+    ///
+    /// # Panics
+    /// If this can't be the name of a header.
+    pub fn session_header(mut self, name: &str) -> Http {
+        self.service.session = Some((name.parse().expect("the name of a header"), outside()));
         self
     }
 
@@ -176,33 +210,17 @@ impl Http {
 
     /// The same, with how many tokens each can hold here, if the service says so. llama.cpp does for a model that is loaded.
     async fn listed(&self) -> Result<Vec<(String, Option<u64>)>, ModelError> {
+        let to = &self.service;
         let ask = async {
-            let r = self.checked(self.client.get(&self.list)).await?;
-            let body = self.whole(r).await?;
-            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
-                return self.fail(ErrorKind::Service, "The service sent a list of models that is not JSON.");
-            };
+            let v = to.json(to.client.get(&self.list), "a list of models").await?;
             let Some(all) = v["data"].as_array() else {
-                return self.fail(ErrorKind::Service, "The service sent no list of models.");
+                return to.fail(ErrorKind::Service, "The service sent no list of models.");
             };
             let size = |m: &Value| m["meta"]["n_ctx"].as_u64().filter(|n| *n > 0);
             Ok(all.iter().filter_map(|m| Some((m["id"].as_str()?.into(), size(m)))).collect())
         };
-        let late = |_| self.fail(ErrorKind::Connection, "The service did not list its models in time.");
+        let late = |_| to.fail(ErrorKind::Connection, "The service did not list its models in time.");
         tokio::time::timeout(LISTS, ask).await.unwrap_or_else(late)
-    }
-
-    /// All of a short answer.
-    async fn whole(&self, mut r: reqwest::Response) -> Result<Vec<u8>, ModelError> {
-        let mut body = vec![];
-        loop {
-            match r.chunk().await {
-                Ok(Some(b)) if body.len() + b.len() <= EVENT_BYTES => body.extend_from_slice(&b),
-                Ok(Some(_)) => return self.fail(ErrorKind::Service, "The service sent an answer that is too large."),
-                Ok(None) => return Ok(body),
-                Err(e) => return self.fail(ErrorKind::Connection, format!("The answer broke off: {e}")),
-            }
-        }
     }
 
     fn body(&self, r: &Request) -> Value {
@@ -212,7 +230,7 @@ impl Http {
         };
         if let Value::Object(b) = &mut body {
             // Only OpenAI itself is known to take these. Others may reject what they don't know.
-            if Url::parse(&self.url).is_ok_and(|u| u.host_str() == Some("api.openai.com")) {
+            if Url::parse(&self.service.url).is_ok_and(|u| u.host_str() == Some("api.openai.com")) {
                 match self.api {
                     // Without it, the reasoning comes back in a form that can't be sent again.
                     // Models that don't reason reject it.
@@ -233,6 +251,47 @@ impl Http {
             b.extend(self.extra.clone());
         }
         body
+    }
+}
+
+/// The ID for what is asked outside of a session.
+fn outside() -> String {
+    session_id(&format!("{:x}", RandomState::new().hash_one("outside")))
+}
+
+impl Service {
+    pub fn new(url: String) -> Service {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            // A local model may read a long prompt for minutes before its first word.
+            .read_timeout(Duration::from_secs(600))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("the HTTP client has fixed settings");
+        let (address, password) = without_password(&url);
+        let (host, header) = OPENCODE;
+        let is_it = Url::parse(&url).is_ok_and(|u| u.host_str() == Some(host));
+        Service { client, url, address, password, key: None, stall: STALL, session: is_it.then(|| (header, outside())) }
+    }
+
+    /// A short answer in JSON. `what` names it for an error.
+    pub async fn json(&self, q: reqwest::RequestBuilder, what: &str) -> Result<Value, ModelError> {
+        let r = self.checked(q).await?;
+        let body = self.whole(r).await?;
+        serde_json::from_slice(&body).or_else(|_| self.fail(ErrorKind::Service, format!("The service sent {what} that is not JSON.")))
+    }
+
+    /// All of a short answer.
+    async fn whole(&self, mut r: reqwest::Response) -> Result<Vec<u8>, ModelError> {
+        let mut body = vec![];
+        loop {
+            match r.chunk().await {
+                Ok(Some(b)) if body.len() + b.len() <= EVENT_BYTES => body.extend_from_slice(&b),
+                Ok(Some(_)) => return self.fail(ErrorKind::Service, "The service sent an answer that is too large."),
+                Ok(None) => return Ok(body),
+                Err(e) => return self.fail(ErrorKind::Connection, format!("The answer broke off: {e}")),
+            }
+        }
     }
 
     fn secrets(&self) -> impl Iterator<Item = &String> {
@@ -273,7 +332,7 @@ impl Http {
         self.start_of(text)
     }
 
-    fn fail<T>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<T, ModelError> {
+    pub fn fail<T>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<T, ModelError> {
         Err(ModelError::new(kind, self.hide_key(message.into())))
     }
 
@@ -287,12 +346,20 @@ impl Http {
         self.checked(self.client.post(&self.url).json(body)).await
     }
 
-    /// Sends it with the key, and takes an answer only if it says that all is well.
-    async fn checked(&self, mut q: reqwest::RequestBuilder) -> Result<reqwest::Response, ModelError> {
+    fn with_headers(&self, mut q: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         if let Some(k) = &self.key {
             q = q.bearer_auth(k);
         }
-        match q.send().await {
+        if let Some((name, outside)) = &self.session {
+            let id = Asker::now().and_then(|c| c.session).map_or_else(|| outside.clone(), |s| session_id(&s));
+            q = q.header(name, id);
+        }
+        q
+    }
+
+    /// Sends it with the key, and takes an answer only if it says that all is well.
+    async fn checked(&self, q: reqwest::RequestBuilder) -> Result<reqwest::Response, ModelError> {
+        match self.with_headers(q).send().await {
             Ok(r) if r.status().is_success() => Ok(r),
             Ok(r) => {
                 let status = r.status();
@@ -305,6 +372,83 @@ impl Http {
             Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {e}", self.address)),
             Err(e) => self.fail(ErrorKind::Connection, e.to_string()),
         }
+    }
+    /// Sends the request once, and gives the events of the answer to `parts`. Returns how long the first part took, and how fast
+    /// the server says that it was.
+    pub async fn stream(
+        &self, body: &Value, parts: &mut dyn Parts, heard: &mut Heard<'_>,
+    ) -> Result<(Option<Duration>, Option<Speed>), ModelError> {
+        let start = Instant::now();
+        let mut response = self.send(body).await?;
+        let mut events = Events { in_lines: parts.in_lines(), ..Events::default() };
+        let mut first = None;
+        let mut speed = None;
+        // When the last part of the reply came.
+        let mut last_part = tokio::time::Instant::now();
+        // Whether the model reasons out of sight: the service then opens a part and sends nothing of it until it is done.
+        let mut thinks = false;
+        // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
+        'reply: loop {
+            // Before its first word, a model may read for long. The client's own limit holds then.
+            let limit = if first.is_some() { self.stall.saturating_sub(last_part.elapsed()) } else { Duration::MAX };
+            let chunk = match tokio::time::timeout(limit, response.chunk()).await {
+                Ok(chunk) => chunk,
+                // Only the end of the connection was missing.
+                Err(_) if parts.ended() => break,
+                Err(_) => return self.stalled(),
+            };
+            let bytes = match chunk {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
+                Err(e) => return self.fail(ErrorKind::Connection, format!("The reply broke off: {e}")),
+            };
+            if events.add(&bytes) > EVENT_BYTES {
+                return self.fail(ErrorKind::Service, "The service sent an event that is too large.");
+            }
+            while let Some(data) = events.next() {
+                if data == "[DONE]" {
+                    break 'reply;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&data) else {
+                    return self.fail(ErrorKind::Service, "The service sent an event that is not JSON.");
+                };
+                let error = v.get("error").filter(|e| !e.is_null()).or_else(|| v["response"].get("error"));
+                let failed = matches!(v["type"].as_str(), Some("error" | "response.failed"));
+                if failed || error.is_some_and(|e| !e.is_null()) {
+                    let error = error.unwrap_or(&v);
+                    return self.fail(kind_in_stream(error), self.start_of(error.to_string()));
+                }
+                match v["type"].as_str() {
+                    Some("response.output_item.added") => thinks = v["item"]["type"] == "reasoning",
+                    Some("response.output_item.done") => thinks = false,
+                    _ => {}
+                }
+                if parts.has_content(&v) {
+                    first.get_or_insert_with(|| start.elapsed());
+                    last_part = tokio::time::Instant::now();
+                }
+                speed = speed_in(&v).or(speed);
+                let last = parts.is_last(&v);
+                if last && !(v["response"].is_object() || v["response"].is_null()) {
+                    return self.fail(ErrorKind::Service, "The service sent a final event that can't be read.");
+                }
+                parts.event(v, heard);
+                if last {
+                    break 'reply;
+                }
+            }
+            if thinks {
+                last_part = tokio::time::Instant::now();
+            }
+            // Keep-alive lines and empty events can come without a break, so that the wait above never ends.
+            if first.is_some() && last_part.elapsed() >= self.stall {
+                if parts.ended() {
+                    break;
+                }
+                return self.stalled();
+            }
+        }
+        Ok((first, speed))
     }
 }
 
@@ -338,6 +482,14 @@ fn kind_in_stream(error: &Value) -> ErrorKind {
     }
 }
 
+/// Whether this address is one of this computer, as far as its text says.
+pub(super) fn on_this_computer(url: &str) -> bool {
+    let url = Url::parse(url).ok();
+    let host = url.as_ref().and_then(Url::host_str).unwrap_or_default().to_lowercase();
+    let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>();
+    host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
+}
+
 impl Model for Http {
     fn name(&self) -> &str {
         &self.model
@@ -348,95 +500,25 @@ impl Model for Http {
     }
 
     fn is_local(&self) -> bool {
-        let url = Url::parse(&self.url).ok();
-        let host = url.as_ref().and_then(Url::host_str).unwrap_or_default().to_lowercase();
-        let ip = host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::IpAddr>();
-        host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback())
+        on_this_computer(&self.service.url)
     }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
-            let start = Instant::now();
-            let mut response = self.send(&self.body(&r)).await?;
-            let mut events = Events::default();
-            let mut first = None;
-            let mut speed = None;
-            // When the last part of the reply came.
-            let mut last_part = tokio::time::Instant::now();
-            // Whether the model reasons out of sight: the service then opens a part and sends nothing of it until it is done.
-            let mut thinks = false;
-            let (mut responses, mut chat) = (responses::State::default(), chat::State::default());
-            // The reply is left once it is complete: how the service then closes the connection, if it does, is no matter.
-            'reply: loop {
-                // Before its first word, a model may read for long. The client's own limit holds then.
-                let limit = if first.is_some() { self.stall.saturating_sub(last_part.elapsed()) } else { Duration::MAX };
-                let chunk = match tokio::time::timeout(limit, response.chunk()).await {
-                    Ok(chunk) => chunk,
-                    // Only the end of the connection was missing.
-                    Err(_) if chat.ended() => break,
-                    Err(_) => return self.stalled(),
-                };
-                let bytes = match chunk {
-                    Ok(Some(b)) => b,
-                    Ok(None) => break,
-                    Err(e) => return self.fail(ErrorKind::Connection, format!("The reply broke off: {e}")),
-                };
-                if events.add(&bytes) > EVENT_BYTES {
-                    return self.fail(ErrorKind::Service, "The service sent an event that is too large.");
+            let body = self.body(&r);
+            let ((first, speed), reply) = match self.api {
+                Api::Responses => {
+                    let mut parts = responses::State::default();
+                    (self.service.stream(&body, &mut parts, heard).await?, parts.finish(&self.model))
                 }
-                while let Some(data) = events.next() {
-                    if data == "[DONE]" {
-                        break 'reply;
-                    }
-                    let Ok(v) = serde_json::from_str::<Value>(&data) else {
-                        return self.fail(ErrorKind::Service, "The service sent an event that is not JSON.");
-                    };
-                    let error = v.get("error").filter(|e| !e.is_null()).or_else(|| v["response"].get("error"));
-                    let failed = matches!(v["type"].as_str(), Some("error" | "response.failed"));
-                    if failed || error.is_some_and(|e| !e.is_null()) {
-                        let error = error.unwrap_or(&v);
-                        return self.fail(kind_in_stream(error), self.start_of(error.to_string()));
-                    }
-                    match v["type"].as_str() {
-                        Some("response.output_item.added") => thinks = v["item"]["type"] == "reasoning",
-                        Some("response.output_item.done") => thinks = false,
-                        _ => {}
-                    }
-                    if has_content(self.api, &v) {
-                        first.get_or_insert_with(|| start.elapsed());
-                        last_part = tokio::time::Instant::now();
-                    }
-                    speed = speed_in(&v).or(speed);
-                    let last = matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"));
-                    if last && !(v["response"].is_object() || v["response"].is_null()) {
-                        return self.fail(ErrorKind::Service, "The service sent a final event that can't be read.");
-                    }
-                    match self.api {
-                        Api::Responses => responses.event(v, heard),
-                        Api::ChatCompletions => chat.event(&v, heard),
-                    }
-                    if last {
-                        break 'reply;
-                    }
+                Api::ChatCompletions => {
+                    let mut parts = chat::State::default();
+                    (self.service.stream(&body, &mut parts, heard).await?, parts.finish(&self.model))
                 }
-                if thinks {
-                    last_part = tokio::time::Instant::now();
-                }
-                // Keep-alive lines and empty events can come without a break, so that the wait above never ends.
-                if first.is_some() && last_part.elapsed() >= self.stall {
-                    if chat.ended() {
-                        break;
-                    }
-                    return self.stalled();
-                }
-            }
-            let reply = match self.api {
-                Api::Responses => responses.finish(&self.model),
-                Api::ChatCompletions => chat.finish(&self.model),
             };
             match reply {
                 Some(r) => Ok(Reply { first, speed, ..r }),
-                None => self.fail(ErrorKind::Connection, "The reply ended before it was complete."),
+                None => self.service.fail(ErrorKind::Connection, "The reply ended before it was complete."),
             }
         })
     }
@@ -456,28 +538,17 @@ fn speed_in(event: &Value) -> Option<Speed> {
     })
 }
 
-/// Whether an event holds a part of the reply: text, reasoning or a call. Others only say that work has begun.
-fn has_content(api: Api, v: &Value) -> bool {
-    let full = |a: &Value| a.as_array().is_some_and(|a| !a.is_empty());
-    match api {
-        Api::Responses => {
-            v["type"].as_str().is_some_and(|t| t.ends_with(".delta") || t == "response.output_item.done")
-                || full(&v["response"]["output"])
-        }
-        Api::ChatCompletions => {
-            let delta = &v["choices"][0]["delta"];
-            let said = |f: &str| delta[f].as_str().is_some_and(|t| !t.is_empty());
-            said("content") || said("refusal") || chat::REASONING.into_iter().any(said) || full(&delta["tool_calls"])
-        }
-    }
+fn is_full(list: &Value) -> bool {
+    list.as_array().is_some_and(|a| !a.is_empty())
 }
 
-/// Splits a stream of server-sent events, however the bytes are cut up.
+/// Splits a stream of server-sent events, or of one event in each line, however the bytes are cut up.
 #[derive(Default)]
 struct Events {
     buf: Vec<u8>,
     at: usize,
     data: Option<String>,
+    in_lines: bool,
 }
 
 impl Events {
@@ -494,7 +565,11 @@ impl Events {
             let line = &self.buf[self.at..self.at + n];
             self.at += n + 1;
             let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(line));
-            if line.is_empty() {
+            if self.in_lines {
+                if !line.trim().is_empty() {
+                    return Some(line.into_owned());
+                }
+            } else if line.is_empty() {
                 if let Some(d) = self.data.take() {
                     return Some(d);
                 }
@@ -518,7 +593,7 @@ fn data_url(i: &Image) -> String {
 }
 
 /// Adds what the user or the harness said. Neighbours become one message, since some models only take turns.
-fn push_user(to: &mut Vec<Value>, text: &str) {
+pub(super) fn push_user(to: &mut Vec<Value>, text: &str) {
     match to.last_mut().filter(|m| m["role"] == "user").map(|m| &mut m["content"]) {
         Some(Value::String(last)) => {
             last.push_str("\n\n");
@@ -530,7 +605,7 @@ fn push_user(to: &mut Vec<Value>, text: &str) {
     }
 }
 
-fn stop_for(calls: &[ToolCall]) -> Stop {
+pub(super) fn stop_for(calls: &[ToolCall]) -> Stop {
     if calls.is_empty() { Stop::Done } else { Stop::Tools }
 }
 
@@ -611,8 +686,17 @@ mod responses {
         end: Option<Value>,
     }
 
-    impl State {
-        pub fn event(&mut self, mut v: Value, heard: &mut Heard) {
+    impl Parts for State {
+        fn has_content(&self, v: &Value) -> bool {
+            v["type"].as_str().is_some_and(|t| t.ends_with(".delta") || t == "response.output_item.done")
+                || is_full(&v["response"]["output"])
+        }
+
+        fn is_last(&self, v: &Value) -> bool {
+            matches!(v["type"].as_str(), Some("response.completed" | "response.incomplete"))
+        }
+
+        fn event(&mut self, mut v: Value, heard: &mut Heard) {
             match v["type"].as_str() {
                 Some("response.output_text.delta") => heard(v["delta"].as_str().unwrap_or("")),
                 Some("response.output_item.done") => self.items.push(v["item"].take()),
@@ -620,7 +704,9 @@ mod responses {
                 _ => {}
             }
         }
+    }
 
+    impl State {
         pub fn finish(self, model: &str) -> Option<Reply> {
             let mut end = self.end?;
             let items = match end["output"].take() {
@@ -666,7 +752,7 @@ mod chat {
     const FORMAT: &str = "chat";
     /// What services call the model's reasoning. DeepSeek and older versions of vLLM use the first name, Ollama,
     /// OpenRouter and newer versions of vLLM the second. Some send both, with the same text.
-    pub const REASONING: [&str; 2] = ["reasoning_content", "reasoning"];
+    const REASONING: [&str; 2] = ["reasoning_content", "reasoning"];
 
     pub fn body(model: &str, r: &Request) -> Value {
         let mut messages = Vec::new();
@@ -736,13 +822,23 @@ mod chat {
         usage: Usage,
     }
 
-    impl State {
-        /// Whether the service has said why the reply ended.
-        pub fn ended(&self) -> bool {
+    impl Parts for State {
+        fn has_content(&self, v: &Value) -> bool {
+            let delta = &v["choices"][0]["delta"];
+            let said = |f: &str| delta[f].as_str().is_some_and(|t| !t.is_empty());
+            said("content") || said("refusal") || REASONING.into_iter().any(said) || is_full(&delta["tool_calls"])
+        }
+
+        /// The count of the tokens can still come after the end.
+        fn is_last(&self, _: &Value) -> bool {
+            false
+        }
+
+        fn ended(&self) -> bool {
             self.end.is_some()
         }
 
-        pub fn event(&mut self, v: &Value, heard: &mut Heard) {
+        fn event(&mut self, v: Value, heard: &mut Heard) {
             if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
                 self.usage = Usage {
                     input: u["prompt_tokens"].as_u64().unwrap_or(0),
@@ -794,19 +890,15 @@ mod chat {
                 self.end = Some(e.into());
             }
         }
+    }
 
+    impl State {
         pub fn finish(self, model: &str) -> Option<Reply> {
             let end = self.end?;
-            // Ids must differ within a conversation, not only within one reply.
-            static MADE_UP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let id = |id: String| match id.is_empty() {
-                true => format!("call_misan_{}", MADE_UP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
-                false => id,
-            };
             let calls: Vec<_> = self
                 .calls
                 .into_iter()
-                .map(|(_, i, name, a)| ToolCall { id: id(i), name, input: parse_input(&a) })
+                .map(|(_, i, name, a)| ToolCall { id: or_made_up(i), name, input: parse_input(&a) })
                 .collect();
             let stop = match end.as_str() {
                 "length" => Stop::MaxTokens,
@@ -820,6 +912,30 @@ mod chat {
                 value: json!({self.field: self.reasoning}),
             });
             Some(Reply { text: self.text, calls, stop, usage: self.usage, native, ..Reply::default() })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_address_of_opencodes_gateway_brings_its_header() {
+        let headers = |m: Http| {
+            let q = m.service.client.post(&m.service.url);
+            m.service.with_headers(q).build().unwrap().headers().keys().map(ToString::to_string).filter(|h| h.contains("session")).collect::<Vec<_>>()
+        };
+        for api in [Api::Responses, Api::ChatCompletions] {
+            for url in ["https://opencode.ai/zen/v1", "https://OpenCode.ai:443/zen/go/v1/"] {
+                assert_eq!(headers(Http::new(api, url, "m")), ["x-opencode-session"], "{url}");
+            }
+            for url in [
+                "http://127.0.0.1:11434/v1", "https://api.openai.com/v1", "https://opencode.ai.example.com/zen/v1", "https://example.com/opencode.ai/v1",
+                "https://opencode.ai@example.com/v1", "https://notopencode.ai/v1", "https://example.com/v1?to=opencode.ai",
+            ] {
+                assert_eq!(headers(Http::new(api, url, "m")), [""; 0], "{url}");
+            }
         }
     }
 }

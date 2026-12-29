@@ -5,6 +5,7 @@ use misan_tui::Program;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::http::{Api, Http, Sizes};
+use misan_harness::model::ollama::Ollama;
 use misan_harness::model::Model;
 use misan_harness::session::{self, Config};
 use misan_harness::record::{Recorder, Summary};
@@ -20,7 +21,10 @@ misan --model NAME [options]
 
   --model NAME      the model to use
   --url URL         an OpenAI-style service (default: http://127.0.0.1:11434/v1)
-  --api KIND        responses or chat, whichever the service has (default: responses)
+  --api KIND        responses or chat, whichever the service has, or ollama for Ollama's own (default: responses).
+                    Only with ollama does --window set how much the model holds there
+  --check           with --api ollama: load the model, try a tool call, show the real context, the speed and how much of
+                    the model is on the graphics card, and end
   --key-env NAME    the environment variable that holds the key for the service
   --effort LEVEL    how much the model thinks: none, minimal, low, medium, high or xhigh, and with --claude
                     low, medium, high, xhigh or max. Not every model knows them (default: the service chooses)
@@ -50,6 +54,7 @@ struct Args {
     effort: Option<String>,
     window: Option<u64>,
     claude: bool,
+    check: bool,
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
@@ -76,6 +81,7 @@ impl Args {
                 "--effort" => a.effort = Some(value()?),
                 "--window" => a.window = Some(value()?.parse().map_err(|_| "--window needs a number of tokens.")?),
                 "--claude" => a.claude = true,
+                "--check" => a.check = true,
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
@@ -93,6 +99,9 @@ impl Args {
         }
         if a.claude && (a.url.is_some() || a.api.is_some() || a.key_env.is_some()) {
             return Err("--claude does not go with --url, --api or --key-env.".into());
+        }
+        if a.check && !a.is_ollama() {
+            return Err("--check needs --api ollama.".into());
         }
         if let Some(level) = a.effort.as_ref().filter(|l| !a.levels().contains(&l.as_str())) {
             return Err(format!("There is no effort {level}, only: {}.", a.levels().join(", ")));
@@ -114,11 +123,26 @@ impl Args {
         Ok(())
     }
 
+    fn is_ollama(&self) -> bool {
+        self.api.as_deref() == Some("ollama")
+    }
+
+    fn ollama(&self, name: &str) -> Ollama {
+        let mut model = Ollama::new(self.url.as_deref().unwrap_or("http://127.0.0.1:11434"), name).sizes(&self.sizes);
+        if let Some(key) = &self.key {
+            model = model.key(key);
+        }
+        if let Some(tokens) = self.window {
+            model = model.context(tokens);
+        }
+        model
+    }
+
     fn service(&self, name: &str) -> Result<Http, Failed> {
         let api = match self.api.as_deref() {
             None | Some("responses") => Api::Responses,
             Some("chat") => Api::ChatCompletions,
-            Some(other) => return Err(format!("--api is responses or chat, not {other}.").into()),
+            Some(other) => return Err(format!("--api is responses, chat or ollama, not {other}.").into()),
         };
         let mut model = Http::new(api, self.url.as_deref().unwrap_or("http://127.0.0.1:11434/v1"), name);
         if let Some(key) = &self.key {
@@ -134,6 +158,13 @@ impl Args {
         if self.claude {
             return claude(name, self.window, effort);
         }
+        if self.is_ollama() {
+            let model = self.ollama(name);
+            return Ok(Arc::new(match effort {
+                Some(level) => model.effort(level),
+                None => model,
+            }));
+        }
         let model = self.service(name)?;
         Ok(Arc::new(match effort {
             Some(level) => model.effort(level),
@@ -145,11 +176,19 @@ impl Args {
         if self.claude {
             return claude_models().await;
         }
+        if self.is_ollama() {
+            return Ok(self.ollama("").models().await?);
+        }
         Ok(self.sizes.models(&self.service("")?).await?)
     }
 
-    /// Asks the service how much the model can hold, unless the user said so.
+    /// Asks the service how much the model can hold, unless the user said so. Ollama is asked then too, since the model may hold
+    /// less than the user wants.
     async fn find_size(&self) -> Result<(), Failed> {
+        if let Some(name) = self.model.as_ref().filter(|_| self.is_ollama()) {
+            self.ollama(name).find_size().await;
+            return Ok(());
+        }
         if let (Some(name), None, false) = (&self.model, self.window, self.claude) {
             self.sizes.find(&self.service(name)?).await;
         }
@@ -272,6 +311,11 @@ fn shown(text: String, on: impl IsTerminal) -> String {
 }
 
 async fn run(args: Args) -> Result<ExitCode, Failed> {
+    if args.check {
+        let name = args.model.as_deref().ok_or("Say with --model which model to check.")?;
+        println!("{}", shown(args.ollama(name).check().await?.to_string(), std::io::stdout()));
+        return Ok(ExitCode::SUCCESS);
+    }
     args.find_size().await?;
     let config = args.config(args.resume.as_deref(), args.newest)?;
     let Some(task) = args.print.clone() else {
@@ -347,6 +391,19 @@ mod tests {
         a.take_key().unwrap();
         assert_eq!(a.key.as_deref(), Some("some words"));
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
+    }
+
+    #[test]
+    fn ollama_gets_the_window_as_the_size_of_its_context() {
+        let a = read(&["--model", "m", "--api", "ollama", "--window", "9000", "--check"]).unwrap();
+        assert!(a.check);
+        assert_eq!(a.model("m", Some("low")).unwrap().window(), Some(9_000));
+        // Without it, the harness has a size of its own, and never none.
+        assert!(read(&["--api", "ollama"]).unwrap().model("m", None).unwrap().window().is_some());
+        assert_eq!(read(&["--api", "chat"]).unwrap().model("m", None).unwrap().window(), None);
+        assert!(read(&["--model", "m", "--check"]).is_err());
+        let Err(e) = read(&["--api", "other"]).unwrap().model("m", None) else { panic!("there is no such interface") };
+        assert!(e.to_string().contains("ollama"), "{e}");
     }
 
     /// Says yes to everything.
