@@ -4,6 +4,9 @@
 //!
 //! The harness asks the user before a search, since the words leave this computer, and marks what was found as text by others. The key
 //! goes along in a header, only to the address of the service, and redirects are not followed. It is in no error and no result.
+//! If some engines of a SearXNG server fail while others find something, nothing says so, since the trait [`Search`] only gives results
+//! or an error.
+//!
 //! Whoever takes the key from an environment variable has to remove that one, so that no command gets it.
 //!
 //! ```no_run
@@ -21,6 +24,7 @@ use misan_harness::tools::web::{Hit, Search};
 use reqwest::header::{HeaderValue, ACCEPT, USER_AGENT};
 use reqwest::Response;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,6 +42,9 @@ const WORDS: usize = 50;
 /// Codes of Brave, which says a wrong key with the status of a wrong query.
 const BAD_KEY: &str = "SUBSCRIPTION_TOKEN_INVALID";
 const USED_UP: &str = "QUOTA_LIMITED";
+/// Usual engines of SearXNG, by the names that it gives them.
+const ENGINES: [&str; 10] =
+    ["google", "bing", "duckduckgo", "brave", "startpage", "qwant", "mojeek", "yahoo", "wikipedia", "wikidata"];
 
 #[derive(Clone)]
 struct Key {
@@ -203,12 +210,12 @@ impl Service {
                     continue;
                 }
             }
-            return Err(self.failed(self.refused(status, code)));
+            return Err(self.failed(self.refused(status, code, &query)));
         }
     }
 
     /// What an answer without results means.
-    fn refused(&self, status: u16, code: &str) -> String {
+    fn refused(&self, status: u16, code: &str, query: &str) -> String {
         match (&self.kind, status) {
             (Kind::Brave(_), 429) if code == USED_UP => {
                 "gives no more results, since what the key allows is used up. The user has to look at their plan".into()
@@ -217,6 +224,10 @@ impl Service {
             (Kind::Brave(_), 401 | 403) => "did not take the key. The user has to look at it".into(),
             (Kind::Brave(_), _) if code == BAD_KEY => "did not take the key. The user has to look at it".into(),
             (Kind::Searxng, 403) => "refused. The user has to add json to search.formats in its settings.yml, or its limiter is on".into(),
+            // SearXNG takes such a word as a wish to go to another service.
+            (Kind::Searxng, 300..=399) if query.split_whitespace().any(|w| w.starts_with("!!")) => {
+                "leads to another address, which is not followed, since a word of the query starts with !!. Search without that".into()
+            }
             (_, 300..=399) => "leads to another address, which is not followed. The user has to look at the one in the settings".into(),
             _ => format!("answered with the status {status}"),
         }
@@ -232,11 +243,15 @@ impl Service {
             Kind::Brave(_) => (&all["web"]["results"], "description"),
             Kind::Searxng => (&all["results"], "content"),
         };
-        let hits: Vec<_> = list.as_array().ok_or_else(strange)?.iter().filter_map(|r| self.hit(r, text)).take(HITS).collect();
+        let list = list.as_array().ok_or_else(strange)?;
+        let hits: Vec<_> = list.iter().filter_map(|r| self.hit(r, text)).take(HITS).collect();
         if hits.is_empty() {
-            let silent = silent(&all["unresponsive_engines"]);
-            if !silent.is_empty() {
-                return Err(self.failed(format!("found nothing, but these of its engines gave no answer: {}", silent.join(", "))));
+            // Results in another form than ours are not the same as none.
+            if !list.is_empty() {
+                return Err(strange());
+            }
+            if let Some(silent) = silent(&all["unresponsive_engines"]) {
+                return Err(self.failed(format!("found nothing, but {silent}")));
             }
         }
         Ok(hits)
@@ -296,10 +311,12 @@ async fn body(mut r: Response) -> Result<Vec<u8>, String> {
     Ok(all)
 }
 
-/// The names of the engines of SearXNG that failed. Only what can be a name, since a server can write anything there.
-fn silent(all: &Value) -> Vec<&str> {
-    let is_name = |n: &&str| n.len() <= 40 && n.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c));
-    all.as_array().into_iter().flatten().filter_map(|e| e[0].as_str()).filter(is_name).take(10).collect()
+/// Which engines of SearXNG failed, if any. A server can write anything there, so only names that are in our own list are told.
+fn silent(all: &Value) -> Option<String> {
+    let names: BTreeSet<_> = all.as_array()?.iter().filter_map(|e| e[0].as_str()).collect();
+    let known: Vec<_> = ENGINES.into_iter().filter(|e| names.contains(e)).collect();
+    let such = if known.is_empty() { String::new() } else { format!(", such as {}", known.join(", ")) };
+    (!names.is_empty()).then(|| format!("{} of its engines gave no answer{such}", names.len()))
 }
 
 /// Brave writes its texts for a web page, with some characters as names and the words that were looked for in bold.

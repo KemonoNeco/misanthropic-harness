@@ -35,6 +35,7 @@ pub fn read(home: &Path, key: impl FnOnce(&str) -> Option<String>) -> Result<Opt
     };
     let made = match file {
         File::Brave { key_env, url } => {
+            crate::can_be_variable(&key_env, FILE)?;
             let value = key(&key_env);
             let service = Service::brave(value.as_deref().map(|v| (key_env.as_str(), v)));
             url.map_or(service.clone(), |u| service.and_then(|s| s.at(&u))).map(|s| (s, Some(key_env)))

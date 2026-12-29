@@ -153,6 +153,10 @@ fn what_can_not_be_meant_in_the_settings_is_told_without_the_key() {
         json!({"service": "brave", "key": KEY}),
         json!({"service": "brave", "key_env": "BRAVE", "key": KEY}),
         json!({"service": "brave", "key_env": "BRAVE", "url": "http://far.example"}),
+        // The usual form of a shell, and what else can be the name of no variable.
+        json!({"service": "brave", "key_env": format!("BRAVE={KEY}")}),
+        json!({"service": "brave", "key_env": format!("{KEY}\0")}),
+        json!({"service": "brave", "key_env": ""}),
         json!({"service": "searxng"}),
         json!({"service": "searxng", "url": "far.example"}),
         json!({"service": KEY, "key_env": "BRAVE"}),
@@ -200,4 +204,34 @@ fn no_command_gets_the_variable_with_the_key() {
     let last = heard.lock().unwrap().last().unwrap().clone();
     assert!(last.contains("OTHER=is passed on"), "else this shows nothing: {last}");
     assert!(!heard.lock().unwrap().iter().any(|h| h.contains("zebra stripes")), "{last}");
+}
+
+/// The program itself, where somebody put the key into a file in place of the variable that holds it.
+#[test]
+fn a_key_in_place_of_its_variable_is_not_printed() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |of: &str, name: &str| match of {
+        "search.json" => json!({"service": "brave", "key_env": name}),
+        "cloud.json" => {
+            let dollars = json!({"input": 1, "output": 1});
+            json!({"model": "m", "url": "https://far.example/v1", "key_env": name, "window": 10_000, "dollars": dollars})
+        }
+        _ => json!({"first": {"model": "m", "url": "https://far.example/v1", "key_env": name, "allowed": true}}),
+    };
+    let both = format!("BRAVE={KEY}");
+    // The system finds the last one in a variable BRAVE whose value goes on after another =.
+    let names = [(&*both, None), (KEY, None), ("", None), (&*both, Some(format!("{KEY}=more")))];
+    for of in ["search.json", "cloud.json", "reviewers.json"] {
+        for (name, brave) in &names {
+            let home = tempfile::tempdir_in(dir.path()).unwrap();
+            std::fs::write(home.path().join(of), file(of, name).to_string()).unwrap();
+            let mut program = std::process::Command::new(env!("CARGO_BIN_EXE_misan-assistant"));
+            program.arg("try").arg(home.path().join("none")).args(["--command", "env", "--model", "m", "--url", "http://127.0.0.1:1/v1"]);
+            let done = program.arg("--home").arg(home.path()).env_remove("BRAVE").envs(brave.as_ref().map(|b| ("BRAVE", b))).output().unwrap();
+            let told = format!("{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            assert!(!done.status.success() && !told.contains("panicked") && !told.contains(KEY), "{of}: {told}");
+            // A search without a key is no reason not to start, and this one could be the name of a variable.
+            assert!(told.contains(of) || (of == "search.json" && *name == KEY), "{of}: {told}");
+        }
+    }
 }

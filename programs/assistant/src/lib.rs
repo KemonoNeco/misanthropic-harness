@@ -317,6 +317,15 @@ impl Beside for Along {
     }
 }
 
+/// Refuses what can't be the name of a variable, on which the standard library would panic when it is removed. Does not repeat it, since
+/// somebody may have put the key itself there, such as with NAME=KEY.
+fn can_be_variable(name: &str, file: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains(['=', '\0']) {
+        return Err(format!("key_env in {file} has to be only the name of the variable that holds the key."));
+    }
+    Ok(())
+}
+
 /// The time here. The clock of the computer can move to another zone while the program is open.
 fn now() -> Now {
     Now { at: SystemTime::now(), utc_offset: jiff::ZonedDateTime::now().offset().seconds() / 60 }

@@ -481,9 +481,10 @@ fn start() -> Result<(), Failure> {
         }
         _ => {}
     }
-    let variable = |name: &str| std::env::var(name).map_err(|_| format!("The variable {name} is not set."));
-    let cloud = Cloud::read(&home, variable)?;
-    let reviewers = Reviewers::read(&home, variable)?;
+    // Without the name, since somebody may have put the key itself there.
+    let variable = |file| move |name: &str| std::env::var(name).map_err(|_| format!("The variable that key_env in {file} names is not set."));
+    let cloud = Cloud::read(&home, variable("cloud.json"))?;
+    let reviewers = Reviewers::read(&home, variable("reviewers.json"))?;
     // Without the key it only can't search, which is no reason not to start.
     let (search, key_of_search) = search::read(&home, |name| std::env::var(name).ok())?.unzip();
     if search.as_ref().is_some_and(|s| s.lacks_key()) && args.what == What::Talk {
