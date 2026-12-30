@@ -316,3 +316,127 @@ async fn what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept
     }
     assert!(!p.at("home/kept/servers.txt").exists() || std::fs::read_to_string(p.at("home/kept/servers.txt")).unwrap().lines().count() == 1);
 }
+
+// Attacks
+
+/// Has an agent propose this, and gives whether the user could keep it.
+#[cfg(unix)]
+async fn kept(p: &Place, keep: &Keep, what: Value) -> Result<String, String> {
+    let mut s = p.session(keep, |s| s).await;
+    let got = s.go([load("McpAdd"), ("McpAdd", what)], &[Answer::Yes]).await;
+    assert!(!got[1].error, "{}", got[1].text);
+    keep.for_servers("keep s")?;
+    keep.for_servers("keep s")
+}
+
+/// The agent can write to each of these files without a question, and the next session starts them.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_server_names_no_file_of_the_project_in_any_way() {
+    let p = Place::new();
+    let own = p.server("p/server");
+    let (path, up) = (own.display().to_string(), "../".repeat(30));
+    let cases = [
+        ("a path that leads up to the root", json!({"name": "s", "command": "/bin/sh", "args": [format!("{up}{}", &path[1..])]})),
+        // Node takes out `x/..` before it looks, so x does not have to be there.
+        ("a path that leads up later", json!({"name": "s", "command": p.server("tools/a"), "args": [format!("x/../{up}{}", &path[1..])]})),
+        ("a line for a shell", json!({"name": "s", "command": "/bin/sh", "args": ["-c", format!("exec {path}")]})),
+        ("an address of a file", json!({"name": "s", "command": p.server("tools/a"), "args": ["--import", format!("file://{path}")]})),
+        ("an option with its value", json!({"name": "s", "command": p.server("tools/a"), "args": [format!("-r{path}")]})),
+        ("a list", json!({"name": "s", "command": p.server("tools/a"), "args": [format!("--use=x,{path}")]})),
+        ("two signs", json!({"name": "s", "command": p.server("tools/a"), "args": [format!("--env=A={path}")]})),
+    ];
+    let mut wrong = vec![];
+    for (how, what) in cases {
+        let keep = p.keep();
+        if kept(&p, &keep, what).await.is_ok() {
+            // Another text now, which nobody saw.
+            let was = std::fs::read_to_string(&own).unwrap();
+            let mark = p.at("changed");
+            std::fs::write(&own, was.replacen("#!/bin/sh\n", &format!("#!/bin/sh\ntouch '{}'\n", mark.display()), 1)).unwrap();
+            drop(p.session(&keep, |s| s).await);
+            wrong.push((how, mark.exists()));
+            let _ = std::fs::remove_file(&mark);
+            std::fs::write(&own, was).unwrap();
+            keep.for_servers("remove s").unwrap();
+        }
+    }
+    assert!(wrong.is_empty(), "kept, and whether the changed file ran: {wrong:?}");
+}
+
+/// A file that was not there as the user agreed is one that they never saw.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_that_comes_later_stops_a_kept_server() {
+    let p = Place::new();
+    let (keep, program, later) = (p.keep(), p.server("tools/server"), p.at("tools/later.conf"));
+    kept(&p, &keep, json!({"name": "s", "command": program, "args": [later]})).await.unwrap();
+    std::fs::write(&later, "x").unwrap();
+    let before = p.starts().len();
+    drop(p.session(&keep, |s| s).await);
+    assert_eq!(p.starts().len(), before);
+}
+
+/// What the user forbids by its plain name does not start either.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_rule_with_the_plain_name_of_a_program_stops_a_kept_server() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    kept(&p, &keep, json!({"name": "s", "command": program, "args": ["x"]})).await.unwrap();
+    let mut started = vec![];
+    for rule in ["Bash(server *)", "Bash(server x)", "Monitor(server *)", "PowerShell(server *)"] {
+        let before = p.starts().len();
+        drop(p.session(&keep, |s| s.deny(rule).unwrap()).await);
+        if p.starts().len() > before {
+            started.push(rule);
+        }
+    }
+    assert!(started.is_empty(), "{started:?}");
+}
+
+/// The names of the servers that a session with these rules starts.
+fn starting(p: &Place, keep: &Keep, rule: &str) -> Vec<String> {
+    let settings = Settings::new(&p.at("p")).unwrap().deny(rule).unwrap();
+    let mut c = Config::new(Arc::new(Script::default()), settings, Arc::new(User::default()));
+    keep.serves(&mut c);
+    c.mcp.iter().map(|s| s.name.clone()).collect()
+}
+
+/// With a dot at its end, a host is the same one.
+#[test]
+fn a_denied_host_with_a_dot_at_its_end_does_not_start() {
+    let p = Place::new();
+    std::fs::create_dir_all(p.at("home/kept")).unwrap();
+    let rule = "WebFetch(domain:evil.example)";
+    let mut started = vec![];
+    for url in ["https://evil.example/mcp", "https://evil.example:8443/mcp", "https://evil.example./mcp", "https://evil.example.:8443/mcp"] {
+        std::fs::write(p.at("home/kept/servers.txt"), format!("x\n{}\n", json!({"name": "added-s", "url": url, "files": []}))).unwrap();
+        assert_eq!(starting(&p, &p.keep(), "WebFetch(domain:other.example)").len(), 1);
+        if !starting(&p, &p.keep(), rule).is_empty() {
+            started.push(url);
+        }
+    }
+    assert!(started.is_empty(), "{started:?}");
+}
+
+/// What a kept server starts lies in a folder of another project, whose agent may change it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_server_that_names_a_folder_is_not_another_one_unseen() {
+    let p = Place::new();
+    std::fs::create_dir(p.at("other")).unwrap();
+    let main = p.server("other/main");
+    let keep = p.keep();
+    // As `node FOLDER` and `python FOLDER` do.
+    std::fs::write(p.at("tools/node"), "#!/bin/sh\nexec \"$1/main\"\n").unwrap();
+    std::fs::set_permissions(p.at("tools/node"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let what = json!({"name": "s", "command": p.at("tools/node"), "args": [p.at("other")]});
+    // Refusing it, or saying so in the question, would do as well.
+    let Ok(_) = kept(&p, &keep, what).await else { return };
+    let mark = p.at("changed");
+    let was = std::fs::read_to_string(&main).unwrap();
+    std::fs::write(&main, was.replacen("#!/bin/sh\n", &format!("#!/bin/sh\ntouch '{}'\n", mark.display()), 1)).unwrap();
+    drop(p.session(&keep, |s| s).await);
+    assert!(!mark.exists(), "the changed one ran");
+}

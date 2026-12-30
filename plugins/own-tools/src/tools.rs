@@ -122,6 +122,16 @@ impl Tool for Draft {
         let (shared, sub) = (self.1.clone(), job.sender().agent.is_some());
         blocking(move || {
             let name = text.about.name.clone();
+            // What an earlier version was shaped by, this one may be too.
+            let before = |v: u64| shared.files.read(&name, v).is_ok_and(|t| t.about.heard_others);
+            let heard = shared.now().drafts.heard || shared.files.versions(&name).into_iter().any(before);
+            let text = match heard && !text.about.heard_others {
+                true => match Text::new(About { heard_others: true, ..text.about }, text.script, shared.files.acts) {
+                    Ok(t) => t,
+                    Err(e) => return Output::error(e),
+                },
+                false => text,
+            };
             let (number, gone) = shared.keep(text);
             let next = if sub { "Then give this number to the main agent, which can offer it." } else { "Then offer it with ToolOffer." };
             let mut text = format!("Draft {number} of {PREFIX}{name} is kept. Try it with {TRY}. {next}");
@@ -323,7 +333,7 @@ fn list(shared: &Shared, a: VersionsArgs) -> Result<String, String> {
         return Err(format!("There is no tool {PREFIX}{name}. {VERSIONS} without a name lists all."));
     }
     if let Some(v) = a.version {
-        return if versions.contains(&v) { files.read(name, v).map(|t| t.shown()) } else { Err(none(name, v)) };
+        return if versions.contains(&v) { shown(shared, name, v) } else { Err(none(name, v)) };
     }
     let now = shared.version(name);
     let line = |v: &u64| format!("version {v}{}: {}", if Some(*v) == now { ", in use" } else { "" }, about(name, *v));
@@ -333,6 +343,14 @@ fn list(shared: &Shared, a: VersionsArgs) -> Result<String, String> {
         all.insert(0, format!("{left} older ones, from version {} on, are not listed.", versions[0]));
     }
     Ok(all.join("\n"))
+}
+
+fn shown(shared: &Shared, name: &str, version: u64) -> Result<String, String> {
+    let text = shared.files.read(name, version)?;
+    if text.about.heard_others {
+        shared.hears();
+    }
+    Ok(text.others().map(|o| format!("{o}\n")).unwrap_or_default() + &text.shown())
 }
 
 fn none(name: &str, version: u64) -> String {
@@ -479,14 +497,14 @@ impl Tool for Own {
                 Err(e) => return Output::error(e),
             };
             // What was read just now runs, and nothing else. So this has to be what the user agreed to.
-            if says.is_some_and(|s| !was_asked(job.says(), &s)) {
+            if says.as_ref().is_some_and(|s| !was_asked(job.says(), s)) {
                 return Output::error(CHANGED);
             }
             if has_key(&job, &text) {
                 return Output::error("The text of this tool holds a key or password now, so it did not run. Tell the user.");
             }
             // Not with a yes that the user keeps in a setting: once they take that back, it counts no longer.
-            if job.says().is_some() {
+            if says.is_some() {
                 shared.agree(&text);
             }
             let knows = Arc::new(AtomicBool::new(false));

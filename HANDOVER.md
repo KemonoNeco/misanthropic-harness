@@ -279,7 +279,7 @@ as if the agent made it. Free scripts and trials only read. A trial can pretend 
 | What | Tests | Result |
 |---|---|---|
 | Issue 194 | `crates/harness/tests/mcp.rs` `a_schema_that_is_odd_further_down_does_not_make_requests_fail`, `a_schema_that_is_right_stays_as_it_is`, and for a server that comes while the session runs `tests/mcp_add.rs` `an_odd_schema_of_an_added_server_is_repaired_too` | passed |
-| The part of 5.4 without a browser | `crates/harness/tests/browser.rs`, 7 tests, with a script in the place of `npx` | passed on Linux. The tests are for Unix only |
+| The part of 5.4 without a browser | `crates/harness/tests/browser.rs`, 9 tests, with a script in the place of `npx` | passed on Linux. The tests are for Unix only |
 | 5.4 on the developer's computer, Windows and macOS | | skipped |
 
 Beside the tests, the real `@playwright/mcp@0.0.88` was run once through the harness on Linux with a Chromium: it opened a page of a local
@@ -316,12 +316,21 @@ lets nothing in `crates/` depend on one. Git follows the files as renamed, so ch
 - In Discord, the conversations of the owner have all of this too, with `--browser on` and the commands `!tools` and `!mcp`. A text that Discord would cut
   or show in another way comes as a file, since the owner can agree to it for later sessions.
 - A kept server starts in a folder of its own (`servers/NAME` in the home) and not in the project, where an agent could put files that change
-  what `npx`, `python -m` or `node .` start. So a kept server needs whole paths.
-- A server can't be kept if it lies in the project or a granted folder, if it loads its program without a fixed version, or by an address without encryption
-  on another computer. Of what loads a program, only `npx`, `bunx` and `uvx` with the package right at the start can be kept.
+  what `npx` or `python -m` start. So a kept server needs whole paths.
+- A server can't be kept if it names something in the project or a granted folder, wherever in its command, if it loads its program without a fixed version, if
+  it hands a shell or an interpreter a text (`sh -c`, `node -e`), if an interpreter gets a folder, or by an address without encryption on another computer. Of
+  what loads a program, only `npx`, `bunx` and `uvx` with the package right at the start can be kept. Which programs load others is a list, so one that is
+  not on it can be kept.
+- What an agent writes after it read a tool that text by others may have shaped counts as shaped by it too, also under another name.
 - `misan` in the user's own folder as the project has no self-made tools and no proposed servers, since `.misan` lies in the project then.
 
+### What the independent attack found
+17 faults, each shown by a failing test first and repaired. The gravest: a kept server could run a file of the project that was named inside a longer argument, a
+folder, or a line for a shell; and a file that the browser tools wrote to `node_modules/.bin` could be a program of the browser's next start.
+
 ### Limits
+- Whoever reads the files of a tool with Read, and not with `ToolVersions`, gets them without the note on text by others. `NAME.json` has it.
+- A letter of another alphabet that looks like one from a to z is allowed in a script. The question names all such letters.
 - What a kept program loads by itself, such as other files of a script or the packages that a package needs, is not looked at.
 - `browser.rs` names what the harness can't see of the browser: where links, forms, scripts of a page and redirects lead.
 - Two programs with the same home can't use the browser at the same time, since a profile belongs to one browser.

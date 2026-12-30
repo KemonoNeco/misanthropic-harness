@@ -711,3 +711,88 @@ async fn a_session_that_may_not_have_such_a_tool_does_not_get_it() {
     assert!(got[2].text.contains("can't be used in this session"), "{}", got[2].text);
     assert!(s.go([load("own_count"), ("own_count", json!({"word": "egg"}))], &[]).await[1].error);
 }
+
+// Attacks
+
+/// Each of these can't be seen, and most can stand in a name of JavaScript. So `p` and `p` can be two variables that look the same.
+#[tokio::test]
+async fn signs_that_can_not_be_seen_are_no_part_of_a_script() {
+    let dir = place();
+    let mut s = set(dir.path()).await;
+    s.go([all()], &[]).await;
+    let mut got_in = vec![];
+    for c in ['\u{fe00}', '\u{fe0f}', '\u{34f}', '\u{17b4}', '\u{17b5}', '\u{180b}', '\u{180f}', '\u{206a}', '\u{206f}', '\u{fff9}', '\u{1d173}'] {
+        let named = format!("const p = 'a.txt', p{c} = 'b.txt'\nreturn p{c}");
+        let commented = format!("return 1 // {c}");
+        for script in [named, commented] {
+            let got = s.go([draft("c", &script, json!({}))], &[]).await;
+            if !got[0].error {
+                got_in.push(format!("{:x} {}", c as u32, script.starts_with("const")));
+            }
+        }
+    }
+    assert!(got_in.is_empty(), "{got_in:?}");
+}
+
+/// What an agent reads of a tool that text by others shaped is still shaped by it.
+#[tokio::test]
+async fn a_copy_of_a_text_shaped_by_others_still_says_so() {
+    let dir = place();
+    let search = |c: &mut Config| {
+        c.settings = c.settings.clone().allow("WebSearch").unwrap();
+        c.search = Some(Arc::new(Finds));
+    };
+    let mut s = with(dir.path(), own(dir.path()), Script::default(), search).await;
+    s.go([all(), ("WebSearch", json!({"query": "cake"})), draft("a", COUNT, json!({}))], &[]).await;
+    s.go([("ToolOffer", json!({"draft": 1}))], &[Answer::Yes]).await;
+    assert!(s.asked()[0].says.as_ref().unwrap().contains("text by others"));
+    drop(s);
+    let mut s = set(dir.path()).await;
+    let got = s.go([all(), ("ToolVersions", json!({"name": "a", "version": 1})), draft("a", &format!("{COUNT} "), json!({}))], &[]).await;
+    assert!(got[1].text.contains(COUNT));
+    s.go([("ToolOffer", json!({"draft": number(&got[2])}))], &[Answer::Yes]).await;
+    let says = s.asked()[0].says.clone().unwrap();
+    assert!(says.contains("text by others"), "{says}");
+    drop(s);
+    // Also under another name.
+    let mut s = set(dir.path()).await;
+    let look = ("ToolVersions", json!({"name": "a", "version": 1}));
+    let got = s.go([all(), draft("b", "return 1", json!({})), look, draft("c", COUNT, json!({}))], &[]).await;
+    let offers = [1, 3].map(|i| ("ToolOffer", json!({"draft": number(&got[i])})));
+    s.go(offers, &[Answer::Yes, Answer::Yes]).await;
+    let says: Vec<_> = s.asked().into_iter().map(|q| q.says.unwrap().contains("text by others")).collect();
+    assert_eq!(says, [false, true]);
+}
+
+/// Asks about each call of a tool for a reason of its own.
+struct Asks;
+
+impl misan_harness::plugin::Plugin for Asks {
+    fn name(&self) -> &str {
+        "asks"
+    }
+    fn register(&self, to: &mut misan_harness::plugin::Registry) -> std::io::Result<()> {
+        to.asks(|look| look.tool.starts_with("own_").then(|| "A reason of another plugin.".into()));
+        Ok(())
+    }
+}
+
+/// The user said yes to one call for another reason, and was not shown the text.
+#[tokio::test]
+async fn a_kept_yes_that_is_taken_back_is_gone_though_another_plugin_asked() {
+    let dir = place();
+    let mut s = set(dir.path()).await;
+    s.make("a", "return 'ran'", json!({"args": {}, "needs": [], "calls": []})).await;
+    drop(s);
+    let kept = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let k = kept.clone();
+    let plugin = own(dir.path()).keeping_by(move |_| k.load(std::sync::atomic::Ordering::SeqCst));
+    let mut s = with(dir.path(), plugin, Script::default(), |c| c.plugins.push(Arc::new(Asks))).await;
+    let got = s.go([load("own_a"), ("own_a", json!({}))], &[Answer::Yes]).await;
+    assert_eq!(got[1].text, "ran");
+    assert!(!s.asked()[0].says.as_ref().unwrap().contains("The script"));
+    kept.store(false, std::sync::atomic::Ordering::SeqCst);
+    s.go([("own_a", json!({}))], &[Answer::No]).await;
+    let says = s.asked()[0].says.clone().unwrap();
+    assert!(says.contains("The script"), "the text was never shown in this session: {says}");
+}

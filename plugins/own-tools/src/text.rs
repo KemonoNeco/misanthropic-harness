@@ -234,6 +234,18 @@ impl Text {
         )
     }
 
+    /// Letters of other alphabets, since two names can look the same with them.
+    fn alike(&self) -> String {
+        let mut all: Vec<char> = self.script.chars().filter(|c| c.is_alphabetic() && *c > '\u{24f}').collect();
+        all.sort();
+        all.dedup();
+        let list: Vec<_> = all.iter().take(20).map(|c| format!("{c} (U+{:04X})", *c as u32)).collect();
+        match all.len() {
+            0 => String::new(),
+            n => format!("\nIt has {n} letters of other alphabets, some of which look like a to z: {}", list.join(", ")),
+        }
+    }
+
     /// All of the text for a reader.
     pub fn shown(&self) -> String {
         let a = &self.about;
@@ -245,11 +257,12 @@ impl Text {
         let args = serde_json::to_string_pretty(&a.args).unwrap_or_default();
         format!(
             "Name: {PREFIX}{}\nWhat the agent says it does: {}\nIt can call: {}. {acts} Each call is checked as one of the \
-             agent's own.\nArguments: {args}\nNeeded ones: {}\nThe script, {} bytes, is all that follows:\n{}",
+             agent's own.\nArguments: {args}\nNeeded ones: {}{}\nThe script, {} bytes, is all that follows:\n{}",
             a.name,
             a.about,
             or(&a.calls, "nothing"),
             or(&a.needs, "none"),
+            self.alike(),
             self.script.len(),
             self.script
         )
@@ -279,6 +292,11 @@ mod tests {
         // A plugin can have reasons of its own to ask, which stand before it.
         assert!(was_asked(Some(&format!("Another reason.\n\n{inner}")), &inner));
         assert!(!was_asked(None, &inner) && !was_asked(Some("something else"), &inner));
+    }
+
+    #[test]
+    fn letters_that_look_like_others_are_named() {
+        assert!(text("const \u{430} = 1").shown().contains("U+0430") && !text("return 'gr\u{fc}n'").shown().contains("alphabets"));
     }
 
     #[test]

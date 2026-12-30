@@ -43,13 +43,13 @@ enum Where {
 }
 
 impl Kept {
-    fn of(s: &Server) -> Result<Kept, String> {
+    fn of(s: &Server, home: &Path) -> Result<Kept, String> {
         let at = match &s.at {
             At::Command { program, args, .. } => Where::Program(std::iter::once(program).chain(args).cloned().collect()),
             At::Url { url, .. } => Where::Url(url.clone()),
         };
         let mut kept = Kept { name: s.name.clone(), at, files: vec![] };
-        for path in kept.names().into_iter().filter(|p| p.is_file()) {
+        for path in kept.names(home).into_iter().filter(|p| p.is_file()) {
             let stamp = stamp(&path).map_err(|e| format!("{} can't be read: {e}", path.display()))?;
             kept.files.push((path, stamp));
         }
@@ -74,9 +74,27 @@ impl Kept {
         all.iter().flat_map(|w| [Some(w.as_str()), w.split_once('=').map(|(_, v)| v)]).flatten()
     }
 
-    /// All files and folders that it names with their whole path.
-    fn names(&self) -> Vec<PathBuf> {
-        self.words().map(PathBuf::from).filter(|p| p.is_absolute() && p.exists()).collect()
+    /// All files and folders that it names, wherever in a word, as in `--config=/a/b` or a line for a shell, and those that lead
+    /// up from the folder in which it starts.
+    fn names(&self, home: &Path) -> Vec<PathBuf> {
+        let Where::Program(all) = &self.at else { return vec![] };
+        let folder = home.join(FOLDER).join(&self.name);
+        let mut found = vec![];
+        for w in all {
+            for (i, _) in w.match_indices('/') {
+                let rest = &w[i..];
+                let end = rest.find(|c: char| c.is_whitespace() || "\"'`,;:|&<>()".contains(c)).unwrap_or(rest.len());
+                found.extend([PathBuf::from(rest), PathBuf::from(&rest[..end])]);
+            }
+            found.extend(w.match_indices("..").map(|(i, _)| folder.join(&w[i..])));
+            // Those of Windows, which begin with a letter and a colon.
+            let drive = |i: &usize| w[..*i].ends_with(|c: char| c.is_ascii_alphabetic()) && w[*i + 1..].starts_with(['\\', '/']);
+            found.extend(w.match_indices(':').map(|(i, _)| i).filter(drive).map(|i| PathBuf::from(&w[i - 1..])));
+        }
+        found.retain(|p| p.is_absolute() && p.parent().is_some() && p.exists());
+        found.sort();
+        found.dedup();
+        found
     }
 
     /// A path that only means something in this project. A kept server doesn't start there.
@@ -97,9 +115,9 @@ impl Kept {
             Where::Program(_) => Subject::Command(&line),
             // Without the port, as rules for web pages have it.
             Where::Url(_) if host.starts_with('[') => Subject::Host(host.split_inclusive(']').next().unwrap_or_default()),
-            Where::Url(_) => Subject::Host(host.split(':').next().unwrap_or_default()),
+            Where::Url(_) => Subject::Host(host.split(':').next().unwrap_or_default().trim_end_matches('.')),
         };
-        let paths = self.names();
+        let paths = self.names(home);
         let words: Vec<_> = paths.iter().map(|p| display(p)).collect();
         let denied = settings.decide("McpAdd", &subject, std::slice::from_ref(&server.name)) == Decision::Deny
             || settings.decide_reading(&words).0 == Decision::Deny;
@@ -114,6 +132,13 @@ impl Kept {
             if changes || settings.in_project(path) {
                 return Some(format!("an agent may change {word} without a question"));
             }
+        }
+        if let Some(new) = paths.iter().find(|p| p.is_file() && self.files.iter().all(|(f, _)| f != *p)) {
+            return Some(format!("{} was not there as you kept it", display(new)));
+        }
+        // Which of the files there it starts with, and whether that is still the same, can't be told.
+        if let Some(folder) = paths.iter().find(|p| p.is_dir()).filter(|_| server.is_interpreted()) {
+            return Some(format!("it runs what lies in the folder {}. Name the file there", display(folder)));
         }
         let is_same = |(path, was): &&(PathBuf, String)| stamp(path).is_ok_and(|now| now == *was);
         let other = self.files.iter().find(|f| !is_same(f));
@@ -231,7 +256,7 @@ impl Keep {
             return Err(format!("You keep a server {name} already. /mcp remove {name} takes that away first."));
         }
         let (server, settings) = self.one_added(name)?;
-        let kept = Kept::of(&server)?;
+        let kept = Kept::of(&server, &self.home)?;
         if let Some(word) = kept.only_there(settings.project()) {
             return Err(format!("{name} can't be kept: {word} is a path in this project, and a kept server starts elsewhere. It needs whole paths."));
         }

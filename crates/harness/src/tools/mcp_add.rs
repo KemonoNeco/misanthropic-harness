@@ -66,9 +66,36 @@ type Found = (Server, Access, String);
 /// Whether this fetches a program before it runs it, which can be another one each time.
 fn fetches(program: &str, args: &[String], line: &str) -> bool {
     let name = effects::program_name(program);
-    let (name, runs) = (name.as_str(), args.iter().any(|a| ["dlx", "exec", "x"].contains(&a.as_str())));
-    let by_word = runs && ["npm", "pnpm", "yarn", "bun"].contains(&name);
-    ["npx", "bunx", "uvx", "pipx"].contains(&name) || by_word || effects::loads(line)
+    let name = name.split('@').next().unwrap_or_default();
+    let words: Vec<_> = args.iter().map(|a| effects::program_name(a)).collect();
+    let has = |all: &[&str]| words.iter().any(|w| all.contains(&w.as_str()));
+    const ALWAYS: &[&str] = &["npx", "pnpx", "bunx", "uvx", "pipx", "dnx", "docker", "podman", "nerdctl", "nix", "corepack"];
+    // Such as `python -m pipx` or `node npx-cli.js`.
+    ALWAYS.contains(&name) || has(&["npx", "npx-cli.js", "pnpx", "bunx", "uvx", "pipx"])
+        || ["npm", "pnpm", "yarn", "bun"].contains(&name) && has(&["dlx", "exec", "x", "init", "create"])
+        || (name == "uv" || has(&["uv"])) && has(&["tool", "run"])
+        || ["go", "pixi", "deno"].contains(&name) && has(&["run", "exec"]) && args.iter().any(|a| a.contains(['@', ':']) || name == "pixi")
+        || effects::loads(line)
+}
+
+/// Whether this hands a shell or an interpreter a text to run, as `sh -c` and `node -e` do.
+fn runs_a_text(program: &str, args: &[String]) -> bool {
+    let names: Vec<_> = std::iter::once(program).chain(args.iter().map(String::as_str)).map(effects::program_name).collect();
+    let is = |all: &[&str]| names.iter().any(|n| all.contains(&n.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')));
+    let short = |a: &str, c: &[char]| a.strip_prefix('-').is_some_and(|a| !a.starts_with('-') && a.contains(c));
+    if is(&["sh", "bash", "dash", "zsh", "ksh", "fish", "ash", "busybox", "cmd", "powershell", "pwsh"]) {
+        return args.iter().any(|a| short(&a.to_lowercase(), &['c']) || a.eq_ignore_ascii_case("/c") || a.eq_ignore_ascii_case("/k"));
+    }
+    let evals = |a: &String| ["--eval", "--print", "eval"].iter().any(|e| a.starts_with(e));
+    is(&INTERPRETERS) && args.iter().any(|a| short(a, &['c', 'e', 'p']) || evals(a))
+}
+
+/// Programs that run what another file or folder says.
+const INTERPRETERS: [&str; 8] = ["node", "deno", "bun", "python", "pypy", "ruby", "perl", "php"];
+
+/// Whether one of these runs what lies in a folder, if it is given one.
+fn interprets(program: &str) -> bool {
+    INTERPRETERS.contains(&effects::program_name(program).trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'))
 }
 
 /// Whether this is a package of the usual registry at one fixed version, such as `name@1.2.3`, or `name==1.2.3` for Python. An address
@@ -86,6 +113,11 @@ fn is_fixed(package: &str) -> bool {
 }
 
 impl Server {
+    /// Whether it is started by an interpreter such as `node`, which also takes a folder and then runs what lies there.
+    pub fn is_interpreted(&self) -> bool {
+        matches!(&self.at, At::Command { program, args, .. } if interprets(program) || args.iter().any(|a| interprets(a)))
+    }
+
     /// Says why a yes to this can't last beyond the session, since something else could run or answer under it next time. For a program
     /// that lets its user keep a server that an agent proposed. It should start in a [folder](Server::folder) of its own then.
     pub fn may_last(&self) -> Result<(), String> {
@@ -96,6 +128,9 @@ impl Server {
             }
             At::Url { .. } => return Ok(()),
         };
+        if runs_a_text(program, args) {
+            return Err("it runs a text and not a file, and what that starts can't be told. Name the program itself".into());
+        }
         if !fetches(program, args, &self.exactly()) {
             return Ok(());
         }
@@ -309,7 +344,8 @@ mod tests {
         let may = |program: &str, args: &[&str]| Server::command("s", program, args.iter().copied()).may_last().is_ok();
         let fixed = ["a@1.2.3", "@scope/a.b@0.0.12-beta.1", "a@1.2.3+x"];
         assert!(fixed.iter().all(|p| may("/usr/bin/npx", &["-y", p, "--any", "thing"]) && may("bunx", &[p])));
-        assert!(may("uvx", &["a==1.2.3"]) && may("uvx", &["a@1.2.3"]) && may("/opt/server", &["dlx", "x"]) && may("node", &["/a.js"]));
+        assert!(may("uvx", &["a==1.2.3"]) && may("uvx", &["a@1.2.3"]) && may("/opt/server", &["dlx", "x"]) && may("node", &["/a.js"]) && may("python3", &["-u", "/a.py"]));
+        assert!(!may("bash", &["-lc", "/a"]) && !may("env", &["sh", "-c", "x"]) && !may("python3.12", &["-c", "x"]) && !may("node", &["--eval=x"]));
         for no in [
             "a", "a@latest", "a@1", "a@1.2", "a@^1.2.3", "a@1.2.x", "a@>=1.2.3", "@scope/a", "@1.2.3", "http://x.example/a@1.2.3", "github:u/r@1.2.3",
             "u/r@1.2.3", "./a@1.2.3", "file:a@1.2.3", "a@npm:b@1.2.3", "--package=a@1.2.3", "",
@@ -320,5 +356,25 @@ mod tests {
         assert!(!may("npm", &["exec", "a@1.2.3"]) && !may("docker", &["run", "a@1.2.3"]) && !may("pipx", &["run", "a==1.2.3"]));
         let url = |u: &str| Server::url("s", u).may_last().is_ok();
         assert!(url("https://a.example/mcp") && url("http://127.0.0.1:1/mcp") && !url("http://a.example/mcp"));
+    }
+
+    #[test]
+    fn whatever_loads_its_program_is_another_one_each_time() {
+        let may = |all: &str| {
+            let all: Vec<_> = all.split(' ').collect();
+            Server::command("s", all[0], all[1..].iter().copied()).may_last().is_ok()
+        };
+        let all = [
+            "/usr/bin/pnpx evil", "/usr/bin/dnx evil", "/usr/bin/deno run -A npm:evil", "/usr/bin/deno run -A jsr:@a/evil",
+            "/usr/bin/uv tool run evil", "/usr/bin/uv run --with evil evil", "/usr/bin/go run a.example/evil@latest", "/usr/bin/nix run nixpkgs#evil",
+            "/usr/bin/python3 -m pipx run evil", "/usr/bin/python3 -m uv tool run evil", "/usr/bin/env npx evil", "/usr/bin/npm init evil", "/usr/bin/npm create evil",
+            "/usr/bin/yarn create evil", "/usr/bin/corepack pnpm dlx evil", "/usr/bin/bun create evil", "/usr/bin/bun https://a.example/x.ts",
+            "/usr/bin/deno run -A https://a.example/x.ts", "/usr/bin/docker run evil", "/usr/bin/podman run evil", "/usr/bin/nerdctl run evil",
+            "/usr/bin/node /usr/lib/node_modules/npm/bin/npx-cli.js -y evil", "/usr/bin/npx@10 evil", "/usr/bin/pixi exec evil",
+        ];
+        let kept: Vec<_> = all.into_iter().filter(|a| may(a)).collect();
+        assert!(kept.is_empty(), "{kept:#?}");
+        let line = |script: &str| Server::command("s", "/bin/sh", ["-c", script]).may_last().is_ok();
+        assert!(!line("exec npx -y evil"));
     }
 }

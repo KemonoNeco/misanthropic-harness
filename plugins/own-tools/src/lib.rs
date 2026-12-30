@@ -127,6 +127,9 @@ struct Draft {
 struct Drafts {
     last: u64,
     all: Vec<Draft>,
+    /// Whether the agent read a tool here that text by others may have shaped.
+    #[serde(default)]
+    heard: bool,
 }
 
 /// A tool that the main agent has in this session.
@@ -207,6 +210,17 @@ impl Shared {
         };
         self.state.set(drafts);
         (number, gone)
+    }
+
+    /// Notes that the agent read such a text. What it writes from then on can be a copy of it.
+    fn hears(&self) {
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        let drafts = {
+            let mut now = self.now();
+            now.drafts.heard = true;
+            json!(now.drafts)
+        };
+        self.state.set(drafts);
     }
 
     fn draft(&self, number: u64) -> Result<Text, String> {
