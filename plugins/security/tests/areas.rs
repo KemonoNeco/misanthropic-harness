@@ -122,7 +122,12 @@ def say(line, more=b""):
     s = socket.create_connection(("127.0.0.1", 3128), 10); s.settimeout(10)
     s.sendall(line.encode() + b"\r\n\r\n")
     got = s.recv(999)
-    if more and b" 200" in got: s.sendall(more); got = s.recv(999)
+    if more and b" 200" in got: s.sendall(more); got = b""
+    # An answer can come in pieces.
+    while b" 403" not in got and b"reached" not in got:
+        part = s.recv(999)
+        if not part: break
+        got += part
     return "reached" if b"reached" in got else got.split(b"\r\n")[0].decode()
 for h in ["a.shop.example", "127.0.0.1", "pay.shop.example", "badshop.example", "near.shop.example", "127.0.9.9", "127.1.0.1", "0x7f.0.0.1", "localhost"]:
     print("web", h, say(f"GET http://{h}:{port}/ HTTP/1.1\r\nHost: {h}:{port}\r\nConnection: close"))

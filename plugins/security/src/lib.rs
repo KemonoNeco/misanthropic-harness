@@ -139,6 +139,12 @@ impl Security {
         self
     }
 
+    /// Runs commands in this one, whatever it was made with.
+    pub fn room(mut self, room: Room) -> Security {
+        self.room = Some(room);
+        self
+    }
+
     pub fn import(mut self, import: Import) -> Security {
         self.import = Some(import);
         self

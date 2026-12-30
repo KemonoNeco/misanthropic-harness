@@ -39,6 +39,7 @@ A request may take 30 seconds, and 5 MB of its answer are read.
 
 ## Good to know
 
+- `tests/practice.rs` runs a whole test in a network of containers. The tests that need Docker say SKIPPED without it, and then count as passed.
 - Commands need Docker or Podman, and an image that you build: `docker build -t misan-security plugins/security/image`. Without it, all else works.
 - With `raw`, a command can send anything to a listed port, and nobody reads it. So each such command asks.
 - SYN scans, UDP and ping don't work in there.

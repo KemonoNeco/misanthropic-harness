@@ -6,6 +6,7 @@ use crate::targets::Frozen;
 use misan_database::{random, Database, Error};
 use misan_plugin_goals::{Kind, NewNode, NodeId, Pointer, State, Task, TaskId, What, Words};
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 /// The steps never change once they were in use.
 const STEPS: &[&str] = &["
@@ -64,6 +65,9 @@ const STEPS: &[&str] = &["
 pub struct Map {
     pub task: Task,
     pub node: NodeId,
+    /// Where the texts of a test count as read, since they are by targets and from no other folder. Without one, nobody would know where they are
+    /// from, and then no model gets them.
+    pub folder: PathBuf,
 }
 
 /// By kind and name of a thing: who found it, and what was said of it.
@@ -125,8 +129,9 @@ impl Records {
         self.db.work(|w| w.run("INSERT INTO security_tests (id, task, targets) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING", &[&id, &of, &list]))?;
         // The names in the map are those that targets and others gave.
         let text = format!("The security test {id} may reach these and nothing else: {names}. What it finds is in the map.");
-        let node = task.add(&NewNode { from_others: true, ..NewNode::new(&format!("security test {id}"), Kind::Fact, &text) })?;
-        Ok((id, Map { task, node }))
+        let folder = PathBuf::from(task.view().info()?.project);
+        let node = task.add(&NewNode { from_others: true, folders: vec![folder.clone()], ..NewNode::new(&format!("security test {id}"), Kind::Fact, &text) })?;
+        Ok((id, Map { task, node, folder }))
     }
 
     /// Puts these into the map of the goal, parents first. Gives those that are new.
@@ -157,7 +162,7 @@ impl Records {
         let text = format!("Finding {} ({}): {}", f.id, f.severity, f.title);
         let goals: Vec<_> = map.task.view().graph()?.nodes.into_iter().filter(|n| n.kind == Kind::Goal && n.state == State::Open).collect();
         let links = if let [one] = goals.as_slice() { vec![(What::Supports, one.id)] } else { vec![] };
-        let new = NewNode { from_others: true, links, things: vec![there.clone()], ..NewNode::new(&format!("finding {}", f.id), Kind::Fact, &text) };
+        let new = NewNode { from_others: true, folders: vec![map.folder.clone()], links, things: vec![there.clone()], ..NewNode::new(&format!("finding {}", f.id), Kind::Fact, &text) };
         let node = map.task.add(&new)?;
         map.task.about(node, &[there])?;
         let why = match f.state.as_str() {
@@ -165,7 +170,7 @@ impl Records {
             "gone" => "It was there, and is gone at the last retest.",
             _ => return Ok(()),
         };
-        map.task.set(node, State::Counts, Words { text: why.into(), from_others: true, folders: vec![] })
+        map.task.set(node, State::Counts, Words { text: why.into(), from_others: true, folders: vec![map.folder.clone()] })
     }
 
     /// Keeps what the agent proposes, and what came of the harness's own try. Only one that is there makes it confirmed. Gives its number.
