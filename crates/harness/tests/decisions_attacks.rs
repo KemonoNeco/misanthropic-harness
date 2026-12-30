@@ -449,7 +449,7 @@ async fn strange_input_to_a_search_and_to_the_table() {
     let old = UNIX_EPOCH.checked_sub(Duration::from_secs(9_999_999));
     assert_eq!(p.found(&Wanted { from: old, ..Wanted::default() }).len(), 2);
     assert_eq!(p.export(&Wanted::default(), Format::JsonLines).split_terminator('\n').count(), 2);
-    assert!(cells(&p.export(&Wanted::default(), Format::Csv)).iter().all(|r| r.len() == 14));
+    assert!(cells(&p.export(&Wanted::default(), Format::Csv)).iter().all(|r| r.len() == 15));
 }
 
 /// Stops the turn together with the answer.

@@ -39,8 +39,12 @@ Each has a test that failed before.
 ## For the programs: a command `/decisions`
 Nothing is built for it. All of it is in `misan_harness::decisions`, on the `Store` that the program has open:
 - `store.decisions(&Wanted { words, tool, decider, decided, session, from, to }, before, most)` gives the newest first. For the next page, `before` is the `id` of the last one.
+- `store.note_decision(what, &input, decided, (decider, who), why)` notes what was decided **outside of a session and of the guard**, such as `/tools keep` and `/mcp remove`, which
+  the user types (step 5), or a change that the bridge refuses since a setting closes it (N61). Its `session` is empty, so it stays when sessions are deleted, as the yes
+  does. For programs only. If it gives an error, the line may be there all the same.
 - `store.export_decisions(&Wanted, &mut file, Format::JsonLines | Format::Csv)` writes the oldest first, and gives their number.
-- `Decision` has `at, tool, input, decided, decider, who, why, asked, took_ms`. `Decider::name()` and `Outcome::name()` give the words. The texts are made up by models in
+- `Decision` has `at, tool, input, decided, decider, who, why, asked, took_ms, part_of, says`. `says` is what the question told the user beside the
+  arguments, such as the whole script of a tool that an agent offers (up to 30,000 bytes). `Decider::name()` and `Outcome::name()` give the words. The texts are made up by models in
   part, so show them as the questions are shown, without control characters.
 - Both block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
 - Whoever answers in the user's place, in `Approver::ask` or `Reviewer::review`, calls `guard::decided_by(Decider::Model or Rule, name)` in the same task, or it counts as a person.
@@ -77,6 +81,8 @@ Tried in a local merge with steps 5 and 3 (a238cea, 13d6da5). It builds, and the
 - **Step 3, `Proofs::watch`:** `to.part_of().set(Some(&format!("goal {}", self.task.view().id())))`. A session that goes on after its goal has to set it back to `None`.
 - **Step 3, `Reviews` in `plugins/goals/src/meter.rs`:** `decided_by(Decider::Rule, "budget of the goal")` before the verdict when the budget is used up. The test of the list demands it.
 - **Step 5, `Own::plan` in `plugins/own-tools/src/tools.rs`:** without a question, `Plan { agreed: Some(format!("version {v} of {name}")), ..Access::Own.into() }`.
+- **A yes that also covers the workers of a goal** (decided by the developer, built by step 5): set `Plan::agreed` to all of it, such as "version 2 of own_it, in session S, for goal
+  7". The entry then shows the user as who decided, with the goal and the session of the yes. `part_of` has the goal beside it.
 - **MCP servers:** a proposal always asks, so it has its line. A kept server starts with the session and is no call, and each call of its tools is decided as any other.
 - **Terminal:** nothing to do. One yes to a line with its answers is one line, whose `input` has the answers.
 - **Containers (step 4):** nothing to do if their calls have `Access::Within`. Another way without a question needs a `Passes`.
@@ -89,9 +95,10 @@ Tests to add once they are joined (the first two passed in the trial):
 3. `plugins/goals`: a goal with two workers has the decisions of both under one `part_of`, and a second goal none of them.
 4. `plugins/security`: a call within an agreed test, and one beside it.
 
-**Open:** two places decide without the guard, so they have no line.
-- The bridge (N61) refuses changes unless the user allowed them in a setting. Its calls come from another program and belong to no session, so nothing would delete their lines.
-- The onlooker of step 3 judges with an agent that is not saved. It can only read.
+5. `plugins/keep`: `/tools keep` and `/tools ask` each leave a line without a session, and the bridge one for a change that it refuses (`Store::note_decision`).
+6. `plugins/own-tools`: the line of ToolOffer has the whole script in `says`, and each call that a self-made tool makes has a line of its own.
+
+**Open:** the onlooker of step 3 judges with an agent that is not saved, so what is decided about its calls has no line. It can only read.
 
 ## Changes outside of the new module
 - `agent.rs`: saves the decisions in the same step as the call, before it starts. `guard.rs`: notes who decided (`note`, `made`, `decided_by`, `Answer::Late`).
@@ -102,6 +109,7 @@ Tests to add once they are joined (the first two passed in the trial):
 - If a model passes a call on to the user, its line is saved together with their answer. If the program ends while that question is open, it is missing. No call ran then.
 - In auto mode, a "dangerous" or "unclear" by the model before a question to the owner has no line of its own, only what the owner said.
 - Sessions that save nothing have no history. So have reviews of `growth` and rounds of `heartbeat`.
+- Nothing deletes the lines without a session.
 - "The oldest first" goes by the order in which the lines were saved, which can differ from the time if the database was away.
 - The arguments are cut at 100,000 bytes and long texts in them in the middle, which is said there. The saved conversation has them.
 - The search uses the database, tables, steps, pages and deletion of the store. It doesn't use the index of words of the conversation search: that knows whole words

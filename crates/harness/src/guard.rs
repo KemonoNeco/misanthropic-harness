@@ -948,6 +948,8 @@ fn hex(number: u64) -> String {
 
 /// Bytes that the history keeps of a call's arguments at most, of a reason, and of a tool's name, which a model can make up.
 const NOTED_BYTES: (usize, usize, usize) = (100_000, 10_000, 200);
+/// And of what a question said. The scripts that agents offer have up to 16,000.
+const SAID_BYTES: usize = 30_000;
 
 /// A line for the history, without keys. They go first, since a cut could leave a half of one. `hide` also takes the halves that an earlier
 /// cut left, such as that in the reason of a model.
@@ -987,7 +989,13 @@ fn made(
         asked,
         took_ms: took.as_millis() as i64,
         part_of: None,
+        says: None,
     }
+}
+
+/// The same for what was decided where no guard is.
+pub(crate) fn decided_outside(what: &str, input: &Value, decided: Outcome, by: (Decider, String), why: Option<String>) -> Made {
+    made(&without_keys, (what, input, String::new()), decided, by, (why, None), Duration::ZERO)
 }
 
 /// A call that needs no question passes by this rule, or by an earlier yes of the user to just this.
@@ -1886,6 +1894,9 @@ impl Guard {
         let (answer, saw, by, _) = with_how(approver.ask(&q)).await;
         let (outcome, by, said) = answered(&answer, by);
         let noted = self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
+        if let (Some(line), Some(says)) = (self.decided.as_mut().and_then(|d| d.last_mut()), &q.says) {
+            line.says = Some(shorten(&clean(says.clone(), std::slice::from_ref(&self.settings.env.hidden)), SAID_BYTES));
+        }
         let decision = match &answer {
             Answer::Yes => (Decided::Allowed, None),
             Answer::No => (Decided::Blocked, None),

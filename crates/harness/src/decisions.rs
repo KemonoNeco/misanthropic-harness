@@ -5,9 +5,10 @@
 //! Each step of deciding has its line, so a call that a model passed on to the user has two, with the same [`Decision::call`].
 
 use crate::agent::shorten;
+use crate::guard;
 use crate::layers::utc;
 use crate::store::db::{values, Row, Step, Value as Bound, Wrong};
-use crate::store::{failed, json, millis, time, Store};
+use crate::store::{failed, json, millis, new_id, time, Store};
 use crate::tools::words;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,7 +23,7 @@ pub(crate) const TABLE: &str = "
         call TEXT NOT NULL, tool TEXT NOT NULL, input TEXT NOT NULL,
         decided TEXT NOT NULL CHECK (decided IN ('allowed', 'refused', 'passed on', 'no verdict')),
         decider TEXT NOT NULL CHECK (decider IN ('person', 'rule', 'model', 'time limit', 'nobody')),
-        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, PRIMARY KEY(id, session)
+        who TEXT NOT NULL, why TEXT, asked TEXT, took_ms BIGINT NOT NULL, part_of TEXT, says TEXT, PRIMARY KEY(id, session)
     ) PARTITION BY HASH(session);
     CREATE INDEX decisions_by_session ON decisions(session, id);
     CREATE INDEX decisions_by_work ON decisions(part_of, id) WHERE part_of IS NOT NULL;
@@ -32,9 +33,10 @@ pub(crate) const TABLE: &str = "
         END LOOP;
     END $$;
     ALTER TABLE decisions ALTER agent SET STATISTICS 0, ALTER tool SET STATISTICS 0, ALTER input SET STATISTICS 0,
-        ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0, ALTER part_of SET STATISTICS 0;
+        ALTER who SET STATISTICS 0, ALTER why SET STATISTICS 0, ALTER part_of SET STATISTICS 0,
+        ALTER says SET STATISTICS 0;
 ";
-const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of";
+const COLUMNS: &str = "id, session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says";
 /// Rows that are read at once.
 const PAGE: usize = 200;
 
@@ -142,8 +144,8 @@ pub(crate) struct Made {
     pub why: Option<String>,
     pub asked: Option<String>,
     pub took_ms: i64,
-    #[serde(default)]
     pub part_of: Option<String>,
+    pub says: Option<String>,
 }
 
 /// A line of the history. Known keys, and what has the form of one, are left out.
@@ -151,6 +153,7 @@ pub(crate) struct Made {
 pub struct Decision {
     /// Later ones have higher numbers.
     pub id: i64,
+    /// Empty for what was decided outside of one, see [`Store::note_decision`].
     pub session: String,
     /// The sub-agent that made the call, or empty.
     pub agent: String,
@@ -173,6 +176,8 @@ pub struct Decision {
     pub took_ms: i64,
     /// The larger work that the session belonged to then, such as a goal. See [`PartOf`].
     pub part_of: Option<String>,
+    /// What the question said beside the arguments, such as the whole text of a tool that the agent offers.
+    pub says: Option<String>,
 }
 
 fn as_utc<S: serde::Serializer>(at: &SystemTime, to: S) -> Result<S::Ok, S::Error> {
@@ -209,12 +214,13 @@ pub(crate) fn insert(t: &mut Step, session: &str, agent: &str, data: &str) -> Re
     // A key can have the same text as one of our own words, and then it can't be read. It must not hold up all else that is saved.
     let made: Made = serde_json::from_str(data).unwrap_or_else(|_| Made {
         at: millis(SystemTime::now()), call: String::new(), tool: String::new(), input: data.into(), decided: Outcome::NoVerdict,
-        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None,
+        decider: Decider::Rule, who: "unreadable".into(), why: None, asked: None, took_ms: 0, part_of: None, says: None,
     });
-    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)";
+    let sql = "INSERT INTO decisions(session, agent, at, call, tool, input, decided, decider, who, why, asked, took_ms, part_of, says)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)";
     t.run(sql, values![session, agent, made.at, &made.call, &made.tool, &made.input.to_string(), made.decided.name(),
-        made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms, made.part_of.as_deref()]).map(drop)
+        made.decider.name(), &made.who, made.why.as_deref(), made.asked.as_deref(), made.took_ms, made.part_of.as_deref(),
+        made.says.as_deref()]).map(drop)
 }
 
 fn decision(r: &Row) -> Result<Decision, Wrong> {
@@ -237,6 +243,7 @@ fn decision(r: &Row) -> Result<Decision, Wrong> {
         asked: r.maybe(11)?,
         took_ms: r.number(12)?,
         part_of: r.maybe(13)?,
+        says: r.maybe(14)?,
     })
 }
 
@@ -245,7 +252,7 @@ fn holds(d: &Decision, wanted: &[String]) -> bool {
     if wanted.is_empty() {
         return true;
     }
-    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), d.part_of.as_deref().unwrap_or(""), ""].join("\n");
+    let mut all = [&*d.tool, &d.agent, &d.call, &d.who, d.why.as_deref().unwrap_or(""), d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""), ""].join("\n");
     words(&d.input, &mut all);
     numbers(&d.input, &mut all);
     let all = small(&all);
@@ -303,6 +310,20 @@ fn csv(cells: &[&str]) -> String {
 }
 
 impl Store {
+    /// Notes what was decided outside of a session, where no guard is: `what` it was, such as a command that the user typed, with its details in
+    /// `input`, how it was decided, and by whom. The line has an empty session, so it stays when sessions are deleted.
+    ///
+    /// For programs only: no tool of an agent may lead here. Like all lines, it allows nothing. What has the form of a key is left out, but
+    /// the program has to leave out the keys that only it knows.
+    pub fn note_decision(&self, what: &str, input: &Value, decided: Outcome, (decider, who): (Decider, &str), why: Option<&str>) -> io::Result<()> {
+        let made = Made { call: new_id(), ..guard::decided_outside(what, input, decided, (decider, who.into()), why.map(String::from)) };
+        self.db().work(|t| {
+            // This runs again if the line to the database broke off, perhaps after it was saved.
+            let there = t.row("SELECT 1 FROM decisions WHERE session = '' AND call = $1", values![&made.call], |_| Ok(()))?;
+            if there.is_none() { insert(t, "", "", &json(&made)) } else { Ok(()) }
+        }).map_err(failed)
+    }
+
     /// The decisions about calls, the newest first. For the next page, `before` is the number of the last one of this.
     pub fn decisions(&self, wanted: &Wanted, before: Option<i64>, most: usize) -> io::Result<Vec<Decision>> {
         let mut found = vec![];
@@ -327,7 +348,7 @@ impl Store {
                 Format::Csv => csv(&[
                     &d.id.to_string(), &d.session, &d.agent, &utc(d.at), &d.call, &d.tool, &d.input.to_string(), d.decided.name(),
                     d.decider.name(), &d.who, d.why.as_deref().unwrap_or(""), d.asked.as_deref().unwrap_or(""), &d.took_ms.to_string(),
-                    d.part_of.as_deref().unwrap_or(""),
+                    d.part_of.as_deref().unwrap_or(""), d.says.as_deref().unwrap_or(""),
                 ]),
             };
             n += 1;

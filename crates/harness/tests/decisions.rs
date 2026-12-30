@@ -377,7 +377,7 @@ async fn the_server_keeps_no_samples_of_what_was_decided() {
     let p = place();
     p.store();
     let sql = "SELECT count(*)::text FROM pg_attribute a JOIN pg_class c ON c.oid = attrelid WHERE relnamespace = 'misan'::regnamespace
-               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent', 'part_of')";
+               AND relname ~ '^decisions(_[0-9]+)?$' AND attstattarget IS DISTINCT FROM 0 AND attname IN ('tool', 'input', 'who', 'why', 'agent', 'part_of', 'says')";
     assert_eq!(stores::ask(&p.folder, sql), "0");
 }
 
@@ -422,14 +422,18 @@ async fn an_earlier_yes_counts_as_the_users_and_allows_nothing() {
         ("Kept", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Own.into() }), ("Own", || Access::Own.into()),
         ("Fenced", || Access::Within(Paths::project(Path::new("/"))).into()),
         ("Out", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Outside.into() }),
-        ("Always", || Plan { agreed: Some("version 2 of the tool x".into()), always_ask: true, ..Access::Own.into() }),
+        ("Always", || Plan { agreed: Some("version 2 of the tool x".into()), always_ask: true, says: Some("return 'walnut Zebra-77-stripes'".into()), ..Access::Own.into() }),
         ("Closed", || Plan { agreed: Some("version 2 of the tool x".into()), ..Access::Own.into() }),
     ];
     let list = tools.iter().map(|(name, _)| (*name, json!({}))).collect();
     drop(p.does(list, |c| {
         c.plugins.push(Arc::new(Adds(tools)));
         c.settings = c.settings.clone().deny("Closed").unwrap();
+        c.settings.hide_key("ZOO", "Zebra-77-stripes");
     }).await);
+    // What they were shown is there too, as far as it is no key.
+    let shown = p.found(&Wanted { words: "walnut".into(), ..Wanted::default() });
+    assert_eq!(shown.iter().map(|d| (d.tool.as_str(), d.says.as_deref())).collect::<Vec<_>>(), [("Always", Some("return 'walnut [hidden: ZOO]'"))]);
     let all: Vec<_> = p.all().into_iter().map(|d| (d.tool, d.decider, d.decided, d.who)).collect();
     use Decider::{Person, Rule};
     use Outcome::{Allowed, Refused};
@@ -467,7 +471,7 @@ async fn all_decisions_of_a_goal_are_found_together() {
     assert_eq!(p.found(&Wanted { words: "goal two".into(), ..Wanted::default() }).len(), 1);
     assert_eq!(p.export(&goal("goal 7"), Format::JsonLines).matches("\"part_of\":\"goal 7\"").count(), 3);
     let table = cells(&p.export(&goal("goal 7"), Format::Csv));
-    assert_eq!((table[0].last().unwrap().as_str(), table[1].last().unwrap().as_str()), ("part_of", "goal 7"));
+    assert_eq!((table[0][13].as_str(), table[1][13].as_str()), ("part_of", "goal 7"));
 }
 
 /// Each step has the work that went on when it was decided, also if that begins or ends in the middle of a session.
@@ -545,4 +549,28 @@ fn whoever_can_answer_for_the_user_is_known() {
     }
     // Those of the base, which are always there.
     assert!(found >= 5, "{found}");
+}
+
+/// Such as a tool that the user keeps by a command that they type. No session has it, so it goes with none.
+#[tokio::test]
+async fn what_a_program_notes_outside_of_a_session_stays() {
+    let p = place();
+    p.user.will(Answer::Yes);
+    drop(p.does(vec![bash("echo a")], |_| {}).await);
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let input = json!({"name": "own_it", "version": 2, "at": key});
+    p.store().note_decision("/tools keep", &input, Outcome::Allowed, (Decider::Person, "user"), None).unwrap();
+    p.store().note_decision("change by another program", &json!({}), Outcome::Refused, (Decider::Rule, "changes are off"), Some("a setting")).unwrap();
+    let ids = p.ids();
+    assert_eq!((ids.len(), p.all().len()), (1, 3), "it is no session");
+    p.store().delete(&ids[0]).unwrap();
+    assert!(p.store().delete("").is_err());
+    let all = p.all();
+    let who: Vec<_> = all.iter().map(|d| (d.tool.as_str(), d.decider, d.decided, d.who.as_str(), d.session.as_str())).collect();
+    use Decider::{Person, Rule};
+    use Outcome::{Allowed, Refused};
+    assert_eq!(who, [("/tools keep", Person, Allowed, "user", ""), ("change by another program", Rule, Refused, "changes are off", "")]);
+    assert_eq!((all[0].input["version"].as_i64(), all[1].why.as_deref()), (Some(2), Some("a setting")));
+    assert!(!p.export(&Wanted::default(), Format::JsonLines).contains("a1B2a1B2"));
+    assert_eq!(p.found(&Wanted { session: Some(String::new()), ..Wanted::default() }).len(), 2);
 }
