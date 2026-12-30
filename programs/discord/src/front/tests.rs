@@ -519,6 +519,18 @@ async fn the_owners_own_work_can_ask_without_a_limit() {
     assert_eq!(lock(&t.channel.posted).iter().filter(|p| p.contains("left out")).count(), 1);
 }
 
+/// The owner is asked to agree to a draft, so its end must not be missing without a word.
+#[test]
+fn what_plugins_tell_is_shown_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let desk = Arc::new(Desk::new(OWNER, Arc::new(Fake::default())));
+    let discord = Discord::new(desk, OWNER, dir.path().join("data"), None, None, String::new(), Pause::default()).unwrap();
+    let side = discord.stage(THREAD, true, Arc::new(|| OWNER)).unwrap();
+    side.tell(&format!("Draft 1: {}and delete it", "a step, ".repeat(300)));
+    let answer = side.ends("Done.".into());
+    assert!(answer.starts_with("Done.\n-# Draft 1: a step,") && answer.ends_with("and delete it"), "{answer}");
+}
+
 #[test]
 fn what_was_told_before_the_work_begins_is_not_lost() {
     let progress = Progress::default();
@@ -1297,6 +1309,7 @@ async fn a_long_call_through_a_link_shows_where_it_leads() {
         t.desk.click(OWNER, &id, false);
     };
     tokio::join!(t.hear(OWNER, "Write it"), answer);
+}
 
 #[tokio::test(start_paused = true)]
 async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
@@ -1313,7 +1326,6 @@ async fn what_was_refused_during_the_work_is_tried_again_at_its_end() {
     };
     progress.during(THREAD, &channel, looks).await;
     assert_eq!((lock(&fake.posted).clone(), progress.lost()), (vec!["two".to_string(), "one".into()], 0));
-}
 }
 
 #[derive(Default)]
