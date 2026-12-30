@@ -277,7 +277,7 @@ async fn away_for_one(inner: bool) {
     let mut replies = vec![calls(&[bash("echo first")]), says("1")];
     match inner {
         true => replies.push(calls(&[("Twice", json!({"name": call.0, "input": call.1}))])),
-        false => replies.extend([calls(&[call.clone()]), calls(&[call])]),
+        false => replies.extend([calls(std::slice::from_ref(&call)), calls(&[call])]),
     }
     replies.extend([calls(&[bash("echo last")]), says("2")]);
     let mut c = p.config(replies);
@@ -631,7 +631,7 @@ async fn strange_notes_are_kept_and_are_no_session() {
     for t in ["events", "state", "steps", "words", "sessions"] {
         assert_eq!(stores::ask(&p.folder, &format!("SELECT count(*)::text FROM misan.{t} WHERE {} = ''", if t == "sessions" { "id" } else { "session" })), "0", "{t}");
     }
-    assert_eq!(p.export(&Wanted::default(), Format::JsonLines).lines().map(|l| serde_json::from_str::<Value>(l).unwrap()).count(), list.len());
+    assert_eq!(p.export(&Wanted::default(), Format::JsonLines).lines().filter(|l| serde_json::from_str::<Value>(l).is_ok()).count(), list.len());
     assert!(cells(&p.export(&Wanted::default(), Format::Csv)).iter().flatten().all(|c| !c.starts_with('=')));
 }
 

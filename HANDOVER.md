@@ -27,8 +27,8 @@ decision with a call of 400 words in each step on top:
 
 | | half of the steps | 95 of 100 | the slowest |
 |---|---|---|---|
-| before | 5.5 to 5.7 ms | 11.8 to 12.3 ms | 24 to 25 ms |
-| after | 6.5 ms | 12.8 to 13.1 ms | 26 ms |
+| before | 5.5 to 5.7 ms | 11.8 to 12.3 ms | 24 to 26 ms |
+| after | 6.5 to 6.9 ms | 12.9 to 13.3 ms | 25 to 26 ms |
 
 The limit is 50 ms for 95 of 100.
 

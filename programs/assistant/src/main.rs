@@ -1028,7 +1028,7 @@ mod tests {
         let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
         let project = home.path().join("project");
         std::fs::create_dir(&project).unwrap();
-        misan_testkit::decided_by_all(&base.store(), &project).await;
+        misan_testkit::decided_by_all(base.store(), &project).await;
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
         let w = Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
         assert!(w.commands().iter().any(|c| c.name == "decisions"));
