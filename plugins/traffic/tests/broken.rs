@@ -135,8 +135,9 @@ fn these_secrets_go_too() {
 fn cleaning_takes_no_longer_than_the_text_is() {
     let settings = misan_harness::settings::Settings::new(&std::env::temp_dir()).unwrap();
     for (name, piece) in [("key", "key "), ("tag", "<key/>"), ("block", "PRIVATE KEY-----"), ("open tag", "<a "), ("brace", "token={"), ("escaped", "%3Dkey"), ("quote", "<input name=password a=\""), ("code", "code=1&")] {
+        let form = &[("content-type", "application/x-www-form-urlencoded")][..];
         let time = |n: usize| {
-            let (p, start) = (half(&[], &piece.repeat(n / piece.len())), Instant::now());
+            let (p, start) = (half(if name == "code" { form } else { &[] }, &piece.repeat(n / piece.len())), Instant::now());
             Cleaner::default().clean(Passed { at: SystemTime::now(), took: Duration::ZERO, method: "GET".into(), address: "https://a.example/".into(), status: None, outcome: Outcome::Read, sent: p, got: Half::default() }, &|t| settings.without_keys(t));
             start.elapsed()
         };
