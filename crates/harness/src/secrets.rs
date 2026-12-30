@@ -145,14 +145,21 @@ pub(crate) fn without_keys(mut text: String) -> String {
     if has_secret(&text) { LEFT_OUT.into() } else { text }
 }
 
-/// How many bytes of keys are looked for in one text.
+/// How many blocks with private keys, and how many bytes of keys, are looked for in one text.
+const MOST_BLOCKS: usize = 200;
 const MOST_KEYS: usize = 2 << 20;
 
 /// The text without the keys that stand in it as they are.
 fn replaced(text: String) -> String {
     let (mut done, mut rest) = (String::new(), &text[..]);
     // Only what follows is looked at again, since a text can have many of them.
+    let mut blocks = 0;
     while let Some((from, to)) = private_block(rest) {
+        // Whoever writes a page full of them wants something else than to show it, and what stands between them could be a part of one.
+        blocks += 1;
+        if blocks > MOST_BLOCKS {
+            return LEFT_OUT.into();
+        }
         done = done + &rest[..from] + LEFT_OUT;
         rest = &rest[to..];
     }

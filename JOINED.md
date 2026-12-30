@@ -61,6 +61,5 @@ Each merge says in its message how it was resolved. These repairs are not on the
 - `it_finds_all_words_and_nodes_and_says_what_it_does_not_show` fails each time, on `plan-step-3` at caf7726 alone too. Goals.
 - Each look at the proof of a goal counts a request that nobody makes (`Repeats` in plugins/goals/src/engine.rs), about 3,200 tokens in the test. Goals.
 - `all_agents_draw_from_one_budget` and `agents_that_ask_at_the_same_time_do_not_pass_the_budget_together` count too much now and then under load. Goals.
-- `the_user_hears_of_it_also_if_the_turn_is_stopped_just_then` in plugins/budget failed once in a whole run, not in 8 runs alone. Money.
 
 Nothing here ran on Windows, macOS or with a real model.
