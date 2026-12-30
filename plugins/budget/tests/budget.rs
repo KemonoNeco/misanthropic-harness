@@ -6,7 +6,7 @@ use misan_database::{Database, Place};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request, Usage};
 use misan_harness::plugin::Plugin;
-use misan_plugin_budget::{Budget, Money, Paid, Price};
+use misan_plugin_budget::{Budget, Money, Month, Paid, Price, Purpose};
 use misan_testkit::{says, Kit};
 use serde_json::json;
 use std::path::{Path, PathBuf};
@@ -280,17 +280,32 @@ impl Model for Charges {
     }
 }
 
+/// As the retries of an agent do, but without long waits.
+async fn asks_until_there_is_room(paid: &Paid) -> Result<Reply, ModelError> {
+    loop {
+        match ask(paid, "x", None).await {
+            Err(e) if e.kind == ErrorKind::RateLimit => tokio::time::sleep(Duration::from_millis(3)).await,
+            done => return done,
+        }
+    }
+}
+
 /// One of the two programs. As a test of its own it does nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_of_the_two_programs() {
     let Some(part) = std::env::var_os(PART) else { return };
     let part = part.into_string().unwrap();
-    let (home, server) = part.split_once('|').unwrap();
+    let [home, server, purpose] = part.split('|').collect::<Vec<_>>().try_into().unwrap();
     let home = Path::new(home);
     let place = if server.is_empty() { testing::place(home) } else { Place::own(testing::start_in(Path::new(server), &testing::folder()).unwrap()) };
     let db = Database::open(place).unwrap();
-    let budget = Budget::open(&db, &home.join("budget"), LIMIT, 0).unwrap();
-    let paid = Paid::new("cloud", "s.example", Arc::new(Charges(home.into())), budget, PRICE).holds(100_000).replies(10_000);
+    // For a purpose, its own limit is the lower one.
+    let month = if purpose.is_empty() { LIMIT } else { Money::dollars(50) };
+    let budget = Budget::open(&db, &home.join("budget"), month, 0).unwrap();
+    let paid = Paid::new("cloud", "s.example", Arc::new(Charges(home.into())), budget.clone(), PRICE).holds(100_000).replies(10_000);
+    // An agent and its helper, each with a model of its own.
+    let helper = Paid::new("helper", "h.example", Arc::new(Charges(home.into())), budget, PRICE).holds(100_000).replies(10_000);
+    let all = if purpose.is_empty() { vec![paid] } else { [paid, helper].map(|p| p.for_purpose(purpose)).into() };
     // Both begin at once.
     std::fs::write(home.join(format!("ready-{}", std::process::id())), "").unwrap();
     while !home.join("go").exists() {
@@ -298,12 +313,12 @@ async fn one_of_the_two_programs() {
     }
     let (mut went, mut refused, mut failed) = (0, 0, 0);
     // Five at a time, as an agent and its helpers would.
-    let all = (0..REQUESTS).map(|_| ask(&paid, "x", None));
+    let all = (0..REQUESTS as usize).map(|n| asks_until_there_is_room(&all[n % all.len()]));
     let all: Vec<_> = futures::StreamExt::collect(futures::StreamExt::buffer_unordered(futures::stream::iter(all), 5)).await;
     for one in all {
         match one {
             Ok(_) => went += 1,
-            Err(e) if e.kind == ErrorKind::Rejected && e.message.contains("left of the $0.60") => refused += 1,
+            Err(e) if e.kind == ErrorKind::Rejected && e.message.contains("left of the $0.60 for") => refused += 1,
             Err(e) if e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent") => failed += 1,
             Err(e) => panic!("{e:?}"),
         }
@@ -317,10 +332,10 @@ fn begins(home: &Path, with: &str) -> Vec<PathBuf> {
 }
 
 /// Starts two programs with 50 requests each. `meanwhile` runs once some of them went out.
-fn two_programs(home: &Path, server: &str, meanwhile: impl FnOnce()) -> [u32; 3] {
+fn two_programs(home: &Path, server: &str, purpose: &str, meanwhile: impl FnOnce()) -> [u32; 3] {
     let start = |_| {
         let mut program = std::process::Command::new(std::env::current_exe().unwrap());
-        program.args(["--exact", "one_of_the_two_programs", "--nocapture"]).env(PART, format!("{}|{server}", home.display()));
+        program.args(["--exact", "one_of_the_two_programs", "--nocapture"]).env(PART, format!("{}|{server}|{purpose}", home.display()));
         program.spawn().unwrap()
     };
     let mut programs: Vec<_> = (0..2).map(start).collect();
@@ -363,7 +378,7 @@ fn bill(home: &Path) -> (Money, u32) {
 fn two_programs_share_one_budget() {
     let home = tempfile::tempdir().unwrap();
     let place = testing::place(home.path());
-    let [went, refused, failed] = two_programs(home.path(), "", || {});
+    let [went, refused, failed] = two_programs(home.path(), "", "", || {});
     let (bill, requests) = bill(home.path());
     assert!(bill <= LIMIT, "the service wants {bill}");
     assert!((went, failed) == (requests, 0) && refused > 0 && bill > Money::cents(40), "{went} went, {refused} refused, {bill}");
@@ -378,7 +393,7 @@ fn two_programs_share_one_budget_also_if_the_server_is_killed_meanwhile() {
     // Of its own, since other tests use the one for all.
     let own = Own::new("budget-killed");
     let mut before = 0;
-    let [went, refused, failed] = two_programs(home.path(), own.folder.to_str().unwrap(), || {
+    let [went, refused, failed] = two_programs(home.path(), own.folder.to_str().unwrap(), "", || {
         own.kill();
         before = bill(home.path()).1;
     });
@@ -389,4 +404,48 @@ fn two_programs_share_one_budget_also_if_the_server_is_killed_meanwhile() {
     assert!(went == requests && refused > 0, "{went} went, {refused} refused, {failed} failed, {requests} charged");
     let month = Budget::open(&Database::open(own.place()).unwrap(), home.path(), LIMIT, 0).unwrap().this_month().unwrap();
     assert!(bill <= month.spent() && month.spent() <= LIMIT, "{bill} charged, and the count says {month}");
+}
+
+/// What the purpose and the month say, on a line of their own.
+fn counts(place: Place, home: &Path) -> (Purpose, Month) {
+    let budget = Budget::open(&Database::open(place).unwrap(), &home.join("budget"), Money::dollars(50), 0).unwrap();
+    (budget.purpose("goal 7").unwrap().unwrap(), budget.this_month().unwrap())
+}
+
+#[test]
+fn all_agents_of_a_purpose_share_its_money() {
+    let home = tempfile::tempdir().unwrap();
+    let place = testing::place(home.path());
+    budget(home.path(), Money::dollars(50)).limit_for("goal 7", LIMIT).unwrap();
+    let [went, refused, failed] = two_programs(home.path(), "", "goal 7", || {});
+    let (bill, requests) = bill(home.path());
+    // Not even by one token, and all that there was room for went out.
+    assert!(bill <= LIMIT, "the service wants {bill}");
+    assert_eq!((went, refused, failed, requests), (59, 41, 0, 59), "{bill}");
+    let (purpose, month) = counts(place, home.path());
+    assert_eq!((purpose.spent(), purpose.limit, purpose.ran_out), (bill, LIMIT, true));
+    assert_eq!((month.spent(), &month.models), (bill, &purpose.models));
+    assert!(month.models.values().all(|u| u.requests > 0 && u.unknown == 0) && month.models.len() == 2, "{month}");
+}
+
+/// The same, and the server is killed in the middle.
+#[test]
+fn all_agents_of_a_purpose_share_its_money_also_if_the_server_is_killed_meanwhile() {
+    let home = tempfile::tempdir().unwrap();
+    let own = Own::new("purpose-killed");
+    let budget = Budget::open(&Database::open(own.place()).unwrap(), &home.path().join("budget"), Money::dollars(50), 0).unwrap();
+    budget.limit_for("goal 7", LIMIT).unwrap();
+    let mut before = 0;
+    let [went, refused, failed] = two_programs(home.path(), own.folder.to_str().unwrap(), "goal 7", || {
+        own.kill();
+        before = bill(home.path()).1;
+    });
+    let (bill, requests) = bill(home.path());
+    assert!(requests > before, "nothing went out after the server was killed");
+    assert!(bill <= LIMIT, "the service wants {bill}");
+    assert!(went == requests && refused > 0, "{went} went, {refused} refused, {failed} failed, {requests} charged");
+    let (purpose, month) = counts(own.place(), home.path());
+    assert!(bill <= purpose.spent() && purpose.spent() <= LIMIT, "{bill} charged, and the count says {purpose}");
+    // Neither was saved without the other.
+    assert_eq!(purpose.models, month.models);
 }

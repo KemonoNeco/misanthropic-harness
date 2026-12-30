@@ -15,12 +15,17 @@
 //!
 //! The highest price of a request is taken before it goes out, and put right after it. At 80% of the limit the user hears of it.
 //! What could pass the limit does not go out.
+//!
+//! Inside that limit, a purpose can have one of its own, such as a goal that several agents work for. [`Budget::limit_for`] sets it, and
+//! each [`Paid`] that was given the name with [`Paid::for_purpose`] draws from it, in whatever session or program.
 
 mod count;
 mod price;
+mod purpose;
 
 pub use count::{Budget, Month, Used};
 pub use price::{Money, Price};
+pub use purpose::Purpose;
 
 use crate::count::No;
 use futures::future::BoxFuture;
@@ -45,6 +50,7 @@ pub struct Paid {
     service: String,
     model: Arc<dyn Model>,
     budget: Budget,
+    purpose: Option<String>,
     price: Price,
     window: u64,
     max_output: u32,
@@ -55,7 +61,7 @@ impl Paid {
     /// `name` stands in the list of costs, with the service that the model is at.
     pub fn new(name: &str, service: &str, model: Arc<dyn Model>, budget: Budget, price: Price) -> Paid {
         let window = model.window().unwrap_or(1_000_000);
-        Paid { name: name.into(), service: service.into(), model, budget, price, window, max_output: 8_192, events: Arc::default() }
+        Paid { name: name.into(), service: service.into(), model, budget, purpose: None, price, window, max_output: 8_192, events: Arc::default() }
     }
 
     /// How many tokens the service lets it hold, with its reply. No request is thought to cost more than that many, so don't give
@@ -71,13 +77,24 @@ impl Paid {
         self
     }
 
+    /// All of its requests are for this purpose, and draw from the limit that [`Budget::limit_for`] set for it, as those of all others
+    /// for it do. Without such a limit, nothing goes out. The names have to be the same letter by letter.
+    pub fn for_purpose(mut self, name: &str) -> Paid {
+        self.purpose = Some(name.into());
+        self
+    }
+
+    fn events(&self) -> std::sync::MutexGuard<'_, Option<Events>> {
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tell(&self, came: Result<Option<String>, String>) {
         let (text, what) = match came {
             Ok(None) => return,
             Ok(Some(text)) => (text, "warning"),
             Err(why) => (format!("What a request cost was not written down. {why}"), "error"),
         };
-        if let Some(e) = &*self.events.lock().unwrap_or_else(PoisonError::into_inner) {
+        if let Some(e) = &*self.events() {
             e.tell(&text, json!({"budget": what}));
         }
     }
@@ -89,7 +106,12 @@ impl Paid {
         let r = Request { max_output: Some(most), ..r };
         let price = self.price.highest(most_tokens(&r).min(self.window), most.into());
         let (budget, name, service) = (self.budget.clone(), self.name.clone(), self.service.clone());
-        let taken = blocking(move || budget.reserve(&name, &service, price)).await;
+        let (purpose, hears) = (self.purpose.clone(), self.events().as_ref().is_some_and(Events::is_heard));
+        let taken = blocking(move || match purpose {
+            Some(p) => budget.reserve_for(&p, hears, &name, &service, price),
+            None => budget.reserve(&name, &service, price),
+        });
+        let taken = taken.await;
         let (warning, taken) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
         self.tell(Ok(warning));
         let mut taken = match taken {
@@ -98,6 +120,14 @@ impl Paid {
                 let limit = self.budget.limit();
                 return Err(no(format!("this request can cost {price}, and {left} are left of the {limit} for this month.")));
             }
+            Err(No::Out { why, tell }) => {
+                if let (true, Some(e)) = (tell, &*self.events()) {
+                    e.tell(&format!("No request goes out for this any more: {why}"), json!({"budget": "used up", "purpose": self.purpose}));
+                }
+                return Err(no(why));
+            }
+            // Like a service that is busy, so whoever asks tries again after a while.
+            Err(No::Busy(why)) => return Err(ModelError { unread: true, ..ModelError::new(ErrorKind::RateLimit, format!("Nothing was sent: {why}")) }),
             Err(No::Failed(why)) => return Err(no(why)),
         };
         taken.sent();
@@ -198,7 +228,7 @@ impl Plugin for Paid {
         if let Some(server) = self.budget.server() {
             to.lock_away(server);
         }
-        *self.events.lock().unwrap_or_else(PoisonError::into_inner) = Some(to.events());
+        *self.events() = Some(to.events());
         Ok(())
     }
 }
