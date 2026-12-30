@@ -10,7 +10,7 @@ mod line;
 use common::*;
 use futures::future::BoxFuture;
 use line::{Between, COMMIT};
-use misan_database::testing::{beside, Own};
+use misan_database::testing::Own;
 use misan_database::{Database, Place};
 use misan_harness::agent::Agent;
 use misan_harness::guard::{Answer, Approver, Case, Reviewer, Verdict};
@@ -647,7 +647,7 @@ impl Plugin for Takes {
             let take = move || {
                 let mut held = held.lock().unwrap();
                 while held.is_none() {
-                    beside(&place, "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype = 'advisory' AND pid <> pg_backend_pid()");
+                    cut_holders(&place);
                     *held = db.hold(&format!("goal {id}")).unwrap();
                 }
             };
