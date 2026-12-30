@@ -40,7 +40,7 @@ const OFFERED: &[(&str, &[&str])] = &[
     ("say what may be tested for weaknesses", &["Targets::of_user()"]),
 ];
 
-/// What the user can choose for who works on a goal, by the field that a program has to fill where it puts a crew together.
+/// What the user can choose for who works on a goal, by the field that has to be filled where a crew is put together.
 const CREW: &[(&str, &str)] = &[
     ("choose a manager who looks at each result", "manager"),
     ("choose who judges a goal", "judge"),
@@ -64,7 +64,11 @@ fn all_that_is_meant_for_the_user_can_be_reached_from_a_program() {
     let said = |code: &str| code.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(|l| [l, "\n"]).collect::<String>();
     let code = said(&code);
     let mut missing: Vec<_> = OFFERED.iter().filter(|(_, ways)| !ways.iter().any(|w| code.contains(w))).map(|(what, _)| what).collect();
-    let crews = said(&source(&["programs/misan/src/goals.rs", "programs/assistant/src/goals.rs"], false));
+    // Both programs leave that to one plugin, which reads it from a file of the user.
+    for program in ["programs/misan/src/goals.rs", "programs/assistant/src/goals.rs"] {
+        assert!(said(&source(&[program], false)).contains("Rooms::new("), "{program} asks nobody who works on a goal");
+    }
+    let crews = said(&source(&["plugins/crew/src"], false));
     missing.extend(CREW.iter().filter(|(_, field)| !fills(&crews, field)).map(|(what, _)| what));
     assert!(missing.is_empty(), "the user can't: {missing:#?}");
 }

@@ -111,7 +111,7 @@ fn plays_with_plan(t: &Told) -> Option<Says> {
         let ran = t.all.split("sh ./test.sh\nIt ").nth(1).unwrap_or("none");
         let why = match () {
             () if !missing.is_empty() => format!("not in the files: {}", missing.join(", ")),
-            () if !ran.starts_with("ended without an error. No agent changed or ran anything after it. The end of its output:\n  | ALL-RIGHT") => {
+            () if !ran.starts_with("ended without an error. No agent changed or ran anything after it began. The end of its output:\n  | ALL-RIGHT") => {
                 format!("the last run of the tests: {}", ran.split(" The end of its output").next().unwrap())
             }
             () => String::new(),
@@ -127,7 +127,7 @@ fn plays_with_plan(t: &Told) -> Option<Says> {
         // What to do about each reason why it is not reached, once.
         for (why, item) in [
             ("not in the files: ITEM-C", "ITEM-C again: write gamma into c.txt"), ("the last run of the tests: FAILED", "TESTS second: run sh ./test.sh"),
-            ("other command ran after it", "TESTS third: run sh ./test.sh"),
+            ("other command ran after it began", "TESTS third: run sh ./test.sh"),
         ] {
             let name = item.split(':').next().unwrap();
             if t.all.contains(why) && !t.all.contains(name) && !t.has_made(name) {
@@ -463,11 +463,11 @@ fn a_plan_is_brought_to_completion_and_not_before_each_point_is_there() {
     let (lie, again) = (items.iter().find(|n| n.text.starts_with("ITEM-C:")).unwrap(), items.iter().find(|n| n.text.contains("again")).unwrap());
     assert!(at("done", lie.id) < at("done", again.id) && at("done", lie.id).is_some(), "{events:?}");
     let looks: Vec<_> = view.tries(graph.nodes[0].id).unwrap().iter().map(|t| (t.passed, t.said.clone())).collect();
-    let reasons = ["not in the files: ITEM-C", "the last run of the tests: FAILED. Files were changed AFTER it, so it says nothing about these. 2 other commands ran after it", "the last run of the tests: ended without an error. Files were changed AFTER it, so it says nothing about these. 1 other command ran after it and may have changed something: echo after >> log", "the tests passed."];
+    let reasons = ["not in the files: ITEM-C", "the last run of the tests: FAILED. Files were changed AFTER it began, so it says nothing about these. 2 other commands ran after it began", "the last run of the tests: ended without an error. Files were changed AFTER it began, so it says nothing about these. 1 other command ran after it began and may have changed something: echo after >> log", "the tests passed."];
     assert!(looks.len() == 4 && looks.iter().zip(reasons).all(|((_, said), why)| said.contains(why)) && looks.iter().map(|l| l.0).eq([false, false, false, true]), "{looks:#?}");
     // The report names the run that the goal rests on, with its number.
     let run = shown.lines().find(|l| l.contains("sh ./test.sh") && l.contains("ended without an error")).unwrap_or_else(|| panic!("{shown}"));
-    assert!(run.contains("No agent changed or ran anything after it."), "{run}");
+    assert!(run.contains("No agent changed or ran anything after it began."), "{run}");
     let n = run.split("call ").nth(1).unwrap().split(' ').next().unwrap();
     assert!(w.says(&["goal", "evidence", "1", "call", n]).contains("ALL-RIGHT"), "{shown}");
     // Nothing was done twice.

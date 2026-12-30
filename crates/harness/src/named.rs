@@ -1359,7 +1359,7 @@ impl Disk {
             self.pattern(folder, whole, false);
         }
         for path in all {
-            if self.is_away(&path) || is_program(&path) {
+            if is_program(&path) {
                 continue;
             }
             let goes_on = rest.starts_with('/') && !is_elsewhere(&path) && path.is_dir() && self.follow(&path, rest, deep + 1);
@@ -1405,22 +1405,15 @@ impl Disk {
         let is_known = self.fits.contains_key(&(folder.to_path_buf(), part.to_string()));
         let Some(all) = self.fitting(folder, part) else { return is_sure && self.found(folder) };
         for path in all.iter().filter(|p| !is_known && p.is_symlink()) {
-            if !self.is_away(path) && !is_program(path) {
+            if !is_program(path) {
                 self.found(path);
             }
         }
         !all.is_empty() && self.found(folder)
     }
 
-    /// Whether this is a link that leads to another computer. It counts by where it leads, and isn't opened, since that alone can send the
+    /// Notes the folder that this is or lies in. A link to another computer counts by itself, and isn't opened, since that alone can send the
     /// user's sign-in there before they were asked.
-    fn is_away(&mut self, path: &Path) -> bool {
-        let there = away(path, 40);
-        let is_away = there.is_some();
-        self.found.extend(there);
-        is_away
-    }
-
     fn found(&mut self, path: &Path) -> bool {
         if is_elsewhere(path) {
             self.found.insert(path.into());
@@ -1436,35 +1429,6 @@ impl Disk {
         self.found.insert(folder);
         true
     }
-}
-
-/// Where a path leads if a link on the way goes to another computer. Nothing is opened for that. A link in a circle counts by itself.
-fn away(path: &Path, hops: u32) -> Option<PathBuf> {
-    let all: Vec<_> = path.components().collect();
-    let mut at = PathBuf::new();
-    for (i, c) in all.iter().enumerate() {
-        if matches!(c, Component::ParentDir) {
-            at.pop();
-            continue;
-        }
-        at.push(c);
-        if !matches!(c, Component::Normal(_)) || !at.is_symlink() {
-            continue;
-        }
-        let Ok(to) = std::fs::read_link(&at) else { continue };
-        let rest: PathBuf = all[i + 1..].iter().collect();
-        let text = to.to_string_lossy();
-        let is_share = text.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(r"\\?\UNC\"));
-        if is_share || cfg!(windows) && (text.starts_with(r"\\") && !text.starts_with(r"\\?\") || text.starts_with("//")) {
-            return Some(to.join(rest));
-        }
-        if hops == 0 {
-            return Some(path.into());
-        }
-        // From here on, the way goes there.
-        return away(&at.parent().unwrap_or(&at).join(to).join(rest), hops - 1);
-    }
-    None
 }
 
 fn ends_word(c: char) -> bool {
@@ -1730,16 +1694,15 @@ mod tests {
     /// Such a link is dead here. On Windows, to open it connects to the other computer.
     #[cfg(unix)]
     #[test]
-    fn a_link_to_another_computer_counts_by_where_it_leads_and_is_not_opened() {
+    fn a_link_to_another_computer_counts_by_itself_and_is_not_opened() {
         let (_dir, at) = place(&["p/src/b"]);
         let p = at.join("p");
         std::os::unix::fs::symlink(r"\\?\UNC\server\share", p.join("away")).unwrap();
         std::os::unix::fs::symlink("../away/bin", p.join("src/tool")).unwrap();
-        let share = PathBuf::from(r"\\?\UNC\server\share");
         for text in ["cat away/a", "cat ./away", "cat aw*/a", "ls *", "cat 'away/a b'", "cd src && cat ../away/a", "D=away; cat $D/a"] {
-            assert!(folders(text, &p).contains(&share), "{text}: {:?}", folders(text, &p));
+            assert!(folders(text, &p).contains(&p.join("away")), "{text}: {:?}", folders(text, &p));
         }
-        assert!(folders("src/tool x", &p).contains(&share.join("bin")));
+        assert!(folders("src/tool x", &p).contains(&p.join("src/tool")));
     }
 
     #[test]

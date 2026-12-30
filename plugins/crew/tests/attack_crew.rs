@@ -203,14 +203,13 @@ async fn holds_one_limit_for_models_with_different_prices() {
     assert!(said.contains("$0.11 of $1.00"), "{said}");
 }
 
-/// Ollama passes such a model on to its own service, whatever its address says.
+/// Ollama passes such a model on to its own service, whatever its address says. So it gets nothing until that is cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn holds_a_model_that_a_server_here_hands_on_gets_nothing() {
     let t = T::new();
     let (url, asked) = server(1);
     let text = format!(r#"{{"models": {{"a": {{"model": "kimi-k2:cloud", "url": "{url}", "window": 8000}}}}, "workers": ["a"], "planner": "a"}}"#);
-    let c = t.crew(t.parts(&text), None).await.unwrap();
-    let messages = [Message::User("ZEBRA".into())];
-    let e = c.workers[0].model.reply(Request { system: "", tools: &[], messages: &messages, max_output: None }, &mut |_| {}).await.unwrap_err();
-    assert!(asked.load(Ordering::SeqCst) == 0 && e.message.contains("Nothing was sent"), "{e}");
+    let clearance = Some(misan_plugin_clearance::Clearance::open(&t.db, "clearance", None, &[]).unwrap());
+    let why = t.crew(Parts { clearance, ..t.parts(&text) }, None).await.err().unwrap();
+    assert!(asked.load(Ordering::SeqCst) == 0 && why.contains("ollama.com may not see"), "{why}");
 }

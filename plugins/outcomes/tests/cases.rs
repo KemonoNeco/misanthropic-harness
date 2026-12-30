@@ -80,7 +80,7 @@ async fn each_kind_of_case_knows_which_messages_of_the_user_it_shows() {
     let mut kinds = BTreeSet::new();
     for id in queue.open().unwrap() {
         let case = queue.case(&id).unwrap();
-        let key: serde_json::Value = serde_json::from_slice(&std::fs::read(log.folder().join(format!("keys/{id}.json"))).unwrap()).unwrap();
+        let key: serde_json::Value = serde_json::from_slice(&std::fs::read(log.folder().join(format!("case-keys/{id}.json"))).unwrap()).unwrap();
         // One request stands for both answers of a comparison.
         let shown = case.pieces.iter().filter(|p| p.who == "user").count() * if case.about == About::Comparison { 2 } else { 1 };
         assert!(shown > 0 && key["shows"].as_array().unwrap().len() == shown, "{case:?} {key}");

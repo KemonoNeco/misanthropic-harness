@@ -209,11 +209,16 @@ impl Approver for Stands {
 
 #[tokio::test]
 async fn whoever_answers_for_the_user_is_not_taken_for_a_person() {
-    for by in [Decider::Model, Decider::Rule] {
+    // A model can only answer what the harness wants a yes for. Any other question is for the user, so nobody answered it.
+    for (by, command, said, name) in [
+        (Decider::Model, "rm -r old", (Decider::Model, Outcome::Allowed), "stand-in"),
+        (Decider::Model, "echo a", (Decider::Nobody, Outcome::Refused), "user"),
+        (Decider::Rule, "echo a", (Decider::Rule, Outcome::Allowed), "stand-in"),
+    ] {
         let p = place();
-        drop(p.does(vec![bash("echo a")], |c| c.approver = Arc::new(Stands(by))).await);
+        drop(p.does(vec![bash(command)], |c| c.approver = Arc::new(Stands(by))).await);
         let all = p.all();
-        assert_eq!((who(&all), all[0].who.as_str()), (vec![(by, Outcome::Allowed)], "stand-in"));
+        assert_eq!((who(&all), all[0].who.as_str()), (vec![said], name), "{by:?}, {command}");
     }
 }
 
@@ -539,16 +544,18 @@ fn whoever_can_answer_for_the_user_is_known() {
     const NOBODY: &str = "nobody";
     /// It calls `decided_by`.
     const SAYS: &str = "says";
+    /// It names the model that said yes in its answer.
+    const NAMES: &str = "names";
     /// A model, whose name the guard asks for.
     const MODEL: &str = "model";
     let known = [
         ("crates/harness/src/guard.rs", "OneAtATime", PASSES), ("crates/harness/src/review.rs", "ModelReviewer", MODEL),
-        ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/apart.rs", "Apart", PASSES), ("crates/tui/src/apart.rs", "AtTerminal", PERSON), ("crates/tui/src/main.rs", "Nobody", NOBODY),
+        ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/apart.rs", "Apart", PASSES), ("crates/tui/src/apart.rs", "AtTerminal", PERSON),
         ("plugins/example/src/again.rs", "Listens", PASSES), ("plugins/example/src/second.rs", "Both", PASSES),
         ("plugins/growth/src/review.rs", "Nobody", SAYS), ("plugins/habits/src/lib.rs", "Counts", PASSES),
         ("plugins/heartbeat/src/round.rs", "Nobody", NOBODY), ("plugins/outcomes/src/meter.rs", "Waits", PASSES),
         ("plugins/outcomes/src/proof.rs", "Commands", SAYS), ("plugins/outcomes/src/shadow.rs", "Shadow", PASSES),
-        ("programs/assistant/src/host/auto.rs", "Judged", SAYS), ("programs/assistant/src/host/auto.rs", "Auto", SAYS),
+        ("programs/assistant/src/host/auto.rs", "Judged", NAMES), ("programs/assistant/src/host/auto.rs", "Auto", SAYS),
         ("programs/assistant/src/lib.rs", "Nobody", NOBODY), ("programs/assistant/src/main.rs", "Nobody", NOBODY), ("programs/discord/src/ask.rs", "Owner", PERSON),
         // Of goals, their bridge and misan.
         ("crates/harness/src/plugin/onlooker.rs", "Unasked", NOBODY), ("plugins/goals/src/engine.rs", "Named", PASSES),
@@ -574,6 +581,7 @@ fn whoever_can_answer_for_the_user_is_known() {
             let how = known.iter().find(|(file, n, _)| *file == name && *n == who).map(|(.., how)| *how);
             let how = how.unwrap_or_else(|| panic!("{who} in {name} can answer for the user. Say in this test how it tells who decided."));
             assert!(how != SAYS || body.contains("decided_by("), "{who} in {name}");
+            assert!(how != NAMES || body.contains("Answer::YesBy("), "{who} in {name}");
             assert!(how != PASSES || body.contains(".ask(") || body.contains(".review("), "{who} in {name}");
             assert!(how != NOBODY || body.contains("Answer::Nobody"), "{who} in {name}");
             found += 1;
