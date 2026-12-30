@@ -1306,3 +1306,23 @@ async fn null_counts_as_not_used_inside_the_arguments_too() {
     let out = r.guard.finished(out);
     assert!(!out.error && out.text.contains("Answer: a"), "{}", out.text);
 }
+
+/// Issue 191: such a program wrote over the window, was stopped by the system, and the call never came to an end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_has_no_terminal_to_ask_on() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    let out = r.call("Bash", json!({"command": "(read x < /dev/tty) 2>/dev/null && echo asked; echo \"$GIT_TERMINAL_PROMPT\"; ps -o pid=,sid= -p $$"})).await.unwrap();
+    let words: Vec<_> = out.text.split_whitespace().collect();
+    assert!(!out.text.contains("asked") && words[0] == "0" && words[1] == words[2], "{}", out.text);
+}
+
+/// Of issue 206: that a program crashed read like any unknown end.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signal_that_ended_a_command_is_named() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    r.user.will(Answer::Yes);
+    let out = r.call("Bash", json!({"command": "kill -SEGV $$"})).await.unwrap();
+    assert!(out.error && out.text.contains("signal 11 (segmentation fault)"), "{}", out.text);
+}

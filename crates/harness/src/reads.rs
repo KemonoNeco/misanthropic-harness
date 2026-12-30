@@ -549,8 +549,9 @@ fn looped(parts: &[Part]) -> Vec<(&str, Vec<String>)> {
             p.words.iter().enumerate().filter(|(i, _)| Some(*i) != header).any(|(i, w)| {
                 let is_part = |c: char| c.is_alphanumeric() || c == '_';
                 let next_sets = p.words.get(i + 1).is_some_and(|n| n.contains('='));
-                w.to_lowercase().match_indices(&name.to_lowercase()).any(|(at, _)| {
-                    let low = w.to_lowercase();
+                // In lower case, a name can be longer or shorter than it was.
+                let (low, name) = (w.to_lowercase(), name.to_lowercase());
+                low.match_indices(&name).any(|(at, _)| {
                     let (before, after) = (&low[..at], &low[at + name.len()..]);
                     if before.ends_with(is_part) || after.starts_with(is_part) {
                         return false;
