@@ -300,7 +300,7 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     assert_eq!(store.of_goal("task 1").unwrap(), [(id.clone(), sum.clone())]);
     let shown = e.check(&id[..12], "task 1").unwrap();
     // A page is what others wrote, and nobody knows what its session had read when it asked for it.
-    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
+    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.session.as_deref() == Some("s") && shown.line.contains("a.example/one"), "{shown:?}");
     assert!(e.check(&id, "task 2").is_err() && e.keep("zzzz", "task 1").is_err() && e.keep(&id[..3], "task 1").is_err() && e.keep("", "task 1").is_err());
     h.clock.goes_on(KEEP + HOUR);
     store.tidy().unwrap();

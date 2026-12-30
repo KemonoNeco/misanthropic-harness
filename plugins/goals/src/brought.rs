@@ -36,6 +36,11 @@ pub(crate) struct Taken {
     pub folders: Vec<PathBuf>,
 }
 
+/// Where something is from if nobody knows it.
+fn anywhere() -> Vec<PathBuf> {
+    vec![PathBuf::from("/")]
+}
+
 /// The name of a task for those who keep something for it.
 fn name(task: TaskId) -> String {
     format!("goal {task}")
@@ -66,8 +71,11 @@ impl View {
         for name in names {
             let (from, s) = self.take_one(name).map_err(|why| self.with_newest(&why, session))?;
             out.from_others |= s.from_others;
-            // Nobody knows where it is from, so it can be from anywhere.
-            let folders = if s.from_others && s.folders.is_empty() { vec![PathBuf::from("/")] } else { s.folders };
+            let folders = match &s.session {
+                _ if !(s.from_others && s.folders.is_empty()) => s.folders,
+                Some(session) => self.seen_by(session),
+                None => anywhere(),
+            };
             out.folders.extend(folders);
             let new = Brought { what: from.what().into(), id: s.id, sha256: s.sha256, line: cut(&in_one_line(&s.line), LINE).into() };
             if !out.all.iter().any(|b| (&b.what, &b.id) == (&new.what, &new.id)) {
@@ -75,6 +83,17 @@ impl View {
             }
         }
         Ok(out)
+    }
+
+    /// All folders that a session of this task had to do with, also through what others found. Of any other session nobody here knows them.
+    fn seen_by(&self, session: &str) -> Vec<PathBuf> {
+        let sql = "SELECT project FROM goal_tasks WHERE id = $1 AND (EXISTS(SELECT 1 FROM goal_calls WHERE task = $1 AND session = $2)
+                                                                    OR EXISTS(SELECT 1 FROM goal_heard WHERE task = $1 AND session = $2))";
+        let found = self.db().look(|w| w.rows(sql, &[&self.id().0, &session])).and_then(|rows| Ok((rows, self.read_in(session)?)));
+        let Ok((rows, mut all)) = found else { return anywhere() };
+        let Some(row) = rows.first() else { return anywhere() };
+        all.push(row.get::<_, &str>(0).into());
+        all
     }
 
     fn take_one(&self, given: &str) -> Result<(&Arc<dyn Evidence>, Shown), String> {

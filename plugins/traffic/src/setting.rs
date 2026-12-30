@@ -231,8 +231,8 @@ impl Evidence for Store {
     fn check(&self, id: &str, goal: &str) -> Result<Shown, String> {
         let whole = self.find(id).map_err(|e| e.to_string())?.id;
         let k = self.evidence(&whole, goal).map_err(|e| e.to_string())?;
-        // Which folders its session had read before is not known here.
-        Ok(Shown { line: line(&k, 0), sha256: sum(&k), from_others: true, folders: vec![], id: k.id })
+        // Which folders its session had read before is not known here, but goals know it of theirs.
+        Ok(Shown { line: line(&k, 0), sha256: sum(&k), from_others: true, folders: vec![], session: k.session, id: k.id })
     }
 
     fn release(&self, goal: &str) -> Result<(), String> {
