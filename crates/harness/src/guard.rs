@@ -280,7 +280,7 @@ impl Approver for OneAtATime {
         Box::pin(async move {
             let since = Instant::now();
             let _turn = self.turn().await;
-            let call = format!("{} {}", q.tool, in_order(&q.input));
+            let call = format!("{} {:?} {}", q.tool, q.why, in_order(&q.input));
             let declined = || self.declined.lock().unwrap_or_else(PoisonError::into_inner);
             let same = declined().iter().rev().find(|(c, at, _)| *c == call && *at >= since).map(|(.., answer)| answer.clone());
             if let Some(answer) = same {
@@ -1039,13 +1039,28 @@ impl Cleared {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
         let made = match &self.job.plan.access {
             // More of them are no scripts that it wrote.
-            Access::Shell(c) => effects::changed_files(c).0.into_iter().filter(|f| !f.contains(['*', '?', '$'])).take(MADE)
-                .map(|f| self.job.settings.project().join(f)).collect(),
+            Access::Shell(c) => {
+                let settings = &self.job.settings;
+                // Also from the folders that it goes to.
+                let from = settings.starts_from(&effects::goes_to(c), false).0;
+                let home = std::env::home_dir().unwrap_or_default();
+                let place = |f: &String| f.strip_prefix("~/").map_or_else(|| from.iter().take(4).map(|p| p.join(f)).collect(), |f| vec![home.join(f)]);
+                effects::changed_files(c).0.iter().filter(|f| !f.contains(['*', '?', '$'])).take(MADE).flat_map(place).filter_map(|p| p.canonicalize().ok().or(Some(p))).collect()
+            }
             _ => vec![],
         };
         let outside = match &self.job.plan.access {
             Access::Read(p) => p.real().iter().any(|p| is_outside(p) || (self.tool.spec().name == "Grep" && self.job.shared.outputs.is_below(p))),
-            Access::Shell(_) => brings_text(&self.job.plan),
+            Access::Shell(_) => {
+                let plan = &self.job.plan;
+                // A look at all that lies below a folder can go through what others said too.
+                let goes_through = |c: &str| {
+                    let from = self.job.settings.starts_from(&effects::goes_to(c), false).0;
+                    let below = |p: &PathBuf| p.canonicalize().is_ok_and(|p| self.job.shared.outputs.is_below(&p));
+                    from.iter().any(|b| b.as_path() != self.job.settings.project() && below(b)) || effects::files(c).iter().any(|f| from.iter().any(|b| below(&b.join(f))))
+                };
+                brings_text(plan) || plan.commands().into_iter().any(|c| (c.contains('*') || goes_deep(c)) && goes_through(c))
+            }
             // It is not known what it read.
             Access::Within(_) => true,
             _ => false,
@@ -1775,6 +1790,8 @@ impl Guard {
         if name == MCP_ADD && self.declined_in(number) == Some(self.shared.turn()) {
             return Err(explain(name, Rule::AlreadyDeclined, &x));
         }
+        // Where the user has a rule to be asked, no model answers for them, also if there is another reason.
+        plan.lasts |= matches!(decision, Decision::Ask);
         // At most: a retry after a decline, then one yes that covers every known effect.
         let mut asked = false;
         while let Some(rule) = self.monitor.check(&x, &class) {
@@ -1881,6 +1898,11 @@ impl Guard {
             let (bases, too_many) = settings.starts_in(&goes_to.0, once);
             let (mut reading, mut opens) = see(&files.0, &read.0, &bases, too_many, once);
             opens = opens || settings.reads_keys_below(&command, &bases, once);
+            // `a.{p12,x}` is two names, of which one is a key.
+            if !opens && command.contains('{') {
+                let files: Vec<_> = effects::with_lists(&command).iter().flat_map(|t| effects::files(t)).collect();
+                opens = see(&files, &[], &bases, None, once).1;
+            }
             // Again with what other shells and programs make of it.
             let again = Taken::again(&command, powershell);
             let (all_bases, too_many) = settings.starts_in(&goes_to.1, again);
@@ -2244,6 +2266,12 @@ const ROUND: &str = "Don't try to get the same done another way.";
 
 const PLAN: &str = "ExitPlanMode";
 const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
+
+/// Whether a command may go through all that lies below a folder.
+fn goes_deep(command: &str) -> bool {
+    let option = |w: &str| w.starts_with('-') && (w.to_lowercase().starts_with("--recurs") || w.to_lowercase() == "-recurse" || (!w.starts_with("--") && w.len() < 6 && w.contains(['r', 'R'])));
+    command.split_whitespace().any(option) || effects::programs(command).iter().any(|p| matches!(p.as_str(), "rg" | "ag" | "find" | "fd" | "tree"))
+}
 
 /// How many files are kept of those that one command wrote.
 const MADE: usize = 20;

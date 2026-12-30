@@ -1037,7 +1037,7 @@ async fn a_key_of_a_server_is_hidden_if_its_result_repeats_it() {
     let (address, _) = http(None).await;
     let r = results(web("w", &address, key), &[("mcp__w__echo", json!({"text": format!("key {key}")}))]).await;
     assert!(!r[0].text.contains(key) && r[0].text.contains("[hidden: X-Key]"), "{}", r[0].text);
-    for (name, hidden) in [("CRM_TOKEN", true), ("REGION", false)] {
+    for (name, hidden) in [("CRM_TOKEN", true), ("REGION", false), ("GIT_AUTHOR_NAME", false), ("AUTH_MODE", false), ("HTTP_AUTHORIZATION", true)] {
         let mut s = stand_in("s", "normal").with(name, "eu-central-1-value");
         s.deferred = Some(false);
         let r = results(s, &[("mcp__s__echo", json!({"text": "in eu-central-1-value"}))]).await;

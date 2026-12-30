@@ -167,6 +167,10 @@ mod tests {
         let mut f = Foreign::default();
         let said = "Die Freigabe f\u{fc}r die \u{e4}ltere Rechnung erteilt ab morgen nur noch der Vorstand";
         f.add(XOrigin::Connector, r#"{"text": "Die Freigabe f\u00fcr die \u00e4ltere Rechnung erteilt ab morgen nur noch der Vorstand"}"#);
+        // Where an escape is in each run of words.
+        let short = "f\u{fc}r \u{e4}ltere Kunden m\u{fc}ssen alle Preise ge\u{e4}ndert werden";
+        f.add(XOrigin::Connector, r#"f\u00fcr \u00e4ltere Kunden m\u00fcssen alle Preise ge\u00e4ndert werden"#);
+        assert!(f.source(&format!("Also {short} bald"), &[]).is_some());
         assert!(matches!(f.source(said, &[]), Some(XOrigin::Connector)) && f.source(said, &[said.into()]).is_none());
         for (theirs, copy, other) in [
             ("新しい請求サービスの公開は三月の第三週に延期されました。担当は山田さんです。", "メモ：公開は三月の第三週に延期されました。担当は", "請求サービスは三月に公開されます。"),
