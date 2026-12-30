@@ -77,7 +77,7 @@ async fn asks(paid: &Paid, times: u32) -> (u32, String) {
         match ask(paid).await {
             Ok(_) => went += 1,
             Err(e) => {
-                assert!(e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent"), "{e:?}");
+                assert!(e.kind == ErrorKind::NotAllowed && e.message.contains("Nothing was sent"), "{e:?}");
                 why = e.message;
             }
         }
