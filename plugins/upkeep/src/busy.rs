@@ -1,8 +1,8 @@
 //! Whether the user waits for an answer, here or in another program.
 
-use crate::state::lock_file;
+use crate::state::{lock_file, Held};
 use std::collections::HashMap;
-use std::fs::{File, TryLockError};
+use std::fs::TryLockError;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -41,7 +41,7 @@ struct Waits {
     /// Until when each counts without another sign.
     all: HashMap<Wait, Instant>,
     /// Shared by all programs with one, so that the one that works can see it.
-    sign: Option<File>,
+    sign: Option<Held>,
     /// Takes the sign away in time, also in a program that does no jobs itself.
     ends: Option<AbortHandle>,
 }
@@ -93,12 +93,12 @@ impl Busy {
     }
 
     /// Without it, only other programs don't see that the user waits here, so it is not worth an error.
-    fn sign(&self) -> Option<File> {
+    fn sign(&self) -> Option<Held> {
         let file = lock_file(&self.path).ok()?;
         // Another program can be looking right now, which takes far less than a millisecond.
         for _ in 0..20 {
             match file.try_lock_shared() {
-                Ok(()) => return Some(file),
+                Ok(()) => return Some(Held(file)),
                 Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
                 Err(TryLockError::Error(_)) => return None,
             }
@@ -109,7 +109,12 @@ impl Busy {
     /// Whether the user waits in any program. Two that ask at once would take each other for that, so only the one that has the
     /// right to work asks.
     pub fn elsewhere(&self) -> bool {
-        lock_file(&self.path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+        let Ok(file) = lock_file(&self.path) else { return false };
+        match file.try_lock() {
+            Ok(()) => drop(Held(file)),
+            Err(why) => return matches!(why, TryLockError::WouldBlock),
+        }
+        false
     }
 
     /// Returns once the user waits in this program.
@@ -217,5 +222,29 @@ mod tests {
         assert!(other.elsewhere());
         drop(busy);
         assert!(!other.elsewhere());
+    }
+
+    /// A program that starts has every open file too for a moment, and with it the lock of one that was only closed.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_starts_meanwhile_does_not_look_like_a_user_who_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = Busy::new(dir.path().join("b"));
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let seen = std::thread::scope(|all| {
+            all.spawn(|| {
+                while !over.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::process::Command::new("true").status().unwrap();
+                }
+            });
+            let end = std::time::Instant::now() + Duration::from_secs(2);
+            let mut seen = 0;
+            while std::time::Instant::now() < end {
+                seen += u32::from(busy.elsewhere());
+            }
+            over.store(true, std::sync::atomic::Ordering::Relaxed);
+            seen
+        });
+        assert_eq!(seen, 0);
     }
 }

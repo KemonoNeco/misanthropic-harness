@@ -198,6 +198,16 @@ impl State {
     }
 }
 
+/// A file that is locked until this is dropped.
+pub(crate) struct Held(pub File);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // To close the file is not enough: a program that is being started right now has it too for a moment.
+        let _ = self.0.unlock();
+    }
+}
+
 /// The folder with the state. The system lets go of each lock if a program ends, however it does.
 pub(crate) struct Files {
     pub folder: PathBuf,
@@ -219,10 +229,10 @@ impl Files {
     }
 
     /// The right to do jobs, for as long as this is kept. Nothing if another program has it.
-    pub fn work(&self) -> Result<Option<File>, String> {
+    pub fn work(&self) -> Result<Option<Held>, String> {
         let file = lock_file(&self.folder.join("work.lock")).map_err(cant)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => Ok(Some(Held(file))),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(e)) => Err(cant(e)),
         }
@@ -257,12 +267,12 @@ impl Files {
         Ok(done)
     }
 
-    fn hold(&self) -> Result<File, String> {
+    fn hold(&self) -> Result<Held, String> {
         let file = lock_file(&self.folder.join("state.lock")).map_err(cant)?;
         let since = Instant::now();
         loop {
             match file.try_lock() {
-                Ok(()) => return Ok(file),
+                Ok(()) => return Ok(Held(file)),
                 Err(TryLockError::Error(e)) => return Err(cant(e)),
                 Err(TryLockError::WouldBlock) if since.elapsed() > PATIENCE => {
                     return Err("Another program is changing the state of the upkeep and does not finish.".into());
