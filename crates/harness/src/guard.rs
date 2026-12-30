@@ -877,8 +877,13 @@ impl Cleared {
                 // Also from the folders that it goes to.
                 let from = settings.starts_from(&effects::goes_to(c), false).0;
                 let home = std::env::home_dir().unwrap_or_default();
-                let place = |f: &String| f.strip_prefix("~/").map_or_else(|| from.iter().take(4).map(|p| p.join(f)).collect(), |f| vec![home.join(f)]);
-                effects::changed_files(c).0.iter().filter(|f| !f.contains(['*', '?', '$'])).take(MADE).flat_map(place).filter_map(|p| p.canonicalize().ok().or(Some(p))).collect()
+                let place = |f: &String| match f.strip_prefix("~/") {
+                    Some(f) => vec![home.join(f)],
+                    None => from.iter().take(4).map(|p| p.join(f)).collect(),
+                };
+                let changed = effects::changed_files(c).0;
+                let clear = changed.iter().filter(|f| !f.contains(['*', '?', '$'])).take(MADE);
+                clear.flat_map(place).map(|p| p.canonicalize().unwrap_or(p)).collect()
             }
             _ => vec![],
         };
@@ -890,7 +895,8 @@ impl Cleared {
                 let goes_through = || {
                     let from = self.job.settings.starts_from(&effects::goes_to(c), false).0;
                     let below = |p: &PathBuf| p.canonicalize().is_ok_and(|p| self.job.shared.outputs.is_below(&p));
-                    from.iter().any(|b| b.as_path() != self.job.settings.project() && below(b)) || effects::files(c).iter().any(|f| from.iter().any(|b| below(&b.join(f))))
+                    let goes = from.iter().any(|b| b.as_path() != self.job.settings.project() && below(b));
+                    goes || effects::files(c).iter().any(|f| from.iter().any(|b| below(&b.join(f))))
                 };
                 names_outside(c) || effects::loads(c) || ((c.contains('*') || goes_deep(c)) && goes_through())
             }
@@ -2039,8 +2045,13 @@ const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
 
 /// Whether a command may go through all that lies below a folder.
 fn goes_deep(command: &str) -> bool {
-    let option = |w: &str| w.starts_with('-') && (w.to_lowercase().starts_with("--recurs") || w.to_lowercase() == "-recurse" || (!w.starts_with("--") && w.len() < 6 && w.contains(['r', 'R'])));
-    command.split_whitespace().any(option) || effects::programs(command).iter().any(|p| matches!(p.as_str(), "rg" | "ag" | "find" | "fd" | "tree"))
+    let option = |w: &str| {
+        let lower = w.to_lowercase();
+        let short = w.starts_with('-') && !w.starts_with("--") && w.len() < 6 && lower.contains('r');
+        short || lower.starts_with("--recurs") || lower == "-recurse"
+    };
+    let deep = |p: &String| matches!(p.as_str(), "rg" | "ag" | "find" | "fd" | "tree");
+    command.split_whitespace().any(option) || effects::programs(command).iter().any(deep)
 }
 
 /// How many files are kept of those that one command wrote.
