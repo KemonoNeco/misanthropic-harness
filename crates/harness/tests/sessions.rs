@@ -420,7 +420,11 @@ impl Plugin for Wary {
 /// Fails if a file of this folder holds the text, or of the store that is there.
 fn nowhere_in(folder: &Path, text: &str) {
     for f in stores::files(folder) {
-        assert!(!String::from_utf8_lossy(&std::fs::read(&f).unwrap()).contains(text), "{text} in {f:?}");
+        match std::fs::read(&f) {
+            Ok(b) => assert!(!String::from_utf8_lossy(&b).contains(text), "{text} in {f:?}"),
+            // The database runs, and deletes files of its own meanwhile.
+            Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{f:?}: {e}"),
+        }
     }
 }
 

@@ -329,7 +329,7 @@ struct Parts {
     /// The database, for what programs share.
     shared: Database,
     /// As long as this is there, the home gets no other database.
-    _used: Option<Arc<File>>,
+    _used: Option<Arc<base::Used>>,
     /// The variable with the password of the database, and the password, if the user runs its server.
     secret: Option<(String, String)>,
     choices: Choices,

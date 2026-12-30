@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio_postgres::Client;
 
 static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
-/// The databases of this run, each with the folder that it is for.
-static MADE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+/// The databases of this run by the folder that each is for, with the one that has to go before it does, see [`stands_for`].
+static MADE: Mutex<Option<HashMap<PathBuf, (String, PathBuf)>>> = Mutex::new(None);
 
 /// Where the server of this run lies, and the program files for all of them.
 pub fn folder() -> PathBuf {
@@ -208,6 +208,12 @@ fn bring(from: &Path, to: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The part of a path that is there when its database is made. A program can ask for that before it makes the folder, and until then
+/// another test must not take the database for one that is left over.
+fn stands_for(folder: &Path) -> &Path {
+    folder.ancestors().skip(1).find(|f| f.exists()).unwrap_or(folder)
+}
+
 fn client(server: &Server) -> Client {
     link::connect(&server.config("postgres"), true, None).unwrap()
 }
@@ -228,12 +234,12 @@ pub fn place(folder: &Path) -> Place {
     let made = made.get_or_insert_default();
     if !made.contains_key(folder) {
         let client = client(&server);
-        made.retain(|f, _| f.parent().is_some_and(Path::exists));
+        made.retain(|_, (_, of)| of.exists());
         let all = "SELECT datname::text, shobj_description(oid, 'pg_database') FROM pg_database WHERE datname LIKE 'test\\_%'";
         for old in wait(client.query(all, &[]), MOST).unwrap().unwrap() {
             // One without a note is just being made.
             let (old, of): (String, Option<String>) = (old.get(0), old.get(1));
-            if of.is_some_and(|f| !Path::new(&f).parent().is_some_and(Path::exists)) {
+            if of.is_some_and(|f| !Path::new(&f).exists()) {
                 // Another program can be at it too.
                 let _ = run(&client, &format!("DROP DATABASE IF EXISTS {old} WITH (FORCE)"));
             }
@@ -241,8 +247,9 @@ pub fn place(folder: &Path) -> Place {
         if let Err(e) = run(&client, &format!("CREATE DATABASE {name}")) {
             assert!(e.to_string().contains("42P04"), "{e}");
         }
-        let _ = run(&client, &format!("COMMENT ON DATABASE {name} IS '{}'", folder.to_string_lossy().replace('\'', "''")));
-        made.insert(folder.into(), name.clone());
+        let of = stands_for(folder);
+        let _ = run(&client, &format!("COMMENT ON DATABASE {name} IS '{}'", of.to_string_lossy().replace('\'', "''")));
+        made.insert(folder.into(), (name.clone(), of.into()));
     }
     Place { server: Some(server), named: None, database: name, mark: Arc::default() }
 }
@@ -304,6 +311,20 @@ pub fn copy(from: &Place, to: &Place) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_database_of_a_folder_that_is_not_there_yet_stays_until_its_test_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let early = super::place(&dir.path().join("data/sessions"));
+        let is_there = || {
+            let other = tempfile::tempdir().unwrap();
+            let sql = format!("SELECT datname::text FROM pg_database WHERE datname = '{}'", early.database);
+            super::ask(&super::place(&other.path().join("sessions")), &sql).len()
+        };
+        assert_eq!(is_there(), 1);
+        drop(dir);
+        assert_eq!(is_there(), 0);
+    }
+
     #[test]
     fn program_files_that_were_brought_already_stay_whole() {
         let dir = tempfile::tempdir().unwrap();
