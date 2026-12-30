@@ -521,6 +521,13 @@ pub struct Change {
     pub at: SystemTime,
 }
 
+impl Change {
+    /// Whether it only adds a digest ([`shorten`](crate::shorten)). It says nothing new, so nobody has to be woken by it.
+    pub fn is_digest(&self) -> bool {
+        self.what == "added" && self.words == Kind::Digest.name()
+    }
+}
+
 /// A file or folder that nobody may change while the task is worked on, since the user said so in their own words.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {

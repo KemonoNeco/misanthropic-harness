@@ -28,6 +28,7 @@ const WHY: usize = 4_000;
 const TASK: &str = "You are a worker on a task of a user. The user set the goals below, and another agent planned the work and wrote your item. Do just this item, \
     and leave the rest to others.\n\
     - Look at what is there before you change it, and check what you did.\n\
+    - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the agents of this task did.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
