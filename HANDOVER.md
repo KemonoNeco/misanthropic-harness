@@ -64,3 +64,11 @@ And in the table of modules: "`decisions` | Who decided about each call, to sear
 
 ## Line for spec/COVERAGE.md
 "N63, 6.2: crates/harness/tests/decisions.rs `who_decided_is_always_known`, `the_history_allows_nothing`, `a_deleted_session_takes_its_decisions_along`; decisions_attacks.rs."
+
+## Beside ScopeWeaver
+Compared with `db/schema.sql`, `db/intercept.go`, `db/intercept_filter.go` and `server/intercept_export.go` at 83a1303, by reading. Against the words of the plan (each
+decision, to search and to export, with a person, a rule, a model or a time limit), nothing is missing here. Theirs only knows `model`, `rule` and `unknown` as the
+source; here a person and a time limit have names of their own, and each step of deciding has its line. What theirs has and the plan doesn't ask for:
+- The number of all matches beside a page, and a search by the number of the record or by the title of the conversation.
+- Questions that are still open stand in the list too. Here a line comes with the decision.
+- An export that breaks off is made to look like a failed download. Here `export_decisions` gives an error, and **the program has to delete the file then**.
