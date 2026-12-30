@@ -435,7 +435,10 @@ impl Desk {
                 if let Some(e) = self.at(task.id()) {
                     e.pause();
                 }
-                Ok(format!("Goal {} is paused. {}go {} goes on with it.", task.id(), me.before, task.id()))
+                Ok(match me.house {
+                    Some(_) => format!("Goal {} is paused. {}go {} goes on with it.", task.id(), me.before, task.id()),
+                    None => format!("Goal {} is paused. It goes on from the window or the command line on your computer.", task.id()),
+                })
             }
             Order::Stop(id) => {
                 let task = self.one(id, is_open)?;

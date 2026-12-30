@@ -174,7 +174,8 @@ async fn a_program_that_brings_nobody_only_shows_pauses_and_stops() {
     }
     assert!(chat.command("").await.unwrap().contains("1  is worked on: Make it"));
     assert!(chat.command("show").await.unwrap().starts_with("Goal 1, Make it, is worked on."));
-    chat.command("pause").await.unwrap();
+    // It says nothing that can't be typed there.
+    assert!(!chat.command("pause").await.unwrap().contains("go 1") && !chat.command("show").await.unwrap().contains("!goal"));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Paused, "{}", d.told());
     // The program with the window goes on with it. It knows the check, since the user typed it there.
