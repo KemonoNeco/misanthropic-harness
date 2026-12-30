@@ -8,6 +8,7 @@ use crate::layers::utc;
 use crate::memory::root_of;
 use crate::model::{Message, ToolCall, ToolResult};
 use crate::origin::{of_notice, of_result};
+use crate::place::{self, is_told, Place};
 use crate::secrets::has_secret;
 use crate::store::db::{values, Row, Step, Value, Wrong};
 use crate::store::{json, project_name, time, Saver, Store, Term};
@@ -41,7 +42,7 @@ const FILLERS: &[&str] = &[
 
 /// What a search finds of the output of tools.
 pub(crate) fn indexed(all: &[ToolResult]) -> Option<String> {
-    let texts: Vec<_> = all.iter().filter(|r| !r.text.starts_with(HEAD)).map(|r| shorten(&clean(&r.text), INDEXED)).collect();
+    let texts: Vec<_> = all.iter().filter(|r| !r.text.starts_with(HEAD) && !is_told(&r.text)).map(|r| shorten(&clean(&r.text), INDEXED)).collect();
     Some(texts.join("\n")).filter(|t| !t.trim().is_empty())
 }
 
@@ -80,6 +81,7 @@ pub(crate) struct History {
     session: String,
     agent: Option<String>,
     project: PathBuf,
+    place: Option<Place>,
     /// What the last search looked for, so that a long message is shown where that stands.
     looked_for: Mutex<Vec<String>>,
 }
@@ -104,11 +106,13 @@ fn failed(e: Wrong) -> String {
     format!("Could not read the saved history: {e}")
 }
 
-/// Which events `e` of which sessions `s` an agent may see: those of the agent `$1`, in the projects `$2` or the session `$3`.
-fn own([agent, projects, session]: [&str; 3]) -> String {
+/// Which events `e` of which sessions `s` an agent may see: those of the agent `$1`, in the projects `$2` or the session `$3`. With a place in
+/// `$4`, only sessions that were held there.
+fn own([agent, projects, session, place]: [&str; 4]) -> String {
     format!(
         "e.kind = 'message' AND s.agent IS NOT DISTINCT FROM {agent}
-         AND (s.id = {session} OR (s.archived = FALSE AND s.project = ANY({projects})))"
+         AND (s.id = {session} OR (s.archived = FALSE AND s.project = ANY({projects})
+              AND (CAST({place} AS TEXT) IS NULL OR s.place = {place})))"
     )
 }
 
@@ -207,9 +211,10 @@ impl Event {
                 text.into_iter().chain(calls).collect::<Vec<_>>().join("\n")
             }
             Message::Results(all) => {
-                let one = |r: &ToolResult| match r.text.starts_with(HEAD) {
-                    true => "[A search of the history]".into(),
-                    false => shorten(&clean(&r.text), most / all.len().max(1)),
+                let one = |r: &ToolResult| match (r.text.starts_with(HEAD), is_told(&r.text)) {
+                    (true, _) => "[A search of the history]".into(),
+                    (_, true) => "[What it recalled from other places]".into(),
+                    _ => shorten(&clean(&r.text), most / all.len().max(1)),
                 };
                 all.iter().map(one).collect::<Vec<_>>().join("\n---\n")
             }
@@ -219,12 +224,37 @@ impl Event {
 
 impl History {
     pub fn of(saver: &Saver, agent: Option<String>, project: &Path) -> History {
-        History { store: saver.store().clone(), session: saver.session().into(), agent, project: project.into(), looked_for: Mutex::default() }
+        History { store: saver.store().clone(), session: saver.session().into(), agent, project: project.into(), place: None, looked_for: Mutex::default() }
     }
 
     /// For a session that goes over a saved one and is not saved itself.
     pub fn over(store: &Store, session: &str, agent: Option<String>, project: &Path) -> History {
-        History { store: store.clone(), session: session.into(), agent, project: project.into(), looked_for: Mutex::default() }
+        History { store: store.clone(), session: session.into(), agent, project: project.into(), place: None, looked_for: Mutex::default() }
+    }
+
+    /// In a place that others read, only what was said there is found, unless the user asks for the rest.
+    pub fn at(self, place: Option<Place>) -> History {
+        History { place, ..self }
+    }
+
+    pub fn is_limited(&self) -> bool {
+        self.place.as_ref().is_some_and(Place::is_shared)
+    }
+
+    /// The place that a look is limited to.
+    fn within(&self, everywhere: bool) -> Result<Option<String>, String> {
+        let Some(p) = self.place.as_ref().filter(|p| p.is_shared()) else { return Ok(None) };
+        if everywhere { p.may_look_elsewhere().map(|()| None) } else { Ok(Some(p.label().into())) }
+    }
+
+    /// Notes where these sessions were held, since the agent is told of them now.
+    fn tells(&self, sessions: &[&str]) -> Result<(), String> {
+        let Some(p) = self.place.as_ref().filter(|p| p.is_shared()) else { return Ok(()) };
+        for s in sessions.iter().filter(|s| **s != self.session) {
+            let at = self.store.get(s).map_err(|e| format!("Could not read the saved history: {e}"))?.place;
+            p.tells(&[at.unwrap_or_else(|| place::BEFORE.into())], String::new());
+        }
+        Ok(())
     }
 
     /// The project folders that are this project.
@@ -275,7 +305,7 @@ impl History {
     }
 
     /// With all or some of these words, as they are looked for and as they were given.
-    fn matching(&self, (terms, every): (&[Term], bool), words: &[&str], projects: &[String]) -> Result<Vec<Event>, String> {
+    fn matching(&self, (terms, every): (&[Term], bool), words: &[&str], projects: &[String], place: Option<&str>) -> Result<Vec<Event>, String> {
         let found = |r: &Row, part: String, whole: String| {
             // The part that was cut out can hold a piece of a key.
             let around = if has_secret(&whole) { around(&clean(&whole), words) } else { part };
@@ -286,9 +316,9 @@ impl History {
             let which = format!(
                 "{} AND NOT (e.session = $6 AND e.agent = '' AND e.id > coalesce(
                  (SELECT max(id) FROM events WHERE session = $6 AND agent = '' AND kind = 'fresh'), 0))",
-                own(["$4", "$5", "$6"])
+                own(["$4", "$5", "$6", "$7"])
             );
-            let values = [self.agent.as_deref().into(), Value::All(projects), (&self.session).into()];
+            let values = [self.agent.as_deref().into(), Value::All(projects), (&self.session).into(), place.into()];
             // More than are shown, since branches of a session hold the same messages.
             t.find(terms, every, ("e.id, e.session, e.agent, e.at, e.data", &which), &values, (HITS * 4, 48), found)
         };
@@ -296,7 +326,8 @@ impl History {
     }
 
     /// Messages that hold all of the words, then those that hold some.
-    pub fn search(&self, words: &str) -> Result<Told, String> {
+    pub fn search(&self, words: &str, everywhere: bool) -> Result<Told, String> {
+        let place = self.within(everywhere)?;
         let words: Vec<_> = words.split_whitespace().filter(|w| w.contains(char::is_alphanumeric)).collect();
         if words.is_empty() {
             return Err("Say which words to look for.".into());
@@ -315,14 +346,16 @@ impl History {
         let (mut hits, mut seen) = (Vec::<Event>::new(), HashSet::new());
         for (terms, every) in [(every, true), (some, false)] {
             if hits.len() < HITS {
-                let new = self.matching((&terms, every), &telling, &projects)?;
+                let new = self.matching((&terms, every), &telling, &projects, place.as_deref())?;
                 hits.extend(new.into_iter().filter(|e| seen.insert((e.at, e.agent.clone(), json(&e.message)))));
             }
         }
         hits.truncate(HITS);
         if hits.is_empty() {
-            return Err("Nothing in the saved history holds these words. Try others, such as a name, a path or an error.".into());
+            let rest = if place.is_some() { " This looked only at what was said here. If your user asks for more, set everywhere." } else { "" };
+            return Err(format!("Nothing in the saved history holds these words. Try others, such as a name, a path or an error.{rest}"));
         }
+        self.tells(&hits.iter().map(|e| e.session.as_str()).collect::<Vec<_>>())?;
         let (mut text, mut foreign) = (format!("{HEAD}\nHistoryRead shows what is around a number."), vec![]);
         for e in &hits {
             let by = self.foreign(e)?;
@@ -335,12 +368,13 @@ impl History {
     }
 
     /// A message with those around it.
-    pub fn read(&self, id: i64) -> Result<Told, String> {
+    pub fn read(&self, id: i64, everywhere: bool) -> Result<Told, String> {
+        let place = self.within(everywhere)?;
         let projects = self.projects()?;
         let none = || format!("There is no message {id} in the history of this project. HistorySearch gives the numbers.");
         let look = |t: &mut Step| {
-            let values = [id.into(), self.agent.as_deref().into(), Value::All(&projects), (&self.session).into()];
-            let own = own(["$2", "$3", "$4"]);
+            let values = [id.into(), self.agent.as_deref().into(), Value::All(&projects), (&self.session).into(), place.as_deref().into()];
+            let own = own(["$2", "$3", "$4", "$5"]);
             let sql = format!("SELECT e.session, e.agent FROM events e JOIN sessions s ON s.id = e.session WHERE e.id = $1 AND {own}");
             let Some((session, agent)) = t.row(&sql, &values, |r| Ok((r.text(0)?, r.text(1)?)))? else { return Ok(None) };
             let mut some = |which: &str, most: usize| {
@@ -357,6 +391,7 @@ impl History {
         };
         let events = self.store.db().look(look).map_err(failed)?.ok_or_else(none)?;
         let session = events.first().map(|e| e.session.clone()).unwrap_or_default();
+        self.tells(&[&session])?;
         let (mut text, mut foreign) = (format!("{HEAD}\nSession {session}."), vec![]);
         for e in &events {
             let by = self.foreign(e)?;

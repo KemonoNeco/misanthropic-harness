@@ -279,10 +279,10 @@ fn add(t: &mut Step, whole: &Whole, room: &Room) -> Result<Arrived, Wrong> {
     if t.row("SELECT 1 FROM sessions WHERE id = $1", values![&s.id], |_| Ok(()))?.is_some() {
         return Ok(Arrived::Before);
     }
-    let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)");
+    let sql = format!("INSERT INTO sessions({COLUMNS}) VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)");
     let (parent, agent, name, first) = (s.parent.as_deref(), s.agent.as_deref(), s.name.as_deref(), s.first.as_deref());
     let (created, updated, messages) = (ms(s.created), ms(s.updated), s.messages as i64);
-    t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first])?;
+    t.run(&sql, values![&s.id, parent, agent, &s.project, name, created, updated, s.archived, messages, first, s.place.as_deref()])?;
     are_free(t, &s.id, &whole.events)?;
     add_events(t, &s.id, &whole.events)?;
     for (key, data) in &whole.states {

@@ -10,6 +10,7 @@ use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
 use crate::loops::{self, Limits, LoopGuard};
 use crate::memory::{self, Memory};
+use crate::place::{self, Place};
 use crate::plugin::{Base, Onlooker, Plugin, Registry, States, Unasked, JUDGE, LOOKS, RESERVED, STATE};
 use crate::record::{About, Asked, Counts, CountsAs, Recorder};
 use crate::requests::Requests;
@@ -96,6 +97,9 @@ pub struct Config {
     /// The folder in which agents keep what later sessions should know: one part for this project, one for all. It must not
     /// lie in the project. Without one, or with [`Feature::Memory`] in `off`, there is no memory.
     pub memory: Option<PathBuf>,
+    /// Where the conversation takes place, for an agent that several places share. What it saves gets the label of it, and in one that others
+    /// can read, it recalls only what it learned there, unless its user asks for the rest. Default: none, so without labels and limits.
+    pub place: Option<Place>,
     /// Lets the main agent change what it wrote about itself without asking each time, with the tools of plugins that say so
     /// in [`Plan::shapes_self`](crate::tools::Plan::shapes_self). Text that is copied from the web is still asked about, and so
     /// are the files of the user. Only the program can set this, for its user. Default: false.
@@ -180,6 +184,7 @@ impl Config {
             loops: Some(Limits::default()),
             store: None,
             memory: None,
+            place: None,
             shapes_self: false,
             off: vec![],
             resume: None,
@@ -420,6 +425,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     if let Some(folder) = &c.memory {
         memory::check(folder, c.settings.project())?;
         c.settings.guard_instructions(folder);
+        // The files hold what the tools would leave out.
+        if c.place.as_ref().is_some_and(Place::is_shared) {
+            c.settings.lock_away(folder).map_err(wrong)?;
+        }
     }
     let hidden = c.settings.env.hidden.clone();
     if let Some(r) = &c.requests {
@@ -459,7 +468,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         (Some(_), None) if c.over.is_some() => (None, None),
         (Some(s), None) => {
             let (s, project, agent) = (s.clone(), c.settings.project().to_path_buf(), c.agent.clone());
-            let saver = aside(move || s.begin(&project, agent.as_deref(), hidden)).await??;
+            let place = c.place.as_ref().map(|p| p.label().to_string());
+            let saver = aside(move || s.begin_at(&project, agent.as_deref(), place.as_deref(), hidden)).await??;
             (Some(Arc::new(saver.telling(c.options.events.clone()))), None)
         }
     };
@@ -481,10 +491,14 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         _ => return Err(wrong("To go over a session, its store is needed, and none to go on with.".into())),
     };
     let past = match (&over, &c.store) {
-        (Some((_, _, id)), Some(s)) => Some(History::over(s, id, c.agent.clone(), c.settings.project())),
-        _ => saver.as_ref().map(|s| History::of(s, c.agent.clone(), c.settings.project())),
+        (Some((_, _, id)), Some(s)) => Some(History::over(s, id, c.agent.clone(), c.settings.project()).at(c.place.clone())),
+        _ => saver.as_ref().map(|s| History::of(s, c.agent.clone(), c.settings.project()).at(c.place.clone())),
     }
     .map(Arc::new);
+
+    if let (Some(p), Some(before)) = (&c.place, old.as_ref().or(over.as_ref().map(|(o, ..)| o))) {
+        p.has_recalled(before.state::<Vec<String>>(place::KEY)?.unwrap_or_default());
+    }
 
     // Who the agent is, and which agents it can start.
     let me = match (&c.agents, &c.agent) {
@@ -580,7 +594,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     }
     let (states, onlooker, judge) = (States::of(kept, saver.as_ref()), Onlooker::default(), c.judge.clone());
     let memory = match c.memory.filter(|_| !off.contains(&Feature::Memory)) {
-        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session())?)),
+        Some(folder) => Some(Arc::new(Memory::open(&folder, settings.project(), c.model.window(), shared.session(), c.place.clone())?)),
         None => None,
     };
     let shelves = Shelves::new(notices.clone());
@@ -596,6 +610,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         session: shared.session().into(),
         utc_offset: c.utc_offset.unwrap_or(0),
         memory: memory.clone(),
+        place: c.place.clone(),
         offers: Offers::of(&questions),
         part_of: c.part_of.clone(),
         used: record.used(),
@@ -742,6 +757,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let of_all = {
         let (shared, tasks, running, states) = (shared.clone(), tasks.clone(), running.clone(), states.clone());
         let told = local.is_some() || local_before.is_some();
+        let place = c.place.clone();
         Arc::new(move |mut names: Vec<String>| {
             for (id, what) in running.running() {
                 let name = format!("{id} ({what})");
@@ -759,6 +775,9 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             ]);
             if told {
                 all.push((local::KEY.into(), json(&shared.local())));
+            }
+            if let Some(recalled) = place.as_ref().map(Place::was_told).filter(|r| !r.is_empty()) {
+                all.push((place::KEY.into(), json(&recalled)));
             }
             all
         })

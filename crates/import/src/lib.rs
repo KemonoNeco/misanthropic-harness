@@ -423,6 +423,7 @@ fn whole(db: &Connection, id: &str, numbers: &Numbers) -> Result<(Whole, bool), 
             archived: r.get(7)?,
             messages: r.get::<_, i64>(8)? as u64,
             first: r.get(9)?,
+            place: None,
         })
     };
     let sql = "SELECT id, parent, agent, project, name, created, updated, archived, messages, first FROM sessions WHERE id = ?1";

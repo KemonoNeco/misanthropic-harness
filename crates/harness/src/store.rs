@@ -86,7 +86,9 @@ const STEPS: &[&str] = &["
     CREATE TABLE outputs(session TEXT, folder TEXT, PRIMARY KEY(session, folder));
 ", "
     CREATE TABLE deleted(session TEXT PRIMARY KEY);
-", decisions::TABLE];
+", decisions::TABLE, "
+    ALTER TABLE sessions ADD place TEXT;
+"];
 /// The tables that hold the text of a session.
 fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Error> {
     let sql = "SELECT n FROM generate_series(0, 15) n WHERE satisfies_hash_partition('events'::regclass, 16, n, $1::text)";
@@ -95,7 +97,7 @@ fn texts(w: &mut Work, session: &str) -> Result<Vec<String>, misan_database::Err
 }
 /// How long a deletion waits until its text is gone from the files too. With many sessions, the rest happens after it.
 const CLEAN: Duration = Duration::from_secs(5);
-const COLUMNS: &str = "id, parent, agent, project, name, created, updated, archived, messages, first";
+const COLUMNS: &str = "id, parent, agent, project, name, created, updated, archived, messages, first, place";
 
 /// A saved session, as the list shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -115,6 +117,8 @@ pub struct Session {
     pub messages: u64,
     /// The beginning of the user's first message.
     pub first: Option<String>,
+    /// The label of the [place](crate::place) where it was held, without who spoke.
+    pub place: Option<String>,
 }
 
 /// Which sessions to list. All of them count if a field is not set.
@@ -182,6 +186,7 @@ fn session(r: &Row) -> Result<Session, Wrong> {
         archived: r.flag(7)?,
         messages: r.number(8)? as u64,
         first: r.maybe(9)?,
+        place: r.maybe(10)?,
     })
 }
 
@@ -286,8 +291,8 @@ impl Store {
             }
             // Whoever writes to it meanwhile waits, or is waited for.
             t.row("SELECT 1 FROM sessions WHERE id = $1 FOR UPDATE", values![&old.id], |_| Ok(()))?;
-            let sql = "INSERT INTO sessions(id, parent, agent, project, name, created, updated, archived, messages, first)
-                       SELECT $2, id, agent, project, name, CAST($3 AS BIGINT), CAST($3 AS BIGINT), FALSE, messages, first
+            let sql = "INSERT INTO sessions(id, parent, agent, project, name, created, updated, archived, messages, first, place)
+                       SELECT $2, id, agent, project, name, CAST($3 AS BIGINT), CAST($3 AS BIGINT), FALSE, messages, first, place
                        FROM sessions WHERE id = $1";
             if t.run(sql, values![&old.id, &new, now])? == 0 {
                 return Err(Wrong::Gone);
@@ -388,9 +393,14 @@ impl Store {
         self.db().0.hold(&format!("session {id}"))?.ok_or_else(taken)
     }
 
+    #[cfg(test)]
     pub(crate) fn begin(&self, project: &Path, agent: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
+        self.begin_at(project, agent, None, hidden)
+    }
+
+    pub(crate) fn begin_at(&self, project: &Path, agent: Option<&str>, place: Option<&str>, hidden: Hidden) -> io::Result<Saver> {
         let id = new_id();
-        let new = New { agent: agent.map(String::from), project: project_name(project) };
+        let new = New { agent: agent.map(String::from), project: project_name(project), place: place.map(String::from) };
         let open = Open { lock: self.lock(&id)?, new: Mutex::new(Some(new)), there: Arc::default() };
         Ok(self.saver(id, open, hidden))
     }
@@ -895,6 +905,7 @@ struct Open {
 struct New {
     agent: Option<String>,
     project: String,
+    place: Option<String>,
 }
 
 /// The text without the values of known keys, and without what has the form of one.
@@ -1301,9 +1312,9 @@ impl Saver {
                 there = tried.iter().find(|t| Some(&t.step) == last.as_ref()).map_or(&[], |t| &t.lines);
             }
             if let Some(n) = &*new {
-                let sql = "INSERT INTO sessions(id, agent, project, created, updated) VALUES($1, $2, $3, $4, $4)
+                let sql = "INSERT INTO sessions(id, agent, project, created, updated, place) VALUES($1, $2, $3, $4, $4, $5)
                            ON CONFLICT(id) DO NOTHING";
-                t.run(sql, values![&self.session, n.agent.as_deref(), &n.project, now])?;
+                t.run(sql, values![&self.session, n.agent.as_deref(), &n.project, now, n.place.as_deref()])?;
                 self.store.note_folder(t, &self.session)?;
             }
             let (mut first, mut count) = (None, 0);

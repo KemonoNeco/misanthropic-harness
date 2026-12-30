@@ -33,7 +33,7 @@ fn count(store: &Store) -> usize {
 fn save_one(all: &Opened) {
     let (id, project) = ("one".to_string(), "/p".to_string());
     let (created, updated) = (UNIX_EPOCH, UNIX_EPOCH);
-    let session = Session { id, project, created, updated, parent: None, agent: None, name: None, archived: false, messages: 0, first: None };
+    let session = Session { id, project, created, updated, parent: None, agent: None, name: None, archived: false, messages: 0, first: None, place: None };
     all.store.take_in(&Whole { session, events: vec![], states: Default::default() }).unwrap();
 }
 
