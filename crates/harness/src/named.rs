@@ -863,7 +863,7 @@ pub fn joined(command: &str) -> String {
             let is_cut = cuts.contains(&i);
             let plain = out.trim_end_matches(|c| "\"'\\".contains(c) || is_cut && ")`}".contains(c));
             // `${a}/b` is `$a/b`.
-            let name = plain.rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(0, |n| n + 1);
+            let name = plain.trim_end_matches(|c: char| c.is_ascii_alphanumeric() || c == '_').len();
             let is_variable = out[plain.len()..].starts_with('}') && plain[..name].ends_with("${");
             let len = plain.len();
             out.truncate(len);
@@ -1775,6 +1775,7 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) as usize % most
         };
+        assert_eq!(joined("ls {\u{1f600}}/a"), "ls {\u{1f600} _/a");
         for _ in 0..8_000 {
             let text: String = (0..1 + next(14)).map(|_| parts[next(parts.len())]).collect();
             let _ = (folders(&text, &p), unknown(&text, &p), joined(&text), plain(&text), names_all(&text), without_words(&text), without_remarks_in(&text));
