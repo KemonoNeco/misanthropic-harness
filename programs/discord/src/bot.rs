@@ -366,6 +366,7 @@ impl Bot {
             "learned" | "undo-learned" => self.rooms.learns(),
             "tasks" => self.rooms.has_tasks(),
             "tools" | "mcp" => self.rooms.brought().is_some(),
+            "traffic" => self.rooms.has_traffic(),
             _ => true,
         }
     }
@@ -414,6 +415,12 @@ impl Bot {
                 Some(keep) => brought(self.posts.as_ref(), at, keep, c.name, rest).await,
                 None => String::new(),
             },
+            // It says what its owner did elsewhere.
+            "traffic" if !in_private => "I only show that in our direct messages.".into(),
+            "traffic" => {
+                let (rooms, rest) = (self.rooms.clone(), rest.to_string());
+                tokio::task::spawn_blocking(move || rooms.traffic(&rest)).await.unwrap_or_else(|_| "That did not work.".into())
+            }
             "channels" => self.change_channels(at, in_private, rest),
             "on" if was && self.pause.is_on() => "I'm on, but the graphics card is busy. I go on by myself when it's free.".into(),
             "on" if was => "I'm on already.".into(),

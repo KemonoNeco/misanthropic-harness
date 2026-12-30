@@ -3,7 +3,7 @@
 mod goals;
 
 use futures::future::BoxFuture;
-use misan_tui::{Command, Program};
+use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{LocalOnly, Reach};
@@ -21,6 +21,8 @@ use misan_plugin_keep::Keep;
 use misan_plugin_scripts::Scripts;
 use misan_plugin_search::{settings, Service};
 use misan_plugin_terminal::Terminals;
+use misan_plugin_traffic::Recording;
+use misan_tui::{Command, Program};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -66,6 +68,10 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   --requests DAYS   keep each request to a model as it goes out, with the reply, for so many days (1 to 365), in
                     .misan/requests in your own folder. Keys are left out, but all else is in there. Off without this. Each
                     start deletes what is too old
+  --traffic DAYS    record web requests for so many days (1 to 365), those of the program itself and those of commands that go
+                    through its proxy. Needs --sessions, and lies beside them in the folder with \"-traffic\" at the end. Keys,
+                    cookies and passwords are taken out. /traffic in the window shows them. Off without this. It is no
+                    protection: a program that ignores the proxy is not recorded, and nothing says so
   --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
                     is the same, with these other computers that you trust as much. It is saved with the session, and
                     only off lifts it, or another list widens it, for the session that the program begins with
@@ -116,6 +122,10 @@ struct Args {
     stats: Option<PathBuf>,
     /// For how many days requests are kept.
     requests: Option<u16>,
+    /// For how many days web requests are recorded.
+    traffic: Option<u16>,
+    /// What was recorded, once for the whole program.
+    recording: OnceLock<Recording>,
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
@@ -165,6 +175,7 @@ impl Args {
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
                 "--requests" => a.requests = Some(misan_tui::requests::days(&value()?)?),
+                "--traffic" => a.traffic = Some(misan_plugin_traffic::setting::read_days(&value()?)?),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
@@ -179,6 +190,9 @@ impl Args {
         }
         if a.sessions.is_none() && (a.database.is_some() || a.password_env.is_some()) {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
+        }
+        if a.sessions.is_none() && a.traffic.is_some() {
+            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
         }
         if a.goal.is_some() && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
@@ -320,6 +334,18 @@ impl Args {
         Ok(self.opened.get_or_init(|| all).store.clone())
     }
 
+    /// The web requests that are recorded, or were before. The sessions have to be open.
+    fn recording(&self) -> Result<Recording, Failed> {
+        if let Some(r) = self.recording.get() {
+            return Ok(r.clone());
+        }
+        let (folder, opened) = self.sessions.as_ref().zip(self.opened.get()).ok_or("Web requests are recorded in the database of the sessions, which are not open.")?;
+        let mut name = std::path::absolute(folder)?.into_os_string();
+        name.push("-traffic");
+        let new = Recording::for_days(&Database::open(opened.place.clone())?, Path::new(&name), self.traffic)?;
+        Ok(self.recording.get_or_init(|| new).clone())
+    }
+
     /// The saved session to go on with. `resume` goes before what the options say.
     fn which(&self, store: &Store, project: &Path, resume: Option<&str>, newest: bool) -> Result<Option<String>, Failed> {
         if resume.is_some() || !newest {
@@ -417,6 +443,7 @@ impl Args {
         }
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
+            self.recording()?.offer(&mut config)?;
         }
         Ok(config)
     }
@@ -669,6 +696,14 @@ mod tests {
         a.take_key().unwrap();
         assert_eq!(a.key.as_deref(), Some("some words"));
         assert!(std::env::var_os("MISAN_TEST_PLAIN").is_none() && a.take_key().is_err());
+    }
+
+    #[test]
+    fn traffic_is_only_recorded_if_the_user_says_so_and_where() {
+        assert!(read(&["--model", "m", "--sessions", "s"]).unwrap().traffic.is_none());
+        assert_eq!(read(&["--traffic", "3", "--sessions", "s"]).unwrap().traffic, Some(3));
+        assert!(read(&["--traffic", "3"]).err().unwrap().contains("--sessions"));
+        assert!(read(&["--traffic", "0", "--sessions", "s"]).err().unwrap().contains("1 to 365"));
     }
 
     #[test]

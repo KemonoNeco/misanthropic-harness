@@ -1242,6 +1242,31 @@ fn a_round_with_web_pages_reads_nothing_that_the_bot_keeps() {
     assert!(!closed(&own, "assistant-1/workspace/list.md"));
 }
 
+/// Work and talk alike, each once. Without the setting, neither is.
+#[tokio::test]
+async fn web_requests_of_all_threads_are_recorded_once_the_owner_wants_it() {
+    let mut t = at_work();
+    let folder = t.dir.path().join(format!("data/assistant-{OWNER}")).join(crate::TRAFFIC);
+    for is_on in [false, true] {
+        assert_eq!(t.host.has_traffic(), is_on);
+        for thread in [THREAD, THREAD + 1] {
+            let stage = Arc::new(t.host.front.stage(thread, thread == THREAD, Arc::new(|| 0)).unwrap());
+            let (c, _) = t.host.config(thread, Knows::default(), &stage, None).await.unwrap();
+            let count = c.plugins.iter().filter(|p| p.name() == "traffic").count();
+            assert_eq!((c.wire.is_some(), count), (is_on, usize::from(is_on)), "{thread}");
+        }
+        if !is_on {
+            misan_plugin_traffic::setting::set(&folder, Some(1)).unwrap();
+            let Test { dir, front, host, .. } = t;
+            drop(host);
+            let work = dir.path().join("work");
+            t = open_at(front, dir, OWNER, |s| s.work = Some(work));
+        }
+    }
+    let said = t.host.traffic("");
+    assert!(said.contains("No web request is there yet"), "{said}");
+}
+
 /// For someone who talks with it elsewhere, whose program has no other way to ask.
 #[test]
 fn another_database_begins_only_once_the_owner_said_so() {

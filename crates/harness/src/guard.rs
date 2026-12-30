@@ -24,6 +24,7 @@ use crate::steer::Sender;
 use crate::talk::Talk;
 use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::{kind_of, words, Access, Output, Plan, Tool};
+use crate::wire::Wire;
 use futures::future::BoxFuture;
 use misan_gate::{Class, Monitor, Permit, Rule, XCall, XEffect, XFact, XFile, XOrigin, XTool};
 use serde::{Deserialize, Serialize};
@@ -327,6 +328,8 @@ pub struct Shared {
     counts: Option<Counts>,
     /// The switch for local models only. It never changes while the session runs.
     local: Option<LocalOnly>,
+    /// Who hears of its web requests.
+    wire: Option<Arc<dyn Wire>>,
     book: Mutex<Book>,
 }
 
@@ -456,6 +459,10 @@ impl Shared {
         Shared { local, ..self }
     }
 
+    pub(crate) fn heard_by(self, wire: Option<Arc<dyn Wire>>) -> Shared {
+        Shared { wire, ..self }
+    }
+
     pub(crate) fn local(&self) -> Option<&LocalOnly> {
         self.local.as_ref()
     }
@@ -467,7 +474,7 @@ impl Shared {
     /// How requests to a model are sent.
     pub(crate) fn asker(&self, urgent: bool) -> Asker {
         let (session, requests, counts, local) = (self.asks_as.clone(), self.requests.clone(), self.counts.clone(), self.local.clone());
-        Asker { session, urgent, requests, counts, local, ..Asker::default() }
+        Asker { session, urgent, requests, counts, local, wire: self.wire.clone(), ..Asker::default() }
     }
 
     /// The id of the session.

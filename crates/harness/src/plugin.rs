@@ -176,6 +176,7 @@ pub struct Registry {
     pub(crate) closed: Vec<PathBuf>,
     pub(crate) locked_away: Vec<PathBuf>,
     pub(crate) denied: Vec<String>,
+    pub(crate) command_env: Vec<(String, String)>,
     pub(crate) sections: Vec<Section>,
     pub(crate) skills: Vec<Skills>,
     pub(crate) kinds: Vec<MemoryKind>,
@@ -227,6 +228,7 @@ impl Registry {
             closed: vec![],
             locked_away: vec![],
             denied: vec![],
+            command_env: vec![],
             sections: vec![],
             skills: vec![],
             kinds: vec![],
@@ -293,6 +295,12 @@ impl Registry {
     /// Refuses calls by a rule such as the user has them: `Bash(some-program *)`. It holds whatever the user allows.
     pub fn deny(&mut self, rule: &str) {
         self.denied.push(rule.into());
+    }
+
+    /// Gives each command of an agent this variable, in place of one that it would get from the user. MCP servers and language servers
+    /// don't get it. If it holds a password, that is hidden from here on.
+    pub fn command_env(&mut self, name: &str, value: &str) {
+        self.command_env.push((name.into(), value.into()));
     }
 
     /// The session's settings, such as its project folder.

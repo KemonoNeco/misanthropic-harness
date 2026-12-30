@@ -551,6 +551,17 @@ impl<F: Front> Host<F> {
         self.assistant.as_ref().and_then(|a| a.heartbeat())
     }
 
+    /// Whether web requests are recorded, or were before.
+    pub fn has_traffic(&self) -> bool {
+        self.assistant.as_ref().is_some_and(|a| a.traffic().store().is_some())
+    }
+
+    /// The newest web requests, or one of them. Asks the database.
+    pub fn traffic(&self, rest: &str) -> String {
+        let Some(a) = &self.assistant else { return "I only record web requests with a folder for work.".into() };
+        a.show_traffic(rest).unwrap_or_else(|e| e).replace("/traffic", &self.front.command("traffic"))
+    }
+
     pub fn has_tasks(&self) -> bool {
         self.heartbeat().is_some()
     }
@@ -813,6 +824,10 @@ impl<F: Front> Host<F> {
         // Also those of threads with others, once the owner turned it on.
         c.requests = self.assistant.as_ref().and_then(|a| a.requests()).cloned();
         let work = beside.is_some();
+        // Work has it already.
+        if let Some(a) = self.assistant.as_ref().filter(|_| !work) {
+            a.traffic().offer(&mut c)?;
+        }
         let secret = self.setup.database.secret();
         let search = self.search.as_ref().and_then(|s| s.key());
         let keys = self.setup.keys.iter().map(|(name, key)| (name.as_str(), key.as_str()));

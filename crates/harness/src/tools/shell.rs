@@ -84,6 +84,7 @@ impl Program {
         let mark = Mark::new(&job.sender().session);
         let mut wrap = CommandWrap::with_new(&self.path, |c| {
             settings.env.strip(c, &crate::effects::programs(command));
+            settings.env.add_to(c);
             // Else `cd -` and `~-` lead to where the user was before, and the check of the command knows nothing of that.
             c.env_remove("OLDPWD");
             // Nobody can answer a program here.

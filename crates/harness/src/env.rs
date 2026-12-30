@@ -14,6 +14,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 pub struct Env {
     /// A variable, and the program that it is for. Without one it goes to all.
     pass: Vec<(Option<String>, String)>,
+    /// What commands get besides.
+    more: Vec<(String, String)>,
     pub(crate) hidden: Hidden,
 }
 
@@ -33,7 +35,7 @@ pub fn is_variable(name: &str) -> bool {
 }
 
 /// Whether a variable of this name usually holds a key or password.
-fn named_like_a_key(name: &str) -> bool {
+pub fn named_like_a_key(name: &str) -> bool {
     const WORDS: &[&str] = &[
         "KEY", "KEYS", "APIKEY", "TOKEN", "TOKENS", "SECRET", "SECRETS", "PASSWORD", "PASSWD", "PASSPHRASE", "PASS",
         "CREDENTIAL", "CREDENTIALS", "PAT",
@@ -81,7 +83,7 @@ fn lossy(s: &OsStr) -> Cow<'_, str> {
 impl Env {
     /// The same without any key that the user passes on, for a program that they did not choose themselves.
     pub(crate) fn bare(&self) -> Env {
-        Env { pass: vec![], hidden: self.hidden.clone() }
+        Env { pass: vec![], more: vec![], hidden: self.hidden.clone() }
     }
 
     /// Learns which keys the program itself has.
@@ -118,6 +120,19 @@ impl Env {
         }
         names.sort();
         names
+    }
+
+    /// Gives commands this variable too.
+    pub(crate) fn give(&mut self, name: String, value: String) {
+        if holds_key(&name, &value) {
+            self.hidden.learn(&name, &value);
+        }
+        self.more.push((name, value));
+    }
+
+    /// Sets what commands get besides. Call this after [`strip`](Self::strip).
+    pub(crate) fn add_to(&self, c: &mut tokio::process::Command) {
+        c.envs(self.more.iter().map(|(n, v)| (n, v)));
     }
 
     /// Takes the keys out of what a program is started with. Call this before the variables are set that it should have.

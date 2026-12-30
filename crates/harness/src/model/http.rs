@@ -5,6 +5,7 @@
 use super::*;
 use crate::local::{self, on_this_computer, Clients, LocalOnly};
 use crate::requests::{address, in_query, Note};
+use crate::wire;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use percent_encoding::percent_decode_str;
 use reqwest::header::HeaderName;
@@ -348,7 +349,7 @@ impl Service {
     }
 
     /// All of a short answer.
-    async fn whole(&self, mut r: reqwest::Response) -> Result<Vec<u8>, ModelError> {
+    async fn whole(&self, mut r: wire::Answer) -> Result<Vec<u8>, ModelError> {
         let mut body = vec![];
         loop {
             match r.chunk().await {
@@ -377,7 +378,7 @@ impl Service {
         text
     }
 
-    async fn error_body(&self, mut r: reqwest::Response) -> String {
+    async fn error_body(&self, mut r: wire::Answer) -> String {
         let mut body = Vec::new();
         let whole = loop {
             if body.len() >= ERROR_BYTES {
@@ -411,7 +412,7 @@ impl Service {
     }
 
     /// Sends the request once.
-    async fn send(&self, body: &Value, most: Duration, note: &Note) -> Result<reqwest::Response, ModelError> {
+    async fn send(&self, body: &Value, most: Duration, note: &Note) -> Result<wire::Answer, ModelError> {
         let send = self.checked(self.client()?.post(&self.url).json(body), Some(note));
         tokio::time::timeout(most, send).await.unwrap_or_else(|_| self.never_began(most))
     }
@@ -428,7 +429,7 @@ impl Service {
     }
 
     /// Sends it with the key, and takes an answer only if it says that all is well. `note` gets what goes out.
-    async fn checked(&self, q: reqwest::RequestBuilder, note: Option<&Note>) -> Result<reqwest::Response, ModelError> {
+    async fn checked(&self, q: reqwest::RequestBuilder, note: Option<&Note>) -> Result<wire::Answer, ModelError> {
         // The client that it was made with, since that one keeps to the switch for local models only.
         let (client, q) = match self.with_headers(q).build_split() {
             (client, Ok(q)) => (client, q),
@@ -441,7 +442,7 @@ impl Service {
             let body = q.body().and_then(reqwest::Body::as_bytes).unwrap_or_default();
             note.sent(q.method().as_str(), q.url().as_str(), q.headers(), body, self.secrets());
         }
-        match client.execute(q).await {
+        match wire::send(wire::Part::Model, &client, q).await {
             Ok(r) if r.status().is_success() => Ok(r),
             Ok(r) => {
                 let status = r.status();

@@ -23,6 +23,7 @@ use crate::tools::{
     worktree,
 };
 use crate::tools::{cut, Tool};
+use crate::wire::Wire;
 use futures::future::{BoxFuture, OptionFuture};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -111,6 +112,8 @@ pub struct Config {
     /// Whether only models, search services and MCP servers on this computer may be used, or on the list of the user. It is saved with
     /// the session. Without a word here, one that goes on, or that this one goes [over](Config::over), keeps what it was saved with.
     pub reach: Option<Reach>,
+    /// Hears of each web request that the session makes itself, with all that is in it. See [`wire`](crate::wire).
+    pub wire: Option<Arc<dyn Wire>>,
     /// What was declined or blocked in other sessions, from their [`Address::refusals`], such as those that worked on the same task. It
     /// counts as refused here too, also on top of what a session that goes on was saved with. So the user is asked about a call that
     /// they declined there, whatever their rules allow, and it can't be handed to another agent. It only ever restricts.
@@ -174,6 +177,7 @@ impl Config {
             tools: None,
             over: None,
             reach: None,
+            wire: None,
             refused: Refusals::default(),
             written: vec![],
             plugins: vec![],
@@ -516,7 +520,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let id = id.unwrap_or_else(|| saver.as_ref().map_or_else(new_id, |s| s.session().into()));
     let record = Arc::new(c.record);
     let shared = Shared::of(id, saver.as_ref().map(|s| s.outputs()).unwrap_or_default());
-    let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone());
+    let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone()).heard_by(c.wire);
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     shared.adopt(&c.refused);
     shared.knows_written(&c.written);
@@ -595,11 +599,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         m.knows(std::mem::take(&mut plugins.kinds));
     }
     let say = plugins.take_say();
-    if [plugins.guarded.len(), plugins.closed.len(), plugins.locked_away.len(), plugins.denied.len()] != [0; 4] {
+    if [plugins.guarded.len(), plugins.closed.len(), plugins.locked_away.len(), plugins.denied.len(), plugins.command_env.len()] != [0; 5] {
         let mut guarded = Settings::clone(&settings);
         plugins.guarded.iter().for_each(|p| guarded.guard(p));
         plugins.closed.iter().for_each(|p| guarded.close(p));
         plugins.locked_away.iter().try_for_each(|p| guarded.lock_away(p)).map_err(wrong)?;
+        std::mem::take(&mut plugins.command_env).into_iter().for_each(|(name, value)| guarded.env.give(name, value));
         for rule in &plugins.denied {
             guarded = guarded.deny(rule).map_err(wrong)?;
         }

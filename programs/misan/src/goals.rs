@@ -14,7 +14,15 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const GOAL: Command = Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all");
+/// Those of the program itself come first, and then those that need saved sessions.
+const COMMANDS: &[Command] = &[
+    misan_tui::own::TOOLS,
+    misan_tui::own::SERVERS,
+    Command::new(GOAL, "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+    Command::new(TRAFFIC, "[id]", "the newest web requests, if they are recorded, or one of them"),
+];
+const GOAL: &str = "goal";
+const TRAFFIC: &str = "traffic";
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -122,19 +130,23 @@ impl Program for Window {
         self.args.effort()
     }
     fn commands(&self) -> &'static [Command] {
-        const WITH: &[Command] = &[GOAL, misan_tui::own::TOOLS, misan_tui::own::SERVERS];
-        let others = self.args.commands();
-        match (self.desk.is_some(), others.is_empty()) {
-            (false, _) => others,
-            (true, true) => &[GOAL],
-            (true, false) => WITH,
+        match (!self.args.commands().is_empty(), self.desk.is_some()) {
+            (true, true) => COMMANDS,
+            (true, false) => &COMMANDS[..2],
+            (false, true) => &COMMANDS[2..],
+            (false, false) => &[],
         }
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
-        if name != GOAL.name {
-            return self.args.command(name, rest);
-        }
         let rest = rest.to_string();
+        if name == TRAFFIC {
+            let args = self.args.clone();
+            let work = move || args.recording().map_err(|e| e.to_string())?.command(&rest, 0);
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
+        if name != GOAL {
+            return self.args.command(name, &rest);
+        }
         Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
     }
     fn news(&self) -> BoxFuture<'_, String> {

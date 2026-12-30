@@ -24,8 +24,8 @@ use futures::future::BoxFuture;
 use misan_harness::local::Clients;
 use misan_harness::session::Config;
 use misan_harness::tools::web::{Hit, Search};
+use misan_harness::wire::{self, Answer};
 use reqwest::header::{HeaderValue, ACCEPT, USER_AGENT};
-use reqwest::Response;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -200,7 +200,7 @@ impl Service {
         loop {
             // It has no body, so it can always be copied.
             let again = request.try_clone().ok_or("The request can't be repeated.")?;
-            let r = client.execute(again).await.map_err(|e| self.failed(format!("can't be reached: {}", why(e))))?;
+            let r = wire::send(wire::Part::Search, &client, again).await.map_err(|e| self.failed(format!("can't be reached: {}", why(e))))?;
             let status = r.status().as_u16();
             if status == 200 {
                 return self.read(&body(r).await.map_err(|e| self.failed(e))?);
@@ -310,7 +310,7 @@ fn why(e: reqwest::Error) -> String {
     last.to_string().chars().take(200).collect()
 }
 
-async fn body(mut r: Response) -> Result<Vec<u8>, String> {
+async fn body(mut r: Answer) -> Result<Vec<u8>, String> {
     let mut all = vec![];
     while let Some(b) = r.chunk().await.map_err(|e| format!("broke off its answer: {}", why(e)))? {
         if all.len() + b.len() > BODY_BYTES {

@@ -42,6 +42,32 @@ fn service() -> (String, Receiver<String>) {
     (url, sent)
 }
 
+/// The figures of what went to the model are there, and all goes only by what the user said.
+#[test]
+fn web_requests_are_recorded_if_the_user_says_so() {
+    let (home, (url, _sent)) = (home(), service());
+    let sessions = home.path().join("sessions");
+    let traffic = home.path().join("sessions-traffic");
+    let run = |more: &[&str]| {
+        let all = [&["--model", "m", "--api", "chat", "--url", &url, "--sessions", sessions.to_str().unwrap(), "-p", "hello"], more].concat();
+        let (out, said, told) = misan(home.path(), &all);
+        assert!(out.status.success() && said.contains("fine"), "{said} {told}");
+    };
+    let shown = || {
+        let opened = misan_import::open(&sessions, None, &|_| {}).unwrap();
+        let db = misan_database::Database::open(opened.place.clone()).unwrap();
+        misan_plugin_traffic::Recording::for_days(&db, &traffic, None).unwrap().command("", 0).unwrap_or_else(|e| e)
+    };
+    run(&[]);
+    assert!(!traffic.exists() && shown().contains("not recorded"));
+    run(&["--traffic", "2"]);
+    let first = shown();
+    assert!(first.contains(&format!("model: POST {url}/chat/completions -> 200")) && !first.contains("hello"), "{first}");
+    // Off again, nothing new comes, and the old is still there for its time.
+    run(&[]);
+    assert_eq!(shown(), first);
+}
+
 /// Runs it in a home of its own. What it printed, and what it told beside that.
 fn misan(home: &Path, args: &[&str]) -> (Output, String, String) {
     std::fs::create_dir_all(home.join("project")).unwrap();

@@ -20,6 +20,7 @@ misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-scripts = { path = "../../plugins/scripts" }
 misan-plugin-search = { path = "../../plugins/search" }
 misan-plugin-terminal = { path = "../../plugins/terminal" }
+misan-plugin-traffic = { path = "../../plugins/traffic" }
 misan-tui = { path = "../../crates/tui" }
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
 

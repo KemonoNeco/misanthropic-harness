@@ -144,10 +144,14 @@ pub(crate) fn without_keys(mut text: String) -> String {
 }
 
 /// The text without the keys that stand in it as they are.
-fn replaced(mut text: String) -> String {
-    while let Some((from, to)) = private_block(&text) {
-        text.replace_range(from..to, LEFT_OUT);
+fn replaced(text: String) -> String {
+    let (mut done, mut rest) = (String::new(), &text[..]);
+    // Only what follows is looked at again, since a text can have many of them.
+    while let Some((from, to)) = private_block(rest) {
+        done = done + &rest[..from] + LEFT_OUT;
+        rest = &rest[to..];
     }
+    let text = done + rest;
     let plain = unescaped(&text);
     let mut all: Vec<String> = [Some(text.as_str()), plain.as_deref()].into_iter().flatten().flat_map(keys).map(String::from).collect();
     // In an address, a colon can stand as an escape.
@@ -162,8 +166,11 @@ fn replaced(mut text: String) -> String {
 /// Where a private key stands that is written as a block of lines, with these lines if they look like one. Code that only
 /// names such a block keeps the text after it.
 fn private_block(text: &str) -> Option<(usize, usize)> {
-    let (at, end) = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"].iter().filter_map(|e| Some((text.find(e)?, *e))).min()?;
-    let first = text[..at].rfind("-----").filter(|f| at - f < 40 && !text[*f..at].contains('\n'));
+    let ends = ["PRIVATE KEY-----", "PRIVATE KEY BLOCK-----"];
+    let end_at = |at: usize| ends.into_iter().find(|e| text[at..].starts_with(e));
+    let (at, end) = text.match_indices("PRIVATE KEY").find_map(|(at, _)| Some((at, end_at(at)?)))?;
+    let near = text.ceil_char_boundary(at.saturating_sub(40));
+    let first = text[near..at].rfind("-----").map(|f| near + f).filter(|f| at - f < 40 && !text[*f..at].contains('\n'));
     let (from, after) = (first.unwrap_or(at), at + end.len());
     if text[from..at].starts_with("-----END") {
         return Some((from, after));
