@@ -111,6 +111,11 @@ impl Steer {
         said.into_iter().filter_map(|i| if let Word::Said(t) = i.word { Some(t) } else { None }).collect()
     }
 
+    /// Whether the user said something that the agent has not read yet.
+    pub fn has_said(&self) -> bool {
+        self.state().waiting.iter().any(|i| matches!(i.word, Word::Said(_)))
+    }
+
     /// The numbers of the messages that the agent has not read yet.
     pub fn unread(&self) -> Vec<u64> {
         self.state().waiting.iter().map(|i| i.id).collect()

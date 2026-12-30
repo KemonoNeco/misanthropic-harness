@@ -30,6 +30,7 @@ impl<F: Front> Host<F> {
         let news = async {
             loop {
                 tokio::time::sleep(NEWS).await;
+                self.tell_unsaved().await;
                 if !rests() {
                     // Each on its own, since one can wait long for the owner.
                     for thread in self.at_work() {

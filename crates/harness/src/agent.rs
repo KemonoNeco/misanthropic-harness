@@ -830,10 +830,16 @@ impl Agent {
         }
     }
 
-    fn tell_news(&mut self) {
+    /// Whether there is news from a background task that the model was not told yet.
+    pub fn has_news(&mut self) -> bool {
         while let Some(t) = self.news.as_mut().and_then(|n| n.from.try_recv().ok()) {
             self.untold.push(t);
         }
+        !self.untold.is_empty()
+    }
+
+    fn tell_news(&mut self) {
+        self.has_news();
         let mut news = std::mem::take(&mut self.untold);
         let mut room = NEWS.min(usize::try_from(self.limit()).unwrap_or(NEWS));
         let mut told = vec![];

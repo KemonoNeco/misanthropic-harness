@@ -2110,3 +2110,103 @@ async fn what_the_owner_writes_while_a_conversation_is_changed_is_not_lost() {
     assert!(t.host.command(THREAD, "resume", "no-such").await.contains("no such"));
     assert!(lock(&t.host.room(THREAD).steer).is_some());
 }
+
+/// `stop` said that it worked, and the agent went on with what the owner had written right before.
+#[tokio::test]
+async fn a_stop_holds_for_what_was_written_right_before_it() {
+    let t = at_work();
+    t.replies([call("Bash", json!({"command": "sleep 60"}))]);
+    let work = t.hear(OWNER, "Delete XXX");
+    let stops = async {
+        let (id, _) = t.question().await;
+        assert!(t.steer(THREAD, "And delete YYY", "").await);
+        assert!(t.host.stop(OWNER, THREAD));
+        t.front.answer(&id, Answer::No);
+    };
+    let (answer, ()) = tokio::join!(work, stops);
+    assert!(answer.starts_with("Stopped."), "{answer}");
+    t.host.news(THREAD).await;
+    assert_eq!(users(&t.sent()), ["Delete XXX"]);
+    // The agent hears of it later, as something that asks for nothing, and no judge goes by it.
+    assert!(!lock(&t.host.room(THREAD).known).said.contains(&"And delete YYY".to_string()));
+    t.hear(OWNER, "What now?").await;
+    let sent = format!("{:?}", t.sent());
+    assert!(sent.matches("And delete YYY").count() == 1 && sent.contains("asks for nothing now"), "{sent}");
+}
+
+#[tokio::test]
+async fn what_the_agent_had_not_read_is_named_when_its_conversation_goes() {
+    let t = at_work();
+    for command in ["branch", "clear"] {
+        t.hear(OWNER, "Hello").await;
+        lock(&t.host.room(THREAD).steer).as_ref().unwrap().0.say(misan_harness::steer::When::Now, "Mind the masts");
+        let said = t.host.command(THREAD, command, "").await;
+        assert!(said.contains("say it again") && said.contains("Mind the masts"), "{said}");
+    }
+}
+
+/// A question that got a sign was never answered, and nobody said so.
+#[tokio::test]
+async fn a_question_in_the_middle_of_a_report_gets_a_word_if_the_model_fails() {
+    let late = Arc::new(Late(Arc::default(), OnceLock::new(), AtomicBool::new(true)));
+    let model = late.clone();
+    let t = work_in(tempfile::tempdir().unwrap(), move |s| s.model = model);
+    assert!(late.1.set(t.host.clone()).is_ok());
+    t.hear(OWNER, "Hello").await;
+    lock(&late.0.replies).push_back(Reply { text: "All of it.".into(), ..Reply::default() });
+    tokio::time::pause();
+    let text = t.host.report_text(THREAD, &[Report { id: 1, at: 0, about: "masts".into(), text: "All masts are known.".into() }]).await;
+    assert!(text.contains("All of it.") && text.contains("can't reach the model"), "{text}");
+}
+
+/// The tool refused the owner's own message, once a guest had begun anything.
+#[tokio::test]
+async fn a_word_of_the_owner_that_the_next_turn_hears_is_theirs() {
+    let t = at_work();
+    t.replies([call("LongTask", json!({"name": "masts", "goal": "Know masts.", "done_when": "All is known.", "next": "Look."}))]);
+    let yes = async {
+        let (id, _) = t.question().await;
+        t.front.answer(&id, Answer::Yes);
+    };
+    tokio::join!(t.hear(OWNER, "Look into masts"), yes);
+    let next = || t.host.heartbeat().unwrap().task("masts").unwrap().next;
+    let room = t.host.room(THREAD);
+    lock(&room.known).others_began = true;
+    let (steer, others) = lock(&room.steer).clone().unwrap();
+    let update = |to: &str| t.replies([call("LongTaskUpdate", json!({"name": "masts", "next": to}))]);
+    // Beside news, nobody can tell what led to it.
+    others.send("Something ended.");
+    steer.say(misan_harness::steer::When::Now, "Next, ask Ann");
+    update("Ask Bob.");
+    t.host.news(THREAD).await;
+    assert_eq!(next(), "Look.");
+    steer.say(misan_harness::steer::When::Now, "Next, ask Ann");
+    update("Ask Ann.");
+    t.host.news(THREAD).await;
+    assert_eq!(next(), "Ask Ann.");
+}
+
+/// The owner waited without a word.
+#[tokio::test]
+async fn the_owner_is_told_once_that_a_conversation_can_not_be_saved() {
+    let t = at_work();
+    t.hear(OWNER, "Hello").await;
+    let place = misan_database::testing::place(&t.host.setup.home().join("sessions"));
+    let told = || lock(&t.front.posted).iter().filter(|p| p.contains("can't save this conversation")).count();
+    t.host.tell_unsaved().await;
+    assert_eq!(told(), 0);
+    for times in [1, 2] {
+        misan_database::testing::beside(&place, "ALTER TABLE events RENAME TO away");
+        t.hear(OWNER, "One").await;
+        t.host.tell_unsaved().await;
+        assert_eq!(told(), times - 1, "it may be over soon");
+        lock(&t.host.outages).waiting.values_mut().for_each(|since| *since = since.checked_sub(OUTAGE).unwrap());
+        t.host.tell_unsaved().await;
+        t.hear(OWNER, "Two").await;
+        t.host.tell_unsaved().await;
+        assert_eq!(told(), times);
+        misan_database::testing::beside(&place, "ALTER TABLE away RENAME TO events");
+        t.hear(OWNER, "Three").await;
+        t.host.tell_unsaved().await;
+    }
+}
