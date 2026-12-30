@@ -3,11 +3,17 @@
 For the session that joins the steps. The code counts. **Remove this file before the pull request.**
 
 ## State
-Built, attacked by an independent agent, and repaired. It stands in the base: `crates/harness/src/decisions.rs`, table `decisions` in 16 parts by session.
+Built, with `/decisions` in misan, the assistant and Discord. Attacked twice by independent agents, and repaired. Steps 3 (12d7b70) and 5 (5e7f208) are merged in. The record is in the
+base: `crates/harness/src/decisions.rs`, table `decisions` in 16 parts by session. The command is `decisions/command.rs`.
 
 | Criterion | Test in `crates/harness/tests` |
 |---|---|
 | 6.2, one call each decided by a person, a rule, a model and a time limit: 4 lines with the right one, by search and in both exports | `decisions.rs`: `who_decided_is_always_known` |
+| 6.2 in misan: found and exported through its window | `programs/misan/tests/window.rs`: `the_user_sees_who_decided_in_the_window_and_exports_it` |
+| 6.2 in the assistant: the same through its window | `programs/assistant/src/main.rs`: `the_window_shows_and_exports_who_decided` |
+| 6.2 in Discord: the same for the owner, in private only | `programs/discord/src/front/tests.rs`: `the_owner_sees_in_private_who_decided_and_exports_it` |
+| All of a goal is found by the goal, with who asked | `plugins/goals/tests/engine.rs`: `the_history_finds_all_workers_of_one_goal_and_none_of_another` |
+| An earlier yes counts as the user's and is told from one just now | `plugins/goals/tests/proof.rs`: `the_history_tells_an_earlier_yes_...`; `plugins/keep/tests/keep.rs`: `the_history_says_which_yes_...` |
 | R1, R3: a line put in by hand allows nothing | `decisions.rs`: `the_history_allows_nothing` |
 | 1.9: the lines go with their session, from the files too | `decisions.rs`: `a_deleted_session_takes_its_decisions_along` |
 | 0.7: a made-up key is 0 times in table and export | `decisions.rs`: `a_key_is_in_neither_the_table_nor_the_export`; `decisions_attacks.rs`: the four tests with "key" in the name |
@@ -36,19 +42,35 @@ Each has a test that failed before.
 - An approver that says that a time limit decided is believed also with a no. A refusal names no rule any more that had allowed the call before.
 - The search found signs that only JSON adds, missed a Greek word, and took a time far ahead for one long ago.
 
-## For the programs: a command `/decisions`
-Nothing is built for it. All of it is in `misan_harness::decisions`, on the `Store` that the program has open:
-- `store.decisions(&Wanted { words, tool, decider, decided, session, from, to }, before, most)` gives the newest first. For the next page, `before` is the `id` of the last one.
-- `store.note_decision(what, &input, decided, (decider, who), why)` notes what was decided **outside of a session and of the guard**, such as `/tools keep` and `/mcp remove`, which
-  the user types (step 5), or a change that the bridge refuses since a setting closes it (N61). Its `session` is empty, so it stays when sessions are deleted, as the yes
-  does. For programs only. If it gives an error, the line may be there all the same.
-- `store.export_decisions(&Wanted, &mut file, Format::JsonLines | Format::Csv)` writes the oldest first, and gives their number.
-- `Decision` has `at, tool, input, decided, decider, who, why, asked, took_ms, part_of, says, asked_by`. `says` is what the question told the user beside the
-  arguments, such as the whole script of a tool that an agent offers (up to 30,000 bytes). `Decider::name()` and `Outcome::name()` give the words. The texts are made up by models in
-  part, so show them as the questions are shown, without control characters.
-- Both block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
+## What the second attack found
+11 faults, each with a test in `crates/harness/tests/decisions_second.rs`. In none did a call run without a saved line. All are repaired but for one part of the first, see the limits.
+- Halves of keys, and keys with blanks in them, in what a question said and in the name of the work. A work with a long name or a key in it wasn't found by its name.
+- An allow rule that let a call pass was put down to an earlier yes of the user. Now the rule stands there.
+- A call that was allowed, but didn't start since a line could not be saved, stood there as plainly allowed. Now its line says that it did not start.
+- A call that a tool makes could start after a stop, could wait for the lines of others, and could wait forever if its tool tried again after a short time.
+- A decision could get the name of the goal that began while the user was being asked.
+- `note_decision` waited without an end for a table that another program holds. Now 5 seconds, like all else that saves.
+
+## The command `/decisions`
+| Typed | Gives |
+|---|---|
+| `/decisions` | the newest 20, and how to get earlier ones |
+| `/decisions NUMBER` | all of one: the call, what the question said, who asked, the reason |
+| `by:person`, `rule`, `model`, `time`, `nobody` | who decided |
+| `was:allowed`, `refused`, `passed`, `no` | what was decided |
+| `tool:NAME` `session:ID` `goal:NUMBER` `days:NUMBER` | the rest of the filters; other words are searched for in the call, the reason and who decided |
+| `/decisions export FILE [filters]` | a new file, `.csv` as a table, else one JSON object in each line. Quotes for a name with blanks |
+
+An export never writes over a file, is for the user's account alone, and is deleted if it breaks off. In Discord, only the owner gets an answer, only in private, and a file goes
+into the folder `exports` of the program under a plain name. All of it is in `Store::decisions_command`, so that the three programs do the same.
+
+For whoever builds on it:
+- `store.decisions(&Wanted, before, most)` gives the newest first. For the next page, `before` is the `id` of the last one. `store.export_decisions` writes the oldest first.
+- `store.note_decision(what, &input, decided, (decider, who), why)` notes what was decided **outside of a session and of the guard**. **Nothing calls it yet.** It is meant for `/tools keep`,
+  `/tools ask` and `/mcp remove`, which the user types (step 5), and for a change that the bridge refuses (N61).
+- All of them block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
 - Whoever answers in the user's place, in `Approver::ask` or `Reviewer::review`, calls `guard::decided_by(Decider::Model or Rule, name)` in the same task, or it counts as a person.
-  Auto mode, the commands of `outcomes` and the reviews of `growth` do. An approver whose time runs out gives `Answer::Late`; Discord does.
+  A model that passes a call on calls `guard::passed_on_by`. An approver whose time runs out gives `Answer::Late`.
 
 ## Every place where a decision is made
 The guard has one function for all calls (`Guard::clear`), and what it may return says who decided. **A new way to let a call pass doesn't compile without a decider:** it needs a
@@ -67,38 +89,26 @@ The guard has one function for all calls (`Guard::clear`), and what it may retur
 | `guard.rs`, `hold_back`: a result that may steer the agent | person | `a_plugin_that_refuses_is_named_and_so_is_a_held_back_text` |
 
 `whoever_can_answer_for_the_user_is_known` reads the source and **fails if something new implements `Approver` or `Reviewer`** and is not in its list, with how it says who
-decided. Those of steps 3 and 5 are in the list already.
+decided.
 
 `Config::part_of` and `Registry::part_of` name the larger work, such as "goal 7". Each decision has what stood there when it was made, also those of sub-agents.
 `Wanted::part_of` finds them in all sessions.
 
 ## Joining with the other steps
-Tried in a local merge with steps 5 and 3 (a238cea, 13d6da5). It builds, and the tests of the history, of the goals' proofs, of kept tools and of own tools pass. By hand it needs:
-- **Conflicts** where both sides added lines: take both. In `agent.rs`, the loop for calls of tools has to be the one from here (a call waits in `cleared_ones` until its
-  decision is saved), with `in_plan_mode` from step 3 in its closure `no`. In `session.rs`, take `mcp::screened` of step 5, whose `hold_back` needs `|_, _| {}` as its last argument.
-- **Step 3, `guard.rs`:** `clear_agreed` becomes the outer function with the notes, and passes `agreed` on to `clear_it`. Where `agreed_before` sets `Decision::Allow`, add
-  `plan.agreed = Some("a check of the goal".into())`.
-- **Step 3, `Proofs::watch`:** `to.part_of().set(Some(&format!("goal {}", self.task.view().id())))`. A session that goes on after its goal has to set it back to `None`.
-- **Step 3, `Reviews` in `plugins/goals/src/meter.rs`:** `decided_by(Decider::Rule, "budget of the goal")` before the verdict when the budget is used up. The test of the list demands it.
-- **Step 5, `Own::plan` in `plugins/own-tools/src/tools.rs`:** without a question, `Plan { agreed: Some(format!("version {v} of {name}")), ..Access::Own.into() }`.
-- **Who asked:** the column and field `asked_by` are there and searched and exported, but nothing fills them yet, since `Question::by` comes with step 3. In `Guard::ask_with`, beside
-  `line.says`: set `line.asked_by` from `q.by`, through the same `clean`. `Question::agent` of `claude/fix-discord` is the column `agent`, which has its name already.
-- **A yes that also covers the workers of a goal** (decided by the developer, built by step 5): set `Plan::agreed` to all of it, such as "version 2 of own_it, in session S, for goal
-  7". The entry then shows the user as who decided, with the goal and the session of the yes. `part_of` has the goal beside it.
-- **MCP servers:** a proposal always asks, so it has its line. A kept server starts with the session and is no call, and each call of its tools is decided as any other.
-- **Terminal:** nothing to do. One yes to a line with its answers is one line, whose `input` has the answers.
-- **Containers (step 4):** nothing to do if their calls have `Access::Within`. Another way without a question needs a `Passes`.
-- **Security test:** its calls go through the guard. If a call runs since the user agreed to the test, set `Plan::agreed` to the name of the test.
+**Done here** for steps 3 and 5: the guard's `agreed` for a check of the goal, `part_of` in goal mode and for each agent of a goal, `decided_by` for a budget that is used up, `Plan::agreed` for kept
+and agreed tools, and `asked_by`, which `PartOf::new(work, name)` fills. `Question::by` is set after the guard, so it can't be taken from there.
 
-Tests to add once they are joined (the first two passed in the trial):
-1. `plugins/goals/tests/proof.rs`: agree to a check, run with a store, and look for `part_of: "goal <id>"`. Both runs of the check are "person" with "user, before: a check of the goal",
-   and the agent's own command between them is "person" with "user".
-2. `plugins/keep/tests`: keep a tool, run it in a new session. Its line is "person" with "user, before: version 1 of own_it".
-3. `plugins/goals`: a goal with two workers has the decisions of both under one `part_of`, and a second goal none of them.
-4. `plugins/security`: a call within an agreed test, and one beside it.
+**To do by hand where this is joined with more:**
+- `agent.rs`: the loop for calls of tools has to be the one from here. A call waits in `cleared_ones` until its line is saved, and `back` lives across the rounds.
+- `guard.rs`: `clear_agreed` is the outer function with the notes, and passes `agreed` on to `clear_it`.
+- A new `Approver` or `Reviewer` has to be put into the list of `whoever_can_answer_for_the_user_is_known`, and a new way to pass needs a `Passes`.
+- Several workers in containers (step 4): nothing if their calls have `Access::Within`.
+- Security test: if a call runs since the user agreed to the test, set `Plan::agreed` to the name of the test.
+- `/traffic` (N62) and `/decisions` stand beside each other in the lists of commands. Take both.
 
-5. `plugins/keep`: `/tools keep` and `/tools ask` each leave a line without a session, and the bridge one for a change that it refuses (`Store::note_decision`).
-6. `plugins/own-tools`: the line of ToolOffer has the whole script in `says`, and each call that a self-made tool makes has a line of its own.
+**Tests still to add,** by whoever joins the part:
+1. `/tools keep` and `/tools ask` each leave a line without a session, and the bridge one for a change that it refuses.
+2. The security test: a call within an agreed test, and one beside it.
 
 **Open:** the onlooker of step 3 judges with an agent that is not saved, so what is decided about its calls has no line. It can only read.
 
@@ -109,15 +119,24 @@ Tests to add once they are joined (the first two passed in the trial):
 
 ## Known limits
 - If a model passes a call on to the user, its line is saved together with their answer. If the program ends while that question is open, it is missing. No call ran then.
-- In auto mode, a "dangerous" or "unclear" by the model before a question to the owner has no line of its own, only what the owner said.
+- In auto mode, what the model said before a question to the owner has a line of its own, "passed on", with the same `call` as the line of the owner. The owner's line doesn't repeat it.
 - Sessions that save nothing have no history. So have reviews of `growth` and rounds of `heartbeat`.
-- Nothing deletes the lines without a session.
+- Lines without a session come only from `note_decision`, so today there are none. Nothing deletes them. With what a user types they grow slowly. If the bridge notes each change that
+  it refuses, a program could make them grow without end, so that needs a limit first.
+- A call that was allowed but could not start has the line "allowed", and it says that it did not start.
+- If a key that only the settings know stands in the name of a goal, that goal isn't found by the original name, only by the one with the key hidden.
 - "The oldest first" goes by the order in which the lines were saved, which can differ from the time if the database was away.
 - The arguments are cut at 100,000 bytes and long texts in them in the middle, which is said there. The saved conversation has them.
 - The search uses the database, tables, steps, pages and deletion of the store. It doesn't use the index of words of the conversation search: that knows whole words
   only, and here people look for parts of commands, paths and flags. So a search for words reads all lines that the other filters leave: 6 s for 400,000. Sessions go on meanwhile.
 - Not from this work: in saved conversations, a known key stays if it stands in arguments of the exact form of a picture (`media` and `data`).
 - How Excel and Google Sheets take the CSV was not tried, only LibreOffice.
+
+## Defaults that the developer has not confirmed
+- **A decision that can't be saved starts no call.** With a full disk or without the database, a session that saves does nothing more than answer.
+- The limits: 20 lines on a page, 100,000 bytes of arguments, 30,000 bytes of what a question said, 5 seconds of waiting for the table.
+- Lines go with their session, and there is no other age at which they go.
+- In Discord, a file goes to the computer of the owner and is not sent.
 
 ## Text for docs/architecture.md, after "What is deleted"
 "**Who decided.** Each step of deciding about a call has a line in the table `decisions`: whether a person, a rule, a model or a time limit decided, which one, why, and how
@@ -126,10 +145,11 @@ in it allows a call. Agents have no tool for it. It goes with its session. A cop
 And in the table of modules: "`decisions` | Who decided about each call, to search and to export".
 
 ## Text for spec/NEXT_PHASE.md, N63
-"Built in the base as `decisions`, checked on Linux. No program shows it yet (`/decisions`)."
+"Built in the base as `decisions`, and shown and exported with `/decisions` in misan, the assistant and Discord. Checked on Linux."
 
 ## Line for spec/COVERAGE.md
-"N63, 6.2: crates/harness/tests/decisions.rs `who_decided_is_always_known`, `the_history_allows_nothing`, `a_deleted_session_takes_its_decisions_along`; decisions_attacks.rs."
+"N63, 6.2: crates/harness/tests/decisions.rs `who_decided_is_always_known`, `the_history_allows_nothing`, `a_deleted_session_takes_its_decisions_along`; decisions_attacks.rs; decisions_second.rs; programs/misan/tests/window.rs `the_user_sees_who_decided_in_the_window_and_exports_it`;
+programs/assistant/src/main.rs `the_window_shows_and_exports_who_decided`; programs/discord/src/front/tests.rs `the_owner_sees_in_private_who_decided_and_exports_it`."
 
 ## Beside ScopeWeaver
 Compared with `db/schema.sql`, `db/intercept.go`, `db/intercept_filter.go` and `server/intercept_export.go` at 83a1303, by reading. Against the words of the plan (each
@@ -137,4 +157,4 @@ decision, to search and to export, with a person, a rule, a model or a time limi
 source; here a person and a time limit have names of their own, and each step of deciding has its line. What theirs has and the plan doesn't ask for:
 - The number of all matches beside a page, and a search by the number of the record or by the title of the conversation.
 - Questions that are still open stand in the list too. Here a line comes with the decision.
-- An export that breaks off is made to look like a failed download. Here `export_decisions` gives an error, and **the program has to delete the file then**.
+- An export that breaks off is made to look like a failed download. Here `export_decisions` gives an error, and the command deletes the file then.
