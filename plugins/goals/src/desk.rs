@@ -1413,3 +1413,18 @@ fn services(crew: &Crew) -> String {
     }
     format!("For this goal, these get what they need of the project without a question each time: {}.", all.into_iter().collect::<Vec<_>>().join(", "))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On Windows a check is one for PowerShell, which no container has.
+    #[test]
+    fn in_containers_each_check_is_one_for_their_shell() {
+        let check = |tool: &str| Proof::Check { tool: tool.into(), command: "cargo test".into(), time: CHECK };
+        let criterion = |proof| Criterion { text: "It works".into(), proof };
+        let mut w = Wanted { proof: Some(check("PowerShell")), criteria: vec![criterion(check("PowerShell")), criterion(Proof::Look)], ..Wanted::default() };
+        w.for_containers();
+        assert_eq!((w.proof, w.criteria), (Some(check("Bash")), vec![criterion(check("Bash")), criterion(Proof::Look)]));
+    }
+}
