@@ -54,6 +54,9 @@ struct Fixed {
     expects: String,
     with: String,
     files: Vec<PathBuf>,
+    /// Who might read, write and run each of the files. Nothing on Windows, for one that was not there, and in older proofs.
+    #[serde(default)]
+    rights: Vec<Option<u32>>,
     tasks: PathBuf,
     rules: PathBuf,
     /// Each task with the hash of its files.
@@ -175,6 +178,27 @@ fn bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
+#[cfg(unix)]
+fn rights(path: &Path) -> Option<u32> {
+    std::fs::metadata(path).ok().map(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o7777)
+}
+
+#[cfg(unix)]
+fn give(path: &Path, rights: u32) -> io::Result<()> {
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(rights))
+}
+
+/// There, they stay with a file that is written into.
+#[cfg(not(unix))]
+fn rights(_: &Path) -> Option<u32> {
+    None
+}
+
+#[cfg(not(unix))]
+fn give(_: &Path, _: u32) -> io::Result<()> {
+    Ok(())
+}
+
 fn fold(path: &Path) -> PathBuf {
     if cfg!(windows) {
         display(path).to_lowercase().into()
@@ -234,10 +258,14 @@ impl Approver for Commands {
 }
 
 impl Proof {
-    /// Notes everything that must not change, before the change is tried. `folder` is a new one for this proof.
+    /// Notes everything that must not change, before the change is tried. `folder` is a new or empty one for this proof.
     pub fn fix(folder: &Path, t: &Try) -> io::Result<Proof> {
         if folder.join(FIXED).exists() {
             return wrong(format!("There is a proof in {} already.", display(folder)));
+        }
+        // A run deletes what the one before it left, by the name of its folder.
+        if std::fs::read_dir(folder).is_ok_and(|mut all| all.next().is_some()) {
+            return wrong(format!("{} is not empty. A proof needs a folder of its own, so take a new one.", display(folder)));
         }
         private_folder(folder)?;
         let folder = folder.canonicalize()?;
@@ -279,6 +307,7 @@ impl Proof {
             what: t.what.into(),
             expects: t.expects.into(),
             with: t.with.into(),
+            rights: absolute.iter().map(|f| rights(f)).collect(),
             files: absolute,
             rules_hash: hash_of(&rules)?,
             tasks,
@@ -407,9 +436,13 @@ impl Proof {
         private_folder(&text)?;
         if task.join("start").is_dir() {
             for (name, b) in files_in(&task.join("start"))? {
-                let to = work.join(name);
+                let to = work.join(&name);
                 std::fs::create_dir_all(to.parent().unwrap_or(&work))?;
-                std::fs::write(to, b)?;
+                std::fs::write(&to, b)?;
+                // Such as a script that the task calls.
+                if let Some(runs) = rights(&task.join("start").join(&name)).map(|r| r & 0o111).filter(|r| *r != 0) {
+                    give(&to, rights(&to).unwrap_or(0o600) | runs)?;
+                }
             }
         }
         let version = if plan.version == Version::Old { "old" } else { "new" };
@@ -567,10 +600,19 @@ impl Proof {
 
     /// Puts the old version back, for a program that has no undo of its own.
     pub fn put_back(&self) -> io::Result<()> {
-        for (f, old) in self.fixed.files.iter().zip(self.kept("old")?) {
-            match old {
-                Some(b) => write_whole(f, &b)?,
-                None => crate::log::remove(f)?,
+        for (i, (f, old)) in self.fixed.files.iter().zip(self.kept("old")?).enumerate() {
+            let Some(b) = old else {
+                crate::log::remove(f)?;
+                continue;
+            };
+            // Into the file itself, so that a link leads to it and it belongs to whom it did. If this is cut off, the old version is still
+            // in the folder of the proof, which has not ended then.
+            let is_written = f.exists() && std::fs::write(f, &b).is_ok();
+            if !is_written {
+                write_whole(&real(f), &b)?;
+            }
+            if let Some(r) = self.fixed.rights.get(i).copied().flatten().filter(|r| rights(f) != Some(*r)) {
+                give(f, r)?;
             }
         }
         Ok(())

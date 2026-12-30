@@ -172,10 +172,15 @@ impl Learned {
     /// Writes a file so that it is either whole or as it was.
     pub fn write(&self, file: &str, text: &str) -> Result<(), String> {
         let path = self.path(file);
+        // The user can keep it elsewhere, with a link here. The link stays, and so does who may read the file.
+        let path = path.canonicalize().unwrap_or(path);
         let write = || {
             let folder = path.parent().unwrap_or(Path::new("."));
             std::fs::create_dir_all(folder)?;
             let mut new = tempfile::NamedTempFile::new_in(folder)?;
+            if let Ok(old) = std::fs::metadata(&path) {
+                new.as_file().set_permissions(old.permissions())?;
+            }
             new.write_all(text.as_bytes())?;
             new.as_file().sync_all()?;
             new.persist(&path).map_err(|e| e.error)?;
@@ -412,6 +417,20 @@ mod tests {
         l.undo(1, false, &why(By::Talk, None)).unwrap();
         assert_eq!(l.read(SELF), None);
         assert!(l.undo(99, false, &why(By::Talk, None)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_the_user_keeps_elsewhere_stays_there() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, elsewhere) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (l, real) = (Learned::new(dir.path(), 0), elsewhere.path().join("card.md"));
+        std::fs::write(&real, "one").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, l.path(SELF)).unwrap();
+        l.change(vec![(SELF.into(), Some("two".into()))], &why(By::Talk, None)).unwrap();
+        assert!(l.path(SELF).is_symlink() && std::fs::read_to_string(&real).unwrap() == "two");
+        assert_eq!(std::fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o644);
     }
 
     #[test]

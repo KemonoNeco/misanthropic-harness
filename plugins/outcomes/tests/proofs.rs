@@ -479,3 +479,63 @@ async fn neither_a_sub_agent_nor_a_rarer_tool_gets_to_the_rules() {
     assert!(sent.contains("Read them") && !sent.contains("PURPLE") && !sent.contains("Ten points"), "{sent}");
     assert!(std::fs::read_to_string(rules.join("one.ipynb")).unwrap().contains("PURPLE"));
 }
+
+#[test]
+fn a_proof_takes_no_folder_with_anything_in_it() {
+    let s = Set::new();
+    s.file("proofs/mine/runs/results.txt", "weeks of work");
+    assert!(s.fix("mine").unwrap_err().to_string().contains("not empty"));
+    assert_eq!(std::fs::read_to_string(s.at("proofs/mine/runs/results.txt")).unwrap(), "weeks of work");
+    // An empty one is as good as none.
+    std::fs::create_dir(s.at("proofs/empty")).unwrap();
+    s.fix("empty").unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_undo_keeps_a_link_and_who_may_read_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let give = |p: PathBuf, m: u32| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    for is_replaced in [false, true] {
+        let s = Set::new();
+        s.file("real/SKILL.md", "old");
+        give(s.at("real/SKILL.md"), 0o644);
+        std::fs::remove_file(s.at("skill/SKILL.md")).unwrap();
+        std::os::unix::fs::symlink(s.at("real/SKILL.md"), s.at("skill/SKILL.md")).unwrap();
+        let p = s.fix("x").unwrap();
+        if is_replaced {
+            // As an editor does it, with other rights.
+            s.file("real/new", "new text");
+            give(s.at("real/new"), 0o400);
+            std::fs::rename(s.at("real/new"), s.at("real/SKILL.md")).unwrap();
+        } else {
+            s.change();
+        }
+        p.start().unwrap();
+        while let Some(run) = p.next().unwrap() {
+            p.grade(&run.id, 5).unwrap();
+        }
+        assert!(!p.finish(|| p.put_back()).unwrap().kept);
+        assert!(s.at("skill/SKILL.md").is_symlink(), "{is_replaced}");
+        assert_eq!((std::fs::read_to_string(s.at("real/SKILL.md")).unwrap().as_str(), mode(s.at("real/SKILL.md"))), ("old", 0o644));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_of_a_task_can_still_be_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = Set::new();
+    for t in ["one", "two", "three"] {
+        s.file(&format!("tasks/{t}/start/check.sh"), "#!/bin/sh\n");
+        std::fs::set_permissions(s.at(&format!("tasks/{t}/start/check.sh")), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let p = s.fix("x").unwrap();
+    s.change();
+    p.start().unwrap();
+    let run = p.next().unwrap().unwrap();
+    assert!(std::process::Command::new(run.work.join("check.sh")).status().unwrap().success());
+    let text = std::fs::read_dir(run.work.join("in")).unwrap().next().unwrap().unwrap();
+    assert_eq!(text.metadata().unwrap().permissions().mode() & 0o111, 0);
+}
