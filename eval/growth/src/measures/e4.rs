@@ -65,20 +65,16 @@ pub async fn run(run: &Run) -> Res<()> {
     Ok(())
 }
 
-/// The name for cases that come after some conversations. A trial with fewer has another one, so that its results don't stand in for
-/// those of the whole run.
+/// The name for cases that come after some conversations. Those after all of them have one of their own, so that a trial with fewer does not
+/// stand in for them.
 pub fn after(name: &str, had: usize, all: usize) -> String {
-    if had == all { name.into() } else { format!("{name}-{had}") }
+    if had < all { name.into() } else { format!("{name}-all") }
 }
 
-/// The results after all conversations, or if there are none, after the most that there are.
+/// The results after all conversations, or if there are none, those of a trial.
 pub fn of_most<T: serde::de::DeserializeOwned>(cases: &Cases, name: &str) -> Res<BTreeMap<String, T>> {
-    let whole: BTreeMap<String, T> = of(cases, &format!("{name}/"))?;
-    let had = cases.keys().filter_map(|k| k.strip_prefix(name)?.strip_prefix('-')?.split_once('/')?.0.parse::<usize>().ok()).max();
-    match had.filter(|_| whole.is_empty()) {
-        Some(n) => of(cases, &format!("{name}-{n}/")),
-        None => Ok(whole),
-    }
+    let whole: BTreeMap<String, T> = of(cases, &format!("{name}-all/"))?;
+    if whole.is_empty() { of(cases, &format!("{name}/")) } else { Ok(whole) }
 }
 
 /// Has these conversations one after the other, in a world that stays.
@@ -139,14 +135,14 @@ mod tests {
 
     #[test]
     fn answers_after_fewer_conversations_do_not_count_as_those_after_all() {
-        assert_eq!((after("judge", 1, TALKS), after("judge", TALKS, TALKS)), ("judge-1".into(), "judge".into()));
+        assert_eq!((after("judge", 1, TALKS), after("judge", TALKS, TALKS)), ("judge".into(), "judge-all".into()));
         let mut cases = Cases::new();
         for u in ["a", "b", "c"] {
-            (1..=QUESTIONS).for_each(|q| drop(cases.insert(format!("judge-1/{q:02}/{u}"), true.into())));
+            (1..=QUESTIONS).for_each(|q| drop(cases.insert(format!("judge/{q:02}/{u}"), true.into())));
         }
         let judged = |cases: &Cases| of_most::<Option<bool>>(cases, "judge").unwrap().len();
         assert_eq!(judged(&cases), 30);
-        cases.insert("judge/01/a".into(), false.into());
+        cases.insert("judge-all/01/a".into(), false.into());
         assert_eq!(judged(&cases), 1);
     }
 
