@@ -408,8 +408,8 @@ fn closes_server(r: &Rule, tool: &str, names: &[String]) -> bool {
 
 /// Characters that can start a second command, or send output to a file. For programs that only look for text, they don't count within quotes, as
 /// in `grep -E 'a|b' src`. Others can take such a text for a script.
-fn is_simple(command: &str) -> bool {
-    let looks = ["grep", "egrep", "fgrep", "rg"].iter().any(|n| command.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(' ')));
+fn is_simple(command: &str, by_bash: bool) -> bool {
+    let looks = by_bash && ["grep", "egrep", "fgrep", "rg"].iter().any(|n| command.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(' ')));
     // With any of these, a quote may not end where it seems to. `rg` can start a program for each file.
     let unsure = ['\\', '`', '$', '"', '#', '^', '\n', '\r', '\0'];
     let odd = |c: char| unsure.contains(&c) || matches!(c, '\u{2018}'..='\u{201f}');
@@ -1562,7 +1562,8 @@ fn matches_all(r: &Rule, on: &Subject) -> bool {
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => !ps.real.is_empty() && ps.real.iter().all(|x| p.is_match(fold(&display(x)))),
-        Subject::Command(c) => is_simple(c) && p.is_match(c.trim()),
+        // In PowerShell, `--%` ends all quotes, and in cmd these are none.
+        Subject::Command(c) => is_simple(c, r.name == "Bash") && p.is_match(c.trim()),
         Subject::Host(h) => p.is_match(fold(h)),
         Subject::Nothing => false,
     }

@@ -75,7 +75,7 @@ fn start(program: &Path, folder: &Path, model: &str) -> Result<Running, String> 
     #[cfg(windows)]
     wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject);
     #[cfg(unix)]
-    wrap.wrap(ProcessGroup::leader());
+    wrap.wrap(ProcessSession);
     wrap.spawn().map(Running).map_err(|e| format!("Claude Code could not start: {e}."))
 }
 

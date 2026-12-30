@@ -355,8 +355,29 @@ async fn the_same_command_with_other_words_beside_it_is_a_circle_too() {
     let mut s = set((0..9).map(long).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
     assert!(matches!(s.go().await, Ended::EndedBy { .. }));
     assert_eq!(s.model.sent.lock().unwrap().len(), 5);
+    // The same failure of other commands too, although each output is in a file of its own.
+    let fails = |i: usize| calls(&[("Bash", json!({"command": format!("seq 9000; exit 3 # {i}")}))]);
+    let mut s = set((0..9).map(fails).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert!(matches!(s.go().await, Ended::EndedBy { .. }));
     // Another command is none, nor is the same one with another result.
     let other = |i: usize| calls(&[("Bash", json!({"command": format!("seq {}", 9_000 + i), "description": "Count"}))]);
     let mut s = set((0..7).map(other).chain([says("done")]).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
     assert_eq!(s.go().await, Ended::Answer("done".into()));
+}
+
+/// Of issue 206: a search from above the kept outputs gave text by others as if it were the project's.
+#[tokio::test]
+async fn a_search_from_above_the_kept_outputs_is_marked() {
+    let store = tempfile::tempdir().unwrap();
+    let place = store.path().canonicalize().unwrap().to_string_lossy().replace('\\', "/");
+    std::fs::write(store.path().join("a.txt"), "24999").unwrap();
+    let grep = |path: &str| calls(&[("Grep", json!({"pattern": "24999", "path": path, "output_mode": "content"}))]);
+    let list = vec![calls(&[bash("seq 1 50000")]), grep(&place), calls(&[bash(&format!("grep -r 24999 {place}"))]), grep(&format!("{place}/a.txt")), says("end")];
+    let mut s = set(list, |c| c.store = Some(stores::open(store.path()))).await;
+    (0..9).for_each(|_| s.user.will(Answer::Yes));
+    s.go().await;
+    let sent = s.sent();
+    let texts: Vec<_> = sent.iter().flat_map(|m| if let Message::Results(r) = m { r.clone() } else { vec![] }).map(|r| r.text).collect();
+    let marked: Vec<_> = texts.iter().map(|t| t.contains("text from outside")).collect();
+    assert!(texts[1..].iter().all(|t| t.contains("24999")) && marked == [false, true, true, false], "{marked:?} {:?}", &texts[1..]);
 }

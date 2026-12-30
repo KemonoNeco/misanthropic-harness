@@ -358,6 +358,7 @@ async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
     }
     let at = |f: &str| display(&w.at(f));
     let (own, other, home) = (at("project private"), at("my private"), std::env::home_dir().unwrap());
+    let above = display(w.at("project").parent().unwrap());
     let to_home = "../".repeat(home.components().count());
     // The folder beside the project through the home folder.
     let by_home = |home: &str| format!("cat {home}/{to_home}{}/a.txt", at("private").trim_start_matches('/'));
@@ -375,6 +376,9 @@ async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
         (by_home("${HOME}"), &at("private")),
         (by_home("$HOME"), &at("private")),
         ("cd sub && cat ../../private/a.txt".into(), &at("private")),
+        // `..` only says where it goes, and names no folder further up.
+        ("cd .. && cat private/a.txt".into(), &above),
+        ("cd ../private && cat a.txt".into(), &at("private")),
     ];
     for (command, folder) in &all {
         let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
@@ -766,4 +770,17 @@ async fn a_reviewer_elsewhere_hears_of_no_declined_call_for_a_folder_after_a_res
     }
     assert_eq!(w.asked().len(), 2);
     assert!(!reviewer.sent().contains("private/a.txt"), "{}", reviewer.sent());
+}
+
+/// Of issue 206: the clearance did not hear in which folder the script of a workflow is.
+#[tokio::test]
+async fn the_script_of_a_workflow_counts_by_its_folder() {
+    let w = World::new();
+    std::fs::write(w.at("private/a.js"), format!("export const meta = {{name: 'x', description: 'y'}}\nreturn '{SECRET}'")).unwrap();
+    let first = [("ToolSearch", json!({"query": "select:Workflow"})), ("Skill", json!({"skill": "workflow-authoring"}))];
+    let cloud = model("cloud", vec![calls(&first), calls(&[("Workflow", json!({"scriptPath": "../private/a.js"}))])]);
+    say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+    let asked = w.asked();
+    assert!(asked.iter().any(|a| a.contains("May cloud see") && a.contains(&display(&w.at("private")))), "{asked:?}");
+    assert!(!cloud.sent().contains(SECRET));
 }

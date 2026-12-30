@@ -325,7 +325,13 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let mut seen = BTreeSet::new();
     let plain: Vec<_> = whole.iter().map(String::as_str).chain(words()).flat_map(paths_in).filter(|w| seen.insert(w.clone())).collect();
     // A name with `..` can start from wherever the command goes.
-    let went = settings.starts_from(&effects::goes_to(command), false).0;
+    let ways = effects::goes_to(command);
+    let went = settings.starts_from(&ways, false).0;
+    // Those that only say where it goes are among `went` already. From there on, they would name a folder further up.
+    let only_goes = |plain: &str| {
+        let is = |w: &&String| paths_in(w).iter().any(|p| p == plain);
+        whole.iter().filter(is).count() <= ways.iter().map(|way| way.iter().filter(is).count()).max().unwrap_or(0)
+    };
     let went = went.get(1..).unwrap_or_default();
     let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
     let mut found = vec![];
@@ -357,7 +363,7 @@ fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
             paths.push(home.clone());
         } else if plain.contains("..") || plain.starts_with('/') {
             paths.push(project.join(&plain));
-            if !plain.starts_with('/') {
+            if !plain.starts_with('/') && !only_goes(&plain) {
                 paths.extend(went.iter().map(|w| w.join(&plain)).filter(|p| !is_elsewhere(p) && p.exists()));
             }
         } else {

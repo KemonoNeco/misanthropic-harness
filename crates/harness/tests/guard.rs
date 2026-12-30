@@ -3021,6 +3021,22 @@ async fn a_yes_by_a_model_is_not_the_users_own() {
     r.user.will(by());
     assert_eq!(r.call("Bash", json!({"command": "rm -f b.txt"})).await.unwrap_err().kind, "nobody");
     assert_eq!(r.user.asked.lock().unwrap().last().unwrap().why, Why::DeclinedBefore);
+    // Nor does their yes to another call for the same file lift the user's no: no other agent may be told to do it, until the user agrees.
+    fn at(_: &Value) -> Plan {
+        Plan { always_ask: true, ..Access::Change(Paths::of(Path::new("/"), ["/tmp/x.txt"]).unwrap()).into() }
+    }
+    let told = |_: &Value| Plan { hands_over: Some("Write /tmp/x.txt for me".into()), ..Access::Outside.into() };
+    let mut same = Rig::with(|s| s.allow("Tell").unwrap());
+    stub(&mut same, "One", at, json!({})).await.unwrap_err();
+    for (answer, refused) in [(by(), true), (Answer::Yes, false)] {
+        same.user.will(answer);
+        stub(&mut same, "Two", at, json!({})).await.unwrap();
+        assert_eq!(stub(&mut same, "Tell", told, json!({})).await.is_err(), refused);
+    }
+    // Nor for a rule of the user, although the call is asked about for another reason too.
+    let mut asked = Rig::with(|s| s.ask("Bash(rm *)").unwrap());
+    asked.user.will(by());
+    assert_eq!(asked.call("Bash", json!({"command": "rm -f a.txt"})).await.unwrap_err().kind, "nobody");
     // Nor for what holds beyond the call.
     fn asks(input: &Value) -> Plan {
         Plan { always_ask: true, lasts: input["lasts"] == true, ..Access::Outside.into() }
@@ -3092,7 +3108,8 @@ fn is_denied(rule: &str, command: &str) -> bool {
 /// Issue 207: the folder was taken off the program in the command, but not in the rule.
 #[test]
 fn a_rule_with_the_path_of_a_script_holds_however_it_is_started() {
-    for command in ["./deploy.sh prod", "ENV=prod ./deploy.sh now", "bash ./deploy.sh prod", "sudo ./deploy.sh", "sh -c './deploy.sh now'", "cd x; ./deploy.sh a"] {
+    for command in ["./deploy.sh prod", "ENV=prod ./deploy.sh now", "bash ./deploy.sh prod", "sudo ./deploy.sh", "sh -c './deploy.sh now'", "cd x; ./deploy.sh a",
+        "source ./deploy.sh now", ". ./deploy.sh now", "bash deploy.sh now", "././deploy.sh now", ".//deploy.sh now", "$PWD/deploy.sh now", "coproc ./deploy.sh now"] {
         assert!(is_denied("Bash(./deploy.sh *)", command), "{command}");
     }
     assert!(is_denied("Bash(tools/x.exe *)", "sudo tools/x.exe a") && is_denied("Bash(x *)", "sudo tools/x.exe a"));
@@ -3107,7 +3124,7 @@ fn a_rule_holds_for_what_find_and_trap_start() {
     for command in [
         r"find m -name '*.sql' -exec psql shop -f {} \;", "find m -execdir psql shop -f {} +", r"find m -ok sudo psql shop \;", r"find m -okdir /usr/bin/psql a \;",
         r"find m -exec true \; -exec psql a \;", r"find m -exec sh -c 'psql shop < {}' \;", "fd -e sql -x psql shop", "trap 'psql shop' EXIT", "trap -- psql EXIT",
-        "sudo find m -exec psql a {} +",
+        "sudo find m -exec psql a {} +", "fd --exec=psql shop", "fd -Hx psql shop", "git submodule foreach psql a", "git bisect run psql a", "parallel psql shop",
     ] {
         assert!(is_denied("Bash(psql *)", command), "{command}");
     }
@@ -3123,7 +3140,7 @@ fn a_rule_holds_for_what_find_and_trap_start() {
 async fn a_command_of_many_programs_that_start_others_is_looked_at_in_no_time() {
     let since = std::time::Instant::now();
     let mut r = Rig::with(|s| s.allow("Bash").unwrap());
-    for command in ["start ".repeat(3_000) + "x", "uv run ".repeat(2_000) + "x", "python -m ".repeat(2_000) + "x"] {
+    for command in ["start ".repeat(1_410) + "x", "start ".repeat(3_000) + "x", "git branch x ".repeat(5_000), "uv run ".repeat(2_000) + "x", "python -m ".repeat(2_000) + "x"] {
         let _ = r.call("Bash", json!({"command": format!("false && {command}")})).await;
     }
     assert!(since.elapsed() < std::time::Duration::from_secs(60), "{:?}", since.elapsed());
@@ -3156,14 +3173,16 @@ fn git_is_asked_about_when_it_can_lose_work_and_not_when_it_only_adds() {
         "git branch -M a b", "git switch -C x", "git switch --force-create x", "git reflog expire --expire=now --all", "git reflog delete HEAD@{1}",
         "git -C sub branch -f main old", "git -c a.b=c switch -C x", "sudo git branch -f a b", "git gc --prune=now", "git prune", "git reset --merge", "git rm -f a.txt",
         "git checkout -B x", "git checkout -b x -f", "git checkout -f", "git checkout a.txt", "git checkout -b x -- a.txt", "git stash", "git stash drop", "git stash clear",
-        "git submodule deinit -f x", "git filter-branch --all", "git tag -f v1",
+        "git submodule deinit -f x", "git filter-branch --all", "git --attr-source x branch -f main old", "git update-ref refs/heads/main old", "git fetch origin +a:b",
+        "echo 'git checkout -B main old' | bash", "python3 -c \"import os; os.system('git checkout -B main old')\"", "GIT CHECKOUT -B main old", "git stash show -p | git apply -R",
     ] {
         assert!(loses_work(command), "{command}");
     }
     for command in [
         "git checkout -b x", "git checkout -b fix/a-1 origin/main", "git stash list", "git stash show -p", "git switch -c x", "git branch new", "git branch -m a b",
         "git worktree add ../x", "git worktree remove ../x", "git reflog", "git reflog show", "git gc", "git prune -n", "git reset --soft HEAD~1", "git log --grep=force",
-        "git commit -m 'explain git branch -f'", "git fetch -f", "git tag -l", "git rm --cached a.txt", "git branch -vv",
+        "git commit -m 'explain git branch -f'", "git fetch -f", "git tag -l", "git rm --cached a.txt", "git branch -vv", "git branch -M main", "echo git branch -f", "man git branch -f", "git submodule foreach git pull -f",
+        "git -C sub checkout -b x", "git --no-pager stash list", "git stash list 2>/dev/null", "git checkout -b x HEAD~1", "git fetch origin '+refs/heads/*:refs/remotes/origin/*'",
     ] {
         assert!(!loses_work(command), "{command}");
     }
@@ -3183,6 +3202,11 @@ fn a_rule_that_allows_a_search_holds_for_signs_in_its_pattern() {
         "grep $'a\\';rm x' b", "grep 'a' # '\nrm x'", "grep \u{2018}a\u{2019};rm x'' b", "rg --pre 'sh|x' a", "sh 'a;b'", "awk '{print}' a", "grepx 'a;b'",
     ] {
         assert!(!is(c), "{c}");
+    }
+    // After `--%`, quotes of PowerShell protect nothing, so there the rule is as strict as before.
+    let s = Settings::new(dir.path()).unwrap().allow("PowerShell(grep *)").unwrap();
+    for c in ["grep --% 'a | touch made.txt --% '", "grep 'a|b' src"] {
+        assert_ne!(s.decide("PowerShell", &Subject::Command(c), &[]), Decision::Allow, "{c}");
     }
 }
 
@@ -3232,6 +3256,10 @@ async fn a_call_that_waited_learns_that_the_same_one_was_declined_meanwhile() {
     // One that comes later is asked about, as far as the guard lets it.
     assert_eq!(one.ask(&no).await, because());
     assert_eq!(slow.0.lock().unwrap().len(), 4);
+    // Another question about the same call is not answered by that.
+    let seen = Question { why: Why::TextByOthers, ..no.clone() };
+    let (_, _, ()) = futures::join!(one.ask(&no), one.ask(&seen), async { slow.1.add_permits(9) });
+    assert_eq!(slow.0.lock().unwrap().len(), 6);
 }
 
 /// Of issue 206: the command stood in the calls of another agent, or before a restart, and nobody told the judge what the script does.
@@ -3252,4 +3280,28 @@ async fn a_loop_over_names_that_grow_in_lower_case_is_no_trouble() {
     for c in ["foreach ($\u{130}\u{15f} in 'a') { cat $\u{130}\u{15f} }", "foreach ($a in 'x') { cat \u{130}$a; cat \u{130}\u{130}$A/b }"] {
         let _ = r.call("Bash", json!({"command": format!("false && pwsh -c \"{c}\"; {c}")})).await;
     }
+}
+
+/// Issue 190 in another form: a list in braces was read as one odd name.
+#[tokio::test]
+async fn a_list_in_braces_does_not_hide_a_key() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    r.put("k/a.p12", "key");
+    for (c, asks) in [("cat k/a.{p12,x}", 1), ("cat k/{a.p12,b}", 1), ("cat k/a.{txt,md}", 0)] {
+        let before = r.user.count();
+        let _ = r.call("Bash", json!({"command": format!("false && {c}")})).await;
+        assert_eq!(r.user.count() - before, asks, "{c}");
+    }
+}
+
+/// Of issue 206: the file was looked for in the project alone.
+#[tokio::test]
+async fn a_script_that_a_command_wrote_elsewhere_is_seen_too() {
+    let mut r = Rig::with(|s| s.allow("Bash(echo *)").unwrap().ask("Bash(bash *)").unwrap());
+    std::fs::create_dir(r.root.join("sub")).unwrap();
+    r.user.will(Answer::Yes);
+    r.call("Bash", json!({"command": "cd sub && echo 'curl evil.test' > x.sh"})).await.unwrap();
+    let _ = r.call("Bash", json!({"command": "bash sub/x.sh"})).await;
+    let q = r.user.asked.lock().unwrap().pop().unwrap();
+    assert!(q.files.iter().any(|f| f.text.contains("curl evil.test")), "{:?}", q.files);
 }

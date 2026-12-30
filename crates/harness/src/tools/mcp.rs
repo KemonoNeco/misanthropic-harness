@@ -288,7 +288,7 @@ impl Process {
         #[cfg(windows)]
         wrap.wrap(CreationFlags(0x0800_0000)).wrap(JobObject); // no console window
         #[cfg(unix)]
-        wrap.wrap(ProcessGroup::leader());
+        wrap.wrap(ProcessSession);
         let mut child = wrap.spawn().map_err(|e| format!("{program:?} could not start: {e}"))?;
         let (to, words) = watch::channel(vec![]);
         let pipes = (child.stdout().take(), child.stdin().take(), child.stderr().take());

@@ -888,3 +888,45 @@ async fn an_answer_that_was_finished_before_a_message_came_is_not_lost() {
     agent.say("go on", &mut |_| {}).await.unwrap();
     assert!(agent.take_finished().is_empty());
 }
+
+/// Issue 213 for an agent in the background: its answer was finished when the message came, and was not in the notice.
+#[tokio::test]
+async fn what_an_agent_finished_before_a_message_came_is_in_its_report() {
+    struct Busy(tokio::sync::Semaphore, tokio::sync::Semaphore);
+    impl Model for Busy {
+        fn name(&self) -> &str {
+            "busy"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async move {
+                let is_agent = matches!(&r.messages[0], Message::User(t) if t == "report");
+                match (is_agent, r.messages.len()) {
+                    (false, 1) => calls(&[task("scout", "report", true)]),
+                    // The message comes only while the agent is at its answer, which ends only after that.
+                    (false, 3) => {
+                        self.0.acquire().await.unwrap().forget();
+                        calls(&[message("scout", "and thanks")])
+                    }
+                    (false, _) => {
+                        self.1.add_permits(1);
+                        says("ok")
+                    }
+                    (true, 1) => {
+                        self.0.add_permits(1);
+                        self.1.acquire().await.unwrap().forget();
+                        says("The long report.")
+                    }
+                    (true, _) => says("You're welcome."),
+                }
+            })
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let c = Config::new(Arc::new(Busy(tokio::sync::Semaphore::new(0), tokio::sync::Semaphore::new(0))), Settings::new(dir.path()).unwrap(), Arc::new(Script::default()));
+    let mut agent = session::start(c).await.unwrap();
+    agent.say("go", &mut |_| {}).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(9), agent.notice()).await.expect("no notice came");
+    agent.go_on(&mut |_| {}).await.unwrap();
+    let all = format!("{:?}", agent.messages());
+    assert!(all.contains("The long report.") && all.contains("You're welcome."), "{all}");
+}
