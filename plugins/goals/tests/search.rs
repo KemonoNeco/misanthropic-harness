@@ -518,3 +518,16 @@ async fn a_text_whose_folders_can_not_be_saved_is_not_given() {
     println!("{:?}", run.results);
     assert!(run.results.iter().all(|r| r.error && !r.text.contains(SECRET)), "{:?}", run.results);
 }
+
+/// D1: the agent got a private text through GoalLook and made no other call. What is said about its work can repeat that, and has to be marked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_judgement_is_marked_with_what_the_session_got_by_its_tools() {
+    let w = Workers::with(|_| Proof::Judged, None);
+    let fact = w.task().add(&NewNode { folders: vec![w.private()], ..node("f", Kind::Fact, SECRET) }).unwrap();
+    let tools = w.goals.tools(w.id, Role::Planner, local()).unwrap();
+    let run = w.run(&tools, vec![one("GoalLook", json!({"id": fact.0}))]).await;
+    assert!(run.results[0].text.contains(SECRET), "{:?}", run.results);
+    let goal = w.task().view().graph().unwrap().nodes[0].id;
+    let tries = w.task().view().tries(goal).unwrap();
+    assert!(!tries.is_empty() && tries.iter().all(|t| t.folders.contains(&w.private())), "{tries:?}");
+}
