@@ -311,6 +311,10 @@ have the exact program or address now, and the first also checks that the name a
 lets nothing in `crates/` depend on one. Git follows the files as renamed, so changes to `crates/tui/src/main.rs` on other branches merge into
 `programs/misan/src/main.rs`. `crates/tui` lost its feature `claude`, and `scripts/base-alone.sh` no longer builds `misan`.
 
+**The browser asks less**, as the developer wants no needless questions: the text of the open page, its messages and the list of tabs (`browser::only_looks`) are read without one. That holds only for the
+harness's own server at its fixed version, only with arguments that write no file, and what comes counts as text by others as before. The user's rules come first. Tests in `crates/harness/tests/browser.rs`:
+`a_look_at_the_open_page_asks_nobody_and_is_still_text_by_others`, `a_passing_profile_is_there_for_one_session_and_goes_with_it`. Both were also seen with the real server 0.0.88 and two Chromium at once.
+
 ### Choices that the developer may want to change
 - The program `misan` and the assistant also have the tool `ToolScript` (N14) now. In the assistant, `--off tools` turns it, self-made tools and proposed
   servers off.
@@ -339,7 +343,8 @@ databases lies in the repository when the tests run as root in a clone there, `t
 - A letter of another alphabet that looks like one from a to z is allowed in a script. The question names all such letters.
 - What a kept program loads by itself, such as other files of a script or the packages that a package needs, is not looked at.
 - `browser.rs` names what the harness can't see of the browser: where links, forms, scripts of a page and redirects lead.
-- Two programs with the same home can't use the browser at the same time, since a profile belongs to one browser.
+- Two conversations of one home can't use the browser at the same time, since a profile belongs to one browser. Each agent of a goal has an empty one of its own for its
+  session (`browser::add_passing`), which is removed afterwards, so what the user signed in to is not there.
 - The tools of one home are there for all of its conversations, so a service gets to see their descriptions and texts wherever they were written.
 
 ### doc_changes
@@ -354,7 +359,7 @@ for MCP servers that an agent proposed."
 | `/mcp`, `/mcp show NAME`, `/mcp keep NAME`, `/mcp remove NAME` | the same for MCP servers that an agent proposed. A kept one starts with each session, and its tools still ask |
 
 "Keeping shows all of it first, and counts once the same is typed again. `--browser on` gives the agent a browser with a profile of its own. It needs Node.js and
-Chrome. You are asked about each step. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too."
+Chrome. You are asked about each step that does something, and not about looks at the page that is open. Each agent of a goal has an empty profile for that time. If you sign in there, the agent can use that, so a rule that allows its tools covers your accounts there too."
 
 **docs/architecture.md**, "What keeps the work in bounds": "**`own-tools`** lets an agent write tools as scripts that can only call other tools. The user says yes to the exact
 text. The files are read again before each use, and what was read is what runs. The yes ends with the session. **`keep`** holds what the user wants to last: the
@@ -407,6 +412,9 @@ for `McpAdd` and for a terminal, and the question for a password shows the signs
 - A command with line breaks could speak for the harness in the question (`a_command_can_not_speak_for_the_harness_in_the_question_for_a_password`).
 Whoever was writing a message as the prompt opens has to press Enter before they can type a password. **Open, and older than this step:** in the questions about calls,
 line breaks of a command are shown as they are, so there a text can look like words of the harness too.
+
+**Without a window**, `misan goal` and `misan-assistant goal` read a password in the terminal with the echo off (`AtTerminal::secret`). What was typed before the prompt goes nowhere. Test:
+`programs/misan/tests/window.rs` `a_password_for_the_worker_of_a_goal_is_typed_unseen_without_a_window`. On Windows nobody can type one there, since a line that is waited for already would show it.
 
 `misan` always has terminals. In the assistant, `--off terminal` turns them off. What the report below says of the programs as missing is built.
 
@@ -504,11 +512,7 @@ Each has a test that failed before.
 - **Results:** `$?`, `break`, `set -x`, `TMOUT`, a title without an end, junk in the pipe of the driver, and a wait for noise from the background.
 
 ### For the programs
-- Register `misan_plugin_terminal::Terminals`.
-- Implement `Approver::secret` where a person sits at the screen. Show the `SecretAsk` by its `Display`, type without an echo, record nothing. `None` if
-  they don't want to. Never by a model, and never over a chat service: leave the default there (Discord).
-- `Judged` in `programs/assistant/src/host/auto.rs` stands before the owner and has no `secret` yet, so nobody can type one behind it. It has to pass it
-  on to `owner` as it is.
+All that stood here is done, see the report on joining the terminal.
 
 ### Changes outside of the plugin
 - `crates/harness/src/tools/mod.rs`: `Plan.typed`, `Typed`, `ShellKind`, `Plan::commands`, `Output.by_others` (can only add the mark for text by others).
@@ -518,8 +522,8 @@ Each has a test that failed before.
 - New dependencies of the plugin: portable-pty 0.9.0 (MIT), on Windows win32job 2.1.0 (MIT/Apache-2.0), on Unix nix 0.28.0 (the version that portable-pty uses).
 
 ### Text for spec/NEXT_PHASE.md, N60
-"Built as plugins/terminal (`Terminals`), checked on Linux. Windows and macOS were never run. No program registers the plugin yet, and none can show
-the password prompt yet."
+"Built as plugins/terminal (`Terminals`), checked on Linux. Windows and macOS were never run. `misan`, the assistant and Discord offer it. A password is typed in a hidden prompt: in the window,
+and for `misan goal` and `misan-assistant goal` in the terminal, which shows nothing meanwhile (not on Windows). Nobody types one over Discord, and its owner is told why."
 
 ### Lines for spec/COVERAGE.md
 "N60, 5.5: plugins/terminal/tests/terminal.rs `a_program_with_questions_runs_to_its_end`, `a_forbidden_command_runs_in_no_way`,

@@ -92,7 +92,8 @@ It remembers these, so you give them once:
                     puts it. Off at first
   --browser on|off  lets it use a browser in conversations, with a profile of its own in the home. Yours is not touched. This
                     starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. You are asked
-                    about each step, unless a rule allows it. Off at first
+                    about each step that does something, unless a rule allows it, but not about looks at the open page. Agents of
+                    a goal each get an empty profile for that time, so your sign-ins are not there. Off at first
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
                     this program, which the first start fetches once (about 30 MB)

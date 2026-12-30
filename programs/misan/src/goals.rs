@@ -107,7 +107,7 @@ impl House for Rooms {
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
         let (args, user, folder, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
         let make: Make = Arc::new(move |model| {
-            let mut c = args.config_in(&folder, model).map_err(|e| e.to_string())?;
+            let mut c = args.config_in(&folder, model, true).map_err(|e| e.to_string())?;
             (c.approver, c.reach) = (user.clone(), reach.clone());
             Ok(c)
         });

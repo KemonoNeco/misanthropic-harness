@@ -4,8 +4,10 @@ use crate::text::clean;
 use crate::Beside;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 type Way = Option<Arc<dyn Approver>>;
@@ -113,11 +115,89 @@ impl Approver for Apart {
     }
 }
 
-/// Asks in the terminal, line by line, for a program without a window. Nobody types a password here, since the line would show it.
+/// Asks in the terminal, line by line, for a program without a window. While the user types a password, the terminal shows nothing.
 pub struct AtTerminal {
-    lines: tokio::sync::Mutex<UnboundedReceiver<String>>,
+    /// Nothing for a password that the user doesn't want to type.
+    lines: tokio::sync::Mutex<UnboundedReceiver<Option<String>>>,
+    /// What the keys are for now.
+    now: Arc<AtomicU8>,
     /// While a question waits: what else there is to say, with how.
     held: Mutex<Option<Vec<(String, fn(&str))>>>,
+}
+
+/// The keys make lines, which the terminal shows.
+const SHOWN: u8 = 0;
+/// The terminal shows nothing any more, and what it still held goes nowhere: it was typed before the user could know of the password.
+const DROPPED: u8 = 1;
+/// The terminal shows nothing, and gives each key at once and as it is.
+const HIDDEN: u8 = 2;
+/// How long the terminal takes at most to give what it still held.
+const HELD: Duration = Duration::from_millis(200);
+
+/// The terminal shows what is typed again, however the question ended.
+struct Hidden<'a>(&'a AtomicU8);
+
+impl Hidden<'_> {
+    async fn new(now: &AtomicU8) -> std::io::Result<Hidden<'_>> {
+        now.store(DROPPED, Ordering::SeqCst);
+        let hidden = Hidden(now);
+        crossterm::terminal::enable_raw_mode()?;
+        tokio::time::sleep(HELD).await;
+        now.store(HIDDEN, Ordering::SeqCst);
+        Ok(hidden)
+    }
+}
+
+impl Drop for Hidden<'_> {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        self.0.store(SHOWN, Ordering::SeqCst);
+        eprintln!();
+    }
+}
+
+/// Puts the keys together to lines.
+#[derive(Default)]
+struct Keys {
+    typed: Vec<u8>,
+    was: u8,
+}
+
+impl Keys {
+    /// A line, once it is whole, or nothing as the line if the user breaks off a password.
+    fn key(&mut self, key: u8, now: u8) -> Option<Option<String>> {
+        // What was typed before the terminal hid it was about something else, and the other way round it is a part of a password.
+        if std::mem::replace(&mut self.was, now) != now {
+            self.typed.clear();
+        }
+        let is_hidden = now == HIDDEN;
+        if now == DROPPED {
+            return None;
+        }
+        match key {
+            b'\n' => {}
+            b'\r' if is_hidden => {}
+            // Ctrl+C, Ctrl+D and Esc.
+            3 | 4 | 27 if is_hidden => {
+                self.typed.clear();
+                return Some(None);
+            }
+            8 | 127 if is_hidden => {
+                while self.typed.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                return None;
+            }
+            // Ctrl+U.
+            21 if is_hidden => {
+                self.typed.clear();
+                return None;
+            }
+            _ => {
+                self.typed.push(key);
+                return None;
+            }
+        }
+        Some(Some(String::from_utf8_lossy(&std::mem::take(&mut self.typed)).into_owned()))
+    }
 }
 
 /// The question is over, so what waited for that is said.
@@ -137,19 +217,22 @@ impl AtTerminal {
             return None;
         }
         let (to, lines) = unbounded_channel();
+        let terminal = AtTerminal::of(lines);
+        let now = terminal.now.clone();
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines() {
-                let Ok(line) = line else { return };
-                if to.send(line).is_err() {
+            let mut keys = Keys::default();
+            for key in std::io::stdin().lock().bytes() {
+                let Ok(key) = key else { return };
+                if keys.key(key, now.load(Ordering::SeqCst)).is_some_and(|line| to.send(line).is_err()) {
                     return;
                 }
             }
         });
-        Some(AtTerminal::of(lines))
+        Some(terminal)
     }
 
-    fn of(lines: UnboundedReceiver<String>) -> AtTerminal {
-        AtTerminal { lines: lines.into(), held: Mutex::default() }
+    fn of(lines: UnboundedReceiver<Option<String>>) -> AtTerminal {
+        AtTerminal { lines: lines.into(), now: Arc::default(), held: Mutex::default() }
     }
 
     /// Says this now, or once no question waits for its answer.
@@ -168,7 +251,7 @@ impl AtTerminal {
         while lines.try_recv().is_ok() {}
         eprint!("\n{} ", clean(text));
         let _ = std::io::stderr().flush();
-        lines.recv().await.map(|l| l.trim().to_string())
+        lines.recv().await.flatten().map(|l| l.trim().to_string())
     }
 }
 
@@ -183,6 +266,24 @@ fn read(line: Option<String>) -> Answer {
 }
 
 impl Approver for AtTerminal {
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            // There a line that is waited for already would still show what is typed.
+            if cfg!(windows) {
+                return None;
+            }
+            let mut lines = self.lines.lock().await;
+            *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some(vec![]);
+            let _free = Free(self);
+            eprintln!("\n{}", clean(&ask.to_string()));
+            let _hidden = Hidden::new(&self.now).await.ok()?;
+            // Typed before the question was there, so not for it.
+            while lines.try_recv().is_ok() {}
+            eprint!("Type the password and press Enter. Nothing is shown. Esc for no: ");
+            let _ = std::io::stderr().flush();
+            lines.recv().await.flatten().filter(|p| !p.is_empty()).map(Secret::new)
+        })
+    }
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async move { read(self.line(&format!("{q}\nAllow this? y for yes, Enter for no, or why not:")).await) })
     }
@@ -244,15 +345,28 @@ mod tests {
         let say = |t: &str| SAID.lock().unwrap().push(t.into());
         let (to, lines) = unbounded_channel();
         let t = Arc::new(AtTerminal::of(lines));
-        to.send("y".to_string()).unwrap();
+        to.send(Some("y".to_string())).unwrap();
         t.when_free("before", say);
         let asks = tokio::spawn({ let t = t.clone(); async move { t.line("May it?").await } });
         tokio::time::sleep(Duration::from_millis(50)).await;
         t.when_free("Bash: ls. Allow this?", say);
         assert!(!asks.is_finished() && *SAID.lock().unwrap() == ["before"]);
-        to.send("n".to_string()).unwrap();
+        to.send(Some("n".to_string())).unwrap();
         assert_eq!(asks.await.unwrap().as_deref(), Some("n"));
         assert_eq!(*SAID.lock().unwrap(), ["before", "Bash: ls. Allow this?"]);
+    }
+
+    #[test]
+    fn a_hidden_line_is_put_together_from_its_keys() {
+        let mut k = Keys::default();
+        let mut types = |text: &str, now| text.bytes().filter_map(|b| k.key(b, now)).collect::<Vec<_>>();
+        assert_eq!(types("half", SHOWN), []);
+        assert_eq!(types("one\r", DROPPED), []);
+        // The half line is no part of the password, and what is typed after it doesn't answer the next question with a part of it.
+        assert_eq!(types("wrong\u{15}Wal\u{e9}x\u{7f}\u{7f}\u{e9}t \r", HIDDEN), [Some("Wal\u{e9}t ".to_string())]);
+        assert_eq!(types("abc\u{1b}", HIDDEN), [None]);
+        assert_eq!(types("rest", HIDDEN), []);
+        assert_eq!(types("y\n", SHOWN), [Some("y".to_string())]);
     }
 
     #[test]

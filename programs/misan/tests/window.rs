@@ -93,8 +93,8 @@ impl Window {
     fn open(home: &Path, args: &[&str]) -> Window {
         let pair = native_pty_system().openpty(PtySize { rows: 40, cols: 100, pixel_width: 0, pixel_height: 0 }).unwrap();
         let mut c = CommandBuilder::new(env!("CARGO_BIN_EXE_misan"));
-        c.args(["--model", "m", "--api", "chat", "--window", "100000"]);
         c.args(args);
+        c.args(["--model", "m", "--api", "chat", "--window", "100000"]);
         c.cwd(home.join("project"));
         c.env("HOME", home);
         c.env("TERM", "xterm-256color");
@@ -211,6 +211,55 @@ fn logs_in(pastes: bool) {
     }
     let found: Vec<_> = all.iter().filter(|(_, t)| t.contains(password)).map(|(p, _)| p).collect();
     assert!(found.is_empty(), "{found:?}");
+}
+
+/// Without a window, the worker of a goal can need a password too. The terminal shows nothing of it.
+#[test]
+fn a_password_for_the_worker_of_a_goal_is_typed_unseen_without_a_window() {
+    let (home, password) = (misan_testkit::home(), "x7Q!-walnut");
+    let project = home.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("right.txt"), password).unwrap();
+    std::fs::write(project.join("login.sh"), LOGIN).unwrap();
+    let (url, sent) = service_that(|body, _| {
+        let r: Value = serde_json::from_str(body).unwrap();
+        let all: String = r["messages"].as_array().unwrap().iter().map(|m| format!("{}\n{}\n", m["content"].as_str().unwrap_or_default(), m["tool_calls"])).collect();
+        let step = r["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").count();
+        if let Some(form) = all.split("in this form and with this code:\n").nth(1) {
+            let form = form.lines().next().unwrap().replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\"");
+            return Some(("say", json!(form)));
+        }
+        let steps = match () {
+            () if all.contains("You are a worker on a task") => vec![
+                ("ToolSearch", json!({"query": "select:TerminalOpen,TerminalSend,TerminalPassword,TerminalClose"})),
+                ("TerminalOpen", json!({})),
+                ("TerminalSend", json!({"terminal": 0, "command": "bash login.sh"})),
+                ("TerminalSend", json!({"terminal": 0, "command": "Ann"})),
+                ("TerminalPassword", json!({"terminal": 0, "what": "the login of the test"})),
+                ("TerminalClose", json!({"terminal": 0})),
+                ("GoalDone", json!({"text": "I logged in"})),
+            ],
+            () if all.contains("You plan the work") && !all.contains("Log in there") => vec![("GoalPlan", json!({"action": "item", "text": "Log in there"}))],
+            () => vec![],
+        };
+        steps.get(step).cloned()
+    });
+    let sessions = home.path().join("sessions");
+    let mut w = Window::open(home.path(), &["goal", "set", "Be logged in", "--check", "test -f done.txt", "--url", &url, "--sessions", sessions.to_str().unwrap()]);
+    w.seen.until("Allow this?");
+    w.press("y\r");
+    w.seen.until("Allow this?");
+    std::thread::sleep(Duration::from_millis(900));
+    // The line behind the answer is only half typed when the password is asked for, so it is no part of that.
+    w.keys.write_all(b"y\rhalf").unwrap();
+    w.seen.until("Type the password and press Enter.");
+    w.press(password);
+    w.press("\r");
+    w.seen.until("is done");
+    w.ends();
+    assert_eq!(std::fs::read_to_string(project.join("done.txt")).unwrap(), "Welcome Ann\n");
+    let sent = sent.lock().unwrap().clone();
+    assert!(sent.contains("You typed [hidden: password]") && !sent.contains(password) && !w.seen.text(0).contains(password), "{}", w.seen.text(0));
 }
 
 /// An MCP server that notes each start.

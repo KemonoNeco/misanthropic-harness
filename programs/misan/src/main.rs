@@ -68,7 +68,8 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     only off lifts it, or another list widens it, for the session that the program begins with
   --browser on|off  let the agent use a browser, with a profile of its own in .misan/browser in your own folder. Yours is not
                     touched. This starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once.
-                    You are asked about each step, unless a rule allows it. Off without this
+                    You are asked about each step that does something, unless a rule allows it, but not about looks at the open
+                    page. Agents of a goal each get an empty profile for that time, so your sign-ins are not there. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text
@@ -328,7 +329,7 @@ impl Args {
     /// `resume` goes before what the options say.
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
-        let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?)?;
+        let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?, false)?;
         if let Some(keep) = self.keep_for(self.project()) {
             keep.joins(&mut config);
         }
@@ -344,7 +345,7 @@ impl Args {
     }
 
     /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it.
-    fn config_in(&self, project: &Path, model: Arc<dyn Model>) -> Result<Config, Failed> {
+    fn config_in(&self, project: &Path, model: Arc<dyn Model>, for_goal: bool) -> Result<Config, Failed> {
         let mut settings = Settings::new(project)?;
         for rule in &self.allow {
             settings = settings.allow(rule)?;
@@ -378,7 +379,8 @@ impl Args {
                 if let Some(why) = browser::missing() {
                     return Err(why.into());
                 }
-                browser::add(&mut config, &folder)?;
+                // The session in the window can have the one with the user's sign-ins open.
+                if for_goal { browser::add_passing(&mut config, &folder)? } else { browser::add(&mut config, &folder)? }
             }
             // Another session may have one.
             Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,
