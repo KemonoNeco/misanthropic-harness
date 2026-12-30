@@ -6,6 +6,8 @@
 
 #[cfg(any(windows, test))]
 mod programs;
+#[cfg(any(windows, test))]
+mod rights;
 #[cfg(windows)]
 mod run;
 #[cfg(windows)]

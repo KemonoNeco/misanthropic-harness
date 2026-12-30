@@ -1,7 +1,8 @@
 //! The tool, and one run of a script from the rights that it is given to when they are taken back.
 
 use crate::programs::{self, Started};
-use crate::windows::{names, Container, Letter, Reach, Stop};
+use crate::rights::{on_file, split, Reach};
+use crate::windows::{names, Container, Letter, Stop};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::{display, native, Paths, Settings};
@@ -529,31 +530,22 @@ impl Run {
                 Kept::Folder if holds(path) => Reach::Stays,
                 Kept::Folder => Reach::All,
                 Kept::Copied | Kept::Linked => {
-                    let mut others = names(path)?;
-                    // It would get the same rights under the other name.
-                    if others.iter().any(|n| self.settings.stays_closed(n)) {
-                        continue;
+                    let on = on_file(names(path)?, &self.folder, self.store.folder(), |p| self.settings.stays_closed(p), |p| self.stays(p));
+                    let Some((reach, kept)) = on else { continue };
+                    for name in kept {
+                        held.push((name, File::open(path)?));
                     }
-                    let is_ruled = others.iter().any(|n| self.stays(n));
-                    others.retain(|n| !n.starts_with(&self.folder));
-                    if is_ruled || others.iter().any(|n| !n.starts_with(self.store.folder())) {
-                        Reach::Read
-                    } else if others.is_empty() {
-                        Reach::All
-                    } else {
-                        for name in others {
-                            held.push((name, File::open(path)?));
-                        }
-                        Reach::Move
-                    }
+                    reach
                 }
             };
             container.grant(path, reach).map_err(|e| io::Error::other(format!("{}: {e}", display(path))))?;
         }
+        // Its old state can be kept too, from a time when it was no such file.
+        let is_closed = |path: &Path| names(path).map(|all| split(all, self.store.folder()).0.iter().any(|n| self.settings.stays_closed(n)));
         let mut left: Vec<_> = watched.skipped().iter().filter(|p| !self.settings.stays_closed(p)).cloned().collect();
         while let Some(path) = left.pop() {
             let kind = std::fs::symlink_metadata(&path)?;
-            if kind.is_symlink() || self.settings.stays_closed(&path) || (kind.is_file() && names(&path)?.iter().any(|n| self.settings.stays_closed(n))) {
+            if kind.is_symlink() || self.settings.stays_closed(&path) || (kind.is_file() && is_closed(&path)?) {
                 continue;
             }
             container.grant(&path, Reach::Read)?;
