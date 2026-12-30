@@ -1,7 +1,7 @@
 //! The core loop: ask the model, run the tools it calls, give it the results, until it answers.
 
 use crate::compact::{self, bytes, whole_bytes, Block, Gist, Room, BYTES_PER_TOKEN, LARGE};
-use crate::decisions::{Made, PartOf};
+use crate::decisions::PartOf;
 use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
@@ -730,6 +730,7 @@ impl Agent {
     /// Saves the agent from here on.
     pub(crate) fn kept_by(mut self, keep: Keep) -> Agent {
         self.guard.decided = Some(vec![]);
+        self.guard.part_of = keep.part_of.clone();
         self.keep = Some(keep);
         self.save();
         self
@@ -775,8 +776,7 @@ impl Agent {
     /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
-        let (part_of, asked_by) = keep.part_of.both();
-        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&Made { part_of: part_of.clone(), asked_by: asked_by.clone(), ..d })));
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&d)));
         let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
         self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
         let mut own = vec![];
@@ -1915,6 +1915,9 @@ impl Agent {
         // The same if one arrived meanwhile. That they start is saved already, so this is too.
         let unkept = self.cant_keep_decisions();
         if !ready.is_empty() && (unkept || self.steer.has_now()) {
+            if unkept {
+                self.unsaved.iter_mut().for_each(Line::never_started);
+            }
             self.skipped |= !unkept;
             for (i, call, _) in ready.drain(..) {
                 self.give(i, ToolResult { id: call.id, text: if unkept { UNKEPT } else { SKIPPED }.into(), error: true, images: vec![], loaded: vec![] });
@@ -1936,14 +1939,24 @@ impl Agent {
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         // Those that may run, but whose decision is not saved yet.
         let mut cleared_ones = VecDeque::<(ToolCall, Cleared, oneshot::Sender<Answered>)>::new();
+        let mut back: Option<BoxFuture<'static, Result<(), ModelError>>> = None;
         let no = |text: &str| Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false };
         loop {
+            // New calls can come faster than `back` gets to its end, so this doesn't wait for that.
+            if let (false, Some(keep)) = (self.may_start(), &self.keep) {
+                self.behind = keep.saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
+            }
             if self.may_start() {
                 let unkept = self.cant_keep_decisions();
+                if unkept && !cleared_ones.is_empty() {
+                    self.unsaved.iter_mut().for_each(Line::never_started);
+                }
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = !cleared_ones.is_empty() && self.is_stopped().await;
                 for (call, cleared, to) in cleared_ones.drain(..) {
-                    if unkept || to.is_closed() {
+                    if unkept || is_stopped || to.is_closed() {
                         inner -= 1;
-                        let _ = to.send(no(UNKEPT));
+                        let _ = to.send(no(if unkept { UNKEPT } else { STOPPED }));
                     } else {
                         at_work.push(self.work(None, call, cleared, Some(to)));
                     }
@@ -2011,28 +2024,35 @@ impl Agent {
                 continue;
             }
             let store = self.keep.as_ref().map(|k| k.saver.clone()).filter(|_| !(waiting.is_empty() && cleared_ones.is_empty() || self.may_start()));
-            let back = async {
-                let Some(s) = &store else { return Ok(()) };
-                s.settled().await;
-                tokio::time::sleep(PAUSE).await;
-                s.ready().await
+            back = match (store, back) {
+                (None, _) => None,
+                // It goes on also if new calls come meanwhile, or its pause would never end.
+                (Some(_), Some(goes)) => Some(goes),
+                (Some(s), None) => Some(Box::pin(async move {
+                    s.settled().await;
+                    tokio::time::sleep(PAUSE).await;
+                    s.ready().await
+                })),
             };
             tokio::select! {
                 Some(ask) = asks.recv() => waiting.push_back(ask),
-                back = back, if store.is_some() => match back {
-                    Ok(()) => {
-                        self.settle().await;
-                        if !self.may_start() {
-                            self.save();
+                is_back = async { back.as_mut().expect("it is there").await }, if back.is_some() => {
+                    back = None;
+                    match is_back {
+                        Ok(()) => {
+                            self.settle().await;
+                            if !self.may_start() {
+                                self.save();
+                            }
+                        }
+                        Err(e) => {
+                            inner -= cleared_ones.len();
+                            for to in waiting.drain(..).map(|a| a.to).chain(cleared_ones.drain(..).map(|c| c.2)) {
+                                let _ = to.send(no(&e.message));
+                            }
                         }
                     }
-                    Err(e) => {
-                        inner -= cleared_ones.len();
-                        for to in waiting.drain(..).map(|a| a.to).chain(cleared_ones.drain(..).map(|c| c.2)) {
-                            let _ = to.send(no(&e.message));
-                        }
-                    }
-                },
+                }
                 ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;

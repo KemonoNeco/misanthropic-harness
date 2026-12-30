@@ -606,6 +606,17 @@ impl Line {
         Line { kind: DECIDED, data: json(made), words: None, by_user: false }
     }
 
+    /// The call of this decision doesn't start, since this can't be saved. What came of a call before stays as it is.
+    pub fn never_started(&mut self) {
+        const NOTE: &str = "It did not start, since this could not be saved then.";
+        let Some(mut made) = self.is_decision().then(|| serde_json::from_str::<Made>(&self.data).ok()).flatten() else { return };
+        let is_of_result = made.asked.as_deref() == Some("TextByOthers");
+        if made.decided == decisions::Outcome::Allowed && !is_of_result && !made.why.as_ref().is_some_and(|w| w.starts_with(NOTE)) {
+            made.why = Some(made.why.take().map_or(NOTE.into(), |w| format!("{NOTE} {w}")));
+            self.data = json(&made);
+        }
+    }
+
     pub fn is_decision(&self) -> bool {
         self.kind == DECIDED
     }

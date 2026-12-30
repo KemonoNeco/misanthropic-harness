@@ -505,7 +505,7 @@ impl Program for Window {
                 ("undo-learned", _) => assistant.undo_learned(&rest),
                 ("decisions", _) => {
                     let here = std::env::current_dir().map_err(|e| e.to_string())?;
-                    assistant.show_decisions(&rest, To::Anywhere(&here))
+                    assistant.show_decisions("/decisions", &rest, To::Anywhere(&here))
                 }
                 _ => Err(format!("This program does not offer /{name}.")),
             };
@@ -1015,6 +1015,30 @@ mod tests {
         assert_eq!(names(vec![Part::Character, Part::Skills, Part::Tools]), ["decisions"]);
         assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp", "decisions"]);
         assert_eq!(names(vec![Part::Tools]), ["learned", "undo-learned", "decisions"]);
+    }
+
+    /// 6.2 in this program. The files go where the user is.
+    #[tokio::test]
+    async fn the_window_shows_and_exports_who_decided() {
+        let home = tempfile::tempdir().unwrap();
+        let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+        let project = home.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        misan_testkit::decided_by_all(&base.store(), &project).await;
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+        let w = Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
+        assert!(w.commands().iter().any(|c| c.name == "decisions"));
+        let shown = w.command("decisions", "").await.unwrap();
+        for (by, line) in [("person", "by person: Bash echo by-person"), ("rule", "by rule (only reads, or stays in the harness): Read"), ("model", "by model (judge-1): Bash echo by-model"), ("time", "by time limit (user): Bash echo by-time")] {
+            assert!(shown.contains(line), "{shown}");
+            let one = w.command("decisions", &format!("by:{by}")).await.unwrap();
+            assert!(one.contains(line) && one.lines().count() == 2, "{one}");
+        }
+        let file = home.path().join("who.csv");
+        assert!(w.command("decisions", &format!("export {}", file.display())).await.unwrap().starts_with("4 decisions are in "));
+        let table = std::fs::read_to_string(&file).unwrap();
+        assert!(["person", "rule", "model", "time limit"].iter().all(|by| table.contains(&format!(",\"{by}\","))), "{table}");
+        assert!(w.command("decisions", &format!("export {}", file.display())).await.unwrap_err().contains("can't be written"));
     }
 
     #[test]

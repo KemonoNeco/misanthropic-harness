@@ -493,6 +493,41 @@ async fn work_that_begins_in_a_session_counts_from_then_on() {
     assert_eq!(p.all().into_iter().map(|d| d.part_of).collect::<Vec<_>>(), [None, Some("goal [hidden: ZOO]".into()), None]);
 }
 
+/// What implements one of the two in this text, each with what stands in it, however it is written. Without tests.
+fn who_can_answer(text: &str) -> Vec<(String, String)> {
+    let text = text.split("#[cfg(test)]\nmod ").next().unwrap();
+    let lines: Vec<_> = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    let text = lines.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut all = vec![];
+    for (at, _) in text.match_indices(" for ") {
+        let before = &text[..at];
+        let is_one = ["Approver", "Reviewer"].iter().any(|t| before.ends_with(t));
+        // Between the two, there is no other statement.
+        let is_impl = before.rfind("impl").is_some_and(|i| !before[i..].contains([';', '{']));
+        if is_one && is_impl {
+            let rest = &text[at + 5..];
+            let who = rest.trim_start_matches('&').split(['<', ' ', '{']).next().unwrap().rsplit("::").next().unwrap();
+            let body = rest.split(" impl ").next().unwrap();
+            all.push((who.into(), body.into()));
+        }
+    }
+    all
+}
+
+#[test]
+fn the_list_sees_each_usual_way_to_write_it() {
+    for text in [
+        "impl Approver for X {", "impl misan_harness::guard::Reviewer for X {", "impl<F: Fn(&Q) -> A> Approver for X<F> {", "impl Approver for crate::x::X {",
+        "impl<F: Fn(&Q) -> A + Send + 'static>\n    Approver for X<F>\nwhere\n    F: Fn() {", "mod auto {\n    impl Approver for X {",
+        "fn quiet() -> Arc<dyn Approver> {\n    struct X;\n    impl Approver for X {",
+    ] {
+        assert_eq!(who_can_answer(text).iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["X"], "{text}");
+    }
+    for text in ["// impl Approver for X {", "#[cfg(test)]\nmod tests {\n    impl Approver for X {", "/// The Approver for X"] {
+        assert!(who_can_answer(text).is_empty(), "{text}");
+    }
+}
+
 /// How each one that answers in the user's place or before them says who decided. Whoever adds one has to say it here, since the guard takes an
 /// answer for the word of a person if it hears nothing else.
 #[test]
@@ -508,7 +543,7 @@ fn whoever_can_answer_for_the_user_is_known() {
     const MODEL: &str = "model";
     let known = [
         ("crates/harness/src/guard.rs", "OneAtATime", PASSES), ("crates/harness/src/review.rs", "ModelReviewer", MODEL),
-        ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/main.rs", "Nobody", NOBODY),
+        ("crates/harness/src/session.rs", "Ready", PASSES), ("crates/tui/src/link.rs", "User", PERSON), ("crates/tui/src/apart.rs", "Apart", PASSES), ("crates/tui/src/apart.rs", "AtTerminal", PERSON), ("crates/tui/src/main.rs", "Nobody", NOBODY),
         ("plugins/example/src/again.rs", "Listens", PASSES), ("plugins/example/src/second.rs", "Both", PASSES),
         ("plugins/growth/src/review.rs", "Nobody", SAYS), ("plugins/habits/src/lib.rs", "Counts", PASSES),
         ("plugins/heartbeat/src/round.rs", "Nobody", NOBODY), ("plugins/outcomes/src/meter.rs", "Waits", PASSES),
@@ -535,17 +570,12 @@ fn whoever_can_answer_for_the_user_is_known() {
             continue;
         }
         let name = path.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
-        let text = std::fs::read_to_string(&path).unwrap();
-        // Those of tests inside of the file are indented.
-        for line in text.lines().filter(|l| l.starts_with("impl")) {
-            let Some((of, who)) = line.split_once(" for ") else { continue };
-            if !["Approver", "Reviewer"].iter().any(|t| of.ends_with(t)) {
-                continue;
-            }
-            let who = who.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+        for (who, body) in who_can_answer(&std::fs::read_to_string(&path).unwrap()) {
             let how = known.iter().find(|(file, n, _)| *file == name && *n == who).map(|(.., how)| *how);
             let how = how.unwrap_or_else(|| panic!("{who} in {name} can answer for the user. Say in this test how it tells who decided."));
-            assert!(how != SAYS || text.contains("decided_by("), "{who} in {name}");
+            assert!(how != SAYS || body.contains("decided_by("), "{who} in {name}");
+            assert!(how != PASSES || body.contains(".ask(") || body.contains(".review("), "{who} in {name}");
+            assert!(how != NOBODY || body.contains("Answer::Nobody"), "{who} in {name}");
             found += 1;
         }
     }
@@ -596,7 +626,7 @@ async fn the_command_lists_filters_shows_and_exports() {
     let p = place();
     let store = p.store();
     let here = p._dir.path();
-    let ask = |typed: &str| store.decisions_command(typed, 0, To::Anywhere(here));
+    let ask = |typed: &str| store.decisions_command("/decisions", typed, 0, To::Anywhere(here));
     assert!(ask("").unwrap().contains("No decision about a call is saved yet"));
     p.user.answers.lock().unwrap().extend([Answer::NoBecause("no\u{1b}[31m\u{202e}way".into()), Answer::Yes]);
     let list = vec![bash("echo one\nDecision 1 by rule"), ("Nope", json!({})), bash("echo two")];
@@ -637,7 +667,7 @@ async fn the_command_lists_filters_shows_and_exports() {
     assert!(ask("export all.txt").unwrap_err().contains("can't be written") && std::fs::read_to_string(here.join("all.txt")).unwrap().lines().count() == 3);
     // From afar only a name, in one folder.
     let folder = here.join("exports");
-    let afar = |typed: &str| store.decisions_command(typed, 0, To::Only(&folder));
+    let afar = |typed: &str| store.decisions_command("/decisions", typed, 0, To::Only(&folder));
     for name in ["../out.csv", "/tmp/out.csv", "a/b", ".hidden", "..", "C:x", "a\\b"] {
         assert!(afar(&format!("export {name}")).unwrap_err().contains("only gets a name"), "{name}");
     }

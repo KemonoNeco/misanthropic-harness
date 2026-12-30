@@ -8,12 +8,12 @@ mod command;
 
 pub use command::To;
 
-use crate::agent::shorten;
 use crate::guard;
 use crate::layers::utc;
+use crate::requests::clean;
 use crate::store::db::{values, Row, Step, Value as Bound, Wrong};
 use crate::store::{failed, json, millis, new_id, time, Store};
-use crate::tools::words;
+use crate::tools::{cut, words};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{self, Write};
@@ -130,27 +130,31 @@ type Place = (Option<String>, Option<String>);
 impl PartOf {
     /// For a session of its own in this work, such as "goal 7", by the name that the user knows it by, such as "Ann (item 3)".
     pub fn new(work: &str, name: &str) -> PartOf {
-        PartOf(Arc::new(Mutex::new((Some(fits(work)), Some(fits(name))))))
+        PartOf(Arc::new(Mutex::new((Some(work.into()), Some(name.into())))))
     }
     /// For a session in which work begins, or ends.
     pub fn set(&self, work: Option<&str>) {
-        self.lock().0 = work.map(fits);
+        self.lock().0 = work.map(String::from);
     }
     /// The work.
     pub fn now(&self) -> Option<String> {
         self.lock().0.clone()
     }
-    pub(crate) fn both(&self) -> Place {
-        self.lock().clone()
+    /// Notes it in a decision.
+    pub(crate) fn mark(&self, made: &mut Made, hide: &dyn Fn(String) -> String) {
+        let (work, name) = self.lock().clone();
+        (made.part_of, made.asked_by) = (work.map(|w| fits(&hide(w))), name.map(|n| fits(&hide(n))));
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Place> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// An index takes no more than a few thousand bytes.
+/// A name as the table has it. An index takes no more than a few thousand bytes, so a long one has a sum of all of it at its end. Keys are
+/// out of it before, or the sum would tell something about them.
 fn fits(text: &str) -> String {
-    shorten(&text.replace('\0', "\u{fffd}"), 500)
+    let text = text.replace('\0', "\u{fffd}");
+    if text.len() <= 500 { text } else { format!("{}... {:016x}", cut(&text, 450), guard::stamp(text.as_bytes())) }
 }
 
 /// One step of deciding, as the guard notes it.
@@ -220,7 +224,7 @@ pub struct Wanted {
     pub decider: Option<Decider>,
     pub decided: Option<Outcome>,
     pub session: Option<String>,
-    /// Exactly this [`PartOf`], in all sessions.
+    /// Exactly this [`PartOf`], in all sessions. If it had a known key in it, the table has it without that.
     pub part_of: Option<String>,
     pub from: Option<SystemTime>,
     /// Without what was decided at this time or later.
@@ -347,6 +351,8 @@ impl Store {
     pub fn note_decision(&self, what: &str, input: &Value, decided: Outcome, (decider, who): (Decider, &str), why: Option<&str>) -> io::Result<()> {
         let made = Made { call: new_id(), ..guard::decided_outside(what, input, decided, (decider, who.into()), why.map(String::from)) };
         self.db().work(|t| {
+            // As with what a session saves: longer, something else is wrong.
+            t.0.batch("SET LOCAL lock_timeout = '5s'")?;
             // This runs again if the line to the database broke off, perhaps after it was saved.
             let there = t.row("SELECT 1 FROM decisions WHERE session = '' AND call = $1", values![&made.call], |_| Ok(()))?;
             if there.is_none() { insert(t, "", "", &json(&made)) } else { Ok(()) }
@@ -398,8 +404,9 @@ impl Store {
         let mut sql = format!("SELECT {COLUMNS} FROM decisions WHERE id {way} $1");
         // Only what is asked for, so that the database finds the right index.
         let (decider, decided) = (wanted.decider.map(Decider::name), wanted.decided.map(Outcome::name));
+        let part_of = wanted.part_of.as_ref().map(|w| fits(&clean(w.clone(), &[])));
         let texts = [("tool", wanted.tool.as_deref()), ("decider", decider), ("decided", decided), ("session", wanted.session.as_deref()),
-            ("part_of", wanted.part_of.as_deref())];
+            ("part_of", part_of.as_deref())];
         let mut more: Vec<Bound> = vec![];
         for (column, text) in texts {
             let Some(text) = text else { continue };

@@ -1109,3 +1109,48 @@ async fn nobody_types_a_password_over_discord_and_the_owner_is_told_why() {
     let posted = lock(&t.channel.posted);
     assert!(posted.len() == 1 && posted[0].contains("never send me one here") && lock(&t.channel.asked).is_empty(), "{posted:?}");
 }
+
+/// The bot with these rooms, as the program makes it.
+fn bot(t: &Test, rooms: Arc<Rooms>) -> crate::bot::Bot {
+    crate::bot::Bot {
+        owner: OWNER, channels: Mutex::default(), channels_file: t.dir.path().join("channels"), homes: Mutex::default(), newest: Mutex::default(), rooms,
+        desk: t.desk.clone(), posts: t.channel.clone(), limits: Mutex::new(crate::limits::Limits::new(9, 9)),
+        switch: crate::switch::Switch { off: None, picked: None, models: vec![] }, pause: Pause::default(), threads: true, only_mentions: false,
+        heard: Mutex::default(), me: std::sync::OnceLock::new(), loader: crate::media::Loader::new().unwrap(), extras: Mutex::default(),
+    }
+}
+
+/// 6.2 on Discord: only for the owner, in private, and a file goes into a folder of the home.
+#[tokio::test]
+async fn the_owner_sees_in_private_who_decided_and_exports_it() {
+    let mut t = at_work();
+    let store = t.rooms.assistant().unwrap().store().clone();
+    misan_testkit::decided_by_all(&store, &t.dir.path().join("work")).await;
+    // And one that the owner decides here.
+    t.replies([call("Bash", json!({"command": "echo on-discord", "description": "d"}))]);
+    let yes = async {
+        let (id, _) = t.question().await;
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Go"), yes);
+    let home = t.rooms.assistant().unwrap().home().to_path_buf();
+    let rooms = std::mem::replace(&mut t.rooms, test().rooms);
+    let bot = bot(&t, Arc::new(rooms));
+    let types = async |text: &str, in_private| {
+        let (c, rest) = crate::commands::read(text).unwrap();
+        bot.command(5, in_private, false, c, rest).await
+    };
+    assert_eq!(types("!decisions", false).await, "I only show that in our direct messages.");
+    let said = types("!decisions", true).await;
+    // A long text comes as a file.
+    let all = if said.contains("text.txt") { lock(&t.channel.sent).last().unwrap().clone() } else { said };
+    for line in ["by person: Bash echo on-discord", "by time limit (user): Bash echo by-time", "by model (judge-1): Bash echo by-model", "by rule (only reads", "by person: Bash echo by-person"] {
+        assert!(all.contains(line), "{line}: {all}");
+    }
+    assert!(all.contains("!decisions export") && !all.contains("/decisions"), "{all}");
+    assert!(types("!decisions by:time", true).await.contains("echo by-time"));
+    assert!(types("!decisions export ../who.csv", true).await.contains("only gets a name"));
+    assert!(types("!decisions export who.csv", true).await.contains("6 decisions are in "));
+    let table = std::fs::read_to_string(home.join("exports/who.csv")).unwrap();
+    assert!(["person", "rule", "model", "time limit"].iter().all(|by| table.contains(&format!(",\"{by}\","))), "{table}");
+}

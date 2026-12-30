@@ -235,7 +235,7 @@ impl Program for Window {
                 let folder = args.sessions.as_deref().ok_or("Decisions are only kept with --sessions.")?;
                 let store = args.store(folder, args.project()).map_err(|e| e.to_string())?;
                 let here = std::env::current_dir().map_err(|e| e.to_string())?;
-                store.decisions_command(&rest, 0, To::Anywhere(&here))
+                store.decisions_command("/decisions", &rest, 0, To::Anywhere(&here))
             };
             return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
         }

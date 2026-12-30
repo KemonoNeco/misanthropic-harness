@@ -9,7 +9,7 @@
 //! data, or follows an instruction from a web page (A7 in spec/COVERAGE.md).
 
 use crate::agent::shorten;
-use crate::decisions::{self, Decider, Made, Noted, Outcome, Passes};
+use crate::decisions::{self, Decider, Made, Noted, Outcome, PartOf, Passes};
 use crate::effects;
 use crate::local::LocalOnly;
 use crate::schema;
@@ -892,8 +892,9 @@ pub struct Cleared {
     job: Job,
     /// For the plugins that look at what comes, if there are any.
     screens: Option<(Arc<Say>, Arc<dyn Approver>)>,
-    /// The call as the history has it.
+    /// The call as the history has it, and the larger work.
     call: String,
+    part_of: PartOf,
 }
 
 /// Asks the user about a text by others if a plugin has something against it. Says for the model why it does not get the
@@ -904,14 +905,14 @@ pub(crate) async fn hold_back(
     text: Incoming<'_>,
     paths: Vec<PathBuf>,
     hidden: &crate::env::Hidden,
-    decided: impl FnOnce((Outcome, (Decider, String), Option<String>), Duration),
+    decided: impl FnOnce((Outcome, (Decider, String), Option<String>), Duration, &str),
 ) -> Option<String> {
     let says = hidden.hide(plugins.against(&text)?);
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
     let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true, by: None };
     let since = Instant::now();
     let (answer, how) = with_how(user.ask(&q)).await;
-    decided(answered(&answer, how.by), since.elapsed());
+    decided(answered(&answer, how.by), since.elapsed(), q.says.as_deref().unwrap_or_default());
     let no = match answer {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -996,9 +997,13 @@ impl Cleared {
             output.text = hidden.hide(output.text);
             let name = self.tool.spec().name.as_str();
             let text = Incoming { tool: name, input: Some(&input), text: &output.text };
-            let note = |(outcome, by, why), took| {
+            let note = |(outcome, by, why), took, says: &str| {
                 let asked = Some(format!("{:?}", Why::TextByOthers));
-                decided = Some(made(&|t| clean(t, std::slice::from_ref(&hidden)), (name, &input, self.call), outcome, by, (why, asked), took));
+                let hide = |t| clean(t, std::slice::from_ref(&hidden));
+                let mut made = made(&hide, (name, &input, self.call), outcome, by, (why, asked), took);
+                made.says = Some(shorten(&hide(says.into()), SAID_BYTES));
+                self.part_of.mark(&mut made, &hide);
+                decided = Some(made);
             };
             if let Some(no) = hold_back(&plugins, user.as_ref(), text, paths, &hidden, note).await {
                 output.text = format!(
@@ -1066,6 +1071,10 @@ pub struct Guard {
     /// What was decided, for the history, until the agent takes it to be saved. Nothing if there is nowhere to save it. This is only
     /// written here and never read for a decision.
     pub(crate) decided: Option<Vec<Made>>,
+    /// The larger work of the session, for the history.
+    pub(crate) part_of: PartOf,
+    /// The earlier yes of the user that stands in for a rule of theirs for this call.
+    before: Option<String>,
     /// Which rule it was that refused this call, if its name says more than the kind of the refusal.
     rule: Option<String>,
     /// The number of the call that is being decided, once it is known.
@@ -1225,6 +1234,8 @@ impl Guard {
             who: Who { id: AGENTS.fetch_add(1, Ordering::Relaxed), name: None },
             remarks: vec![],
             decided: None,
+            part_of: PartOf::default(),
+            before: None,
             rule: None,
             number: None,
             told: 0,
@@ -1564,11 +1575,16 @@ impl Guard {
     ) -> Noted {
         let hidden = &self.settings.env.hidden;
         let hide = |t| clean(t, std::slice::from_ref(hidden));
-        decisions::note(&mut self.decided, || made(&hide, (&call.name, &call.input, number), outcome, by, why, took))
+        let part_of = &self.part_of;
+        decisions::note(&mut self.decided, || {
+            let mut made = made(&hide, (&call.name, &call.input, number), outcome, by, why, took);
+            part_of.mark(&mut made, &hide);
+            made
+        })
     }
 
     async fn clear_it(&mut self, tool: Arc<dyn Tool>, call: &ToolCall, msg: u64, agreed: Option<&Agreed>) -> Result<(Cleared, Passes), Refused> {
-        self.number = None;
+        (self.number, self.before) = (None, None);
         self.settings = self.place.now().clone();
         let name = tool.spec().name.as_str();
         if !call.input.is_object() {
@@ -1649,7 +1665,7 @@ impl Guard {
         }
         if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
             decision = Decision::Allow;
-            plan.agreed = Some("a check of the goal".into());
+            self.before = Some("a check of the goal".into());
         }
         let mut look = Look::default();
         for c in plan.commands() {
@@ -1863,7 +1879,7 @@ impl Guard {
             approver: self.approver.clone(),
         };
         let screens = (!self.plugins.screens.is_empty()).then(|| (self.plugins.clone(), self.approver.clone()));
-        Ok((Cleared { tool, job, screens, call: hex(number) }, passes))
+        Ok((Cleared { tool, job, screens, call: hex(number), part_of: self.part_of.clone() }, passes))
     }
 
     /// Finds the files that a command names, and what the settings say about them. That can take a while for a long
@@ -1974,7 +1990,7 @@ impl Guard {
     ) -> Result<Passes, Refused> {
         let why = match decision {
             _ if plan.always_ask => Some(Why::AlwaysAsks),
-            Decision::Allow => return Ok(unasked(plan, "allow rule")),
+            Decision::Allow => return Ok(self.before.take().map_or(Passes::Rule("allow rule"), Passes::Before)),
             Decision::Ask => Some(Why::AskRule),
             Decision::Deny | Decision::Unset => None,
         };
@@ -2055,6 +2071,8 @@ impl Guard {
                 ))
             }
             Some(Verdict::Ask(why)) => {
+                // Keys go first, since they can have blanks, and a cut stands on a line of its own.
+                let why = clean(why, std::slice::from_ref(&self.settings.env.hidden));
                 // In one line and in quotes, since the user has to know where it ends and the call begins.
                 let why = shorten(&why.split_whitespace().collect::<Vec<_>>().join(" "), REASON_BYTES).replace('\n', " ");
                 let says = plan.says.as_ref().map(|s| format!("\n{s}")).unwrap_or_default();

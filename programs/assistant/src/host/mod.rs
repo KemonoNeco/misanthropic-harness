@@ -481,7 +481,9 @@ impl<F: Front> Host<F> {
     pub fn decisions(&self, rest: &str) -> String {
         let Some(a) = &self.assistant else { return "I only keep that with a folder for work.".into() };
         let folder = a.home().join("exports");
-        a.show_decisions(rest, misan_harness::decisions::To::Only(&folder)).unwrap_or_else(|e| e).replace("/decisions", &self.front.command("decisions"))
+        // It stands in a block in which signs for a style show.
+        let called = self.front.command("decisions").replace('`', "");
+        a.show_decisions(&called, rest, misan_harness::decisions::To::Only(&folder)).unwrap_or_else(|e| e)
     }
 
     fn heartbeat(&self) -> Option<&Heartbeat> {

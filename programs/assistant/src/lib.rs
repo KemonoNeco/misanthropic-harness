@@ -489,8 +489,8 @@ impl Assistant {
     }
 
     /// What the user typed behind `/decisions`, see [`Store::decisions_command`]. It asks the database.
-    pub fn show_decisions(&self, rest: &str, to: To) -> Result<String, String> {
-        self.store().decisions_command(rest, now().utc_offset, to)
+    pub fn show_decisions(&self, called: &str, rest: &str, to: To) -> Result<String, String> {
+        self.store().decisions_command(called, rest, now().utc_offset, to)
     }
 
     /// Lets it send tasks to this model, too.

@@ -376,7 +376,7 @@ impl Bot {
     }
 
     /// Does a command of the owner. Gives what to post, if anything.
-    async fn command(&self, at: u64, in_private: bool, in_thread: bool, c: &Command, rest: &str) -> String {
+    pub(crate) async fn command(&self, at: u64, in_private: bool, in_thread: bool, c: &Command, rest: &str) -> String {
         if !self.offers(c) {
             return format!("I was started without what `!{}` needs.", c.name);
         }

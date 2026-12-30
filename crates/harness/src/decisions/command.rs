@@ -16,9 +16,11 @@ const LINE: usize = 120;
 const WHOLE: usize = 3_000;
 
 /// How to use it, as part of an answer.
-const HOW: &str = "/decisions NUMBER shows all of one. These narrow it down, alone or together: by:person, by:rule, by:model, by:time or by:nobody, was:allowed, \
-    was:refused, was:passed or was:no, tool:NAME, session:ID, goal:NUMBER, days:NUMBER for the last days, and any words. /decisions export FILE writes all of \
-    them into a new file, or those that you narrow it down to. With .csv at its end it is for a program for tables, else it has one JSON object in each line.";
+fn how(called: &str) -> String {
+    format!("{called} NUMBER shows all of one. These narrow it down, alone or together: by:person, by:rule, by:model, by:time or by:nobody, was:allowed, \
+    was:refused, was:passed or was:no, tool:NAME, session:ID, goal:NUMBER, days:NUMBER for the last days, and any words. {called} export FILE writes all of \
+    them into a new file, or those that you narrow it down to. With .csv at its end it is for a program for tables, else it has one JSON object in each line.")
+}
 
 /// Where a file for the user goes.
 pub enum To<'a> {
@@ -152,14 +154,16 @@ fn place(name: &str, to: To) -> Result<PathBuf, String> {
 impl Store {
     /// Answers what the user typed behind `/decisions`. It asks the database and may write a file, so async code needs a thread for it. For
     /// the user alone: no tool of an agent may lead here, and the text can hold what others wrote.
-    pub fn decisions_command(&self, typed: &str, utc_offset: i32, to: To) -> Result<String, String> {
+    ///
+    /// `called` is how the user types the command there, such as `/decisions`.
+    pub fn decisions_command(&self, called: &str, typed: &str, utc_offset: i32, to: To) -> Result<String, String> {
         let typed = typed.trim();
         let (first, rest) = typed.split_once(char::is_whitespace).unwrap_or((typed, ""));
         if first == "help" && rest.is_empty() {
-            return Ok(HOW.into());
+            return Ok(how(called));
         }
         if first == "export" {
-            return self.exports(rest, to);
+            return self.exports(called, rest, to);
         }
         let failed = |e: std::io::Error| e.to_string();
         if let (Ok(id), true) = (typed.parse::<i64>(), rest.is_empty()) {
@@ -172,16 +176,16 @@ impl Store {
         let is_more = all.len() > SHOWN;
         all.truncate(SHOWN);
         let Some(last) = all.last().map(|d| d.id) else {
-            return Ok(if typed.is_empty() { "No decision about a call is saved yet.".into() } else { format!("No decision fits that.\n{HOW}") });
+            return Ok(if typed.is_empty() { "No decision about a call is saved yet.".into() } else { format!("No decision fits that.\n{}", how(called)) });
         };
         let shown: Vec<_> = all.iter().map(|d| line(d, utc_offset)).collect();
-        let more = if is_more { format!("\nEarlier ones: /decisions {}", [again, vec![format!("before:{last}")]].concat().join(" ")) } else { String::new() };
-        let how = if typed.is_empty() { format!("\n{HOW}") } else { String::new() };
+        let more = if is_more { format!("\nEarlier ones: {called} {}", [again, vec![format!("before:{last}")]].concat().join(" ")) } else { String::new() };
+        let how = if typed.is_empty() { format!("\n{}", how(called)) } else { String::new() };
         Ok(format!("Who decided about calls, the newest first:\n{}{more}{how}", shown.join("\n")))
     }
 
-    fn exports(&self, rest: &str, to: To) -> Result<String, String> {
-        let (name, rest) = file(rest).ok_or("Say which file: /decisions export FILE.")?;
+    fn exports(&self, called: &str, rest: &str, to: To) -> Result<String, String> {
+        let (name, rest) = file(rest).ok_or_else(|| format!("Say which file: {called} export FILE."))?;
         let Typed { wanted, before, .. } = read(rest)?;
         if before.is_some() {
             return Err("An export has all that fit, so before: has no use there.".into());

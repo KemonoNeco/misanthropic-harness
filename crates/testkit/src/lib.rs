@@ -277,7 +277,8 @@ pub async fn decided_by_all(store: &Store, project: &Path) {
     let user = Arc::new(User { answers: Mutex::new([Answer::Yes, Answer::Late].into()), asked: Mutex::default() });
     let settings = Settings::new(project).expect("the project").ask("Bash(echo by-person)").and_then(|s| s.ask("Bash(echo by-time)")).expect("the rules");
     let mut c = Config::new(model, settings, user);
-    (c.reviewer, c.store) = (Some(Arc::new(Judge)), Some(store.clone()));
+    c.reviewer = Some(Arc::new(Judge));
+    c.store = Some(store.clone());
     c.skills.clear();
     session::start(c).await.expect("a session").say(TASK, &mut |_| {}).await.expect("a turn");
 }
