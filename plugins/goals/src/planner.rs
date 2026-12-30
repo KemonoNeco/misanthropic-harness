@@ -25,7 +25,8 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - Add items with GoalPlan, each small enough for one worker. A worker only knows the goals and what stands in its item, so say what to do, in which \
     files, and how to tell that it is done. Give the order by the order in which you add them.\n\
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
-    What an item finds comes back as new leads. What lies outside of what the user allowed is not for you to follow.\n\
+    What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
+    What lies outside of what the user allowed is not for you to follow.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
     - Keep what you have in mind for later with the action todo.\n\
     - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs, and another agent judges whether the work is \
