@@ -363,3 +363,128 @@ async fn a_failure_of_the_shortening_does_not_stop_the_engine() {
     let r = t.work(planner.clone(), worker).await;
     assert_eq!(r.task.state, TaskState::Done, "the planner was asked {} times\n{r}", planner.count());
 }
+
+// ---- attack3 ----
+fn with_criterion(t: &T) -> (TaskId, NodeId, NodeId) {
+    t.goals.delete(t.id).unwrap();
+    let criteria = vec![(0, Criterion { text: "It is documented".into(), proof: Proof::Judged })];
+    let id = t.goals.add(&NewTask { project: t.project().to_str().unwrap().into(), goals: vec![("Make it".into(), Proof::Judged)], criteria,
+        budget: Budget::default(), ..new("With a criterion") }).unwrap();
+    let nodes = t.goals.task(id, "user").unwrap().unwrap().view().graph().unwrap().nodes;
+    (id, nodes[0].id, nodes[1].id)
+}
+
+/// A1: the reason why a criterion is open again, from a private folder, reaches a planner elsewhere in its record.
+#[tokio::test(flavor = "multi_thread")]
+async fn reason_of_a_criterion_is_kept_from_a_planner_elsewhere() {
+    let mut t = T::new(&[("x", Proof::Judged)], Budget::default());
+    let (id, _goal, criterion) = with_criterion(&t);
+    t.id = id;
+    let (dir, task) = (private(&t), t.task());
+    let fact = task.add(&NewNode { links: vec![(What::Supports, criterion)], ..node("f", Kind::Fact, "The page is there") }).unwrap();
+    task.looked(criterion, true, "").unwrap();
+    task.set(fact, State::Withdrawn, Words { text: format!("{SECRET} says otherwise"), from_others: true, folders: vec![dir] }).unwrap();
+    let c = t.nodes(Kind::Criterion).remove(0);
+    assert!(c.state == State::Open && c.why.contains(SECRET) && !c.folders.is_empty(), "{c:?}");
+    let planner = Does::new(|_, _| Ok(says("fine")));
+    let c = t.crew(planner.clone(), lazy(), User::new(Answer::Yes));
+    let r = t.engine(Crew { planner: elsewhere("Planner", planner.clone()), ..c }).work().await.unwrap();
+    let got = heard(&planner);
+    assert!(!got.contains(SECRET), "{r}\n{}", got.replace("\\n", "\n"));
+}
+
+/// A2: names from a private folder. A page from there led to one that an open fact has too.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_of_the_map_from_a_private_folder_stay_there() {
+    let t = T::new(&[("Make it", Proof::Judged)], Budget::default());
+    let (dir, task) = (private(&t), t.task());
+    let thing = |name: &str, from: Option<&str>| NewThing { thing: Pointer { what: "page".into(), name: name.into(), sum: None },
+        ties: from.into_iter().map(|f| (Tie::FoundBy, "page".into(), f.into())).collect(), outside: false };
+    let closed = task.add(&NewNode { folders: vec![dir], ..node("a", Kind::Fact, "closed") }).unwrap();
+    let open = task.add(&NewNode { folders: vec![t.project()], ..node("b", Kind::Fact, "open") }).unwrap();
+    task.finds(closed, &[thing(SECRET, None), thing("p1", Some(SECRET))]).unwrap();
+    task.finds(open, &[thing("p1", None)]).unwrap();
+    let planner = Does::new(|_, _| Ok(says("fine")));
+    let c = t.crew(planner.clone(), lazy(), User::new(Answer::Yes));
+    t.engine(Crew { planner: elsewhere("Planner", planner.clone()), ..c }).work().await.unwrap();
+    let got = heard(&planner);
+    assert!(!got.contains(SECRET), "{}", got.replace("\\n", "\n"));
+}
+
+/// A2b: the planner guesses a name and learns whether it is in what is held back.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_plan_does_not_tell_whether_a_held_back_name_is_there() {
+    let t = T::new(&[("Make it", Proof::Judged)], Budget::default());
+    let (dir, task) = (private(&t), t.task());
+    let closed = task.add(&NewNode { folders: vec![dir], ..node("a", Kind::Fact, "closed") }).unwrap();
+    task.finds(closed, &[NewThing { thing: Pointer { what: "page".into(), name: SECRET.into(), sum: None }, ties: vec![], outside: true }]).unwrap();
+    let planner = Does::new(|r, _| Ok(match replies(r) {
+        0 => one("GoalPlan", json!({"action": "item", "text": "a", "about": [SECRET]})),
+        1 => one("GoalPlan", json!({"action": "item", "text": "a", "about": ["ZEBRA-4712"]})),
+        _ => says("fine"),
+    }));
+    let c = t.crew(planner.clone(), lazy(), User::new(Answer::Yes));
+    t.engine(Crew { planner: elsewhere("Planner", planner.clone()), ..c }).work().await.unwrap();
+    let sent = planner.sent.lock().unwrap();
+    let answers: Vec<String> = sent[2].2.iter().filter_map(|m| if let Message::Results(r) = m { Some(r[0].text.replace(SECRET, "X").replace("ZEBRA-4712", "X")) } else { None }).collect();
+    assert_eq!(answers[0], answers[1]);
+}
+
+/// A4: hints that the planner gave for the goal, or for an item that then got another text, are neither told to the worker nor counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn hints_for_the_goal_and_for_a_changed_item_are_told() {
+    let t = T::new(&[("Make it", check("test -f made"))], Budget::default());
+    let goal = t.nodes(Kind::Goal)[0].id.0;
+    let planner = Does::new(move |r, _| {
+        let heard = all(r);
+        let id = heard.rsplit_once("Added item #").and_then(|(_, t)| t.split(' ').next().unwrap().parse::<i64>().ok());
+        Ok(match (replies(r), id) {
+            (0, _) if !heard.contains("KEEP") => one("GoalPlan", json!({"action": "hint", "text": "KEEP-GOAL", "goal": goal})),
+            (1, _) => item("make it"),
+            (2, Some(id)) => one("GoalPlan", json!({"action": "hint", "text": "KEEP-ITEM", "goal": id})),
+            (3, Some(id)) => one("GoalPlan", json!({"action": "change", "text": "make it well", "id": id, "why": "better"})),
+            _ => says("fine"),
+        })
+    });
+    let worker = Does::new(|r, _| Ok(match replies(r) { 0 => bash("touch made"), 1 => hand_in("made"), _ => says("ok") }));
+    let r = t.work(planner.clone(), worker.clone()).await;
+    let first = format!("{:?}", worker.sent.lock().unwrap()[0].2).replace("\\n", "\n");
+    assert!(first.contains("make it well"), "{r}\n{first}");
+    let (g, i) = (first.contains("KEEP-GOAL"), first.contains("KEEP-ITEM"));
+    assert!(g && i || first.contains("hints are left out"), "goal {g}, item {i}\n{first}");
+}
+
+/// A6: a local judge repeats what the local planner said last, which is from a private folder. What it said has to be marked with that.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_judge_repeats_of_the_planner_is_marked() {
+    let t = T::new(&[("Make it", Proof::Judged)], Budget::default());
+    let (goal, dir) = (t.nodes(Kind::Goal)[0].id, private(&t));
+    let file = dir.join("notes.txt");
+    let planner = Does::new(move |r, _| Ok(if replies(r) == 0 { one("Read", json!({"file_path": file})) } else { says(&format!("It is all there: {SECRET}")) }));
+    let judge = Judges::says(move |a| {
+        let saw = if a.text.contains(SECRET) { SECRET } else { "nothing" };
+        a.answer(&[(goal.0, &format!("REPEATED {saw}"))], false)
+    });
+    let c = t.crew(Arc::new(Local(planner)), lazy(), User::new(Answer::Yes));
+    let r = t.engine(Crew { judge: Some(Hand::local("Judge", Arc::new(Local(judge)))), ..c }).work().await.unwrap();
+    let tries = t.task().view().tries(goal).unwrap();
+    let said = tries.iter().find(|x| x.said.contains(SECRET)).unwrap_or_else(|| panic!("did not come about {tries:?}\n{r}"));
+    assert!(said.folders.contains(&dir), "{said:?}");
+}
+
+/// A7: the output of a check that passed, from a private folder, reaches a judge elsewhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_output_of_a_check_is_kept_from_a_judge_elsewhere() {
+    let t = T::new(&[("x", Proof::Judged)], Budget::default());
+    let file = private(&t).join("notes.txt");
+    t.goals.delete(t.id).unwrap();
+    let mut t = t;
+    t.id = t.goals.add(&NewTask { project: t.project().to_str().unwrap().into(), budget: Budget::default(),
+        goals: vec![("Make it".into(), check(&format!("cat {}", file.display())))], ..new("Two") }).unwrap();
+    let judge = Judges::agrees();
+    let c = t.crew(Does::new(|_, _| Ok(says("fine"))), lazy(), User::new(Answer::Yes));
+    let r = t.engine(Crew { judge: Some(elsewhere("Judge", judge.clone())), ..c }).work().await.unwrap();
+    let call = t.task().view().calls(0).unwrap().pop().unwrap();
+    assert!(call.output.contains(SECRET) && call.folders.iter().any(|f| f.ends_with("private")) && judge.count() > 0, "{call:?}\n{r}");
+    assert!(!judge.asked.lock().unwrap().iter().any(|a| a.text.contains(SECRET)), "{r}");
+}
