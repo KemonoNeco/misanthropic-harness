@@ -18,16 +18,19 @@
 //!
 //! A program that never wants one leaves the crate out, and with it everything that draws.
 
+mod apart;
 mod app;
 mod ask;
 mod command;
 mod link;
 mod menu;
+pub mod own;
 pub mod requests;
 mod terminal;
 mod text;
 mod view;
 
+pub use apart::{Apart, AtTerminal};
 pub use command::Command;
 #[doc(hidden)]
 pub use text::clean;
@@ -63,6 +66,15 @@ pub struct Closed {
     pub session: Option<String>,
     /// The worktrees that the agents of the sessions were still in. Nothing removes them.
     pub worktrees: Vec<PathBuf>,
+}
+
+/// Whether the user wants a [browser](misan_harness::tools::browser) for the agent, as they say it with `--browser`.
+pub fn browser(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("--browser is on or off, not {text:?}.")),
+    }
 }
 
 /// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model`, `/effort` and
@@ -108,6 +120,12 @@ pub trait Program: Send + Sync {
     /// Takes one of these folders back, also while an agent works. Gives what to tell the user.
     fn take_back(&self, _folder: &Path) -> Result<String, String> {
         Err("This program can't take a folder back.".into())
+    }
+
+    /// Something that the program has to say by itself, such as what came of work beside the session. This returns once there is something, and
+    /// loses nothing if it is dropped before that. The user gets to read the text, and the agent doesn't.
+    fn news(&self) -> BoxFuture<'_, String> {
+        Box::pin(std::future::pending())
     }
 
     /// What goes along with the session of the last [`Program::config`]. Asked for once, right before that one starts.
@@ -226,6 +244,9 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
     let program = ready.side.program.clone();
     let (mut app, mut running) = Running::new(ready);
     let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
+    let mut says = program.as_ref().map(|p| p.news());
+    // The other session once it is there.
+    let mut ready: Option<io::Result<Ready>> = None;
     let mut worktrees = vec![];
     let mut lost = false;
     let result = loop {
@@ -243,6 +264,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         // The user can call it off.
         starting.take_if(|_| app.starting.is_none());
+        ready.take_if(|_| app.starting.is_none());
         app.tidy();
         if let Err(e) = terminal.draw(|f| app.draw(f)) {
             break Err(io::Error::other(e.to_string()));
@@ -252,7 +274,6 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         let drawn = Instant::now();
         let wait = Duration::from_millis(if app.moves() { 100 } else { 1_000 });
-        let mut ready = None;
         tokio::select! {
             key = keys.recv() => match key {
                 Some(k) => app.press(k, Instant::now()),
@@ -260,15 +281,20 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                 None => break Ok(()),
             },
             Some(n) = running.news.recv() => app.hear(n),
+            text = async { says.as_mut().expect("only asked when it is there").await }, if says.is_some() => {
+                app.note(text);
+                says = program.as_ref().map(|p| p.news());
+            }
             // It only ends by itself when something in it broke.
             _ = &mut running.work => {
                 lost = true;
                 break Err(io::Error::other("The agent stopped unexpectedly."));
             }
-            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() => ready = Some(r),
+            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() && ready.is_none() => ready = Some(r),
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some(r) = ready {
+        // Not while the user types a password: the rest of it would go to the new session, as a message.
+        if let Some(r) = ready.take_if(|_| !matches!(app.open, Some(ask::Open::Typing(_)))) {
             (starting, app.starting) = (None, None);
             match r {
                 Ok(r) => {

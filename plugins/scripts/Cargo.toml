@@ -1,0 +1,20 @@
+[package]
+name = "misan-plugin-scripts"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+description = "Lets an agent write a script that reads and searches a lot, and get only its answer."
+
+[dependencies]
+futures = "0.3.34"
+misan-harness = { path = "../../crates/harness" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+misan-testkit = { path = "../../crates/testkit" }
+tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"

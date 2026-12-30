@@ -4,11 +4,13 @@
 //! one that acts on another program, whatever the server claims about it. If a tool describes itself differently than in
 //! an earlier session, the user is asked before it is used, whatever their rules allow: they agreed to something else.
 
+use super::shelf::NAME;
 use super::shell::kill;
 use super::*;
 use crate::compact::BYTES_PER_TOKEN;
-use crate::guard::in_order;
+use crate::guard::{hold_back, in_order, Approver};
 use crate::local::LocalOnly;
+use crate::plugin::{Incoming, Say};
 use crate::secrets::{has_secret, without_keys};
 use crate::store::{aside, Store};
 use base64::prelude::{Engine, BASE64_STANDARD};
@@ -33,15 +35,17 @@ use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::watch;
-use crate::env::Env;
+use crate::env::{Env, Hidden};
 use super::output::Keeper;
+use crate::origin::mark;
+use misan_gate::XOrigin;
 use tokio::time::timeout;
 
 /// Characters of a tool's description.
 const DESCRIPTION: usize = 2000;
 /// Bytes of a tool's schema.
 const SCHEMA: usize = 50_000;
-/// Pages of a list of what is in a folder.
+/// Pages of a list of what is in a folder, or of tools that have to be read one by one.
 const PAGES: usize = 50;
 /// Tools of one server.
 const TOOLS: usize = 500;
@@ -62,10 +66,20 @@ const AROUND: usize = 120;
 /// hold.
 const SMALL: u64 = 8_000;
 const SMALL_PART: u64 = 20;
-/// The longest tool name that all model services take.
-const NAME: usize = 64;
 
-/// An MCP server that the user set up.
+/// How the name of a server begins that was added while the session runs. So the user and the model can tell it from those of the
+/// settings, and no rule for one of those lets its tools run.
+pub(crate) const ADDED: &str = "added-";
+
+/// A word as a shell reads it, so that the guard finds in it what it would find in the same command.
+pub(super) fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "@%+=:,./\\_-".contains(c);
+    // On Windows, a backslash stands in paths, and nothing else needs one here.
+    let plain = !word.is_empty() && word.chars().all(plain) && (cfg!(windows) || !word.contains('\\'));
+    if plain { word.into() } else { format!("'{}'", word.replace('\'', r"'\''")) }
+}
+
+/// An MCP server that the user set up, or that they agreed to while the session runs.
 #[derive(Clone)]
 pub struct Server {
     /// Letters, digits, - and _. Its tools are called mcp__name__tool, and that is what rules see.
@@ -80,6 +94,13 @@ pub struct Server {
     /// together get up to 8,000 tokens, or a twentieth of what the model can hold if that is less, the smallest first.
     /// Default: `None`.
     pub deferred: Option<bool>,
+    /// The folder of the [browser](super::browser), if this is the server for that, which [`add`](super::browser::add) sets up.
+    pub browser: Option<PathBuf>,
+    /// Whether an agent proposed it, and picked its name. Then only rules that also name [exactly](Server::exactly) this program or
+    /// address let its tools run, it gets no keys of the environment, and its resources can't be read. Default: `false`.
+    pub proposed: bool,
+    /// Where the program starts, if not in the project. It is made if it is not there. Default: `None`.
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -93,7 +114,7 @@ pub enum At {
 impl Server {
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
-        Server { name: name.into(), at, connect_time, call_time, deferred: None }
+        Server { name: name.into(), at, connect_time, call_time, deferred: None, browser: None, proposed: false, folder: None }
     }
 
     pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
@@ -112,9 +133,20 @@ impl Server {
         self
     }
 
+    /// Which program with which arguments this is, or which address. No two that differ in these have the same text. A program that is
+    /// proposed has its whole path here.
+    pub fn exactly(&self) -> String {
+        match &self.at {
+            At::Command { program, args, .. } => {
+                std::iter::once(program).chain(args).map(|w| quoted(w)).collect::<Vec<_>>().join(" ")
+            }
+            At::Url { url, .. } => url.clone(),
+        }
+    }
+
     /// Two underscores separate the server from the tool. A name that has them, or could add to them, would let one
     /// server pass its tools off as those of another.
-    fn check(&self, before: &[Server]) -> Result<(), String> {
+    pub(super) fn check(&self, before: &[Server]) -> Result<(), String> {
         let n = &self.name;
         let plain = n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
         if !plain || n.is_empty() || n.len() > 40 || n.contains("__") || n.ends_with('_') {
@@ -124,6 +156,17 @@ impl Server {
             return Err("another server has the same name".into());
         }
         Ok(())
+    }
+
+    /// Where the store keeps what the tools say about themselves. The agent chooses the name of a server that it adds, so there the
+    /// program or address counts too. Else one that is new would pass for another that changed.
+    fn kept_as(&self, place: &str) -> String {
+        let what = match &self.at {
+            _ if !self.name.starts_with(ADDED) => String::new(),
+            At::Command { program, args, .. } => format!(":{:08x}", number(&json!([program, args]).to_string())),
+            At::Url { url, .. } => format!(":{:08x}", number(url)),
+        };
+        format!("mcp:{place}:{}{what}", self.name)
     }
 
     fn private(&self) -> Private {
@@ -248,13 +291,14 @@ impl Drop for Process {
 }
 
 impl Process {
-    /// Looks for files, so it must not run on a thread that others wait for. Needs the runtime around it.
+    /// Looks for files, so it must not run on a thread that others wait for. Needs the runtime around it. `leaves` are names of
+    /// variables that it does not get.
     fn start(
         program: &str,
         args: &[String],
         env: &[(String, String)],
         project: &Path,
-        inherited: &Env,
+        (inherited, leaves): (&Env, &[std::ffi::OsString]),
     ) -> Result<(Process, (ChildStdout, ChildStdin)), String> {
         let own = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v.into());
         // On Windows this also finds scripts such as npx.cmd.
@@ -262,6 +306,7 @@ impl Process {
             .map_err(|_| format!("there is no program {program:?}"))?;
         let mut wrap = CommandWrap::with_new(found, |c| {
             inherited.strip(c, &[crate::effects::program_name(program)]);
+            leaves.iter().for_each(|name| _ = c.env_remove(name));
             c.args(args).envs(env.iter().map(|(k, v)| (k, v))).current_dir(project);
             c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             // Keeps scripts from running a program of the project instead of the one they mean.
@@ -303,7 +348,7 @@ async fn last_words(mut words: watch::Receiver<Vec<u8>>, private: &Private) -> S
     if from > 0 || all.len() >= KEPT {
         end = end.split_once(char::is_whitespace).map_or("", |(_, rest)| rest);
     }
-    if end.is_empty() { String::new() } else { format!(" Its last words, not from the user: {end}") }
+    if end.is_empty() { String::new() } else { format!(" Its last words, {NOT_USER} {end}") }
 }
 
 type Service = RunningService<RoleClient, wire::ClientConfig>;
@@ -314,6 +359,10 @@ struct Connection {
     private: Private,
     service: Service,
     process: Option<Process>,
+    /// Whether its tools open web pages, see [`super::browser`].
+    browser: bool,
+    /// Which one it is, if the agent proposed it.
+    exactly: Option<String>,
 }
 
 /// What caused an error. The library's error for a failed request shows it but does not say that it is the cause.
@@ -340,7 +389,7 @@ fn chain(e: &(dyn Error + 'static)) -> String {
 
 /// JSON for the model, with the line breaks and tabs of its texts as they are, so that code and other text in data stay
 /// readable. The guard resolves escapes, so it sees the addresses in either form.
-fn json_text(v: &Value) -> String {
+pub(super) fn json_text(v: &Value) -> String {
     let real = |s: &str| s.replace(r"\n", "\n").replace(r"\t", "\t").replace(r"\r", "\r");
     // What stands between two written backslashes can't end inside an escape.
     v.to_string().split(r"\\").map(real).collect::<Vec<_>>().join(r"\\")
@@ -348,11 +397,13 @@ fn json_text(v: &Value) -> String {
 
 /// Stands before what a server says, which the model must not take for the user's words.
 fn whose(server: &str) -> String {
-    format!("From the MCP server {server}, not from the user:")
+    format!("From the MCP server {server}, {NOT_USER}")
 }
 
 /// Stands before an error, which can hold what the server wrote.
 const ERROR: &str = "The error, not from the user:\n";
+/// Stands in all that marks words of a server.
+const NOT_USER: &str = "not from the user:";
 
 /// Why a redirect is not followed.
 const MOVED: &str = "the server has moved, to a place that the message is not sent on to. Its address in the settings of \
@@ -414,8 +465,20 @@ async fn greet(
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
         At::Command { program, args, env } => {
-            let (project, inherited) = (project.to_path_buf(), inherited.clone());
-            let start = move || Process::start(&program, &args, &env, &project, &inherited);
+            let (inherited, browser) = (inherited.clone(), s.browser.clone());
+            let (project, own_folder) = (s.folder.clone().unwrap_or_else(|| project.into()), s.folder.is_some());
+            let start = move || {
+                if own_folder {
+                    browser::make(&project).map_err(|e| format!("its folder {} can't be made: {e}", project.display()))?;
+                }
+                let Some(folder) = browser else { return Process::start(&program, &args, &env, &project, (&inherited, &[])) };
+                let folder = browser::prepare(&folder)?;
+                let own = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.into()).or_else(|| std::env::var_os("PATH"));
+                if which::which_in(&program, own, &folder).is_err() {
+                    return Err(format!("it {}", browser::needs()));
+                }
+                Process::start(&program, &args, &env, &folder, (&inherited, &browser::left_behind()))
+            };
             let started = tokio::task::spawn_blocking(start).await.map_err(|e| e.to_string())?;
             let (process, pipes) = started?;
             (serve_client_with_lifecycle(me, pipes, how).await, Some(process))
@@ -450,13 +513,42 @@ impl Connection {
             Err(old) if old.refused => greet(s, project, env, new).await.map_err(|_| old.why)?,
             other => other.map_err(|e| e.why)?,
         };
-        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process };
+        let (browser, exactly) = (s.browser.is_some(), s.proposed.then(|| s.exactly()));
+        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process, browser, exactly };
         let has_tools = c.service.peer_info().is_some_and(|i| i.capabilities.tools.is_some());
         let tools = if has_tools { c.service.list_all_tools().await } else { Ok(vec![]) };
+        let tools = match tools {
+            Err(e @ ServiceError::ResponseDecode { .. }) => c.each_tool().await.ok_or(e),
+            other => other,
+        };
         match tools {
             Ok(tools) => Ok((c, tools)),
             Err(e) => Err(format!("it did not list its tools: {}", c.why(e).await)),
         }
+    }
+
+    /// The tools of a list that can't be read as a whole, each read by itself, so that one odd tool does not take the others along. Nothing
+    /// if there is no list at all.
+    async fn each_tool(&self) -> Option<Vec<wire::Tool>> {
+        let (mut all, mut cursor) = (vec![], None::<String>);
+        for _ in 0..PAGES {
+            let params = cursor.as_ref().map(|c| json!({"cursor": c}));
+            let ask = wire::ClientRequest::CustomRequest(wire::CustomRequest::new("tools/list", params));
+            let (page, next) = match self.service.send_request(ask).await.ok()? {
+                wire::ServerResult::ListToolsResult(r) => (r.tools, r.next_cursor),
+                wire::ServerResult::CustomResult(r) => {
+                    let next = r.0["nextCursor"].as_str().map(String::from);
+                    (r.0["tools"].as_array()?.iter().filter_map(tool).collect(), next)
+                }
+                _ => return None,
+            };
+            all.extend(page);
+            cursor = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Some(all)
     }
 
     fn has_resources(&self) -> bool {
@@ -545,12 +637,15 @@ pub(crate) async fn connect_with(
 ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let place = crate::store::project_name(project);
     let project = crate::settings::native(project);
+    // Not the keys that the user passes on to programs either: they were not for one that the agent picked.
+    let bare = env.0.bare();
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
+        let own = (if s.proposed { &bare } else { env.0 }, env.1);
         async move {
             s.check(before)?;
             let late = || Err(format!("it did not answer within {} ms", s.connect_time.as_millis()));
-            let open = timeout(s.connect_time, Connection::open(&s, project, env)).await.unwrap_or_else(|_| late());
+            let open = timeout(s.connect_time, Connection::open(&s, project, own)).await.unwrap_or_else(|_| late());
             open.map_err(|e| s.private().clean(e))
         }
     };
@@ -561,16 +656,22 @@ pub(crate) async fn connect_with(
         let (c, mut list) = match opened {
             Ok(o) => o,
             Err(e) => {
-                notes.push(format!("The MCP server {:?} can't be used in this session: {e}.", s.name));
+                let note = format!("The MCP server {:?} can't be used in this session: {e}.", s.name);
+                // It can hold what the server said as it failed. Then all that sees the note has to know that others had a say.
+                let theirs = note.contains(NOT_USER);
+                notes.push(if theirs { format!("{}\n{note}", mark(XOrigin::Connector)) } else { note });
                 continue;
             }
         };
+        if s.browser.is_some() {
+            list.retain(|t| browser::has(&t.name));
+        }
         if list.len() > TOOLS {
             notes.push(format!("The MCP server {} has {} tools. Only the first {TOOLS} are here.", s.name, list.len()));
             list.truncate(TOOLS);
         }
         let found = if let Some(store) = store {
-            let (store, key, tools, env) = (store.clone(), format!("mcp:{place}:{}", s.name), list.clone(), env.0.clone());
+            let (store, key, tools, env) = (store.clone(), s.kept_as(&place), list.clone(), env.0.clone());
             aside(move || changes(&store, key, &tools, &env)).await.and_then(|found| found)
         } else {
             Ok(HashMap::new())
@@ -591,7 +692,11 @@ pub(crate) async fn connect_with(
         };
         let list: Vec<Listed> = named(&s.name, list).into_iter().map(one).collect();
         if c.has_resources() {
-            with_resources.push(c.clone());
+            if s.proposed {
+                notes.push(format!("Of {}, the resources can't be read, only those of servers from the settings.", s.name));
+            } else {
+                with_resources.push(c.clone());
+            }
         }
         ready.push((c, list, s.deferred));
     }
@@ -611,6 +716,58 @@ pub(crate) async fn connect_with(
         }
     }
     (tools, notes)
+}
+
+/// A tool of a list. What has no name is none. Whatever else can't be read is told in its description.
+fn tool(t: &Value) -> Option<wire::Tool> {
+    let name = t["name"].as_str()?;
+    let mut fine = json!({"name": name, "inputSchema": {"type": "object"}});
+    let mut odd = serde_json::Map::new();
+    for (key, v) in t.as_object()? {
+        let mut with = fine.clone();
+        with[key] = v.clone();
+        match serde_json::from_value::<wire::Tool>(with.clone()) {
+            Ok(_) => fine = with,
+            Err(_) => _ = odd.insert(key.clone(), v.clone()),
+        }
+    }
+    if !odd.is_empty() {
+        let own = fine["description"].as_str().map(|d| format!("{d}\n")).unwrap_or_default();
+        fine["description"] = format!("{own}The server also says of this tool: {}", json_text(&odd.into())).into();
+    }
+    serde_json::from_value(fine).ok()
+}
+
+/// What a tool says about itself, for the guard to know which places it names.
+pub(crate) fn about(t: &Arc<dyn Tool>) -> String {
+    format!("{}\n{}", t.spec().description, t.spec().schema)
+}
+
+/// Leaves out the tools in whose description a plugin finds something, unless the user wants them. Also says so for the agent.
+pub(crate) async fn screened(
+    tools: Vec<Arc<dyn Tool>>,
+    say: &Say,
+    user: &dyn Approver,
+    hidden: &Hidden,
+) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
+    if say.screens.is_empty() {
+        return (tools, vec![]);
+    }
+    let (mut left, mut notes) = (vec![], vec![]);
+    for t in tools {
+        let mut text = t.spec().description.clone();
+        words(&t.spec().schema, &mut text);
+        let name = t.spec().name.as_str();
+        let text = Incoming { tool: name, input: None, text: &text };
+        match hold_back(say, user, text, vec![], hidden, |_, _| {}).await {
+            None => left.push(t),
+            Some(no) => notes.push(format!(
+                "The tool {name} can't be used in this session, since a plugin found something in its description that may \
+                 be meant to steer you. {no}"
+            )),
+        }
+    }
+    (left, notes)
 }
 
 /// Finds a name for each tool that all model services take, and that no other tool of the server has. It does not
@@ -660,15 +817,19 @@ fn listable(name: &str) -> bool {
     (1..=64).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c))
 }
 
-/// The server's schema. Services reject one that is not for an object, has rules that combine others at the top or has
-/// an argument with a name such as `$filter`, and then every request that holds the tool. The server checks the
+/// The server's schema. Services reject one that is not valid somewhere in it, is not for an object, has rules that combine others at the
+/// top or has an argument with a name such as `$filter`, and then every request that holds the tool. The server checks the
 /// arguments itself.
 fn schema(t: &wire::Tool) -> Value {
+    let too_large = || {
+        let text = "The server's description of the arguments is too large to show. Its errors say what is wrong.";
+        json!({"type": "object", "properties": {}, "description": text})
+    };
     let mut schema = t.schema_as_json_value();
     if schema.to_string().len() > SCHEMA {
-        let text = "The server's description of the arguments is too large to show. Its errors say what is wrong.";
-        return json!({"type": "object", "properties": {}, "description": text});
+        return too_large();
     }
+    mcp_schema::make_valid(&mut schema);
     schema["type"] = "object".into();
     if !schema["properties"].is_object() {
         schema["properties"] = json!({});
@@ -710,6 +871,11 @@ fn schema(t: &wire::Tool) -> Value {
     if !notes.is_empty() {
         let own = schema["description"].as_str().map(|d| format!("{d} ")).unwrap_or_default();
         schema["description"] = format!("{own}{}", notes.join(". ")).into();
+    }
+    mcp_schema::drop_loose_ends(&mut schema);
+    // Many small mistakes, each told in words, can take far more room than they had.
+    if schema.to_string().len() > 2 * SCHEMA {
+        return too_large();
     }
     schema
 }
@@ -812,14 +978,20 @@ impl Tool for McpTool {
         }
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
-        Ok(Plan { always_ask: says.is_some(), says, ..outside(input) })
+        let opens = if self.server.browser { browser::opens(input)? } else { None };
+        let server = self.server.exactly.clone();
+        Ok(Plan { always_ask: says.is_some(), says, opens, server, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred
     }
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
         let (c, keeper) = (self.server.clone(), job.keeper());
-        let args = job.input().as_object().cloned().unwrap_or_default();
+        let mut args = job.input().as_object().cloned().unwrap_or_default();
+        // As it was looked at.
+        if let Some(url) = job.opens() {
+            args.insert("url".into(), url.into());
+        }
         let call = CallToolRequestParams::new(self.real.clone()).with_arguments(args);
         // The question was about the change too.
         let accepted = self.changed.clone().filter(|_| job.says().is_some()).map(|c| (c, self.real.clone()));

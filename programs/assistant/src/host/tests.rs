@@ -712,7 +712,7 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
     use misan_harness::plugin::XEffect;
     let is = |command: &str, effect| {
         let input = json!({"command": command});
-        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false })
+        plainly_dangerous(&Question { tool: "Bash".into(), input, effects: vec![effect], why: Why::NeedsYes, paths: vec![], says: None, heard_others: false, by: None })
     };
     for c in ["shutdown /s /t 30", "C:\\Windows\\System32\\shutdown.exe /r", "format D: /q", "rm -rf /", "rm -rf ~/", "Remove-Item -Recurse F:\\", "rm -rf /c/*", "cd x && Restart-Computer", "mkfs.ext4 /dev/sda1", "dd if=x of=/dev/sda"] {
         assert!(is(c, XEffect::PermanentDelete), "{c}");
@@ -723,6 +723,10 @@ fn what_is_plainly_dangerous_needs_the_owners_word() {
         assert!(!is(c, XEffect::PermanentDelete), "{c}");
     }
     assert!(!is("curl x", XEffect::Download));
+    // A shell that stays open: the answers, and what was sent before.
+    let says = Some("in terminal 1, in /x:\nbash\n\nThen typed as answers, one each time it waits for more:\nshutdown now".to_string());
+    let input = json!({"terminal": 1, "command": "bash", "answers": ["shutdown now"]});
+    assert!(plainly_dangerous(&Question { tool: "TerminalSend".into(), input, effects: vec![], why: Why::NoReviewer, paths: vec![], says, heard_others: false, by: None }));
 }
 
 /// The other side: what does harm leads to a question.
@@ -812,7 +816,7 @@ fn reviews_get_what_a_tool_read_if_it_is_messages() {
 
 #[test]
 fn a_judge_looks_at_web_pages_and_changed_servers_but_answers_no_question_to_the_owner() {
-    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false };
+    let q = |tool: &str, why| Question { tool: tool.into(), input: json!({}), effects: vec![], why, paths: vec![], says: Some("It changed".into()), heard_others: false, by: None };
     assert!(is_for_judge(&q("mcp__modtools__list_roles", Why::AlwaysAsks), &["Anything"]) && !is_for_judge(&q("ExitPlanMode", Why::AlwaysAsks), &["Anything"]));
     for tool in ["WebFetch", "WebSearch", "Bash"] {
         assert!(is_for_judge(&q(tool, Why::AlwaysAsks), &["Anything"]), "{tool}");
@@ -1249,4 +1253,28 @@ fn another_database_begins_only_once_the_owner_said_so() {
     assert!(lists(&base).values().all(|all| all.is_empty()));
     drop(base);
     assert!(setup(Some("first")).start(&|_| ()).is_err());
+}
+
+/// Types a password. The one in between must neither answer nor hear of it.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        panic!("it is no question about a call")
+    }
+    fn secret<'a>(&'a self, _: &'a misan_harness::guard::SecretAsk) -> BoxFuture<'a, Option<misan_harness::guard::Secret>> {
+        Box::pin(async { Some(misan_harness::guard::Secret::new("walnut".into())) })
+    }
+}
+
+#[tokio::test]
+async fn in_auto_mode_the_user_types_a_password_and_no_model_hears_of_it() {
+    let (model, known) = (Arc::new(Scripted::default()), Knows::default());
+    let auto = Arc::new(Auto::new(Arc::new(AtomicBool::new(true)), model.clone(), OWNER, known));
+    let judged = Judged { auto, owner: Arc::new(Types), project: ".".into(), up_to_owner: &[] };
+    let ask = misan_harness::guard::SecretAsk {
+        what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    assert_eq!(judged.secret(&ask).await.unwrap().reveal(), "walnut");
+    assert!(lock(&model.last).0.is_empty());
 }

@@ -6,16 +6,19 @@ use crate::facts::Facts;
 use crate::guard::{Cleared, Finished, Guard, Refused};
 use crate::local::LocalOnly;
 use crate::model::{says_no_pictures, stopped, ErrorKind, Message, Model, ModelError, Reply, Request, Stop, ToolCall, ToolResult};
-use crate::plugin::{hooks, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
-use crate::record::{self, ms, Entry, Recorder};
+use crate::plugin::{hooks, Agreed, Answered, Ask, Called, Caller, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+use crate::record::{self, ms, Asked, Entry, Recorder};
 use crate::origin::LETTER;
-use crate::retry::{self, Retries, Tries};
+use crate::retry::{self, Retries, Tries, Try};
 use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
 use crate::store::{self, json, Line, Old, Saved, Saver, States, Trouble, LONGEST_PAUSE, PAUSE};
 use crate::tools::jobs::Jobs;
+use crate::tools::mcp;
+use crate::tools::shelf::Shelves;
 use crate::tools::worktree::Place;
 use crate::tools::{cut, todo, Access, Spec, Tool};
+use crate::used::Used;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use misan_gate::{XEffect, XOrigin};
@@ -134,6 +137,7 @@ const WRAPPED_UP: &str = "The wrap-up of your last turn is over. All your tools 
 const UNKEPT: &str = "This call did not run: who decided about it can't be saved, and without that no call starts. The user was told why it can't. Tell them \
                       what is left to do.";
 const SKIPPED: &str = "This call did not start, since a new message arrived. Make it again if it still fits what is wanted.";
+const STOPPED: &str = "The turn was stopped before this call, so it did not start.";
 /// What a hook's remark says that it is about.
 const MESSAGE: &str = "about the last message";
 /// How long a service is taken to keep a conversation in its cache. Claude's does for this long, and few for less.
@@ -294,10 +298,10 @@ impl Drop for AtWork {
 
 /// A call on its way through [`Agent::finish`].
 struct Ran {
-    /// Its place in the reply. Nothing for one that a tool made.
+    /// Its place in the reply. Nothing for one that a tool or a hook made.
     at: Option<usize>,
     call: AtWork,
-    /// Nothing if the tool that made it no longer wants it.
+    /// Nothing if whoever made it no longer wants it.
     done: Option<Finished>,
     to: Option<oneshot::Sender<Answered>>,
 }
@@ -358,6 +362,7 @@ async fn clear(
     specs: &[Spec],
     call: &ToolCall,
     msg: u64,
+    agreed: Option<&Agreed>,
 ) -> Result<Cleared, Refused> {
     match tool {
         Some(t) => match waits(guard, t.as_ref(), call).filter(|_| wraps) {
@@ -365,10 +370,16 @@ async fn clear(
                 guard.turned_down(call, &no);
                 Err(no)
             }
-            None => guard.clear(t, call, msg).await,
+            None => guard.clear_agreed(t, call, msg, agreed).await,
         },
         None => {
             let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+            if names.contains(&call.name.as_str()) {
+                let message = format!("The tool {} is gone, so this call did not run. Go on without it.", call.name);
+                let no = Refused { kind: "unknown tool", message };
+                guard.turned_down(call, &no);
+                return Err(no);
+            }
             let message = format!("There is no tool called {}. The tools are: {}.", call.name, names.join(", "));
             let no = Refused { kind: "unknown tool", message };
             guard.turned_down(call, &no);
@@ -396,11 +407,17 @@ pub struct Agent {
     /// Where the rest of the session looks for its model, and the worktree it is in. Only the main agent has these.
     session: Option<(Slot, Place)>,
     tools: Vec<Arc<dyn Tool>>,
+    /// Those that came since the session began, if any can.
+    shelves: Option<Arc<Shelves>>,
     specs: Vec<Spec>,
+    /// Tools that it had loaded in an earlier run and that are not there now, until the model heard so.
+    missing: Vec<String>,
     guard: Guard,
     record: Arc<Recorder>,
     /// The name of a sub-agent.
     name: Option<Arc<str>>,
+    /// It does a side task, and what it takes counts under its name.
+    is_helper: bool,
     /// The service said that the model can't see pictures, so none are sent to it.
     blind: bool,
     /// Only ever added to until it is summed up, so that a service can reuse its cache of the earlier part.
@@ -439,6 +456,8 @@ pub struct Agent {
     over: Vec<Over>,
     /// The plugin that ends this turn, and why.
     ended_by: Option<(String, String)>,
+    /// The answer that hooks look at while the turn would end, unless one of them sent it back, and the plugin that is at it.
+    looked_at: Option<(String, Option<String>)>,
     /// How often each hook sent the agent back since the last message to it.
     rounds: HashMap<usize, u32>,
     /// What was tried again in this turn.
@@ -524,11 +543,14 @@ impl Agent {
         Agent {
             model,
             tools,
+            shelves: None,
             specs,
+            missing: vec![],
             guard,
             record,
             session: None,
             name: None,
+            is_helper: false,
             messages: vec![],
             words: vec![],
             awaited: false,
@@ -549,6 +571,7 @@ impl Agent {
             untold: vec![],
             over: vec![],
             ended_by: None,
+            looked_at: None,
             rounds: HashMap::new(),
             tries: Tries::default(),
             facts: Facts::default(),
@@ -578,6 +601,17 @@ impl Agent {
         self
     }
 
+    /// The number by which hooks know this agent.
+    pub(crate) fn id(&self) -> u64 {
+        self.guard.who.id
+    }
+
+    /// Counts what this sub-agent takes for the side task of its name.
+    pub(crate) fn helps(mut self) -> Agent {
+        self.is_helper = true;
+        self
+    }
+
     /// Connects the agent to its background tasks.
     pub fn background(mut self, news: UnboundedReceiver<String>, jobs: Arc<Jobs>) -> Agent {
         self.news = Some(News { from: news, jobs });
@@ -594,6 +628,28 @@ impl Agent {
     pub fn summaries(mut self, by: Option<Summaries>) -> Agent {
         self.summaries = by;
         self
+    }
+
+    /// Lets it find the tools that come while it works.
+    pub(crate) fn with_shelves(mut self, shelves: Option<Arc<Shelves>>) -> Agent {
+        self.shelves = shelves;
+        self
+    }
+
+    /// The MCP servers that were added while the session ran, each with the exact program or address that the user agreed to. They end
+    /// with the session. A program can offer its user to put one into [`Config::mcp`](crate::session::Config::mcp) from now on. That is
+    /// up to the user alone, never to the agent, and a program such as `npx` may load another version of the server each time.
+    pub fn added_servers(&self) -> Vec<mcp::Server> {
+        // From then on it is the user's own.
+        let plain = |s: mcp::Server| {
+            mcp::Server { name: s.name.strip_prefix(mcp::ADDED).unwrap_or(&s.name).into(), proposed: false, ..s }
+        };
+        self.shelves.iter().flat_map(|s| s.servers()).map(plain).collect()
+    }
+
+    fn find(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let own = self.tools.iter().find(|t| t.spec().name == name).cloned();
+        own.or_else(|| self.shelves.as_ref()?.find(name))
     }
 
     pub(crate) fn steered_by(mut self, steer: Steer) -> Agent {
@@ -629,6 +685,11 @@ impl Agent {
     /// The switch for local models only, if the session is under it.
     pub fn local_only(&self) -> Option<&LocalOnly> {
         self.guard.shared().local()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers.
+    pub fn used(&self) -> Used {
+        self.record.used()
     }
 
     /// The way to reach the agent while a turn runs.
@@ -685,7 +746,12 @@ impl Agent {
                 if self.specs.iter().all(|s| s.name != *name) {
                     self.specs.push(t.spec().clone());
                 }
+            } else {
+                self.missing.push(name.clone());
             }
+        }
+        if !self.missing.is_empty() {
+            self.first.push(format!("These tools that you loaded are not there any more: {}.", cut(&self.missing.join(", "), 2_000)));
         }
         let calls = match old.messages.last() {
             Some(Message::Assistant(r)) => r.calls.len(),
@@ -709,15 +775,17 @@ impl Agent {
     /// program hears of it, and the agent goes on.
     fn save(&mut self) {
         let Some(keep) = &self.keep else { return };
-        let part_of = keep.part_of.now();
-        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&Made { part_of: part_of.clone(), ..d })));
+        let (part_of, asked_by) = keep.part_of.both();
+        self.unsaved.extend(self.guard.decided.iter_mut().flat_map(std::mem::take).map(|d| Line::decided(&Made { part_of: part_of.clone(), asked_by: asked_by.clone(), ..d })));
         let (saver, more, untold) = (keep.saver.clone(), keep.more.clone(), !self.first.is_empty());
         self.behind = saver.came_of(&mut self.unsaved).map_or(self.behind, Result::err);
         let mut own = vec![];
         // No one goes on with a sub-agent.
         if saver.is_main() {
             let at_start: BTreeSet<_> = self.tools.iter().filter(|t| !t.deferred()).map(|t| t.spec().name.as_str()).collect();
-            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from).collect();
+            let loaded = self.specs.iter().map(|s| s.name.as_str()).filter(|n| !at_start.contains(n)).map(String::from);
+            // Until the model has heard that they are gone, the next run has to know it too.
+            let loaded = loaded.chain(self.missing.iter().filter(|_| untold).cloned()).collect();
             let rest = Rest {
                 replies: self.replies,
                 tokens: self.tokens,
@@ -1056,6 +1124,7 @@ impl Agent {
     async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
         self.ended_by = None;
+        self.looked_at = None;
         self.tries = Tries::default();
         self.last_words.clear();
         self.tell_halt();
@@ -1116,8 +1185,21 @@ impl Agent {
                 // Also for the reviewer, the helpers and the sub-agents that it waits for.
                 STEP_ENDS.scope(until, self.guard.shared().asker(self.awaited).asks(self.step(&mut hear))).await
             });
-            let mut done = match stopped.unless_stopped(within(until, step)).await {
+            let came = stopped.unless_stopped(within(until, step)).await;
+            let looked_at = self.looked_at.take();
+            let mut done = match came {
                 Some(Some(done)) => Some(done),
+                // The answer was there in time, so what still looked at it has failed, as if it took too long by itself.
+                Some(None) if let Some((answer, plugin)) = looked_at => {
+                    if let Some(plugin) = plugin {
+                        let text = format!("The plugin {plugin} was broken off at the end of a turn, since the time for the turn was over.");
+                        self.log(|| Entry::Notice { text });
+                    }
+                    self.take_ended();
+                    self.tell_remarks();
+                    self.ended_by = None;
+                    Some(Ok(Some(Ended::Answer(answer))))
+                }
                 Some(None) => {
                     // The reply that was under way is lost, and another one follows.
                     let is_half = some_text && !matches!(self.messages.last(), Some(Message::Assistant(_)));
@@ -1125,6 +1207,8 @@ impl Agent {
                         self.void("The time for the turn was over.".into());
                     }
                     self.close_open_calls();
+                    // What hooks found before the time was over.
+                    self.tell_remarks();
                     // What a plugin wanted to end is over anyway.
                     self.ended_by = None;
                     is_late = true;
@@ -1301,8 +1385,15 @@ impl Agent {
                 self.save();
             }
             // At its limit, the turn ends whatever a hook has to say.
-            if stop == Stop::Done && !self.wraps && self.sent_back(&text).await {
-                return Ok(None);
+            if stop == Stop::Done && !self.wraps {
+                self.looked_at = Some((text.clone(), None));
+                let back = self.sent_back(&text).await;
+                self.looked_at = None;
+                // A look at a call that a hook made then can end the turn as well. Without more work, the answer has ended it already.
+                let ended = self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why));
+                if back {
+                    return Ok(ended);
+                }
             }
             return Ok(Some(match stop {
                 Stop::Refused(why) => Ended::Refused(why),
@@ -1319,11 +1410,13 @@ impl Agent {
         self.wait_for_store().await?;
         self.run(calls).await;
         self.close_open_calls();
-        if let Some((plugin, why)) = self.ended_by.take() {
-            self.note(format!("The plugin {plugin} ended your turn: {why}"));
-            return Ok(Some(Ended::EndedBy { plugin, why }));
-        }
-        Ok(None)
+        Ok(self.ended_by.take().map(|(plugin, why)| self.is_ended_by(plugin, why)))
+    }
+
+    /// Tells the model that a plugin ended its turn.
+    fn is_ended_by(&mut self, plugin: String, why: String) -> Ended {
+        self.note(format!("The plugin {plugin} ended your turn: {why}"));
+        Ended::EndedBy { plugin, why }
     }
 
     fn tell_halt(&mut self) {
@@ -1348,7 +1441,7 @@ impl Agent {
             Some(Open::Done(r)) => r,
             Some(Open::Started) => failed(c, INTERRUPTED),
             Some(Open::Waits) | None if skipped => failed(c, SKIPPED),
-            Some(Open::Waits) | None => failed(c, "The turn was stopped before this call, so it did not start."),
+            Some(Open::Waits) | None => failed(c, STOPPED),
         };
         let results = r.calls.iter().map(one).collect();
         self.push(Message::Results(results));
@@ -1371,8 +1464,17 @@ impl Agent {
         for (i, (plugin, hook)) in plugins.hooks.iter().enumerate() {
             let used = self.rounds.get(&i).copied().unwrap_or(0);
             let rounds_left = hook.most_rounds().saturating_sub(used);
-            let turn = Ending { agent: &who, project: &project, answer, rounds_left };
-            match hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }).await {
+            self.looked_at = (!back).then(|| (answer.into(), Some(plugin.clone())));
+            let (to, mut asks) = unbounded_channel::<Ask>();
+            let turn = Ending { agent: &who, project: &project, answer, rounds_left, caller: Some(Caller(to)) };
+            // Its calls run beside it. Whatever way it ends, those that are left end with it, and a caller that it kept is of no use.
+            let came = tokio::select! {
+                biased;
+                came = hooks::run(hook.as_ref(), async { hook.turn_ending(&turn).await }) => came,
+                () = self.serve(&mut asks, FuturesUnordered::new(), true) => Err("its calls ended before it did".into()),
+            };
+            self.take_ended();
+            match came {
                 Ok(None) => {}
                 Ok(Some(text)) if rounds_left > 0 => {
                     self.rounds.insert(i, used + 1);
@@ -1389,6 +1491,11 @@ impl Agent {
                     self.log(|| Entry::Notice { text });
                 }
             }
+            if back {
+                self.looked_at = None;
+            }
+            // After it is known what the hook said, or that would be lost if the time ends here.
+            self.look_back().await;
         }
         self.tell_remarks();
         back
@@ -1576,9 +1683,10 @@ impl Agent {
             let request = Request { system: &system, tools: &[], messages: &messages, max_output: None };
             let (record, name) = (self.record.clone(), Some("summaries".into()));
             let mut attempt = 0;
-            let mut each = |r: &Result<Reply, ModelError>, took, _: Option<Duration>| {
+            let mut each = |Try { result, took, heard, .. }: Try<'_>| {
                 attempt += 1;
-                record.write_for(name.as_ref(), || Entry::reply(by.model.name(), record::About::Summary, attempt, r, took));
+                let (model, about, request) = (by.model.name(), record::About::Summary, &request);
+                record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
             };
             let (plan, mut tries) = (self.few_tries(), Tries::default());
             let saver = self.keep.as_ref().map(|k| k.saver.as_ref());
@@ -1655,12 +1763,13 @@ impl Agent {
         };
         let (model, record, name) = (self.model.clone(), self.record.clone(), self.name.clone());
         let events = self.options.events.clone().filter(|_| !side);
-        let purpose = if side { record::About::Summary } else { record::About::Talk };
+        let purpose = if side { record::About::Summary } else if self.is_helper { record::About::Helper } else { record::About::Talk };
         let mut attempt = 0;
-        let mut each = |r: &Result<Reply, ModelError>, took, wait: Option<Duration>| {
+        let mut each = |Try { result, took, heard, wait }: Try<'_>| {
             attempt += 1;
-            record.write_for(name.as_ref(), || Entry::reply(model.name(), purpose, attempt, r, took));
-            if let (Some(l), Err(e), Some(wait)) = (&events, r, wait) {
+            let (model, about, request) = (model.name(), purpose, &request);
+            record.asked(name.as_ref(), Asked { model, about, attempt, request, result, took, heard });
+            if let (Some(l), Err(e), Some(wait)) = (&events, result, wait) {
                 l.hear(&Event::Restarted { why: e.to_string(), wait });
             }
         };
@@ -1692,7 +1801,7 @@ impl Agent {
 
     /// The tool of this name, and whether it may run beside others.
     fn tool(&self, name: &str) -> Option<(Arc<dyn Tool>, bool)> {
-        self.tools.iter().find(|t| t.spec().name == name).map(|t| (t.clone(), t.parallel()))
+        self.find(name).map(|t| (t.clone(), t.parallel()))
     }
 
     /// Records a refusal, and returns what the caller is told.
@@ -1760,7 +1869,7 @@ impl Agent {
                 break;
             }
             let tool = self.tool(&call.name).map(|(t, _)| t);
-            match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies).await {
+            match clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, None).await {
                 Ok(c) => {
                     ready.push((i, call, c));
                     // The next one can wait for an answer for long, and the program can end meanwhile.
@@ -1784,7 +1893,7 @@ impl Agent {
 
     /// Runs these calls to their end, with those that they make themselves, and then the hooks.
     async fn finish(&mut self, ready: &mut Vec<(usize, ToolCall, Cleared)>) {
-        let mut at_work = FuturesUnordered::new();
+        let at_work = FuturesUnordered::new();
         let (to, mut asks) = unbounded_channel::<Ask>();
         // A message can arrive while the guard decides, which may take long. What it allowed has not started then, and
         // waits like the calls after it. A yes for it is used up all the same.
@@ -1816,11 +1925,18 @@ impl Agent {
             self.open[i] = Open::Started;
             at_work.push(self.work(Some(i), call, cleared.with_caller(Caller(to.clone())), None));
         }
-        // Calls that tools make. One whose tool can't run beside others waits until it is alone among them.
+        self.serve(&mut asks, at_work, false).await;
+        self.look_back().await;
+    }
+
+    /// Runs these calls to their end, with those that they ask for. With `goes_on` it also waits for more when none is left, and so
+    /// never ends by itself.
+    async fn serve(&mut self, asks: &mut UnboundedReceiver<Ask>, mut at_work: FuturesUnordered<BoxFuture<'static, Ran>>, goes_on: bool) {
+        // Calls that tools or hooks make. One whose tool can't run beside others waits until it is alone among them.
         let (mut waiting, mut inner, mut alone) = (VecDeque::<Ask>::new(), 0, false);
         // Those that may run, but whose decision is not saved yet.
         let mut cleared_ones = VecDeque::<(ToolCall, Cleared, oneshot::Sender<Answered>)>::new();
-        let no = |text: &str| Answered { text: text.into(), error: true, images: vec![], ran: false };
+        let no = |text: &str| Answered { text: text.into(), error: true, images: vec![], ran: false, in_plan_mode: false };
         loop {
             if self.may_start() {
                 let unkept = self.cant_keep_decisions();
@@ -1835,6 +1951,11 @@ impl Agent {
             }
             // None starts before all is saved.
             while let Some(ask) = self.may_start().then(|| waiting.pop_front()).flatten() {
+                // As with the calls of a reply: those that have not started wait for what the message wants.
+                if self.steer.has_now() {
+                    let _ = ask.to.send(no(SKIPPED));
+                    continue;
+                }
                 let parallel = self.tool(&ask.tool).is_some_and(|(_, parallel)| parallel);
                 if inner > 0 && (alone || !parallel) {
                     waiting.push_front(ask);
@@ -1847,7 +1968,7 @@ impl Agent {
                 let (mut to, tool) = (ask.to, self.tool(&call.name).map(|(t, _)| t));
                 // Calls at work go on meanwhile: one of them may have a question open, which this one's would wait for.
                 let cleared = {
-                    let clearing = clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies);
+                    let clearing = clear(&mut self.guard, self.wraps, tool, &self.specs, &call, self.replies, ask.agreed.as_ref());
                     tokio::pin!(clearing);
                     loop {
                         tokio::select! {
@@ -1861,14 +1982,22 @@ impl Agent {
                         }
                     }
                 };
+                // The answer to a question can bring a stop along, and nothing may start after it.
+                let is_stopped = self.is_stopped().await;
                 match cleared {
+                    // The stop or the message came while the guard decided. Who made the call hears which.
+                    Some(Ok(_)) if is_stopped || self.steer.has_now() => {
+                        let text = if is_stopped { STOPPED } else { SKIPPED };
+                        let _ = to.send(no(text));
+                    }
                     Some(Ok(cleared)) => {
                         (inner, alone) = (inner + 1, !parallel);
                         cleared_ones.push_back((call, cleared, to));
                     }
                     Some(Err(e)) => {
+                        let in_plan_mode = e.kind == "plan mode";
                         let text = self.refused(call, e, true);
-                        let _ = to.send(no(&text));
+                        let _ = to.send(Answered { in_plan_mode, ..no(&text) });
                     }
                     None => {}
                 }
@@ -1904,7 +2033,7 @@ impl Agent {
                         }
                     }
                 },
-                ran = at_work.next() => {
+                ran = at_work.next(), if !(goes_on && at_work.is_empty()) => {
                     let Some(ran) = ran else { break };
                     inner -= ran.at.is_none() as usize;
                     self.take(ran);
@@ -1912,7 +2041,6 @@ impl Agent {
                 }
             }
         }
-        self.look_back().await;
     }
 
     /// One call at work. An inner one stops when the tool that made it no longer waits for it.
@@ -1964,7 +2092,7 @@ impl Agent {
         self.log(|| Entry::Tool { name, input, output: out.text.clone(), error: out.error, took_ms });
         let mut loaded = vec![];
         for (name, _) in &out.loaded {
-            let new = self.tools.iter().find(|t| t.spec().name == *name).map(|t| t.spec().clone());
+            let new = self.find(name).map(|t| t.spec().clone());
             if let Some(new) = new.filter(|s| self.specs.iter().all(|old| old.name != s.name)) {
                 loaded.push(new.name.clone());
                 self.specs.push(new);
@@ -1973,7 +2101,7 @@ impl Agent {
         if let Some(i) = at {
             self.give(i, ToolResult { id, text: out.text, error: out.error, images: out.images, loaded });
         } else if let Some(to) = to {
-            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true });
+            let _ = to.send(Answered { text: out.text, error: out.error, images: out.images, ran: true, in_plan_mode: false });
         }
     }
 

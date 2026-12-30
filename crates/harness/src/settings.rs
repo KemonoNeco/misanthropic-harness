@@ -3,6 +3,9 @@
 use crate::effects::{self, Changes, How, Looked, Written};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
+use crate::secrets::without_keys;
+use crate::tools::mcp::ADDED;
+use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
@@ -16,6 +19,12 @@ use std::sync::{Arc, PoisonError, RwLock};
 /// A rule such as `Bash`, `Bash(git status *)`, `Read(secret/**)`, `Edit(docs/**)`, `WebFetch(domain:example.com)`,
 /// `computer(left_click)` or `mcp__server__*`. `Read` also covers Glob, Grep, LSP and Skill. `Edit` also covers Write and
 /// NotebookEdit. `Bash` also covers Monitor. `mcp__server` stands for all of its tools.
+///
+/// An MCP server that the agent proposed has a name that the agent picked. So a rule only lets its tools run if it also names the
+/// exact program with its arguments, or the address: `mcp__added-name(/usr/bin/thing --flag)`, as [`Server::exactly`] writes it.
+/// To ask or to deny, the name is enough.
+///
+/// [`Server::exactly`]: crate::tools::mcp::Server::exactly
 ///
 /// A path counts from the project folder, from the home folder after `~/`, or is a full path. On Unix a full path
 /// starts with two slashes, such as `//etc/x`, since `/x` counts from the project. A name without a slash counts in
@@ -139,6 +148,8 @@ pub enum Subject<'a> {
     Command(&'a str),
     /// The host of a web address.
     Host(&'a str),
+    /// An MCP server that the agent proposed, with all that says which one it is.
+    Server(&'a str),
     Nothing,
 }
 
@@ -397,11 +408,41 @@ fn server_of(name: &str) -> Option<&str> {
     name.strip_prefix("mcp__")?.split("__").next()
 }
 
-/// Whether a rule for all tools of an MCP server also stops this look at the server's resources.
+/// Whether a rule for all tools of an MCP server also stops this look at the server's resources, or adding it.
 fn closes_server(r: &Rule, tool: &str, names: &[String]) -> bool {
     let whole = r.pattern.is_none() && matches!(r.name.splitn(3, "__").nth(2), None | Some("*"));
-    let server = server_of(&r.name).filter(|_| whole && tool.contains("McpResource"));
+    let server = server_of(&r.name).filter(|_| whole && (tool.contains("McpResource") || tool == MCP_ADD));
     server.is_some_and(|s| glob(s, false).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
+}
+
+/// Whether a rule for commands or for web pages also stops an MCP server that the agent wants to add, which is one or the other.
+fn closes_adding(r: &Rule, tool: &str, on: &Subject) -> bool {
+    let like: &[&str] = match on {
+        Subject::Command(_) => &["Bash", "PowerShell", "Monitor"],
+        Subject::Host(_) => &["WebFetch"],
+        _ => &[],
+    };
+    tool == MCP_ADD && like.iter().any(|t| is_named(r, t))
+}
+
+/// Whether a rule may let this tool run. One for the servers that the user set up, or for all, was not meant for one that the agent added.
+fn may_allow(r: &Rule, tool: &str) -> bool {
+    let is_added = |name: &str| server_of(name).is_some_and(|s| s.starts_with(ADDED));
+    !is_added(tool) || is_added(&r.name)
+}
+
+/// What stands in the brackets of a rule.
+fn inner(rule: &str) -> Option<&str> {
+    rule.split_once('(')?.1.strip_suffix(')')
+}
+
+/// Whether a rule that lets tools run can, by its name, be for one of this MCP server. One with a wildcard counts if that can stand for
+/// the rest.
+fn may_serve(r: &Rule, server: &str) -> bool {
+    let (rule, all) = (r.name.to_lowercase(), format!("mcp__{server}__").to_lowercase());
+    let sure = rule.split(['*', '?', '[', '{', '\\']).next().unwrap_or_default();
+    let open = sure.len() < rule.len() && all.starts_with(sure);
+    may_allow(r, &all) && (open || sure.starts_with(&all) || format!("{rule}__") == all)
 }
 
 /// Characters that can start a second command, or send output to a file.
@@ -617,6 +658,12 @@ impl Settings {
     /// Hides a key that is not among the variables of this program, such as one that came from a file.
     pub fn hide_key(&self, name: &str, value: &str) {
         self.env.hidden.add(name, value);
+    }
+
+    /// The text without keys, for whoever saves it: known ones are hidden, and so is what has the form of a key though nobody knows it.
+    /// Do this before a text is cut, since a part of a key is not recognised. In what is JSON, do it for each text and not for the whole.
+    pub fn for_saving(&self, text: &str) -> String {
+        without_keys(self.env.hidden.hide(text.into()))
     }
 
     /// Marks a file or folder that says what the agent may do, such as the settings of hooks. The user is always asked
@@ -874,6 +921,10 @@ impl Settings {
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
                 // `-c` and `-C` can be two options of a program, so what allows a command has its letters as they are.
                 let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
+                // The command line of a server can hold brackets that are none of a pattern.
+                let exact = server_of(name).is_some_and(|s| s.starts_with(ADDED)) && glob(&fold(p), false).is_err();
+                let escaped = exact.then(|| globset::escape(p));
+                let (p, alone) = escaped.as_deref().map_or((p, alone), |p| (p, None));
                 for g in [Some(p), alone].into_iter().flatten() {
                     set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
                     loose.add(cased(&g.to_lowercase(), false, true)?.glob().clone());
@@ -967,6 +1018,17 @@ impl Settings {
         Ok(())
     }
 
+    /// The rules about tools of this MCP server that the agent proposes, as the user wrote them: those that let some run without a
+    /// question, and those that don't count, since they only go by the name. `exactly` is what [`Server::exactly`] says of it.
+    ///
+    /// [`Server::exactly`]: crate::tools::mcp::Server::exactly
+    pub(crate) fn allowing_server(&self, server: &str, exactly: &str) -> (Vec<String>, Vec<String>) {
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        let all: Vec<_> = self.allow.iter().chain(added.iter()).filter(|r| may_serve(r, server)).map(|r| r.text.clone()).collect();
+        let (some, rest): (Vec<_>, _) = all.into_iter().partition(|r| inner(r) == Some(exactly));
+        (some, rest.into_iter().filter(|r| inner(r).is_none()).collect())
+    }
+
     pub fn ask(mut self, rule: &str) -> Result<Settings, String> {
         self.ask.push(self.rule(rule, true)?);
         Ok(self)
@@ -995,13 +1057,14 @@ impl Settings {
         };
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
-                covers(r, tool) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
+                let is_about = covers(r, tool) || closes_adding(r, tool, on);
+                is_about && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
             })
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
         let first = if tool.contains("McpResource") { names } else { &names[..names.len().min(1)] };
         let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
-        let allow = || self.allow.iter().chain(added.iter());
+        let allow = || self.allow.iter().chain(added.iter()).filter(|r| may_allow(r, tool));
         let allowed = !first.is_empty() && first.iter().all(|n| allow().any(|r| named(r, n)));
         if any(&self.deny) {
             Decision::Deny
@@ -1512,17 +1575,22 @@ fn matches_any(r: &Rule, on: &Subject) -> bool {
         Subject::Paths(ps) => ps.both().any(|x| matches_path(r, &fold(&display(x)))),
         Subject::Command(c) => Spelled::new(c).matches(p, &r.loose),
         Subject::Host(h) => p.is_match(fold(h)),
+        Subject::Server(s) => inner(&r.text) == Some(s) || p.is_match(fold(s)),
         Subject::Nothing => false,
     }
 }
 
 fn matches_all(r: &Rule, on: &Subject) -> bool {
+    // Its name says nothing about which server it is, and a pattern could fit another one.
+    if let Subject::Server(s) = on {
+        return inner(&r.text) == Some(s);
+    }
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => !ps.real.is_empty() && ps.real.iter().all(|x| p.is_match(fold(&display(x)))),
         Subject::Command(c) => is_simple(c) && p.is_match(c.trim()),
         Subject::Host(h) => p.is_match(fold(h)),
-        Subject::Nothing => false,
+        Subject::Server(_) | Subject::Nothing => false,
     }
 }
 
@@ -1572,7 +1640,7 @@ fn leads_away(path: &Path, hops: u32) -> bool {
 }
 
 /// Removes `.` and `..` from the text of a path, as Windows does, so that a missing folder can't hide where it leads.
-fn clean(path: &Path) -> PathBuf {
+pub(crate) fn clean(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for c in path.components() {
         match c {

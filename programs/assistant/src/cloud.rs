@@ -87,7 +87,7 @@ pub struct Cloud {
     pub(crate) key: Option<(String, String)>,
     model: Arc<dyn Model>,
     price: Price,
-    limit: Money,
+    pub(crate) limit: Money,
     window: u64,
     max_output: u32,
 }

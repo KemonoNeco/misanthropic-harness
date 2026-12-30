@@ -52,6 +52,13 @@ fn address(text: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+/// The same with the place in the page, which only a browser goes to.
+pub(super) fn address_with_place(text: &str) -> Result<String, String> {
+    let mut url = address(text)?;
+    url.set_fragment(Url::parse(text.trim()).ok().as_ref().and_then(Url::fragment));
+    Ok(url.into())
+}
+
 /// Refuses what may not be loaded, and uses https for every host but this computer.
 fn check(mut url: Url) -> Result<Url, String> {
     if !matches!(url.scheme(), "http" | "https") {

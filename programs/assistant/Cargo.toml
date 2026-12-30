@@ -21,13 +21,17 @@ misan-plugin-clearance = { path = "../../plugins/clearance" }
 misan-plugin-engine = { path = "../../plugins/engine" }
 misan-plugin-fence = { path = "../../plugins/fence" }
 misan-plugin-folders = { path = "../../plugins/folders" }
+misan-plugin-goals = { path = "../../plugins/goals" }
 misan-plugin-gpu-pause = { path = "../../plugins/gpu-pause" }
 misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-habits = { path = "../../plugins/habits" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
+misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
+misan-plugin-scripts = { path = "../../plugins/scripts" }
 misan-plugin-search = { path = "../../plugins/search" }
+misan-plugin-terminal = { path = "../../plugins/terminal" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }
 misan-tui = { path = "../../crates/tui" }

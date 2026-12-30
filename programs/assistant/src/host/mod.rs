@@ -35,6 +35,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_gpu_pause::Pause;
 use misan_plugin_growth::Reviews;
+use misan_plugin_keep::Keep;
 use misan_plugin_heartbeat::{as_notice, Heartbeat, Report};
 use misan_tui::Beside;
 use serde::{Deserialize, Serialize};
@@ -471,6 +472,11 @@ impl<F: Front> Host<F> {
         }
     }
 
+    /// The tools and MCP servers of agents, to look at them, keep and remove them. Nothing if that is switched off. Only for the owner.
+    pub fn brought(&self) -> Option<&Keep> {
+        self.assistant.as_ref().and_then(|a| a.keep())
+    }
+
     fn heartbeat(&self) -> Option<&Heartbeat> {
         self.assistant.as_ref().and_then(|a| a.heartbeat())
     }
@@ -486,6 +492,15 @@ impl<F: Front> Host<F> {
             Some(("stop", name)) => h.stop(name.trim()).unwrap_or_else(|e| e),
             None if rest.is_empty() => h.shown(),
             _ => format!("Say {}, or {}.", self.front.command("tasks"), self.front.command("tasks stop NAME")),
+        }
+    }
+
+    /// Shows the goals of the owner, or pauses or stops one. More is for the window on their computer.
+    pub async fn goal(&self, rest: &str) -> String {
+        let Some(a) = &self.assistant else { return "I have no goals here.".into() };
+        match a.goals_shown("").await {
+            Ok(desk) => desk.command(rest).await.unwrap_or_else(|e| e),
+            Err(e) => e,
         }
     }
 
@@ -700,7 +715,7 @@ impl<F: Front> Host<F> {
         for rule in self.setup.allow.iter().map(String::as_str).chain(self.front.posting().iter().copied()) {
             c.settings = c.settings.allow(rule)?;
         }
-        c.mcp = self.setup.mcp.clone();
+        c.mcp.extend(self.setup.mcp.iter().cloned());
         // It says whose word counts where.
         c.settings.guard(&book_in(&self.setup.data));
         c.model = beside.model(self.model(thread));
@@ -1179,6 +1194,7 @@ fn said_after<S: Stage>(thread: u64, agent: &Agent, before: usize, stage: &S, an
             eprintln!("Thread {thread}: {e}");
             match e.kind {
                 ErrorKind::Rejected => format!("The service of the model did not take this conversation. {anew}"),
+                ErrorKind::Credit => "The service of the model wants to be paid before it answers again. Only my owner can do that.".into(),
                 ErrorKind::NotAllowed => "I can't ask this model, since only local models may be used here. Only my owner can change that.".into(),
                 _ => "I can't reach the model right now. Try again later.".into(),
             }

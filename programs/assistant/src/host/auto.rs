@@ -3,7 +3,7 @@
 use super::lock;
 use futures::future::BoxFuture;
 use misan_harness::decisions::Decider;
-use misan_harness::guard::{decided_by, Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
+use misan_harness::guard::{decided_by, Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
 use misan_harness::model::Model;
 use misan_harness::plugin::{Called, Hooks, Then, Told};
 use misan_harness::review::ModelReviewer;
@@ -59,7 +59,11 @@ fn is_for_the_owner(q: &Question) -> bool {
 
 /// Whether a call ends or wipes the computer or a drive, so that it needs the owner's word.
 pub(super) fn plainly_dangerous(q: &Question) -> bool {
-    let text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    let mut text = q.input["command"].as_str().unwrap_or_default().to_ascii_lowercase();
+    // A line for an open shell can be harmless alone. This also has what was sent before it and the answers that come after it.
+    if q.tool == "TerminalSend" {
+        text += &format!("\n{}", q.says.as_deref().unwrap_or_default().to_ascii_lowercase());
+    }
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || ";|&()'\"`{}".contains(c)).filter(|w| !w.is_empty()).collect();
     let name = |w: &str| w.rsplit(['/', '\\']).next().unwrap_or_default().trim_end_matches(".exe").to_string();
     let ends = ["shutdown", "reboot", "poweroff", "stop-computer", "restart-computer", "format-volume", "clear-disk", "remove-partition", "diskpart", "vssadmin", "cipher", "bcdedit"];
@@ -249,6 +253,10 @@ impl Approver for Judged {
             }
             answer
         })
+    }
+    // No judge types a password, and none hears of it.
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        self.owner.secret(ask)
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         self.owner.choose(questions)

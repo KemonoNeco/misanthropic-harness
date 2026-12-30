@@ -1,7 +1,7 @@
 //! How the window looks.
 
 use crate::app::{App, Item, State, What};
-use crate::ask::{Asking, Open, Picking};
+use crate::ask::{Asking, Open, Picking, Typing};
 use crate::command::Command;
 use crate::link::Call;
 use crate::menu::Menu;
@@ -134,6 +134,10 @@ impl App {
                 let rows = wrap(&a.body, area.width as usize - 4).len() + if a.reason.is_some() { 2 } else { 0 };
                 (rows.min(area.height.into()) as u16).saturating_add(4).min(area.height * 2 / 3)
             }
+            Some(Open::Typing(t)) => {
+                let rows = wrap(&t.about.body, area.width as usize - 4).len() + 2;
+                (rows.min(area.height.into()) as u16).saturating_add(4).min(area.height * 2 / 3)
+            }
             Some(Open::Picking(p)) => {
                 let rows = picking(p, area.width as usize - 4).0.len();
                 (rows.min(area.height.into()) as u16).saturating_add(4).min(area.height * 3 / 4)
@@ -157,7 +161,8 @@ impl App {
         f.render_widget(Paragraph::new(last.collect::<Vec<_>>()), queue);
         draw_hints(f, list, &hints, self.hint);
         match (&mut self.open, &mut self.menu) {
-            (Some(Open::Asking(a)), _) => draw_asking(f, below, a),
+            (Some(Open::Asking(a)), _) => draw_asking(f, below, a, None),
+            (Some(Open::Typing(t)), _) => draw_typing(f, below, t),
             (Some(Open::Picking(p)), _) => draw_picking(f, below, p),
             (None, Some(m)) => draw_menu(f, below, m),
             (None, None) => {
@@ -279,10 +284,22 @@ fn panel(f: &mut Frame, area: Rect, title: &str, keys: &str) -> Rect {
     Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner }
 }
 
-fn draw_asking(f: &mut Frame, area: Rect, a: &mut Asking) {
+fn draw_typing(f: &mut Frame, area: Rect, t: &mut Typing) {
+    let row = match (t.about.seen, t.is_empty()) {
+        (false, _) => "Read to the end first.",
+        (true, _) if t.waits => "Password: press Enter to begin. You were writing a message.",
+        (true, true) if t.missed => "Password: (nothing typed yet. Your first keys were not taken)",
+        (true, true) => "Password: (nothing typed yet, and it is not shown)",
+        (true, false) => "Password: (typed, and not shown)",
+    };
+    draw_asking(f, area, &mut t.about, Some(row));
+}
+
+/// `password` is the row under the question if it is about one.
+fn draw_asking(f: &mut Frame, area: Rect, a: &mut Asking, password: Option<&'static str>) {
     let width = area.width as usize - 4;
     let rows = wrap(&a.body, width);
-    let below = if a.reason.is_some() { 2 } else { 0 };
+    let below = if a.reason.is_some() || password.is_some() { 2 } else { 0 };
     let height = (area.height as usize).saturating_sub(2 + below);
     if a.width != width {
         // The rows are others now, so what was seen of them has to be seen again.
@@ -300,6 +317,8 @@ fn draw_asking(f: &mut Frame, area: Rect, a: &mut Asking) {
     a.seen |= a.shown >= rows.len();
     let left = a.most - a.scroll;
     let keys = match (&a.reason, a.seen) {
+        (_, false) if password.is_some() => format!("↓ {left} more rows. Read to the end to type   Esc: no password"),
+        _ if password.is_some() => "Enter: give it to the program   Ctrl+U: anew   Esc: no password".into(),
         (Some(_), _) => "Enter: no, for this reason   Esc: back".into(),
         (None, true) if left > 0 => format!("y: yes   n: no   r: no, with a reason   ↓ {left} more rows"),
         (None, true) => "y: yes   n: no   r: no, with a reason".into(),
@@ -308,6 +327,9 @@ fn draw_asking(f: &mut Frame, area: Rect, a: &mut Asking) {
     let inside = panel(f, area, &a.title, &keys);
     let shown: Vec<_> = rows.into_iter().skip(a.scroll).take(height).map(Line::raw).collect();
     f.render_widget(Paragraph::new(shown), inside);
+    if let Some(row) = password {
+        f.render_widget(Paragraph::new(row), Rect { y: inside.bottom().saturating_sub(1), height: 1, ..inside });
+    }
     if let Some(reason) = &a.reason {
         f.render_widget(reason, Rect { y: inside.bottom().saturating_sub(1), height: 1, ..inside });
     }

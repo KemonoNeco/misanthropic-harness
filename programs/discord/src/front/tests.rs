@@ -618,7 +618,7 @@ async fn a_long_call_is_asked_about_with_a_file() {
 #[test]
 fn a_question_hides_nothing() {
     let q = |command: &str| Question {
-        tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false,
+        tool: "Bash".into(), input: json!({"command": command}), effects: vec![], why: misan_harness::guard::Why::NoReviewer, paths: vec![], says: None, heard_others: false, by: None,
     };
     assert!(crate::ask::plain(&q("ls -la\necho hi")).unwrap().contains("ls -la\necho hi"));
     for bad in ["ls\n```\nrm x", "ls \u{202e}x", "ls\rrm", &"x".repeat(3_000)] {
@@ -960,6 +960,33 @@ async fn what_it_did_alone_is_told_in_direct_messages_only() {
     assert!(t.rooms.tasks("stop x").contains("no long task x"));
 }
 
+/// The owner can only agree to what they were shown, here and for later sessions.
+#[tokio::test]
+async fn a_tool_of_its_own_needs_the_owners_yes_to_its_whole_text() {
+    let t = at_work();
+    let keep = t.rooms.brought().unwrap().clone();
+    let says = async |rest: &str| crate::bot::brought(t.channel.as_ref(), THREAD, &keep, "tools", rest).await;
+    assert!(says("").await.contains("no tool"));
+    let load = |what: &str| call("ToolSearch", json!({"query": format!("select:{what}")}));
+    // More than Discord takes in the messages of one answer.
+    let script = format!("return 'walnut' // {}", "long ".repeat(3_100));
+    let draft = call("ToolDraft", json!({"name": "it", "about": "Gives a word.", "script": script}));
+    t.replies([load("ToolDraft,ToolOffer,McpAdd"), draft, call("ToolOffer", json!({"draft": 1}))]);
+    let yes = async {
+        let (id, text) = t.question().await;
+        assert!(text.contains("ToolOffer") && text.contains("call.txt"), "{text}");
+        assert!(lock(&t.channel.sent).last().unwrap().contains(&script), "all of it is in the file");
+        t.desk.click(OWNER, &id, true);
+    };
+    tokio::join!(t.hear(OWNER, "Make a tool"), yes);
+    assert!(!t.result().1, "{:?}", t.result());
+    assert!(says("").await.contains("own_it, version 1, asks once in each session: Gives a word."));
+    lock(&t.channel.sent).clear();
+    assert!(says("keep it").await.contains("text.txt") && lock(&t.channel.sent)[0].contains(&script));
+    assert!(says("").await.contains("asks once in each session"));
+    assert!(says("keep it").await.contains("from now on") && says("").await.contains("runs without a question"));
+}
+
 #[tokio::test]
 async fn a_file_for_one_conversation_is_not_there_in_others_and_goes_once_it_was_posted() {
     let t = at_work();
@@ -1067,6 +1094,18 @@ async fn a_question_that_nobody_answers_in_time_is_late() {
     use misan_harness::guard::{Answer, Approver, Why};
     let owner = crate::ask::Owner { desk: Arc::new(Desk::new(OWNER, Arc::new(Fake::default()))), thread: THREAD, work: false };
     let (input, why) = (json!({"command": "echo"}), Why::NoReviewer);
-    let q = Question { tool: "Bash".into(), input, effects: vec![], why, paths: vec![], says: None, heard_others: false };
+    let q = Question { tool: "Bash".into(), input, effects: vec![], why, paths: vec![], says: None, heard_others: false, by: None };
     assert_eq!(owner.ask(&q).await, Answer::Late);
+}
+
+#[tokio::test]
+async fn nobody_types_a_password_over_discord_and_the_owner_is_told_why() {
+    let t = at_work();
+    let ask = misan_harness::guard::SecretAsk {
+        what: "sudo".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false,
+    };
+    let owner = Owner { desk: t.desk.clone(), thread: THREAD, work: true };
+    assert!(misan_harness::guard::Approver::secret(&owner, &ask).await.is_none());
+    let posted = lock(&t.channel.posted);
+    assert!(posted.len() == 1 && posted[0].contains("never send me one here") && lock(&t.channel.asked).is_empty(), "{posted:?}");
 }

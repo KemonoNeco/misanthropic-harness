@@ -114,20 +114,39 @@ pub(crate) fn note(to: &mut Option<Vec<Made>>, made: impl FnOnce() -> Made) -> N
 }
 
 /// The larger work that a session belongs to, such as a goal, so that all decisions of it can be found together, whichever sessions and
-/// workers made the calls. Copies share it. The program sets it, or the plugin that leads the work, and each decision has what stood here
-/// when it was made. Several sessions with the same text belong together.
+/// workers made the calls, and what the session is called there. Copies share it, so each session of the work needs a new one. The program
+/// sets it, or the plugin that leads the work, and each decision has what stood here when it was made. Sessions whose work has the same
+/// text belong together.
 #[derive(Clone, Debug, Default)]
-pub struct PartOf(Arc<Mutex<Option<String>>>);
+pub struct PartOf(Arc<Mutex<Place>>);
+
+/// The work, and the name in it.
+type Place = (Option<String>, Option<String>);
 
 impl PartOf {
-    pub fn set(&self, what: Option<&str>) {
-        // An index takes no more than a few thousand bytes.
-        let what = what.map(|w| shorten(&w.replace('\0', "\u{fffd}"), 500));
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = what;
+    /// For a session of its own in this work, such as "goal 7", by the name that the user knows it by, such as "Ann (item 3)".
+    pub fn new(work: &str, name: &str) -> PartOf {
+        PartOf(Arc::new(Mutex::new((Some(fits(work)), Some(fits(name))))))
     }
+    /// For a session in which work begins, or ends.
+    pub fn set(&self, work: Option<&str>) {
+        self.lock().0 = work.map(fits);
+    }
+    /// The work.
     pub fn now(&self) -> Option<String> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        self.lock().0.clone()
     }
+    pub(crate) fn both(&self) -> Place {
+        self.lock().clone()
+    }
+    fn lock(&self) -> std::sync::MutexGuard<'_, Place> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// An index takes no more than a few thousand bytes.
+fn fits(text: &str) -> String {
+    shorten(&text.replace('\0', "\u{fffd}"), 500)
 }
 
 /// One step of deciding, as the guard notes it.
@@ -179,8 +198,8 @@ pub struct Decision {
     pub part_of: Option<String>,
     /// What the question said beside the arguments, such as the whole text of a tool that the agent offers.
     pub says: Option<String>,
-    /// Which session asked, by the name that the question gave the user, such as a worker of a goal. Nothing if there is only one. The
-    /// sub-agent in it is [`Decision::agent`]. This is not who decided.
+    /// Whose call it was, if several sessions work on something, by the name that questions give the user. See [`PartOf::new`]. The
+    /// sub-agent in that session is [`Decision::agent`]. This is not who decided.
     pub asked_by: Option<String>,
 }
 

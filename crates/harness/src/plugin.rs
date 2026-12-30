@@ -11,11 +11,14 @@
 mod adds;
 mod calls;
 pub(crate) mod hooks;
+mod onlooker;
 
 pub use adds::{Events, Memories, MemoryKind, Rank, Remembered, Section, Shown, Skills};
-pub use calls::{Answered, Caller};
+pub use calls::{Agreed, Answered, Caller};
 pub(crate) use calls::Ask;
 pub use hooks::{Called, Ending, Hooks, Next, Then, Told, CARRIED_BYTES};
+pub use onlooker::Onlooker;
+pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 
 use crate::agent::Listener;
 use crate::decisions::PartOf;
@@ -26,7 +29,10 @@ use crate::settings::Settings;
 use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
+pub use crate::tools::shelf::Shelf;
+use crate::tools::shelf::Shelves;
 use crate::tools::{Access, Tool};
+use crate::used::Used;
 pub use misan_gate::XEffect;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -167,6 +173,8 @@ pub struct Registry {
     pub(crate) kinds: Vec<MemoryKind>,
     /// Names that the plugin gave which registers now.
     saves: Vec<String>,
+    /// Whether a plugin adds tools while the session runs.
+    pub(crate) has_shelf: bool,
     base: Base,
     say: Say,
 }
@@ -186,6 +194,9 @@ pub(crate) struct Base {
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
     pub part_of: PartOf,
+    pub used: Used,
+    pub shelves: Arc<Shelves>,
+    pub onlooker: Onlooker,
 }
 
 impl Say {
@@ -212,6 +223,7 @@ impl Registry {
             skills: vec![],
             kinds: vec![],
             saves: vec![],
+            has_shelf: false,
             say: Say::default(),
         }
     }
@@ -353,6 +365,16 @@ impl Registry {
         self.base.judge.clone()
     }
 
+    /// Agents that judge with the same model and can look for themselves, but change nothing. There are some once the session has started.
+    pub fn onlooker(&self) -> Onlooker {
+        self.base.onlooker.clone()
+    }
+
+    /// How many tokens the session took so far, with those of its sub-agents and helpers. It goes on counting while the session runs.
+    pub fn used(&self) -> Used {
+        self.base.used.clone()
+    }
+
     /// What this plugin keeps for the session. It is saved with it and there again when it goes on.
     pub fn state(&self) -> State {
         State { plugin: self.plugin.clone(), all: self.base.states.clone() }
@@ -361,6 +383,12 @@ impl Registry {
     /// Adds a tool for every agent of the session, sub-agents that only look around included.
     pub fn tool(&mut self, tool: impl Tool + 'static) {
         self.tools.push(Arc::new(tool));
+    }
+
+    /// Lets this plugin add tools for the main agent while the session runs, once it has begun. The start of the prompt stays as it is.
+    pub fn shelf(&mut self) -> Shelf {
+        self.has_shelf = true;
+        Shelf::of(&self.base.shelves, &self.plugin)
     }
 
     /// Adds a tool for the main agent alone, for example one that starts background tasks.
@@ -420,6 +448,7 @@ pub(crate) const RESERVED: &[&str] = &[
     "HistorySearch",
     "ListMcpResourcesTool",
     "LSP",
+    "McpAdd",
     "MemoryAdopt",
     "MemoryDelete",
     "MemoryRead",
