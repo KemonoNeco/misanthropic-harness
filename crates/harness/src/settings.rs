@@ -4,10 +4,12 @@ use crate::effects::{self, Changes, How, Looked, Written};
 use crate::env::Env;
 use crate::reads::{sure_part, whole_folders, Runs};
 use crate::secrets::without_keys;
+use crate::tools::mcp::ADDED;
+use crate::tools::mcp_add::MCP_ADD;
 use crate::tools::Access;
 use globset::{Candidate, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use std::cell::LazyCell;
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use misan_gate::XEffect;
@@ -18,6 +20,12 @@ use std::sync::{Arc, PoisonError, RwLock};
 /// `computer(left_click)` or `mcp__server__*`. `Read` also covers Glob, Grep, LSP and Skill. `Edit` also covers Write and
 /// NotebookEdit. `Bash` also covers Monitor. `mcp__server` stands for all of its tools.
 ///
+/// An MCP server that the agent proposed has a name that the agent picked. So a rule only lets its tools run if it also names the
+/// exact program with its arguments, or the address: `mcp__added-name(/usr/bin/thing --flag)`, as [`Server::exactly`] writes it.
+/// To ask or to deny, the name is enough.
+///
+/// [`Server::exactly`]: crate::tools::mcp::Server::exactly
+///
 /// A path counts from the project folder, from the home folder after `~/`, or is a full path. On Unix a full path
 /// starts with two slashes, such as `//etc/x`, since `/x` counts from the project. A name without a slash counts in
 /// every folder of the project, but not outside it. A folder stands for everything in it.
@@ -26,6 +34,8 @@ struct Rule {
     text: String,
     tool: GlobMatcher,
     name: String,
+    /// It asks or denies, so in doubt it holds.
+    strict: bool,
     pattern: Option<GlobSet>,
     /// The same for texts in lower case, for commands and for the files that they name.
     loose: GlobSet,
@@ -140,6 +150,8 @@ pub enum Subject<'a> {
     Command(&'a str),
     /// The host of a web address.
     Host(&'a str),
+    /// An MCP server that the agent proposed, with all that says which one it is.
+    Server(&'a str),
     Nothing,
 }
 
@@ -389,7 +401,7 @@ fn covers(r: &Rule, tool: &str) -> bool {
 
 /// Whether a rule names this tool. One for the resources of MCP servers also counts for folders of them.
 fn is_named(r: &Rule, tool: &str) -> bool {
-    let folder = tool == "ReadMcpResourceDirTool" && matches!(r.name.as_str(), "ListMcpResourcesTool" | "ReadMcpResourceTool");
+    let folder = tool == "ReadMcpResourceDirTool" && ["ListMcpResourcesTool", "ReadMcpResourceTool"].iter().any(|n| if r.strict { n.eq_ignore_ascii_case(&r.name) } else { *n == r.name });
     folder || r.tool.is_match(tool)
 }
 
@@ -398,15 +410,57 @@ fn server_of(name: &str) -> Option<&str> {
     name.strip_prefix("mcp__")?.split("__").next()
 }
 
-/// Whether a rule for all tools of an MCP server also stops this look at the server's resources.
+/// Whether a rule for all tools of an MCP server also stops this look at the server's resources, or adding it.
 fn closes_server(r: &Rule, tool: &str, names: &[String]) -> bool {
     let whole = r.pattern.is_none() && matches!(r.name.splitn(3, "__").nth(2), None | Some("*"));
-    let server = server_of(&r.name).filter(|_| whole && tool.contains("McpResource"));
-    server.is_some_and(|s| glob(s, false).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
+    let server = server_of(&r.name).filter(|_| whole && (tool.contains("McpResource") || tool == MCP_ADD));
+    server.is_some_and(|s| cased(s, false, r.strict || cfg!(windows)).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
 }
 
-/// Characters that can start a second command, or send output to a file.
+/// Whether a rule for commands or for web pages also stops an MCP server that the agent wants to add, which is one or the other.
+fn closes_adding(r: &Rule, tool: &str, on: &Subject) -> bool {
+    let like: &[&str] = match on {
+        Subject::Command(_) => &["Bash", "PowerShell", "Monitor"],
+        Subject::Host(_) => &["WebFetch"],
+        _ => &[],
+    };
+    tool == MCP_ADD && like.iter().any(|t| is_named(r, t))
+}
+
+/// Whether a rule may let this tool run. One for the servers that the user set up, or for all, was not meant for one that the agent added.
+fn may_allow(r: &Rule, tool: &str) -> bool {
+    let is_added = |name: &str| server_of(name).is_some_and(|s| s.starts_with(ADDED));
+    !is_added(tool) || is_added(&r.name)
+}
+
+/// What stands in the brackets of a rule.
+fn inner(rule: &str) -> Option<&str> {
+    rule.split_once('(')?.1.strip_suffix(')')
+}
+
+/// Whether a rule that lets tools run can, by its name, be for one of this MCP server. One with a wildcard counts if that can stand for
+/// the rest.
+fn may_serve(r: &Rule, server: &str) -> bool {
+    let (rule, all) = (r.name.to_lowercase(), format!("mcp__{server}__").to_lowercase());
+    let sure = rule.split(['*', '?', '[', '{', '\\']).next().unwrap_or_default();
+    let open = sure.len() < rule.len() && all.starts_with(sure);
+    may_allow(r, &all) && (open || sure.starts_with(&all) || format!("{rule}__") == all)
+}
+
+/// Characters that can start a second command, or send output to a file. For programs that only look for text, they don't count within quotes, as
+/// in `grep -E 'a|b' src`. Others can take such a text for a script.
 fn is_simple(command: &str) -> bool {
+    let looks = ["grep", "egrep", "fgrep", "rg"].iter().any(|n| command.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(' ')));
+    // With any of these, a quote may not end where it seems to. `rg` can start a program for each file.
+    let unsure = ['\\', '`', '$', '"', '#', '^', '\n', '\r', '\0'];
+    let odd = |c: char| unsure.contains(&c) || matches!(c, '\u{2018}'..='\u{201f}');
+    if looks && !command.contains(odd) && !command.contains("--pre") && command.matches('\'').count() % 2 == 0 {
+        return command.split('\'').step_by(2).all(is_plain);
+    }
+    is_plain(command)
+}
+
+fn is_plain(command: &str) -> bool {
     !command.contains([';', '|', '&', '\n', '\r', '`', '$', '(', ')', '{', '}', '<', '>'])
 }
 
@@ -539,17 +593,12 @@ impl Settings {
     /// The whole path of a folder that the user could grant with [`Granted::add`], or why it can't be one.
     pub fn may_grant(&self, folder: &Path) -> Result<PathBuf, String> {
         // Before anything touches it, since only looking can send the user's sign-in to another computer.
-        let far = |p: &Path| {
-            let text = p.to_string_lossy();
-            let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
-            cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
-        };
-        if far(folder) || leads_away(folder, 40) {
+        if is_elsewhere(folder) {
             return Err(format!("{} is on another computer.", display(folder)));
         }
         let real = folder.canonicalize().map_err(|e| format!("{} can't be opened: {e}.", display(folder)))?;
         // Such as a drive letter for a share. It could also be a share of this computer, which hides where it leads.
-        if far(&real) {
+        if is_far(&real) {
             return Err(format!("{} is on another computer.", display(folder)));
         }
         let shown = display(&real);
@@ -648,7 +697,7 @@ impl Settings {
 
     /// Closes the settings of a program that the user starts beside the harness, such as a server for models, since they say what
     /// is started. No agent of the session can change them, also not with a yes: neither the folder with this JSON file, nor the
-    /// files that it names by a whole path, nor what [`is_library`] beside those. If one of them is a JSON file too, that also
+    /// files that it names, nor what [`is_library`] beside those. If one of them is a JSON file too, that also
     /// holds for the files that it names.
     ///
     /// The file is read again for each call, so it may come later or change. A command counts by its text, so a script that an
@@ -658,25 +707,30 @@ impl Settings {
     }
 
     /// The first of these files that is closed, see [`Settings::close`]. If a command is too much to look at as a whole, that is the
-    /// first one of all, since a yes would not open it either. `tool` is the one that runs the command.
-    pub(crate) fn closed_by(&self, access: &Access, tool: &str) -> Option<PathBuf> {
+    /// first one of all, since a yes would not open it either. `tool` is the one that runs the command. One that is not sure only comes
+    /// if none is.
+    pub(crate) fn closed_by(&self, access: &Access, tool: &str) -> Option<Hit> {
         if self.closing.is_empty() {
             return None;
         }
         let closed = Closed::now(&self.closing);
         match access {
-            Access::Change(paths) => paths.both().find_map(|p| closed.on(p, &Reach::Holds)),
+            Access::Change(paths) => paths.both().filter_map(|p| closed.on(p, &Reach::Holds)).max_by_key(|h| h.sure),
             Access::Shell(command) => {
                 let lower = LazyCell::new(|| closed.in_any_case());
                 let on = |p: &Path, reach: &Reach, any_case| if any_case { lower.on(p, reach) } else { closed.on(p, reach) };
+                let place = |w: &str| Some(clean(&self.place(&self.project, w)?.0));
+                let folders = |l: &Looked, any_case| closed.folders_by(&l.perhaps, &l.words, any_case, place);
                 let how = How::Closed { bash: matches!(tool, "Bash" | "Monitor") };
-                let (hits, all_seen) = self.command_hits(command, how, tool == "PowerShell", &on);
+                let (hits, all_seen) = self.command_hits(command, how, tool == "PowerShell", &on, &folders);
                 // As long as nothing was set up, there is nothing that a command could change unseen.
                 let is_set_up = |file: &&PathBuf| !all_seen && file.parent().is_some_and(Path::exists);
+                let unseen = self.closing.iter().find(is_set_up).map(|f| Hit { file: f.clone(), sure: true });
                 let by_link = || self.links_to(command, tool == "PowerShell", &|p, any_case| {
                     if any_case { lower.on(p, &Reach::Holds) } else { closed.on(p, &Reach::Holds) }
                 });
-                hits.into_iter().next().or_else(by_link).or_else(|| self.closing.iter().find(is_set_up).cloned())
+                let (sure, perhaps): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| h.sure);
+                sure.into_iter().next().or_else(by_link).or(unseen).or(perhaps.into_iter().next())
             }
             _ => None,
         }
@@ -779,15 +833,23 @@ impl Settings {
     /// the shell.
     pub(crate) fn command_changes_agent(&self, command: &str, powershell: bool) -> Vec<XEffect> {
         let on = |p: &Path, reach: &Reach, any_case| self.on_agent_in(p, !matches!(reach, Reach::Own), any_case);
-        let (mut found, all_seen) = self.command_hits(command, How::Rules, powershell, &on);
+        let (mut found, all_seen) = self.command_hits(command, How::Rules, powershell, &on, &|_, _| vec![]);
         // What is too much to look at counts as a change.
         found.extend((!all_seen).then_some(XEffect::WeakenOwnGuard));
         found
     }
 
     /// What `on` says about the files that a command may change, and whether all of them were looked at. For what is closed, also about
-    /// those that it only may delete or replace. `powershell` says that this is the shell.
-    fn command_hits<T>(&self, command: &str, how: How, powershell: bool, on: &On<T>) -> (Vec<T>, bool) {
+    /// those that it only may delete or replace. `powershell` says that this is the shell. `folders` gives those that the command may go
+    /// to besides the ones that it names. With `true`, letter case doesn't count.
+    fn command_hits<T>(
+        &self,
+        command: &str,
+        how: How,
+        powershell: bool,
+        on: &On<T>,
+        folders: &dyn Fn(&Looked, bool) -> Vec<String>,
+    ) -> (Vec<T>, bool) {
         let (first, all) = effects::changes_by(command, how);
         // Which shell runs it is not known, so a `*` may also stand for names with a dot.
         let ways = [Taken::first(command, powershell), Taken::again(command, powershell)];
@@ -797,10 +859,14 @@ impl Settings {
             || again != (Taken { again: true, ..once })
             || all.goes.iter().flatten().any(|w| more_in(w))
             || all.each.iter().any(|w| words(&w.changes) || w.own.as_ref().is_some_and(words));
-        let closely = how != How::Rules;
-        let (mut found, mut all_seen) = self.hits_from(first, closely, once, on);
+        let look = |mut looked: Looked, taken: Taken| {
+            let perhaps = folders(&looked, taken.any_case);
+            looked.goes.extend(perhaps.into_iter().map(|f| vec![f]));
+            self.hits_from(looked, how != How::Rules, taken, on)
+        };
+        let (mut found, mut all_seen) = look(first, once);
         if more {
-            let (also, also_seen) = self.hits_from(all, closely, again, on);
+            let (also, also_seen) = look(all, again);
             found.extend(also);
             all_seen &= also_seen;
         }
@@ -809,7 +875,7 @@ impl Settings {
 
     /// The same for one of the two looks. Each command may be in any of the folders that all of them go to.
     fn hits_from<T>(&self, looked: Looked, closely: bool, taken: Taken, on: &On<T>) -> (Vec<T>, bool) {
-        let Looked { each, goes, mut all_seen } = looked;
+        let Looked { each, goes, mut all_seen, .. } = looked;
         if each.iter().all(|w| w.changes.files.is_empty() && (!closely || w.changes.doubt.is_empty())) {
             return (vec![], all_seen);
         }
@@ -818,24 +884,21 @@ impl Settings {
         let mut folders = Folders::default();
         let starts: Vec<Start> = bases.iter().map(|b| Start::new(&self.project, b, &mut folders)).collect();
         // No such file lies above or below a folder that is far from them.
-        let near = |t: &String| on(Path::new(t), &Reach::Holds, taken.any_case).is_some();
+        let near = |t: &String| on(Path::new(t), &Reach::Near, taken.any_case).is_some();
         let far: Vec<_> = starts.iter().map(|s| !s.texts.iter().any(near)).collect();
         let (mut entries, mut listed, mut links) = (MOST_ENTRIES, Listed::new(), Links { left: MOST_SKIMMED, seen: HashMap::new() });
         let (mut found, mut left) = (vec![], MOST_LOOKS);
         for Written { mut changes, own } in each {
-            if closely {
-                changes.count_doubt();
-            }
+            let mut doubt = if closely { changes.count_doubt() } else { HashSet::new() };
             // A name with `*`, `?` or `[` also stands for what it fits on disk, mostly in quotes too, as some shells and programs
             // take those.
             let own = own.map(|mut own| {
-                if closely {
-                    own.count_doubt();
-                }
-                own
+                let doubt = if closely { own.count_doubt() } else { HashSet::new() };
+                (own, doubt)
             });
             let Changes { mut files, mut moved, wild, gets, mut finds, .. } = changes;
-            let (words, moves, wild) = own.map_or_else(|| (files.clone(), moved.clone(), wild), |own| (own.files, own.moved, own.wild));
+            let (words, moves, wild, doubts) =
+                own.map_or_else(|| (files.clone(), moved.clone(), wild, doubt.clone()), |(own, doubt)| (own.files, own.moved, own.wild, doubt));
             for word in words.iter().filter(|w| has_wildcard(w) && wild.contains(*w)) {
                 let (from, rest) = self.varies(&bases, word, taken);
                 // In a folder far from what counts, only a link leads there. There can be very many files in such a folder.
@@ -852,6 +915,9 @@ impl Settings {
                     if let Some(names) = finds.get(word).cloned() {
                         finds.entry(path.clone()).or_default().extend(names);
                     }
+                    if doubts.contains(word) {
+                        doubt.insert(path.clone());
+                    }
                     files.push(path);
                 }
             }
@@ -862,6 +928,7 @@ impl Settings {
                     (_, Some(names)) => Reach::Finds(names),
                     _ => Reach::Own,
                 };
+                let perhaps = doubt.contains(file).then_some(Reach::Perhaps);
                 let text = if cfg!(windows) { file.replace('\\', "/") } else { file.clone() };
                 let below = plain_below(&text, taken.again);
                 for (i, start) in starts.iter().take(if is_whole(&text, taken.again) { 1 } else { starts.len() }).enumerate() {
@@ -878,7 +945,8 @@ impl Settings {
                         Some((_, below)) => start.texts.iter().map(|t| format!("{t}{below}")).collect(),
                         None => self.leads(start.folder, &text, &mut folders),
                     };
-                    found.extend(texts.iter().filter_map(|t| on(Path::new(t), &reach, taken.any_case)));
+                    let reaches = || std::iter::once(&reach).chain(&perhaps);
+                    found.extend(texts.iter().flat_map(|t| reaches().filter_map(|r| on(Path::new(t), r, taken.any_case))));
                 }
             }
         }
@@ -896,7 +964,10 @@ impl Settings {
             }
         };
         let name = KNOWN.iter().copied().find(|k| k.eq_ignore_ascii_case(name)).unwrap_or(name);
-        let is_path = name != "Bash" && KNOWN.contains(&name);
+        // Letter case never counts for a tool in a rule that restricts. Such a rule would else hold for nothing, without a word.
+        let server = name.get(..5).filter(|m| follow && m.eq_ignore_ascii_case("mcp__")).map(|_| format!("mcp__{}", &name[5..]));
+        let name = server.unwrap_or(name.into());
+        let is_path = name != "Bash" && KNOWN.contains(&name.as_str());
         let (mut fixed, mut roots) = (PathBuf::new(), vec![]);
         let mut set = GlobSetBuilder::new();
         let mut loose = GlobSetBuilder::new();
@@ -916,11 +987,15 @@ impl Settings {
             }
             Some(p) => {
                 // Letter case never counts in the name of a host.
-                let host = p.strip_prefix("domain:").or((name == "WebFetch").then_some(p)).map(str::to_lowercase);
+                let host = p.strip_prefix("domain:").or(name.eq_ignore_ascii_case("WebFetch").then_some(p)).map(str::to_lowercase);
                 let p = host.as_deref().unwrap_or(p);
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
                 // `-c` and `-C` can be two options of a program, so what allows a command has its letters as they are.
-                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
+                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(&name));
+                // The command line of a server can hold brackets that are none of a pattern.
+                let exact = server_of(&name).is_some_and(|s| s.starts_with(ADDED)) && glob(&fold(p), false).is_err();
+                let escaped = exact.then(|| globset::escape(p));
+                let (p, alone) = escaped.as_deref().map_or((p, alone), |p| (p, None));
                 for g in [Some(p), alone].into_iter().flatten() {
                     set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
                     loose.add(cased(&g.to_lowercase(), false, true)?.glob().clone());
@@ -929,7 +1004,7 @@ impl Settings {
         }
         let pattern = inner.map(|_| set.build().map_err(|e| format!("rule {text:?}: {e}"))).transpose()?;
         let loose = loose.build().map_err(|e| format!("rule {text:?}: {e}"))?;
-        Ok(Rule { text: text.into(), tool: glob(name, false)?, name: name.into(), pattern, loose, fixed, roots, not_in: None })
+        Ok(Rule { text: text.into(), tool: cased(&name, false, follow || cfg!(windows))?, name, strict: follow, pattern, loose, fixed, roots, not_in: None })
     }
 
     /// The patterns for one path in a rule, and the folder they start from. With `follow`, also where that folder leads
@@ -1014,6 +1089,17 @@ impl Settings {
         Ok(())
     }
 
+    /// The rules about tools of this MCP server that the agent proposes, as the user wrote them: those that let some run without a
+    /// question, and those that don't count, since they only go by the name. `exactly` is what [`Server::exactly`] says of it.
+    ///
+    /// [`Server::exactly`]: crate::tools::mcp::Server::exactly
+    pub(crate) fn allowing_server(&self, server: &str, exactly: &str) -> (Vec<String>, Vec<String>) {
+        let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
+        let all: Vec<_> = self.allow.iter().chain(added.iter()).filter(|r| may_serve(r, server)).map(|r| r.text.clone()).collect();
+        let (some, rest): (Vec<_>, _) = all.into_iter().partition(|r| inner(r) == Some(exactly));
+        (some, rest.into_iter().filter(|r| inner(r).is_none()).collect())
+    }
+
     pub fn ask(mut self, rule: &str) -> Result<Settings, String> {
         self.ask.push(self.rule(rule, true)?);
         Ok(self)
@@ -1042,13 +1128,14 @@ impl Settings {
         };
         let any = |rules: &[Rule]| {
             rules.iter().any(|r| {
-                covers(r, tool) && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
+                let is_about = covers(r, tool) || closes_adding(r, tool, on);
+                is_about && matches(r) || names.iter().any(|n| named(r, n)) || closes_server(r, tool, names)
             })
         };
         // A look at several MCP servers has the name of each, and needs leave for each.
         let first = if tool.contains("McpResource") { names } else { &names[..names.len().min(1)] };
         let added = self.added.read().unwrap_or_else(PoisonError::into_inner);
-        let allow = || self.allow.iter().chain(added.iter());
+        let allow = || self.allow.iter().chain(added.iter()).filter(|r| may_allow(r, tool));
         let allowed = !first.is_empty() && first.iter().all(|n| allow().any(|r| named(r, n)));
         if any(&self.deny) {
             Decision::Deny
@@ -1216,6 +1303,17 @@ impl Settings {
             }
         };
         (from, rest.into())
+    }
+
+    /// Whether a file with keys may be among what this word stands for, when that is too much to look through. Only its last part tells, since most
+    /// files in such a folder are none.
+    pub(crate) fn may_be_credentials(&self, word: &str, taken: Taken) -> bool {
+        let last = word.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(word);
+        let ends = SENSITIVE_ENDS.iter().filter_map(|e| e.last()).copied();
+        let stores = KEY_STORES.iter().map(|end| format!("a.{end}"));
+        let names: Vec<String> = SENSITIVE.iter().copied().chain([".env.local"]).chain(ends).map(String::from).chain(stores).collect();
+        // What can't be read as a pattern stays in doubt.
+        fits(last, Taken { again: true, loose: true, ..taken }).is_none_or(|f| names.iter().any(|n| f(n)))
     }
 
     /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.
@@ -1559,17 +1657,22 @@ fn matches_any(r: &Rule, on: &Subject) -> bool {
         Subject::Paths(ps) => ps.both().any(|x| matches_path(r, &fold(&display(x)))),
         Subject::Command(c) => Spelled::new(c).matches(p, &r.loose),
         Subject::Host(h) => p.is_match(fold(h)),
+        Subject::Server(s) => inner(&r.text) == Some(s) || p.is_match(fold(s)),
         Subject::Nothing => false,
     }
 }
 
 fn matches_all(r: &Rule, on: &Subject) -> bool {
+    // Its name says nothing about which server it is, and a pattern could fit another one.
+    if let Subject::Server(s) = on {
+        return inner(&r.text) == Some(s);
+    }
     let Some(p) = &r.pattern else { return true };
     match on {
         Subject::Paths(ps) => !ps.real.is_empty() && ps.real.iter().all(|x| p.is_match(fold(&display(x)))),
         Subject::Command(c) => is_simple(c) && p.is_match(c.trim()),
         Subject::Host(h) => p.is_match(fold(h)),
-        Subject::Nothing => false,
+        Subject::Server(_) | Subject::Nothing => false,
     }
 }
 
@@ -1596,6 +1699,19 @@ fn is_network(text: &str) -> bool {
     b.len() >= 2 && b[..2].iter().all(|c| matches!(c, b'/' | b'\\')) && !text.starts_with(r"\\?\")
 }
 
+/// The same for a whole path, which can have the prefix that Windows adds.
+fn is_far(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let is_drive = |t: &str| t.as_bytes().get(1) == Some(&b':');
+    cfg!(windows) && text.strip_prefix(r"\\?\").map_or(is_network(&text), |t| !is_drive(t))
+}
+
+/// Whether a full path is on another computer, or a link on the way leads there. Found out without opening anything there, so ask
+/// this before you open a path that the user has not agreed to.
+pub fn is_elsewhere(path: &Path) -> bool {
+    is_far(path) || leads_away(path, 40)
+}
+
 /// Whether a link on the way leads to another computer. Only opening such a path can send the user's sign-in there.
 fn leads_away(path: &Path, hops: u32) -> bool {
     let mut at = PathBuf::new();
@@ -1619,7 +1735,7 @@ fn leads_away(path: &Path, hops: u32) -> bool {
 }
 
 /// Removes `.` and `..` from the text of a path, as Windows does, so that a missing folder can't hide where it leads.
-fn clean(path: &Path) -> PathBuf {
+pub(crate) fn clean(path: &Path) -> PathBuf {
     let mut plain = PathBuf::new();
     for c in path.components() {
         match c {
@@ -1799,6 +1915,10 @@ enum Reach<'a> {
     Own,
     /// All that is in it, too.
     Holds,
+    /// The same, but it is not sure. Then a folder far above only leads to a question, or no archive could be unpacked in the home folder.
+    Perhaps,
+    /// None of this: it only asks whether something lies in it, at any depth.
+    Near,
     /// The same, but if it is a folder that is there already, only what has these names in it.
     Gets(&'a [String]),
     /// Only what fits one of these names, at any depth, and all that is in that.
@@ -1808,12 +1928,20 @@ enum Reach<'a> {
 /// What to say about a path that a command may change like this. With `true`, letter case doesn't count.
 type On<'a, T> = dyn Fn(&Path, &Reach, bool) -> Option<T> + 'a;
 
+/// A file that is closed, or a folder that holds one. Without `sure`, a call only might change it.
+pub(crate) struct Hit {
+    pub file: PathBuf,
+    pub sure: bool,
+}
+
 /// What [`Settings::close`] closes, as the files say it now.
 struct Closed {
     any_case: bool,
     paths: Vec<PathBuf>,
     /// Folders in which libraries are closed too, also those that are not there yet.
     beside: Vec<PathBuf>,
+    /// Whether there is a folder yet for one of the files that say what is closed.
+    is_set_up: bool,
 }
 
 impl Closed {
@@ -1821,7 +1949,8 @@ impl Closed {
     const MOST: u64 = 1024 * 1024;
 
     fn now(files: &[PathBuf]) -> Closed {
-        let mut all = Closed { any_case: false, paths: vec![], beside: vec![] };
+        let is_set_up = files.iter().any(|f| f.parent().is_some_and(Path::exists));
+        let mut all = Closed { any_case: false, paths: vec![], beside: vec![], is_set_up };
         for file in files {
             all.add(file.parent().unwrap_or(file));
             for named in named_in(file) {
@@ -1846,51 +1975,100 @@ impl Closed {
     /// The same for programs that take names in any letter case.
     fn in_any_case(&self) -> Closed {
         let lower = |all: &[PathBuf]| all.iter().map(|p| fold_if(true, &display(p)).into()).collect();
-        Closed { any_case: true, paths: lower(&self.paths), beside: lower(&self.beside) }
+        Closed { any_case: true, paths: lower(&self.paths), beside: lower(&self.beside), is_set_up: self.is_set_up }
     }
 
-    fn on(&self, path: &Path, reach: &Reach) -> Option<PathBuf> {
+    /// The folders on the way to what is closed that a command may go to by these words, as with `$(dirname /a/b)` and `$(echo /a)/b`.
+    /// The others of the command may say where that begins. `place` says where a word leads. With `any_case`, letter case doesn't count,
+    /// but the folders are named as they are on disk.
+    fn folders_by(&self, words: &[String], others: &[String], any_case: bool, place: impl Fn(&str) -> Option<PathBuf>) -> Vec<String> {
+        if words.is_empty() {
+            return vec![];
+        }
+        let same = |p: &Path| PathBuf::from(fold_if(any_case, &display(p)));
+        let pieces: HashSet<String> = words.iter().flat_map(|w| w.split(['/', '\\'])).map(|p| fold_if(any_case, p)).collect();
+        let any = pieces.iter().any(|p| has_wildcard(p));
+        let is_path = |w: &&String| w.contains(['/', '\\', '~']) || w.contains("..");
+        let places = |all: &[String]| all.iter().filter(is_path).filter_map(|w| place(w)).map(|p| same(&p)).collect::<HashSet<_>>();
+        let closed: Vec<_> = self.paths.iter().map(|p| same(p)).collect();
+        let above = |p: &Path| closed.iter().any(|q| q.starts_with(p));
+        let own: HashSet<PathBuf> = places(words).iter().flat_map(|p| p.ancestors().map(PathBuf::from).collect::<Vec<_>>()).filter(|p| above(p)).collect();
+        let near: HashSet<PathBuf> = places(others).into_iter().filter(|p| above(p)).collect();
+        let mut found = vec![];
+        for path in self.paths.iter().chain(&self.beside) {
+            for on_disk in path.ancestors() {
+                let folder = same(on_disk);
+                let below = |n: &PathBuf| folder != *n && folder.strip_prefix(n).is_ok_and(|rest| any || rest.iter().all(|p| p.to_str().is_some_and(|p| pieces.contains(p))));
+                let leads = own.contains(&folder) || own.iter().chain(&near).any(below);
+                let text = display(on_disk);
+                if leads && !found.contains(&text) && on_disk.is_dir() {
+                    found.push(text);
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a change like this is one to what is closed, and whether that is sure. If it only might be one, it is asked about.
+    fn on(&self, path: &Path, reach: &Reach) -> Option<Hit> {
         let folded = fold_if(self.any_case, &display(path));
         let own = Path::new(&folded);
         let is_beside = |folder: &Path| self.beside.iter().any(|b| b == folder);
         let is_own = self.paths.iter().any(|p| own.starts_with(p)) || (is_library(own) && own.parent().is_some_and(is_beside));
-        let holds = || self.paths.iter().any(|p| p.starts_with(own));
-        let hit = is_own || match reach {
-            Reach::Own => false,
+        let near = || self.paths.iter().any(|p| p.starts_with(own));
+        let next_to = || self.paths.iter().any(|p| p.parent() == Some(own));
+        // As long as nothing is there, a folder far above can be replaced: that changes nothing, so a yes counts.
+        let holds = || near().then(|| self.is_set_up || next_to());
+        let sure = if is_own { Some(true) } else { match reach {
+            Reach::Own => None,
+            Reach::Near => near().then_some(true),
             Reach::Holds => holds(),
-            Reach::Gets(names) if path.is_dir() => holds() && {
+            Reach::Perhaps => near().then(next_to),
+            Reach::Gets(_) if path.is_dir() && !near() => None,
+            Reach::Gets(names) if path.is_dir() => {
                 let next: Vec<_> = self.paths.iter().filter_map(|p| p.strip_prefix(own).ok()?.iter().next()?.to_str()).collect();
-                names.iter().any(|name| {
+                // A `*` alone says nothing about what gets there.
+                let is_far = !next_to();
+                let (any, names): (Vec<&String>, Vec<_>) = names.iter().partition(|name| is_far && name.chars().all(|c| c == '*'));
+                let gets = names.iter().any(|name| {
                     // Some file systems take no account of letter case.
                     let fits = has_wildcard(name).then(|| cased(name, false, true).ok()).flatten();
                     // With a wildcard at the end, it can be a library, too.
                     let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
                     next.iter().any(|n| n.eq_ignore_ascii_case(name) || fits.as_ref().is_some_and(|f| f.is_match(n)))
                         || (is_beside(own) && (any_end || is_library(Path::new(name))))
-                })
-            },
+                });
+                (gets || !any.is_empty()).then_some(gets)
+            }
             Reach::Gets(_) => holds(),
-            Reach::Finds(names) => names.iter().any(|name| {
-                let Ok(fits) = cased(name, false, true) else { return true };
+            Reach::Finds(names) => names.iter().filter_map(|name| {
+                let Ok(fits) = cased(name, false, true) else { return Some(true) };
                 let is_found = |p: &Path| p.strip_prefix(own).is_ok_and(|p| p.iter().any(|part| part.to_str().is_none_or(|n| fits.is_match(n))));
                 // The folder itself is found, too, by its name.
                 let itself = [".", ".."].iter().any(|n| fits.is_match(n)) || own.file_name().and_then(|n| n.to_str()).is_some_and(|n| fits.is_match(n));
                 let any_end = name.rsplit('.').next().is_some_and(has_wildcard);
-                (itself && holds()) || self.paths.iter().any(|p| is_found(p))
-                    || ((any_end || is_library(Path::new(name))) && self.beside.iter().any(|b| b.starts_with(own)))
-            }),
-        };
-        hit.then(|| path.into())
+                let found = self.paths.iter().any(|p| is_found(p))
+                    || ((any_end || is_library(Path::new(name))) && self.beside.iter().any(|b| b.starts_with(own)));
+                if found { Some(true) } else { itself.then(holds).flatten() }
+            }).max(),
+        } };
+        sure.map(|sure| Hit { file: path.into(), sure })
     }
 }
 
-/// The files that a JSON file names by a whole path, at any depth. None if it can't be read, since nothing can be started by it then.
+/// The files that a JSON file names, at any depth: by a whole path, or by one from its own folder or from the one that it calls `cwd`.
+/// None if it can't be read, since nothing can be started by it then.
 fn named_in(file: &Path) -> Vec<PathBuf> {
-    fn walk(value: &serde_json::Value, found: &mut Vec<PathBuf>) {
+    fn walk(value: &serde_json::Value, from: &[PathBuf], found: &mut Vec<PathBuf>) {
         match value {
-            serde_json::Value::String(s) if Path::new(s).is_absolute() && Path::new(s).is_file() => found.push(s.into()),
-            serde_json::Value::Array(all) => all.iter().for_each(|v| walk(v, found)),
-            serde_json::Value::Object(all) => all.values().for_each(|v| walk(v, found)),
+            serde_json::Value::String(s) if !s.is_empty() && s.len() < 5000 => {
+                // Windows starts a program also without the end of its name.
+                let ends = if cfg!(windows) { &["", ".exe"][..] } else { &[""] };
+                let all = from.iter().flat_map(|f| ends.iter().map(move |end| f.join(format!("{s}{end}"))));
+                found.extend(all.filter(|p| p.is_file()));
+            }
+            serde_json::Value::Array(all) => all.iter().for_each(|v| walk(v, from, found)),
+            serde_json::Value::Object(all) => all.values().for_each(|v| walk(v, from, found)),
             _ => {}
         }
     }
@@ -1898,8 +2076,10 @@ fn named_in(file: &Path) -> Vec<PathBuf> {
     let is_json = file.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
     if is_json && file.metadata().is_ok_and(|m| m.is_file() && m.len() <= Closed::MOST) {
         let text = std::fs::read_to_string(file).unwrap_or_default();
-        if let Ok(value) = serde_json::from_str(text.trim_start_matches('\u{feff}')) {
-            walk(&value, &mut found);
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) {
+            let own = file.parent().unwrap_or(file);
+            let from: Vec<_> = value["cwd"].as_str().map(|cwd| own.join(cwd)).into_iter().chain([own.to_path_buf()]).collect();
+            walk(&value, &from, &mut found);
         }
     }
     found

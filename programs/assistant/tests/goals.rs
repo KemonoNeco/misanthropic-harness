@@ -139,3 +139,154 @@ async fn a_goal_goes_on_once_its_money_was_raised() {
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     assert!(desk.command("show 1").await.unwrap().contains("is done."));
 }
+
+/// Does what it is told for each step of a conversation or of a worker.
+struct Script {
+    /// For the conversation, one after another.
+    talk: Mutex<std::vec::IntoIter<Reply>>,
+    /// The same for the workers.
+    work: Mutex<std::vec::IntoIter<Reply>>,
+    /// For a sub-agent of a worker.
+    sub: Mutex<std::vec::IntoIter<Reply>>,
+    /// The requests of the sub-agent.
+    of_sub: Mutex<u64>,
+    results: Mutex<Vec<String>>,
+}
+
+/// The tokens of each request of the sub-agent, far more than all others together.
+const EACH: u64 = 100_000;
+
+impl Model for Script {
+    fn name(&self) -> &str {
+        "friend"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let text = |m: &Message| match m {
+            Message::User(t) | Message::Note(t) => t.clone(),
+            Message::Results(all) => all.iter().map(|r| r.text.clone()).collect::<Vec<_>>().join("\n"),
+            Message::Assistant(r) => format!("{} {:?}", r.text, r.calls),
+        };
+        let all = r.messages.iter().map(text).collect::<Vec<_>>().join("\n");
+        let next = |from: &Mutex<std::vec::IntoIter<Reply>>| {
+            self.results.lock().unwrap().push(r.messages.last().map(text).unwrap_or_default());
+            from.lock().unwrap().next().unwrap_or_else(|| says("fine"))
+        };
+        let is_sub = all.contains("write the tool now") && !all.contains("You are a worker on a task");
+        let reply = match () {
+            () if all.contains("go on, friend") => next(&self.talk),
+            () if all.contains("in this form and with this code:") => {
+                let form = all.split("with this code:\n").nth(1).unwrap().lines().next().unwrap();
+                says(&form.replace("\"yes\" or \"no\"", "\"yes\"").replace("\"met\" or \"not met\"", "\"met\""))
+            }
+            () if all.contains("You are a worker on a task") => next(&self.work),
+            () if is_sub => next(&self.sub),
+            () if all.contains("You plan the work") && !all.contains("Make the file") => calls(&[("GoalPlan", json!({"action": "item", "text": "Make the file"}))]),
+            () => says("fine"),
+        };
+        *self.of_sub.lock().unwrap() += is_sub as u64;
+        let usage = misan_harness::model::Usage { input: if is_sub { EACH } else { 10 }, cached: None, output: 1 };
+        Box::pin(async move { Ok(Reply { usage, ..reply }) })
+    }
+}
+
+fn one(tool: &str, input: serde_json::Value) -> Reply {
+    calls(&[(tool, input)])
+}
+
+fn load(what: &str) -> Reply {
+    one("ToolSearch", json!({"query": format!("select:{what}")}))
+}
+
+/// The user agreed to a tool in the conversation, and began a goal there. Its worker uses the tool without a second question, and is asked about
+/// what that does. A sub-agent of the worker writes another tool, which the budget of the goal pays for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_has_the_tools_that_the_user_agreed_to_where_they_began_the_goal() {
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    let own = |name: &str| json!({"name": name, "about": "Makes it.", "calls": ["Bash"], "script": "return await call('Bash', {command: 'touch made', description: 'd'})"});
+    let write = json!({"description": "d", "prompt": "write the tool now", "run_in_background": false});
+    let model = Arc::new(Script {
+        talk: Mutex::new(vec![load("ToolDraft,ToolOffer"), one("ToolDraft", own("it")), one("ToolOffer", json!({"draft": 1}))].into_iter()),
+        work: Mutex::new(vec![load("own_it"), one("own_it", json!({})), one("Agent", write), one("GoalDone", json!({"text": "I made it"}))].into_iter()),
+        sub: Mutex::new(vec![load("ToolDraft"), one("ToolDraft", own("other"))].into_iter()),
+        of_sub: Mutex::default(),
+        results: Mutex::default(),
+    });
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), off: vec![misan_assistant::Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let mut c = a.conversation(None).unwrap();
+    c.approver = user.clone();
+    let mut talk = misan_harness::session::start(c).await.unwrap();
+    talk.say("go on, friend", &mut |_| {}).await.unwrap();
+    assert_eq!(user.0.lock().unwrap().len(), 1, "{:?}", model.results.lock().unwrap());
+    user.0.lock().unwrap().clear();
+
+    let desk = a.goals("/goal ", user.clone(), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: test -f made").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let shown = desk.command("show 1").await.unwrap();
+    let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n"));
+    assert!(asked.len() == 1 && asked[0].starts_with("friend as the worker (item ") && asked[0].contains("touch made"), "{asked:?}\n{results}");
+    assert!(shown.contains("is done") && home.path().join("workspace/made").exists(), "{shown}");
+    assert!(results.contains("Draft 1 of own_other is kept"), "{results}");
+    let took = *model.of_sub.lock().unwrap();
+    let used = shown.split("rounds, ").last().and_then(|t| t.split(" tokens").next()?.replace(',', "").parse::<u64>().ok()).unwrap();
+    assert!(took >= 3 && used >= took * EACH, "{took} requests: {shown}");
+
+    // Now that it is over, its yes is gone, and the conversation keeps its own.
+    assert!(!a.keep().unwrap().for_tools("").unwrap().contains("goal 1"));
+}
+
+/// The goal is paused in the window, and the user stops it from the chat. Then its yes is over, also if they go on with it later from another
+/// conversation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_that_was_stopped_from_the_chat_brings_no_old_yes_along() {
+    let (home, user) = (tempfile::tempdir().unwrap(), Arc::new(Yes::default()));
+    let own = json!({"name": "it", "about": "Gives a word.", "calls": [], "script": "return 'walnut'"});
+    let model = Arc::new(Script {
+        talk: Mutex::new(vec![load("ToolDraft,ToolOffer"), one("ToolDraft", own), one("ToolOffer", json!({"draft": 1}))].into_iter()),
+        work: Mutex::new(vec![one("Bash", json!({"command": "sleep 3"})), load("own_it"), one("own_it", json!({})), one("GoalDone", json!({"text": "I made it"}))].into_iter()),
+        sub: Mutex::new(vec![].into_iter()),
+        of_sub: Mutex::default(),
+        results: Mutex::default(),
+    });
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let choices = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("friend".into()), off: vec![misan_assistant::Part::Reviews], ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews::default()).unwrap();
+    let start = async || {
+        let mut c = a.conversation(None).unwrap();
+        c.approver = user.clone();
+        misan_harness::session::start(c).await.unwrap()
+    };
+    let mut talk = start().await;
+    talk.say("go on, friend", &mut |_| {}).await.unwrap();
+    let desk = a.goals("/goal ", user.clone(), |_| ()).await.unwrap();
+    desk.command("set Have a file\ncheck: true").await.unwrap();
+    // The worker is at its first call.
+    while !user.0.lock().unwrap().iter().any(|q| q.contains("sleep 3")) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    desk.command("pause 1").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let chat = a.goals_shown("").await.unwrap();
+    chat.command("stop 1").await.unwrap();
+    assert!(chat.command("show 1").await.unwrap().contains("stopped"));
+    let list = a.keep().unwrap().for_tools("").unwrap();
+
+    // Another conversation, in which the user agreed to nothing.
+    drop(talk);
+    let _talk = start().await;
+    user.0.lock().unwrap().clear();
+    desk.command("go 1").await.unwrap();
+    // The checks are shown first.
+    let _ = desk.command("go 1").await;
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let (asked, results) = (user.0.lock().unwrap().clone(), model.results.lock().unwrap().join("\n---\n"));
+    assert!(results.contains("walnut"), "{results}");
+    assert!(asked.iter().any(|q| q.contains("return 'walnut'")), "the tool ran without a question. /tools said once the goal had ended: {list}\nasked: {asked:?}");
+}

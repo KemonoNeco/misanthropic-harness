@@ -611,3 +611,72 @@ async fn what_a_round_saved_counts_though_its_last_word_never_comes() {
         assert!(t.log[0].text.contains(if ok { "Found two masts." } else { "Two are of oak." }), "{}", t.log[0].text);
     }
 }
+
+/// Issue 170. It went on for up to 40 steps, changed files and told of it.
+#[tokio::test]
+async fn a_round_ends_once_the_user_stops_its_task() {
+    /// Stops the task while the model answers for the second time.
+    struct Stops(Heartbeat, std::path::PathBuf, Mutex<u32>, bool);
+    impl Model for Stops {
+        fn name(&self) -> &str {
+            "stops"
+        }
+        fn reply<'a>(&'a self, _: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            let mut n = self.2.lock().unwrap();
+            *n += 1;
+            if *n == 2 {
+                self.0.stop("masts").unwrap();
+            }
+            let reply = match *n {
+                2 if self.3 => end(json!({"did": "Wrote a file.", "next": "More.", "tell": "Masts are tall."})),
+                n => write(&self.1.join(format!("{n}.txt"))),
+            };
+            Box::pin(async { reply })
+        }
+    }
+    for ends in [false, true] {
+        let w = World::new(rhythm());
+        let folder = w.dir.path().join("work").canonicalize().unwrap();
+        w.task("masts", json!({"folder": folder})).await;
+        let model = Arc::new(Stops(w.beat.clone(), folder.clone(), Mutex::default(), ends));
+        let c = Config::new(model.clone(), Settings::new(&folder).unwrap(), Arc::new(Yes));
+        round(c, &w.beat, "masts", How { steps: 10, tokens: 100_000, ..How::default() }).await.unwrap();
+        assert!(folder.join("1.txt").exists() && !folder.join("2.txt").exists() && *model.2.lock().unwrap() == 2, "{ends}");
+        let t = w.beat.task("masts").unwrap();
+        assert!(t.status == Status::Stopped && !t.running && t.failures == 0 && w.beat.reports().unwrap().is_empty(), "{t:?}");
+        // What it did, and what nobody was told, is in the log.
+        let log = t.log.iter().map(|e| e.text.clone()).collect::<Vec<_>>().join("\n");
+        let has = if ends { ["Wrote a file.", "Masts are tall."] } else { ["ended the task", "half done"] };
+        assert!(has.iter().all(|h| log.contains(h)), "{log}");
+    }
+}
+
+/// Issue 165. Words by others must not come back as the user's or the agent's own.
+#[tokio::test]
+async fn a_step_from_a_conversation_with_others_is_marked() {
+    let w = World::new(rhythm());
+    w.task("masts", json!({})).await;
+    let update = |next: &str| calls(&[("LongTaskUpdate", json!({"name": "masts", "next": next}))]);
+    talk(&w.beat).run([update("Mine.")], []).await;
+    assert!(!w.beat.task("masts").unwrap().by_others());
+    // What a page said reaches the conversation as text by others.
+    w.task("web", json!({"web": true})).await;
+    talk(&w.beat).run([calls(&[("LongTaskRead", json!({"name": "web"}))]), update("Theirs.")], []).await;
+    assert_eq!(w.beat.task("masts").unwrap().next, "Theirs.");
+    assert!(w.beat.task("masts").unwrap().by_others());
+}
+
+/// Issue 184. Until that time came again, nothing was due.
+#[tokio::test]
+async fn a_clock_that_was_ahead_holds_no_round_up() {
+    let w = World::new(rhythm());
+    w.task("masts", json!({})).await;
+    w.round("masts", vec![end(json!({"did": "a", "next": "b"}))]).await.0.unwrap();
+    // As if all of that had been in a time that the clock is far behind now.
+    let before = SystemTime::now() - 1_000 * HOUR;
+    let keys: Vec<_> = w.beat.due(before, 0).unwrap().into_iter().map(|(k, _)| k).collect();
+    assert!(keys.contains(&"masts".to_string()) && keys.contains(&OWN.to_string()), "{keys:?}");
+    assert!(w.beat.due(before, 0).unwrap().iter().all(|(_, since)| *since <= before));
+    // A little back is no reason for another round.
+    assert_eq!(w.beat.due(SystemTime::now() - Duration::from_secs(60), 0).unwrap(), []);
+}

@@ -18,6 +18,8 @@
 //! # Ok(()) }
 //! ```
 
+pub mod settings;
+
 use futures::future::BoxFuture;
 use misan_harness::local::Clients;
 use misan_harness::session::Config;

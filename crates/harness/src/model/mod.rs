@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -172,7 +172,8 @@ pub enum ErrorKind {
     Rejected,
     Connection,
     Service,
-    /// The user does not want this model to be asked, see [`LocalOnly`]. Nothing was sent.
+    /// The user does not want this model to be asked, see [`LocalOnly`], or not about this. Nothing was sent, so it says nothing about
+    /// the request itself.
     NotAllowed,
 }
 
@@ -233,7 +234,22 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// The same model for this part, if that makes a difference to it. A session asks it when an `agent.toml` names a model for one, since
+    /// whoever put it into [`Config::models`](crate::session::Config::models) could not know what it will do.
+    fn taking(&self, _part: Part) -> Option<Arc<dyn Model>> {
+        None
+    }
+
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>>;
+}
+
+/// What a model does in a session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// It talks to the user.
+    Talks,
+    /// It judges calls before they run.
+    Reviews,
 }
 
 tokio::task_local! {
@@ -247,6 +263,9 @@ pub struct Asker {
     pub session: Option<Arc<str>>,
     /// Someone waits for the reply, so it goes before work that can wait.
     pub urgent: bool,
+    /// How many wait for it by now, for work that began without anyone. A request that stands in a line already goes first once this
+    /// is not 0.
+    pub awaited: Option<Arc<AtomicUsize>>,
     /// Where the request is kept as it goes out, if the user wants that.
     pub requests: Option<Requests>,
     /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
@@ -264,6 +283,7 @@ impl Asker {
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
         if let Some(outer) = Asker::now() {
             self.urgent |= outer.urgent;
+            self.awaited = self.awaited.or(outer.awaited);
             self.requests = self.requests.or(outer.requests);
             self.counts = self.counts.or(outer.counts);
             self.wire = self.wire.or(outer.wire);
@@ -280,6 +300,11 @@ impl Asker {
     pub fn beside(role: &str) -> Asker {
         let now = Asker::now().unwrap_or_default();
         Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, wire: now.wire, ..Asker::default() }
+    }
+
+    /// Whether someone waits for the reply, at this moment.
+    pub fn is_urgent(&self) -> bool {
+        self.urgent || self.awaited.as_ref().is_some_and(|n| n.load(Ordering::SeqCst) > 0)
     }
 
     pub fn now() -> Option<Asker> {

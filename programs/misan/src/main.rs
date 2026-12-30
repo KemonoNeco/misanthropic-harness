@@ -3,7 +3,7 @@
 mod goals;
 
 use futures::future::BoxFuture;
-use misan_tui::Program;
+use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{LocalOnly, Reach};
@@ -15,12 +15,23 @@ use misan_harness::record::{Recorder, Summary};
 use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
-use misan_import::Opened;
+use misan_harness::tools::browser;
+use misan_import::{has_home, option_name, Opened, Wanted};
+use misan_plugin_keep::Keep;
+use misan_plugin_scripts::Scripts;
+use misan_plugin_search::{settings, Service};
+use misan_plugin_terminal::Terminals;
+use misan_plugin_traffic::Recording;
+use misan_tui::{Command, Program};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+/// How long the end of the program waits for whoever still uses the database.
+const LETS_GO: Duration = Duration::from_secs(5);
 
 const HELP: &str = "\
 misan --model NAME [options]              a session in a window
@@ -49,7 +60,10 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
                     of this program, in the folder beside it with \"-database\" at the end of its name. The first start
                     fetches it once, which are about 30 MB
   --database DIR    put this database into another folder, such as when it can't be started there. Also outside the project,
-                    and remembered with the sessions
+                    and remembered with the sessions. Or the address of a server that you run on this computer, such as
+                    postgresql://me@localhost:5432/misan
+  --database-password-env NAME
+                    the environment variable that holds the password for that server. The address must not have it
   --continue        go on with the newest session of this project
   --resume ID       go on with this session
   --record DIR      keep a record in this folder, which must lie outside the project: what was said and done, and how
@@ -59,12 +73,27 @@ misan goal WHAT --model NAME [options]    a goal that agents work on until it is
   --requests DAYS   keep each request to a model as it goes out, with the reply, for so many days (1 to 365), in
                     .misan/requests in your own folder. Keys are left out, but all else is in there. Off without this. Each
                     start deletes what is too old
+  --traffic DAYS    record web requests for so many days (1 to 365), those of the program itself and those of commands that go
+                    through its proxy. Needs --sessions, and lies beside them in the folder with \"-traffic\" at the end. Keys,
+                    cookies and passwords are taken out. /traffic in the window shows them. Off without this. It is no
+                    protection: a program that ignores the proxy is not recorded, and nothing says so
   --local-only WHAT on: only models on this computer are asked, and MCP servers elsewhere are not used. HOST[:PORT],...
                     is the same, with these other computers that you trust as much. It is saved with the session, and
                     only off lifts it, or another list widens it, for the session that the program begins with
+  --browser on|off  let the agent use a browser, with a profile of its own in .misan/browser in your own folder. Yours is not
+                    touched. This starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once.
+                    You are asked about each step, unless a rule allows it. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
   -h, --help        this text
+
+To let the agent search the web, set a service in .misan/search.json in your own folder: {\"service\": \"searxng\", \"url\":
+\"http://127.0.0.1:8888\"} for a server of your own, or {\"service\": \"brave\", \"key_env\": \"NAME OF THE VARIABLE WITH THE KEY\"}.
+You are asked before each search.
+
+The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
+them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.
+It can also open terminals, for programs that ask questions. You are asked about each line, and only you type passwords.
 
 Goals need --sessions, which also holds them. With another computer in --url, name it in --local-only too if asking it costs
 nothing. Else it counts as one that costs money: then give --price, and each goal a limit, such as --money 5.
@@ -90,15 +119,26 @@ struct Args {
     project: Option<PathBuf>,
     allow: Vec<String>,
     sessions: Option<PathBuf>,
-    database: Option<PathBuf>,
+    database: Option<String>,
+    /// The variable with the password for a database at an address.
+    password_env: Option<String>,
+    /// What these two say, once the variable is out of the environment.
+    wanted: Wanted,
+    /// Searches the web, if the user set that up.
+    search: Option<Service>,
     record: Option<PathBuf>,
     stats: Option<PathBuf>,
     /// For how many days requests are kept.
     requests: Option<u16>,
+    /// For how many days web requests are recorded.
+    traffic: Option<u16>,
+    /// What was recorded, once for the whole program.
+    recording: OnceLock<Recording>,
     newest: bool,
     resume: Option<String>,
     print: Option<String>,
     reach: Option<Reach>,
+    browser: bool,
     help: bool,
     /// What the service says that its models can hold.
     sizes: Sizes,
@@ -108,11 +148,13 @@ struct Args {
     kept: Option<Requests>,
     /// What the user wants with their goals, with the parts of a goal that are options.
     goal: Option<(String, Vec<(String, String)>)>,
+    /// The tools and MCP servers of agents, once for the whole program. Nothing if the user's own folder is not known.
+    keep: Option<Keep>,
 }
 
 impl Args {
     fn read(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
-        let mut a = Args::default();
+        let mut a = Args { keep: own_folder().map(Keep::new), ..Args::default() };
         let mut from = from.by_ref().peekable();
         if from.next_if(|w| w == "goal").is_some() {
             let words: Vec<_> = std::iter::from_fn(|| from.next_if(|w| !w.starts_with("--") && w != "-h")).collect();
@@ -138,25 +180,33 @@ impl Args {
                 "--project" => a.project = Some(value()?.into()),
                 "--allow" => a.allow.push(value()?),
                 "--sessions" => a.sessions = Some(value()?.into()),
-                "--database" => a.database = Some(value()?.into()),
+                "--database" => a.database = Some(value()?),
+                "--database-password-env" => a.password_env = Some(value()?),
                 "--record" => a.record = Some(value()?.into()),
                 "--stats" => a.stats = Some(value()?.into()),
                 "--requests" => a.requests = Some(misan_tui::requests::days(&value()?)?),
+                "--traffic" => a.traffic = Some(misan_plugin_traffic::setting::read_days(&value()?)?),
                 "--continue" => a.newest = true,
                 "--resume" => a.resume = Some(value()?),
                 "--local-only" => a.reach = Some(value()?.parse()?),
+                "--browser" => a.browser = misan_tui::browser(&value()?)?,
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
-                _ => return Err(format!("There is no option {name}. --help shows them all.")),
+                _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name))),
             }
         }
         if a.sessions.is_none() && (a.newest || a.resume.is_some()) {
             return Err("To go on with a session, say with --sessions where they are.".into());
         }
-        if a.sessions.is_none() && a.database.is_some() {
+        if a.sessions.is_none() && (a.database.is_some() || a.password_env.is_some()) {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
-        if a.goal.is_some() && a.sessions.is_none() {
+        if a.sessions.is_none() && a.traffic.is_some() {
+            return Err("Web requests are recorded in the database of the sessions, so say with --sessions where they are.".into());
+        }
+        let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
+        a.help = helps;
+        if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
         if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
@@ -178,12 +228,22 @@ impl Args {
         if self.claude { &["low", "medium", "high", "xhigh", "max"] } else { &["none", "minimal", "low", "medium", "high", "xhigh"] }
     }
 
-    /// Takes the key out of the variables of this program, since the commands of the agent get those. Only the name of the
-    /// variable that the user gave says that it is a key.
+    /// Takes the keys out of the variables of this program, since the commands of the agent get those. Only the name of the
+    /// variable that the user gave says that it is a key. The same with the password of the database.
     fn take_key(&mut self) -> Result<(), String> {
+        let found = own_folder().map(|f| settings::read(&f, |name| std::env::var(name).ok())).transpose()?.flatten();
+        if let Some(folder) = &self.sessions {
+            let taken = Wanted::take(folder, self.database.as_deref(), self.password_env.as_deref());
+            self.wanted = taken.map_err(|e| e.to_string())?;
+        }
         if let Some(var) = &self.key_env {
             self.key = Some(std::env::var(var).map_err(|_| format!("The variable {var} is not set."))?);
             std::env::remove_var(var);
+        }
+        // Only now, since it can be the same one.
+        if let Some((service, key)) = found {
+            key.iter().for_each(|var| std::env::remove_var(var));
+            self.search = Some(service);
         }
         Ok(())
     }
@@ -264,19 +324,38 @@ impl Args {
         if let Some(all) = self.opened.get() {
             return Ok(all.store.clone());
         }
-        let (sessions, database) = misan_import::folders(folder, self.database.as_deref())?;
+        let (sessions, database) = misan_import::locate(folder, &self.wanted)?;
         let project = misan_database::real(project)?;
         // A session refuses that too, but only once a whole server is set up there.
-        if let Some(f) = [&sessions, &database].into_iter().find(|f| f.starts_with(&project)) {
+        if let Some(f) = [Some(&*sessions), database.folder()].into_iter().flatten().find(|f| f.starts_with(&project)) {
             return Err(format!("Saved sessions and their database must not lie in the project, but {} does.", display(f)).into());
         }
         let tell = |t: &str| eprintln!("{}", shown(t.into(), std::io::stderr()));
-        let all = misan_import::open(folder, self.database.as_deref(), &tell).map_err(|e| {
+        let all = misan_import::open_wanted(folder, &self.wanted, &tell, |all| {
+            // A server is easily named for two programs. The assistant would go over what was said here.
+            if database.folder().is_none() && has_home(&all.place)? {
+                let why = format!("The database at {database} belongs to the assistant. Make one of its own for these sessions.");
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, why));
+            }
+            Ok(())
+        }).map_err(|e| {
             // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
             let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
             format!("{e}{more}")
         })?;
         Ok(self.opened.get_or_init(|| all).store.clone())
+    }
+
+    /// The web requests that are recorded, or were before. The sessions have to be open.
+    fn recording(&self) -> Result<Recording, Failed> {
+        if let Some(r) = self.recording.get() {
+            return Ok(r.clone());
+        }
+        let (folder, opened) = self.sessions.as_ref().zip(self.opened.get()).ok_or("Web requests are recorded in the database of the sessions, which are not open.")?;
+        let mut name = std::path::absolute(folder)?.into_os_string();
+        name.push("-traffic");
+        let new = Recording::for_days(&Database::open(opened.place.clone())?, Path::new(&name), self.traffic)?;
+        Ok(self.recording.get_or_init(|| new).clone())
     }
 
     /// The saved session to go on with. `resume` goes before what the options say.
@@ -312,13 +391,21 @@ impl Args {
     fn config(&self, resume: Option<&str>, newest: bool) -> Result<Config, Failed> {
         let name = self.model.as_deref().ok_or("Say with --model which model to use. --help shows all options.")?;
         let mut config = self.config_in(self.project(), self.model(name, self.effort.as_deref())?)?;
+        if let Some(keep) = self.keep_for(self.project()) {
+            keep.joins(&mut config);
+        }
         if let Some(store) = &config.store {
             config.resume = self.which(store, config.settings.project(), resume, newest)?;
         }
         Ok(config)
     }
 
-    /// A new session with this model in this folder.
+    /// What agents bring into the sessions of this project. Nothing if the project would hold it.
+    fn keep_for(&self, project: &Path) -> Option<&Keep> {
+        self.keep.as_ref().filter(|_| !holds_own(project))
+    }
+
+    /// A new session with this model in this folder, still without what [`Args::keep_for`] gives it.
     fn config_in(&self, project: &Path, model: Arc<dyn Model>) -> Result<Config, Failed> {
         let mut settings = Settings::new(project)?;
         for rule in &self.allow {
@@ -327,11 +414,21 @@ impl Args {
         if let (Some(var), Some(key)) = (&self.key_env, &self.key) {
             settings.hide_key(var, key);
         }
-        if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
-            settings = closed(settings, &home.join(".misan").join("engine"))?;
+        if let Some((var, password)) = self.wanted.secret() {
+            settings.hide_key(var, password);
         }
+        if let Some(own) = own_folder() {
+            settings = closed(settings, &own.join("engine"))?;
+            // It says who gets what is searched for, and a key.
+            settings.guard(&own.join(settings::FILE));
+        }
+        self.keep.iter().for_each(|k| k.keeps_from(&mut settings));
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
+        }
+        if let Some(home) = self.sessions.as_deref().map(std::path::absolute).transpose()?.as_deref().and_then(Path::parent) {
+            // It says whether Claude Code and Codex may change these goals through `misan-bridge`, whose home this is.
+            settings.close(&home.join("bridge").join("settings.json"));
         }
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
@@ -340,21 +437,60 @@ impl Args {
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
+        if let Some(s) = &self.search {
+            s.offer(&mut config);
+        }
+        // Then the project could bring along tools that count as the user's, or programs that npx starts for the browser.
+        let is_inside = holds_own(config.settings.project());
+        match own_folder().map(|f| f.join("browser")) {
+            Some(_) if self.browser && is_inside => {
+                return Err("There can be no browser in this project, since your own folder .misan lies in it. Start in another folder.".into());
+            }
+            Some(folder) if self.browser => {
+                if let Some(why) = browser::missing() {
+                    return Err(why.into());
+                }
+                browser::add(&mut config, &folder)?;
+            }
+            // Another session may have one.
+            Some(folder) => browser::keeps_from(&mut config.settings, &folder)?,
+            None if self.browser => return Err("There can be no browser, since your own folder is not known.".into()),
+            None => {}
+        }
+        config.plugins.push(Arc::new(Scripts));
+        config.plugins.push(Arc::new(Terminals));
         if let Some(folder) = &self.sessions {
             config.store = Some(self.store(folder, config.settings.project())?);
+            self.recording()?.offer(&mut config)?;
         }
         Ok(config)
     }
 }
 
+/// Where this program keeps things of the user, whatever the project is.
+fn own_folder() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
+}
+
+/// Whether the user's own folder lies in this project.
+fn holds_own(project: &Path) -> bool {
+    own_folder().is_some_and(|own| real(&own).starts_with(real(project)))
+}
+
+/// Where a path leads, also if its end is not there yet.
+fn real(path: &Path) -> PathBuf {
+    misan_database::real(path).unwrap_or_else(|_| path.into())
+}
+
 /// Where requests to models are kept, if the user wants that.
 fn kept_in() -> Option<PathBuf> {
-    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("requests"))
+    own_folder().map(|f| f.join("requests"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
 fn closed(mut settings: Settings, folder: &Path) -> Result<Settings, Failed> {
-    settings.close(&folder.join("server.json"));
+    // The second names what the server starts besides itself.
+    ["server.json", "started.json"].iter().for_each(|file| settings.close(&folder.join(file)));
     // This also holds with the folder where it lies. By itself it only shows its help.
     for command in ["misan-engine *", "misan-engine.exe *"] {
         for tool in ["Bash", "PowerShell"] {
@@ -433,6 +569,21 @@ impl Program for Args {
     fn effort(&self) -> Option<String> {
         self.effort.clone()
     }
+    fn commands(&self) -> Vec<Command> {
+        if self.keep.is_some() { vec![misan_tui::own::TOOLS, misan_tui::own::SERVERS] } else { vec![] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let (keep, name, rest) = (self.keep.clone(), name.to_string(), rest.to_string());
+        Box::pin(async move {
+            // It reads and writes files.
+            let work = move || match (&keep, name.as_str()) {
+                (Some(k), "tools") => k.for_tools(&rest),
+                (Some(k), "mcp") => k.for_servers(&rest),
+                _ => Err(format!("This program does not offer /{name}.")),
+            };
+            tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
+        })
+    }
 }
 
 /// Without a window there is no one to ask. The window puts itself in the place of this.
@@ -492,10 +643,11 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
         window.ends().await;
         let closed = closed?;
         if let Some(id) = closed.session {
-            println!("To go on with this session: --resume {id}");
+            // Not with a macro that breaks the program if the terminal is gone.
+            let _ = writeln!(std::io::stdout(), "To go on with this session: --resume {id}");
         }
         for folder in closed.worktrees {
-            println!("The agent was still in the worktree {}.", folder.display());
+            let _ = writeln!(std::io::stdout(), "The agent was still in the worktree {}.", folder.display());
         }
         return Ok(ExitCode::SUCCESS);
     };
@@ -505,6 +657,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
     let ended = tokio::select! {
         ended = agent.say(&task, &mut hears) => Some(ended),
         _ = tokio::signal::ctrl_c() => None,
+        () = misan_tui::told_to_end() => None,
     };
     let Some(ended) = ended else {
         drop(agent);
@@ -526,7 +679,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
 fn start() -> Result<ExitCode, Failed> {
     let mut args = Args::read(std::env::args().skip(1))?;
     if args.help {
-        println!("{HELP}");
+        println!("{}", if args.goal.is_some() { goals::help() } else { HELP.into() });
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(folder) = &args.stats {
@@ -540,7 +693,10 @@ fn start() -> Result<ExitCode, Failed> {
 }
 
 fn main() -> ExitCode {
-    start().unwrap_or_else(|e| {
+    let done = start();
+    // A thread can still use the database, whose server would else go on. Before anything is printed, which fails without a terminal.
+    misan_database::all_let_go(LETS_GO);
+    done.unwrap_or_else(|e| {
         eprintln!("{}", shown(e.to_string(), std::io::stderr()));
         ExitCode::FAILURE
     })
@@ -565,6 +721,14 @@ mod tests {
     }
 
     #[test]
+    fn traffic_is_only_recorded_if_the_user_says_so_and_where() {
+        assert!(read(&["--model", "m", "--sessions", "s"]).unwrap().traffic.is_none());
+        assert_eq!(read(&["--traffic", "3", "--sessions", "s"]).unwrap().traffic, Some(3));
+        assert!(read(&["--traffic", "3"]).err().unwrap().contains("--sessions"));
+        assert!(read(&["--traffic", "0", "--sessions", "s"]).err().unwrap().contains("1 to 365"));
+    }
+
+    #[test]
     fn requests_are_kept_for_as_many_days_as_the_user_says_and_not_without() {
         assert!(read(&["--model", "m"]).unwrap().requests.is_none());
         assert_eq!(read(&["--requests", "7"]).unwrap().requests, Some(7));
@@ -579,6 +743,24 @@ mod tests {
         std::fs::write(folder.join("until-1000-1-1-1.jsonl"), "old").unwrap();
         assert!(!misan_tui::requests::open(&folder, None).unwrap().unwrap().is_on());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    /// Reading the options makes nothing on the disk, and the browser is only there if the user says so.
+    #[test]
+    fn a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands() {
+        assert!(!read(&["--model", "m"]).unwrap().browser && read(&["--browser", "on"]).unwrap().browser);
+        assert!(!read(&["--browser", "off"]).unwrap().browser && read(&["--browser", "yes"]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = read(&["--model", "m", "--window", "9000", "--project", dir.path().to_str().unwrap()]).unwrap();
+        let c = a.config(None, false).unwrap();
+        assert!(c.mcp_add && c.mcp.iter().all(|s| s.name != "browser"));
+        a.keep = Some(Keep::new(dir.path().join("own")));
+        let names: Vec<_> = Program::commands(&a).iter().map(|c| c.name).collect();
+        assert_eq!(names, ["tools", "mcp"]);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let said = |name: &str, rest: &str| runtime.block_on(Program::command(&a, name, rest));
+        assert!(said("tools", "").unwrap().contains("no tool") && said("mcp", "").unwrap().contains("no MCP server"));
+        assert!(said("mcp", "keep x").is_err() && said("other", "").is_err() && !dir.path().join("own").exists());
     }
 
     #[test]
@@ -601,9 +783,9 @@ mod tests {
         let url = format!("http://{}", l.local_addr().unwrap());
         let served = std::thread::spawn(move || {
             use std::io::Read;
-            // It says no to everything, but only the second request is the chat.
+            // It says no to everything, but only the second request is the chat. It says that it closes, else that request can go to the old line.
             let mut chat = String::new();
-            for says in ["200 OK\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
+            for says in ["200 OK\r\nconnection: close\r\ncontent-length: 2\r\n\r\n{}", "400 Bad\r\nconnection: close\r\ncontent-length: 35\r\n\r\n{\"error\":\"m does not support that\"}"] {
                 let (mut s, _) = l.accept().unwrap();
                 s.set_read_timeout(Some(std::time::Duration::from_secs(20))).unwrap();
                 let (mut got, mut part) = (vec![], [0; 4096]);
@@ -760,6 +942,27 @@ mod tests {
             let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
             let call = ToolCall { id: format!("c{i}"), name: name.into(), input };
             assert!(guard.clear(tool, &call, i as u64 + 1).await.is_err(), "{:?}", call.input);
+        }
+    }
+
+    /// Goals lie with the sessions, and so does what lets `misan-bridge` change them.
+    #[tokio::test]
+    async fn no_session_can_allow_changes_through_the_bridge() {
+        let dir = misan_testkit::home();
+        let project = dir.path().join("p");
+        std::fs::create_dir(&project).unwrap();
+        let (sessions, file) = (dir.path().join("sessions"), dir.path().join("bridge/settings.json"));
+        let args = read(&["--model", "m", "--url", "http://127.0.0.1:1/v1", "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap(),
+                          "--allow", "Bash", "--allow", "Write"]).unwrap();
+        let mut guard = misan_harness::guard::Guard::new(Program::config(&args, None).unwrap().settings, Arc::new(Agrees));
+        guard.new_turn("do the work");
+        let input = |path: &Path| [("Write", serde_json::json!({"file_path": path, "content": "{}"})), ("Bash", serde_json::json!({"command": format!("echo x > {}", path.display())}))];
+        for (path, refused) in [(file, true), (project.join("a"), false)] {
+            for (i, (name, input)) in input(&path).into_iter().enumerate() {
+                let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
+                let call = ToolCall { id: format!("{refused}{i}"), name: name.into(), input };
+                assert_eq!(guard.clear(tool, &call, i as u64 + 1).await.is_err(), refused, "{:?}", call.input);
+            }
         }
     }
 

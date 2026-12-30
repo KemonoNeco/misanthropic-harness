@@ -18,11 +18,12 @@ pub use book::Clearance;
 use book::Book;
 use futures::future::BoxFuture;
 use misan_harness::agent::Summaries;
-use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Hooks, Look, Plugin, Registry, State};
+use misan_harness::effects;
+use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Part, Reply, Request};
+use misan_harness::plugin::{Asked, Hooks, Look, Plugin, Registry, State};
 use misan_harness::review::Review;
 use misan_harness::session::Config;
-use misan_harness::settings::{display, Settings};
+use misan_harness::settings::{display, is_elsewhere, Settings};
 use misan_harness::tools::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -63,6 +64,9 @@ struct Now {
 struct Saved {
     read: BTreeSet<PathBuf>,
     apart: bool,
+    /// Whoever judges later hears of calls that the user declined in an earlier run.
+    #[serde(default)]
+    called: BTreeSet<PathBuf>,
 }
 
 impl Clearance {
@@ -82,7 +86,7 @@ impl Clearance {
 impl Now {
     fn save(&self) {
         if let Some(state) = &self.state {
-            state.set(json!(Saved { read: self.read.clone(), apart: self.apart }));
+            state.set(json!(Saved { read: self.read.clone(), apart: self.apart, called: self.called.clone() }));
         }
     }
 }
@@ -193,7 +197,12 @@ impl Session {
     fn folders<'b>(&self, look: &Look, settings: &Settings, book: impl Fn() -> Option<&'b Book>) -> Vec<PathBuf> {
         let mut found: Vec<PathBuf> = match look.access {
             Access::Read(p) | Access::Change(p) | Access::Within(p) => p.real().iter().map(|p| folder_of(p)).collect(),
-            Access::Shell(c) => named(c, look.project),
+            Access::Shell(c) => named(c, look.project, settings),
+            // The script that a workflow is read from.
+            Access::Outside if look.tool == "Workflow" => {
+                let file = look.input["scriptPath"].as_str().map(|p| look.project.join(p)).filter(|p| !is_elsewhere(p));
+                file.and_then(|p| p.canonicalize().ok()).map(|p| folder_of(&p)).into_iter().collect()
+            }
             _ => vec![],
         };
         let (known, id) = {
@@ -216,17 +225,21 @@ impl Session {
     }
 
     /// Why the user has to be asked about this call.
-    fn asks(&self, look: &Look, settings: &Settings) -> Option<String> {
+    fn asks(&self, look: &Look, settings: &Settings) -> Option<Asked> {
         // Asked for once at most, and only if it is needed. No thread waits for this, so not for long either.
         let lists = LazyCell::new(|| self.clearance.load_soon().ok());
         let book = || (*lists).as_ref();
         let folders = self.folders(look, settings, book);
         let service = {
             let mut now = self.now();
+            let before = now.called.len();
             now.called.extend(folders.iter().cloned());
+            if now.called.len() > before {
+                now.save();
+            }
             now.service.clone()
         };
-        let mut why = vec![];
+        let (mut why, mut lasts) = (vec![], false);
         let list = |all: &[PathBuf]| all.iter().map(|p| display(p)).collect::<Vec<_>>().join("\n");
         if let Some(service) = service {
             // Without the list, nothing is cleared.
@@ -234,6 +247,7 @@ impl Session {
                 book().map_or_else(|| folders.clone(), |b| b.not_cleared(&service, &folders.iter().cloned().collect()))
             };
             if !new.is_empty() {
+                lasts = true;
                 why.push(format!("May {service} see what is in here, now and later?\n{}", list(&new)));
                 let mut now = self.now();
                 let call = call_text(look);
@@ -254,7 +268,7 @@ impl Session {
                 why.push(format!("This can send something to another computer, and the conversation knows what is in:\n{}", list(&private)));
             }
         }
-        (!why.is_empty()).then(|| why.join("\n\n"))
+        (!why.is_empty()).then(|| Asked { why: why.join("\n\n"), lasts })
     }
 }
 
@@ -301,6 +315,8 @@ fn paths_in(word: &str) -> Vec<String> {
     let plain = word.replace('\\', "/");
     let plain = plain.strip_prefix("file://").unwrap_or(&plain).trim_start_matches('@');
     let is_drive = |t: &str| t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && t.get(1..3) == Some(":/");
+    // The long form of a path on Windows.
+    let plain = plain.strip_prefix("//?/").filter(|t| is_drive(t)).unwrap_or(plain);
     if plain.get(1..).is_some_and(is_drive) && plain.starts_with('/') {
         return vec![plain[1..].into()];
     }
@@ -313,45 +329,128 @@ fn paths_in(word: &str) -> Vec<String> {
     starts.into_iter().map(|i| plain[i..].to_string()).filter(|t| !t.is_empty()).collect()
 }
 
+/// What names the home folder in a path. `effects::files` writes `~` for these.
+fn is_of_home(plain: &str) -> bool {
+    let name = plain.trim_start_matches(['$', '{', '%']).split(['/', '}', '%']).next().unwrap_or_default().to_ascii_lowercase();
+    matches!(name.strip_prefix("env:").unwrap_or(&name), "home" | "userprofile")
+}
+
+/// The share that a path leads to on Windows, where two slashes at the start mean another computer.
+fn share(plain: &str, windows: bool) -> Option<PathBuf> {
+    let rest = plain.strip_prefix("//").filter(|_| windows)?;
+    Some(format!("//{}", rest.split('/').take(2).collect::<Vec<_>>().join("/")).into())
+}
+
+/// What a word of a command could stand for.
+struct Guess {
+    /// The word, for comparing it with others. A space counts as `_`, which the guard also reads for one that is escaped.
+    word: String,
+    folder: PathBuf,
+    /// The path is there. Else this is a folder on the way to it.
+    is_there: bool,
+}
+
 /// The folders that a command names. Only a guess, since a program can read what does not stand there.
-fn named(command: &str, project: &Path) -> Vec<PathBuf> {
+fn named(command: &str, project: &Path, settings: &Settings) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
+    let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
+    // The words as the guard reads them hold names with spaces whole. The others are cut wherever a name could begin.
+    let whole = effects::files(command);
+    let has_home = whole.iter().any(|w| w.starts_with('~'));
+    let mut seen = BTreeSet::new();
+    let plain: Vec<_> = whole.iter().map(String::as_str).chain(words()).flat_map(paths_in).filter(|w| seen.insert(w.clone())).collect();
+    // A name with `..` can start from wherever the command goes.
+    let went = settings.starts_from(&effects::goes_to(command), false).0;
+    let went = went.get(1..).unwrap_or_default();
+    let as_word = |plain: &str| plain.trim_end_matches('/').replace(char::is_whitespace, "_");
     let mut found = vec![];
-    for plain in words().flat_map(paths_in) {
+    // What `echo` only prints still counts, but for the home folder by itself, as in `echo $HOME`: that says where it is and not what is in it.
+    let read = LazyCell::new(|| misan_harness::named::without_words(command));
+    let is_home = |w: &str| w.trim_end_matches('/') == "~" || is_of_home(w) && !w.contains('/');
+    let is_read_home = LazyCell::new(|| effects::files(&read).iter().flat_map(|w| paths_in(w)).any(|w| is_home(&w)));
+    let is_all = LazyCell::new(|| misan_harness::named::names_all(command));
+    for plain in plain {
+        if is_home(&plain) && !*is_read_home {
+            continue;
+        }
+        if misan_harness::named::is_device(&plain) || !plain.is_empty() && plain.trim_matches('/').is_empty() && !*is_all {
+            continue;
+        }
         let b = plain.as_bytes();
         // Git Bash writes a drive as /c/.
         let drive = b.len() > 1 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/');
         if drive && b.len() == 2 && has_slashes {
             continue;
         }
-        let path = if cfg!(windows) && drive {
-            PathBuf::from(format!("{}:/{}", b[1] as char, plain.get(3..).unwrap_or("")))
+        // Not even looked at, since that alone can send the user's sign-in there.
+        if let Some(folder) = share(&plain, cfg!(windows)) {
+            found.push(Guess { word: as_word(&plain), folder, is_there: true });
+            continue;
+        }
+        let mut paths = vec![];
+        if cfg!(windows) && drive {
+            paths.push(PathBuf::from(format!("{}:/{}", b[1] as char, plain.get(3..).unwrap_or(""))));
         } else if cfg!(windows) && b.len() > 1 && b[1] == b':' && b[0].is_ascii_alphabetic() {
             // Without a slash, it goes on from where that drive is, which is mostly its root.
-            PathBuf::from(format!("{}:/{}", b[0] as char, plain[2..].trim_start_matches('/')))
+            paths.push(PathBuf::from(format!("{}:/{}", b[0] as char, plain[2..].trim_start_matches('/'))));
         } else if let Some(rest) = plain.strip_prefix('~') {
-            home.join(rest.trim_start_matches('/'))
+            paths.push(home.join(rest.trim_start_matches('/')));
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
-            // Most variables with paths lead there.
-            home.clone()
-        } else if plain.contains("..") || plain.starts_with('/') {
-            project.join(&plain)
+            // Most variables with paths lead there. The home itself is among the words with `~`.
+            if has_home && is_of_home(&plain) {
+                continue;
+            }
+            // The look below knows most of them by their value. Others mostly lead there.
+            let name: String = plain[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let is_env = plain[1..].starts_with("env:");
+            if plain.starts_with('$') && !name.is_empty() && !is_env && !name.starts_with(|c: char| c.is_ascii_digit()) && !unknown.contains(&name) {
+                continue;
+            }
+            paths.push(home.clone());
+        } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
+            // Two dots alone can also be a range. The look below tells that apart.
+            paths.push(project.join(&plain));
+            if !plain.starts_with('/') {
+                paths.extend(went.iter().map(|w| w.join(&plain)).filter(|p| !is_elsewhere(p) && p.exists()));
+            }
         } else {
             continue;
-        };
-        // What is not there yet can't be read, but the folder that it will be in can.
-        let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
-        let folder = folder_of(&real);
-        // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
-        let is_meant = there == path || plain.contains(['*', '?', '[']);
-        if folder.parent().is_some() || is_meant {
-            found.push(folder);
+        }
+        for path in paths {
+            if is_elsewhere(&path) {
+                found.push(Guess { word: as_word(&plain), folder: path, is_there: true });
+                continue;
+            }
+            // What is not there yet can't be read, but the folder that it will be in can.
+            let Some((there, real)) = path.ancestors().find_map(|p| Some((p, p.canonicalize().ok()?))) else { continue };
+            let (folder, is_there) = (folder_of(&real), there == path);
+            // Much looks like a path and is none, such as an option. Then only the root of the drive is there, which was not meant.
+            let is_meant = is_there || plain.contains(['*', '?', '[']);
+            if folder.parent().is_some() || is_meant {
+                found.push(Guess { word: as_word(&plain), folder, is_there });
+            }
         }
     }
-    found
+    // The start of a name with a space, such as `/a/my` of `/a/my files/b`, is no name if the whole leads further.
+    let is_start = |g: &Guess| {
+        let leads_on = |w: &Guess| w.folder != g.folder && w.word.starts_with(&g.word) && w.folder.starts_with(&g.folder);
+        !g.is_there && found.iter().any(leads_on)
+    };
+    let mut folders: Vec<_> = found.iter().filter(|g| !is_start(g)).map(|g| g.folder.clone()).collect();
+    folders.extend(went.iter().filter(|w| !is_elsewhere(w)).filter_map(|w| w.canonicalize().ok()).filter(|w| w.is_dir()));
+    // Also as the disk has the names, which finds those that go on after a bracket or a comma.
+    // What is on another computer and named already isn't asked about twice.
+    let is_new = |f: &PathBuf| !is_elsewhere(f) || !folders.iter().any(|o| o.starts_with(f));
+    let mut more = misan_harness::named::by_name(command, project);
+    if let Some(home) = home.canonicalize().ok().filter(|h| more.contains(h) && !misan_harness::named::by_name(&read, project).contains(h)) {
+        more.remove(&home);
+    }
+    let more: Vec<_> = more.into_iter().filter(is_new).collect();
+    folders.extend(more);
+    folders
 }
 
 impl Plugin for Session {
@@ -371,12 +470,14 @@ impl Plugin for Session {
         self.clearance.old_folder().into_iter().for_each(|f| to.guard(f));
         let state = to.state();
         // What can't be read may have known everything.
-        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false }));
+        let saved = state.get().map(|v: Value| serde_json::from_value(v).unwrap_or(Saved { read: BTreeSet::new(), apart: false, called: BTreeSet::new() }));
         let apart = saved.as_ref().is_none_or(|s| s.apart);
-        let mut before: Vec<PathBuf> = saved.into_iter().flat_map(|s| s.read).collect();
+        let (read, called) = saved.map(|s| (s.read, s.called)).unwrap_or_default();
+        let mut before: Vec<PathBuf> = read.into_iter().collect();
         before.push(to.settings().project().canonicalize()?);
         {
             let mut now = self.now();
+            now.called.extend(called);
             (now.state, now.apart, now.id) = (Some(state), apart && !self.learned, to.session().into());
         }
         // What it once knew is still in its messages.
@@ -385,7 +486,7 @@ impl Plugin for Session {
         }
         self.note(&before)?;
         let (session, settings) = (self.clone(), to.settings().clone());
-        to.asks(move |look| session.asks(look, &settings));
+        to.asks_more(move |look| session.asks(look, &settings));
         to.hooks(Notes { session: self.clone(), settings: to.settings().clone() });
         Ok(())
     }
@@ -463,6 +564,13 @@ impl Model for Through {
     fn address(&self) -> Option<String> {
         self.model.address()
     }
+    fn taking(&self, part: Part) -> Option<Arc<dyn Model>> {
+        let is = match part {
+            Part::Talks => Is::Main,
+            Part::Reviews => Is::Reviewer,
+        };
+        Some(Arc::new(Through { model: self.model.clone(), service: self.service.clone(), is, session: self.session.clone() }))
+    }
 
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         if self.is == Is::Main {
@@ -485,7 +593,36 @@ impl Model for Through {
                 }
                 Err(e) => format!("the list of cleared folders can't be read: {e}"),
             };
-            Err(ModelError::new(ErrorKind::Rejected, format!("Nothing was sent, since {why}.")))
+            // Not as rejected, since that could be taken for the service's word that the conversation is too long.
+            Err(ModelError::new(ErrorKind::NotAllowed, format!("Nothing was sent, since {why}.")))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_two_slashes_is_a_share_on_windows_alone() {
+        for (word, is) in [("//server/share/a b.txt", Some("//server/share")), ("//server", Some("//server")), ("/c/a", None), ("a//b", None)] {
+            assert_eq!(share(word, true), is.map(PathBuf::from), "{word}");
+            assert_eq!(share(word, false), None);
+        }
+        assert_eq!(paths_in(r"\\server\share\a"), ["//server/share/a"]);
+        assert_eq!(paths_in(r"\\?\C:\a"), ["C:/a"]);
+    }
+
+    /// Such a link leads to another computer on Windows. It counts by its own name, and nothing looks behind it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_computer_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(at.join("project")).unwrap();
+        std::os::unix::fs::symlink(r"\\?\UNC\server\share", at.join("away")).unwrap();
+        let settings = Settings::new(&at.join("project")).unwrap();
+        let file = at.join("away/a.txt");
+        assert_eq!(named(&format!("cat {}", file.display()), &at.join("project"), &settings), [file]);
     }
 }

@@ -51,7 +51,9 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 | `steer` | Reaching an agent while it works, from the user or another session |
 | `compact`, `facts` | Summing up long conversations, and the exact details that must outlive that |
 | `retry` | Asking again when a reply breaks off |
-| `store` | Saved sessions, in a [PostgreSQL database](#the-database) or, as before, in one SQLite file |
+| `local` | The switch for local models only |
+| `requests` | Keeps requests to models as they went out, if the user wants that |
+| `store` | Saved sessions, in a [PostgreSQL database](#the-database) |
 | `layers` | The system prompt, from the files of an agent and of the project |
 | `memory` | What agents know from one session to the next |
 | `history` | Searches the saved sessions for the agent |
@@ -71,7 +73,7 @@ plugin, which `crates/harness/tests/layers.rs` checks.
 
 ## The window
 
-`crates/tui` stands beside your program in the picture above, not inside the base. It uses only what every program can use: it is
+`crates/tui` stands beside your program in the picture above, not inside the base. The program `misan` in `programs/misan` is a small one that uses it. It uses only what every program can use: it is
 the `Approver`, it hears `Options::events`, a small plugin tells it about messages and calls, and it reaches the agent
 through `Steer`. The agent runs in a task of its own, so the window never waits for it.
 
@@ -82,6 +84,47 @@ A new session starts beside the old one, which ends only once the new one is the
 
 Two things protect the user's yes. A question takes no keys until none was pressed for half a second, since it can come up in the
 middle of typing. And a call that doesn't fit on the screen can only be allowed once all of it was shown.
+
+## At a limit
+
+A turn has a limit of steps, and a program can set one of time (`Options::max_time`). With `Options::wrap_up`, a note then tells the model to save
+what it has, and it gets that many more replies. What still ran is stopped first. In these replies only calls run that change something in the
+harness itself, such as a memory or a task, or what a plugin [named for it](plugins.md#what-a-plugin-can-add). The others are turned down, which is no "no" of the user, and
+the tool list stays the same. Sub-agents and the rounds of `heartbeat` always have it. The programs set neither for the conversation with the user.
+
+## Who judges a call
+
+If a reviewer is set, it answers in the place of the user: allow, block, or leave it to the user. Only one clear answer counts. No answer, a
+broken one, two that differ, a service that is down and too long a wait all mean that the user is asked, and if nobody is there, the call doesn't
+run. The time limit is longer for a model on this computer. What the reviewer saw is in the record, without keys. If the files don't fit into one
+request, it gets several, and each has to allow the call.
+
+A judge answers only what holds for one call. Which service may see a folder, and what a changed MCP server says about its tool, go to the user. It
+sees the scripts that a command would run, and the calls that the user declined. Its yes stands in the record with the name of its model.
+
+## Ollama, and who goes first
+
+`model::ollama` uses Ollama's own interface, since the other one has no place for the size of the context. Each request says that size, the
+longest reply (16,384 tokens) and how long the model stays loaded (30 minutes). By default the context is 32,768 tokens, or what the model can have. A
+conversation that is too long is an error there and not cut in silence.
+
+All requests of one program to the same server wait in one line, by whatever name or connection. One that somebody waits for goes first: a turn
+of the user, and in Discord of a guest too, with its sub-agents, reviewers and summaries. What the program does by itself waits. If somebody writes to an
+agent whose turn began by itself, that turn counts as awaited from then on, also a request that stands in the line already. Two programs know
+nothing of each other's lines.
+
+OpenCode's gateway gets a header with a random number for each session, which it asks for. No other service gets it.
+
+## Local models only
+
+The switch holds where a connection is made: the address counts that is really connected to, no proxy stands in between, and no redirect is
+followed. So it covers the model, helpers, reviewers, sub-agents, the search, MCP servers and the handover to Claude Code. A connection that can't say where
+it leads is refused. It is saved with the session, and only the user lifts it.
+
+A model of Ollama whose name ends in `:cloud` or `-cloud` runs at ollama.com although the user's own Ollama answers. It counts as a service
+everywhere: for this switch, the clearance, the budget and reviews. If a name hides that and Ollama says so, the request is refused.
+
+Programs on this computer are not held to it, such as commands or an MCP server that is started as one. Nor are web pages.
 
 ## What is saved, and what counts after a restart
 
@@ -96,8 +139,24 @@ session, the user is asked at its next call, whatever the rules allow, and a yes
 
 ## The database
 
-Sessions are moving from SQLite to PostgreSQL ([N65](../spec/NEXT_PHASE.md#n65-postgresql)). `Store::in_database` uses PostgreSQL. The
-programs still open their sessions with `Store::open`, which is SQLite, until the rest of N65 is built.
+Sessions are saved in PostgreSQL ([N65](../spec/NEXT_PHASE.md#n65-postgresql)). `Store::in_database` is the only way to open them.
+SQLite is only left in `crates/import`, which reads what earlier versions saved. Programs open their sessions with `misan_import::open`,
+once per program. It starts the server, opens the store and takes over the old sessions. The server of the sessions in `DIR` lies in the
+folder `DIR-database` beside it, or where the user says. It can't lie in the folder of the sessions: that one is private, so the server
+of a program that runs as root could not get into it. The file `database` in the folder of the sessions says where the database is. If
+both lie side by side, it holds only the name, so they can be moved together. If the database isn't there any more, the start says so
+and makes no empty one, since that would look as if all sessions were lost. If the folders were moved or copied, the old `sessions.db`
+has another path, but nothing arrives twice and the user hears nothing of it.
+
+The assistant and Discord keep the counts, the lists of cleared folders and what is due in the same database as the conversations. In
+Discord with a folder for work, each owner has a database of their own. `--database` there names the folder around it, or the database
+itself if it was moved. The program `outcomes` finds the database beside the folder of the sessions, in `<folder>-database`, or where
+`--database` says. It only opens what is there.
+
+**What needs no database.** `--help`, `stats`, `rules`, `finish` and `hourly` start none, and neither does `try` with a model on this
+computer. `report`, `costs` and `clear` only start one if it, or something of an earlier version, is there. If an option changes which
+folders are cleared, or for which service, that can start one too. `stats`, `rules`, `finish` and `hourly` also work while the database
+is missing, unless their options change that. `upkeep --due` never sets one up, since nobody would see it.
 
 `crates/database` knows nothing of sessions. It brings a connection, table changes in numbered steps, locks, claims that run out, and
 wake-ups.
@@ -111,7 +170,18 @@ gone learns nothing. A copy of the folder names the same port and has the same p
 `postmaster.pid` a random time, and only goes on if the server sees that time. A copy gets a server of its own. If another PostgreSQL has the
 old port after a crash, a new server is started on another one. The programs of the server get only the few variables of the environment that
 they need. The first program starts the server, others join, and the last one stops it, also if its own start failed. If a program
-is killed, the server goes on until the next one ends. A program can also name a server that is there already, on this computer only.
+is killed, the server goes on until the next one ends. Instead, the user can
+name a server that they run, with `--database postgresql://me@localhost:5432/misan`. It has to be on this computer, since the line isn't
+encrypted. The password comes from the variable named with `--database-password-env`, which no command gets. The address and the name of the
+variable are remembered with the sessions, the password never is. It is only sent if the server asks by SCRAM or MD5, and never through a socket.
+With MD5, whoever listens on the port while the server is down gets a sum that they can guess against, so SCRAM is better. Each home of the
+assistant needs a database of its own, and the check for a wrong database holds there too.
+The program files can also lie in another folder that several servers share (`Server::start_with_programs`). The programs of the user
+don't use that. The measure in eval/growth does. The last program that uses a server stops it. A thread can have the last copy of the
+database when a program ends, so misan, the assistant and Discord wait up to 5 seconds for that at their end (`all_let_go`). On Linux
+and macOS, the windows and Discord also end in good order if they get SIGTERM or their terminal is closed. After `nohup`, a closed
+terminal ends nothing. If a program is killed, or gets such a signal before its window is there, its server goes on until the next
+program ends. So does that of `upkeep --due` and of the other commands of the assistant.
 
 **One server for the data.** Two containers that share the folder see neither each other's processes nor ports, and two servers on the same
 data would destroy them. So the server holds a lock on the file `runs` as long as one of its processes lives, which all containers on the same
@@ -153,8 +223,65 @@ for it too, for at most ten seconds, and then says what isn't saved. What the us
 as written before the next call, so that one doesn't run.
 The user can stop the turn while it waits. If another program took over the session, the turn ends instead, since nothing more could be saved.
 
-**What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did here. So after each deletion the text around it is written
-anew, and the old files are emptied. The tables with text are split into 16 parts by session, and only the parts of this session are written.
+**Shared state.** What several programs count or decide together is a text in the database with a name (`Database::shared`). A program
+changes it while no other can, and gets an answer. Each change has a random number that is saved with it, together with the answer, for
+a day. So if the line breaks off after a change was saved, the second try finds the number and doesn't count it twice. Only if the
+database can't be reached any more, it isn't known whether the change was saved, and the program is told that. A change can also depend
+on a name that the program holds: if another program took that over, nothing is changed. `held_elsewhere` says whether another program
+that is alive holds a name that begins in a certain way. A program that was killed doesn't count.
+
+**A look that may not take long.** Some code can't wait for a slow database, such as a question on an async thread. `look_within` stops
+the waiting after a time, but not the look, which runs to its end on a thread of its own. To break it off would cost the line, and with
+it all locks that are held on it. Only one such look runs at a time, and whoever waits for the next one never gets the answer of the one
+before. If the server gives no answer at all for 75 seconds, the line is given up as with any other step, and the locks are taken back
+on the next one. If a program ends while such a look still waits for a database that hangs, it waits up to 5 seconds, and then can't
+stop its server. That goes on until the next program ends.
+
+**What programs share: money and cleared folders.** The count of what paid models cost and the lists of cleared folders are each one
+such text. The limit itself stays in `cloud.json`. The lists are read anew for each request, so a folder that one program closes is
+closed in the others at their next call. `choices.json` only has a copy of the cleared folders. Once the database has the lists, only
+those count, so a folder that was taken back does not come back from the file. A start changes only what its own user cleared or took
+back, so what another program changes at the same moment stays. If the database can't be asked, nothing goes to a paid model or to a
+service, and no call runs that would have to be noted. A request whose cost can't be written down counts at its highest price. A plugin
+that keeps such things locks the folder of the server away (`Registry::lock_away`), so this also holds for a session that saves nothing.
+
+**What programs share: upkeep and long tasks.** The counts and locks of `upkeep` and the state of `heartbeat` are such texts too. One
+program at a time does the upkeep, and one at a time a round of a long task. While the user waits for an answer, their program holds a
+name in the database. A job in another program looks for such names twice a second and stops if there is one. It also stops if the
+database doesn't say so within 5 seconds, or if another program took over the work. None of that counts as a failure. If the server was
+killed and another program works first, the run of the first one looks like a crash. It counts as one until that program stops and
+corrects it. If that program ends before it can, the run stays counted as a crash. Until the correction, the user can be told that
+something was set aside after its third failure. It is tried again all the same. If a program is killed, its names are free at once. A
+message never waits for this name. So for a moment, another program can still begin a job, and stops it at its next look. The tasks
+themselves stay files that the user can read and change. If the database is away when a round ends, what came of it lies in
+`heartbeat/unsaved.json` until the database is back.
+
+**A home and its database belong together.** Memories, characters and outcomes are files in the home. From which folders they come,
+which folders are cleared for which service, and what was spent this month is in the database. With another database, memories would go
+to a service without a question, and the month's limit would begin again. So both have the same id: the file `database-id` in the home,
+and the shared text of that name in the database. Each start in which no other program uses the home gives both a new one, so an old
+copy of the database is noticed too. A program holds `database.lock` in the home as long as it runs. It also looks at the id on each new
+line to the database (`Place::stays`). So if the server is gone and the user puts an old copy in its place, a program that is open does
+nothing with that: no request goes to a service or a paid model, nothing is saved, and it asks to be closed.
+
+If the two don't fit, nothing starts, nothing is changed, and no new database is made. That also holds for `report`, `costs` and
+`clear`. The user brings the right one back, names its folder with `--database`, or starts once with `--accept-database`. Alone, that
+takes the folder where the database was last, and makes a new one there if none is left. That needs all other programs of the home
+closed, says what it means, and ends. Then no folder is cleared for any service, and the home itself counts as read, so what was learned
+goes to no service until the user clears the home for it. The month is counted on from what this database has, which is $0.00 in a new
+one, and the state of upkeep and long tasks is the one that it has. What files of an earlier version hold is taken over into a new
+database once more, so conversations that were deleted since come back if the old `sessions.db` is still there. Don't delete the
+database or `sessions/database` to begin anew: that does not get around the question.
+
+A home that never had a database, but has memories or files of an agent and no `clearance/book.json`, counts as read from the start,
+since nothing says where that came from.
+
+Not noticed: a copy that was made since the last start of the home, a home whose `database-id` was deleted together with its database,
+and two new homes that meet the same new database at the same moment. `misan --sessions` keeps no memories, counts or lists of its own,
+so it has no such id: two of its folders that name the same `--database` share it.
+
+**What is deleted.** PostgreSQL doesn't overwrite deleted text as SQLite did in earlier versions. So after each deletion the text
+around it is written anew, and the old files are emptied. The tables with text are split into 16 parts by session, and only the parts of this session are written.
 Whoever needs one of them waits meanwhile, and all other sessions go on. A copy of a session lies in the same parts as the original, so what a
 copy that broke off left there goes with it. The long output of a session lies in files, in the folder of the program that ran it. The
 database notes these folders, so it goes with the session whichever program deletes that. If a folder can't be reached then, it goes when
@@ -165,6 +292,9 @@ that program starts next. This is what stays:
 - Rows are kept as long as another program is in the middle of something that it began before the deletion. The clean-up waits for that,
   for up to an hour. If it can't be done, or the program ends before, it is noted and done at the next start.
 - If the clean-up fails, for example because the disk is full, that is noted too, and nobody is told.
+- Reports of rounds that were told, and reasons for failures, are replaced in the database. Their old text can stay in its files until
+  PostgreSQL uses the space again.
+- The id of a deleted session stays, in the table `deleted`, so that what is kept about it elsewhere goes too.
 - The old `sessions.db`, and `sessions.db-wal` and `sessions.db-shm` if they are there, keep all of their text until the user deletes them.
 
 **Old sessions.** `crates/import` takes over a `sessions.db` once. Each session is read back and compared before it counts as arrived. One that
@@ -185,6 +315,28 @@ If an earlier version of the program goes on saving to the old file, the next st
 SQLite gives the numbers of deleted messages again, so new ones get other numbers here if theirs are in use. If the earlier version is still
 open then, the user is told, and the rest comes at a later start.
 One that also changed in the database, is open or was deleted there is only named, and deleted text doesn't come back.
+If not one old session can be read, the user is told at each start, and the program goes on. If an earlier version is still open at the
+first start, the program ends and asks to close it.
+
+**Other old files.** They are taken over once, at the first start, and stay as they are.
+- `budget.json`: if an earlier version goes on using it, neither count is whole any more. So no paid request goes out until the user has
+  moved the file away, and `misan-assistant costs` says so too, with the amount. Each such look notes what the file has, and once it is
+  gone, that is added to the count. So what an earlier version spends between the last look and the move is missing. One that can't be
+  read stops paid requests in the same way. If that is so at the first start, the count begins at $0.00 without the file.
+- `clearance/book.json` and the list in `choices.json`: the database notes that it took them over. What an earlier version clears later
+  is not taken over, so the user is asked again, and a folder that was taken back stays so. What it read later counts here too, and what
+  the user closed there is closed here. A `book.json` that can't be read stops requests to services until it is repaired or moved away.
+  That is noted in the database, since the list of what was read is lost, but not the memories. So after that, the whole home counts as
+  read, and what was learned goes to no service until the user clears the home for it. If the file is gone, no folder is cleared any
+  more either.
+- `upkeep.json` and the `state.json` of `heartbeat`: if one can't be read, it stays too, a copy goes to `upkeep.broken.json` or
+  `state.broken.json`, and the state begins anew. While an earlier version is doing its upkeep, the new one doesn't start and says so.
+
+Don't use both versions side by side: they don't see each other's locks, counts or lists, so jobs and rounds could be done twice.
+
+**Outcomes** lie in `outcomes/conversations` and `outcomes/case-keys`. Those of earlier versions in `sessions` and `keys` are read and
+not written, so an earlier version can't delete new ones. They are deleted only with a session that the table `deleted` names, never
+because a session is missing in the database. As long as a `sessions.db` waits to be taken over, none are deleted.
 
 ## Memory
 

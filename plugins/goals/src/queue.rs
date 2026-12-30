@@ -147,6 +147,8 @@ impl Goals {
                     _ => Ok(()),
                 }
             })?;
+            // Its workers are gone with it, so nobody waits for their time.
+            task.free_left_behind()?;
         }
         Ok(())
     }

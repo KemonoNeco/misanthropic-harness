@@ -286,6 +286,65 @@ fn with_another_database_nothing_starts_until_the_user_said_what_holds() {
     assert!(fails(third.path(), &["clear", "far.example", name, "--database", other_name]).contains("--accept-database"));
 }
 
+/// An earlier version learned something, and the list of what it read was damaged and moved away before this one came.
+#[test]
+fn a_home_that_knows_something_without_a_list_of_where_from_gives_it_to_no_service_unasked() {
+    for (file, is_known) in [("memory/plan.md", true), ("agents/assistant/SELF.md", true), ("choices.json", false)] {
+        let home = misan_testkit::home();
+        let home = home.path();
+        std::fs::create_dir_all(home.join(file).parent().unwrap()).unwrap();
+        std::fs::write(home.join(file), "{}").unwrap();
+        // The second start knows it from the database.
+        for _ in 0..2 {
+            let base = Base::start(home, None, &[], &|_| ()).unwrap();
+            let read = Choices::lists(&base).unwrap().withheld("far.example").unwrap();
+            assert_eq!(read, if is_known { vec![home.canonicalize().unwrap()] } else { vec![] }, "{file}");
+        }
+    }
+}
+
+#[test]
+fn if_the_database_is_gone_for_good_accepting_a_new_one_is_enough_and_the_message_says_so() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    let name = home.to_str().unwrap();
+    // There was none before, so nothing is lost with this one.
+    let done = command(home, &["--accept-database"]).output().unwrap();
+    let (_, told) = text(&done);
+    assert!(done.status.success() && told.contains("had no database so far") && !told.contains("nothing changed"), "{told}");
+    run(home, &["clear", "far.example", name]);
+    std::fs::rename(&at, home.join("lost")).unwrap();
+    for words in [&["costs"][..], &["clear"], &["report"], &["upkeep", "--due"], &["--model", "m", "--url", "http://127.0.0.1:1/v1"]] {
+        let why = fails(home, words);
+        assert!(why.contains("Bring it back") && why.contains("start once with --accept-database") && !why.contains("name a folder for a new"), "{why}");
+    }
+    testing::bring_programs(&at).unwrap();
+    let done = command(home, &["--accept-database"]).output().unwrap();
+    let (_, told) = text(&done);
+    assert!(done.status.success() && told.contains("No folder is cleared for a service any more"), "{told}");
+    assert!(at.join("data").exists() && !run(home, &["clear"]).contains(name));
+}
+
+/// They only read or write files. The task of Windows would else fail each hour, and could not be turned off.
+#[test]
+fn without_its_database_all_that_needs_none_still_works() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    run(home, &["clear", "far.example", home.to_str().unwrap(), "--model", "m", "--url", "http://127.0.0.1:1/v1"]);
+    std::fs::rename(&at, home.join("lost")).unwrap();
+    for words in [&["stats"][..], &["rules"], &["stats", "--quiet", "22-7"]] {
+        run(home, words);
+    }
+    assert_eq!(Choices::read(home).unwrap().quiet, Some((22, 7)));
+    // Only what they are for can still be missing.
+    for words in [&["upkeep", "--hourly", "off"][..], &["finish", "no-proof"]] {
+        let done = command(home, words).output().unwrap();
+        assert!(!text(&done).1.contains("The database"), "{words:?}: {}", text(&done).1);
+    }
+    // What is cleared is in it, so that can't change without it.
+    assert!(fails(home, &["stats", "--url", "https://far.example/v1"]).contains("Bring it back"));
+}
+
 /// It has the right name, but what was read, taken back and spent since is missing in it.
 #[cfg(unix)]
 #[test]
@@ -309,6 +368,41 @@ fn an_old_copy_of_the_database_is_not_taken_for_the_right_one() {
     run(home, &["clear"]);
     std::fs::write(home.join("database-id"), id).unwrap();
     run(home, &["clear"]);
+}
+
+/// The user puts a backup in its place without closing the window, whose next line would go there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_is_open_does_not_go_on_with_an_old_copy_that_takes_the_place_of_the_database() {
+    let home = misan_testkit::home();
+    let (home, at) = (home.path(), home.path().join("sessions-database"));
+    let (name, copy) = (home.to_str().unwrap(), home.join("copy"));
+    run(home, &["clear", "far.example", name, "--model", "m", "--url", "https://far.example/v1"]);
+    assert!(Command::new("cp").arg("-a").args([&at, &copy]).status().unwrap().success());
+    let model = Arc::new(Reads(Mutex::default(), Mutex::default()));
+    let base = Base::start(home, None, &[], &|_| ()).unwrap();
+    let c = Choices::read(home).unwrap();
+    let a = Assistant::open(&base, c, None, model.clone(), None, Reviews::default()).unwrap();
+    let budget = misan_plugin_budget::Budget::open(base.shared(), &home.join("budget"), misan_plugin_budget::Budget::DEFAULT, 0).unwrap();
+    let mut agent = session::start(a.conversation(None).unwrap()).await.unwrap();
+    agent.say("one", &mut |_| {}).await.unwrap();
+    assert!(!std::mem::take(&mut *model.0.lock().unwrap()).is_empty() && budget.this_month().is_ok());
+
+    testing::kill(pid(home).unwrap());
+    std::fs::rename(&at, home.join("right")).unwrap();
+    std::fs::rename(&copy, &at).unwrap();
+    // The process that has our line still answers for a moment, from the right one.
+    let start = std::time::Instant::now();
+    while base.shared().is_there().is_ok() {
+        assert!(start.elapsed().as_secs() < 20, "it goes on with the copy");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let why = base.shared().is_there().unwrap_err().to_string();
+    assert!(why.contains("another one than when this program started"), "{why}");
+    assert!(agent.say("two", &mut |_| {}).await.is_err() && a.conversation(None).is_err() && model.0.lock().unwrap().is_empty());
+    assert!(budget.this_month().is_err() && base.store().list(&Default::default()).is_err());
+    drop((agent, a, budget, base));
+    assert!(pid(home).is_none() && fails(home, &["clear"]).contains("an old copy of it"));
 }
 
 /// Something to go over, and a task whose time has come.
@@ -443,6 +537,73 @@ fn the_first_start_takes_over_all_that_the_version_before_kept_and_leaves_its_fi
     drop((a, base));
     for (file, was) in before {
         assert!(std::fs::read(&file).unwrap() == was, "{}", file.display());
+    }
+}
+
+/// The home for the program below, if this is it.
+const ENDS: &str = "MISAN_TEST_ENDS";
+
+/// A program that ends right after a message, as the bot does when its owner stops it.
+#[test]
+fn a_program_that_ends_soon() {
+    let Some(home) = std::env::var_os(ENDS) else { return };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let base = Base::start(Path::new(&home), None, &[], &|_| ()).unwrap();
+        let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
+        let a = Assistant::open(&base, c, None, Arc::new(Reads(Mutex::default(), Mutex::default())), None, Reviews::default()).unwrap();
+        a.upkeep().unwrap().busy("somebody");
+    });
+    drop(runtime);
+    misan_assistant::let_go();
+    // At once, as after the end of `main`.
+    std::process::exit(0);
+}
+
+/// Threads beside the work can have the last copy of the database, and nobody but them would stop the server.
+#[test]
+fn a_program_that_ends_right_after_a_message_leaves_no_server() {
+    let home = misan_testkit::home();
+    for round in 0..5 {
+        let mut program = Command::new(std::env::current_exe().unwrap());
+        let done = program.args(["--exact", "a_program_that_ends_soon", "--nocapture"]).env(ENDS, home.path()).output().unwrap();
+        assert!(done.status.success(), "{:?}", text(&done));
+        assert_eq!(pid(home.path()), None, "round {round}");
+    }
+}
+
+/// Somebody closes the terminal, or the system ends the program.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_window_that_is_closed_or_told_to_end_leaves_no_server() {
+    for signal in ["-HUP", "-TERM"] {
+        let home = misan_testkit::home();
+        let home = home.path();
+        let (program, at) = (env!("CARGO_BIN_EXE_misan-assistant"), home.display());
+        // Gives it a terminal.
+        let line = format!("exec '{program}' --model m --url http://127.0.0.1:1/v1 --window 9000 --home '{at}'");
+        let log = home.join("shown");
+        let mut script = Command::new("script");
+        script.args(["-qfec", &line]).arg(&log).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let mut script = script.env("TERM", "xterm").spawn().unwrap();
+        let find = || {
+            let done = Command::new("pgrep").args(["-f", "--", &format!("^{program} .*--home {at}$")]).output().unwrap();
+            text(&done).0.trim().parse::<u32>().ok()
+        };
+        let until = |what: &str, holds: &dyn Fn() -> bool| {
+            let start = std::time::Instant::now();
+            while !holds() {
+                assert!(start.elapsed().as_secs() < 60, "{signal}, {what}: {:?}", std::fs::read_to_string(&log));
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // This is how it takes the whole terminal.
+        until("no window", &|| std::fs::read(&log).is_ok_and(|b| b.windows(8).any(|w| w == b"\x1b[?1049h")));
+        assert!(pid(home).is_some());
+        assert!(Command::new("kill").args([signal, &find().unwrap().to_string()]).status().unwrap().success());
+        until("still there", &|| find().is_none());
+        assert_eq!(pid(home), None, "{signal}");
+        script.wait().unwrap();
     }
 }
 

@@ -3,15 +3,17 @@
 use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
+use misan_assistant::connect::{Kind, OLLAMA};
 use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::Reach;
-use misan_harness::model::http::{Api, Http};
 use misan_harness::model::{Asker, Model};
 use misan_harness::record::Summary;
 use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
+use misan_import::{option_name, Wanted as WantedDatabase};
+use misan_plugin_traffic::setting;
 use misan_plugin_goals::{Desk, Order, Wanted};
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
@@ -37,14 +39,19 @@ misan-assistant upkeep --retry     try again what failed too often
 misan-assistant upkeep --hourly on|off
                                    let Windows do that once an hour while the assistant is closed
 misan-assistant report             how the models did so far
+misan-assistant check              with --api ollama: loads the model, tries a tool call, and shows the real context, the speed and how
+                                   much of the model is on the graphics card
 misan-assistant stats              how fast the models were, how much came from their cache, the tokens of each role, and how often
                                    each tool ran and failed
 misan-assistant requests           whether each request to a model is kept as it went out, with the reply, for you to look at. on DAYS
                                    turns that on for so many days (default: 7), and off turns it off, both from the next
                                    start. Keys are left out, but all else is in there. It is off at first
+misan-assistant traffic            whether web requests are recorded: those of the assistant, and those of its commands that go
+                                   through its proxy. on DAYS turns that on for so many days (default: 7), and off turns it
+                                   off, both from the next start. Keys, cookies and passwords are taken out. It is off at first
 misan-assistant costs              what the model at a service cost this month that the assistant can send tasks to. It is set in
                                    cloud.json in its home: see programs/assistant/src/cloud.rs. In the same way, search.json sets a
-                                   service to search the web with: see programs/assistant/src/search.rs
+                                   service to search the web with: see plugins/search/src/settings.rs
 misan-assistant clear [SERVICE DIR]
                                    lets a service see what is in a folder, or shows all that may be seen.
                                    unclear SERVICE DIR takes that back
@@ -58,6 +65,9 @@ misan-assistant finish PROOF       decides a proof whose runs all have points: a
 It remembers these, so you give them once:
   --model NAME      the model to use
   --url URL         an OpenAI-style service, such as http://127.0.0.1:8080/v1. Without it, Claude through its own API
+  --api KIND        chat or responses, whichever the service has, or ollama for Ollama's own (default: chat, and with ollama --url is
+                    http://127.0.0.1:11434). Only with ollama does --window set how much the model holds there, and what you wait
+                    for goes before what it does by itself. Another --url forgets this
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
@@ -77,8 +87,10 @@ It remembers these, so you give them once:
   --off PART        character, skills, kinds (memory of its own about people, projects and tasks), reviews, outcomes,
                     folders (asking for more), undo, scripts (in a fence), clearance (keeping folders from services),
                     rules (offering one for what you allowed several times), git (for folders that it makes itself,
-                    with undo), tasks (long ones that it works on by itself) or initiative (looking for something useful
-                    to do by itself, only with a model on this computer)
+                    with undo), tasks (long ones that it works on by itself), initiative (looking for something useful
+                    to do by itself, only with a model on this computer), tools (writing its own and proposing MCP
+                    servers. You are asked about each. /tools and /mcp in the window show them and keep your yes) or
+                    terminal (for programs that ask questions. You are asked about each line, and only you type passwords)
   --quiet FROM-TO   the hours in which it does not work by itself on those, such as 23-8, which is the default
   --on PART         the same back on
   --local-only WHAT on: only models on this computer are asked, for whatever it does, and no search service, MCP server or
@@ -88,9 +100,15 @@ It remembers these, so you give them once:
                     lets it hand a coding task to Claude Code, with Sonnet or Opus and your own login there. You see
                     the text and are asked each time. PATH is the claude program, if it is not where its installer
                     puts it. Off at first
+  --browser on|off  lets it use a browser in conversations, with a profile of its own in the home. Yours is not touched. This
+                    starts the MCP server of Playwright, which needs Node.js and Chrome, and is fetched once. You are asked
+                    about each step, unless a rule allows it. Off at first
 
   --database DIR    where the database of the conversations lies, if it can't be started in the home. It is a PostgreSQL server of
-                    this program, which the first start fetches once (about 30 MB)
+                    this program, which the first start fetches once (about 30 MB). Or the address of a server that you run on this
+                    computer, such as postgresql://me@localhost:5432/misan, with a database for this home alone
+  --database-password-env NAME
+                    the environment variable that holds the password for that server. The address must not have it
   --accept-database goes on with a database that is not the one that this home had, and only does that. Then all folders have to be
                     cleared anew, also for what the assistant knows, and the costs of the month are counted on from what is there
 
@@ -111,9 +129,13 @@ enum What {
     Hourly(bool),
     Report,
     Stats,
+    /// The connection test.
+    Check,
     Costs,
     /// To turn it on for so many days, or off. Nothing only shows it.
     Requests(Option<Option<u16>>),
+    /// The same for web requests.
+    Traffic(Option<Option<u16>>),
     /// The service, a folder for it, and whether it may see that.
     Clear(Option<(String, PathBuf, bool)>),
     /// The one to forget, or nothing to see them all.
@@ -130,7 +152,11 @@ enum What {
 struct Args {
     what: What,
     home: Option<PathBuf>,
-    database: Option<PathBuf>,
+    database: Option<String>,
+    /// The variable with the password for a database at an address.
+    password_env: Option<String>,
+    /// What these two say, once the variable is out of the environment.
+    wanted: WantedDatabase,
     project: Option<PathBuf>,
     newest: bool,
     help: bool,
@@ -149,13 +175,14 @@ struct Changes {
     clearing: Vec<(PathBuf, Option<PathBuf>)>,
     trusts: bool,
     names_key: bool,
+    names_api: bool,
     names_price: bool,
 }
 
 /// Reads the options. Needs neither the choices nor the database, so that this works whatever is wrong with those.
 fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
     let (mut args, mut changes) = (Args::default(), Changes::default());
-    let Changes { remembered, clearing, trusts, names_key, names_price } = &mut changes;
+    let Changes { remembered, clearing, trusts, names_key, names_api, names_price } = &mut changes;
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -188,6 +215,10 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             from.next();
             args.what = What::Stats;
         }
+        Some("check") => {
+            from.next();
+            args.what = What::Check;
+        }
         Some("rules") => {
             from.next();
             args.what = What::Rules(match from.next_if(|w| w == "forget") {
@@ -195,17 +226,21 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 None => None,
             });
         }
-        Some("requests") => {
+        Some(which @ ("requests" | "traffic")) => {
+            let is_traffic = which == "traffic";
             from.next();
-            args.what = What::Requests(match from.next_if(|w| !w.starts_with('-')).as_deref() {
+            let to = match from.next_if(|w| !w.starts_with('-')).as_deref() {
                 None => None,
                 Some("off") => Some(None),
                 Some("on") => Some(Some(match from.next_if(|w| !w.starts_with('-')) {
+                    Some(days) if is_traffic => setting::read_days(&days)?,
                     Some(days) => misan_tui::requests::days(&days)?,
+                    None if is_traffic => setting::DAYS,
                     None => requests::DAYS,
                 })),
-                Some(_) => return Err("After requests comes on, with a number of days, or off.".into()),
-            });
+                Some(_) => return Err(format!("After {} comes on, with a number of days, or off.", if is_traffic { "traffic" } else { "requests" }).into()),
+            };
+            args.what = if is_traffic { What::Traffic(to) } else { What::Requests(to) };
         }
         Some("costs") => {
             from.next();
@@ -238,6 +273,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
         match name.as_str() {
             "--model" => { let v = value()?; remembered.push(Box::new(move |c| c.model = Some(v.clone()))) }
             "--url" => { let v = address(value()?)?; remembered.push(Box::new(move |c| c.url = Some(v.clone()))) }
+            "--api" => { let v: Kind = value()?.parse()?; *names_api = true; remembered.push(Box::new(move |c| c.api = Some(v))) }
             "--claude" => remembered.push(Box::new(|c| c.url = None)),
             "--key-env" => { let v = value()?; *names_key = true; remembered.push(Box::new(move |c| c.key_env = Some(v.clone()))) }
             "--window" => {
@@ -293,8 +329,16 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 };
                 remembered.push(Box::new(move |c| c.handover = claude.clone()));
             }
+            "--browser" => {
+                let on = misan_tui::browser(&value()?)?;
+                if let Some(why) = misan_harness::tools::browser::missing().filter(|_| on) {
+                    return Err(why.into());
+                }
+                remembered.push(Box::new(move |c| c.browser = on));
+            }
             "--home" => args.home = Some(value()?.into()),
-            "--database" => args.database = Some(std::path::absolute(value()?)?),
+            "--database" => args.database = Some(value()?),
+            "--database-password-env" => args.password_env = Some(value()?),
             "--project" => {
                 let folder = PathBuf::from(value()?);
                 if folder.exists() && !folder.is_dir() {
@@ -307,10 +351,10 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "--command" => args.commands.push(value()?),
             "--continue" => args.newest = true,
             "-h" | "--help" => args.help = true,
-            "upkeep" | "goal" | "try" | "finish" | "report" | "stats" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
+            "upkeep" | "goal" | "try" | "finish" | "report" | "stats" | "check" | "costs" | "requests" | "traffic" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
-            _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
+            _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name)).into()),
         }
     }
     let home = match &args.home {
@@ -324,6 +368,10 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
 fn changed(before: &Choices, changes: &Changes) -> Choices {
     let mut chosen = before.clone();
     changes.remembered.iter().for_each(|set| set(&mut chosen));
+    // Before all else, since that is another service, which gets no key of the one before.
+    if chosen.api == Some(Kind::Ollama) && chosen.url.is_none() && (changes.names_api || before.url.is_none()) {
+        chosen.url = Some(OLLAMA.into());
+    }
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
         chosen.passed = false;
@@ -334,6 +382,10 @@ fn changed(before: &Choices, changes: &Changes) -> Choices {
     // The key of one service is not for another.
     if chosen.url != before.url && !changes.names_key {
         chosen.key_env = None;
+    }
+    // Nor does another one have the same interface.
+    if chosen.url != before.url && !changes.names_api {
+        chosen.api = None;
     }
     chosen
 }
@@ -380,8 +432,7 @@ fn is_same_but_cleared(a: &Choices, b: &Choices) -> bool {
 fn database(home: &Path, args: &Args) -> Result<Base, Failure> {
     let projects: Vec<_> = args.project.iter().map(PathBuf::as_path).collect();
     let tell = |t: &str| eprintln!("{}", misan_tui::clean(t));
-    let start = if args.what == What::Accept { Base::accept } else { Base::start };
-    start(home, args.database.as_deref(), &projects, &tell).map_err(|e| {
+    Base::begin(home, &args.wanted, &projects, args.what == What::Accept, &tell).map_err(|e| {
         // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
         let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
         format!("{e}{more}").into()
@@ -408,12 +459,15 @@ struct Window(Assistant, Choices, Option<String>, Option<OwnGoals>);
 struct OwnGoals(Desk, Arc<Apart>);
 
 /// Lets a goal ask in the conversation that the window shows, beside what that has anyway.
-struct Asks(Arc<Apart>, Arc<dyn Beside>);
+struct Asks(Arc<dyn Beside>, Arc<dyn Beside>);
 
 impl Beside for Asks {
     fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-        self.0.shows(user.clone());
-        self.1.user(user)
+        self.1.user(self.0.user(user))
+    }
+    fn shown(&self) {
+        self.0.shown();
+        self.1.shown();
     }
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
         self.1.model(model)
@@ -447,7 +501,7 @@ impl Program for Window {
     }
     fn beside(&self) -> Arc<dyn Beside> {
         match &self.3 {
-            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.clone(), self.0.beside())),
+            Some(OwnGoals(_, apart)) => Arc::new(Asks(apart.beside(), self.0.beside())),
             None => self.0.beside(),
         }
     }
@@ -457,41 +511,48 @@ impl Program for Window {
             None => Box::pin(std::future::pending()),
         }
     }
-    fn commands(&self) -> &'static [misan_tui::Command] {
-        const OWN: &[misan_tui::Command] = &[
-            misan_tui::Command::new("learned", "", "what the assistant learned lately"),
-            misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
-            misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
-            misan_tui::Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"),
-        ];
-        match (self.0.grows(), self.3.is_some()) {
-            (true, true) => OWN,
-            (true, false) => &OWN[..2],
-            (false, true) => &OWN[2..],
-            (false, false) => &[],
+    fn commands(&self) -> Vec<misan_tui::Command> {
+        let mut all = vec![];
+        if self.0.keep().is_some() {
+            all.extend([misan_tui::own::TOOLS, misan_tui::own::SERVERS]);
         }
+        all.push(misan_tui::Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"));
+        if self.0.grows() {
+            all.push(misan_tui::Command::new("learned", "", "what the assistant learned lately"));
+            all.push(misan_tui::Command::new("undo-learned", "number", "take back something that it learned"));
+        }
+        if self.3.is_some() {
+            all.push(misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"));
+            all.push(misan_tui::Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
+        }
+        all
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
-        let goals = self.3.as_ref().filter(|_| ["goal", "targets"].contains(&&*name)).map(|g| g.0.clone());
+        let goals = self.3.as_ref().filter(|_| ["goal", "targets"].contains(&&*name)).map(|g| (g.0.clone(), g.1.clone()));
         Box::pin(async move {
-            if let Some(goals) = goals {
-                if name == "targets" {
-                    return assistant.targets(&rest, &goals).await;
-                }
-                return goals.command(&rest).await;
+            if let Some((goals, apart)) = goals {
+                let text = if name == "targets" { assistant.targets(&rest, &goals).await? } else { goals.command(&rest).await? };
+                // To whatever conversation the window shows by then: the user has to see what they say yes to next.
+                apart.say(&text);
+                return Ok(String::new());
             }
             // A review may hold the lock on the files.
-            let work = move || if name == "learned" { Ok(assistant.learned()) } else { assistant.undo_learned(&rest) };
+            let work = move || match (name.as_str(), assistant.keep()) {
+                ("tools", Some(k)) => k.for_tools(&rest),
+                ("mcp", Some(k)) => k.for_servers(&rest),
+                ("traffic", _) => assistant.show_traffic(&rest),
+                ("learned", _) => Ok(assistant.learned()),
+                ("undo-learned", _) => assistant.undo_learned(&rest),
+                _ => Err(format!("This program does not offer /{name}.")),
+            };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
         })
     }
     fn models(&self) -> BoxFuture<'_, Result<Vec<String>, String>> {
         Box::pin(async {
-            let Some(url) = &self.1.url else { return Ok(self.1.model.iter().cloned().collect()) };
-            let service = Http::new(Api::ChatCompletions, url, "");
-            let service = if let Some(key) = &self.2 { service.key(key) } else { service };
-            self.1.sizes.models(&service).await.map_err(|e| e.to_string())
+            let Some(service) = self.1.connection("", self.2.as_deref()) else { return Ok(self.1.model.iter().cloned().collect()) };
+            service.models().await.map_err(|e| e.to_string())
         })
     }
 }
@@ -539,10 +600,14 @@ fn cleared(assistant: Assistant, resume: Option<&str>) -> Result<Assistant, Fail
 
 /// Does this one thing with the goals, and stays until what it began is over.
 async fn goal(assistant: Assistant, order: Order) -> Result<(), Failure> {
-    let says = |t: &str| println!("{}", misan_tui::clean(t));
+    // Whoever reads it can be gone, such as after `| head`. The work goes on.
+    let says = |t: &str| _ = std::io::Write::write_all(&mut std::io::stdout(), format!("{}\n", misan_tui::clean(t)).as_bytes());
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = assistant.goals("misan-assistant goal ", user, says).await?;
+    let at = terminal.clone();
+    // Not between a question and its answer: a text of an agent there could look like another question.
+    let beside = move |t: &str| at.as_ref().map_or_else(|| says(t), |at| at.when_free(t, says));
+    let desk = assistant.goals("misan-assistant goal ", user, beside).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
@@ -605,29 +670,35 @@ fn needs_database(home: &Path, args: &Args, before: &Choices, chosen: &Choices, 
     let (was, is) = (before.service(), chosen.service());
     // What is cleared changes for all programs, or is that of another service now. Without a database, the file has it all, but only
     // for one service.
-    let lists = || match has_lists(home, args)? {
-        true => Ok::<_, Failure>(is.is_some() && (was != is || !changes.clearing.is_empty())),
-        false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
+    let lists = || {
+        // Before a look at the database, which can be missing.
+        if was == is && changes.clearing.is_empty() {
+            return Ok(false);
+        }
+        match has_lists(home, args)? {
+            true => Ok::<_, Failure>(is.is_some() && (was != is || !changes.clearing.is_empty())),
+            false => Ok(was.is_some() && was != is && !before.cleared.is_empty()),
+        }
     };
     Ok(match args.what {
-        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Goal(..) | What::Accept => true,
+        What::Talk | What::Due | What::Retry | What::Clear(Some(_)) | What::Accept | What::Goal(..) => true,
         // Only a service has to be cleared for what it gets.
         What::Try(_) => (is.is_some() && !chosen.off.contains(&Part::Clearance)) || lists()?,
-        What::Report => Base::has_old(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
-        What::Costs => cloud::has_old_count(home) || Base::is_there(home, args.database.as_deref())? || lists()?,
+        What::Report => Base::has_old(home) || Base::is_there(home, &args.wanted)? || lists()?,
+        What::Costs => cloud::has_old_count(home) || Base::is_there(home, &args.wanted)? || lists()?,
         What::Clear(None) => has_lists(home, args)? || lists()?,
-        What::Hourly(_) | What::Stats | What::Rules(_) | What::Requests(_) | What::Finish(_) => lists()?,
+        What::Hourly(_) | What::Stats | What::Check | What::Rules(_) | What::Requests(_) | What::Traffic(_) | What::Finish(_) => lists()?,
     })
 }
 
 /// Whether anything can be cleared that the file with the choices doesn't know.
 fn has_lists(home: &Path, args: &Args) -> Result<bool, Failure> {
-    Ok(home.join("clearance/book.json").exists() || Base::is_there(home, args.database.as_deref())?)
+    Ok(home.join("clearance/book.json").exists() || Base::is_there(home, &args.wanted)?)
 }
 
 fn start() -> Result<(), Failure> {
     let all: Vec<_> = std::env::args().skip(1).collect();
-    let (args, home, changes) = read(&all)?;
+    let (mut args, home, changes) = read(&all)?;
     if args.help {
         println!("{HELP}");
         return Ok(());
@@ -640,6 +711,8 @@ fn start() -> Result<(), Failure> {
         // What can't be meant is told before anything is remembered or started.
         Order::of(text, parts)?;
     }
+    // Before there are other threads or any command, which must not get the password.
+    args.wanted = Base::wanted(&home, args.database.as_deref(), args.password_env.as_deref())?;
     let alone = Choices::alone(&home)?;
     let before = Choices::read(&home)?;
     let mut choices = changed(&before, &changes);
@@ -647,7 +720,7 @@ fn start() -> Result<(), Failure> {
     if !needs && args.database.is_some() {
         return Err("This needs no database, so --database would do nothing. Give it when you talk with the assistant.".into());
     }
-    if args.what == What::Due && !Base::is_there(&home, args.database.as_deref())? {
+    if args.what == What::Due && !Base::is_there(&home, &args.wanted)? {
         // Nobody would see what the set-up tells, nor why it takes a while.
         let at = args.home.as_ref().map(|h| format!(" --home \"{}\"", h.display())).unwrap_or_default();
         return Err(format!("The assistant has no database yet. Start it once by hand, which sets that up: misan-assistant{at}").into());
@@ -685,7 +758,8 @@ fn start() -> Result<(), Failure> {
     }
     choices = chosen;
     tell_new(&before, &choices);
-    let is_new = (&before.model, &before.url, &before.key_env) != (&choices.model, &choices.url, &choices.key_env);
+    let of = |c: &Choices| (c.model.clone(), c.url.clone(), c.api, c.key_env.clone());
+    let is_new = of(&before) != of(&choices);
     match keys {
         Some(keys) => with_model(args, &base, choices, keys, is_new),
         None => with_database(&args, &base, &choices),
@@ -738,11 +812,19 @@ fn without_database(args: &Args, home: &Path, choices: &Choices) -> Result<(), F
         What::Costs => println!("{}", misan_tui::clean(&cloud::costs(home, None, offset())?)),
         What::Clear(_) => show_cleared(choices.service().map(|s| (s, choices.cleared.iter().cloned().collect())).into_iter().collect()),
         What::Stats => println!("{}", misan_tui::clean(&stats(home)?)),
+        What::Check => check(home, choices)?,
         What::Requests(to) => {
             if let Some(days) = to {
                 requests::set(home, *days)?;
             }
             println!("{}", misan_tui::clean(&requests::status(home)?));
+        }
+        What::Traffic(to) => {
+            let folder = home.join(misan_assistant::TRAFFIC);
+            if let Some(days) = to {
+                setting::set(&folder, *days)?;
+            }
+            println!("{}", setting::status(&folder)?);
         }
         What::Finish(proof) => println!("{}", misan_tui::clean(&misan_assistant::trial::finish(home, proof)?)),
         What::Rules(forget) => {
@@ -809,9 +891,9 @@ struct Keys {
 impl Keys {
     fn take(home: &Path, choices: &Choices) -> Result<Keys, Failure> {
         // Without the name, since somebody may have put the key itself there.
-        let variable = |file| move |name: &str| std::env::var(name).map_err(|_| format!("The variable that key_env in {file} names is not set."));
+        let variable = |file| move |name: &str| std::env::var(name).map(|k| k.trim().to_string()).map_err(|_| format!("The variable that key_env in {file} names is not set."));
         let cloud = Cloud::read(home, variable("cloud.json"))?;
-        let reviewers = Reviewers::read(home, variable("reviewers.json"))?;
+        let reviewers = Reviewers::beside(home, choices, variable("reviewers.json"))?;
         // Without the key it only can't search, which is no reason not to start.
         let (search, key_of_search) = search::read(home, |name| std::env::var(name).ok())?.unzip();
         // Before there are other threads. The commands of the agent must not get the keys.
@@ -819,7 +901,8 @@ impl Keys {
             Some(name) => {
                 let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
                 std::env::remove_var(name);
-                Some(key)
+                // Without a line break at its end, so that it is also hidden where it stands without one.
+                Some(key.trim().to_string())
             }
             None => None,
         };
@@ -831,6 +914,19 @@ impl Keys {
         others.filter(|n| !of_claude(n)).for_each(|name| std::env::remove_var(name));
         Ok(Keys { key, model, cloud, reviewers, search })
     }
+}
+
+/// Tests the connection to the model, held to the switch for local models only as all else is.
+fn check(home: &Path, choices: &Choices) -> Result<(), Failure> {
+    let key = choices.key_env.as_ref().map(|n| std::env::var(n).map_err(|_| format!("The variable {n} is not set."))).transpose()?;
+    let name = choices.model.as_deref().ok_or("Say with --model which model to check.")?;
+    let service = choices.connection(name, key.as_deref()).ok_or("The check needs --api ollama.")?;
+    let kept = requests::open(home)?;
+    let found = Asker { requests: kept.clone(), ..Asker::default() }.asks(choices.under(service.check()));
+    let found = runtime()?.block_on(found);
+    tell(kept);
+    println!("{}", misan_tui::clean(&found?.to_string()));
+    Ok(())
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -934,7 +1030,10 @@ fn offset() -> i32 {
 }
 
 fn main() -> ExitCode {
-    match start() {
+    let done = start();
+    // Before anything is printed, which fails if the terminal is gone.
+    misan_assistant::let_go();
+    match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("{}", misan_tui::clean(&e.to_string()));
@@ -951,6 +1050,18 @@ mod tests {
         let (args, home, changes) = read(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
         let chosen = choose(&before, &changes, |_| Ok(vec![]))?;
         Ok((args, home, chosen))
+    }
+
+    /// Without --url too, it is another service.
+    #[test]
+    fn the_key_of_claude_does_not_go_to_ollama() {
+        let claude = Choices { key_env: Some("CLAUDE".into()), model: Some("m".into()), passed: true, ..Choices::default() };
+        let (_, _, c) = given(&["--api", "ollama"], claude).unwrap();
+        assert_eq!((c.url.as_deref(), c.key_env, c.passed), (Some(OLLAMA), None, false));
+        let (_, _, c) = given(&["--api", "ollama", "--key-env", "MINE"], Choices::default()).unwrap();
+        assert_eq!((c.api, c.key_env.as_deref()), (Some(Kind::Ollama), Some("MINE")));
+        let e = given(&["--database=postgresql://ann:zebra@localhost/x"], Choices::default()).unwrap_err().to_string();
+        assert!(e.contains("--database") && !e.contains("zebra"), "{e}");
     }
 
     #[test]
@@ -971,7 +1082,7 @@ mod tests {
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
         let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
         let w = window(&c);
-        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["learned", "undo-learned"]);
+        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "traffic", "learned", "undo-learned"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
         let learned = Learned::new(&home.path().join("agents/assistant"), 0);
         let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
@@ -981,8 +1092,11 @@ mod tests {
         assert!(w.command("undo-learned", "").await.unwrap_err().contains("NUMBER"));
         w.command("undo-learned", &id.to_string()).await.unwrap();
         assert_eq!(learned.read(SELF), None);
-        // With nothing that it could learn, there is no command for it.
-        assert!(window(&Choices { off: vec![Part::Character, Part::Skills], ..c }).commands().is_empty());
+        // With nothing that it could learn, there is no command for it. The same goes for tools.
+        let names = |off| window(&Choices { off, ..c.clone() }).commands().iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(vec![Part::Character, Part::Skills, Part::Tools]), ["traffic"]);
+        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp", "traffic"]);
+        assert_eq!(names(vec![Part::Tools]), ["traffic", "learned", "undo-learned"]);
     }
 
     #[test]

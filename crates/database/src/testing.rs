@@ -4,7 +4,7 @@
 //! The first run fetches PostgreSQL. After that, no network is needed.
 
 use crate::{files, link, wait, Error, Place, Server, MOST};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use tokio_postgres::Client;
@@ -12,6 +12,19 @@ use tokio_postgres::Client;
 static SERVER: Mutex<Weak<Server>> = Mutex::new(Weak::new());
 /// The databases of this run, each with the folder that it is for.
 static MADE: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
+
+/// The steps by which each part made its tables in this run.
+static STEPS: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn note_steps(part: &str, steps: &[&str]) {
+    let mut all = STEPS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.insert(part.into(), steps.iter().map(|s| s.to_string()).collect());
+}
+
+/// Those steps, by the names of the parts that were opened so far. So a test needs no way into the parts to try them at each age.
+pub fn steps() -> BTreeMap<String, Vec<String>> {
+    STEPS.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 /// Where the server of this run lies, and the program files for all of them.
 pub fn folder() -> PathBuf {
@@ -112,6 +125,14 @@ impl Own {
         let config = self.place().config("address", "");
         let password = String::from_utf8(config.get_password().unwrap().to_vec()).unwrap();
         format!("postgresql://{}:{password}@127.0.0.1:{port}/postgres", config.get_user().unwrap())
+    }
+
+    /// Makes a user with this password and a database `misan` of theirs, as somebody has it on a server of their own. Gives its address,
+    /// without the password.
+    pub fn of_user(&self, user: &str, password: &str) -> String {
+        beside(&self.place(), &format!("CREATE ROLE {user} LOGIN PASSWORD '{password}'"));
+        beside(&self.place(), &format!("CREATE DATABASE {user}_misan OWNER {user}"));
+        format!("postgresql://{user}@localhost:{}/{user}_misan", self.port())
     }
 
     /// As in a crash, with all of its processes. Else a line that is there already can go on for a moment.
@@ -236,7 +257,7 @@ pub fn place(folder: &Path) -> Place {
         let _ = run(&client, &format!("COMMENT ON DATABASE {name} IS '{}'", folder.to_string_lossy().replace('\'', "''")));
         made.insert(folder.into(), name.clone());
     }
-    Place { server: Some(server), named: None, database: name }
+    Place { server: Some(server), named: None, database: name, mark: Arc::default() }
 }
 
 fn aside(place: &Place) -> Client {
@@ -253,6 +274,12 @@ pub fn ask(place: &Place, sql: &str) -> Vec<String> {
     let client = aside(place);
     let rows = wait(client.query(sql, &[]), MOST).unwrap().unwrap();
     rows.iter().map(|r| r.get(0)).collect()
+}
+
+/// All that is in the tables, to look for something that must not be there.
+pub fn whole(place: &Place) -> String {
+    let tables = "SELECT table_to_xml(oid, true, false, '')::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace AND relkind IN ('r', 'p')";
+    ask(place, tables).concat()
 }
 
 /// The folder with the files of its tables, with all in it that was written so far. Only for a server of ours.

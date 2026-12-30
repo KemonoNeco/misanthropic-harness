@@ -600,20 +600,13 @@ pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.lines(|a| format!("{a}{}", place(a))).join("\n")
     );
-    let question = Question {
-        tool: "SecurityTest".into(),
-        input: json!(list),
-        effects: vec![],
-        why: Why::AlwaysAsks,
-        paths: vec![],
-        says: Some(says),
-        heard_others: false,
-        by: None,
-    };
+    // It holds for the whole session, so no model may answer it for the user.
+    let question = Question { says: Some(says), lasts: true, ..Question::new("SecurityTest", json!(list), Why::AlwaysAsks) };
     match user.ask(&question).await {
         Answer::Yes => from.agrees(agreed).map(|()| list),
         Answer::No => Err("The user didn't agree to the test, so it did not begin.".into()),
         Answer::NoBecause(why) => Err(format!("The user didn't agree to the test, so it did not begin: {why}")),
+        Answer::YesBy(_) => Err("A test needs the yes of the user in person, and only a model said yes, so it did not begin.".into()),
         Answer::Nobody => Err("A test needs the user's yes, and nobody is there to give it.".into()),
     }
 }

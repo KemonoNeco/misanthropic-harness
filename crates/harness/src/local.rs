@@ -16,6 +16,7 @@ use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
 use crate::requests::Note;
 use crate::store::{Old, Store};
 use futures::future::BoxFuture;
+use misan_database::Database;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect, Client, ClientBuilder, Url};
 use serde::{Deserialize, Serialize};
@@ -146,6 +147,19 @@ impl LocalOnly {
         LocalOnly::saved(&store.read(store.get(session)?)?)
     }
 
+    /// Whether one of these saved sessions was saved with the switch on. For a program that opens no session, but shows what came of them.
+    /// Those that aren't in this database say nothing.
+    pub fn is_on_in(db: &Database, sessions: &[String]) -> Result<bool, misan_database::Error> {
+        db.look(|w| {
+            if w.rows("SELECT 1 WHERE to_regclass('state') IS NOT NULL", &[])?.is_empty() {
+                return Ok(false);
+            }
+            // What can't be read is no reason to take it for off.
+            let found = w.rows("SELECT data FROM state WHERE key = $1 AND session = ANY($2)", &[&KEY, &sessions])?;
+            Ok(found.iter().any(|r| !matches!(serde_json::from_str(r.get(0)), Ok(None::<LocalOnly>))))
+        })
+    }
+
     /// If this can't be read, the session does not start, so that nobody gets around the switch by a damaged one.
     pub(crate) fn saved(old: &Old) -> io::Result<Option<LocalOnly>> {
         Ok(old.state::<Option<LocalOnly>>(KEY)?.flatten())
@@ -228,12 +242,16 @@ pub(crate) fn passed_on(model: &str, place: &str) -> Result<(), ModelError> {
     LocalOnly::now().map_or(Ok(()), |l| l.check(place)).map_err(refused)
 }
 
-/// The same for one whose name says it, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. It holds whatever interface it is asked by.
-/// Gives whether it is such a one, which the user then allows.
+/// Whether the name of a model says that Ollama passes it on to its maker, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. Then what
+/// it is asked leaves this computer, although the server is on it.
+pub fn is_cloud_name(model: &str) -> bool {
+    let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.trim().to_lowercase());
+    tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud"))
+}
+
+/// Refuses such a one, whatever interface it is asked by, unless the user trusts that. Gives whether it is one.
 pub(crate) fn cloud_by_name(model: &str) -> Result<bool, ModelError> {
-    let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.to_lowercase());
-    let is_one = tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud"));
-    if is_one { passed_on(model, OLLAMA).map(|()| true) } else { Ok(false) }
+    if is_cloud_name(model) { passed_on(model, OLLAMA).map(|()| true) } else { Ok(false) }
 }
 
 /// The same by what `/api/show` of Ollama says about the model, whatever the user called it. Gives whether the server runs it itself.
@@ -241,7 +259,10 @@ pub(crate) fn runs_itself(model: &str, about: &Value) -> Result<bool, ModelError
     let said = |field: &str| about[field].as_str().filter(|t| !t.is_empty());
     match (said("remote_host"), said("remote_model")) {
         (None, None) => Ok(true),
-        (at, _) => passed_on(model, at.unwrap_or(OLLAMA)).map(|()| false),
+        (at, _) => passed_on(model, at.unwrap_or(OLLAMA)).map(|()| false).map_err(|e| {
+            // Programs that treat a model here in another way than one elsewhere go by the name.
+            error(format!("{} Its name should say so, by an end such as :cloud", e.message))
+        }),
     }
 }
 
@@ -385,6 +406,17 @@ mod tests {
         }
         let said = LocalOnly::default().check("https://me:hidden@api.example.com/v1?key=alsohidden").unwrap_err();
         assert!(said.contains("api.example.com") && !said.contains("hidden"), "{said}");
+    }
+
+    /// A server on this computer that passes the model on makes it none of this computer, with or without the switch.
+    #[test]
+    fn a_model_in_the_cloud_of_ollama_does_not_count_as_local() {
+        use crate::model::ollama::Ollama;
+        for (name, local) in [("m", true), ("m:8b", true), ("cloud", true), ("m:cloud", false), ("me/m:8b-Cloud", false)] {
+            let url = "http://127.0.0.1:11434";
+            assert_eq!(Http::new(Api::ChatCompletions, url, name).is_local(), local, "{name}");
+            assert_eq!(Ollama::new(url, name).is_local(), local, "{name}");
+        }
     }
 
     #[test]

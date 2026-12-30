@@ -1,5 +1,5 @@
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk};
 use misan_plugin_example::again::Again;
 use misan_testkit::{calls, Kit};
 use serde_json::json;
@@ -47,4 +47,24 @@ async fn an_allowed_command_runs_again_without_a_question_until_the_session_ends
     // Whoever skips the question is asked each time, and the command still runs.
     let done = skips.run([run("echo a"), run("echo a")], [Answer::Yes, Answer::Yes]).await;
     assert!(done.asked.len() == 2 && done.results.iter().all(|r| !r.error), "{:?}", done.results);
+}
+
+/// Types a password when asked for one.
+struct Types;
+
+impl Approver for Types {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::No })
+    }
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async { Some(Secret::new(format!("for {}", ask.program))) })
+    }
+}
+
+/// Else a terminal would say that nobody wanted to type it.
+#[tokio::test]
+async fn a_question_for_a_password_gets_to_the_user() {
+    let user = Again::default().asks(Arc::new(Types));
+    let ask = SecretAsk { what: "a test".into(), program: "sudo ls".into(), sent: vec![], agent_wrote: vec![], may_show: false, heard_others: false };
+    assert_eq!(user.secret(&ask).await.map(|s| s.reveal().to_string()).as_deref(), Some("for sudo ls"));
 }

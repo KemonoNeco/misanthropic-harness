@@ -15,7 +15,7 @@ use crate::{lock, mark, Error, Task};
 use misan_database::Work;
 use futures::future::BoxFuture;
 use misan_harness::agent::wrap_up_time;
-use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
+use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::tools::cut;
 use misan_harness::used::Used;
@@ -808,6 +808,17 @@ impl Approver for Asks {
             let what = all.iter().map(|c| c.question.as_str()).collect::<Vec<_>>().join(" / ");
             let mut asked = Asked(&self.missed, Some(what));
             let answer = self.user.choose(all).await;
+            if answer.is_none() { asked.is_missed() } else { asked.answered() }
+            answer
+        })
+    }
+
+    fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async move {
+            // The terminal runs meanwhile.
+            let _waits = Waits::new(&self.meter.clock, true);
+            let mut asked = Asked(&self.missed, Some(format!("A password for {}: {}", ask.program, ask.what)));
+            let answer = self.user.secret(ask).await;
             if answer.is_none() { asked.is_missed() } else { asked.answered() }
             answer
         })

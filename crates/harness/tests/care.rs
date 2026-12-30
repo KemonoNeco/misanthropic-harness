@@ -337,3 +337,26 @@ async fn calls_made_at_once_do_not_end_the_turn_before_the_warning_was_seen() {
     let end = s.go().await;
     assert!(matches!(&end, Ended::EndedBy { plugin, .. } if plugin == loops::NAME), "{end:?}");
 }
+
+/// Of issue 206: `-` is a part of many keys, so one right behind a short option was no key.
+#[test]
+fn a_key_right_behind_a_short_option_is_seen() {
+    let key = format!("ghp_{}", "a1b2".repeat(9));
+    for text in [format!("curl -u{key} x"), format!("x -p{key}"), format!("x -H{key}")] {
+        assert!(misan_harness::secrets::has_secret(&text), "{text}");
+    }
+    assert!(!misan_harness::secrets::has_secret("-uno-name-that-only-looks-like-one-at-all"));
+}
+
+/// Issue 189: a new description or time limit made it another call, and so did the name of the file with a long output.
+#[tokio::test]
+async fn the_same_command_with_other_words_beside_it_is_a_circle_too() {
+    let long = |i: usize| calls(&[("Bash", json!({"command": "seq 9000", "description": format!("Try {i}"), "timeout": 9_000 + i}))]);
+    let mut s = set((0..9).map(long).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert!(matches!(s.go().await, Ended::EndedBy { .. }));
+    assert_eq!(s.model.sent.lock().unwrap().len(), 5);
+    // Another command is none, nor is the same one with another result.
+    let other = |i: usize| calls(&[("Bash", json!({"command": format!("seq {}", 9_000 + i), "description": "Count"}))]);
+    let mut s = set((0..7).map(other).chain([says("done")]).collect(), |c| c.settings = c.settings.clone().allow("Bash").unwrap()).await;
+    assert_eq!(s.go().await, Ended::Answer("done".into()));
+}

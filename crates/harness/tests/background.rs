@@ -273,12 +273,13 @@ async fn an_output_file_has_a_largest_size() {
 #[tokio::test]
 async fn output_that_arrives_in_pieces_stays_readable() {
     let mut s = allowed().await;
-    let c = "printf 'a\\xc3'; until [ -e go ]; do sleep 0.05; done; printf '\\xa9 \\xff\\n'";
+    // What could be the start of a key of the environment is held back until more comes. None begins with a space.
+    let c = "printf 'a \\xc3'; until [ -e go ]; do sleep 0.05; done; printf '\\xa9 \\xff\\n'";
     let (_, file) = s.start("Bash", c).await;
-    s.read_until(&file, "a").await;
+    s.read_until(&file, "a ").await;
     s.go();
     s.news().await;
-    s.read_until(&file, "aé \u{fffd}").await;
+    s.read_until(&file, "a é \u{fffd}").await;
 }
 
 #[tokio::test]

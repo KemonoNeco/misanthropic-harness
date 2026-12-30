@@ -1,14 +1,17 @@
 //! Goals of the user in the assistant: `/goal` in its window, `misan-assistant goal` without one, and what a chat may do with them.
 
-use crate::{Assistant, Part, Parts};
+use crate::{Assistant, Part, Parts, BROWSER};
 use misan_harness::features::Feature;
 use misan_harness::guard::Approver;
 use misan_harness::plugin::Plugin;
 use misan_harness::settings::display;
+use misan_harness::tools::browser;
 use misan_harness::model::Model;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Prepare, Prepared, TaskId};
 use misan_plugin_habits::Habits;
+use misan_plugin_scripts::Scripts;
+use misan_plugin_terminal::Terminals;
 use misan_plugin_upkeep::Upkeep;
 use misan_plugin_security::{as_goal, Targets, Tests};
 use std::path::Path;
@@ -89,10 +92,12 @@ impl House for Rooms {
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let p = &self.parts;
         let service = p.choices.service();
+        let mut withheld = false;
         if let (Some(c), Some(s)) = (&p.clearance, &service) {
             if let Some(f) = c.missing(s, project, false).map_err(|e| e.to_string())?.first() {
                 return Err(format!("{s} may not see what is in {}. This allows it: misan-assistant clear {s} \"{}\"", display(f), display(f)));
             }
+            withheld = !c.withheld(s).map_err(|e| e.to_string())?.is_empty();
         }
         let (parts, user, folder) = (p.clone(), self.user.clone(), project.to_path_buf());
         let make: Make = Arc::new(move |model| {
@@ -102,7 +107,8 @@ impl House for Rooms {
             (c.agents, c.agent, c.shapes_self) = (None, None, false);
             if parts.choices.has(Part::Undo) {
                 let kept = parts.kept()?;
-                c.plugins.push(Arc::new(kept.undo));
+                // Else its list would name what the user wrote in conversations.
+                c.plugins.push(Arc::new(kept.undo.apart()));
                 c.plugins.extend(kept.fence.ok().map(|f| Arc::new(f) as Arc<dyn Plugin>));
             }
             if parts.choices.has(Part::Rules) {
@@ -113,17 +119,34 @@ impl House for Rooms {
             Ok(c)
         });
         let (parts, upkeep, at) = (p.clone(), self.upkeep.clone(), service.clone());
-        let prepare: Prepare = Arc::new(move |mut c, _| {
-            // What the assistant does by itself waits meanwhile, since both would want the same model.
-            c.model = upkeep.iter().fold(c.model, |m, u| u.watches(m));
-            if let Some(clearance) = &parts.clearance {
-                c = clearance.session(false).guards(c, |_| at.clone());
-            }
-            Ok(Prepared { config: c, shows: None })
-        });
-        let prepare = match (goal, &self.tests) {
-            (Some(goal), Some(tests)) => tests.around(goal, prepare),
-            _ => prepare,
+        // Only workers have what the user agreed to for the goal. The planner judges too, and asks.
+        let prepare = |worker_of: Option<i64>| -> Prepare {
+            let (parts, upkeep, at) = (parts.clone(), upkeep.clone(), at.clone());
+            Arc::new(move |mut c, _| {
+                // What the assistant does by itself waits meanwhile, since both would want the same model.
+                c.model = upkeep.iter().fold(c.model, |m, u| u.watches(m));
+                if let Some(clearance) = &parts.clearance {
+                    c = clearance.session(false).guards(c, |_| at.clone());
+                }
+                if parts.choices.browser {
+                    browser::add(&mut c, &parts.home.join(BROWSER))?;
+                }
+                if parts.choices.has(Part::Terminal) {
+                    c.plugins.push(Arc::new(Terminals));
+                }
+                if parts.choices.has(Part::Tools) {
+                    c.plugins.push(Arc::new(Scripts));
+                    // The agent may have written into its tools what it learned in folders that the service may not see.
+                    if withheld { parts.keep.serves_goal(&mut c, worker_of) } else { parts.keep.joins_goal(&mut c, worker_of) }
+                }
+                Ok(Prepared { config: c, shows: None })
+            })
+        };
+        let tests = self.tests.clone();
+        // On top of all else, so that a test has the tools of a test and no others.
+        let prepare = |worker_of: Option<i64>| match (goal, &tests) {
+            (Some(goal), Some(tests)) => tests.around(goal, prepare(worker_of)),
+            _ => prepare(worker_of),
         };
         let name = p.model.name().to_string();
         let is_local = p.choices.is_local();
@@ -141,17 +164,19 @@ impl House for Rooms {
             },
             None => None,
         };
-        let hand = Hand { local: is_local, service, paid, prepare, ..Hand::local(&name, p.model.clone()) };
-        let crew = Crew::new(make, Hand { name: format!("{name} as the planner"), ..hand.clone() }, vec![Hand { name: format!("{name} as the worker"), ..hand }]);
-        Ok(Crew { money, ..crew })
+        let hand = Hand { local: is_local, service, paid, ..Hand::local(&name, p.model.clone()) };
+        let planner = Hand { name: format!("{name} as the planner"), prepare: prepare(None), ..hand.clone() };
+        let worker = Hand { name: format!("{name} as the worker"), prepare: prepare(goal.map(|g| g.0)), ..hand };
+        Ok(Crew { money, ..Crew::new(make, planner, vec![worker]) })
     }
 
     fn begins(&self, goal: TaskId) {
-        // Its list is taken anew each time that the user says to go on.
-        self.is_over(goal);
+        self.parts.keep.begins(goal.0);
+        // The list of a test is taken anew each time that the user says to go on.
+        self.tests.iter().for_each(|t| t.is_over(goal));
     }
-
     fn is_over(&self, goal: TaskId) {
+        self.parts.keep.is_over(goal.0);
         self.tests.iter().for_each(|t| t.is_over(goal));
     }
 
@@ -164,6 +189,7 @@ impl Assistant {
     /// The goals of this home, for a program in which the user can start them. `before` is what they type before a command, `user` answers what
     /// the work asks, and `tell` shows them what it says.
     pub async fn goals(&self, before: &str, user: Arc<dyn Approver>, tell: impl Fn(&str) + Send + Sync + 'static) -> Result<Desk, String> {
+        self.parts.keep.has_goals();
         let (goals, tell) = (self.own_goals().await?, Arc::new(tell) as Arc<dyn Fn(&str) + Send + Sync>);
         let says = tell.clone();
         let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, self.parts.shared.clone(), goals, user.clone(), move |t| says(t))));

@@ -821,7 +821,7 @@ async fn a_service_that_hangs_is_left_for_the_next_one() {
     let hangs = |s: &Arc<Service>| *s.always.lock().unwrap() = Some(Does::Hangs);
     let case = Case {
         user_messages: vec!["do it".into()], earlier_calls: vec![], tool: "Bash".into(), input: json!({}), files: vec![], project: "p".into(),
-        paths: vec![], effects: vec![], says: None,
+        paths: vec![], effects: vec![], says: None, declined: vec![],
     };
     for a in [cloud("a", vec![]), local("a", vec![])] {
         hangs(&a);

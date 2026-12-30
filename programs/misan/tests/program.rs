@@ -17,12 +17,7 @@ fn service() -> (String, Receiver<String>) {
 
 /// One that says this to the body of each request.
 fn service_that(says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
-    service_at("127.0.0.1".parse().unwrap(), says)
-}
-
-/// At this address of the computer.
-fn service_at(ip: std::net::IpAddr, says: impl Fn(&str) -> String + Send + 'static) -> (String, Receiver<String>) {
-    let l = TcpListener::bind((ip, 0)).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", l.local_addr().unwrap());
     let (to, sent) = channel();
     std::thread::spawn(move || {
@@ -53,10 +48,40 @@ fn service_at(ip: std::net::IpAddr, says: impl Fn(&str) -> String + Send + 'stat
     (url, sent)
 }
 
+/// The figures of what went to the model are there, and all goes only by what the user said.
+#[test]
+fn web_requests_are_recorded_if_the_user_says_so() {
+    let (home, (url, _sent)) = (home(), service());
+    let sessions = home.path().join("sessions");
+    let traffic = home.path().join("sessions-traffic");
+    let run = |more: &[&str]| {
+        let all = [&["--model", "m", "--api", "chat", "--url", &url, "--sessions", sessions.to_str().unwrap(), "-p", "hello"], more].concat();
+        let (out, said, told) = misan(home.path(), &all);
+        assert!(out.status.success() && said.contains("fine"), "{said} {told}");
+    };
+    let shown = || {
+        let opened = misan_import::open(&sessions, None, &|_| {}).unwrap();
+        let db = misan_database::Database::open(opened.place.clone()).unwrap();
+        misan_plugin_traffic::Recording::for_days(&db, &traffic, None).unwrap().command("", 0).unwrap_or_else(|e| e)
+    };
+    run(&[]);
+    assert!(!traffic.exists() && shown().contains("not recorded"));
+    run(&["--traffic", "2"]);
+    let first = shown();
+    assert!(first.contains(&format!("model: POST {url}/chat/completions -> 200")) && !first.contains("hello"), "{first}");
+    // Off again, nothing new comes, and the old is still there for its time.
+    run(&[]);
+    assert_eq!(shown(), first);
+}
+
 /// Runs it in a home of its own. What it printed, and what it told beside that.
 fn misan(home: &Path, args: &[&str]) -> (Output, String, String) {
     std::fs::create_dir_all(home.join("project")).unwrap();
     let mut c = Command::new(env!("CARGO_BIN_EXE_misan"));
+    // Whoever runs the tests can have a proxy, and then no command is recorded.
+    for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] {
+        c.env_remove(name);
+    }
     let out = c.args(args).current_dir(home.join("project")).env("HOME", home).env("USERPROFILE", home).output().unwrap();
     let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
     let (said, told) = (text(&out.stdout), text(&out.stderr));
@@ -142,6 +167,20 @@ fn a_database_that_can_not_be_started_says_how_to_name_another_folder() {
     assert_eq!(names(dir.path()), ["project"]);
 }
 
+/// Then what the agent writes there would be in the project, and the program still has to work.
+#[test]
+fn it_works_in_the_folder_of_the_user_without_tools_by_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, sent) = service();
+    let project = dir.path().to_str().unwrap();
+    let (out, said, told) = misan(dir.path(), &["--model", "m", "--url", &url, "--api", "chat", "--project", project, "-p", "hello"]);
+    assert!(out.status.success() && said == "fine\n", "{told}");
+    let there = sent.recv().unwrap();
+    assert!(there.contains("ToolScript") && !there.contains("ToolDraft"));
+    let (_, _, _) = misan(dir.path(), &["--model", "m", "--url", &url, "--api", "chat", "-p", "hello"]);
+    assert!(sent.recv().unwrap().contains("ToolDraft"));
+}
+
 /// What a model says to a request, as a piece of its stream: a call of a tool, or a text.
 fn answer(body: &str) -> serde_json::Value {
     let r: serde_json::Value = serde_json::from_str(body).unwrap();
@@ -174,18 +213,17 @@ fn everybody(body: &str) -> String {
     format!("data: {piece}\n\ndata: [DONE]\n\n")
 }
 
-/// A model on another computer works on a goal once its price and a limit are named, and not before.
+/// A model on another computer works on no goal before its price and a limit are named, and the user saw where all that goes. That it then does is
+/// tested in the assistant.
 #[test]
 #[cfg(unix)]
-fn a_model_that_costs_money_works_on_a_goal_within_its_limit() {
-    // Sends nothing, and only tells the address of this computer in its network, which counts as elsewhere.
-    let me = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-    me.connect("192.0.2.1:9").expect("this test needs a computer with a network");
+fn a_model_that_costs_money_needs_a_price_a_limit_and_a_yes() {
     let home = home();
-    let (url, sent) = service_at(me.local_addr().unwrap().ip(), everybody);
+    // An address for documents, where nobody is. Nothing is sent there before the user said yes, so this needs no network.
+    let url = "http://192.0.2.1:9/v1";
     let sessions = home.path().join("sessions");
     let run = |more: &[&str]| {
-        let all = [more, &["--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--allow", "Bash(touch made)", "--sessions", sessions.to_str().unwrap()][..]].concat();
+        let all = [more, &["--model", "m", "--url", url, "--api", "chat", "--window", "60000", "--allow", "Bash(touch made)", "--sessions", sessions.to_str().unwrap()][..]].concat();
         misan(home.path(), &all)
     };
     let set = ["goal", "set", "Have a file", "--check", "test -f made"];
@@ -196,7 +234,6 @@ fn a_model_that_costs_money_works_on_a_goal_within_its_limit() {
     // The service gets what the goal needs of the project, so that is shown first, and nobody is there to say yes.
     let (out, _, told) = run(&[&set[..], &["--price", "1,2", "--money", "0.50"]].concat());
     assert!(!out.status.success() && told.contains("at most $0.50") && told.contains("Nobody is there to say yes"), "{told}");
-    assert_eq!(sent.try_iter().count(), 0);
 }
 
 /// A goal from the command line to its end, with all agents, over the same service as any session. Nobody sits at the terminal.
@@ -226,4 +263,62 @@ fn a_goal_is_set_on_the_command_line_and_worked_on_until_it_is_reached() {
     assert_eq!(sent.try_iter().count(), 0, "after {asked} requests nothing more was asked");
     let (out, said, _) = run(&["goal", "help"]);
     assert!(out.status.success() && said.contains("misan goal set TEXT") && said.contains("--freeze PATH"), "{said}");
+}
+
+/// What is asked of the web for a goal can be found by its sessions, whether a worker asked or a helper of it. What the goal rests on is there
+/// after the set time, and the rest is gone.
+#[test]
+#[cfg(unix)]
+fn requests_of_a_worker_and_its_helper_are_found_by_their_goal() {
+    use misan_harness::evidence::Evidence;
+    use std::time::{Duration, SystemTime};
+    let home = home();
+    let (web, heard) = service_that(|body| format!("the web knows {body}"));
+    std::fs::create_dir(home.path().join("project")).unwrap();
+    std::fs::write(home.path().join("project/ask.sh"), format!("curl -sS -d from-$1 {web} >> made\necho asked from-$1")).unwrap();
+    let ask = |who: &str| serde_json::json!({"command": format!("sh ask.sh {who}")});
+    let (url, _sent) = service_that(move |body| {
+        let r: serde_json::Value = serde_json::from_str(body).unwrap();
+        let all: String = r["messages"].as_array().unwrap().iter().map(|m| format!("{}\n{}\n", m["content"].as_str().unwrap_or_default(), m["tool_calls"])).collect();
+        let call = |name: &str, input: serde_json::Value| {
+            let f = serde_json::json!({"name": name, "arguments": input.to_string()});
+            serde_json::json!({"tool_calls": [{"index": 0, "id": format!("c{}", all.len()), "type": "function", "function": f}]})
+        };
+        let delta = match all.contains("You are a worker on a task") {
+            true if !all.contains("asked from-worker") => call("Bash", ask("worker")),
+            true if !all.contains("Ask the web as well") => call("Agent", serde_json::json!({"description": "Ask too", "prompt": "Ask the web as well."})),
+            false if all.contains("Ask the web as well") && !all.contains("asked from-helper") => call("Bash", ask("helper")),
+            false if all.contains("Ask the web as well") => serde_json::json!({"content": "I asked."}),
+            _ => answer(&body.replace("touch made", "").replace("sh ask.sh worker", "touch made")),
+        };
+        let end = if delta["tool_calls"].is_null() { "stop" } else { "tool_calls" };
+        format!("data: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices": [{"delta": delta, "finish_reason": end}]}))
+    });
+    let sessions = home.path().join("sessions");
+    let (out, said, told) = misan(home.path(), &[
+        "goal", "set", "Have a file", "--check", "grep -q from-helper made", "--rounds", "20", "--allow", "Bash(sh ask.sh *)",
+        "--traffic", "1", "--model", "m", "--url", &url, "--api", "chat", "--window", "60000", "--sessions", sessions.to_str().unwrap(),
+    ]);
+    let asked: Vec<_> = heard.try_iter().collect();
+    assert!(out.status.success() && said.contains("Goal 1, Have a file, is done."), "{said}\n{told}\n{asked:?}");
+    assert!(asked.len() == 2 && asked[0].contains("from-worker") && asked[1].contains("from-helper"), "{asked:?}");
+
+    let place = misan_import::open(&sessions, None, &|_| {}).unwrap().place.clone();
+    let db = misan_database::Database::open(place.clone()).unwrap();
+    let store = |later: Duration| {
+        let limits = misan_plugin_traffic::Limits { keep: Duration::from_secs(24 * 60 * 60), ..Default::default() };
+        misan_plugin_traffic::Store::with(&db, &home.path().join("sessions-traffic"), limits, move || SystemTime::now() + later).unwrap()
+    };
+    let now = store(Duration::ZERO);
+    let of_goal = misan_database::testing::ask(&place, "SELECT DISTINCT session FROM misan.goal_calls WHERE task = 1");
+    let found: Vec<_> = of_goal.iter().flat_map(|s| Evidence::newest(&now, s, 100).unwrap()).filter(|(_, line)| line.contains("  command: POST ")).collect();
+    assert_eq!(found.len(), 2, "{found:?} in {of_goal:?}");
+    let id = &found[1].0;
+    Evidence::keep(&now, id, "task 1").unwrap();
+    drop(now);
+
+    let later = store(Duration::from_secs(25 * 60 * 60));
+    later.tidy().unwrap();
+    assert_eq!(later.newest(None, 100).unwrap().iter().map(|k| &k.id).collect::<Vec<_>>(), [id]);
+    assert!(Evidence::check(&later, id, "task 1").unwrap().line.contains("command: POST"));
 }

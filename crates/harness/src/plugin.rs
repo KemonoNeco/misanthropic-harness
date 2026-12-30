@@ -23,11 +23,14 @@ pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 use crate::agent::Listener;
 use crate::local::LocalOnly;
 use crate::memory::Memory;
+use crate::guard::Offers;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
 use crate::store::Saver;
 use crate::tools::jobs::{Jobs, Notices};
+pub use crate::tools::shelf::Shelf;
+use crate::tools::shelf::Shelves;
 use crate::tools::{Access, Tool};
 use crate::used::Used;
 pub use misan_gate::XEffect;
@@ -75,7 +78,15 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
 /// Says why the user has to be asked before a call, for them to read, or `None`. It holds whatever the user's rules allow
 /// and also where a reviewer decides.
-pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
+pub type Asks = dyn Fn(&Look) -> Option<Asked> + Send + Sync;
+
+/// Why the user has to be asked about a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub why: String,
+    /// What the plugin makes of a yes holds beyond this one call. Then only the user may give it, and no model for them.
+    pub lasts: bool,
+}
 
 /// Text by others on its way to an agent: a web page, a result of an MCP server or of another tool that reaches outside,
 /// the output of a command that may get something from another computer, or what an MCP tool says about itself.
@@ -171,6 +182,8 @@ pub struct Registry {
     pub(crate) kinds: Vec<MemoryKind>,
     /// Names that the plugin gave which registers now.
     saves: Vec<String>,
+    /// Whether a plugin adds tools while the session runs.
+    pub(crate) has_shelf: bool,
     base: Base,
     say: Say,
 }
@@ -189,8 +202,10 @@ pub(crate) struct Base {
     pub session: String,
     pub utc_offset: i32,
     pub memory: Option<Arc<Memory>>,
+    pub offers: Offers,
     pub used: Used,
     pub onlooker: Onlooker,
+    pub shelves: Arc<Shelves>,
 }
 
 impl Say {
@@ -218,6 +233,7 @@ impl Registry {
             skills: vec![],
             kinds: vec![],
             saves: vec![],
+            has_shelf: false,
             say: Say::default(),
         }
     }
@@ -380,6 +396,12 @@ impl Registry {
         self.tools.push(Arc::new(tool));
     }
 
+    /// Lets this plugin add tools for the main agent while the session runs, once it has begun. The start of the prompt stays as it is.
+    pub fn shelf(&mut self) -> Shelf {
+        self.has_shelf = true;
+        Shelf::of(&self.base.shelves, &self.plugin)
+    }
+
     /// Adds a tool for the main agent alone, for example one that starts background tasks.
     pub fn main_tool(&mut self, tool: impl Tool + 'static) {
         self.main_tools.push(Arc::new(tool));
@@ -409,7 +431,18 @@ impl Registry {
     /// Adds a look at calls that can have the user asked first, whatever they allowed for the tool. Several reasons stand in
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
+        self.asks_more(move |look| asks(look).map(|why| Asked { why, lasts: false }));
+    }
+
+    /// The same for a question whose yes can hold beyond the one call.
+    pub fn asks_more(&mut self, asks: impl Fn(&Look) -> Option<Asked> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
+    }
+
+    /// The way to offer the user something, such as a rule. It takes turns with the questions of the session, so make an offer in a task
+    /// of its own: one that is awaited in a hook or an [`Approver`](crate::guard::Approver) holds up the work, or waits for itself.
+    pub fn offers(&self) -> Offers {
+        self.base.offers.clone()
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent
@@ -437,6 +470,7 @@ pub(crate) const RESERVED: &[&str] = &[
     "HistorySearch",
     "ListMcpResourcesTool",
     "LSP",
+    "McpAdd",
     "MemoryAdopt",
     "MemoryDelete",
     "MemoryRead",

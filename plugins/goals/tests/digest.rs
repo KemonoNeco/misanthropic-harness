@@ -162,6 +162,27 @@ async fn only_what_is_finished_and_quiet_gets_short() {
     assert!(!young.iter().chain(&[dropped, of_dropped]).any(|id| shows(&text, *id)), "{text}");
 }
 
+/// Criteria are the user's words as goals are, and what is found for an open one is still needed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_criterion_and_what_leads_to_it_never_get_short() {
+    let (_dir, place) = place();
+    let goals = open(&place);
+    let criterion = Criterion { text: "Works without a network".into(), proof: Proof::Look };
+    let id = goals.add(&NewTask { criteria: vec![(0, criterion)], ..new("The task") }).unwrap();
+    let _running = goals.start_next(1).unwrap().unwrap();
+    let task = goals.task(id, "test").unwrap().unwrap();
+    let nodes = || task.view().graph().unwrap().nodes;
+    let aim = nodes().iter().find(|n| n.kind == Kind::Criterion).unwrap().id;
+    let fact = |by: &str, links: Vec<(What, NodeId)>| task.add(&NewNode { links, ..node(by, Kind::Fact, by) }).unwrap();
+    let needed = fact("needed", vec![(What::Supports, aim)]);
+    let others: Vec<_> = (0..12).map(|i| fact(&format!("other {i}"), vec![])).collect();
+    beside(&place, &format!("UPDATE goal_tasks SET rounds = rounds + {QUIET}"));
+    assert_eq!(shorten(&task, None).await.unwrap().len(), 1);
+    let text = goals.tools(id, Role::Planner, Arc::new(About { window: None, local: true })).unwrap().overview().unwrap().text;
+    assert!(text.contains(&format!("Criterion #{aim} open: Works without a network")), "{text}");
+    assert!(shows(&text, needed) && !others.iter().any(|o| shows(&text, *o)), "{text}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_changes_after_it_got_short_stands_for_itself_again() {
     let w = Work::new();

@@ -111,6 +111,22 @@ async fn it_finds_the_sessions_beside_their_folder_and_deletes_nothing_without_t
     assert_eq!(home.kept(), [id]);
 }
 
+/// Issue 203. What another store does not have was not deleted there, so nothing goes.
+#[tokio::test]
+async fn the_store_of_another_assistant_deletes_nothing() {
+    let (home, other) = (Home::new(), Home::new());
+    let id = home.session(home.store(&home.at("sessions-database"))).await;
+    let store = other.store(&other.at("sessions-database"));
+    let theirs = other.session(store.clone()).await;
+    // One that they deleted says nothing about the ones here either.
+    let gone = other.session(store.clone()).await;
+    store.delete(&gone).unwrap();
+    drop(store);
+    home.run(&[Path::new("--store"), &other.at("sessions")]).unwrap();
+    assert_eq!(home.kept(), [id]);
+    assert_eq!(other.kept().len(), 2, "nobody looked there: {theirs}");
+}
+
 /// An earlier version saved its sessions in a file. This program doesn't take them over, and without them it would delete.
 #[tokio::test]
 async fn it_waits_until_old_sessions_are_taken_over() {
@@ -146,6 +162,7 @@ async fn neither_another_database_nor_an_earlier_version_deletes_what_is_kept() 
     let home = Home::new();
     let (of, sessions, database) = (Path::new("--store"), home.at("sessions"), Path::new("--database"));
     let [one, two] = [home.at("sessions-database"), home.at("other")];
+    // Else its server would be fetched.
     misan_database::testing::bring_programs(&two).unwrap();
     let mut ids = [home.session(home.store(&one)).await, home.session(home.store(&two)).await];
     ids.sort();

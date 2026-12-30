@@ -267,7 +267,7 @@ async fn a_test_begins_only_with_the_users_yes_and_ends_with_its_goal() {
     let names = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
     let has_proxy = names.iter().any(|n| std::env::var(n).is_ok_and(|v| !v.is_empty()));
     assert_eq!(says.contains("goes around it"), has_proxy, "{says}");
-    for no in [Answer::No, Answer::Nobody, Answer::NoBecause("later".into())] {
+    for no in [Answer::No, Answer::Nobody, Answer::NoBecause("later".into()), Answer::YesBy("a judge".into())] {
         assert!(h.security().begin(&Window::says(no), &h.goals(), h.goal()).await.is_err());
     }
     let tests = testing::ask(h.db.place(), "SELECT id FROM security_tests");

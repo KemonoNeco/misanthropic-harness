@@ -4,7 +4,9 @@ use crate::media::Emoji;
 use crate::poll::Poll;
 use crate::text::{exact, length, line, MOST};
 use futures::future::BoxFuture;
-use misan_harness::guard::{Answer, Approver, Choice, Question};
+use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk, Why};
+use misan_harness::settings::display;
+use misan_assistant::host::Cause;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +18,10 @@ const WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// The same for work of the owner, who can be away for a while.
 const WORK_WAIT: Duration = Duration::from_secs(60 * 60);
+
+/// What the owner is told when a program in a terminal asks for a password.
+const NO_PASSWORD: &str = "A program that I run asks for a password. Please never send me one here: a password in Discord would stay there. So the program \
+    gets none, and this step has to be done at the computer itself.";
 
 /// Questions for one message. Each pings the owner, and someone could else have them called again and again.
 const QUESTIONS: usize = 3;
@@ -119,21 +125,34 @@ impl Desk {
         self.asked.lock().unwrap_or_else(PoisonError::into_inner).remove(&thread);
     }
 
-    /// Counts a question, if there is room for one more.
+    /// Counts a question, if there is room for one more. Says so in the thread when the first is left out.
     fn may_ask(&self, thread: u64) -> bool {
-        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
-        let n = asked.entry(thread).or_default();
-        *n += 1;
-        *n <= QUESTIONS
+        let n = {
+            let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+            let n = asked.entry(thread).or_default();
+            *n += 1;
+            *n
+        };
+        if n == QUESTIONS + 1 {
+            let left_out = format!("-# I ask my owner at most {QUESTIONS} questions for each message, so I left out the rest.");
+            // Beside the work, since that can take minutes while there is no network.
+            let channel = self.channel.clone();
+            tokio::spawn(async move {
+                if let Err(e) = channel.post(thread, &left_out).await {
+                    eprintln!("Could not post in {thread}: {e}");
+                }
+            });
+        }
+        n <= QUESTIONS
     }
 
     pub fn channel(&self) -> &Arc<dyn Channel> {
         &self.channel
     }
 
-    /// `work` says that only the owner is heard in this thread, so nobody else can have them called again and again.
-    async fn ask(&self, thread: u64, q: &Question, work: bool) -> Answer {
-        if !work && !self.may_ask(thread) {
+    /// `free` says that it is for the owner's own work, so nobody else can have them called again and again.
+    async fn ask(&self, thread: u64, q: &Question, work: bool, free: bool) -> Answer {
+        if !free && !self.may_ask(thread) {
             return Answer::Nobody;
         }
         let text = match work.then(|| plain(q)).flatten().or_else(|| shown(q)) {
@@ -173,6 +192,10 @@ impl Desk {
         if let Some(says) = &q.says {
             all += &format!("\n===== what it does =====\n{}\n", visible(says));
         }
+        let leads = leads(q);
+        if !leads.is_empty() {
+            all += &format!("\n===== where it really leads =====\n{}\n", visible(&leads.join("\n")));
+        }
         self.channel.file(thread, "call.txt", all.into_bytes()).await.map_err(|e| eprintln!("A call could not be posted: {e}")).ok()?;
         let mut text = format!("May I run **{}**? It is too long to show here: **call.txt** above has all of it.", q.tool);
         for name in ["file_path", "description"] {
@@ -180,12 +203,18 @@ impl Desk {
                 text += &format!("\n{name}: `{}`", exact(&line(v, 300)));
             }
         }
-        Some(text + others(q))
+        // Many or long paths don't fit into the message, but they are in the file.
+        let short = |p: &String| format!("\nIt really leads to: `{}`", exact(&line(p, 200)));
+        text.extend(leads.iter().take(3).map(short));
+        if leads.len() > 3 {
+            text += &format!("\nIt leads to {} more places, which are in the file.", leads.len() - 3);
+        }
+        Some(text + &about(q))
     }
 
     /// Has the owner choose. Gives the labels that they picked.
-    async fn choose(&self, thread: u64, c: &Choice, work: bool) -> Option<String> {
-        if !work && !self.may_ask(thread) {
+    async fn choose(&self, thread: u64, c: &Choice, work: bool, free: bool) -> Option<String> {
+        if !free && !self.may_ask(thread) {
             return None;
         }
         let mut text = c.question.trim().to_string();
@@ -234,21 +263,53 @@ pub(crate) fn plain(q: &Question) -> Option<String> {
     if let Some(says) = &q.says {
         text += &format!("\n```\n{}\n```", exact(says));
     }
-    text += others(q);
+    text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)
 }
 
-fn others(q: &Question) -> &'static str {
-    if q.heard_others { "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted." } else { "" }
+/// Where the call leads, unless it says so itself: the real files behind links and short names.
+fn leads(q: &Question) -> Vec<String> {
+    let said: Vec<&str> = q.input.as_object().into_iter().flatten().filter_map(|(_, v)| v.as_str()).collect();
+    q.paths.iter().map(|p| display(p)).filter(|p| !said.contains(&p.as_str())).collect()
+}
+
+fn shown_leads(q: &Question) -> String {
+    leads(q).iter().map(|p| format!("\nIt really leads to: `{}`", exact(p))).collect()
+}
+
+/// What else the owner has to know: what is known of its effects, why they are asked, and who else had a say.
+fn about(q: &Question) -> String {
+    let mut text = String::new();
+    if !q.effects.is_empty() {
+        text += &format!("\nKnown effects: **{:?}**", q.effects);
+    }
+    text += match q.why {
+        Why::DeclinedBefore => "\n**You declined this same call before.**",
+        Why::AskRule => "\nOne of your rules says to ask.",
+        Why::ReviewerStuck => "\nThe reviewer blocked too much, so you decide.",
+        Why::NoVerdict => "\nThe reviewer gave no clear answer.",
+        _ => "",
+    };
+    // Discord shows these with the names that they have now, and pings nobody. A number alone says nothing, and a name can hold another number.
+    if q.tool.starts_with("Discord") {
+        for (field, mark) in [("user", "@"), ("member", "@"), ("role", "@&"), ("channel", "#"), ("category", "#")] {
+            let id = q.input[field].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            text.extend(id.map(|id| format!("\n{field}: <{mark}{id}>")));
+        }
+    }
+    if q.heard_others {
+        text += "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted.";
+    }
+    text
 }
 
 /// The whole call, or nothing if it does not fit: nobody should agree to what they can't see.
-fn shown(q: &Question) -> Option<String> {
+pub(crate) fn shown(q: &Question) -> Option<String> {
     let mut text = format!("May I run **{}** with exactly this?\n```json\n{}\n```", q.tool, exact(&q.input.to_string()));
     if let Some(says) = &q.says {
         text += &format!("\n```\n{}\n```", exact(says));
     }
-    text += others(q);
+    text += &(shown_leads(q) + &about(q));
     (length(&text) <= MOST).then_some(text)
 }
 
@@ -258,17 +319,34 @@ pub struct Owner {
     pub thread: u64,
     /// Whether this is work of the owner, see [`Setup::work`](misan_assistant::host::Setup::work).
     pub work: bool,
+    pub cause: Cause,
+}
+
+impl Owner {
+    /// Whether this is the owner's own work. Others are heard in a thread for work, too.
+    fn is_free(&self, agent: Option<&str>) -> bool {
+        self.work && (self.cause)(agent) == self.desk.owner
+    }
 }
 
 impl Approver for Owner {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.desk.ask(self.thread, q, self.work))
+        Box::pin(self.desk.ask(self.thread, q, self.work, self.is_free(q.agent.as_deref())))
+    }
+    /// Nobody types a password over a chat, where it would stay. The owner hears why the program gets none.
+    fn secret<'a>(&'a self, _: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
+        Box::pin(async {
+            if let Err(e) = self.desk.channel.post(self.thread, NO_PASSWORD).await {
+                eprintln!("Could not post in {}: {e}", self.thread);
+            }
+            None
+        })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
             let mut all = vec![];
             for q in questions {
-                all.push(self.desk.choose(self.thread, q, self.work).await?);
+                all.push(self.desk.choose(self.thread, q, self.work, self.is_free(None)).await?);
             }
             Some(all)
         })

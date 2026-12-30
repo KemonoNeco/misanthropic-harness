@@ -9,18 +9,19 @@ use misan_harness::model::Model;
 use misan_harness::session::Config;
 use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
-use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, TaskId, Wanted};
+use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
+use misan_plugin_keep::Keep;
 use misan_plugin_security::{as_goal, Targets, Tests};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const COMMANDS: &[Command] = &[
-    Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
-    Command::new("targets", "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"),
-];
+const GOAL: &str = "goal";
+const TRAFFIC: &str = "traffic";
+const TARGETS: &str = "targets";
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);
 
@@ -105,9 +106,9 @@ impl House for Rooms {
     fn crew(&self, project: &Path, goal: Option<TaskId>) -> Result<Crew, String> {
         let name = self.args.model.as_deref().ok_or("Say with --model which model works on goals.")?;
         let model = self.args.model(name, self.args.effort.as_deref()).map_err(|e| e.to_string())?;
-        let (args, user, project, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
+        let (args, user, folder, reach) = (self.args.clone(), self.user.clone(), project.to_path_buf(), self.local.clone().map(Reach::LocalOnly));
         let make: Make = Arc::new(move |model| {
-            let mut c = args.config_in(&project, model).map_err(|e| e.to_string())?;
+            let mut c = args.config_in(&folder, model).map_err(|e| e.to_string())?;
             (c.approver, c.reach) = (user.clone(), reach.clone());
             Ok(c)
         });
@@ -115,6 +116,14 @@ impl House for Rooms {
         // Nobody knows what a service asks for a request. One that the user counts as their own computer costs nothing.
         let paid = !is_local && self.local.is_none();
         let service = (!is_local).then(|| model.address().unwrap_or_else(|| "its service".into()));
+        // Only workers have what the user agreed to for the goal. The planner judges too, and asks.
+        let prepare = |worker_of: Option<i64>| -> Prepare {
+            let keep = self.args.keep_for(project).cloned();
+            Arc::new(move |mut config, _| {
+                keep.iter().for_each(|k| k.joins_goal(&mut config, worker_of));
+                Ok(Prepared { config, shows: None })
+            })
+        };
         let money = match goal.filter(|_| paid) {
             Some(goal) => match self.budget() {
                 // Without a limit of its own, nothing goes out, and the user hears how to set one.
@@ -128,20 +137,24 @@ impl House for Rooms {
             None => None,
         };
         let hand = Hand { local: is_local, service, paid, ..Hand::local(name, model) };
-        let hand = match (goal, &self.tests) {
-            (Some(goal), Some(tests)) => Hand { prepare: tests.around(goal, hand.prepare.clone()), ..hand },
-            _ => hand,
+        let tests = self.tests.clone();
+        // On top of all else, so that a test has the tools of a test and no others.
+        let prepare = |worker_of: Option<i64>| match (goal, &tests) {
+            (Some(goal), Some(tests)) => tests.around(goal, prepare(worker_of)),
+            _ => prepare(worker_of),
         };
-        let crew = Crew::new(make, Hand { name: format!("{name} as the planner"), ..hand.clone() }, vec![Hand { name: format!("{name} as the worker"), ..hand }]);
-        Ok(Crew { money, ..crew })
+        let planner = Hand { name: format!("{name} as the planner"), prepare: prepare(None), ..hand.clone() };
+        let worker = Hand { name: format!("{name} as the worker"), prepare: prepare(goal.map(|g| g.0)), ..hand };
+        Ok(Crew { money, ..Crew::new(make, planner, vec![worker]) })
     }
 
     fn begins(&self, goal: TaskId) {
-        // Its list is taken anew each time that the user says to go on.
-        self.is_over(goal);
+        self.args.keep.iter().for_each(|k| k.begins(goal.0));
+        // The list of a test is taken anew each time that the user says to go on.
+        self.tests.iter().for_each(|t| t.is_over(goal));
     }
-
     fn is_over(&self, goal: TaskId) {
+        self.args.keep.iter().for_each(|k| k.is_over(goal.0));
         self.tests.iter().for_each(|t| t.is_over(goal));
     }
 
@@ -161,6 +174,7 @@ impl Args {
             let db = Database::open(place)?;
             let goals = Goals::open(&db)?;
             let local = args.local_only()?;
+            args.keep.iter().for_each(Keep::has_goals);
             let project = args.project().to_path_buf();
             let says = tell.clone();
             let tests = Targets::of_user().map(|t| Arc::new(Tests::new(t, db.clone(), goals.clone(), user.clone(), move |t| says(t))));
@@ -204,6 +218,22 @@ impl Window {
     }
 }
 
+impl Window {
+    /// What of theirs the user lets be tested. A test of it is a goal.
+    async fn targets(&self, typed: String) -> Result<String, String> {
+        let (desk, goals) = self.desk.as_ref().ok_or("Goals need --sessions.")?;
+        let text = match as_goal(&typed) {
+            Some(goal) => desk.command(&goal).await?,
+            None => {
+                let (targets, goals) = (Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?, goals.clone());
+                tokio::task::spawn_blocking(move || targets.command(&typed, Some(&goals))).await.map_err(|e| e.to_string())??
+            }
+        };
+        self.apart.say(&text);
+        Ok(String::new())
+    }
+}
+
 impl Program for Window {
     fn config(&self, resume: Option<&str>) -> Result<Config, String> {
         Program::config(self.args.as_ref(), resume)
@@ -220,56 +250,64 @@ impl Program for Window {
     fn effort(&self) -> Option<String> {
         self.args.effort()
     }
-    fn commands(&self) -> &'static [Command] {
-        if self.desk.is_some() { COMMANDS } else { &[] }
+    fn commands(&self) -> Vec<Command> {
+        let mut all = self.args.commands();
+        if self.desk.is_some() {
+            all.push(Command::new(GOAL, "[what]", "goals that agents work on until they are reached. /goal help shows all"));
+            all.push(Command::new(TARGETS, "[what]", "what of yours may be tested for weaknesses, and such tests. /targets help shows all"));
+            all.push(Command::new(TRAFFIC, "[id]", "the newest web requests, if they are recorded, or one of them"));
+        }
+        all
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
-        let (is_targets, rest) = (name == "targets", rest.to_string());
+        let rest = rest.to_string();
+        if name == TRAFFIC {
+            let args = self.args.clone();
+            let work = move || args.recording().map_err(|e| e.to_string())?.command(&rest, 0);
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
+        if name == TARGETS {
+            return Box::pin(self.targets(rest));
+        }
+        if name != GOAL {
+            return self.args.command(name, &rest);
+        }
         Box::pin(async move {
-            let (desk, goals) = self.desk.as_ref().ok_or("Goals need --sessions.")?;
-            if !is_targets {
-                return desk.command(&rest).await;
-            }
-            if let Some(goal) = as_goal(&rest) {
-                return desk.command(&goal).await;
-            }
-            let (targets, goals) = (Targets::of_user().ok_or("Nobody knows where your home folder is, and the list is kept there.")?, goals.clone());
-            tokio::task::spawn_blocking(move || targets.command(&rest, Some(&goals))).await.map_err(|e| e.to_string())?
+            let text = self.desk.as_ref().ok_or("Goals need --sessions.")?.0.command(&rest).await?;
+            // To whatever session the window shows by then: the user has to see what they say yes to next.
+            self.apart.say(&text);
+            Ok(String::new())
         })
     }
     fn news(&self) -> BoxFuture<'_, String> {
         Box::pin(self.apart.next())
     }
     fn beside(&self) -> Arc<dyn Beside> {
-        Arc::new(Asks(self.apart.clone()))
-    }
-}
-
-/// Lets a goal ask in the session that the window shows.
-struct Asks(Arc<Apart>);
-
-impl Beside for Asks {
-    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-        self.0.shows(user.clone());
-        user
+        self.apart.beside()
     }
 }
 
 fn says(text: &str) {
-    println!("{}", shown(text.into(), std::io::stdout()));
+    // Whoever reads it can be gone, such as after `| head`. The work goes on.
+    let _ = writeln!(std::io::stdout(), "{}", shown(text.into(), std::io::stdout()));
+}
+
+/// The same, but not between a question and its answer: a text of an agent there could look like another question.
+fn says_beside(terminal: &Option<Arc<AtTerminal>>) -> impl Fn(&str) + Send + Sync + Clone + 'static {
+    let terminal = terminal.clone();
+    move |text: &str| match &terminal {
+        Some(t) => t.when_free(text, says),
+        None => says(text),
+    }
 }
 
 /// `misan goal`: does this one thing, and stays until what it began is over.
 pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let (text, parts) = args.goal.take().unwrap_or_default();
-    if text == "help" {
-        says(&help());
-        return Ok(ExitCode::SUCCESS);
-    }
     let order = Order::of(&text, &parts)?;
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let (desk, _) = Arc::new(args).desk("misan goal ", user, Arc::new(says)).await?;
+    let (desk, _) = Arc::new(args).desk("misan goal ", user, Arc::new(says_beside(&terminal))).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
@@ -283,7 +321,7 @@ pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     }
 }
 
-fn help() -> String {
+pub fn help() -> String {
     let parts: Vec<_> = Wanted::PARTS.iter().map(|(name, takes, about)| format!("  --{:<20} {about}", format!("{name} {takes}"))).collect();
     format!("{}\n\nWith set and suggest:\n{}", Order::help("misan goal "), parts.join("\n"))
 }

@@ -50,6 +50,10 @@ impl Home {
         Store::with(&self.db, &self.folder(), Limits::default(), move || clock.now()).unwrap()
     }
 
+    fn bodies(&self) -> PathBuf {
+        self.folder().join("bodies").join(&self.ask("SELECT folder FROM misan.traffic_files")[0])
+    }
+
     fn ask(&self, sql: &str) -> Vec<String> {
         testing::ask(self.db.place(), sql)
     }
@@ -69,7 +73,9 @@ fn page(store: &Store, clock: &Clock, name: &str, text: &str) -> String {
 }
 
 fn files(folder: &Path) -> usize {
-    ["bodies", "certificates"].iter().map(|f| std::fs::read_dir(folder.join(f)).unwrap().count()).sum()
+    let count = |f: &Path| std::fs::read_dir(f).unwrap().count();
+    let bodies = std::fs::read_dir(folder.join("bodies")).unwrap().flatten().map(|f| count(&f.path()));
+    bodies.sum::<usize>() + count(&folder.join("certificates"))
 }
 
 #[test]
@@ -137,7 +143,7 @@ fn evidence_that_was_changed_proves_nothing() {
         assert!(store.evidence(id, "another").is_err());
     }
     testing::beside(h.db.place(), &format!("UPDATE misan.traffic SET status = 404 WHERE id = '{short}'"));
-    let file = std::fs::read_dir(h.folder().join("bodies")).unwrap().next().unwrap().unwrap().path();
+    let file = std::fs::read_dir(h.bodies()).unwrap().next().unwrap().unwrap().path();
     std::fs::write(&file, "y".repeat(100_000)).unwrap();
     for id in [&short, &long] {
         let no = store.evidence(id, "goal").unwrap_err().to_string();
@@ -169,7 +175,7 @@ fn records_until_it_is_killed() {
     let folder = PathBuf::from(folder);
     let store = Store::open(&Database::open(testing::place(&folder)).unwrap(), &folder).unwrap();
     // With a proxy, whose certificate is a file.
-    let t = Traffic::new(&store).unwrap();
+    let t = Traffic::new(&store).unwrap().beside_proxy(false);
     let dir = folder.with_file_name("project");
     std::fs::create_dir_all(&dir).unwrap();
     let run = tokio::runtime::Runtime::new().unwrap();
@@ -230,10 +236,10 @@ fn a_killed_program_leaves_nothing_that_can_not_be_deleted() {
         program.kill().unwrap();
         program.wait().unwrap();
         let named = h.ask("SELECT sent_file FROM misan.traffic WHERE sent_file IS NOT NULL UNION ALL SELECT got_file FROM misan.traffic WHERE got_file IS NOT NULL");
-        orphans += std::fs::read_dir(h.folder().join("bodies")).unwrap().count() - named.len();
+        orphans += std::fs::read_dir(h.bodies()).unwrap().count() - named.len();
     }
     // Also one of a write that was cut short, in case none of the kills met that moment.
-    std::fs::write(h.folder().join("bodies/1000-abc-got.txt"), "half").unwrap();
+    std::fs::write(h.bodies().join("1000-abc-got.txt"), "half").unwrap();
     assert!(orphans < 100 && files(&h.folder()) > 4 * 12, "{orphans} {}", files(&h.folder()));
     // Each start took away the one that the program before had left.
     assert_eq!(std::fs::read_dir(h.folder().join("certificates")).unwrap().count(), 1);
@@ -248,7 +254,7 @@ fn a_file_that_is_just_being_written_and_those_of_others_stay() {
     let store = h.open();
     let now = h.clock.now().duration_since(UNIX_EPOCH).unwrap().as_millis();
     for name in [format!("{now}-a-sent.txt"), "1-notes.txt".into(), "mine.txt".into(), "1000-a-got.txt".into()] {
-        std::fs::write(h.folder().join("bodies").join(name), "x").unwrap();
+        std::fs::write(h.bodies().join(name), "x").unwrap();
     }
     assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 0, files: 1 }));
     assert_eq!(files(&h.folder()), 3);
@@ -270,11 +276,53 @@ fn time_and_sizes_can_be_set() {
     assert_eq!(store.tidy().unwrap(), Some(Tidied { requests: 3, files: 1 }));
 }
 
+/// As goals see it, which know nothing of requests.
+#[test]
+fn a_request_is_evidence_by_the_trait_of_the_base() {
+    let h = Home::new();
+    let store = h.open();
+    let (id, _) = (page(&store, &h.clock, "one", "short"), page(&store, &h.clock, "two", "short"));
+    let e: Arc<dyn misan_harness::evidence::Evidence> = Arc::new(store.clone());
+    let newest = e.newest("s", 9).unwrap();
+    assert!(newest.len() == 2 && newest.iter().any(|(i, line)| *i == id && line.contains("https://a.example/one -> 200")), "{newest:?}");
+    assert!(e.newest("other", 9).unwrap().is_empty());
+    // The start of an id is enough.
+    let sum = e.keep(&id[..12], "task 1").unwrap();
+    assert_eq!(store.of_goal("task 1").unwrap(), [(id.clone(), sum.clone())]);
+    let shown = e.check(&id[..12], "task 1").unwrap();
+    // A page is what others wrote, and nobody knows what its session had read when it asked for it.
+    assert!(shown.id == id && shown.sha256 == sum && shown.from_others && shown.folders.is_empty() && shown.line.contains("a.example/one"), "{shown:?}");
+    assert!(e.check(&id, "task 2").is_err() && e.keep("zz", "task 1").is_err() && e.keep("", "task 1").is_err());
+    h.clock.goes_on(KEEP + HOUR);
+    store.tidy().unwrap();
+    assert_eq!(e.newest("s", 9).unwrap().iter().map(|(i, _)| i).collect::<Vec<_>>(), [&id]);
+    e.release("task 1").unwrap();
+    store.tidy().unwrap();
+    assert!(e.newest("s", 9).unwrap().is_empty() && e.check(&id, "task 1").is_err());
+}
+
+/// Another program with a shorter time, or another database for the same folder, takes nothing away.
+#[test]
+fn each_request_keeps_its_own_time_and_each_database_its_own_files() {
+    let h = Home::new();
+    let store = h.open();
+    page(&store, &h.clock, "long", &"x".repeat(100_000));
+    h.clock.goes_on(HOUR * 48);
+    let clock = h.clock.clone();
+    let shorter = Store::with(&h.db, &h.folder(), Limits { keep: HOUR, ..Limits::default() }, move || clock.now()).unwrap();
+    assert_eq!(shorter.tidy().unwrap(), Some(Tidied::default()));
+    let other = Database::open(testing::place(&h.dir.path().join("other"))).unwrap();
+    let clock = h.clock.clone();
+    let theirs = Store::with(&other, &h.folder(), Limits::default(), move || clock.now()).unwrap();
+    assert_eq!(theirs.tidy().unwrap(), Some(Tidied::default()));
+    assert!(theirs.bodies() != store.bodies() && matches!(store.newest(None, 1).unwrap()[0].what.got.body, Body::Text(_)));
+}
+
 #[test]
 fn what_can_not_be_saved_is_told() {
     let h = Home::new();
     let store = h.open();
-    std::fs::remove_dir_all(h.folder().join("bodies")).unwrap();
+    std::fs::remove_dir_all(h.bodies()).unwrap();
     let t = Traffic::new(&store).unwrap();
     let half = Half { body: Some(vec![b'x'; 100_000]), size: 100_000, whole: true, ..Half::default() };
     t.wire().went(Exchange {

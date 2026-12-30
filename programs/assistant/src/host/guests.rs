@@ -17,6 +17,8 @@ pub(super) fn only_look(to: &mut Registry, posting: &'static [&'static str]) {
         Access::Web(url) if !is_public(url) => Some("Addresses in the network of this computer can't be loaded.".into()),
         Access::Web(_) | Access::Own => None,
         Access::Outside if posting.contains(&look.tool) => None,
+        // Goes only to the service that the owner set up, and they are asked each time.
+        Access::Outside if look.tool == "WebSearch" => None,
         _ => Some("This agent runs no commands and changes nothing.".into()),
     });
 }

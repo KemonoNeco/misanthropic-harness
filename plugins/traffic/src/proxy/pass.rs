@@ -2,16 +2,18 @@
 
 use super::certificates::{Certificates, Fault};
 use super::exchange::{Open, Outcome, Tee, Way};
+use super::strangers::Place;
 use super::{Ear, Gate, News, To, Wanted};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use bytes::Bytes;
 use http_body_util::{combinators::BoxBody, BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::client::conn::http1::{self as client, SendRequest};
-use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, UPGRADE};
+use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONNECTION, CONTENT_TYPE, EXPECT, HOST, PROXY_AUTHENTICATE, PROXY_AUTHORIZATION, TRANSFER_ENCODING, UPGRADE};
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use rustls::AlertDescription;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::io::Cursor;
@@ -34,6 +36,10 @@ const ENCRYPTS: Duration = Duration::from_secs(30);
 const SPEAKS: Duration = Duration::from_secs(3);
 /// Why a host passes unread, for the user.
 const DECLINED: &str = "for a program that does not take the certificate of the proxy";
+/// How long a program may take to send the head of a request.
+const IDLE: Duration = Duration::from_secs(300);
+/// More headers than any program sends.
+const HEADERS: usize = 2000;
 /// How a TLS connection begins.
 const HELLO: u8 = 0x16;
 /// Only between two neighbours, so not passed on.
@@ -166,18 +172,42 @@ impl Pass {
     }
 
     /// Serves one connection of a program.
-    pub async fn serve(self: Arc<Self>, stream: TokioIo<impl Stream>) {
-        let last = Last::default();
-        let answer = service_fn(move |q| self.clone().front(q, last.clone()));
-        let server = hyper::server::conn::http1::Builder::new().preserve_header_case(true).serve_connection(stream, answer);
-        // How it ends is no matter: each request on it was told.
-        let _ = server.with_upgrades().await;
+    /// `place` ends it unless the program showed the password.
+    pub async fn serve(self: Arc<Self>, stream: TokioIo<impl Stream>, place: Place) {
+        let (last, place, this) = (Last::default(), Arc::new(place), self.clone());
+        let stranger = place.clone();
+        let answer = service_fn(move |q| {
+            let knows = this.knows(&q);
+            if knows {
+                place.is_known();
+            }
+            this.clone().front(q, last.clone(), knows)
+        });
+        let serves = as_server(IDLE).serve_connection(stream, answer).with_upgrades();
+        // What it said is read first, since that can be the password.
+        tokio::select! { biased; done = serves => self.ended(done, None), _ = stranger.is_over() => {} }
     }
 
-    async fn front(self: Arc<Self>, q: Request<Incoming>, last: Last) -> Answer {
-        let knows = q.headers().get_all(PROXY_AUTHORIZATION).iter().any(|v| same(v.as_bytes(), self.key.as_bytes()));
+    fn knows(&self, q: &Request<Incoming>) -> bool {
+        q.headers().get_all(PROXY_AUTHORIZATION).iter().any(|v| same(v.as_bytes(), self.key.as_bytes()))
+    }
+
+    /// Each request was told by itself, except for one that could not even be read.
+    fn ended(&self, how: Result<(), hyper::Error>, target: Option<&Target>) {
+        if !how.is_err_and(|e| e.is_parse() && !e.is_incomplete_message()) {
+            return;
+        }
+        // Without its head, nobody knows where it wanted to go, nor whether it had the password. So it isn't recorded, but told.
+        let Some(target) = target else { return self.ear.news(News::NotUnderstood("some host".into())) };
+        self.open("", target.address("")).became(Outcome::Failed("It is no HTTP that can be read here, so it was turned away.".into()));
+        self.ear.news(News::NotUnderstood(target.at()));
+    }
+
+    async fn front(self: Arc<Self>, q: Request<Incoming>, last: Last, knows: bool) -> Answer {
         if !knows {
             let mut no = says(StatusCode::PROXY_AUTHENTICATION_REQUIRED, "This proxy only serves the commands of one session.");
+            // Else somebody could keep it open without a password.
+            no.headers_mut().insert(CONNECTION, HeaderValue::from_static("close"));
             no.headers_mut().insert(PROXY_AUTHENTICATE, HeaderValue::from_static("Basic realm=\"misan\""));
             return Ok(no);
         }
@@ -233,6 +263,26 @@ impl Pass {
         self.ear.news(News::Ended(format!("{}:{}", wanted.host, wanted.port), what));
         open.became(Outcome::Refused(why.clone()));
         Err(why)
+    }
+
+    /// A server that we can't come to terms with is left to the program. Behind a gate it just fails.
+    /// Only one whose certificate was good for this host just now. That makes it harder to bring this about from somewhere on the way, but
+    /// not impossible for somebody who lets one connection through and not the next. From then on, all depends on the check of the
+    /// program itself, as without us.
+    async fn needs_unread(&self, target: &Target, why: &str, at: SocketAddr, mut good: bool) {
+        // It passes by the host that the program asked for, so the certificate has to be for that one.
+        good &= target.name.as_deref().is_none_or(|n| n == target.plain());
+        if self.gate.is_none() && !good {
+            if let Ok(Ok(stream)) = timeout(CONNECTS, TcpStream::connect(at)).await {
+                good = timeout(CONNECTS, self.certificates.is_good(target.plain(), stream)).await.unwrap_or(false);
+            }
+        }
+        if self.gate.is_none() && good {
+            self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
+            self.ear.news(News::NeedsUnread(target.at(), why.into()));
+        } else if self.gate.is_none() {
+            self.ear.news(News::NotReached(target.at(), why.into()));
+        }
     }
 
     /// Asks the gate about a connection of which only the start is known. Gives why there is none, as the program gets it.
@@ -293,7 +343,7 @@ impl Pass {
             let program = TokioIo::new(program);
             match server {
                 Some((server, _)) if is_unread => {
-                    open.became(Outcome::Unreadable("A program did not take the certificate of the recording for this host.".into()));
+                    open.became(Outcome::Unreadable("This host passes unread, since a program or the server did not come to terms with the recording.".into()));
                     pump(program, server, &open).await;
                 }
                 server => self.inside(program, target, server, open).await,
@@ -351,6 +401,10 @@ impl Pass {
                             self.ear.news(News::BadCertificate(target.at(), why.clone()));
                             (format!("The certificate of the server was refused: {why}."), 42)
                         }
+                        Fault::Unlike(why, good) => {
+                            self.needs_unread(&encrypted, &why, at, good).await;
+                            (format!("There is no encrypted connection to the server: {why}."), 80)
+                        }
                         Fault::Other(why) => (format!("There is no encrypted connection to the server: {why}."), 80),
                     };
                     open.became(Outcome::Failed(why));
@@ -376,6 +430,12 @@ impl Pass {
                 if self.may_pass_unread(&wanted, DECLINED, &open).is_err() {
                     return;
                 }
+                // The certificate was good for that name, and nobody knows about this host.
+                if name != target.plain() {
+                    let why = "a program did not take the certificate of the recording, and asked by another name";
+                    self.ear.news(News::NotReached(target.at(), why.into()));
+                    return open.became(Outcome::Failed("A program did not take the certificate of the recording.".into()));
+                }
                 self.unread.lock().unwrap_or_else(PoisonError::into_inner).insert((target.host.clone(), target.port));
                 self.ear.news(News::PassesUnread(target.at()));
                 return open.became(Outcome::Unreadable("A program did not take the certificate of the recording. The next try passes unread.".into()));
@@ -384,8 +444,9 @@ impl Pass {
         };
         // From here on, each request is told by itself.
         open.forget();
+        let (this, goes_to) = (self.clone(), encrypted.clone());
         let answer = service_fn(move |q| {
-            let (this, target, last) = (self.clone(), encrypted.clone(), last.clone());
+            let (this, target, last) = (this.clone(), goes_to.clone(), last.clone());
             async move {
                 if q.method() == Method::CONNECT {
                     return Ok(says(StatusCode::BAD_REQUEST, "A CONNECT inside of another one is not passed on."));
@@ -393,8 +454,8 @@ impl Pass {
                 this.forward(q, target, last).await
             }
         });
-        let server = hyper::server::conn::http1::Builder::new().preserve_header_case(true).serve_connection(TokioIo::new(program), answer);
-        let _ = server.with_upgrades().await;
+        let done = as_server(IDLE).serve_connection(TokioIo::new(program), answer).with_upgrades().await;
+        self.ended(done, Some(&encrypted));
     }
 
     /// A new connection to a server for one request.
@@ -409,6 +470,10 @@ impl Pass {
                     self.ear.news(News::BadCertificate(target.at(), why.clone()));
                     return Err(Fault::Certificate(format!("The certificate of the server was refused: {why}.")));
                 }
+                Ok(Err(Fault::Unlike(why, good))) => {
+                    self.needs_unread(target, &why, at, good).await;
+                    return Err(Fault::Other(failed(why)));
+                }
                 Ok(Err(Fault::Other(why))) => return Err(Fault::Other(failed(why))),
                 Err(_) => return Err(Fault::Other(failed("it did not start to encrypt".into()))),
             },
@@ -422,8 +487,15 @@ impl Pass {
         let path = q.uri().path_and_query().map_or("/", |p| p.as_str()).to_string();
         let address = target.address(&path);
         let open = self.open(q.method().as_str(), address.clone());
+        // If this ends before it is over, such as when the program goes away.
+        open.became(Outcome::Failed("It broke off before there was an answer.".into()));
         let is_wanted = is_socket(q.headers());
+        let is_chunked = q.headers().contains_key(TRANSFER_ENCODING);
         without_hops(q.headers_mut(), is_wanted);
+        // Else the body of a GET would be left out.
+        if is_chunked {
+            q.headers_mut().insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        }
         let mut names: Vec<String> = q.headers().get_all(HOST).iter().map(|h| host_of(&String::from_utf8_lossy(h.as_bytes()))).collect();
         names.extend(target.name.clone());
         names.retain(|n| n != &target.host && n != target.plain());
@@ -471,11 +543,12 @@ impl Pass {
                     used = None;
                 }
             }
+            let was_used = used.is_some();
             let mut l = match used.take() {
                 Some(l) => l,
                 None => match self.line(&target, to.clone()).await {
                     Ok(l) => l,
-                    Err(Fault::Other(why)) => {
+                    Err(Fault::Other(why) | Fault::Unlike(why, _)) => {
                         open.became(Outcome::Failed(why.clone()));
                         return Ok(says(StatusCode::BAD_GATEWAY, &why));
                     }
@@ -489,15 +562,19 @@ impl Pass {
             match l.to.try_send_request(q).await {
                 Ok(r) => break (l, r),
                 // The server had closed the connection before anything of this went out.
-                Err(mut e) if e.message().is_some() => q = e.take_message().expect("it was just there"),
+                Err(mut e) if was_used && e.message().is_some() => q = e.take_message().expect("it was just there"),
                 Err(e) => {
+                    let e = e.into_error();
+                    if target.name.is_some() && wants_certificate(&e) {
+                        self.needs_unread(&target, "the server wants a certificate of the program", l.at, true).await;
+                    }
                     open.became(Outcome::Failed("The server broke off the connection without an answer.".into()));
-                    return Err(Broke(e.into_error().to_string()));
+                    return Err(Broke(e.to_string()));
                 }
             }
         };
         let mut r: Response<Incoming> = r;
-        open.with(|p| p.status = Some(r.status().as_u16()));
+        open.with(|p| (p.status, p.outcome) = (Some(r.status().as_u16()), Outcome::Read));
         if r.status() == StatusCode::SWITCHING_PROTOCOLS {
             let Some(program) = program.filter(|_| is_socket(r.headers())) else {
                 open.became(Outcome::Failed("The server switched to something that nobody asked for.".into()));
@@ -524,15 +601,45 @@ impl Pass {
     }
 }
 
-/// The host in such a header, without its port.
+/// The host in such a header, without its port. One that is no host stays as it is, so that it counts as another name.
 fn host_of(header: &str) -> String {
-    let url = Url::parse(&format!("http://{}/", header.trim()));
-    url.ok().and_then(|u| Some(u.host_str()?.trim_end_matches('.').to_string())).unwrap_or_else(|| header.into())
+    let is_host = header.chars().all(|c| c.is_ascii_alphanumeric() || "-_.[]:".contains(c));
+    let url = Url::parse(&format!("http://{header}/")).ok().filter(|_| is_host);
+    url.and_then(|u| Some(u.host_str()?.trim_end_matches('.').to_string())).unwrap_or_else(|| header.into())
 }
 
-/// Starts to speak HTTP with a server.
+fn as_server(waits: Duration) -> hyper::server::conn::http1::Builder {
+    let mut b = hyper::server::conn::http1::Builder::new();
+    b.preserve_header_case(true).max_headers(HEADERS).timer(TokioTimer::new()).header_read_timeout(waits);
+    // Only what the server itself sent.
+    b.auto_date_header(false);
+    b
+}
+
+/// Whether the server wants a certificate of the program, which only that has. It can say so after the encryption has begun.
+fn wants_certificate(e: &hyper::Error) -> bool {
+    let alert = |e: &rustls::Error| matches!(e, rustls::Error::AlertReceived(AlertDescription::CertificateRequired | AlertDescription::HandshakeFailure | AlertDescription::BadCertificate));
+    let mut why = std::error::Error::source(e);
+    while let Some(e) = why {
+        let inner = e.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref()).and_then(|e| e.downcast_ref::<rustls::Error>());
+        if inner.is_some_and(alert) {
+            return true;
+        }
+        why = e.source();
+    }
+    false
+}
+
+/// Starts to speak HTTP with a server. It takes answers that are a little wrong, as most programs do.
 async fn shake(stream: impl Stream) -> Result<SendRequest<Tee<Incoming>>, hyper::Error> {
-    let (to, work) = client::Builder::new().preserve_header_case(true).handshake(TokioIo::new(stream)).await?;
+    let (to, work) = client::Builder::new()
+        .preserve_header_case(true)
+        .max_headers(HEADERS)
+        .allow_spaces_after_header_name_in_responses(true)
+        .allow_obsolete_multiline_headers_in_responses(true)
+        .ignore_invalid_headers_in_responses(true)
+        .handshake(TokioIo::new(stream))
+        .await?;
     tokio::spawn(work.with_upgrades());
     Ok(to)
 }

@@ -5,6 +5,7 @@
 use crate::guard::{in_order, stamp};
 use crate::plugin::{Called, Hooks, Then, Told};
 use futures::future::BoxFuture;
+use serde_json::Value;
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
 
@@ -64,7 +65,7 @@ impl LoopGuard {
         }
         let text = |parts: &[&str]| stamp(parts.join("\0").as_bytes());
         let step = Step {
-            all: text(&[call.tool, &in_order(call.input), call.output]),
+            all: text(&[call.tool, &in_order(&what_counts(call)), &without_files(call.output)]),
             // A refusal reads the same for each call, and so does a command that fails without a word.
             failure: (call.error && call.ran && says_much(call.output)).then(|| text(&[call.tool, call.output])),
         };
@@ -105,6 +106,20 @@ impl LoopGuard {
             self.limits.stop
         ))
     }
+}
+
+/// The arguments, for a command without what changes nothing about what it does.
+fn what_counts(call: &Called) -> Value {
+    let mut input = call.input.clone();
+    if let (true, Some(all)) = (matches!(call.tool, "Bash" | "PowerShell" | "Monitor"), input.as_object_mut()) {
+        all.retain(|name, _| !matches!(name.as_str(), "description" | "timeout"));
+    }
+    input
+}
+
+/// The output without the names of the files that hold all of a long one, since each is a new one.
+fn without_files(output: &str) -> String {
+    output.split(' ').map(|w| if crate::tools::output::is_output(w) { "FILE" } else { w }).collect::<Vec<_>>().join(" ")
 }
 
 /// Calls that look at something that goes on meanwhile. The text of `computer` does not say what changed on the screen.

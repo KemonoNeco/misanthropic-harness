@@ -76,7 +76,8 @@ pub struct Task {
     pub failures: u32,
     /// A round began and did not end.
     pub running: bool,
-    /// Rounds could read web pages at some time, so the log and the next step can hold what a page said.
+    /// The log and the next step can hold text by others: rounds could read web pages at some time, or a conversation where others were
+    /// heard changed them.
     pub had_web: bool,
 }
 

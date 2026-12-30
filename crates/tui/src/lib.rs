@@ -24,6 +24,7 @@ mod ask;
 mod command;
 mod link;
 mod menu;
+pub mod own;
 pub mod requests;
 mod terminal;
 mod text;
@@ -53,6 +54,36 @@ use terminal::Pressed;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use tokio::task::JoinHandle;
 
+/// Whether whoever started this wants it to go on without a terminal, as `nohup` does.
+#[cfg(unix)]
+fn outlives_the_terminal() -> bool {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    match status.lines().find_map(|l| l.strip_prefix("SigIgn:")).and_then(|n| u64::from_str_radix(n.trim(), 16).ok()) {
+        Some(ignored) => ignored & 1 == 1,
+        // Elsewhere, nobody says so. `nohup` always leads what is printed away from the terminal.
+        None => !io::IsTerminal::is_terminal(&io::stdout()),
+    }
+}
+
+/// Returns once the system wants this program to end, or its terminal was closed. Whoever calls this ends in good order then, since
+/// nothing else ends it by these signals any more. Without it, a database server of its own would go on. On Windows, it never returns.
+#[doc(hidden)]
+pub async fn told_to_end() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut hangup = if outlives_the_terminal() { None } else { signal(SignalKind::hangup()).ok() };
+        let mut terminate = signal(SignalKind::terminate()).ok();
+        std::future::poll_fn(|c| {
+            let mut came = |s: &mut Option<tokio::signal::unix::Signal>| s.as_mut().is_some_and(|s| s.poll_recv(c).is_ready());
+            if came(&mut hangup) || came(&mut terminate) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await
+    }
+    #[cfg(not(unix))]
+    std::future::pending().await
+}
+
 /// Time between two pictures. A fast model sends far more pieces than anyone can see.
 const FRAME: Duration = Duration::from_millis(16);
 /// How long an agent gets to end its turn when the window closes.
@@ -65,6 +96,15 @@ pub struct Closed {
     pub session: Option<String>,
     /// The worktrees that the agents of the sessions were still in. Nothing removes them.
     pub worktrees: Vec<PathBuf>,
+}
+
+/// Whether the user wants a [browser](misan_harness::tools::browser) for the agent, as they say it with `--browser`.
+pub fn browser(text: &str) -> Result<bool, String> {
+    match text {
+        "on" => Ok(true),
+        "off" => Ok(false),
+        _ => Err(format!("--browser is on or off, not {text:?}.")),
+    }
 }
 
 /// What a program does for the commands that need more than the session: `/clear`, `/resume`, `/branch`, `/model`, `/effort` and
@@ -90,8 +130,8 @@ pub trait Program: Send + Sync {
     }
 
     /// Commands of its own, besides those of the window.
-    fn commands(&self) -> &'static [Command] {
-        &[]
+    fn commands(&self) -> Vec<Command> {
+        vec![]
     }
 
     /// Does one of them, with what the user typed after its name. The user gets to read the text, and the agent doesn't. Runs beside the
@@ -135,6 +175,8 @@ pub trait Beside: Send + Sync {
     fn model(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
         model
     }
+    /// The window shows this session from here on. One that could not start never comes to that.
+    fn shown(&self) {}
     /// A turn is over. Not called if the model could not be reached.
     fn ended(&self, _: &Ended) {}
 }
@@ -193,13 +235,13 @@ impl Running {
     /// Ends the agent. Gives the worktree that it was still in.
     async fn end(self, app: App) -> Option<PathBuf> {
         let Running { mut work, steer, news } = self;
-        // Questions that are open count as not answered.
-        drop(app);
-        drop(news);
         for id in steer.unread() {
             steer.take_back(id);
         }
+        // Before the questions go. An agent that hears that nobody answers would begin its next call.
         steer.stop();
+        drop(app);
+        drop(news);
         match tokio::time::timeout(LAST_WORDS, &mut work).await {
             Ok(done) => done.ok().flatten(),
             Err(_) => {
@@ -235,8 +277,11 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
     let (mut app, mut running) = Running::new(ready);
     let mut starting: Option<BoxFuture<'static, io::Result<Ready>>> = None;
     let mut says = program.as_ref().map(|p| p.news());
+    // The other session once it is there.
+    let mut ready: Option<io::Result<Ready>> = None;
     let mut worktrees = vec![];
     let mut lost = false;
+    let mut told = std::pin::pin!(told_to_end());
     let result = loop {
         match (app.wants.take(), &program) {
             (Some(Want::Copy(text)), _) => {
@@ -252,6 +297,7 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         // The user can call it off.
         starting.take_if(|_| app.starting.is_none());
+        ready.take_if(|_| app.starting.is_none());
         app.tidy();
         if let Err(e) = terminal.draw(|f| app.draw(f)) {
             break Err(io::Error::other(e.to_string()));
@@ -261,7 +307,6 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
         }
         let drawn = Instant::now();
         let wait = Duration::from_millis(if app.moves() { 100 } else { 1_000 });
-        let mut ready = None;
         tokio::select! {
             key = keys.recv() => match key {
                 Some(k) => app.press(k, Instant::now()),
@@ -278,10 +323,12 @@ async fn drive<B: Backend>(terminal: &mut Terminal<B>, mut keys: UnboundedReceiv
                 lost = true;
                 break Err(io::Error::other("The agent stopped unexpectedly."));
             }
-            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() => ready = Some(r),
+            r = async { starting.as_mut().expect("only asked when it is there").await }, if starting.is_some() && ready.is_none() => ready = Some(r),
+            () = &mut told => break Ok(()),
             () = tokio::time::sleep(wait) => {}
         }
-        if let Some(r) = ready {
+        // Not while the user types a password: the rest of it would go to the new session, as a message.
+        if let Some(r) = ready.take_if(|_| !matches!(app.open, Some(ask::Open::Typing(_)))) {
             (starting, app.starting) = (None, None);
             match r {
                 Ok(r) => {

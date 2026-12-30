@@ -36,17 +36,22 @@ project.
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
 | `asks` | A check of every call that can have the user asked first, whatever they allowed. `Look::leaves` says whether something may go to another computer |
+| `asks_more` | Like `asks`, for a question whose yes can hold beyond the one call. `Asked::lasts` says so, and then only the user can give it, no model |
 | `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant`. `settings().keys_below` looks for files with keys further down |
 | `settings().allow_now(rule)` | A rule that allows calls from now on, until the session ends. Only for one that the user agreed to in person, never for what an agent or a text says. What always asks still does |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
+| `saves(tool)` | Names a tool of the plugin that also runs when a turn is at its [limit](architecture.md#at-a-limit), since it saves what the agent has. The guard decides about it as always |
+| `offers()` | A way to offer the user something, such as a rule. It takes turns with the questions of the session and goes away for any other |
 | `notices()` | A way to tell the main agent something later, also with text by others, which is marked as such |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
 | `guard(path)` | A file or folder that no agent changes without asking, such as the settings of the plugin |
 | `close(file)` | The settings of a program that the user starts beside the harness, as JSON. No agent changes its folder, the files that it names, or the libraries beside those, also not with a yes |
 | `deny(rule)` | Calls that are refused, written as the user's own rules: `Bash(some-program *)` |
+| `command_env(name, value)` | A variable for each command of an agent, in place of the user's own. MCP and language servers don't get it. A password in it is hidden from the model |
+| `lock_away(folder)` | A folder that no tool of an agent reads, whatever the user allows, and that it changes only after asking, such as for a password |
 | `state()` | A JSON value that is saved with the session and there again when it goes on |
 | `judge()` | The model that the user chose for judging whether something is done |
 | `address()` | Where other sessions can write to this one |
@@ -59,7 +64,8 @@ project.
 
 A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and
 `Question::heard_others` whether text by others was there before, which the call may come from. See [again.rs](../plugins/example/src/again.rs).
-It can put a question of its own to them with `Approver::choose`. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
+To offer them something, take `Registry::offers` and make the offer in a task of its own, so that no work waits for it. It gives `PutOff` if
+something else had to ask first. An answer can also be `Answer::YesBy`: a model said yes in the user's place. That is not the user's word. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
 and does not stop the turn.
 
 A tool can also call other tools while it runs, with `Job::caller`.
@@ -157,6 +163,37 @@ let found = caller.call("Grep", json!({"pattern": "TODO"})).await;
 - It can call what the agent itself has, but tools that are called this way can't call others.
 - Files that are read this way don't count as read by the model, so it can't edit them before it has looked itself.
 - Dropping the call stops it. The number of calls and the time they take are for the plugin to limit.
+
+## Recorded web requests
+
+[plugins/traffic](../plugins/traffic) keeps web requests in the database and deletes them after a set time. `Recording` is what a program needs:
+it opens what is there, and `offer` adds it to the configuration of each session, also of workers. The harness tells of its own requests
+through `Config::wire`. Commands get a proxy that belongs to their session, listens on this computer only and wants a password. It
+checks the certificate of a server like any program would, before it passes anything on.
+
+What it can't do:
+
+- **It is no protection.** A program that ignores the proxy is not recorded, and nothing says so. Not recorded either are terminals, the browser,
+  containers, MCP and language servers, and what `discord-server` and `upkeep` ask on this computer.
+- **Secrets are found by the names beside them.** One without a name is saved, as is one in a column of a table, in base64 under a
+  harmless name, in lines such as `ENV TOKEN x` or `| password | x |`, and in some pages a password without a digit. Sometimes more is hidden than
+  needed.
+- **Commands are not recorded if your own variables name a proxy.** They go on using that one, and you are told. A session with a gate for
+  requests doesn't start then, since the gate would see nothing.
+- **HTTP/1.1 only.** WebSockets pass without being read, and other upgrades, such as that of `docker attach`, fail. Servers that only know old
+  kinds of TLS can't be reached while it records, and you are told.
+- **A host passes unread** if a program doesn't trust the proxy's certificate and the host's own is good. Somebody on the way who shows the good one
+  first can put another in its place later. Then only the check of the program itself counts, so `curl -k` is open to them.
+- **One broken certificate** in a file of your own costs all in that file, and you are told.
+
+It is off by default, keeps for 7 days if a program names no time, puts bodies over 64 KB into files, and reads at most 10 MB of one. `Limits` changes the
+time and the sizes.
+
+### Evidence
+
+What one plugin keeps can be what a goal rests on: the trait `Evidence` in [evidence.rs](../crates/harness/src/evidence.rs). The recorded requests
+have it. Something that is evidence stays after its time until it is let go, and its SHA-256 shows whether it is still the same. The program
+brings both plugins together, and neither knows the other.
 
 ## Messages to other sessions
 
