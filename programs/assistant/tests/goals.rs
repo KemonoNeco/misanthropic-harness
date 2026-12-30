@@ -104,6 +104,20 @@ async fn a_model_elsewhere_works_on_no_goal_without_a_limit() {
     assert!(why.contains("costs money") && model.0.lock().unwrap().is_empty(), "{why}");
 }
 
+/// The command that it names clears the folder in this home, and not in the usual one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_in_a_folder_that_is_not_cleared_says_how_to_clear_it_here() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    std::fs::create_dir_all(home.path().join("workspace")).unwrap();
+    let base = Base::at(home.path(), misan_database::testing::place(&home.path().join("sessions"))).unwrap();
+    let choices = Choices { url: Some("https://models.example/v1".into()), model: Some("friend".into()), cleared: vec![], ..Choices::default() };
+    let a = Assistant::open(&base, choices, None, model.clone(), None, Reviews { rest: Duration::ZERO, ..Reviews::default() }).unwrap();
+    let desk = a.goals("/goal ", Arc::new(Yes::default()), |_| ()).await.unwrap();
+    let why = desk.command("set Have a file\ncheck: test -f made").await.unwrap_err();
+    assert!(why.contains("workspace\" --home \"") && why.contains(&format!("--home \"{}\"", home.path().display())), "{why}");
+    assert!(model.0.lock().unwrap().is_empty());
+}
+
 /// With its price and a limit, it works, once the user saw which service gets what the goal needs. What it cost stands in the report.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_elsewhere_works_on_a_goal_within_its_limit_in_money() {
