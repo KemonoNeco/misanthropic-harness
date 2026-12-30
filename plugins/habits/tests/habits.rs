@@ -78,6 +78,21 @@ impl Rig {
         self.habits().rules().unwrap().into_iter().map(|r| r.rule).collect()
     }
 
+    /// Waits until the user's word about a rule is saved, since the work doesn't.
+    async fn has_rules(&self, n: usize) {
+        self.comes(|| self.rules().len() == n).await;
+    }
+
+    async fn comes(&self, is_there: impl Fn() -> bool) {
+        for _ in 0..600 {
+            if is_there() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        panic!("it never came: {:?}, {} offers", self.rules(), self.offers());
+    }
+
     fn offers(&self) -> usize {
         self.offers.lock().unwrap().len()
     }
@@ -102,8 +117,10 @@ async fn after_three_times_it_offers_a_rule_once_and_the_users_yes_makes_it() {
     // Counted from one conversation to the next.
     let run = r.run([bash("echo a"), bash("echo a"), bash("echo b")]).await;
     assert_eq!((run.asked.len(), r.offers()), (3, 0));
-    let run = r.run([bash("echo a"), bash("echo a"), bash("echo b")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (2, 1), "the rule holds at once, and for this command alone");
+    assert_eq!(r.run([bash("echo a")]).await.asked.len(), 1);
+    r.has_rules(1).await;
+    let run = r.run([bash("echo a"), bash("echo b")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (1, 1), "the rule holds for this command alone");
     let offer = r.offers.lock().unwrap()[0].clone();
     assert!(offer.contains("3 times") && offer.contains("echo a, in Bash") && offer.contains("rules.json"), "{offer}");
     assert_eq!(r.rules(), ["Bash(echo a)"]);
@@ -120,6 +137,7 @@ async fn without_a_yes_there_is_no_rule_and_no_second_offer() {
         let r = Rig::new(answer);
         for _ in 0..3 {
             let run = r.run(vec![bash("echo a"); 4]).await;
+            r.comes(|| r.offers() > 0).await;
             assert_eq!((run.asked.len(), r.offers()), (4, 1), "{answer}");
             assert!(run.results.iter().all(|r| !r.error), "what was allowed runs, whatever they say to the offer");
         }
@@ -136,12 +154,18 @@ async fn without_a_yes_there_is_no_rule_and_no_second_offer() {
 #[tokio::test]
 async fn the_same_kind_can_differ_in_what_follows() {
     let r = Rig::new(YES);
-    let run = r.run([bash("git status"), bash("git status -s"), bash("git status --short"), bash("git status -b"), bash("git status")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (3, 1), "{:?}", run.results);
+    let run = r.run([bash("git status"), bash("git status -s"), bash("git status --short")]).await;
+    assert_eq!(run.asked.len(), 3, "{:?}", run.results);
+    r.has_rules(2).await;
+    let run = r.run([bash("git status -b"), bash("git status")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (0, 1), "{:?}", run.results);
     let file = r.dir.path().join("notes.txt");
     let other = r.dir.path().join("other.txt");
-    let run = r.run([write(&file, "1"), write(&file, "2"), write(&file, "3"), write(&file, "4"), write(&other, "1")]).await;
-    assert_eq!((run.asked.len(), r.offers()), (4, 2), "{:?}", run.results);
+    let run = r.run([write(&file, "1"), write(&file, "2"), write(&file, "3")]).await;
+    assert_eq!(run.asked.len(), 3, "{:?}", run.results);
+    r.has_rules(3).await;
+    let run = r.run([write(&file, "4"), write(&other, "1")]).await;
+    assert_eq!((run.asked.len(), r.offers()), (1, 2), "{:?}", run.results);
 }
 
 #[tokio::test]

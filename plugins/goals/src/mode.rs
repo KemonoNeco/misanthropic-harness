@@ -650,7 +650,7 @@ impl Inner {
         let has_tools = locked(&self.place).as_ref().is_some_and(|p| p.tools.is_some());
         let tools = if has_tools {
             "\n- GoalLook shows the plan, the facts so far and what nobody may change. GoalPlan keeps your work items, and GoalNote \
-             what you found. If the user forbids something, say so with GoalSuggest."
+             what you found, with `leads` for what you came upon and should still look at. If the user forbids something, say so with GoalSuggest."
         } else {
             ""
         };

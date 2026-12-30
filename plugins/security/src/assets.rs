@@ -15,6 +15,7 @@ pub const NAME: &str = "domain";
 pub const ADDRESS: &str = "address";
 pub const SERVICE: &str = "service";
 pub const ENDPOINT: &str = "endpoint";
+pub const KINDS: [&str; 4] = [NAME, ADDRESS, SERVICE, ENDPOINT];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asset {

@@ -11,11 +11,11 @@ const ENDS: Duration = Duration::from_secs(2);
 fn on_a_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<Receiver<T>> {
     let (tell, hear) = channel();
     // All that the work had is dropped before anyone hears of it, since the last one to go stops the server.
-    std::thread::Builder::new().name("upkeep".into()).spawn(move || drop(tell.send(work()))).ok().map(|_| hear)
+    std::thread::Builder::new().name("beside".into()).spawn(move || drop(tell.send(work()))).ok().map(|_| hear)
 }
 
 /// Does this on a thread of its own. It goes on to its end, also if this is dropped, and what came of it is dropped then.
-pub(crate) async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+pub async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
     let hear = on_a_thread(work).ok_or("There is no thread for the work with the database.")?;
     let here = Arc::new(());
     let gone = Arc::downgrade(&here);
@@ -38,6 +38,6 @@ pub(crate) async fn aside<T: Send + 'static>(work: impl FnOnce() -> T + Send + '
 }
 
 /// The same for whoever isn't async. Nothing if it takes too long. It goes on by itself then.
-pub(crate) fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub fn beside<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     on_a_thread(work)?.recv_timeout(ENDS).ok()
 }

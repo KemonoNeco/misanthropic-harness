@@ -1731,6 +1731,14 @@ mod tests {
             let files = std::fs::read_dir(misan_database::testing::files(&place)).unwrap().map(|e| e.unwrap().path());
             files.filter(|f| std::fs::read(f).is_ok_and(|b| b.windows(6).any(|w| w == b"walnut"))).count()
         };
+        // The clean-up waits for whoever still reads as of before, such as the server at its own work, and goes on beside others then.
+        let ends = |when: &str| {
+            let start = std::time::Instant::now();
+            while holds() > 0 {
+                assert!(start.elapsed() < std::time::Duration::from_secs(60), "{} files hold it {when}", holds());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
         let save = || {
             let saver = store.begin(dir.path(), None, Hidden::default()).unwrap();
             let state = vec![("k".to_string(), json(&text))];
@@ -1743,11 +1751,11 @@ mod tests {
         let mut taken_back = vec![];
         forget(&mut taken_back, &Message::User(text.clone()));
         saver.write(&taken_back, |_| vec![]).unwrap();
-        assert_eq!(holds(), 0, "after it was taken back");
+        ends("after it was taken back");
         let id = save().session().to_string();
         assert!(holds() >= 2);
         store.delete(&id).unwrap();
-        assert_eq!(holds(), 0, "after the session was deleted");
+        ends("after the session was deleted");
         assert_eq!(store.search("pear", 10).unwrap().len(), 1);
         // The server keeps samples of what a column holds, unless it is told not to.
         let sampled = "SELECT format('%s.%s', attrelid::regclass, attname) FROM pg_attribute JOIN pg_class c ON c.oid = attrelid

@@ -58,8 +58,10 @@ async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
                 let request = json!({"url": name.split_once(' ').unwrap().1});
                 let check = json!({"text": "All customers"});
                 let finding = json!({"title": "Open to all", "severity": "high", "request": request.clone(), "check": check});
-                let all = [("TargetRequest", request), ("FindingAdd", finding), ("Bash", json!({"command": "touch never"}))];
-                calls(&all[..if name.contains("/admin") { 3 } else { 1 }])
+                // Whether a name is a target is not up to a worker.
+                let note = json!({"text": "x", "calls": [1], "leads": [{"what": "Domain", "name": "said.example"}]});
+                let all = [("TargetRequest", request), ("FindingAdd", finding), ("Bash", json!({"command": "touch never"})), ("GoalNote", note)];
+                calls(&all[..if name.contains("/admin") { 4 } else { 1 }])
             }
             (1, _) => calls(&[("GoalDone", json!({"text": "Looked at it."}))]),
             _ => says("ok"),
@@ -95,6 +97,7 @@ async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
     // Workers have the rules of the test, whatever else they try.
     let told = worker.1.lock().unwrap().iter().find(|t| t.contains("Confirmed")).unwrap().clone();
     assert!(told.contains("Bash") && !project.join("never").exists(), "{told}");
+    assert!(told.contains("get into the map by the tools of the test") && !graph.things.iter().any(|t| t.name == "said.example"), "{told}");
 
     // With the goal, all that was found is deleted.
     goals.delete(id).unwrap();

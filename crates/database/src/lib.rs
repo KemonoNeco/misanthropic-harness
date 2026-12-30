@@ -11,6 +11,7 @@
 //!
 //! It knows nothing of the rest of the harness. All tables lie in a schema of their own.
 
+mod aside;
 mod files;
 mod link;
 mod named;
@@ -20,6 +21,7 @@ mod started;
 #[cfg(feature = "testing")]
 pub mod testing;
 
+pub use aside::{aside, beside};
 pub use named::Address;
 pub use server::{all_let_go, real, Server};
 pub use shared::{Shared, Two};

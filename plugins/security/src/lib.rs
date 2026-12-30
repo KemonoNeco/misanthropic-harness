@@ -51,6 +51,7 @@ use misan_harness::settings::{Decision, Settings, Subject};
 use misan_harness::tools::mcp::Server;
 use misan_harness::tools::Access;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use misan_plugin_containers::{by_rules, Room};
 use std::collections::HashMap;
 use std::{fmt, io};
@@ -379,6 +380,11 @@ fn refuses(look: &Look, own: &[String]) -> Option<String> {
     }
     if !BESIDE.contains(&look.tool) || look.leaves {
         return Some("this session is a security test, and in it only the tools of the test reach out or run something".into());
+    }
+    // Only the gate knows which of these are targets. An agent that named one would make it look like one that may be followed.
+    let is_asset = |l: &Value| l["what"].as_str().is_some_and(|w| assets::KINDS.contains(&w.trim().to_lowercase().as_str()));
+    if look.input["leads"].as_array().is_some_and(|all| all.iter().any(is_asset)) {
+        return Some("names, addresses, services and endpoints get into the map by the tools of the test, which know what may be tested".into());
     }
     match look.access {
         Access::Change(paths) if !paths.real().iter().all(|p| p.starts_with(look.project)) => {

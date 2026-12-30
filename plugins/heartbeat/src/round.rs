@@ -1,10 +1,9 @@
 //! One round of work while nobody is there.
 
-use crate::aside::{aside, beside};
 use crate::state::{cant, cut, date, seconds, Entry, Over, State, Status, Task};
 use crate::{Heartbeat, OWN};
 use futures::future::BoxFuture;
-use misan_database::Held;
+use misan_database::{aside, beside, Held};
 use misan_harness::agent::{wrap_up_time, Ended, WRAP_UP};
 use misan_harness::features::Feature;
 use misan_harness::guard::{Answer, Approver, Job, Question};

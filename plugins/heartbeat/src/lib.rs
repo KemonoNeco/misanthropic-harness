@@ -11,16 +11,14 @@
 //! This plugin says what is [due](Heartbeat::due) and does a [round](round::round). The program decides when it looks, for example with
 //! the plugin `upkeep`.
 
-mod aside;
 pub mod round;
 mod state;
 mod tools;
 
 pub use state::{Entry, Report, Status, Task};
 
-use aside::aside;
 use futures::future::BoxFuture;
-use misan_database::Database;
+use misan_database::{aside, Database};
 use misan_harness::plugin::{Hooks, Plugin, Registry, Section, Then, Told};
 use misan_harness::tools::jobs::Notices;
 use state::{seconds, Files};

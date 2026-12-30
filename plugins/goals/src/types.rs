@@ -492,6 +492,8 @@ pub struct NewNode {
     /// What it is about. Saved in the same step, so nothing counts as looked at without the node that says so. Said again, it
     /// adds what is missing. Only [`Task::about`](crate::Task::about) replaces a version.
     pub things: Vec<Pointer>,
+    /// What a fact led to, for the map. One that is there already stays inside or outside as it was. Only a fact can bring these.
+    pub finds: Vec<Lead>,
     /// The saved tool calls that it rests on, by their numbers. Each has to be one of this task that ran without an error. The files
     /// that they looked at, with the checksums that the harness took, become things of this node.
     pub calls: Vec<i64>,
@@ -502,7 +504,7 @@ pub struct NewNode {
 impl NewNode {
     pub fn new(by: &str, kind: Kind, text: &str) -> NewNode {
         let (from_others, folders, session, links, things, calls) = (false, vec![], None, vec![], vec![], vec![]);
-        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, calls, brought: vec![] }
+        NewNode { by: by.into(), kind, text: text.into(), from_others, folders, session, links, things, finds: vec![], calls, brought: vec![] }
     }
 }
 
@@ -593,6 +595,8 @@ pub struct Thing {
     pub ties: Vec<(Tie, String, String)>,
     /// See [`Lead::outside`].
     pub outside: bool,
+    /// Whether it was found, to be looked at. A file that only a call or a number was about is no lead.
+    pub is_lead: bool,
 }
 
 /// See [`Graph::coverage`].
@@ -638,12 +642,12 @@ impl Graph {
         self.nodes.iter().find(|n| n.id == id && !matches!(n.state, State::Withdrawn | State::TurnedDown | State::Dropped))
     }
 
-    /// How far the map was gone through: for each kind of thing but files, how many were looked at, how many are only planned, were done without
+    /// How far the map was gone through: for each kind of thing that was found, how many were looked at, how many are only planned, were done without
     /// a look or were set aside, and how many there are where the task may go.
     pub fn coverage(&self) -> Vec<Covered> {
         let mut all: Vec<Covered> = vec![];
         let leads = self.leads();
-        for t in self.things.iter().filter(|t| t.what != "file" && !t.outside) {
+        for t in self.things.iter().filter(|t| t.is_lead && !t.outside) {
             let at = all.iter().position(|c| c.what == t.what).unwrap_or_else(|| {
                 all.push(Covered { what: t.what.clone(), looked: 0, planned: 0, all: 0 });
                 all.len() - 1
@@ -656,11 +660,11 @@ impl Graph {
         all
     }
 
-    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. Files are none: they are only there once
-    /// somebody dealt with them.
+    /// What was found and may be followed, but nobody looked at yet, and neither an item nor a hint is about. A hint sets it aside. A file is
+    /// one if an agent named it as such, and not if a call only was about it.
     pub fn leads(&self) -> Vec<&Thing> {
         let is_followed = |t: &Thing| t.by.iter().any(|(id, sum)| self.counting(*id).is_some_and(|n| sum.is_some() || matches!(n.kind, Kind::Item | Kind::Hint)));
-        self.things.iter().filter(|t| t.what != "file" && !t.outside && !is_followed(t)).collect()
+        self.things.iter().filter(|t| t.is_lead && !t.outside && !is_followed(t)).collect()
     }
 }
 

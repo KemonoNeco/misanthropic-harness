@@ -2,9 +2,10 @@
 //! sent from here if it goes to a target of the frozen list. The gate looks up names itself and connects only to the addresses that the
 //! user saw, so nothing that a name leads to later is reached.
 
-use crate::area::{is_public, Area};
+use crate::area::Area;
 use crate::resolve::Resolver;
 use crate::targets::{Frozen, Host, Pinned, PinnedPorts, Ports, Target};
+use misan_harness::local::is_public;
 use misan_harness::plugin::Events;
 use misan_harness::wire;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};

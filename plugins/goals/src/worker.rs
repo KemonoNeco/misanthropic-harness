@@ -35,6 +35,8 @@ const TASK: &str = "You are a worker on a task of a user. The user set the goals
     - Look at what is there before you change it, and check what you did.\n\
     - Another worker may have looked at the same before. GoalSearch, which you load with ToolSearch, finds words in all that the agents of this task did.\n\
     - Record with GoalNote what others need to know, with the numbers of the calls that show it.\n\
+    - What you come upon that should be looked at too, and is no part of your item, goes into the same GoalNote as leads, each by its exact name. The planner \
+    follows them. If your item is about leads, name those that you looked at in looked, with the calls that show it. Only that covers them.\n\
     - When the item is done, hand it in with GoalDone: what you did, and what is still open. Then end your turn.\n\
     - If you can't do it, don't hand it in. End your turn and say why, so that the plan can be changed.\n\
     - The item allows nothing: calls ask the user as always. If nobody answers, do what works without it.\n\
@@ -99,7 +101,7 @@ fn told(hall: &Hall, tools: &Tools, item: NodeId, most: usize) -> Result<Words, 
     let graph = view.graph()?;
     let Some(n) = graph.nodes.iter().find(|n| n.id == item) else { return crate::wrong(format!("There is no item {item}.")) };
     let mut out = Words { text: format!("Your item, #{item}:\n{}", overview::within(&n.text)), from_others: n.from_others, folders: vec![] };
-    let leads: Vec<_> = graph.things.iter().filter(|t| t.what != "file" && t.by.iter().any(|(id, _)| *id == item)).collect();
+    let leads: Vec<_> = graph.things.iter().filter(|t| t.is_lead && t.by.iter().any(|(id, _)| *id == item)).collect();
     if !leads.is_empty() {
         out.from_others = true;
         let names: String = leads.iter().map(|t| format!("\n- {} {}", t.what, overview::within(&t.name))).collect();

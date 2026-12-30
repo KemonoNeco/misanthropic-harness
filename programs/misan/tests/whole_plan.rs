@@ -561,7 +561,8 @@ fn a_model_here_and_one_at_a_service_work_side_by_side_and_a_private_folder_stay
     let args = |more: &[&str]| -> Vec<String> { more.iter().map(|a| a.to_string()).chain(w.args()).chain(["--crew".into(), file.to_str().unwrap().into()]).collect() };
     // Whoever works on it gets the check, so it must not name what is private.
     let check = "test -s a.txt && grep -qx beta b.txt && cmp -s a.txt c.txt";
-    let mut first = Window::runs(&w, &args(&["goal", "set", "Have the three parts", "--check", check, "--money", "5", "--rounds", "30"]));
+    // A request is held back unless the most that it could cost is left, which is a token for each byte: about $5 for one of a worker here.
+    let mut first = Window::runs(&w, &args(&["goal", "set", "Have the three parts", "--check", check, "--money", "6", "--rounds", "30"]));
     first.shows("strong as the worker at", 60);
     first.shows("Begin with that?", 60);
     assert!(to_cloud.lock().unwrap().is_empty() && w.asked() == 0, "something was sent before the user said yes");
@@ -608,5 +609,5 @@ fn a_model_here_and_one_at_a_service_work_side_by_side_and_a_private_folder_stay
     let shown = String::from_utf8_lossy(&w.command(&["goal", "show", "1"]).args(["--crew", file.to_str().unwrap()]).output().unwrap().stdout).into_owned();
     let cents: u64 = shown.split("Money: goal 1: $").nth(1).unwrap_or_else(|| panic!("{shown}")).split(' ').next().unwrap().replace('.', "").parse().unwrap();
     println!("{shown}\n{served} requests to the service, {log:?}");
-    assert!(served > 0 && cents >= served * 12 && cents <= 500, "{served} requests, {shown}");
+    assert!(served > 0 && cents >= served * 12 && cents <= 600, "{served} requests, {shown}");
 }

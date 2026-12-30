@@ -273,8 +273,91 @@ async fn a_fact_rests_on_saved_calls_and_not_on_what_a_model_says() {
     // Where the call was from holds for what rests on it, and the harness's checksum stands in the map.
     assert!(fact.from_others && fact.folders.contains(&PathBuf::from("/elsewhere")), "{fact:?}");
     let graph = w.task().view().graph().unwrap();
-    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false }]);
+    assert_eq!(graph.things, [Thing { what: "file".into(), name: "src/a.rs".into(), by: vec![(fact.id, Some("ab".repeat(32)))], ties: vec![], outside: false, is_lead: false }]);
     assert!(graph.links.contains(&Link { from: fact.id, what: What::Supports, to: w.goal }));
+}
+
+/// What an agent comes upon is a lead for the planner, and only a saved call covers it.
+#[tokio::test(flavor = "multi_thread")]
+async fn any_agent_records_leads_and_only_a_call_covers_them() {
+    let w = work();
+    w.item("Look around");
+    let (tools, _claim) = w.worker();
+    let call = w.saved("output = 'a table of users'");
+    let inside = w.all.project().join("src/b.rs");
+    let leads = json!([
+        {"what": "Table", "name": " users "}, {"what": "function", "name": "login", "from": "users"},
+        {"what": "file", "name": inside}, {"what": "file", "name": "./src/c.rs"},
+    ]);
+    let note = |text: &str, calls: Value, more: Value| {
+        let mut all = json!({"text": text, "calls": calls});
+        all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        all
+    };
+    // Without a call there is neither a fact nor a lead.
+    for calls in [json!([]), json!([999_999])] {
+        assert!(w.all.call(&tools, "GoalNote", note("x", calls, json!({"leads": leads}))).await.1);
+    }
+    let graph = || w.task().view().graph().unwrap();
+    assert!(graph().things.is_empty());
+    let (said, error) = w.all.call(&tools, "GoalNote", note("Users sign in here", json!([call]), json!({"leads": leads}))).await;
+    assert!(!error && said.contains("Leads in the map: 4"), "{said}");
+    let open = || graph().leads().iter().map(|t| format!("{} {}", t.what, t.name)).collect::<Vec<_>>();
+    assert_eq!(open(), ["table users", "function login", "file src/b.rs", "file src/c.rs"]);
+    assert_eq!(graph().things[1].ties, [(Tie::FoundBy, "table".into(), "users".into())]);
+    let covered = || graph().coverage().iter().map(ToString::to_string).collect::<Vec<_>>();
+    assert_eq!(covered(), ["table: 0 of 1 looked at", "function: 0 of 1 looked at", "file: 0 of 2 looked at"]);
+
+    // To say so covers nothing. A call does, and one that read a file covers that by itself.
+    for (calls, looked) in [(json!([]), "users"), (json!([999_999]), "users"), (json!([call]), "nobody named this")] {
+        assert!(w.all.call(&tools, "GoalNote", note("x", calls, json!({"looked": [looked]}))).await.1);
+    }
+    assert_eq!(open().len(), 4);
+    assert!(!w.all.call(&tools, "GoalNote", note("It has 3 columns", json!([call]), json!({"looked": ["users"]}))).await.1);
+    let read = w.saved(&format!("path = 'src/b.rs', hash = '{}'", "ab".repeat(32)));
+    assert!(!w.all.call(&tools, "GoalNote", note("b is fine", json!([read]), json!({}))).await.1);
+    assert_eq!(open(), ["function login", "file src/c.rs"]);
+    assert_eq!(covered(), ["table: 1 of 1 looked at", "function: 0 of 1 looked at", "file: 1 of 2 looked at"]);
+    // A fact that turned out wrong covers nothing any more.
+    let wrong = graph().nodes.iter().find(|n| n.text == "It has 3 columns").unwrap().id;
+    w.task().set(wrong, State::Withdrawn, "wrong").unwrap();
+    assert_eq!(open(), ["table users", "function login", "file src/c.rs"]);
+
+    // The planner follows a file as any other lead.
+    let planner = w.tools(Role::Planner);
+    let plan = json!({"action": "item", "text": "Read c", "about": ["src/c.rs"]});
+    assert!(!w.all.call(&planner, "GoalPlan", plan).await.1);
+    assert_eq!(open(), ["table users", "function login"]);
+}
+
+/// What lies outside of what the user allowed stays there whatever an agent says, no key gets into the map, and nobody floods it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lead_opens_nothing_and_holds_no_key() {
+    let w = work();
+    let call = w.saved("");
+    let fact = w.task().add(&node("f", Kind::Fact, "found")).unwrap();
+    let far = Pointer { what: "page".into(), name: "https://far.example".into(), sum: None };
+    w.task().finds(fact, &[Lead { thing: far, ties: vec![], outside: true }]).unwrap();
+    let tools = w.tools(Role::Alone);
+    let note = |leads: Value| json!({"text": "x", "calls": [call], "leads": leads});
+    assert!(!w.all.call(&tools, "GoalNote", note(json!([{"what": "page", "name": "https://far.example"}]))).await.1);
+    let graph = || w.task().view().graph().unwrap();
+    assert!(graph().things[0].outside && graph().leads().is_empty());
+    let looked = json!({"text": "x", "calls": [call], "looked": ["https://far.example"]});
+    let (said, error) = w.all.call(&tools, "GoalNote", looked).await;
+    assert!(error && said.contains("outside"), "{said}");
+    let before = graph();
+    let key = "ghp_a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2a1b2";
+    let many: Vec<_> = (0..41).map(|n| json!({"what": "page", "name": format!("p{n}")})).collect();
+    for (leads, why) in [
+        (json!([{"what": "page", "name": format!("https://a.example/{key}")}]), "key"), (json!(many), "at most 40"),
+        (json!([{"what": "page", "name": ""}]), "1 to 2,000"), (json!([{"what": "page", "name": "a\nb"}]), "one line"),
+        (json!([{"what": "page", "name": "a", "from": "nowhere"}]), "nothing with the name"),
+    ] {
+        let (said, error) = w.all.call(&tools, "GoalNote", note(leads)).await;
+        assert!(error && said.contains(why) && !said.contains(key), "{why}: {said}");
+    }
+    assert_eq!(graph(), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]

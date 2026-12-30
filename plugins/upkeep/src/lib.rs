@@ -12,7 +12,6 @@
 //! the user waits. It should also pass the model of its sessions through [`Upkeep::watches`]. A program that was started for
 //! this alone calls [`Upkeep::run_due`] once. See [`hourly`] for how Windows can start it.
 
-mod aside;
 mod busy;
 pub mod hourly;
 mod local;
@@ -22,10 +21,9 @@ mod state;
 pub use local::{Card, Computer, LocalModel, ThisComputer};
 pub use state::Limits;
 
-use aside::{aside, beside};
 use busy::{Busy, Wait};
 use futures::future::{BoxFuture, FutureExt};
-use misan_database::{Database, Error, Held};
+use misan_database::{aside, beside, Database, Error, Held};
 use misan_harness::secrets::has_secret;
 use state::{cant, End, Kept, Running, State, Unsaved};
 use std::collections::HashSet;

@@ -353,16 +353,18 @@ impl View {
             for r in w.rows(sql, &[&self.id.0])? {
                 ties.entry(r.get(0)).or_default().push((Tie::of(r.get(1))?, r.get(2), r.get(3)));
             }
-            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside
-                       FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id
+            // A file is mostly there since a call or a number was about it. One that a fact names without a call was found.
+            let sql = "SELECT t.id, t.what, t.name, a.node, a.hash, t.outside, t.what <> 'file' OR a.call IS NULL AND a.hash IS NULL AND n.kind = 'fact'
+                       FROM goal_things t JOIN goal_about a ON a.task = t.task AND a.thing = t.id JOIN goal_nodes n ON n.task = a.task AND n.id = a.node
                        WHERE t.task = $1 ORDER BY t.id, a.node";
             let (mut things, mut last): (Vec<Thing>, _) = (vec![], None);
             for r in w.rows(sql, &[&self.id.0])? {
                 if last.replace(r.get::<_, i64>(0)) != Some(r.get(0)) {
                     let ties = ties.remove(&r.get(0)).unwrap_or_default();
-                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5) });
+                    things.push(Thing { what: r.get(1), name: r.get(2), by: vec![], ties, outside: r.get(5), is_lead: false });
                 }
                 if let Some(t) = things.last_mut() {
+                    t.is_lead |= r.get::<_, bool>(6);
                     t.by.push((NodeId(r.get(3)), r.get(4)));
                 }
             }
@@ -679,25 +681,7 @@ impl Task {
             if !w.rows(sql, &[&self.id().0, &node.0])?.is_empty() {
                 return wrong(format!("{node} is an item or a hint, so what it finds would count as followed. Name the fact that says where it is from."));
             }
-            let id = |w: &mut Work, what: &str, name: &str| -> Result<Option<i64>, Error> {
-                let sql = "SELECT id FROM goal_things WHERE task = $1 AND what = $2 AND name = $3";
-                Ok(w.rows(sql, &[&self.id().0, &what, &name])?.first().map(|r| r.get(0)))
-            };
-            let (mut new, mut is_new) = (vec![], false);
-            for (n, f) in finds.iter().enumerate() {
-                if id(w, &f.thing.what, &f.thing.name)?.is_none() {
-                    new.push(n);
-                }
-                is_new |= map(w, self.id(), node, std::slice::from_ref(&f.thing), true)?;
-                let Some(thing) = id(w, &f.thing.what, &f.thing.name)? else { return wrong("What was put into the map is not there.") };
-                let sql = "UPDATE goal_things SET outside = $2 WHERE id = $1 AND outside <> $2";
-                is_new |= w.run(sql, &[&thing, &f.outside])? > 0;
-                for (tie, what, name) in &f.ties {
-                    let Some(other) = id(w, what, name)? else { return wrong(format!("The map has no {what} {name}.")) };
-                    let sql = "INSERT INTO goal_ties(task, thing, what, other) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING";
-                    is_new |= w.run(sql, &[&self.id().0, &thing, &tie.name(), &other])? > 0;
-                }
-            }
+            let (new, is_new) = found(w, self.id(), node, finds, true)?;
             if is_new {
                 note(w, self.id(), &self.who, "map", Some(node), "")?;
             }
@@ -884,6 +868,34 @@ fn map(w: &mut Work, task: TaskId, node: NodeId, things: &[Pointer], is_newer: b
     Ok(is_new)
 }
 
+/// Puts leads into the map, each with its ties. Gives the places of those that were not known before, and whether the map changed at all. Only if
+/// `decides`, one that is there already gets what is said here about lying outside.
+fn found(w: &mut Work, task: TaskId, node: NodeId, finds: &[Lead], decides: bool) -> Result<(Vec<usize>, bool), Error> {
+    let id = |w: &mut Work, what: &str, name: &str| -> Result<Option<i64>, Error> {
+        let sql = "SELECT id FROM goal_things WHERE task = $1 AND what = $2 AND name = $3";
+        Ok(w.rows(sql, &[&task.0, &what, &name])?.first().map(|r| r.get(0)))
+    };
+    let (mut new, mut is_new) = (vec![], false);
+    for (n, f) in finds.iter().enumerate() {
+        let was_there = id(w, &f.thing.what, &f.thing.name)?.is_some();
+        if !was_there {
+            new.push(n);
+        }
+        is_new |= map(w, task, node, std::slice::from_ref(&f.thing), true)?;
+        let Some(thing) = id(w, &f.thing.what, &f.thing.name)? else { return wrong("What was put into the map is not there.") };
+        if decides || !was_there {
+            let sql = "UPDATE goal_things SET outside = $2 WHERE id = $1 AND outside <> $2";
+            is_new |= w.run(sql, &[&thing, &f.outside])? > 0;
+        }
+        for (tie, what, name) in &f.ties {
+            let Some(other) = id(w, what, name)? else { return wrong(format!("The map has no {what} {name}.")) };
+            let sql = "INSERT INTO goal_ties(task, thing, what, other) VALUES($1, $2, $3, $4) ON CONFLICT DO NOTHING";
+            is_new |= w.run(sql, &[&task.0, &thing, &tie.name(), &other])? > 0;
+        }
+    }
+    Ok((new, is_new))
+}
+
 /// False if they were linked already.
 fn connect(w: &mut Work, task: TaskId, from: NodeId, what: What, to: NodeId) -> Result<bool, Error> {
     has_node(w, task, from)?;
@@ -968,6 +980,10 @@ impl Ready<'_> {
         check_mark(&new.by)?;
         has_text("this", &new.text)?;
         check_things(&new.things)?;
+        check_things(&new.finds.iter().map(|f| f.thing.clone()).collect::<Vec<_>>())?;
+        if !new.finds.is_empty() && new.kind != Kind::Fact {
+            return wrong("Only a fact can bring leads, since what an item or a hint is about counts as followed.");
+        }
         let state = match new.kind {
             Kind::Goal | Kind::Criterion => return wrong("Only the user sets a goal and its criteria, with a new task."),
             Kind::Item | Kind::Hint => State::Open,
@@ -1012,6 +1028,7 @@ impl Ready<'_> {
         for (what, to) in &self.new.links {
             is_new |= connect(w, task, node, *what, *to)?;
         }
+        is_new |= found(w, task, node, &self.new.finds, false)?.1;
         is_new |= rests_on(w, task, node, &self.new.calls)?;
         for b in &self.new.brought {
             let sql = "INSERT INTO goal_brought(task, node, what, id, sha256, line) VALUES($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING";

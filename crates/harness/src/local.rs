@@ -108,6 +108,24 @@ impl From<LocalOnly> for Vec<String> {
     }
 }
 
+/// Whether an address is one that everybody on the internet can reach, so that a name of the user can well lead there. All others are of this
+/// computer or of some network around it, or are given out to nobody.
+pub fn is_public(a: IpAddr) -> bool {
+    match a.to_canonical() {
+        IpAddr::V4(a) => {
+            let [x, y, z, _] = a.octets();
+            !(x == 0 || x == 10 || x == 127 || x >= 224 || (x == 100 && (64..128).contains(&y)) || (x == 169 && y == 254)
+                || (x == 172 && (16..32).contains(&y)) || (x == 192 && y == 168) || (x == 192 && y == 0 && (z == 0 || z == 2))
+                || (x == 198 && (y == 18 || y == 19)) || (x == 198 && y == 51 && z == 100) || (x == 203 && y == 0 && z == 113))
+        }
+        // Only these are given out at all. Those that hold an IPv4 address could lead to any of the others.
+        IpAddr::V6(a) => {
+            let s = a.segments();
+            s[0] & 0xe000 == 0x2000 && s[0] != 0x2002 && !(s[0] == 0x2001 && (s[1] < 0x200 || s[1] == 0xdb8))
+        }
+    }
+}
+
 /// Whether this address is one of this computer, as far as its text says.
 pub fn on_this_computer(url: &str) -> bool {
     Url::parse(url).is_ok_and(|u| is_here(u.host_str().unwrap_or_default()))
@@ -384,6 +402,17 @@ impl Clients {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_near_this_computer_is_not_public() {
+        for a in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1"] {
+            assert!(is_public(a.parse().unwrap()), "{a}");
+        }
+        for a in ["127.0.0.1", "10.1.1.1", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "192.0.2.1", "::1", "::",
+            "fe80::1", "fd00::1", "ff02::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::", "2001:0:1::", "2001:db8::1"] {
+            assert!(!is_public(a.parse().unwrap()), "{a}");
+        }
+    }
     use crate::model::http::{Api, Http};
     use crate::model::Message;
     use std::sync::atomic::{AtomicUsize, Ordering};

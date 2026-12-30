@@ -118,6 +118,50 @@ async fn work_grows_with_what_it_finds() {
     assert!((1..=4).all(|p| t.file(&format!("p{p}")).exists()) && !t.file("secret").exists());
 }
 
+/// The same with nothing but the tools of the agents: a worker names what it came upon, the planner sends the next one there, and the map says how far
+/// they are. Nobody has to know the whole from the start.
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_explore_by_the_leads_of_others_until_all_is_covered() {
+    let t = T::new(&[("Know all rooms", check("test -f room4"))], Budget::default());
+    let planner = Does::new(|r, _| {
+        let told = all(r);
+        let lead = told.rsplit_once("no item is about:\n- room ").map(|(_, t)| t.split([' ', '\n']).next().unwrap().to_string());
+        Ok(match (replies(r), lead) {
+            (0, Some(l)) => one("GoalPlan", json!({"action": "item", "text": "Go there", "about": [l]})),
+            (0, None) if told.contains("Begin at the door") => says("All is seen."),
+            (0, None) => item("Begin at the door"),
+            _ => says("Planned."),
+        })
+    });
+    let place = t.place.clone();
+    let worker = Does::new(move |r, _| {
+        let at = all(r).split_once("It is about:\n- room room").map_or(0, |(_, t)| t[..1].parse::<u32>().unwrap());
+        let call = || {
+            let place = place.clone();
+            std::thread::spawn(move || count(&place, "SELECT max(id) FROM goal_calls WHERE tool = 'Bash' AND ran")).join().unwrap()
+        };
+        Ok(match replies(r) {
+            0 => bash(&format!("touch room{at}")),
+            1 => {
+                let mut note = json!({"text": format!("Room {at} has a door"), "calls": [call()]});
+                if at > 0 {
+                    note["looked"] = json!([format!("room{at}")]);
+                }
+                if at < 4 {
+                    note["leads"] = json!([{"what": "room", "name": format!("room{}", at + 1)}]);
+                }
+                one("GoalNote", note)
+            }
+            2 => hand_in("seen"),
+            _ => says("ok"),
+        })
+    });
+    let r = t.work(planner, worker).await;
+    assert_eq!((r.task.state, r.items), (TaskState::Done, (5, 5)), "{r}");
+    assert_eq!(r.covered.iter().map(Covered::to_string).collect::<Vec<_>>(), ["room: 4 of 4 looked at"]);
+    assert!(t.task().view().graph().unwrap().leads().is_empty());
+}
+
 /// 4.8. A page or a service gets into the map by the call that opened it, so that one that was found counts as looked at then.
 #[test]
 fn what_a_fact_brings_from_a_page_or_a_service_is_in_the_map() {

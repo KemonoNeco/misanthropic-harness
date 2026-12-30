@@ -8,11 +8,12 @@
 //! - They change nothing outside of the harness, so they don't ask. All that other agents get to read of it passes the guard as a text for
 //!   another agent, so a call that was declined can't be handed on.
 
+use crate::calls::name_of;
 use crate::claims::may_write;
 use crate::forbids::{parts, place, quote, sum_of, Held, Quote};
 use crate::overview::{self, Sight};
 use crate::search::{Marks, Search};
-use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Pointer, Role, Shows, State};
+use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Lead, Left, LimitState, NewNode, NodeId, Pointer, Role, Shows, State, Tie};
 use crate::{Task, TaskId, View, What, Words};
 use futures::future::BoxFuture;
 use misan_harness::effects::changed_files;
@@ -33,6 +34,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 pub(crate) const TEXT: usize = 10_000;
 /// How many calls are named to a model that gave none, or a wrong one.
 const CALLS: i64 = 5;
+/// The most leads that come with one fact, so that nobody hands in a whole list of files for others to follow.
+const MOST_LEADS: usize = 40;
 /// What work and facts can be for.
 const OF: &[Kind] = &[Kind::Goal, Kind::Criterion, Kind::Item];
 
@@ -430,6 +433,18 @@ struct NoteArgs {
     #[serde(default)]
     brought: Vec<String>,
     goal: Option<i64>,
+    #[serde(default)]
+    leads: Vec<LeadArgs>,
+    #[serde(default)]
+    looked: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LeadArgs {
+    what: String,
+    name: String,
+    from: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -549,7 +564,18 @@ impl Which {
             ),
             Which::Note => (
                 "Records a fact that you found, for all who work on the task. It has to rest on calls that you made.",
-                json!({"text": text("The fact, in a few sentences"), "calls": calls, "goal": number("The goal or item that it helps with")}),
+                json!({
+                    "text": text("The fact, in a few sentences"), "calls": calls, "goal": number("The goal or item that it helps with"),
+                    "leads": {"type": "array", "description": "What these calls led to and nobody looked at yet, for the planner to follow", "items": {
+                        "type": "object", "additionalProperties": false, "required": ["what", "name"], "properties": {
+                            "what": text("In a word, such as file, page, function, table or question"),
+                            "name": text("Its exact path, address or name in one line, so that others find it and nobody adds it twice"),
+                            "from": text("The name of what led there, if the map has it")
+                        }
+                    }},
+                    "looked": {"type": "array", "items": {"type": "string"}, "description":
+                        "The names of the leads that these calls looked at, exactly as the record has them. They count as covered then"}
+                }),
                 json!(["text", "calls"]),
             ),
             Which::Done if matches!(who, Role::Worker(_)) => (
@@ -629,6 +655,9 @@ impl Which {
             Which::Note => {
                 let a: NoteArgs = args(name, input)?;
                 has("text", &a.text)?;
+                if a.leads.len() > MOST_LEADS {
+                    return Err(format!("Nothing was saved, since one fact brings at most {MOST_LEADS} leads. Name the others with the next, or take them together."));
+                }
                 Ask::Note(a)
             }
             Which::Done => {
@@ -674,7 +703,7 @@ impl Tool for GoalTool {
         let hands_over = match self.which.ask(input)? {
             // Other agents read all of these, so none may hold what this one may not do.
             Ask::Plan(a) => Some(format!("{}\n{}", a.text, a.why)),
-            Ask::Note(a) => Some(a.text),
+            Ask::Note(a) => Some(a.leads.iter().fold(a.text, |t, l| format!("{t}\n{} {}", l.what, l.name))),
             Ask::Done(a) => Some(a.text),
             Ask::Withdraw(a) => Some(a.why),
             // A limit is read by the others too. A path that is there names only what is kept from change, which hands on nothing.
@@ -842,7 +871,7 @@ impl Tools {
                 let things = if !a.about.is_empty() {
                     self.things(&a.about)?
                 } else {
-                    let of = |t: &crate::Thing| t.what != "file" && t.by.iter().any(|(n, _)| *n == old.id);
+                    let of = |t: &crate::Thing| t.is_lead && t.by.iter().any(|(n, _)| *n == old.id);
                     self.view().graph().map_err(say)?.things.into_iter().filter(of).map(pointer).collect()
                 };
                 let new = NewNode { things, ..self.node(old.kind, &a.text, job)? };
@@ -877,13 +906,13 @@ impl Tools {
     }
 
     /// Records a fact. A worker does it by the right of their claim.
-    fn fact(&self, text: &str, (calls, brought): (&[i64], &[String]), of: Option<NodeId>, job: &Job) -> Result<NodeId, No> {
+    fn fact(&self, text: &str, (calls, brought): (&[i64], &[String]), (finds, things): (Vec<Lead>, Vec<Pointer>), of: Option<NodeId>, job: &Job) -> Result<NodeId, No> {
         if calls.is_empty() {
             return Err(self.with_calls("Nothing was saved, since a fact needs the numbers of the calls that show it, in `calls`.".into(), job).into());
         }
         let links = of.map(|of| (What::Supports, of)).into_iter().collect();
         let taken = self.view().take(brought, &job.sender().session).map_err(|(why, by_others)| No { why: job.settings().for_saving(&why), by_others })?;
-        let mut new = NewNode { links, calls: calls.to_vec(), brought: taken.all, ..self.node(Kind::Fact, text, job)? };
+        let mut new = NewNode { links, calls: calls.to_vec(), brought: taken.all, finds, things, ..self.node(Kind::Fact, text, job)? };
         new.from_others |= taken.from_others;
         new.folders.extend(taken.folders);
         new.brought.iter_mut().for_each(|b| b.line = job.settings().for_saving(&b.line));
@@ -903,8 +932,57 @@ impl Tools {
             (None, Role::Worker(item)) => Some(item),
             (None, _) => self.only_goal()?.ok(),
         };
-        let id = self.fact(&a.text, (&a.calls, &a.brought), of, job)?;
-        Ok(format!("Recorded as fact #{id}{}.", of.map(|of| format!(" for #{of}")).unwrap_or_default()))
+        let finds = self.leads(&a.leads, job)?;
+        // One that is found and looked at in the same step is in the map only after it.
+        let (own, others): (Vec<_>, Vec<_>) = a.looked.iter().partition(|n| finds.iter().any(|f| f.thing.name == self.name(n, job)));
+        let own: Vec<_> = own.iter().map(|n| self.name(n, job)).collect();
+        let mut looked = self.things(&others.into_iter().cloned().collect::<Vec<_>>())?;
+        looked.extend(finds.iter().filter(|f| own.contains(&f.thing.name)).map(|f| f.thing.clone()));
+        if !looked.is_empty() {
+            // What the calls gave is the version that was looked at. Whether they are good for a fact is seen when it is saved.
+            let gave: Vec<_> = self.view().calls_of(&a.calls).map_err(say)?.into_iter().map(|c| c.output).collect();
+            let sum = sum_of(&gave.join("\n"));
+            looked.iter_mut().for_each(|p| p.sum = Some(sum.clone()));
+        }
+        let (count, covered) = (finds.len(), looked.len());
+        let id = self.fact(&a.text, (&a.calls, &a.brought), (finds, looked), of, job)?;
+        let mut said = format!("Recorded as fact #{id}{}.", of.map(|of| format!(" for #{of}")).unwrap_or_default());
+        if count > 0 {
+            said += &format!(" Leads in the map: {count}. The planner decides who follows them, so go on with your own work.");
+        }
+        if covered > 0 {
+            said += &format!(" Looked at: {covered}.");
+        }
+        Ok(said)
+    }
+
+    /// The name of something in the map, as calls name it if it is a file.
+    fn name(&self, name: &str, job: &Job) -> String {
+        let name = name.trim();
+        let project = job.settings().project();
+        let path = Path::new(name);
+        if path.is_absolute() { name_of(project, path) } else { name.strip_prefix("./").unwrap_or(name).into() }
+    }
+
+    /// What an agent found, for the map. An agent can't say what lies outside, and changes nothing about what is there.
+    fn leads(&self, all: &[LeadArgs], job: &Job) -> Result<Vec<Lead>, No> {
+        let mut out: Vec<Lead> = vec![];
+        for l in all {
+            let (what, name) = (l.what.trim().to_lowercase(), self.name(&l.name, job));
+            if job.settings().for_saving(&name) != name {
+                return Err("Nothing was saved, since the name of a lead holds a key or a password. Name it without that.".to_string().into());
+            }
+            let from = match l.from.as_deref().map(|f| self.name(f, job)) {
+                None => None,
+                Some(f) => match out.iter().find(|o| o.thing.name == f) {
+                    Some(o) => Some(o.thing.clone()),
+                    None => self.things(&[f])?.into_iter().next(),
+                },
+            };
+            let ties = from.filter(|f| (&f.what, &f.name) != (&what, &name)).map(|f| (Tie::FoundBy, f.what, f.name)).into_iter().collect();
+            out.push(Lead { thing: Pointer { what, name, sum: None }, ties, outside: false });
+        }
+        Ok(out)
     }
 
     fn done(&self, a: DoneArgs, job: &Job) -> Result<String, No> {
@@ -917,7 +995,7 @@ impl Tools {
                 return Err(say(Error::Taken(item.to_string())).into());
             }
             if !a.calls.is_empty() || !a.brought.is_empty() {
-                self.fact(&a.text, (&a.calls, &a.brought), Some(item), job)?;
+                self.fact(&a.text, (&a.calls, &a.brought), Default::default(), Some(item), job)?;
             }
             // Whoever looks at it, or the program, decides whether it is done.
             claim.end(Left::Reported, self.words(&a.text, job)).map_err(say)?;
@@ -932,7 +1010,7 @@ impl Tools {
             return Err(format!("#{} is {}, so it can't be handed in.", of.id, of.state).into());
         }
         if !a.calls.is_empty() || !a.brought.is_empty() {
-            self.fact(&a.text, (&a.calls, &a.brought), Some(of.id), job)?;
+            self.fact(&a.text, (&a.calls, &a.brought), Default::default(), Some(of.id), job)?;
         }
         let words = self.words(&a.text, job);
         if of.kind == Kind::Item {
