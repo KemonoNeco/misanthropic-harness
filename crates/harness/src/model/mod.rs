@@ -165,6 +165,8 @@ pub struct Request<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ErrorKind {
     Auth,
+    /// The account has no credit left, or its quota for good. Neither the same request nor another one is of use until it is paid.
+    Credit,
     RateLimit,
     /// The service did not accept the request, for example because the conversation is too long.
     Rejected,
@@ -180,11 +182,13 @@ pub struct ModelError {
     pub message: String,
     /// How long the service asked to be left alone.
     pub retry_after: Option<Duration>,
+    /// No model read the request, since it never got there or was turned away before. Not set where that is not sure.
+    pub unread: bool,
 }
 
 impl ModelError {
     pub fn new(kind: ErrorKind, message: impl Into<String>) -> ModelError {
-        ModelError { kind, message: message.into(), retry_after: None }
+        ModelError { kind, message: message.into(), retry_after: None, unread: false }
     }
 
     /// Whether the same request may succeed later. What the service rejects for good stays rejected.
@@ -352,6 +356,13 @@ pub(crate) fn says_no_pictures(message: &str) -> bool {
     let said =
         ["image input is not supported", "required for image input", "does not support image", "not a multimodal model"];
     said.iter().any(|w| m.contains(w))
+}
+
+/// Whether a service says that the account can't pay, where its status means something else as well: OpenAI has the one for too many
+/// requests, and Claude the one for a wrong request.
+pub(crate) fn says_no_credit(message: &str) -> bool {
+    let m = message.to_lowercase();
+    ["\"insufficient_quota\"", "credit balance is too low"].iter().any(|w| m.contains(w))
 }
 
 /// Services know no sender apart from the user, so the text itself has to say who it is from, and where it ends.

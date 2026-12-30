@@ -136,7 +136,7 @@ fn works(store: &Store, jobs: &Receiver<Job>, shared: &Shared) {
         }
         let settings = lock(&shared.settings).clone();
         let save = || {
-            let hide = |text: String| settings.iter().fold(text, |t, s| s.without_keys(t));
+            let hide = |text: String| settings.iter().fold(text, |t, s| s.for_saving(&t));
             let (at, took, status) = (raw.passed.at, raw.passed.took, raw.passed.status);
             let what = cleaner.clean(raw.passed, &hide);
             store.add(&Kept { id: store::new_id(), at, session: raw.session, by: raw.by, status, took, what })

@@ -253,12 +253,12 @@ impl Http {
         let ask = async {
             match to.checked(to.client()?.post(&self.show).json(&json!({"model": self.model})), None).await {
                 Ok(r) => Ok(serde_json::from_slice(&to.whole(r).await?).unwrap_or(Value::Null)),
-                Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::Auth) => Ok(Value::Null),
+                Err(e) if matches!(e.kind, ErrorKind::Rejected | ErrorKind::Credit | ErrorKind::Auth) => Ok(Value::Null),
                 Err(e) if e.kind == ErrorKind::NotAllowed => Err(e),
                 // It may be Ollama and could not say it now.
                 Err(e) => {
                     let message = format!("The service did not say whether it passes {} on to elsewhere, so nothing was sent. {}", self.model, e.message);
-                    Err(ModelError { message, ..e })
+                    Err(ModelError { message, unread: true, ..e })
                 }
             }
         };
@@ -441,11 +441,19 @@ impl Service {
                 let wait = r.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok());
                 let text = format!("{status}: {}", self.error_body(r).await);
                 let retry_after = wait.map(Duration::from_secs);
-                let kind = if says_no_pictures(&text) { ErrorKind::Rejected } else { kind(status) };
-                self.fail(kind, text).map_err(|e| ModelError { retry_after, ..e })
+                let kind = match kind(status) {
+                    _ if says_no_pictures(&text) => ErrorKind::Rejected,
+                    ErrorKind::RateLimit | ErrorKind::Rejected if says_no_credit(&text) => ErrorKind::Credit,
+                    kind => kind,
+                };
+                // 503 and 529 say that it is too busy to begin. At any other fault of its own it may have been at work already.
+                let unread = kind != ErrorKind::Service || matches!(status.as_u16(), 503 | 529);
+                self.fail(kind, text).map_err(|e| ModelError { retry_after, unread, ..e })
             }
             Err(e) if local::why_refused(&e).is_some() => Err(local::error(local::why_refused(&e).unwrap_or_default())),
-            Err(e) if e.is_connect() => self.fail(ErrorKind::Connection, format!("Can't reach {}: {}", self.address, e.without_url())),
+            Err(e) if e.is_connect() => self
+                .fail(ErrorKind::Connection, format!("Can't reach {}: {}", self.address, e.without_url()))
+                .map_err(|e| ModelError { unread: true, ..e }),
             // The library would name the address with all that is in it.
             Err(e) => self.fail(ErrorKind::Connection, format!("{}: {}", self.address, e.without_url())),
         }
@@ -538,6 +546,7 @@ impl Service {
 fn kind(status: StatusCode) -> ErrorKind {
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ErrorKind::Auth,
+        StatusCode::PAYMENT_REQUIRED => ErrorKind::Credit,
         StatusCode::TOO_MANY_REQUESTS => ErrorKind::RateLimit,
         StatusCode::REQUEST_TIMEOUT => ErrorKind::Service,
         s if s.is_server_error() => ErrorKind::Service,
@@ -550,6 +559,9 @@ fn kind(status: StatusCode) -> ErrorKind {
 fn kind_in_stream(error: &Value) -> ErrorKind {
     if says_no_pictures(&error.to_string()) {
         return ErrorKind::Rejected;
+    }
+    if says_no_credit(&error.to_string()) {
+        return ErrorKind::Credit;
     }
     let status = error["code"].to_string().trim_matches('"').parse::<StatusCode>().ok();
     if let Some(s) = status.filter(|s| s.is_client_error() || s.is_server_error()) {

@@ -91,7 +91,7 @@ fn half(headers: &[(&str, &str)], body: &str) -> Half {
 fn clean(address: &str, sent: Half, got: Half) -> Clean {
     let p = Passed { at: SystemTime::now(), took: Duration::ZERO, method: "POST".into(), address: address.into(), status: Some(200), outcome: Outcome::Read, sent, got };
     let settings = misan_harness::settings::Settings::new(&std::env::temp_dir()).unwrap();
-    Cleaner::default().clean(p, &|t| settings.without_keys(t))
+    Cleaner::default().clean(p, &|t| settings.for_saving(&t))
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn cleaning_takes_no_longer_than_the_text_is() {
         let form = &[("content-type", "application/x-www-form-urlencoded")][..];
         let time = |n: usize| {
             let (p, start) = (half(if name == "code" { form } else { &[] }, &piece.repeat(n / piece.len())), Instant::now());
-            Cleaner::default().clean(Passed { at: SystemTime::now(), took: Duration::ZERO, method: "GET".into(), address: "https://a.example/".into(), status: None, outcome: Outcome::Read, sent: p, got: Half::default() }, &|t| settings.without_keys(t));
+            Cleaner::default().clean(Passed { at: SystemTime::now(), took: Duration::ZERO, method: "GET".into(), address: "https://a.example/".into(), status: None, outcome: Outcome::Read, sent: p, got: Half::default() }, &|t| settings.for_saving(&t));
             start.elapsed()
         };
         // This one takes long enough only with more of it.

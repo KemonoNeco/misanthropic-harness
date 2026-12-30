@@ -1,7 +1,6 @@
 use super::background::{unfinished, Background, Said, Sink, Stream};
 use super::jobs::{Jobs, Notices};
 use super::*;
-use crate::settings::Settings;
 use process_wrap::tokio::*;
 use serde::Deserialize;
 use serde_json::json;
@@ -79,9 +78,10 @@ impl Program {
 
     /// Starts a command with nothing to read from, and pipes for what it writes. It gets no keys, unless the user passes
     /// them on.
-    pub(super) fn start(&self, command: &str, settings: &Settings) -> Result<Process, String> {
+    pub(super) fn start(&self, command: &str, job: &Job) -> Result<Process, String> {
+        let settings = job.settings();
         let project = crate::settings::native(settings.project());
-        let mark = Mark::new();
+        let mark = Mark::new(&job.sender().session);
         let mut wrap = CommandWrap::with_new(&self.path, |c| {
             settings.env.strip(c, &crate::effects::programs(command));
             settings.env.add_to(c);
@@ -120,25 +120,23 @@ impl Program {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const MARK: &str = "MISAN_RUN_ID";
 
-/// Tells the processes of one command from those of all others.
+/// Tells the processes of one command from those of all others. It begins with the session, so that what an ended command left running
+/// is known as one of that session.
 pub(super) struct Mark(#[cfg(any(target_os = "linux", target_os = "android"))] String);
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 impl Mark {
-    fn new() -> Mark {
+    fn new(session: &str) -> Mark {
         static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
         // Another run of the program can have had the same process id.
-        Mark(format!("{}-{since}-{}", std::process::id(), LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed)))
+        let (id, n) = (std::process::id(), LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        Mark(format!("{}/{id}-{since}-{n}", session.replace('\0', "")))
     }
 
     /// Those that lost their parent and have a session of their own are found by nothing else.
     fn kill(&self) {
-        let mark = format!("{MARK}={}", self.0);
-        let has_it = |pid: &u32| {
-            let env = std::fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
-            env.split(|b| *b == 0).any(|v| v == mark.as_bytes())
-        };
+        let has_it = |pid: &u32| mark_of(*pid).is_some_and(|m| m == self.0);
         // Again, since one can start another before it is killed.
         for _ in 0..5 {
             let all: Vec<_> = parents().into_iter().map(|(pid, _)| pid).filter(|p| *p > 1 && *p != std::process::id()).filter(has_it).collect();
@@ -152,10 +150,62 @@ impl Mark {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 impl Mark {
-    fn new() -> Mark {
+    fn new(_: &str) -> Mark {
         Mark()
     }
     fn kill(&self) {}
+}
+
+/// The mark of a process, if one of our commands started it and it did not take that out of its environment.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn mark_of(pid: u32) -> Option<String> {
+    let env = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
+    let mark = env.split(|b| *b == 0).find_map(|v| v.strip_prefix(MARK.as_bytes())?.strip_prefix(b"="))?;
+    Some(String::from_utf8_lossy(mark).into_owned())
+}
+
+/// A process that a command of a session started and that still runs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Living {
+    /// Its number and when it began, since numbers are used again.
+    pub id: String,
+    /// How it was called.
+    pub command: String,
+    /// The number of the process that it belongs to now.
+    pub parent: u32,
+}
+
+impl Living {
+    /// Its number alone.
+    pub fn pid(&self) -> &str {
+        self.id.split('@').next().unwrap_or_default()
+    }
+}
+
+/// What the commands of these sessions started and is still there, also if the command itself ended long ago, such as a program that keeps
+/// keys. `None` where that can't be told, which is so on all but Linux. One that cleared its environment or that belongs to another user is
+/// not found.
+pub fn living(sessions: &[String]) -> Option<Vec<Living>> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let is_ours = |m: String| m.rsplit_once('/').is_some_and(|(session, _)| sessions.iter().any(|s| s == session));
+        let one = |(pid, parent): (u32, u32)| {
+            mark_of(pid).filter(|m| is_ours(m.clone()))?;
+            let stat = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
+            let after = String::from_utf8_lossy(&stat[stat.iter().rposition(|b| *b == b')')? + 1..]).into_owned();
+            // The 22nd value of all, which counts from the start of the computer.
+            let began = after.split_whitespace().nth(19)?.to_string();
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+            let words: Vec<_> = line.split(|b| *b == 0).filter(|w| !w.is_empty()).map(String::from_utf8_lossy).collect();
+            Some(Living { id: format!("{pid}@{began}"), command: words.join(" "), parent })
+        };
+        Some(parents().into_iter().filter(|(pid, _)| *pid != std::process::id()).filter_map(one).collect())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let _ = sessions;
+        None
+    }
 }
 
 /// A command that was started. When this is dropped, it is killed with everything it started.
@@ -415,7 +465,7 @@ impl Tool for Shell {
                 return b.clone().run(&program, &a.command, what, &job).await;
             }
             let ms = a.timeout.unwrap_or(DEFAULT_MS);
-            let mut process = match program.start(&a.command, job.settings()) {
+            let mut process = match program.start(&a.command, &job) {
                 Ok(p) => p,
                 Err(e) => return Output::error(e),
             };

@@ -1,6 +1,6 @@
 //! Points at which plugins look at the work of an agent. None of them can allow a call.
 
-use super::{Look, Who};
+use super::{Caller, Look, Who};
 use crate::model::Message;
 use futures::future::{BoxFuture, FutureExt};
 use serde_json::Value;
@@ -38,7 +38,8 @@ pub trait Hooks: Send + Sync {
         Box::pin(async { Then::GoOn })
     }
 
-    /// The agent has answered and would stop. A text sends it back to work with that text as a notice.
+    /// The agent has answered and would stop. A text sends it back to work with that text as a notice. With [`Ending::caller`] it can
+    /// make calls first, such as one that looks whether the work is done.
     fn turn_ending<'a>(&'a self, _turn: &'a Ending<'a>) -> BoxFuture<'a, Option<String>> {
         Box::pin(async { None })
     }
@@ -92,7 +93,7 @@ pub struct Called<'a> {
     pub ran: bool,
     /// The files that the tool says it wrote. A command does not say.
     pub wrote: &'a [PathBuf],
-    /// A tool made this call through a [`Caller`](super::Caller), and the model did not see the output.
+    /// A tool or a hook made this call through a [`Caller`], and the model did not see the output.
     pub inner: bool,
     /// The number of the model's reply that led to the call. It only grows. The model made all calls of one reply before
     /// it could read anything about any of them.
@@ -116,6 +117,15 @@ pub struct Ending<'a> {
     pub answer: &'a str,
     /// How often this hook can still send the agent back. At 0, a text has no effect.
     pub rounds_left: u32,
+    /// Makes calls of the tools that the agent has, as the agent would: each goes through its guard with the same rules, questions and
+    /// refusals, and stands in the record. That a plugin asks for it is no yes. The model is not told of these calls. They end when
+    /// the hook does, also when it takes longer than its [`Hooks::time_limit`], which holds for the time of a question too. The
+    /// [time of the turn](crate::agent::Options::max_time) goes on as well: when it is over, this hook and its calls are broken off,
+    /// the answer stands unless a hook sent it back before, and only the record tells. Then or after a stop, a look at the calls that
+    /// were done may be missing too. Their [`Hooks::before_run`] comes while this hook still waits, so it must hold no lock then that
+    /// both need. Their [`Hooks::after_call`] comes once this hook is done. An agent always offers this; only a hook that is called in
+    /// another way, as in a test, may get `None`.
+    pub caller: Option<Caller>,
 }
 
 /// The conversation that is about to go to the model.
