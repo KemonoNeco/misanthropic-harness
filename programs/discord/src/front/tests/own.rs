@@ -219,3 +219,87 @@ async fn the_agent_can_not_change_the_service_in_silence() {
     tokio::join!(t.hear(OWNER, "Write it"), no);
     assert!(!file.exists());
 }
+
+/// What began by itself in a thread is awaited once somebody writes there, also while its request stands in the line already.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_background_turn_that_someone_writes_to_goes_first() {
+    for by in [OWNER, GUEST] {
+        let model = Ollama::new();
+        let t = work_in(tempfile::tempdir().unwrap(), |s, _| through(s, &model));
+        let rooms = Arc::new(t.rooms);
+        rooms.keep(11, 7).unwrap();
+        let helper = |n: &str, late: bool| ("Agent", json!({"description": "a part", "prompt": format!("{n} work"), "run_in_background": late}));
+        // One ends at once, so there is news in this thread.
+        model.replies([makes(&[helper("short", true)])]);
+        rooms.hear(THREAD, said(OWNER, "start one")).await;
+        until("it has ended", || !model.order(&["short work"]).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Then the line is full of others.
+        model.holds("hidden");
+        model.replies([makes(&["hidden a", "hidden b", "hidden c"].map(|n| helper(n, true)))]);
+        let of = rooms.clone();
+        let turn = tokio::spawn(async move { of.hear(11, said(OWNER, "start more")).await });
+        until("one is served", || !model.order(&["hidden"]).is_empty()).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        if !turn.is_finished() {
+            model.lets_go();
+        }
+        turn.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = model.asked().len();
+        let of = rooms.clone();
+        let news = tokio::spawn(async move { of.news(THREAD).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!news.is_finished() && model.asked().len() == before, "it stands in the line");
+        let of = rooms.clone();
+        let waits = tokio::spawn(async move {
+            if by != OWNER || !of.steer(THREAD, "the user waits", "") {
+                of.hear(THREAD, said(by, "the user waits")).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        model.lets_go();
+        until("the next is served", || model.asked().len() > before).await;
+        assert!(!said_last(&model.asked()[before]).contains("hidden"), "{by}: another helper went first");
+        model.holds_nothing();
+        news.await.unwrap();
+        waits.await.unwrap();
+    }
+}
+
+/// The harness only knows that somebody waits if the user said something, and here a guest did.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_command_to_go_on_is_urgent() {
+    let model = Ollama::new();
+    let t = work_in(tempfile::tempdir().unwrap(), |s, _| through(s, &model));
+    let rooms = Arc::new(t.rooms);
+    rooms.keep(11, 7).unwrap();
+    rooms.hear(THREAD, said(GUEST, "a guest speaks")).await;
+    let helper = |n: u8| ("Agent", json!({"description": "a part", "prompt": format!("hidden work {n}"), "run_in_background": true}));
+    model.holds("hidden");
+    model.replies([makes(&[helper(1), helper(2), helper(3), helper(4)])]);
+    let of = rooms.clone();
+    let turn = tokio::spawn(async move { of.hear(11, said(OWNER, "start them")).await });
+    until("one is served", || !model.order(&["hidden"]).is_empty()).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    if !turn.is_finished() {
+        model.lets_go();
+    }
+    turn.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = model.asked().len();
+    let of = rooms.clone();
+    let on = tokio::spawn(async move { of.command(THREAD, "continue", "").await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(model.asked().len(), before, "it stands in the line");
+    model.lets_go();
+    until("the next is served", || model.asked().len() > before).await;
+    let next = model.asked()[before]["messages"].to_string();
+    assert!(next.contains("a guest speaks"), "another went first: {next}");
+    model.holds_nothing();
+    on.await.unwrap();
+}
+
+fn said_last(request: &Value) -> String {
+    request["messages"].as_array().unwrap().iter().rfind(|m| m["role"] == "user").unwrap()["content"].to_string()
+}

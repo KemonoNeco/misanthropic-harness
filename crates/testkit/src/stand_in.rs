@@ -77,8 +77,8 @@ pub fn makes(calls: &[(&str, Value)]) -> Value {
 
 /// What the user said last. A call that the model made can have the same words.
 fn said(request: &Value) -> String {
-    let all = request["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "user");
-    all.last().map(|m| m["content"].to_string()).unwrap_or_default()
+    let mut all = request["messages"].as_array().into_iter().flatten().filter(|m| m["role"] == "user");
+    all.next_back().map(|m| m["content"].to_string()).unwrap_or_default()
 }
 
 impl Ollama {

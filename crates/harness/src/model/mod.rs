@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -242,6 +242,9 @@ pub struct Asker {
     pub session: Option<Arc<str>>,
     /// Someone waits for the reply, so it goes before work that can wait.
     pub urgent: bool,
+    /// How many wait for it by now, for work that began without anyone. A request that stands in a line already goes first once this
+    /// is not 0.
+    pub awaited: Option<Arc<AtomicUsize>>,
     /// Where the request is kept as it goes out, if the user wants that.
     pub requests: Option<Requests>,
     /// Where a model that a reviewer of its own asks is counted, since the session doesn't ask that one itself.
@@ -257,6 +260,7 @@ impl Asker {
     pub async fn asks<T>(mut self, work: impl Future<Output = T>) -> T {
         if let Some(outer) = Asker::now() {
             self.urgent |= outer.urgent;
+            self.awaited = self.awaited.or(outer.awaited);
             self.requests = self.requests.or(outer.requests);
             self.counts = self.counts.or(outer.counts);
             self.local = match (outer.local, self.local) {
@@ -272,6 +276,11 @@ impl Asker {
     pub fn beside(role: &str) -> Asker {
         let now = Asker::now().unwrap_or_default();
         Asker { requests: now.requests, counts: now.counts.map(|c| c.named(role)), local: now.local, ..Asker::default() }
+    }
+
+    /// Whether someone waits for the reply, at this moment.
+    pub fn is_urgent(&self) -> bool {
+        self.urgent || self.awaited.as_ref().is_some_and(|n| n.load(Ordering::SeqCst) > 0)
     }
 
     pub fn now() -> Option<Asker> {

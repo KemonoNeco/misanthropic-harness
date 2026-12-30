@@ -70,15 +70,57 @@ fn an_own_server_can_be_named() {
         assert!(!did && why.contains("--database-password-env"), "{why}");
         said += &why;
     }
+    // By the ways in which one is easily typed wrong.
+    let (joined, bare) = (format!("--database={with}"), with.replace("postgresql://", ""));
+    let variable = format!("--database-password-env={PASSWORD}");
+    for wrong in [&[&*joined][..], &[&*variable], &["--database", &address, &with], &["--database", &bare], &["--database", &with.replace("://", "//")]] {
+        let (did, why) = run(&[wrong, &["-p", "x"]].concat(), true);
+        assert!(!did, "{wrong:?}");
+        said += &why;
+    }
+    // Another way of writing it is no other place, so the variable is still known.
+    let (did, told) = run(&["--database", &address.replace("localhost", "127.0.0.1"), "-p", "x"], true);
+    assert!(did, "{told}");
+    // Without its variable, it says how to name it.
+    let other = own.of_user("bob", PASSWORD);
+    let (did, why) = run(&["--database", &other, "-p", "x"], true);
+    assert!(!did && why.contains("--database-password-env"), "{why}");
     let all = format!("{}{tables}{said}", json!(model.asked()));
     assert!(!all.contains(PASSWORD), "{all}");
     assert_eq!(holds(home, PASSWORD), Vec::<String>::new());
     model.check_settings(9_000);
 
+    // One that is a home of the assistant has no place for these sessions.
+    let taken = own.of_user("cat", PASSWORD);
+    let theirs = Address::read(&taken).unwrap().place(Some(PASSWORD)).unwrap();
+    misan_database::Database::open(theirs).unwrap().shared("database-id", || Ok("{}".into())).unwrap();
+    let (did, why) = run(&["--database", &taken, "--database-password-env", "WALNUT", "-p", "x"], true);
+    assert!(!did && why.contains("belongs to the assistant"), "{why}");
+
     // Emptied, it would look as if all sessions were lost.
     testing::beside(&place, "DROP SCHEMA misan CASCADE");
     let (did, why) = run(&["-p", "x"], true);
     assert!(!did && why.contains("isn't there any more") && !place.is_set_up().unwrap(), "{why}");
+}
+
+/// The user still has it in their environment, and nobody else says that it holds a password.
+#[cfg(unix)]
+#[test]
+fn the_variable_of_a_server_from_before_is_kept_from_commands_too() {
+    let (home, own, model) = (home(), Own::new("misan-before"), Ollama::new());
+    let home = home.path();
+    testing::bring_programs(&home.join("other")).unwrap();
+    let address = own.of_user("ann", PASSWORD);
+    let run = |more: &[&str]| {
+        model.replies([makes(&[("Bash", json!({"command": "env"}))])]);
+        let (did, told) = misan(home, &model, &[&["--sessions", "../sessions", "--allow", "Bash"], more, &["-p", "x"]].concat(), true);
+        assert!(did, "{told}");
+        let last = model.asked().pop().unwrap().to_string();
+        assert!(last.contains("OTHER=is passed on") && !last.contains(PASSWORD), "{more:?}: {last}");
+    };
+    run(&["--database", &address, "--database-password-env", "WALNUT"]);
+    run(&["--database", "../other"]);
+    run(&[]);
 }
 
 /// Criteria 2.9 and 2.10 for the search. Without the file, nothing about the tools changes.

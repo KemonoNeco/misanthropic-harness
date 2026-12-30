@@ -6,9 +6,12 @@ use misan_database::{real, Address, Place, Server};
 use misan_harness::env::is_variable;
 use misan_harness::settings::display;
 use std::fmt;
-use std::io::{self, Error, ErrorKind};
+use std::io::{self, Error, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// This file in the folder of the sessions has the variables with passwords, one in a line.
+const VARIABLES: &str = "database-variables";
 
 /// What the options say about it.
 #[derive(Clone, Debug, Default)]
@@ -38,10 +41,14 @@ impl Wanted {
     /// there are other threads. No error repeats what was said, since a password can be in there by mistake.
     pub fn take(sessions: &Path, database: Option<&str>, variable: Option<&str>) -> io::Result<Wanted> {
         let wrong = |why: &str| Error::new(ErrorKind::InvalidInput, why);
+        let sessions = real(sessions)?;
+        // Those of earlier servers too, which the user may still have in their environment, and nobody else knows what they hold.
+        let earlier = variables(&sessions)?;
+        let taken = || earlier.iter().map(String::as_str).chain(variable).for_each(|v| std::env::remove_var(v));
         if variable.is_some_and(|v| !is_variable(v)) {
             return Err(wrong("--database-password-env has to be only the name of the variable that holds the password."));
         }
-        let before = match noted(&real(sessions)?)? {
+        let before = match noted(&sessions)? {
             Some(Note::Server(address, variable)) => Some((address, variable)),
             _ => None,
         };
@@ -54,11 +61,18 @@ impl Wanted {
             }
             (None, Some((address, known))) => (address, variable.map(String::from).or(known)),
             _ if variable.is_some() => return Err(wrong("--database-password-env is for a server of your own, so name its address with --database.")),
-            (Some(folder), _) => return Ok(Wanted::Folder(folder.into())),
-            (None, None) => return Ok(Wanted::Last),
+            (Some(folder), _) => {
+                taken();
+                return Ok(Wanted::Folder(folder.into()));
+            }
+            (None, None) => {
+                taken();
+                return Ok(Wanted::Last);
+            }
         };
         let password = variable.as_ref().and_then(|v| std::env::var(v).ok()).filter(|p| !p.is_empty());
         variable.iter().for_each(|v| std::env::remove_var(v));
+        taken();
         Ok(Wanted::Named(Named { address, variable, password, is_said: database.is_some() }))
     }
 
@@ -159,10 +173,42 @@ impl At {
         match self {
             At::Folder(_) => e,
             At::Server(n) => {
+                let hint = " Name the variable with its password with --database-password-env.";
+                let hint = if n.password.is_none() && e.to_string().contains("password") { hint } else { "" };
                 let kind = if e.kind() == ErrorKind::Other { ErrorKind::PermissionDenied } else { e.kind() };
-                Error::new(kind, format!("{e} (at {})", n.address))
+                Error::new(kind, format!("{e} (at {}){hint}", n.address))
             }
         }
+    }
+}
+
+/// The variables that ever held a password of a database of these sessions.
+fn variables(sessions: &Path) -> io::Result<Vec<String>> {
+    match std::fs::read_to_string(sessions.join(VARIABLES)) {
+        Ok(text) => Ok(text.lines().filter(|v| is_variable(v)).map(String::from).collect()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e),
+    }
+}
+
+/// Adds the one of this place to them.
+pub(crate) fn remember_variable(sessions: &Path, at: &At) -> io::Result<()> {
+    let At::Server(Named { variable: Some(variable), .. }) = at else { return Ok(()) };
+    if variables(sessions)?.contains(variable) {
+        return Ok(());
+    }
+    // In a line of its own, whatever stands before it.
+    let mut file = std::fs::File::options().create(true).append(true).open(sessions.join(VARIABLES))?;
+    file.write_all(format!("\n{variable}\n").as_bytes())?;
+    file.sync_all()
+}
+
+/// What an error may repeat of an option that nobody knows. After a `=`, or without two dashes, it can be an address or a password.
+pub fn option_name(given: &str) -> &str {
+    match given.split_once('=') {
+        Some((name, _)) if name.starts_with('-') => name,
+        None if given.starts_with('-') || !Address::is_meant(given) => given,
+        _ => "like that",
     }
 }
 

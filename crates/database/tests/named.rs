@@ -52,3 +52,17 @@ fn whoever_listens_in_its_place_does_not_get_the_password() {
         assert!(got.contains("ann") && !got.contains(PASSWORD), "{got:?}");
     }
 }
+
+/// Nor by a socket, which anyone can put into a folder like /tmp.
+#[cfg(unix)]
+#[test]
+fn no_password_goes_through_a_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = std::os::unix::net::UnixListener::bind(dir.path().join(".s.PGSQL.5432")).unwrap();
+    l.set_nonblocking(true).unwrap();
+    let folder = dir.path().to_str().unwrap().replace('/', "%2F");
+    let address = Address::read(&format!("postgresql://ann@{folder}/misan")).unwrap();
+    let e = address.place(Some(PASSWORD)).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("localhost") && !e.contains(PASSWORD) && l.accept().is_err(), "{e}");
+    assert!(address.place(None).is_ok());
+}

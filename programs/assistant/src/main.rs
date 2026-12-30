@@ -11,7 +11,7 @@ use misan_harness::record::Summary;
 use misan_harness::requests::Requests;
 use misan_harness::session::Config;
 use misan_harness::store::Which;
-use misan_import::Wanted;
+use misan_import::{option_name, Wanted};
 use misan_plugin_growth::Reviews;
 use misan_plugin_habits::Habits;
 use misan_plugin_outcomes::{log::Log, report::Report};
@@ -303,7 +303,7 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
             "upkeep" | "try" | "finish" | "report" | "stats" | "check" | "costs" | "requests" | "clear" | "unclear" | "rules" => {
                 return Err(format!("{name} has to stand before all options, as in: misan-assistant {name} --home DIR").into());
             }
-            _ => return Err(format!("There is no option {name}. --help shows them all.").into()),
+            _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name)).into()),
         }
     }
     let home = match &args.home {
@@ -317,6 +317,10 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
 fn changed(before: &Choices, changes: &Changes) -> Choices {
     let mut chosen = before.clone();
     changes.remembered.iter().for_each(|set| set(&mut chosen));
+    // Before all else, since that is another service, which gets no key of the one before.
+    if chosen.api == Some(Kind::Ollama) && chosen.url.is_none() && (changes.names_api || before.url.is_none()) {
+        chosen.url = Some(OLLAMA.into());
+    }
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
         chosen.passed = false;
@@ -328,9 +332,6 @@ fn changed(before: &Choices, changes: &Changes) -> Choices {
     // Nor does another one have the same interface.
     if chosen.url != before.url && !changes.names_api {
         chosen.api = None;
-    }
-    if chosen.api == Some(Kind::Ollama) && chosen.url.is_none() {
-        chosen.url = Some(OLLAMA.into());
     }
     chosen
 }
@@ -866,6 +867,18 @@ mod tests {
         let (args, home, changes) = read(&all.iter().map(|a| a.to_string()).collect::<Vec<_>>())?;
         let chosen = choose(&before, &changes, |_| Ok(vec![]))?;
         Ok((args, home, chosen))
+    }
+
+    /// Without --url too, it is another service.
+    #[test]
+    fn the_key_of_claude_does_not_go_to_ollama() {
+        let claude = Choices { key_env: Some("CLAUDE".into()), model: Some("m".into()), passed: true, ..Choices::default() };
+        let (_, _, c) = given(&["--api", "ollama"], claude).unwrap();
+        assert_eq!((c.url.as_deref(), c.key_env, c.passed), (Some(OLLAMA), None, false));
+        let (_, _, c) = given(&["--api", "ollama", "--key-env", "MINE"], Choices::default()).unwrap();
+        assert_eq!((c.api, c.key_env.as_deref()), (Some(Kind::Ollama), Some("MINE")));
+        let e = given(&["--database=postgresql://ann:zebra@localhost/x"], Choices::default()).unwrap_err().to_string();
+        assert!(e.contains("--database") && !e.contains("zebra"), "{e}");
     }
 
     #[test]

@@ -80,7 +80,7 @@ impl Connection<'_> {
     pub async fn find_size(&self) {
         match self.api() {
             None => self.ollama().find_size().await,
-            Some(api) if self.window.is_none() => drop(self.sizes.find(&self.http(api)).await),
+            Some(api) if self.window.is_none() => self.sizes.find(&self.http(api)).await,
             Some(_) => {}
         }
     }

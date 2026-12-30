@@ -15,7 +15,7 @@ use misan_harness::model::http::Sizes;
 use misan_harness::model::Model;
 use misan_harness::tools::mcp::Server;
 use misan_plugin_discord_server::Rest;
-use misan_import::Wanted;
+use misan_import::{option_name, Wanted};
 use misan_plugin_gpu_pause::Pause;
 use misan_search::Service;
 use serenity::all::{Client, GatewayError, HttpBuilder};
@@ -194,7 +194,7 @@ impl Args {
                 "--database-password-env" => a.password_env = Some(value()?),
                 "--accept-database" => a.accept_database = true,
                 "-h" | "--help" => a.help = true,
-                _ => return Err(format!("There is no option {name}. --help shows them all.")),
+                _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name))),
             }
         }
         if a.help {
@@ -483,6 +483,8 @@ mod tests {
         assert!(a.owner == Some(1) && a.channels == [2, 3] && !a.web && a.project.is_none());
         assert!(read("--help").unwrap().help && !a.accept_database);
         assert!(read("--owner 1 --model m --accept-database").unwrap().accept_database);
+        let e = read("--database=postgresql://ann:zebra@localhost/x").err().unwrap();
+        assert!(e.contains("--database") && !e.contains("zebra"), "{e}");
     }
 
     #[test]

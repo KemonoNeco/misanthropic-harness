@@ -2,7 +2,7 @@
 
 use futures::future::BoxFuture;
 use misan_harness::model::ollama::Line;
-use misan_harness::model::{Asker, Heard, Model, ModelError, Reply, Request};
+use misan_harness::model::{Heard, Model, ModelError, Reply, Request};
 use misan_plugin_gpu_pause::Pause;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -44,7 +44,7 @@ impl Model for Shared {
                     (failing, paused) = (None, true);
                 }
                 // Whoever waits for an answer goes before what is done in the background.
-                let one = self.line.wait(self.most, Asker::now().is_some_and(|a| a.urgent)).await;
+                let one = self.line.wait(self.most).await;
                 let mut some_text = false;
                 let done = self.model.reply(Request { ..r }, &mut |t: &str| {
                     some_text |= !t.is_empty();
@@ -69,6 +69,7 @@ impl Model for Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use misan_harness::model::Asker;
     use std::sync::Mutex;
     use tokio::sync::Semaphore;
 

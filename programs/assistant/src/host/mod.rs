@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -250,6 +250,35 @@ struct Room<S> {
     /// News is not told before this.
     quiet: Mutex<Option<Instant>>,
     known: Knows,
+    /// How many wait for the turn that runs here, though it may have begun by itself.
+    awaited: Arc<AtomicUsize>,
+    /// How many of them are messages that the agent got while it worked, which nobody takes back when they are answered.
+    steered: AtomicUsize,
+}
+
+impl<S> Room<S> {
+    /// For a turn that begins by itself, once it has the room. As soon as someone waits for it, its requests go first.
+    fn alone(&self) -> Asker {
+        // Those are of an earlier turn.
+        self.awaited.fetch_sub(self.steered.swap(0, Ordering::SeqCst), Ordering::SeqCst);
+        Asker { awaited: Some(self.awaited.clone()), ..Asker::default() }
+    }
+}
+
+/// Someone who waits for a room until this is dropped.
+struct Waiter(Arc<AtomicUsize>);
+
+impl Waiter {
+    fn new(n: &Arc<AtomicUsize>) -> Waiter {
+        n.fetch_add(1, Ordering::SeqCst);
+        Waiter(n.clone())
+    }
+}
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// A report that is written, but did not arrive yet or is not noted as told.
@@ -583,7 +612,7 @@ impl<F: Front> Host<F> {
                 stage.begins(Show::Steps);
                 self.front.turn(at);
                 let mut heard = |t: &str| stage.heard(t);
-                let ended = stage.during(agent.go_on(&mut heard)).await;
+                let ended = stage.during(room.alone().asks(agent.go_on(&mut heard))).await;
                 *lock(&room.used) = Instant::now();
                 let is_alone = {
                     let mut known = lock(&room.known);
@@ -629,6 +658,10 @@ impl<F: Front> Host<F> {
         }
         let Some((steer, others)) = steer else { return false };
         tell_earlier(&others, earlier);
+        if let Some(r) = &room {
+            r.awaited.fetch_add(1, Ordering::SeqCst);
+            r.steered.fetch_add(1, Ordering::SeqCst);
+        }
         steer.say(When::Now, text);
         true
     }
@@ -655,7 +688,7 @@ impl<F: Front> Host<F> {
         let before = agent.messages().len();
         stage.begins(Show::Steps);
         let mut heard = |t: &str| stage.heard(t);
-        let ended = stage.during(agent.go_on(&mut heard)).await;
+        let ended = stage.during(room.alone().asks(agent.go_on(&mut heard))).await;
         *lock(&room.used) = Instant::now();
         *lock(&room.quiet) = ended.is_err().then(|| Instant::now() + LATER);
         if let Some(e) = ended.as_ref().err().filter(|e| e.may_pass()) {
@@ -700,7 +733,7 @@ impl<F: Front> Host<F> {
         let mut rooms = lock(&self.rooms);
         // One that someone else holds is in use, or about to be.
         rooms.retain(|at, r| Arc::strong_count(r) > 1 || lock(&r.used).elapsed() < if self.is_work(*at) { WORK_IDLE } else { IDLE });
-        let new = || Arc::new(Room { live: Default::default(), steer: Mutex::default(), used: Mutex::new(Instant::now()), quiet: Mutex::default(), known: Knows::default() });
+        let new = || Arc::new(Room { live: Default::default(), steer: Mutex::default(), used: Mutex::new(Instant::now()), quiet: Mutex::default(), known: Knows::default(), awaited: Arc::default(), steered: AtomicUsize::new(0) });
         rooms.entry(thread).or_insert_with(new).clone()
     }
 
@@ -853,8 +886,10 @@ impl<F: Front> Host<F> {
     /// says whether that is no answer, but only tells that there is none, such as while the model can't be reached.
     pub async fn hear(&self, thread: u64, said: Said<'_, <F::Stage as Stage>::Came>) -> (String, bool) {
         let room = self.room(thread);
-        // One after the other, in the order in which they came.
+        // One after the other, in the order in which they came. What the agent does there by itself goes first meanwhile.
+        let waits = Waiter::new(&room.awaited);
         let mut live = room.live.lock().await;
+        drop(waits);
         let Live { agent, others, stage, beside, .. } = match self.opened(thread, &room, &mut live).await {
             Ok(live) => live,
             Err(e) => return (e, true),
@@ -1019,7 +1054,7 @@ impl<F: Front> Host<F> {
                 let before = agent.messages().len();
                 stage.begins(Show::All);
                 let mut heard = |t: &str| stage.heard(t);
-                let ended = stage.during(agent.go_on(&mut heard)).await;
+                let ended = stage.during(Asker { urgent: true, ..Asker::default() }.asks(agent.go_on(&mut heard))).await;
                 answer(thread, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended)
             }
             other => format!("There is no command {other} here."),
@@ -1095,7 +1130,7 @@ impl<F: Front> Host<F> {
         stage.begins(Show::Steps);
         self.front.turn(thread);
         let mut heard = |t: &str| stage.heard(t);
-        let ended = stage.during(agent.go_on(&mut heard)).await;
+        let ended = stage.during(room.alone().asks(agent.go_on(&mut heard))).await;
         *lock(&room.used) = Instant::now();
         let text = answer(thread, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended);
         if let Err(e) = self.front.post(thread, &text).await {

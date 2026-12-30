@@ -6,7 +6,7 @@
 
 mod wanted;
 
-use misan_database::{real, Place};
+use misan_database::{real, Database, Place};
 use misan_harness::store::{Arrived, Part, Session, Store, Whole};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Params, Row};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,8 +15,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
 
-pub use wanted::{At, Named, Wanted};
-use wanted::{lies_in, note};
+pub use wanted::{option_name, At, Named, Wanted};
+use wanted::{lies_in, note, remember_variable};
 
 /// The name of the old file in the folder of the store.
 pub const FILE: &str = "sessions.db";
@@ -56,6 +56,7 @@ pub fn open_wanted(
     let place = at.place(tell)?;
     let opened = Opened { store: Store::in_database(&sessions, place.clone()).map_err(|e| at.of(e))?, place };
     is_right(&opened)?;
+    remember_variable(&sessions, &at)?;
     remember(&sessions, &at, tell)?;
     if let Some(before) = before {
         tell(&format!("The database of these sessions was in {before} so far. It stays as it is, and what is only there isn't shown."));
@@ -65,6 +66,17 @@ pub fn open_wanted(
         done => drop(done?),
     }
     Ok(opened)
+}
+
+/// Under this name, a home of the assistant keeps in its database that the two belong together.
+pub const HOME: &str = "database-id";
+
+/// Whether a home of the assistant has this database. Makes nothing.
+pub fn has_home(place: &Place) -> io::Result<bool> {
+    let db = Database::open(place.clone())?;
+    let sql = "SELECT to_regclass('misan.shared') IS NOT NULL";
+    let is_there = db.look(|w| w.rows(sql, &[]))?.first().is_some_and(|r| r.get(0));
+    Ok(is_there && !db.look(|w| w.rows("SELECT 1 FROM shared WHERE name = $1", &[&HOME]))?.is_empty())
 }
 
 /// Whether a database was set up in this folder.

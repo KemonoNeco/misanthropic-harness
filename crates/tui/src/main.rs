@@ -13,7 +13,7 @@ use misan_harness::record::{Recorder, Summary};
 use misan_harness::requests::Requests;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
-use misan_import::{Opened, Wanted};
+use misan_import::{has_home, option_name, Opened, Wanted};
 use misan_search::{settings, Service};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
@@ -132,7 +132,7 @@ impl Args {
                 "--local-only" => a.reach = Some(value()?.parse()?),
                 "-p" | "--print" => a.print = Some(value()?),
                 "-h" | "--help" => a.help = true,
-                _ => return Err(format!("There is no option {name}. --help shows them all.")),
+                _ => return Err(format!("There is no option {}. --help shows them all.", option_name(&name))),
             }
         }
         if a.sessions.is_none() && (a.newest || a.resume.is_some()) {
@@ -260,7 +260,14 @@ impl Args {
             return Err(format!("Saved sessions and their database must not lie in the project, but {} does.", display(f)).into());
         }
         let tell = |t: &str| eprintln!("{}", shown(t.into(), std::io::stderr()));
-        let all = misan_import::open_wanted(folder, &self.wanted, &tell, |_| Ok(())).map_err(|e| {
+        let all = misan_import::open_wanted(folder, &self.wanted, &tell, |all| {
+            // A server is easily named for two programs. The assistant would go over what was said here.
+            if database.folder().is_none() && has_home(&all.place)? {
+                let why = format!("The database at {database} belongs to the assistant. Make one of its own for these sessions.");
+                return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, why));
+            }
+            Ok(())
+        }).map_err(|e| {
             // What is in the way there, such as rights or a name that PostgreSQL can't take, may not be so elsewhere.
             let more = if e.kind() == std::io::ErrorKind::Other { " (--database puts the database into another folder)" } else { "" };
             format!("{e}{more}")

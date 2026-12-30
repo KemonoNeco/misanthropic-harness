@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The file in the home with its id, and the name of that in the database.
-pub(crate) const ID: &str = "database-id";
+pub(crate) const ID: &str = misan_import::HOME;
 /// Whoever uses the home shares this lock, so that nobody gives it another database meanwhile.
 const USED: &str = "database.lock";
 
@@ -222,7 +222,8 @@ fn write(home: &Path, id: &str) -> io::Result<()> {
 }
 
 fn another(home: &Path, server: &At, is_there: bool) -> io::Error {
-    let what = if is_there { "is not the one that this home had so far, or it is an old copy of it" } else { "isn't there" };
+    let is_new = id(home).is_ok_and(|id| id.is_none());
+    let what = if is_there && is_new { "is in use already, by another home or another program" } else if is_there { "is not the one that this home had so far, or it is an old copy of it" } else { "isn't there" };
     let before = misan_import::last(&sessions(home)).ok().flatten().filter(|b| b != server && b.folder().is_none_or(misan_import::has_data));
     let was = before.map(|b| format!(" That one is in {b}.")).unwrap_or_default();
     let why = format!(
