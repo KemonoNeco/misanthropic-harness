@@ -136,6 +136,14 @@ impl Place {
         use_it(all.iter().filter(|w| w.number == self.number).flat_map(|w| &w.later).map(|(t, _)| t.as_str()).collect());
     }
 
+    /// It is never heard. Gives what the owner wrote after it, in one step with giving up the place, so that nothing gets lost
+    /// in between.
+    pub fn given_up(self, use_it: impl FnOnce(Vec<String>)) {
+        let mut all = lock(&self.lines.all);
+        let at = all.iter().position(|w| w.number == self.number);
+        use_it(at.map(|at| all.remove(at).later.into_iter().map(|(t, _)| t).collect()).unwrap_or_default());
+    }
+
     /// The agent heard it, so what the owner wrote after it follows.
     pub fn heard(self, steer: &Steer, others: &Notices) {
         let mut all = lock(&self.lines.all);
