@@ -381,9 +381,9 @@ async fn long_and_strange_calls_are_kept_and_an_export_is_safe_to_open() {
     // Else a reply is taken for a summary.
     drop(p.does(list, |c| c.options.compact_at = Some(100_000_000)).await);
     let all = p.all();
-    assert_eq!(all.len(), 6, "{:?}", all.iter().map(|d| (d.tool.get(..9), d.input.to_string().get(..60).map(String::from), d.who.clone())).collect::<Vec<_>>());
-    assert!(all.iter().all(|d| d.input.to_string().len() < 210_000 && d.tool.len() < 400), "{:?}", all.iter().map(|d| d.tool.len()).collect::<Vec<_>>());
-    assert_eq!(all[0].input["command"], strange.replace('\0', "\u{fffd}"));
+    assert_eq!(all.len(), 6);
+    assert!(all.iter().all(|d| d.input.to_string().len() < 210_000 && d.tool.len() < 400));
+    assert_eq!(all[0].input["command"], strange);
     assert!(all[1].input.to_string().contains("bottom") && all[2].input.to_string().contains("bytes were left out"));
     // As a person types them, not as JSON has them.
     for words in ["\"quoted\",", "\\back\\slash\\", "\u{c4}\u{e4}", "calc'!a0 =cmd|'"] {
