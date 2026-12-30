@@ -278,8 +278,13 @@ fn which(text: &str) -> (Option<TaskId>, &str) {
 fn more(text: &str) -> Result<(More, String), String> {
     let (mut out, mut left, mut words) = (More::default(), vec![], text.split_whitespace().peekable());
     while let Some(w) = words.next() {
-        match w.strip_suffix(':').filter(|n| ["rounds", "tokens", "time", "money"].contains(&n.to_lowercase().as_str())) {
-            Some(name) => drop(out.takes(&name.to_lowercase(), words.next().unwrap_or_default())?),
+        // With or without a space before the value.
+        let part = w.split_once(':').filter(|(n, _)| ["rounds", "tokens", "time", "money"].contains(&n.to_lowercase().as_str()));
+        match part {
+            Some((name, value)) => {
+                let value = if value.is_empty() { words.next().unwrap_or_default() } else { value };
+                out.takes(&name.to_lowercase(), value)?;
+            }
             None => left.push(w),
         }
     }
@@ -418,6 +423,8 @@ struct Inner {
     left: Arc<Mutex<Option<Left>>>,
     woken: Notify,
     closes: AtomicBool,
+    /// A goal is worked on here, or is being made ready for that.
+    is_busy: AtomicBool,
     runner: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -448,6 +455,7 @@ impl Desk {
             sent: Mutex::default(),
             woken: Notify::new(),
             closes: AtomicBool::new(false),
+            is_busy: AtomicBool::new(false),
             runner: Mutex::default(),
         }))
     }
@@ -477,9 +485,16 @@ impl Desk {
         }
     }
 
+    /// A goal that is said to be worked on, but whose program is gone, is paused, also if this program was there before that one ended.
+    fn tidies(&self) -> Result<(), String> {
+        let is_other = |t: &TaskInfo| t.state == TaskState::Running && self.at(t.id).is_none();
+        if self.0.goals.tasks().map_err(failed)?.iter().any(is_other) { self.0.goals.pause_left_behind().map_err(failed) } else { Ok(()) }
+    }
+
     /// What needs no model and starts nothing. It waits for the database.
     fn quick(&self, order: Order) -> Result<String, String> {
         let me = &self.0;
+        self.tidies()?;
         let is_open = |t: &TaskInfo| !t.state.has_ended();
         match order {
             Order::List => self.list(),
@@ -573,6 +588,17 @@ impl Desk {
             }
         };
         self.0.goals.task(found.id, "user").map_err(failed)?.ok_or(format!("There is no goal {}.", found.id))
+    }
+
+    /// The goal that the user says something about that proves it or takes that back. Without a number, there has to be only one that it can be.
+    fn meant(&self, id: Option<TaskId>) -> Result<Task, String> {
+        let is_open = |t: &TaskInfo| !t.state.has_ended() || t.state == TaskState::NeedsUser;
+        let all: Vec<_> = self.0.goals.tasks().map_err(failed)?.into_iter().filter(is_open).map(|t| t.id).collect();
+        match (id, all.as_slice()) {
+            (None, [one]) => self.one(Some(*one), |_| true),
+            (None, [_, _, ..]) => Err(format!("Say which goal: {}.", all.iter().map(TaskId::to_string).collect::<Vec<_>>().join(", "))),
+            _ => self.one(id, |_| true),
+        }
     }
 
     fn of_limit(&self, limit: i64) -> Result<Task, String> {
@@ -679,7 +705,7 @@ impl Desk {
         let services = services(&crew);
         if suggested == 0 && services.is_empty() {
             *locked(&self.0.draft) = None;
-            return self.adds(wanted).await;
+            return self.adds(wanted, crew).await;
         }
         let text = self.draft(&wanted, suggested, &services);
         *locked(&self.0.asks) = Some(Asks::Start);
@@ -759,10 +785,11 @@ impl Desk {
                 at <= own || which.contains(&(at - own))
             });
         }
-        self.adds(wanted).await
+        let crew = self.crew_for(wanted.budget.money).await?;
+        self.adds(wanted, crew).await
     }
 
-    async fn adds(&self, wanted: Wanted) -> Result<String, String> {
+    async fn adds(&self, wanted: Wanted, crew: Crew) -> Result<String, String> {
         let (me, money) = (self.clone(), wanted.budget.money);
         let added = aside(move || {
             let new = wanted.task(&me.0.project)?;
@@ -779,7 +806,7 @@ impl Desk {
             }
         }
         // They typed or saw it all, so it isn't shown again when it goes on.
-        let (me, crew) = (self.clone(), self.crew(&self.0.project, Some(id)).await?);
+        let me = self.clone();
         aside(move || {
             if let Some(task) = me.0.goals.task(id, "user")? {
                 locked(&me.0.shown).insert(id, me.begins_with(&task, &crew)?.1);
@@ -808,13 +835,13 @@ impl Desk {
 
     async fn goes(&self, id: Option<TaskId>, more: More, said: String) -> Result<String, String> {
         let me = self.clone();
-        let task = aside(move || Ok(me.one(id, |t| t.state != TaskState::Done))).await.map_err(failed)??;
+        let task = aside(move || Ok(me.tidies().and_then(|()| me.one(id, |t| t.state != TaskState::Done)))).await.map_err(failed)??;
         let (t, id) = (task.clone(), task.id());
         let info = aside(move || t.view().info()).await.map_err(failed)?;
         if info.state == TaskState::Running {
             return Err(format!("Goal {id} is worked on already. {}tell and {}budget reach it.", self.0.before, self.0.before));
         }
-        if info.state == TaskState::Done && said.is_empty() {
+        if info.state == TaskState::Done {
             return Err(format!("Goal {id} is reached. If it isn't so, say {}no {id} WHY.", self.0.before));
         }
         if info.state == TaskState::OutOfBudget && more.is_nothing() && !has_room(&info) {
@@ -866,7 +893,7 @@ impl Desk {
 
     async fn looked(&self, id: Option<TaskId>, yes: bool, why: String) -> Result<String, String> {
         let me = self.clone();
-        let task = aside(move || Ok(me.one(id, |_| true))).await.map_err(failed)??;
+        let task = aside(move || Ok(me.tidies().and_then(|()| me.meant(id)))).await.map_err(failed)??;
         let (t, id) = (task.clone(), task.id());
         let info = aside(move || t.view().info()).await.map_err(failed)?;
         let has_ended = info.state.has_ended();
@@ -968,7 +995,7 @@ impl Desk {
         self.0.mine.send_modify(|m| _ = m.insert(id));
         self.0.woken.notify_one();
         let mut runner = locked(&self.0.runner);
-        if runner.is_none() {
+        if runner.as_ref().is_none_or(|r| r.is_finished()) {
             let me = self.clone();
             *runner = Some(tokio::spawn(async move { me.runs().await }));
         }
@@ -985,7 +1012,7 @@ impl Desk {
         self.0.closes.store(true, Ordering::SeqCst);
         let was = locked(&self.0.at_work).clone();
         was.iter().for_each(Engine::pause);
-        let was = was.is_some();
+        let was = was.is_some() || self.0.is_busy.load(Ordering::SeqCst);
         self.0.woken.notify_one();
         let runner = locked(&self.0.runner).take();
         if let Some(mut r) = runner {
@@ -1004,6 +1031,16 @@ impl Desk {
 
     /// Works on what the user started, one after the other.
     async fn runs(&self) {
+        // If something in it breaks, nobody waits for what is not worked on any more.
+        struct Clears<'a>(&'a Desk);
+        impl Drop for Clears<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0 .0.mine.send_modify(BTreeSet::clear);
+                }
+            }
+        }
+        let _clears = Clears(self);
         let mut told_of_other = false;
         while !self.0.closes.load(Ordering::SeqCst) {
             let mine = self.0.mine.borrow().clone();
@@ -1022,12 +1059,12 @@ impl Desk {
                     told_of_other = false;
                     let id = run.task().id();
                     self.works(run).await;
-                    self.0.mine.send_modify(|m| _ = m.remove(&id));
-                    // The user can have said to go on while it came to its end.
-                    let me = self.clone();
-                    let waits = aside(move || Ok(me.0.goals.earlier(id)?.map(|v| v.info()).transpose()?.is_some_and(|t| t.state == TaskState::Waiting)));
-                    if waits.await.unwrap_or(false) {
-                        self.0.mine.send_modify(|m| _ = m.insert(id));
+                    // The user can have said to go on while it came to its end. Once more after it is taken off, since that can have been just now.
+                    if !self.waits_again(id).await {
+                        self.0.mine.send_modify(|m| _ = m.remove(&id));
+                        if self.waits_again(id).await {
+                            self.0.mine.send_modify(|m| _ = m.insert(id));
+                        }
                     }
                     continue;
                 }
@@ -1036,7 +1073,12 @@ impl Desk {
                     let waits = |id: &TaskId| all.iter().any(|t| t.id == *id && t.state == TaskState::Waiting);
                     let gone: Vec<_> = mine.iter().filter(|id| !waits(id)).copied().collect();
                     self.0.mine.send_modify(|m| m.retain(|id| !gone.contains(id)));
-                    all.iter().filter(|t| gone.contains(&t.id) && t.state.has_ended()).for_each(|t| self.is_over(t.id));
+                    for t in all.iter().filter(|t| gone.contains(&t.id)) {
+                        self.tell(&format!("Goal {} {}, though not from here.", t.id, state(t.state)));
+                        if t.state.has_ended() {
+                            self.is_over(t.id);
+                        }
+                    }
                     if gone.len() < mine.len() && !std::mem::replace(&mut told_of_other, true) {
                         self.tell("Another program works on a goal just now, and one is worked on at a time. Yours begins once that is over.");
                     }
@@ -1055,7 +1097,19 @@ impl Desk {
         }
     }
 
+    async fn waits_again(&self, id: TaskId) -> bool {
+        let me = self.clone();
+        let state = aside(move || me.0.goals.earlier(id)?.map(|v| v.info()).transpose());
+        state.await.ok().flatten().is_some_and(|t| t.state == TaskState::Waiting)
+    }
+
     async fn works(&self, run: Running) {
+        self.0.is_busy.store(true, Ordering::SeqCst);
+        self.works_on(run).await;
+        self.0.is_busy.store(false, Ordering::SeqCst);
+    }
+
+    async fn works_on(&self, run: Running) {
         let (task, id) = (run.task().clone(), run.task().id());
         let ready = async {
             let t = task.clone();

@@ -1,6 +1,7 @@
 //! The way to the user for work beside the session in the window, and for a program that has no window.
 
 use crate::text::clean;
+use crate::Beside;
 use futures::future::BoxFuture;
 use misan_harness::guard::{Answer, Approver, Choice, Question};
 use std::io::{BufRead, IsTerminal, Write};
@@ -9,8 +10,8 @@ use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 type Way = Option<Arc<dyn Approver>>;
 
-/// For work that goes on whatever session the window shows. Its questions go to the one that is open, and what it says is a line in there. Give
-/// the user of each session to [`Apart::shows`], from [`Beside::user`](crate::Beside::user), and what [`Apart::next`] gives to
+/// For work that goes on whatever session the window shows. Its questions go to the one that is open, and what it says is a line in there. Put
+/// [`Apart::beside`] beside each session ([`Program::beside`](crate::Program::beside)), and give what [`Apart::next`] gives to
 /// [`Program::news`](crate::Program::news).
 pub struct Apart {
     user: Mutex<Way>,
@@ -29,6 +30,11 @@ impl Apart {
     /// Questions go to this user from here on.
     pub fn shows(&self, user: Arc<dyn Approver>) {
         *self.user.lock().unwrap_or_else(PoisonError::into_inner) = Some(user);
+    }
+
+    /// For one session: once the window shows it, questions go there.
+    pub fn beside(self: &Arc<Self>) -> Arc<dyn Beside> {
+        Arc::new(Of(self.clone(), Mutex::default()))
     }
 
     pub fn say(&self, text: &str) {
@@ -51,6 +57,21 @@ impl Apart {
     /// Whether another session took the place of the one that was asked, so that the question went with that.
     fn has_changed(&self, from: &Arc<dyn Approver>) -> bool {
         self.now().is_some_and(|now| !Arc::ptr_eq(&now, from))
+    }
+}
+
+/// The user of a session waits here until the window shows that.
+struct Of(Arc<Apart>, Mutex<Way>);
+
+impl Beside for Of {
+    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
+        *self.1.lock().unwrap_or_else(PoisonError::into_inner) = Some(user.clone());
+        user
+    }
+    fn shown(&self) {
+        if let Some(user) = self.1.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            self.0.shows(user);
+        }
     }
 }
 
