@@ -1604,3 +1604,27 @@ async fn a_message_that_goes_away_before_it_is_heard_holds_nobody_up() {
     tokio::time::timeout(Duration::from_secs(5), t.hear(GUEST, "Hi")).await.unwrap();
     assert!(lock(&t.host.room(THREAD).known).next.is_none());
 }
+
+/// Issue 172: a command in the background says it in other words, and any output that names a task took it over.
+#[test]
+fn what_someone_else_began_in_the_background_stays_theirs() {
+    use misan_harness::plugin::{Called, Hooks, Who};
+    let known = Knows::default();
+    let calls = Calls { owner: OWNER, known: known.clone() };
+    let main = Who { id: 1, name: None };
+    let run = |by: u64, tool: &str, output: &str| {
+        lock(&known).cause = by;
+        let input = json!({});
+        let call = Called {
+            agent: &main, tool, input: &input, project: Path::new("/"), output, error: false, ran: true, wrote: &[], inner: false, step: 1,
+        };
+        let _ = calls.after_call(&call).now_or_never();
+    };
+    run(OWNER, "Bash", "Task 1 works in the background. Its output goes to x.");
+    assert!(!lock(&known).others_began);
+    run(GUEST, "Bash", "Task 2 works in the background. Its output goes to x.");
+    assert!(lock(&known).others_began);
+    run(GUEST, "Workflow", "The workflow runs in the background as task 3. A notice will bring its result.");
+    run(OWNER, "Bash", "README: this runs as task 3 here");
+    assert_eq!(lock(&known).cause_of(Some("look 3/x"), OWNER), GUEST);
+}
