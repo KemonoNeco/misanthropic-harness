@@ -11,6 +11,7 @@ misan-database = { path = "../database", features = ["testing"] }
 misan-harness = { path = "../harness" }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["time"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.0", features = ["rt", "macros"] }
