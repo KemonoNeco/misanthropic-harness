@@ -349,6 +349,35 @@ mod tests {
         }
     }
 
+    /// Whoever changes how the hands of a goal are made ready: a goal that is a security test, also one from before a restart, gets the rules of
+    /// a test around all else, for the planner and each worker. Without them, no session of it starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_security_test_works_only_by_the_rules_of_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let project = home.join("p");
+        std::fs::create_dir(&project).unwrap();
+        let args = Arc::new(read(&["--model", "m", "--url", "http://127.0.0.1:1/v1"]).unwrap());
+        let db = Database::open(misan_database::testing::place(&home.join("db"))).unwrap();
+        let goals = Goals::open(&db).unwrap();
+        let new = |title: &str| misan_plugin_goals::NewTask {
+            by: title.into(), project: project.display().to_string(), title: title.into(), goals: vec![(title.into(), misan_plugin_goals::Proof::Judged)],
+            criteria: vec![], frozen: vec![], budget: Default::default(), reads: vec![],
+        };
+        let (plain, test) = (goals.add(&new("Make it")).unwrap(), goals.add(&new("Security test: my shop")).unwrap());
+        let tests = Tests::new(Targets::in_home(&home), db.clone(), goals, Arc::new(Nobody), |_| ());
+        let rooms = Arc::new(Rooms { db, args, local: None, user: Arc::new(Nobody), tell: Arc::new(|_: &str| ()), tests: Some(Arc::new(tests)) });
+        let ready = move |goal| {
+            let c = rooms.crew(&project, Some(goal)).unwrap();
+            let one = |h: &Hand| (h.prepare)((c.make)(h.model.clone()).unwrap(), &[]).map(drop);
+            [one(&c.planner), one(&c.workers[0])]
+        };
+        tokio::task::spawn_blocking(move || {
+            assert!(ready(plain).iter().all(Result::is_ok));
+            assert!(ready(test).iter().all(|r| r.as_ref().is_err_and(|why| why.contains("security test, and those are off"))), "{:?}", ready(test));
+        }).await.unwrap();
+    }
+
     /// A model that nobody can say costs nothing works on no goal.
     #[test]
     fn only_a_model_that_costs_nothing_works_on_goals() {

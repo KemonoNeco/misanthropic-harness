@@ -95,6 +95,24 @@ async fn a_goal_is_worked_on_beside_the_conversations_and_a_chat_only_shows_it()
     assert!(chat.command("no 1 it isn't").await.is_err());
 }
 
+/// Whoever changes how the hands of a goal are made ready: a security test works only by its own rules, so with those tests off, as they are
+/// without the user, nobody works on it at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_security_test_does_not_begin_as_any_other_goal() {
+    if misan_plugin_security::Targets::of_user().is_some_and(|t| t.is_on()) {
+        eprintln!("SKIPPED a_security_test_does_not_begin_as_any_other_goal: whoever runs this has turned security tests on");
+        return;
+    }
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let told = Arc::new(Mutex::new(vec![]));
+    let to = told.clone();
+    let desk = open(home.path(), "http://127.0.0.1:1/v1", &model).goals("/goal ", Arc::new(Yes::default()), move |t| to.lock().unwrap().push(t.to_string())).await.unwrap();
+    desk.command("set Security test: look at my shop\ncheck: test -f made").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
+    let told = told.lock().unwrap().join("\n");
+    assert!(told.contains("those are off") && model.0.lock().unwrap().is_empty() && !home.path().join("workspace/made").exists(), "{told}");
+}
+
 /// There is no limit in money yet, and nobody knows what a service asks for a request.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_model_elsewhere_works_on_no_goal_without_a_limit() {
