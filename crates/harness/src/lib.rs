@@ -11,6 +11,7 @@ mod compact;
 pub mod decisions;
 pub mod effects;
 pub mod env;
+pub mod evidence;
 mod facts;
 pub mod features;
 pub mod guard;

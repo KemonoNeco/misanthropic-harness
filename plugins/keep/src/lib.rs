@@ -25,7 +25,7 @@ use misan_harness::decisions::{Outcome, Outside};
 use misan_harness::session::Config;
 use misan_harness::settings::{display, Settings};
 use misan_harness::store::Store;
-use misan_plugin_own_tools::{remove, saved, OwnTools, Saved};
+use misan_plugin_own_tools::{remove, saved, OwnTools, Saved, Turns};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -103,6 +103,22 @@ impl Keep {
     /// The same without the tools that agents wrote.
     pub fn serves_goal(&self, c: &mut Config, worker_of: Option<i64>) {
         self.serves_as(c, Round { goals: self.goals.clone(), whose: self.goals.whose(worker_of) });
+    }
+
+    /// The same for a worker in a container: its tools make their calls there, as `turns` says, and it has no servers, which would run outside of it. From
+    /// here on the question about a server says so. Gives the names of the tools, for a session that only has those of a list.
+    pub fn joins_inside(&self, c: &mut Config, worker_of: i64, turns: Turns) -> Vec<String> {
+        self.goals.in_containers();
+        let round = Round { goals: self.goals.clone(), whose: self.goals.whose(Some(worker_of)) };
+        let tools = self.tools().along_with(Arc::new(round)).turning(turns);
+        let names = tools.names();
+        c.plugins.push(Arc::new(tools));
+        names
+    }
+
+    /// Workers of goals work in containers in this program, or some of them. For a program that knows it before the first one does.
+    pub fn has_containers(&self) {
+        self.goals.in_containers();
     }
 
     fn round(&self, c: &mut Config, whose: Whose) {

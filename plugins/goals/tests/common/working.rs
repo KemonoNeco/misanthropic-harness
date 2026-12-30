@@ -20,6 +20,8 @@ pub struct Does {
     pub react: Box<Reacts>,
     pub sent: Mutex<Vec<Sent>>,
     pub took: AtomicU64,
+    /// Requests that were dropped before they had an answer. The budget counts what each may have taken, though it is not in `took`.
+    pub cut: AtomicU64,
     pub slow: Duration,
 }
 
@@ -28,7 +30,7 @@ impl Does {
         Does::slow(Duration::ZERO, react)
     }
     pub fn slow(slow: Duration, react: impl Fn(&Request, usize) -> Result<Reply, ModelError> + Send + Sync + 'static) -> Arc<Does> {
-        Arc::new(Does { react: Box::new(react), sent: Mutex::default(), took: AtomicU64::new(0), slow })
+        Arc::new(Does { react: Box::new(react), sent: Mutex::default(), took: AtomicU64::new(0), cut: AtomicU64::new(0), slow })
     }
     pub fn count(&self) -> usize {
         self.sent.lock().unwrap().len()
@@ -36,6 +38,14 @@ impl Does {
     /// All that the model was told in its last request, as text.
     pub fn last(&self) -> String {
         format!("{:?}", self.sent.lock().unwrap().last().unwrap().2)
+    }
+}
+
+struct Cut<'a>(&'a AtomicU64);
+
+impl Drop for Cut<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, SeqCst);
     }
 }
 
@@ -50,7 +60,9 @@ impl Model for Does {
             sent.len() - 1
         };
         Box::pin(async move {
+            let cut = Cut(&self.cut);
             tokio::time::sleep(self.slow).await;
+            std::mem::forget(cut);
             let reply = (self.react)(&r, n)?;
             heard(&reply.text);
             self.took.fetch_add(reply.usage.input + reply.usage.output, SeqCst);

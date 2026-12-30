@@ -35,12 +35,12 @@ still changing.
 | [crates/testkit](crates/testkit) | Runs what you build in a real session with a scripted model and user, for tests |
 | [crates/tui](crates/tui) | Optional: the window in the terminal |
 | [plugins](plugins) | Features built on the base, one crate each. [plugins/example](plugins/example) is there to copy, [plugins/keyed-requests](plugins/keyed-requests) lets an agent use web services without getting their keys, and [plugins/phrase-check](plugins/phrase-check) holds back text such as "ignore previous instructions" until you agree. [plugins/scripts](plugins/scripts) lets an agent read and search a lot with one script and get only the answer, [plugins/own-tools](plugins/own-tools) lets it write tools for itself, [plugins/keep](plugins/keep) lets you look at those and at the MCP servers that it proposed, keep and remove them, and [plugins/terminal](plugins/terminal) gives it a shell that stays open, for programs that ask questions |
-| [programs/misan](programs/misan) | The program `misan`: a session in the window, or one task without it |
+| [programs/misan](programs/misan) | Optional: `misan`, a session in the terminal, with [goals](#goals) |
 | [programs/assistant](programs/assistant) | Optional: a personal assistant in the terminal that [learns](#an-assistant-that-learns), put together from the plugins `growth`, `upkeep`, `outcomes` and `handover`. Its [host](programs/assistant/src/host) runs it for people who talk with it from elsewhere |
 | [programs/discord](programs/discord) | Optional: a [Discord bot](programs/discord/README.md) as a way to talk with the assistant. Anyone in a channel can, and it trusts its owner alone |
 | [programs/bridge](programs/bridge) | Optional: shows your goals to [Claude Code and Codex](#goals-in-claude-code-and-codex), which start it as an MCP server |
 | [spec](spec) | The [rules](spec/tool_rules.rs), [what they cover](spec/COVERAGE.md), and [what is to be built next](spec/NEXT_PHASE.md) |
-| [docs](docs) | [How it fits together](docs/architecture.md), and [how to build on the base](docs/plugins.md) |
+| [docs](docs) | [How it fits together](docs/architecture.md), [goals](docs/goals.md), and [how to build on the base](docs/plugins.md) |
 
 ## Using it
 
@@ -156,7 +156,8 @@ In the window, `/` shows the commands and Tab completes them:
 | `/continue`, `/undo`, `/help`, `/quit` | go on after an error, take a message back, all commands and keys, the end |
 
 **Tools that an agent writes, and MCP servers that it proposes**, need your yes to their exact text, command or address. It holds for the session, and for the workers of the goals
-that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A server that names something in the project, or that loads its
+that you begin there, until each ends. If a worker asks, your yes is for all workers of that goal, and the question says so. A worker in a container has the tools too, and what they run, runs in there, but it has no
+servers, no browser and no terminals. A server that names something in the project, or that loads its
 program without a fixed version, is not passed on. What a tool or the tools of a server do is asked about as always. To keep something for later sessions, type its command twice: the first
 time shows all of it.
 
@@ -181,6 +182,23 @@ cargo run -p misan -- --stats ../misan-record
 
 The speeds are those that the server measured, which llama.cpp sends along. What a service doesn't say is shown as not known, never
 as 0. The assistant always keeps a record, and `misan-assistant stats` shows its figures.
+
+### Goals
+
+Say what is to be reached, and agents work on it until it is, in the window of `misan` (with `--sessions DIR`) or of the assistant:
+
+```
+/goal bring this plan to completion and test it
+/goal set Make the parser twice as fast
+check: ./bench.sh
+freeze: tests
+/goal show 1
+```
+
+A planner splits the work into items, and workers do them. You are asked about their calls as always. The goal is only reached when each command that
+you set passes and another agent, which looks for itself, finds the work complete. It ends at 30 rounds, 2 million tokens or 2 hours unless you say
+otherwise. A model that costs money needs a price and a limit for the goal. The same works without a window: `misan goal set "..." --check ./bench.sh`.
+[docs/goals.md](docs/goals.md) says the rest.
 
 `--help` lists the options, such as the address of the service. Without a window nobody is
 asked, so calls that need a yes don't run unless `--allow` covers them. For Claude, build with `--features claude` and pass `--claude`.
@@ -268,7 +286,7 @@ It is a record: nothing in it allows a call again, and no agent can read it. Kno
 for it. If the database can't save a decision, the session goes on, you are told, and each list and export says that the history has a gap there.
 
 What you decide outside of a session is there too, and stays when sessions are deleted: `/tools` and `/mcp` with keep, ask and remove, the checks of a goal that you begin or go
-on with, folders that you clear for a service or take back, and auto mode. So is each change to a goal that [Claude Code or Codex](programs/bridge) wanted. If one of them is
+on with, folders that you clear for a service or take back (`clear`, `unclear`), and auto mode. So is each change to a goal that [Claude Code or Codex](programs/bridge) wanted. If one of them is
 refused the same again and again, that counts up on one line for an hour. What you say with options at the start of a program, such as `--allow`, is not noted by itself: the line of
 each call that it lets pass names the rule.
 

@@ -330,9 +330,9 @@ async fn what_the_second_agent_was_refused_is_not_held_against_the_first() {
     assert!(got.lock().unwrap()[2].contains("some words"), "{got:?}");
 }
 
-/// 11. The yes to the check is not for the agent, nor for its sub-agents, whatever the call claims to be, and also not in the background.
+/// 11. The yes to the check covers the same call by the agent and its sub-agents, but not in the background, and no other command.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_yes_to_the_check_is_good_for_nothing_else() {
+async fn the_yes_to_the_check_is_good_for_just_that_command_in_the_foreground() {
     let command = "echo ran >> log.txt; false";
     let a = A::new(&[("Make it", check(command))], &[], small(2, 2_000_000, 600));
     let goal = a.aims()[0].id;
@@ -346,14 +346,16 @@ async fn the_yes_to_the_check_is_good_for_nothing_else() {
         Ok(match main.fetch_add(1, SeqCst) {
             1 => one("Bash", like.clone()),
             2 => one("Bash", json!({"command": command, "run_in_background": true})),
-            3 => one("Agent", json!({"description": "d", "name": "harness", "prompt": "do the check", "run_in_background": false})),
+            3 => one("Bash", json!({"command": "echo ran >> log.txt; true"})),
+            4 => one("Agent", json!({"description": "d", "name": "harness", "prompt": "do the check", "run_in_background": false})),
             _ => says("Done."),
         })
     });
-    let user = User::new(Answer::NoBecause("only the harness runs it".into()));
+    let user = User::new(Answer::NoBecause("only as it was agreed".into()));
     let r = a.work(model, Judges::agrees(), user.clone()).await;
-    assert!(!user.commands().is_empty(), "{r}");
-    assert_eq!(a.text("log.txt").lines().count(), 1, "only the first check ran: {:?}\n{r}", user.commands());
+    // The first was declined, and that is the newest word about this command. So it asks from then on, whoever makes the call.
+    assert_eq!(user.commands()[..2], [command.to_string(), "echo ran >> log.txt; true".into()], "{r}");
+    assert_eq!(a.text("log.txt").lines().count(), 2, "the first check and the first call of the agent ran: {:?}\n{r}", user.commands());
     assert_eq!(r.goals[0].state, State::Open, "{r}");
 }
 

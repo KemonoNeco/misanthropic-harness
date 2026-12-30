@@ -975,3 +975,25 @@ async fn taking_back_a_tool_also_takes_back_the_text_that_the_user_agreed_to() {
     std::fs::write(&file, IT.1).unwrap();
     assert_eq!(has(&mut p.worker(&keep, Some(1), |s| s).await).await, None, "{said:?}");
 }
+
+/// A worker in a container has the tool, whose calls go there, and no server.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_worker_in_a_container_has_the_tools_and_no_servers() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    let mut mine = p.session(&keep, |s| s).await;
+    makes(&mut mine, "return await call('Bash', {command: 'touch outside', description: 'd'}).catch(e => 'no: ' + e)", json!(["Bash"])).await;
+    keep.begins(1);
+    keep.has_containers();
+    mine.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    let read = mine.read();
+    assert!(read.contains("Now that is goal 1. Workers in a container have no such servers."), "{read}");
+    // Read stands for the tool of the container here.
+    std::fs::write(p.at("p/inside.txt"), "in there").unwrap();
+    let turns: misan_plugin_own_tools::Turns = Arc::new(|tool, _| (tool == "Bash").then(|| ("Read".into(), json!({"file_path": "inside.txt"}))));
+    let mut worker = p.joined(|s| s, |c| assert_eq!(keep.joins_inside(c, 1, turns), ["own_it"]), &keep).await;
+    let got = has(&mut worker).await.unwrap();
+    assert!(got.contains("in there") && worker.asked().is_empty() && !p.at("p/outside").exists(), "{got}");
+    assert_eq!(p.starts().len(), 1);
+}

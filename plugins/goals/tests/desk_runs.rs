@@ -24,12 +24,15 @@ struct Rooms {
     judge: Arc<Judges>,
     asked: Arc<User>,
     told: Mutex<Vec<String>>,
+    /// How many workers there are, all with the same model.
+    workers: usize,
 }
 
 impl House for Rooms {
     fn crew(&self, _: &Path, _: Option<TaskId>) -> Result<Crew, String> {
         let mut c = crew::crew(&self.dir, self.planner.clone(), self.worker.clone(), self.asked.clone(), true);
         c.judge = Some(Hand::local("Judge", self.judge.clone()));
+        c.workers = vec![c.workers[0].clone(); self.workers];
         Ok(c)
     }
     fn tell(&self, text: &str) {
@@ -53,7 +56,7 @@ fn rooms(dir: &Path, command: &'static str) -> Arc<Rooms> {
         t if !t.contains("made it") => crew::hand_in("made it"),
         _ => says("ok"),
     }));
-    Arc::new(Rooms { dir: dir.into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default() })
+    Arc::new(Rooms { dir: dir.into(), planner, worker, judge: Judges::agrees(), asked: User::new(Answer::Yes), told: Mutex::default(), workers: 1 })
 }
 
 fn d(command: &'static str) -> D {
@@ -97,7 +100,7 @@ async fn a_go_right_after_a_pause_is_not_lost() {
     d.says("set Make it\ncheck: test -f made").await;
     d.at_work().await;
     d.says("pause 1").await;
-    assert_eq!(d.says("go 1").await, "Goal 1 goes on.");
+    assert!(d.says("go 1").await.starts_with("Goal 1 goes on."));
     d.over().await;
     assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
 }
@@ -238,4 +241,42 @@ async fn a_goal_whose_setting_failed_is_not_there() {
     d.over().await;
     let n = open(&d.place).tasks().unwrap().len();
     assert!(set.is_ok() || n == 0, "{set:?}, but there is {n}: {:?}", d.desk.command("").await);
+}
+
+/// The user sees who works on the goal, and holds one of them. The other one does the work.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_worker_is_paused_and_stopped_by_its_number_and_the_other_goes_on() {
+    let mut d = d("sleep 2; touch made");
+    let house = Rooms { workers: 2, ..Arc::try_unwrap(rooms(d.dir.path(), "sleep 2; touch made")).ok().unwrap() };
+    d.house = Arc::new(house);
+    d.desk = Desk::new(open(&d.place), &d.dir.path().join("p"), "/goal ", Some(d.house.clone()));
+    assert!(d.desk.command("pause worker 1").await.unwrap_err().contains("not worked on in this program"));
+    d.says("set Make it\ncheck: test -f made").await;
+    d.at_work().await;
+    let shown = d.says("show 1").await;
+    assert!(shown.contains("Workers:\n  1. Worker: works (item ") && shown.contains("\n  2. Worker: free"), "{shown}");
+    assert!(d.says("pause worker 1").await.starts_with("1. Worker: paused by you (item "));
+    assert!(d.says("show 1").await.contains("1. Worker: paused by you (item "));
+    let said = d.says("stop 1 worker 2").await;
+    assert!(said.starts_with("2. Worker: stopped by you") && said.ends_with("Nobody works on it until one goes on: /goal go 1 worker 2"), "{said}");
+    for wrong in ["pause worker 3", "pause 7 worker 1", "go worker 0"] {
+        assert!(d.desk.command(wrong).await.is_err(), "{wrong}");
+    }
+    // The goal itself is not paused by that.
+    assert_eq!(d.state(1), TaskState::Running);
+    d.says("stop worker 1").await;
+    d.says("go worker 2").await;
+    d.over().await;
+    assert_eq!(d.state(1), TaskState::Done, "{}", d.told());
+}
+
+/// What the user says to a goal that goes on can begin with that word, too.
+#[test]
+fn only_a_number_alone_behind_worker_means_a_worker() {
+    let read = |t: &str| Order::read(t).unwrap();
+    assert_eq!(read("pause 4 worker 2"), Order::Worker(Some(TaskId(4)), Turn::Pause, 2));
+    assert_eq!(read("go worker 2"), Order::Worker(None, Turn::Go, 2));
+    assert_eq!(read("stop worker 2"), Order::Worker(None, Turn::Stop, 2));
+    assert_eq!(read("go 4 worker 2 was right"), Order::Go(Some(TaskId(4)), More::default(), "worker 2 was right".into()));
+    assert!(Order::read("pause worker").is_err());
 }

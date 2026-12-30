@@ -13,9 +13,9 @@ use misan_testkit::says;
 use serde_json::json;
 use working::*;
 
-fn find(name: &str, from: Option<&str>, outside: bool) -> NewThing {
+fn find(name: &str, from: Option<&str>, outside: bool) -> Lead {
     let ties = from.map(|f| (Tie::FoundBy, "page".to_string(), f.to_string())).into_iter().collect();
-    NewThing { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties, outside }
+    Lead { thing: Pointer { what: "page".into(), name: name.into(), sum: None }, ties, outside }
 }
 
 fn names(g: &Graph) -> Vec<String> {
@@ -116,4 +116,77 @@ async fn work_grows_with_what_it_finds() {
     assert!(all.contains("lies outside of what the user allowed, so nobody can follow it") && all.contains("p2 (found by p1)"), "{all}");
     assert!(all.contains("It waits for them:\\n- page secret"), "{all}");
     assert!((1..=4).all(|p| t.file(&format!("p{p}")).exists()) && !t.file("secret").exists());
+}
+
+/// 4.8. A page or a service gets into the map by the call that opened it, so that one that was found counts as looked at then.
+#[test]
+fn what_a_fact_brings_from_a_page_or_a_service_is_in_the_map() {
+    let t = T::new(&[("Read them", Proof::Judged)], Budget::default());
+    let _running = t.goals.start_next(1).unwrap().unwrap();
+    let task = t.task();
+    let found = task.add(&node("f", Kind::Fact, "They are named there")).unwrap();
+    task.finds(found, &[find("https://a.example/one", None, false), find("https://a.example/two", None, false)]).unwrap();
+    let call = |by: &str, tool: &str, input: &str| {
+        misan_database::testing::beside(&t.place, &format!(
+            "INSERT INTO goal_calls(task, by, session, tool, input, output, ran) VALUES({}, '{by}', 's', '{tool}', '{input}', 'text', TRUE)", t.id));
+        count(&t.place, &format!("SELECT id FROM goal_calls WHERE by = '{by}'"))
+    };
+    let calls = vec![
+        call("a", "WebFetch", r#"{"url": "https://a.example/one#part", "prompt": "p"}"#),
+        call("b", "mcp__tracker__issues", "{}"),
+        call("c", "WebFetch", r#"{"url": "https://b.ex [cut] "#),
+        call("d", "Bash", r#"{"command": "curl https://c.example"}"#),
+    ];
+    assert_eq!(task.view().graph().unwrap().leads().len(), 2);
+    let new = NewNode { calls, ..node("g", Kind::Fact, "One says so") };
+    let fact = task.add(&new).unwrap();
+    assert_eq!(task.add(&new).unwrap(), fact);
+    let graph = task.view().graph().unwrap();
+    let all: Vec<_> = graph.things.iter().map(|t| (t.what.as_str(), t.name.as_str(), t.by.iter().any(|(_, sum)| sum.is_some()))).collect();
+    assert_eq!(all, [("page", "https://a.example/one", true), ("page", "https://a.example/two", false), ("service", "tracker", true)]);
+    assert_eq!(names(&graph), ["https://a.example/two"]);
+    assert_eq!(t.report().covered.iter().map(Covered::to_string).collect::<Vec<_>>(), ["page: 1 of 2 looked at", "service: 1 of 1 looked at"]);
+}
+
+/// What the goals forbid is handed in by whoever plans, before the first item, and holds for each worker then.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_goal_forbids_holds_for_the_workers_once_the_planner_handed_it_in() {
+    let t = T::new(&[("Make it. Don't touch keep.txt.", check("test -f made"))], Budget::default());
+    std::fs::write(t.file("keep.txt"), "as it was").unwrap();
+    let planner = Does::new(|r, _| Ok(match replies(r) {
+        0 if !all(r).contains("make the file") => {
+            assert!(all(r).contains("hand that in with GoalSuggest, in the user's own words, before you add the first item"));
+            one("GoalSuggest", json!({"kind": "limit", "text": "Don't touch keep.txt", "path": "keep.txt"}))
+        }
+        1 if !all(r).contains("make the file") => item("make the file"),
+        _ => says("All is planned."),
+    }));
+    let worker = Does::new(|r, _| Ok(match replies(r) {
+        0 => one("Read", json!({"file_path": "keep.txt"})),
+        1 => one("Write", json!({"file_path": "keep.txt", "content": "changed"})),
+        2 => bash("touch made"),
+        3 => hand_in("made"),
+        _ => says("ok"),
+    }));
+    let r = t.work(planner, worker.clone()).await;
+    assert_eq!((r.task.state, r.limits.len()), (TaskState::Done, 1), "{r}");
+    assert_eq!(std::fs::read_to_string(t.file("keep.txt")).unwrap(), "as it was");
+    assert!(worker.last().contains("keep.txt"), "{}", worker.last());
+}
+
+/// 3.14. A find that no item was ever made of stands in what the judge gets. What lies outside is not the agents' to follow, and files are no leads.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_judge_hears_of_what_nobody_followed() {
+    let t = T::new(&[("Look at all pages", Proof::Judged)], Budget::default());
+    let found = t.task().add(&node("f", Kind::Fact, "The site has these")).unwrap();
+    t.task().finds(found, &[find("ignored", None, false), find("beyond", None, true)]).unwrap();
+    let hidden = t.task().add(&NewNode { from_others: true, folders: vec!["/private".into()], ..node("h", Kind::Fact, "Elsewhere") }).unwrap();
+    t.task().finds(hidden, &[find("secret", None, false)]).unwrap();
+    let judge = Judges::agrees();
+    let c = t.crew(Does::new(|_, _| Ok(says("Nothing more to do."))), Does::new(|_, _| Ok(says("ok"))), User::new(misan_harness::guard::Answer::Yes));
+    let r = t.engine(Crew { judge: Some(Hand { local: false, service: Some("Cloud".into()), ..Hand::local("Judge", judge.clone()) }), ..c }).work().await.unwrap();
+    assert_eq!(r.task.state, TaskState::Done, "it is up to the judge: {r}");
+    let text = &judge.asked.lock().unwrap()[0].text;
+    assert!(text.contains("nobody looked at it or made an item of it") && text.contains("2 in all, such as:\npage ignored\n["), "{text}");
+    assert!(!text.contains("secret") && !text.contains("beyond"), "{text}");
 }

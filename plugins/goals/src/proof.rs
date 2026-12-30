@@ -21,7 +21,8 @@ use crate::calls::{changed_by_check, shorter, Saved, Seen, Sees};
 use crate::frozen::{self, in_one_line};
 use crate::measure::{known, Before};
 use crate::graph::{change, nodes, Said};
-use crate::assess::{self, Judge, Judged};
+use crate::assess::{self, Judge, Judged, No};
+use crate::manager::{HandedIn, Verdict};
 use crate::{clean, lock_graph, mark, note, wrong, Error, Goals, Kind, Looked, Looks, Node, NodeId, Proof, Proves, Shows, State, Task};
 use crate::{TaskId, TaskState, Try, View, Words};
 use futures::future::BoxFuture;
@@ -59,6 +60,8 @@ pub struct Proofs {
     shows: Option<Shows>,
     wanted: Option<Arc<Mutex<Wanted>>>,
     tells: Option<Tells>,
+    /// The tool that runs the checks elsewhere, such as in a container.
+    runs_in: Option<String>,
 }
 
 /// Looks for the proofs of the goals when a turn ends. Copies are the same.
@@ -70,6 +73,7 @@ pub struct Prover {
     /// For what is up to the user and not to the agent.
     events: Events,
     tells: Option<Tells>,
+    runs_in: Option<String>,
     /// What they were told already.
     told: Arc<Mutex<HashSet<String>>>,
     wanted: Arc<Mutex<Wanted>>,
@@ -210,7 +214,12 @@ enum Lacks {
     Look,
     /// Another agent has to judge it.
     Judge,
+    /// Items came to no end, and nobody decided about them.
+    Items,
 }
+
+/// A command of an agent with less time than this, in milliseconds, goes on in the background, unless it is to be stopped then.
+const SHORT: u64 = 120_000;
 
 /// Why this call doesn't show that a goal is reached, or nothing if it is its check, passed, and is the newest word.
 fn against(w: &mut Work, task: &Task, goal: NodeId, id: i64) -> Result<Option<String>, Error> {
@@ -324,6 +333,13 @@ fn close(w: &mut Work, task: &Task, goal: NodeId) -> Result<Option<(Lacks, Strin
     if (is_goal || kind == "judged") && !has_looked && !is_judged {
         return no(Lacks::Judge, "Another agent has not judged it to be reached since files last may have changed.".into());
     }
+    if is_goal && !has_looked && state != State::Proven {
+        let sql = "SELECT id FROM goal_nodes WHERE task = $1 AND kind = 'item' AND state IN ('blocked', 'out_of_steps', 'stopped') ORDER BY id";
+        let stuck: Vec<_> = w.rows(sql, &[&task.id().0])?.iter().map(|r| format!("#{}", r.get::<_, i64>(0))).collect();
+        if !stuck.is_empty() {
+            return no(Lacks::Items, format!("These items came to no end, and nobody dropped them with a reason: {}.", stuck.join(", ")));
+        }
+    }
     if state != State::Proven {
         let has_test = matches!(kind, "check" | "measure") || parts.iter().any(|r| matches!(r.get(2), "check" | "measure"));
         let why = match (has_looked, has_test) {
@@ -344,7 +360,7 @@ impl Goals {
     /// Looks after the proofs of this task in one session.
     pub fn proofs(&self, task: TaskId) -> Result<Proofs, Error> {
         let Some(task) = self.task(task, "harness")? else { return wrong(format!("There is no task {task}.")) };
-        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None })
+        Ok(Proofs { goals: self.clone(), task, shows: None, wanted: None, tells: None, runs_in: None })
     }
 }
 
@@ -352,6 +368,11 @@ impl Proofs {
     /// Who decides which folders the agent that judges may hear of, see [`Tools::shows`](crate::Tools::shows).
     pub fn shows(self, shows: Shows) -> Proofs {
         Proofs { shows: Some(shows), ..self }
+    }
+
+    /// Runs the checks with this tool instead, which takes the text in `command` and the time in `seconds`.
+    pub(crate) fn runs_in(self, tool: Option<String>) -> Proofs {
+        Proofs { runs_in: tool, ..self }
     }
 
     /// The way to the user, if nobody listens to the events of this session.
@@ -380,12 +401,30 @@ impl Proofs {
         };
         let known = Arc::new(known(&project, to.settings()));
         let judge = Judge::new(&self.goals, self.task.id(), self.shows.clone(), to).map_err(io::Error::other)?;
+        let (goals, view, folder) = (self.goals.clone(), self.task.view().clone(), project.clone());
+        to.agreed(move |tool, input| {
+            // In the background it would change files unseen while others work, so that is no check. A short time brings it there too.
+            let is_short = input["timeout"].as_u64().is_some_and(|ms| ms < SHORT) && !input["stop_at_timeout"].as_bool().unwrap_or_default();
+            let is_aside = is_short || input["run_in_background"].as_bool().unwrap_or_default();
+            let command = input["command"].as_str().filter(|_| !is_aside).map(String::from);
+            let (goals, view, folder, tool) = (goals.clone(), view.clone(), folder.clone(), tool.to_string());
+            Box::pin(async move {
+                let command = command?;
+                let look = move || goals.has_agreed(&view, &tool, &command).then_some(Agreed { tool, command, folder });
+                tokio::task::spawn_blocking(look).await.ok().flatten()
+            })
+        });
         let (jobs, events) = (to.jobs(), to.events());
-        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
+        Ok(Prover { seen, project, jobs, events, tells: self.tells.clone(), runs_in: self.runs_in.clone(), told: Arc::default(), wanted, known, goals: self.goals.clone(), judge })
     }
 }
 
 impl Prover {
+    /// The session says something that is from there, though it read nothing itself.
+    pub(crate) fn hears(&self, words: &Words) {
+        self.seen.hears(words);
+    }
+
     /// The time that a user has to answer whether the checks of a turn may run.
     pub const TIME: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -585,6 +624,16 @@ impl Prover {
         .await
     }
 
+    /// The folders that this session and who judges had to do with.
+    pub(crate) fn read(&self) -> Vec<PathBuf> {
+        self.heard(false).1.into_iter().map(PathBuf::from).collect()
+    }
+
+    /// Whether what a worker handed in is right.
+    pub(crate) async fn checks(&self, handed: HandedIn) -> Result<Verdict, No> {
+        self.judge.asks_item(handed, self.seen.clone()).await
+    }
+
     /// Closes it if nothing is missing. Else it says what is.
     fn closes(&self, goal: NodeId) -> Result<Option<Lacks>, Error> {
         let task = &self.seen.task;
@@ -596,7 +645,7 @@ impl Prover {
 
     /// Saves what the other agent said, closes what is reached by it, and gives what came of each goal.
     fn judged(&self, ready: &[assess::Ask], judged: &Judged, when: When) -> Result<Vec<(NodeId, Came)>, Error> {
-        let (task, mut all, from) = (&self.seen.task, vec![], self.heard());
+        let (task, mut all, from) = (&self.seen.task, vec![], self.heard(true));
         for ask in ready {
             let (mut whys, mut lacks) = (vec![], None);
             for id in ask.criteria.iter().chain([&ask.goal]) {
@@ -632,6 +681,7 @@ impl Prover {
                 all.push((ask.goal, match lacks {
                     // A criterion can be up to the user too.
                     Lacks::Look | Lacks::Criteria => Came::NeedsLook,
+                    Lacks::Items => self.failed(ask.goal, why, Looks::Judge)?,
                     Lacks::Proof | Lacks::Judge => self.failed(ask.goal, format!("Something changed while another agent looked at it. {why}"), Looks::Judge)?,
                 }));
             }
@@ -816,11 +866,20 @@ impl Prover {
         }
         let Some(caller) = &turn.caller else { return Ok(Came::NotRun("No call can be made here, so the check did not run.".into())) };
         let input = input(goal, &command, time);
-        self.seen.expects(turn.agent.id, &tool, &input);
+        // It is saved as the check that the user set, wherever it ran.
+        let (by, made) = match &self.runs_in {
+            None => (tool.clone(), input.clone()),
+            Some(_) if tool != "Bash" => {
+                let why = format!("Its check is for {tool}, and the work runs in a container, which has the shell of a Linux. Set the goal with a check for that.");
+                return Ok(Came::NotRun(why));
+            }
+            Some(run) => (run.clone(), json!({"command": command, "seconds": time.min(LONGEST).as_secs().max(1)})),
+        };
+        self.seen.expects(turn.agent.id, &by, &made);
         let mut waits = Waits(&self.seen, turn.agent.id, false);
         let came = match self.agreed(&tool, &command) {
-            Some(agreed) => caller.call_agreed(&tool, input.clone(), agreed).await,
-            None => caller.call(&tool, input.clone()).await,
+            Some(agreed) => caller.call_agreed(&by, made, Agreed { tool: by.clone(), ..agreed }).await,
+            None => caller.call(&by, made).await,
         };
         waits.2 = true;
         let (ran, in_plan_mode) = (came.ran, came.in_plan_mode);
@@ -1070,9 +1129,11 @@ impl Proves for Prover {
 }
 
 impl Prover {
-    /// Whether this session or who judges heard others, and the folders that they had to do with. Without an answer of the database, nobody knows.
-    fn heard(&self) -> (bool, Vec<String>) {
-        let (by_session, folders) = self.seen.heard().unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
+    /// Whether this session or who judges heard others, and the folders that they had to do with. With `looks`, it asks the database what else the
+    /// session got, which counts from then on. Without an answer, nobody knows.
+    fn heard(&self, looks: bool) -> (bool, Vec<String>) {
+        let heard = if looks { self.seen.heard_of_all() } else { self.seen.heard() };
+        let (by_session, folders) = heard.unwrap_or((true, vec![crate::graph::ANYWHERE.into()]));
         // Its reasons can repeat what it saw.
         let (by_judge, seen) = self.judge.heard();
         let seen = crate::graph::folders(&seen).unwrap_or_default();
@@ -1099,7 +1160,7 @@ impl Prover {
         if !work.is_empty() {
             // The agent goes on, so nobody else would tell them now.
             unknown.into_iter().chain(user).for_each(|t| self.tells_once(t, json!({})));
-            let (from_others, folders) = self.heard();
+            let (from_others, folders) = self.heard(false);
             let words = Words { text: work.join("\n\n"), from_others, folders: folders.into_iter().map(PathBuf::from).collect() };
             return if is_again { Looked::NotAgain(words) } else { Looked::Not(words) };
         }

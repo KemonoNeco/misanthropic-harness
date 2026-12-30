@@ -450,7 +450,7 @@ async fn a_digest_that_a_session_does_not_get_hides_nothing_and_text_by_others_s
 async fn a_lead_that_nobody_followed_stays_in_sight_however_old_it_is() {
     let w = Work::new();
     let done = w.done(40);
-    let find = |name: String, outside| NewThing { thing: Pointer { what: "page".into(), name, sum: None }, ties: vec![], outside };
+    let find = |name: String, outside| Lead { thing: Pointer { what: "page".into(), name, sum: None }, ties: vec![], outside };
     let task = w.task();
     // What an item is about counts as followed, so an item can't be where a lead is from.
     assert!(task.finds(done[3], &[find("lead-one".into(), false)]).is_err());
@@ -469,4 +469,82 @@ async fn a_lead_that_nobody_followed_stays_in_sight_however_old_it_is() {
     let text = w.overview(8_000);
     let shown = text.lines().filter(|l| l.starts_with("- page lead-one") || l.starts_with("- page more-")).count();
     assert!(text.contains(&format!("{} more of what was found and nobody looked at", 901 - shown)), "{shown} {text}");
+}
+
+// ---- attack3 ----
+fn seen_elsewhere(w: &Work, who: Role, window: u64) -> String {
+    let model = Arc::new(About { window: Some(window), local: false });
+    w.goals.tools(w.id, who, model).unwrap().overview().unwrap().text
+}
+
+/// B1: a goal whose reason is from a private folder takes its open criteria with it, and nobody says that these are open.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_criterion_of_a_hidden_goal_is_said() {
+    let w = Work::new();
+    let criteria = vec![(0, Criterion { text: "It is documented".into(), proof: Proof::Look })];
+    let id = w.goals.add(&NewTask { project: w.all.project().to_str().unwrap().into(), goals: vec![("Make the page".into(), Proof::Look)], criteria, ..new("Two") }).unwrap();
+    let running = w.goals.start_next(2).unwrap().unwrap();
+    let w = Work { id, _running: running, ..w };
+    let nodes = w.task().view().graph().unwrap().nodes;
+    let (goal, criterion) = (nodes[0].id, nodes[1].id);
+    let w = Work { goal, ..w };
+    let fact = w.add(Kind::Fact, "It is there", &[(What::Supports, goal)], None);
+    w.task().looked(criterion, true, "").unwrap();
+    w.task().looked(goal, true, "").unwrap();
+    w.task().set(fact, State::Withdrawn, Words { text: "no".into(), from_others: false, folders: vec!["/private".into()] }).unwrap();
+    // The criterion is open as well by now, by a word of the user that is no secret.
+    w.task().looked(criterion, false, "it is missing").unwrap();
+    let nodes = w.task().view().graph().unwrap().nodes;
+    assert!(nodes[..2].iter().all(|n| n.state == State::Open) && nodes[1].folders.is_empty(), "{nodes:?}");
+    let text = seen_elsewhere(&w, Role::Planner, 200_000);
+    assert!(text.contains("It is documented") || text.contains(&format!("#{criterion}")), "{text}");
+}
+
+/// B2: what the user themselves wrote as the goal is kept from a planner elsewhere from then on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goal_of_the_user_stays_in_sight() {
+    let w = Work::new();
+    drop(w._running);
+    let id = w.goals.add(&NewTask { project: w.all.project().to_str().unwrap().into(), goals: vec![("Make the page".into(), Proof::Look)], ..new("Two") }).unwrap();
+    let task = w.goals.task(id, "test").unwrap().unwrap();
+    let goal = task.view().graph().unwrap().nodes[0].id;
+    let fact = task.add(&NewNode { links: vec![(What::Supports, goal)], ..node("f", Kind::Fact, "It is there") }).unwrap();
+    task.looked(goal, true, "").unwrap();
+    task.set(fact, State::Withdrawn, Words { text: "no".into(), from_others: false, folders: vec!["/private".into()] }).unwrap();
+    let model = Arc::new(About { window: Some(200_000), local: false });
+    let text = w.goals.tools(id, Role::Planner, model).unwrap().overview().unwrap().text;
+    assert!(text.contains("Make the page"), "{text}");
+}
+
+/// B3: with no room left, a worker isn't told that there are other items, nor that something isn't shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_always_hears_of_the_other_items() {
+    let w = Work::new();
+    let own = w.add(Kind::Item, "own", &[(What::PartOf, w.goal)], None);
+    w.add(Kind::Item, "other", &[(What::PartOf, w.goal)], None);
+    let mut lost = vec![];
+    let last = w.add(Kind::Hint, "h", &[], None);
+    for n in (0..200).step_by(5) {
+        beside(&w.place, &format!("UPDATE goal_nodes SET text = repeat('x', {n} + 1) WHERE id = {last}"));
+        let text = seen_elsewhere(&w, Role::Worker(own), 1_000);
+        if !text.contains("other item") { lost.push((n, text)); }
+    }
+    assert!(lost.is_empty(), "{} of 40, such as {}", lost.len(), lost[0].1);
+}
+
+/// B5: a proven criterion of a proven goal stands nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proven_criterion_of_a_proven_goal_is_counted() {
+    let w = Work::new();
+    drop(w._running);
+    let criteria = vec![(0, Criterion { text: "It is documented".into(), proof: Proof::Look })];
+    let goals = vec![("Make the page".into(), Proof::Look), ("More".into(), Proof::Look)];
+    let id = w.goals.add(&NewTask { project: w.all.project().to_str().unwrap().into(), goals, criteria, ..new("Two") }).unwrap();
+    let task = w.goals.task(id, "test").unwrap().unwrap();
+    let nodes = task.view().graph().unwrap().nodes;
+    task.looked(nodes[2].id, true, "").unwrap();
+    task.looked(nodes[0].id, true, "").unwrap();
+    let text = w.goals.tools(id, Role::Planner, sessions::local()).unwrap().overview().unwrap().text;
+    assert!(text.contains(&format!("#{} proven", nodes[0].id)), "{text}");
+    assert!(text.contains("documented") || text.contains(&format!("#{}", nodes[2].id)), "{text}");
 }

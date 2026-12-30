@@ -683,8 +683,9 @@ async fn all_agents_draw_from_one_budget() {
     let all = sum.load(SeqCst);
     assert_eq!(r.task.state, TaskState::OutOfBudget, "{r}");
     assert!(most.load(SeqCst) == 2 && helped.load(SeqCst) > 0, "two at once, with a helper: {most:?} {helped:?}");
-    // Each token of each agent counts, once.
-    assert_eq!(r.task.used.tokens - before.tokens, all - begun, "{r}");
+    // Each token of each agent counts, once. A request that the end cut off counts with what it may have taken.
+    let (used, cut) = (r.task.used.tokens - before.tokens, planner.cut.load(SeqCst) + worker.cut.load(SeqCst));
+    assert!(if cut == 0 { used == all - begun } else { used > all - begun }, "{used} {all} {begun} {cut} {r}");
     assert!(r.task.used.tokens <= budget.tokens + wrap_up_tokens(&budget) && all > 150_000, "{r}");
     assert!(r.to_string().contains("What ran out: tokens."), "{r}");
     // Nothing goes out any more.

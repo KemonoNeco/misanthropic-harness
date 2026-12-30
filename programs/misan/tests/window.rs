@@ -24,13 +24,20 @@ fn service_that(says: impl Fn(&str, usize) -> Option<(&'static str, Value)> + Se
         for s in l.incoming() {
             let mut s = BufReader::new(s.unwrap());
             let (mut line, mut len, mut is_post) = (String::new(), 0, false);
+            let mut is_check = false;
             while s.read_line(&mut line).unwrap_or(0) > 2 {
+                // The program asks first whether this is Ollama, which can hand on some of its models.
+                is_check |= line.starts_with("POST /api/show ");
                 is_post |= line.starts_with("POST");
                 len = line.to_lowercase().strip_prefix("content-length:").map_or(len, |l| l.trim().parse().unwrap());
                 line.clear();
             }
             let mut body = vec![0; len];
             s.read_exact(&mut body).unwrap();
+            if is_check {
+                let _ = s.get_mut().write_all(b"HTTP/1.1 404 Not Found\r\nconnection: close\r\ncontent-length: 0\r\n\r\n");
+                continue;
+            }
             let body = String::from_utf8(body).unwrap();
             let id: u64 = body.rsplit("Terminal ").find_map(|t| t.split_once(" is open")?.0.parse().ok()).unwrap_or(0);
             log.lock().unwrap().push_str(&body);
