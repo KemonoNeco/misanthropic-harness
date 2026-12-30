@@ -12,7 +12,7 @@ use crate::layers::{self, Source};
 use crate::steer::{Address, Steer, Word};
 use crate::store::{self, Line, Old, Saved, Saver, States};
 use crate::tools::jobs::Jobs;
-use crate::tools::worktree::Place;
+use crate::tools::worktree::{free, Place};
 use crate::tools::{cut, todo, Spec, Tool};
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -654,11 +654,10 @@ impl Agent {
     }
 
     /// The worktree that the agent is in. If it is still in one at the end, the user should hear of it, since nothing
-    /// removes it.
+    /// removes it. `None` too while a call that was stopped still makes or removes one, which nobody should wait for.
     pub fn worktree(&self) -> Option<PathBuf> {
         let (_, place) = self.session.as_ref()?;
-        let place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        place.as_ref().map(|t| t.path().into())
+        free(place)?.as_ref().map(|t| t.path().into())
     }
 
     /// Waits until there is news from a background task, or a message that came through [`Agent::steer`]. Then `go_on` tells
@@ -938,6 +937,8 @@ impl Agent {
                     if !self.steer.has_now() || matches!(end, Ended::EndedBy { .. }) {
                         break Ok(end);
                     }
+                    // A stop that came with it was for the reply that has ended.
+                    self.steer.begin();
                     self.tell_halt();
                 }
                 Some(Err(e)) => break Err(e),

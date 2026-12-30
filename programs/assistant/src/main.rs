@@ -540,7 +540,7 @@ fn start() -> Result<(), Failure> {
             return Ok(());
         }
     }
-    runtime.block_on(async {
+    let done = runtime.block_on(async {
         if args.what == What::Talk {
             return talk(assistant, choices, key, args.newest).await;
         }
@@ -556,7 +556,9 @@ fn start() -> Result<(), Failure> {
             println!("Failed: {} {}: {}", item.job, item.key, misan_tui::clean(why));
         }
         if looked.problems.is_empty() { Ok(()) } else { Err(looked.problems.join(" ").into()) }
-    })
+    });
+    misan_tui::finish(runtime);
+    done
 }
 
 /// Minutes east of UTC.

@@ -621,6 +621,36 @@ async fn a_message_says_where_an_agent_works_if_that_is_elsewhere() {
     assert!(s.agent.worktree().unwrap().ends_with(".claude/worktrees/tree"));
 }
 
+/// The window asks for it on closing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn asking_for_the_worktree_does_not_wait_for_git() {
+    let enter = ("EnterWorktree", json!({"name": "tree"}));
+    let mut s = crew(vec![calls(&[enter])], |mut c| {
+        c.hold_back.clear();
+        let user = Script::default();
+        user.will(Answer::Yes);
+        c.approver = Arc::new(user);
+        c
+    })
+    .await;
+    git(s.dir.path(), &["init", "-q"]);
+    git(s.dir.path(), &["commit", "-q", "--allow-empty", "-m", "start"]);
+    let hook = s.dir.path().join(".git/hooks/post-checkout");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ntouch \"$(git rev-parse --git-common-dir)/begun\"\nsleep 5\n").unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let begun = s.dir.path().join(".git/begun");
+    let mut hears = |_: &str| {};
+    tokio::select! {
+        _ = s.agent.say("go", &mut hears) => panic!("git did not take its time"),
+        () = async { while !begun.exists() { tokio::time::sleep(Duration::from_millis(10)).await } } => {}
+    }
+    let since = std::time::Instant::now();
+    assert_eq!(s.agent.worktree(), None);
+    assert!(since.elapsed() < Duration::from_secs(2), "{:?}", since.elapsed());
+}
+
 #[tokio::test]
 async fn one_agents_report_survives_when_the_turn_stops_during_another() {
     let mut s = crew(vec![calls(&[task("quick", "one", false), task("slow", "wait", false)])], |c| c).await;

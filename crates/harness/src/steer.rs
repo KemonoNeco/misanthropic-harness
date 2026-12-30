@@ -38,6 +38,8 @@ struct Item {
     id: u64,
     when: When,
     word: Word,
+    /// It came with a stop, which has done its work once the agent has the message.
+    stops: bool,
 }
 
 #[derive(Default)]
@@ -64,11 +66,16 @@ impl Steer {
     }
 
     pub(crate) fn add(&self, when: When, word: Word) -> u64 {
+        self.put(when, word, false)
+    }
+
+    fn put(&self, when: When, word: Word, stops: bool) -> u64 {
         let id = {
             let mut s = self.state();
             s.last += 1;
             let id = s.last;
-            s.waiting.push_back(Item { id, when, word });
+            s.waiting.push_back(Item { id, when, word, stops });
+            s.stop |= stops;
             id
         };
         self.0.bell.notify_waiters();
@@ -82,15 +89,18 @@ impl Steer {
 
     /// Ends the turn that is running, with the reply and the calls that are under way. Nothing happens between turns.
     pub fn stop(&self) {
-        self.state().stop = true;
+        {
+            let mut s = self.state();
+            s.stop = true;
+            // This one ends the turn, whichever message comes to the agent first.
+            s.waiting.iter_mut().for_each(|i| i.stops = false);
+        }
         self.0.bell.notify_waiters();
     }
 
     /// The same, but the agent goes on at once with this message.
     pub fn stop_and_say(&self, text: &str) -> u64 {
-        let id = self.say(When::Now, text);
-        self.stop();
-        id
+        self.put(When::Now, Word::Said(text.into()), true)
     }
 
     /// Takes a message back that the agent has not read yet.
@@ -119,7 +129,10 @@ impl Steer {
     pub(crate) fn next(&self, all: bool) -> Option<Word> {
         let mut s = self.state();
         let at = s.waiting.iter().position(|i| all || i.when == When::Now)?;
-        s.waiting.remove(at).map(|i| i.word)
+        let item = s.waiting.remove(at)?;
+        // Else the stop would end the turn before the message was answered.
+        s.stop &= !item.stops;
+        Some(item.word)
     }
 
     pub(crate) fn begin(&self) {

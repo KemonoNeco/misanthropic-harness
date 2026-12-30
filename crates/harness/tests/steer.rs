@@ -9,7 +9,7 @@ use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Plugin, Registry, Then, Told};
 use misan_harness::session::{self, Config};
 use misan_harness::settings::Settings;
-use misan_harness::steer::{Address, When};
+use misan_harness::steer::{Address, Steer, When};
 use misan_harness::tools::{Access, Output, Plan, Spec, Tool};
 use serde_json::{json, Value};
 use std::io;
@@ -378,6 +378,61 @@ async fn a_message_for_now_also_stops_the_calls_that_wait_to_run_beside_each_oth
 
 /// Ends the turn after the first call.
 struct Ender(Mutex<bool>);
+
+/// Says something with a stop, once as a reply ends, or once while the agent hears a message.
+struct Late(Arc<Mutex<Option<Steer>>>, bool);
+
+impl Late {
+    fn speaks(&self) {
+        if let Some(s) = self.0.lock().unwrap().take() {
+            s.stop_and_say("do this instead");
+        }
+    }
+}
+
+impl Hooks for Late {
+    fn user_message<'a>(&'a self, _: &'a Told<'a>) -> BoxFuture<'a, Then> {
+        Box::pin(async {
+            if !self.1 {
+                self.speaks();
+            }
+            Then::GoOn
+        })
+    }
+    fn turn_ending<'a>(&'a self, _: &'a misan_harness::plugin::Ending<'a>) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async {
+            if self.1 {
+                self.speaks();
+            }
+            None
+        })
+    }
+}
+
+struct SpeaksLate(Arc<Mutex<Option<Steer>>>, bool);
+
+impl Plugin for SpeaksLate {
+    fn name(&self) -> &str {
+        "late"
+    }
+    fn register(&self, to: &mut Registry) -> io::Result<()> {
+        to.hooks(Late(self.0.clone(), self.1));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_message_with_a_stop_is_answered_however_late_it_comes() {
+    for at_the_end in [true, false] {
+        let late = Arc::new(Mutex::new(None));
+        let by = late.clone();
+        let mut s = set(vec![says("one"), says("two")], |c| c.plugins.push(Arc::new(SpeaksLate(by, at_the_end)))).await;
+        *late.lock().unwrap() = Some(s.agent.steer());
+        let end = s.go().await.unwrap();
+        assert_eq!(end, Ended::Answer(if at_the_end { "two" } else { "one" }.into()), "{at_the_end}");
+        assert!(matches!(s.last().last(), Some(Message::User(t)) if t == "do this instead"), "{:?}", s.last());
+    }
+}
 
 /// Never comes back from looking at the first call, and says that it began.
 struct Stuck(Arc<tokio::sync::Notify>, Mutex<bool>);

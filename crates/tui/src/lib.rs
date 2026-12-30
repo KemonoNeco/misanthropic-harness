@@ -54,6 +54,20 @@ const FRAME: Duration = Duration::from_millis(16);
 /// How long an agent gets to end its turn when the window closes.
 const LAST_WORDS: Duration = Duration::from_secs(3);
 
+/// Ends the program's runtime. That waits for tools that were stopped but can't break off in the middle, such as git with a worktree, and
+/// says so if it takes a while.
+pub fn finish(runtime: tokio::runtime::Runtime) {
+    let (done, is_done) = std::sync::mpsc::channel::<()>();
+    let says = std::thread::spawn(move || {
+        if is_done.recv_timeout(LAST_WORDS) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+            eprintln!("A tool still ends its work. If git was making a worktree, it can stay in .claude/worktrees.");
+        }
+    });
+    drop(runtime);
+    drop(done);
+    let _ = says.join();
+}
+
 /// What is left when the window was closed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Closed {
