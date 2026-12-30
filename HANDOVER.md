@@ -62,3 +62,42 @@ name of its model. If the files don't fit into one request, a reviewer gets seve
 ## The assistant (issues 167, 171)
 - A round that may read web pages reads nothing in the folder where the bot keeps its data.
 - What the bot does by itself uses the key for your local model server too.
+
+
+# Text for the documents, lane C
+
+## Rules for commands (issues 190, 206, 207, 208, 209, 210, 215)
+- A deny or ask rule for a command can name the program as it is written, such as `Bash(./deploy.sh *)`. It then also holds for `bash ./deploy.sh x` and
+  `X=1 ./deploy.sh`. It doesn't hold for the same file by another path.
+- Such rules also hold for what `find -exec`, `-execdir`, `-ok`, `-okdir`, `fd -x` and `trap` start.
+- Letter case never counts for the name of the tool in a deny or ask rule, on any system.
+- These Git commands ask, as they can lose work: `worktree remove --force`, `worktree add -B`, `branch -f`, `-M` and `-C`, `switch -C`, `checkout -B` and `-f`,
+  `reflog expire` and `delete`, `gc --prune`, `prune`, `reset --merge`, `rm -f`, `tag -f`, `submodule ... -f`, `filter-branch`.
+- `git checkout -b x`, `git stash list` and `git stash show` don't ask any more.
+- An allow rule for `grep`, `egrep`, `fgrep` or `rg` also covers signs such as `|` within single quotes.
+- If a wildcard stands for too much to look through and could stand for a file with keys, the user is asked.
+
+## Commands (issues 189, 191, 206)
+- On Linux and macOS, a command has no terminal, so a program that asks for a password fails at once. `GIT_TERMINAL_PROMPT` is 0 unless the user set it.
+- If a signal ended a command, the output names it.
+- The loop guard takes a command for the same one also if its description or time limit differs.
+
+## Text by others, history (issues 163, 188, 206)
+- Copied text is also recognised behind JSON escapes, and in Chinese, Japanese, Thai, Lao, Burmese and Khmer, where 16 characters count like 8 words.
+- HistoryRead marks notices that hold text by others. Of a long message it also shows the part where the words of the last search stand.
+
+## Agents (issues 195, 213)
+- `Agent::take_finished` gives what an agent had answered before a new message made it go on. Programs that post answers should post that too.
+
+## Handing over (issue 214)
+- If the repository names filters of its own, the question doesn't say how many files are not committed, since Git would start these to find out.
+
+## Discord (issues 173, 197, 198)
+- `!stop` also holds while the files of a message load. The agent hears of that message later, as one that asks for nothing.
+- In auto mode, the judge answers nothing for a background agent that someone else caused. The owner is asked.
+- Questions about moderation show the member, role and channel as mentions.
+
+## Judges and MCP servers (issue 206)
+- Who judges a call also sees scripts that a command wrote before.
+- Keys that an MCP server gets are hidden in its results.
+- The clearance also asks about the folder of a script that a workflow is read from.
