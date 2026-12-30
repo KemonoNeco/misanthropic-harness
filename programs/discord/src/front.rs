@@ -295,7 +295,8 @@ impl Stage for Side {
             answer += "\n-# Discord did not take something that I said before this.";
         }
         for told in self.progress.told() {
-            answer += &format!("\n-# {}", line(&told, 400));
+            // All of it, since the owner can be asked to agree to it. If it is too long for Discord, `messages` says that it was cut.
+            answer += &format!("\n-# {}", line(&told, usize::MAX));
         }
         answer.trim().into()
     }
