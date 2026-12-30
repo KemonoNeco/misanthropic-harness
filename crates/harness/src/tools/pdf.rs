@@ -284,6 +284,8 @@ struct Room<'a> {
     held: usize,
     /// Bytes that colour spaces unpack to, each time that one is named.
     work: usize,
+    /// What each stream in them unpacks to.
+    sizes: HashMap<ObjectId, usize>,
 }
 
 const DEEPEST: usize = 20;
@@ -317,7 +319,7 @@ fn ends(doc: &Document, page: ObjectId, costs: &HashMap<ObjectId, usize>) -> boo
     }
     let none = Dictionary::new();
     let resources = above.iter().find_map(|d| at(doc, d, b"Resources")?.as_dict().ok()).unwrap_or(&none);
-    let mut room = Room { parts: 2000, bytes: PAGE, fonts: 0, used: HashSet::new(), costs, saved: 0, held: 0, work: 0 };
+    let mut room = Room { parts: 2000, bytes: PAGE, fonts: 0, used: HashSet::new(), costs, saved: 0, held: 0, work: 0, sizes: HashMap::new() };
     // The page may name the same stream many times, so they are added up before the library does it.
     let mut content = Vec::new();
     for part in doc.get_page_contents(page) {
@@ -353,13 +355,16 @@ fn profiles(doc: &Document) -> HashSet<ObjectId> {
     found
 }
 
-/// Roughly the bytes of a colour space or a mask, with the streams that it names.
-fn weigh(doc: &Document, object: &Object, deeper: usize) -> usize {
-    let Ok((_, object)) = doc.dereference(object) else { return 0 };
+/// Roughly the bytes of a colour space or a mask, with the streams that it names. `known` holds what each stream unpacks to.
+fn weigh(doc: &Document, object: &Object, deeper: usize, known: &mut HashMap<ObjectId, usize>) -> usize {
+    let Ok((id, object)) = doc.dereference(object) else { return 0 };
     match object {
-        Object::Stream(s) => unpacked(s).len(),
+        Object::Stream(s) => {
+            let size = || unpacked(s).len();
+            id.map_or_else(size, |id| *known.entry(id).or_insert_with(size))
+        }
         // A colour space has no more than five parts.
-        Object::Array(a) if deeper > 0 => a.iter().take(8).map(|o| weigh(doc, o, deeper - 1)).sum(),
+        Object::Array(a) if deeper > 0 => a.iter().take(8).map(|o| weigh(doc, o, deeper - 1, known)).sum(),
         Object::Dictionary(_) => weight::heft(object),
         _ => 0,
     }
@@ -403,7 +408,7 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
             "Q" => room.saved = room.saved.saturating_sub(1).max(before),
             "cs" | "CS" => {
                 if let Some((name, all)) = name.zip(colours) {
-                    let weight = || all.get(name).map_or(0, |c| weigh(doc, c, 3));
+                    let weight = || all.get(name).map_or(0, |c| weigh(doc, c, 3, &mut room.sizes));
                     let weight = *weighed.entry((false, name)).or_insert_with(weight);
                     room.held = room.held.max(weight);
                     room.work = room.work.saturating_add(weight);
@@ -413,7 +418,7 @@ fn part_ends(doc: &Document, content: &[u8], resources: &Dictionary, deeper: usi
                 let Some((name, all)) = name.zip(states) else { continue };
                 let weight = || {
                     let state = at(doc, all, name).and_then(|s| s.as_dict().ok());
-                    state.and_then(|s| at(doc, s, b"SMask")).map_or(0, |m| weigh(doc, m, 0))
+                    state.and_then(|s| at(doc, s, b"SMask")).map_or(0, |m| weigh(doc, m, 0, &mut room.sizes))
                 };
                 let weight = *weighed.entry((true, name)).or_insert_with(weight);
                 room.held = room.held.max(weight);

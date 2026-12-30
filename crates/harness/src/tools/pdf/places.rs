@@ -43,7 +43,7 @@ impl Probe {
     /// The object at this place of the file, with the number that stands there. The length of a stream is not looked up, so one with a length elsewhere has no content.
     /// An error if it alone would take too much.
     fn object(&mut self, at: usize) -> Result<Option<(u32, Object)>, &'static str> {
-        if body(&self.file, at + HEAD.len()).is_some_and(|b| extent(&self.file, b) > ROOM) {
+        if body(&self.file, at + HEAD.len()).is_some_and(|(_, b)| extent(&self.file, b) > ROOM) {
             return Err(TOO_MUCH);
         }
         Ok(self.parsed(at))
@@ -82,14 +82,14 @@ fn dictionary(bytes: &[u8]) -> Result<Dictionary, &'static str> {
     }
 }
 
-/// Where the object itself begins, behind `7 0 obj`.
-fn body(bytes: &[u8], at: usize) -> Option<usize> {
+/// The number of the object, and where it begins itself, behind `7 0 obj`.
+fn body(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
     let mut i = skip(bytes, at);
-    for _ in 0..2 {
-        number(bytes, &mut i)?;
-        i = skip(bytes, i);
-    }
-    bytes[i..].starts_with(b"obj").then_some(i + 3)
+    let id = number(bytes, &mut i)?;
+    i = skip(bytes, i);
+    number(bytes, &mut i)?;
+    i = skip(bytes, i);
+    bytes[i..].starts_with(b"obj").then_some((id, i + 3))
 }
 
 fn number(bytes: &[u8], i: &mut usize) -> Option<usize> {
@@ -229,6 +229,8 @@ impl Places {
 /// What is known of the object at a place.
 #[derive(Default)]
 struct Found {
+    /// The number that stands there, which can be another one than the table says.
+    id: Option<usize>,
     is_number: bool,
     is_stream: bool,
     /// Holds other objects.
@@ -247,9 +249,9 @@ struct Sum<'a> {
     found: HashMap<usize, Found>,
     /// What it takes to unpack the objects of a stream.
     unpacks: HashMap<usize, (usize, Duration)>,
-    /// The largest number that any object of this name holds. The library looks a length up by the table, and once more by what stands at
-    /// the objects themselves.
-    numbers: HashMap<u32, usize>,
+    /// The numbers that any object of this name holds. The library looks a length up by the table, and once more by what stands at the
+    /// objects themselves.
+    numbers: HashMap<u32, Vec<usize>>,
     /// Objects that only lead to another one.
     leads: HashSet<u32>,
     took: Duration,
@@ -261,11 +263,11 @@ impl Sum<'_> {
         if !self.found.contains_key(&at) {
             let since = Instant::now();
             let object = if at < self.bytes.len() { self.probe.object(at)? } else { None };
-            let mut f = Found::default();
+            let mut f = Found { id: body(self.bytes, at.min(self.bytes.len())).map(|(id, _)| id), ..Found::default() };
             if let Some((id, o)) = &object {
                 if let Ok(n) = o.as_i64() {
                     f.is_number = true;
-                    self.is_number(*id, usize::try_from(n).unwrap_or(0));
+                    self.is_number(*id, usize::try_from(n).unwrap_or(0))?;
                 } else if o.as_reference().is_ok() {
                     self.leads.insert(*id);
                 }
@@ -282,11 +284,25 @@ impl Sum<'_> {
     }
 
     /// One that leads behind the end of the file is not used.
-    fn is_number(&mut self, id: u32, n: usize) {
-        if n <= self.bytes.len() {
-            let known = self.numbers.entry(id).or_default();
-            *known = n.max(*known);
+    fn is_number(&mut self, id: u32, n: usize) -> Result<(), &'static str> {
+        let known = self.numbers.entry(id).or_default();
+        if n <= self.bytes.len() && !known.contains(&n) {
+            known.push(n);
         }
+        // Each of them is tried for a stream with this length.
+        if known.len() > 20 { Err(TANGLED) } else { Ok(()) }
+    }
+
+    /// How long a stream can be whose length stands in this object. The library takes one behind which the stream ends. If there is none, it
+    /// is not known what it does, and all to the end of the file counts.
+    fn lengths(&self, from: usize, length: u32) -> Vec<usize> {
+        let rest = self.bytes.get(from..).unwrap_or_default();
+        let ends = |n: &usize| {
+            let behind = rest.get(*n..).unwrap_or_default();
+            [&b""[..], b"\r\n", b"\n", b"\r"].iter().any(|eol| behind.strip_prefix(*eol).is_some_and(|b| b.starts_with(b"endstream")))
+        };
+        let all: Vec<_> = self.numbers.get(&length).into_iter().flatten().copied().filter(ends).collect();
+        if all.is_empty() { vec![rest.len()] } else { all }
     }
 
     fn spend(&mut self, took: Duration) -> Result<(), &'static str> {
@@ -301,38 +317,49 @@ impl Sum<'_> {
             return Ok(n);
         }
         let since = Instant::now();
-        let mut all = 0usize;
+        let mut most = 0usize;
         if let Some((_, Object::Stream(mut s))) = self.probe.object(at)? {
-            let length = self.found.get(&at).and_then(|f| f.length).and_then(|l| self.numbers.get(&l.0)).copied();
+            let length = self.found.get(&at).and_then(|f| f.length);
             if let Some((from, length)) = s.start_position.and_then(|p| p.checked_sub(HEAD.len())).zip(length) {
-                s.set_content(self.bytes.get(from..from.saturating_add(length)).unwrap_or_default().to_vec());
-            }
-            let content = unpacked(&s);
-            let first = s.dict.get(b"First").and_then(Object::as_i64).ok().and_then(|f| usize::try_from(f).ok()).unwrap_or(0);
-            let index = content.get(..first).and_then(|i| std::str::from_utf8(i).ok()).unwrap_or_default();
-            // The numbers are kept too while it is read.
-            all = content.len() + index.len() * 8;
-            let words: Vec<Option<u32>> = index.split_whitespace().map(|n| n.parse().ok()).collect();
-            for (id, place) in words.as_chunks::<2>().0.iter().filter_map(|[id, place]| Some(((*id)?, first.saturating_add((*place)? as usize)))) {
-                if place >= content.len() {
-                    continue;
+                for n in self.lengths(from, length.0) {
+                    s.set_content(self.bytes[from..from + n].to_vec());
+                    most = most.max(self.packed(&s, since)?);
                 }
-                let mut i = place + usize::from(content[place] == b'+');
-                if let Some(n) = number(&content, &mut i) {
-                    self.is_number(id, n);
-                    // Such as `7 0 R`.
-                    if number(&content, &mut i).is_some() && content.get(skip(&content, i)) == Some(&b'R') {
-                        self.leads.insert(id);
-                    }
-                }
-                all += extent(&content, place);
-                if all > ROOM || since.elapsed() > TIME {
-                    break;
-                }
+            } else {
+                most = self.packed(&s, since)?;
             }
         }
-        self.unpacks.insert(at, (all, since.elapsed()));
+        self.unpacks.insert(at, (most, since.elapsed()));
         self.spend(since.elapsed())?;
+        Ok(most)
+    }
+
+    /// The same for this content of it.
+    fn packed(&mut self, s: &Stream, since: Instant) -> Result<usize, &'static str> {
+        let content = unpacked(s);
+        let first = s.dict.get(b"First").and_then(Object::as_i64).ok().and_then(|f| usize::try_from(f).ok()).unwrap_or(0);
+        let index = content.get(..first).and_then(|i| std::str::from_utf8(i).ok()).unwrap_or_default();
+        // The numbers are kept too while it is read.
+        let mut all = content.len() + index.len() * 8;
+        let words: Vec<Option<u32>> = index.split_whitespace().map(|n| n.parse().ok()).collect();
+        for (id, place) in words.as_chunks::<2>().0.iter().filter_map(|[id, place]| Some(((*id)?, first.saturating_add((*place)? as usize)))) {
+            if place >= content.len() {
+                continue;
+            }
+            let mut i = skip_space(&content, place);
+            i += usize::from(content.get(i) == Some(&b'+'));
+            if let Some(n) = number(&content, &mut i) {
+                self.is_number(id, n)?;
+                // Such as `7 0 R`.
+                if number(&content, &mut i).is_some() && content.get(skip(&content, i)) == Some(&b'R') {
+                    self.leads.insert(id);
+                }
+            }
+            all += extent(&content, place);
+            if all > ROOM || since.elapsed() > TIME {
+                break;
+            }
+        }
         Ok(all)
     }
 
@@ -343,6 +370,10 @@ impl Sum<'_> {
             Some(Place::At(at)) => {
                 let at = *at;
                 let f = self.look(at)?;
+                // The library reads nothing where another number stands than the one that it looks for.
+                if f.id != Some(id.0 as usize) {
+                    return Ok(0);
+                }
                 // Nor may what is no number take its time.
                 if f.is_stream || !f.is_number && f.size > 10 * NODE {
                     return Err(TANGLED);
@@ -354,9 +385,17 @@ impl Sum<'_> {
             }
             Some(Place::In(_)) if !deeper => Err(TANGLED),
             Some(Place::In(stream)) => {
-                let Some(Place::At(at)) = self.places.get(stream) else { return Err(TANGLED) };
-                let at = *at;
-                if let Some(l) = self.look(at)?.length {
+                let stream = *stream;
+                let at = match self.places.get(&stream) {
+                    None => return Ok(0),
+                    Some(Place::In(_)) => return Err(TANGLED),
+                    Some(Place::At(at)) => *at,
+                };
+                let f = self.look(at)?;
+                if f.id != Some(stream as usize) {
+                    return Ok(0);
+                }
+                if let Some(l) = f.length {
                     self.length(l, false)?;
                 }
                 self.unpacks(at)
@@ -400,7 +439,12 @@ pub fn refuses(bytes: &[u8]) -> Result<(), &'static str> {
         sum.spend(took)?;
     }
     for at in &used {
-        if sum.look(*at)?.is_packed {
+        let &Found { is_packed, length, .. } = sum.look(*at)?;
+        if is_packed {
+            // The length can be packed in another one, which has to be known first.
+            if let Some(l) = length {
+                sum.length(l, true)?;
+            }
             room = room.saturating_add(sum.unpacks(*at)?);
         }
         if room > ROOM {
@@ -418,7 +462,7 @@ pub fn refuses(bytes: &[u8]) -> Result<(), &'static str> {
             if sum.leads.contains(&l.0) {
                 return Err(TANGLED);
             }
-            room = room.saturating_add(sum.numbers.get(&l.0).copied().unwrap_or(0).min(bytes.len() - at.min(bytes.len())));
+            room = room.saturating_add(sum.numbers.get(&l.0).into_iter().flatten().max().copied().unwrap_or(0).min(bytes.len() - at.min(bytes.len())));
         }
         if room > ROOM || work > ALL {
             return Err(TOO_MUCH);

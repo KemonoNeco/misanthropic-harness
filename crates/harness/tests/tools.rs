@@ -1277,6 +1277,64 @@ async fn the_look_at_a_pdf_sees_the_second_table_beside_the_first() {
     assert!(error && text.contains("from one stream to another"), "{text}");
 }
 
+/// Where a length stands can lead the look away from what the library reads.
+#[tokio::test]
+async fn a_small_pdf_is_not_read_however_the_length_of_its_packed_objects_is_given() {
+    let content = format!("<</Length {}>>stream\n{WORDS}\nendstream", WORDS.len());
+    let index: String = (20..620).map(|n| format!("{n} 0 ")).collect();
+    let much = format!("{index}[{}]", "[]".repeat(40_000));
+    // Objects 6 and 7 hold others. Those in 6 would take too much.
+    let of = |length: &str, inside: &str, more: &str| {
+        let mut objects = page();
+        objects.push((5, content.clone()));
+        objects.push((6, format!("<</Type/ObjStm/N 600/First {}/Length {length}>>stream\n{much}\nendstream", index.len())));
+        objects.push((7, format!("<</Type/ObjStm/N 1/First 5/Length {}>>stream\n{inside}\nendstream", inside.len())));
+        objects.push((8, more.into()));
+        objects
+    };
+    let rows = |last: (u8, usize)| move |at: &dyn Fn(usize) -> usize| [vec![(0, 0)], (1..9).map(|n| (1, at(n))).collect(), vec![last]].concat();
+    let n = much.len();
+    // In a stream that comes later, also as the library reads it, with space and a sign before it.
+    for length in [n.to_string(), format!("\n+{n}"), format!("\n +{n}")] {
+        let (error, text) = read_pdf(pdf_by_stream(&of("9 0 R", &format!("9 0  {length}"), "7"), rows((2, 7)))).await;
+        assert!(error && text.contains("too much"), "{length:?}: {text}");
+    }
+    // The number stands there twice, once with one that leads behind the end of the file.
+    let twice = |wrong: usize| of("8 0 R", "9 0  7", &format!("{n}\nendobj\n8 0 obj\n{wrong}"));
+    let second = format!("8 0 obj\n{n}\nendobj\n").len();
+    for wrong in [n + 200, 90_000_000] {
+        let file = pdf_by_stream(&twice(wrong), |at| rows((1, at(8) + second))(at));
+        let (error, text) = read_pdf(file).await;
+        assert!(error && text.contains("too much"), "{wrong}: {text}");
+    }
+    // Harmless ones are read in all these ways.
+    let words = |length: &str, inside: &str| {
+        let mut objects = of("9 0 R", inside, "7");
+        objects[4] = (5, content.replace(&format!("/Length {}", WORDS.len()), &format!("/Length {length}")));
+        objects.remove(5);
+        objects
+    };
+    for inside in [format!("9 0  {}", WORDS.len()), format!("9 0  \n+{}", WORDS.len())] {
+        let file = pdf_by_stream(&words("9 0 R", &inside), |at| (0..10).map(|n| match n { 0 | 6 => (0, 0), 9 => (2, 7), _ => (1, at(n)) }).collect());
+        let (error, text) = read_pdf(file).await;
+        assert!(!error && text.contains("Its words."), "{inside:?}: {text}");
+    }
+}
+
+/// The library passes over what it does not find, and reads the rest.
+#[tokio::test]
+async fn a_pdf_with_a_wrong_place_in_its_table_is_still_read() {
+    let content = |length: &str| format!("<</Length {length}>>stream\n{WORDS}\nendstream");
+    let mut objects = page();
+    objects.extend([(5, content(&WORDS.len().to_string())), (6, content("7 0 R")), (7, WORDS.len().to_string())]);
+    // The place of 7 is that of another stream, or it is packed in one that is not there, or in one with another number.
+    for last in [(1, 6), (2, 60), (2, 3)] {
+        let file = pdf_by_stream(&objects, |at| [vec![(0, 0)], (1..7).map(|n| (1, at(n))).collect(), vec![if last.0 == 1 { (1, at(last.1)) } else { last }]].concat());
+        let (error, text) = read_pdf(file).await;
+        assert!(!error && text.contains("Its words."), "{last:?}: {text}");
+    }
+}
+
 fn cut(text: &str) -> String {
     text.chars().take(200).collect()
 }
@@ -1315,6 +1373,11 @@ async fn a_page_that_names_a_colour_again_and_again_is_done_soon() {
     assert!(out.contains("could not be read"), "{out}");
     let out = read("/Separation/Spot/DeviceGray 6 0 R", 2, function).await;
     assert!(out.contains("Hi") && !out.contains("could not be read"), "{out}");
+    // One that names it in many places is only unpacked once to weigh it.
+    let many = format!("/Separation/Spot[{}]", format!("[{}]", "6 0 R ".repeat(8)).repeat(8));
+    let before = std::time::Instant::now();
+    let out = read(&many, 1, function).await;
+    assert!(out.contains("could not be read") && before.elapsed().as_secs() < 10, "{:?} {out}", before.elapsed());
     // A mask is copied with each state, and all that is in it.
     let mask = format!("<</S/Alpha/K[{}]>>", "0 ".repeat(20_000));
     let out = read(&mask, 20_000, "/Filter/FlateDecode").await;
