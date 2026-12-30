@@ -194,7 +194,7 @@ impl Hall {
         let me = self.clone();
         let written = aside(move || me.task().written(me.care.project())).await;
         c.written.extend(written.map_err(crate::planner::fault)?);
-        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: p.slot.clone() });
+        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: Some(p.slot.clone()) });
         (p.change)(&mut c);
         c.resume = p.resume;
         let mut c = metered(c, &self.meter, &self.missed, &p.slot, p.is_here);
@@ -265,23 +265,33 @@ fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<S
 }
 
 /// Puts the questions of a session to the user, one at a time among all sessions, with the name of who asks.
-struct Named {
-    user: Arc<dyn Approver>,
-    who: String,
-    turn: Arc<tokio::sync::Mutex<()>>,
-    slot: Arc<Slot>,
+pub(crate) struct Named {
+    pub user: Arc<dyn Approver>,
+    pub who: String,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// Its place on this computer, which it gives while the user is asked. One agent alone has none.
+    pub slot: Option<Arc<Slot>>,
+}
+
+impl Named {
+    async fn waits_for<T>(&self, asks: impl std::future::Future<Output = T>) -> T {
+        match &self.slot {
+            Some(s) => s.waits_for(asks).await,
+            None => asks.await,
+        }
+    }
 }
 
 impl Approver for Named {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.slot.waits_for(async move {
+        Box::pin(self.waits_for(async move {
             let _turn = self.turn.lock().await;
             self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
         }))
     }
 
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(self.slot.waits_for(async move {
+        Box::pin(self.waits_for(async move {
             let _turn = self.turn.lock().await;
             let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
@@ -289,7 +299,7 @@ impl Approver for Named {
     }
 
     fn secret<'a>(&'a self, ask: &'a SecretAsk) -> BoxFuture<'a, Option<Secret>> {
-        Box::pin(self.slot.waits_for(async move {
+        Box::pin(self.waits_for(async move {
             let _turn = self.turn.lock().await;
             // The user has to know whose program asks.
             self.user.secret(&SecretAsk { what: format!("{} asks: {}", self.who, ask.what), ..ask.clone() }).await

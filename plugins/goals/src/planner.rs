@@ -33,6 +33,7 @@ const TASK: &str = "You plan the work on a task of a user. You don't do the work
     - If the record names leads that nobody looked at, add items that follow them, with their names in about. Leads that belong together can share one. \
     What an item finds comes back as new leads. Set those aside with the action leave that are not worth it. \
     What lies outside of what the user allowed is not for you to follow.\n\
+    - If the goals say that something must not be changed, hand that in with GoalSuggest, in the user's own words, before you add the first item.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
     - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
     load with ToolSearch, finds words in all that the agents did.\n\

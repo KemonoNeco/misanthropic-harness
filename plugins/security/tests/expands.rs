@@ -70,6 +70,7 @@ async fn a_test_grows_by_what_it_finds_and_stays_on_the_list() {
     std::fs::create_dir(&project).unwrap();
     let goals = h.goals();
     let new = NewTask {
+        alone: false,
         by: "look".into(), project: project.to_str().unwrap().into(), title: "Look".into(), criteria: vec![], frozen: vec![], reads: vec![],
         goals: vec![("Look for weaknesses in my sites".into(), Proof::Judged)], budget: Budget::default(),
     };

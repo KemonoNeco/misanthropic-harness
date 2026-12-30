@@ -1620,16 +1620,21 @@ impl Guard {
                 }
             }
         }
-        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
-            decision = Decision::Allow;
-        }
         let mut look = Look::default();
         for c in plan.commands() {
             look = look.and(self.look_at(c, shell == "PowerShell").await);
         }
         // Last, so that it stands in for no rule about what is typed.
-        if decision == Decision::Unset && self.agreed_before(name, &plan, agreed) {
-            decision = Decision::Allow;
+        if decision == Decision::Unset {
+            let mut own = agreed.cloned();
+            if own.is_none() && matches!(plan.access, Access::Shell(_)) {
+                for yes_to in &self.plugins.agreed {
+                    own = own.or(yes_to(name, &call.input).await);
+                }
+            }
+            if self.agreed_before(name, &plan, own.as_ref()) {
+                decision = Decision::Allow;
+            }
         }
         // Who wants no commands is asked about what is almost one.
         let no_commands = || ["Bash", "PowerShell"].iter().any(|t| self.settings.decide(t, &Subject::Nothing, &[]) == Decision::Deny);

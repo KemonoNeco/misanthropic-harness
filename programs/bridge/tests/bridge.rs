@@ -136,6 +136,7 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
     task.about(NodeId(fine), &[thing]).unwrap();
     std::fs::write(private.join("tests"), "").unwrap();
     let naming = w.goals.add(&NewTask {
+            alone: false,
         by: "names".into(),
         project: open.to_str().unwrap().into(),
         title: format!("As in {named}"),
@@ -408,6 +409,7 @@ fn criteria_judgements_and_what_the_user_is_needed_for_are_shown() {
     let tests = Proof::Check { tool: "Bash".into(), command: "cargo test".into(), time: LONG };
     let of = |text: &str, proof: Proof| (0, Criterion { text: text.into(), proof });
     let id = w.goals.add(&NewTask {
+            alone: false,
         by: "c".into(),
         project: p.to_str().unwrap().into(),
         title: "Repair the shop".into(),
@@ -469,7 +471,7 @@ fn coverage_is_counted_as_the_harness_does_it() {
     ["a.rs", "b.rs", "c.rs"].iter().for_each(|f| std::fs::write(p.join(f), format!("fn {f}")).unwrap());
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.rs".into(), percent: 100 })];
-    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Two of them were read as they are.
     w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
@@ -779,7 +781,7 @@ fn looking_makes_no_table() {
     let goals = Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
     let project = home.path().join("p");
     std::fs::create_dir(&project).unwrap();
-    let new = NewTask { by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
+    let new = NewTask { alone: false, by: "a".into(), project: project.to_str().unwrap().into(), title: MARKER.into(), goals: vec![("a".into(), Proof::Look)],
                         criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     goals.add(&new).unwrap();
     let tables = || misan_database::testing::ask(&place, "SELECT relname::text FROM pg_class WHERE relnamespace = 'misan'::regnamespace ORDER BY 1");
@@ -878,7 +880,7 @@ fn coverage_does_not_read_what_nobody_checked() {
     std::fs::write(p.join("a.md"), "a").unwrap();
     let project: String = p.to_str().unwrap().into();
     let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.md".into(), percent: 100 })];
-    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let new = NewTask { alone: false, by: "c".into(), project, title: "Look".into(), goals, criteria: vec![], frozen: vec![], budget: Budget::default(), reads: vec![] };
     let id = w.goals.add(&new).unwrap().0;
     // Takes no room on the disk, and hours to read.
     std::fs::File::create(p.join("big.md")).unwrap().set_len(1 << 42).unwrap();
