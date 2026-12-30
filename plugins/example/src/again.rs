@@ -47,6 +47,7 @@ impl Approver for Listens {
                 let offer = Choice {
                     question: "Run this again without asking?".into(),
                     options: vec![pick("No"), pick(YES)],
+                    by: None,
                     multi_select: false,
                     header: None,
                     may_skip: true,

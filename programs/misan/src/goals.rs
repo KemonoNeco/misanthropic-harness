@@ -12,6 +12,7 @@ use misan_harness::plugin::Plugin;
 use misan_plugin_budget::{Budget, Paid, Price};
 use misan_plugin_goals::{Crew, Desk, Goals, Hand, House, Limited, Make, Money, Order, Prepare, Prepared, TaskId, Wanted};
 use misan_tui::{Apart, AtTerminal, Beside, Command, Program};
+use std::io::Write;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -254,22 +255,13 @@ impl Program for Window {
         Box::pin(self.apart.next())
     }
     fn beside(&self) -> Arc<dyn Beside> {
-        Arc::new(Asks(self.apart.clone()))
-    }
-}
-
-/// Lets a goal ask in the session that the window shows.
-struct Asks(Arc<Apart>);
-
-impl Beside for Asks {
-    fn user(&self, user: Arc<dyn Approver>) -> Arc<dyn Approver> {
-        self.0.shows(user.clone());
-        user
+        self.apart.beside()
     }
 }
 
 fn says(text: &str) {
-    println!("{}", shown(text.into(), std::io::stdout()));
+    // Whoever reads it can be gone, such as after `| head`. The work goes on.
+    let _ = writeln!(std::io::stdout(), "{}", shown(text.into(), std::io::stdout()));
 }
 
 /// The same, but not between a question and its answer: a text of an agent there could look like another question.
@@ -284,10 +276,6 @@ fn says_beside(terminal: &Option<Arc<AtTerminal>>) -> impl Fn(&str) + Send + Syn
 /// `misan goal`: does this one thing, and stays until what it began is over.
 pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let (text, parts) = args.goal.take().unwrap_or_default();
-    if text == "help" {
-        says(&help());
-        return Ok(ExitCode::SUCCESS);
-    }
     let order = Order::of(&text, &parts)?;
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
@@ -305,7 +293,7 @@ pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     }
 }
 
-fn help() -> String {
+pub fn help() -> String {
     let parts: Vec<_> = Wanted::PARTS.iter().map(|(name, takes, about)| format!("  --{:<20} {about}", format!("{name} {takes}"))).collect();
     format!("{}\n\nWith set and suggest:\n{}", Order::help("misan goal "), parts.join("\n"))
 }

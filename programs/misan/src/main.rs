@@ -171,7 +171,9 @@ impl Args {
         if a.sessions.is_none() && a.database.is_some() {
             return Err("--database is for saved sessions, so say with --sessions where they are.".into());
         }
-        if a.goal.is_some() && a.sessions.is_none() {
+        let helps = a.help || a.goal.as_ref().is_some_and(|(text, _)| text == "help");
+        a.help = helps;
+        if a.goal.is_some() && !helps && a.sessions.is_none() {
             return Err("Goals are kept with the sessions, so say with --sessions where they are.".into());
         }
         if a.goal.is_some() && (a.print.is_some() || a.newest || a.resume.is_some()) {
@@ -598,7 +600,7 @@ async fn work(args: Args) -> Result<ExitCode, Failed> {
 fn start() -> Result<ExitCode, Failed> {
     let mut args = Args::read(std::env::args().skip(1))?;
     if args.help {
-        println!("{HELP}");
+        println!("{}", if args.goal.is_some() { goals::help() } else { HELP.into() });
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(folder) = &args.stats {

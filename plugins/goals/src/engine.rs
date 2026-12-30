@@ -27,7 +27,7 @@ use misan_harness::features::Feature;
 use misan_harness::decisions::PartOf;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Secret, SecretAsk, Refusals};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
-use misan_harness::plugin::{Called, Ending, Events, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
@@ -274,7 +274,7 @@ impl Approver for Named {
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async move {
             let _turn = self.turn.lock().await;
-            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), ..c.clone() }).collect();
+            let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
         })
     }
@@ -321,7 +321,7 @@ impl Plugin for Sits {
             tools.register(to)?;
         }
         *locked(&self.given) = Some((to.notices(), to.settings().clone()));
-        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), events: to.events(), looks: self.looks.clone().map(|l| (l, prover)) });
+        to.hooks(Watch { hall: self.hall.clone(), address: to.address(), looks: self.looks.clone().map(|l| (l, prover)) });
         let hall = self.hall.clone();
         to.rule(move |call| {
             hall.meter.clock.is_busy(call.agent.id, false);
@@ -342,7 +342,6 @@ pub(crate) struct AtLook {
 struct Watch {
     hall: Arc<Hall>,
     address: Address,
-    events: Events,
     looks: Option<(Arc<AtLook>, crate::Prover)>,
 }
 

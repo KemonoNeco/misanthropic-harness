@@ -22,6 +22,10 @@ const MOST: usize = 60_000;
 const LEAST: usize = 1_200;
 /// Of a text that is not whole.
 const PART: usize = 200;
+/// How many leads are named at once. The others come once these have items.
+const LEADS: usize = 60;
+/// Of what a node is about, when it is shown whole.
+const ABOUT: usize = 300;
 /// Kept free for what is said at the end.
 const END: usize = 600;
 
@@ -220,6 +224,31 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     }
     p.section("Items to do or under way", &of(Kind::Item, &[State::Open, State::Claimed, State::Reported]), true, plain);
     p.section("Items that stopped and need a decision", &of(Kind::Item, &[State::Blocked, State::OutOfSteps, State::Stopped]), true, plain);
+    // Right behind the items, since this is work that is still open. What is shortened counts here too: a lead stays one, however old it is.
+    // Names come from where they were found, so they are the words of others.
+    let is_seen = |t: &&Thing| t.by.iter().any(|(id, _)| all_seen.contains(id));
+    let place = |t: &Thing| {
+        let from = t.ties.iter().map(|(tie, _, name)| format!("{} {name}", if *tie == Tie::PartOf { "of" } else { "found by" }));
+        let from = from.take(3).collect::<Vec<_>>().join(", ");
+        within(&format!("{} {}{}", t.what, t.name, if from.is_empty() { from } else { format!(" ({from})") }))
+    };
+    let covered: Vec<_> = graph.coverage().iter().map(|c| within(&c.to_string())).collect();
+    if own.is_none() && !covered.is_empty() {
+        p.line(&format!("\nHow far the map was gone through: {}.", covered.join("; ")));
+    }
+    let outside = graph.things.iter().filter(|t| t.outside).collect();
+    for (title, all) in [("Leads that nobody looked at and no item is about", graph.leads()), ("Found outside of what the user allowed. It waits for them", outside)] {
+        let all: Vec<&Thing> = all.into_iter().filter(is_seen).collect();
+        if own.is_some() || all.is_empty() {
+            continue;
+        }
+        p.out.from_others = true;
+        let has_room = p.line(&format!("\n{title}:"));
+        let shown = all.iter().take(LEADS).take_while(|t| has_room && p.line(&format!("- {}", place(t)))).count();
+        if shown < all.len() {
+            p.left_out.push((format!("{} more of what was found and {}", all.len() - shown, if all[0].outside { "waits for the user" } else { "nobody looked at" }), String::new()));
+        }
+    }
     if !info.todo.text.trim().is_empty() {
         if !sight.sees_texts(&info.todo.folders, &[&info.todo.text]) {
             p.left_out.push(("the to-do list, from a folder that you may not see".into(), String::new()));
@@ -348,10 +377,13 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     if !calls.is_empty() {
         text += &format!("\nRests on the calls {}", calls.iter().map(i64::to_string).collect::<Vec<_>>().join(", "));
     }
-    for t in graph.things.iter().filter(|_| whole) {
-        if let Some((_, sum)) = t.by.iter().find(|(node, _)| *node == id) {
-            text += &format!("\nAbout the {} {}{}", t.what, t.name, if sum.is_some() { ", looked at" } else { "" });
-        }
+    let about = graph.things.iter().filter(|_| whole).filter_map(|t| Some((t, &t.by.iter().find(|(node, _)| *node == id)?.1)));
+    let (first, rest): (Vec<_>, Vec<_>) = about.enumerate().partition(|(i, _)| *i < ABOUT);
+    for (_, (t, sum)) in first {
+        text += &format!("\nAbout the {} {}{}", t.what, t.name, if sum.is_some() { ", looked at" } else { "" });
+    }
+    if !rest.is_empty() {
+        text += &format!("\nAnd about {} more", rest.len());
     }
     if whole && !n.folders.is_empty() {
         text += &format!("\nWritten after reading in: {}", n.folders.iter().map(|f| display(f)).collect::<Vec<_>>().join(", "));
