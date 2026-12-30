@@ -4,7 +4,7 @@
 use crate::home::{Base, Home, REFUSED};
 use crate::sight::{of_call, of_file, of_limit, of_node, of_user, Sight};
 use crate::text::{name, part, quote, short, HEAD};
-use crate::tools::Ask;
+use crate::tools::{Ask, Sort};
 use misan_database::{random, Error};
 use misan_harness::local::Reach;
 use misan_harness::settings::display;
@@ -192,7 +192,8 @@ impl<'a> Looks<'a> {
             Ask::Read { goal, number: Some(n), .. } => self.node(goals, *goal, *n, &mut page),
             Ask::Read { goal, call: Some(c), .. } => self.call(goals, *goal, *c, &mut page),
             Ask::Read { goal, .. } => self.goal(goals, *goal, &mut page),
-            Ask::Search { words, goal, .. } => self.search(goals, words, *goal, &mut page),
+            Ask::Search { words, goal, kind, state, .. } => self.search(goals, words, *goal, (*kind, state.as_deref()), &mut page),
+            Ask::Coverage { goal } => self.coverage(goals, *goal, &mut page),
             Ask::Items { goal, .. } => self.items(goals, *goal, &mut page),
             Ask::Hint { .. } | Ask::Withdraw { .. } => no("This changes something."),
         };
@@ -400,13 +401,21 @@ impl<'a> Looks<'a> {
 
     /// Goes through what the client may see, and through nothing else: else it could find out word by word what is held back. For the same
     /// reason, the note on what is held back is the same whatever the words are.
-    fn search(&self, goals: &Goals, words: &str, goal: Option<i64>, page: &mut Page) -> Result<(), No> {
+    fn search(&self, goals: &Goals, words: &str, goal: Option<i64>, (sort, state): (Option<Sort>, Option<&str>), page: &mut Page) -> Result<(), No> {
         if words.len() > WORDS {
             return no(format!("`words` has {} bytes, and the most is {WORDS}.", words.len()));
         }
         let words: HashSet<String> = words.to_lowercase().split_whitespace().map(String::from).collect();
-        if words.is_empty() {
-            return no("Say in `words` what to look for.");
+        let kind = match sort {
+            Some(Sort::Goal) => Some(Kind::Goal),
+            Some(Sort::Item) => Some(Kind::Item),
+            Some(Sort::Hint) => Some(Kind::Hint),
+            Some(Sort::Fact) => Some(Kind::Fact),
+            // What was found, if nothing says what else.
+            None => words.is_empty().then_some(Kind::Fact),
+        };
+        if state.is_some_and(|s| State::ALL.iter().all(|a| a.name() != s)) {
+            return no(format!("There is no such state. These are there: {}.", State::ALL.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")));
         }
         let all = match goal {
             Some(id) => vec![self.one(goals, id, page)?],
@@ -421,7 +430,8 @@ impl<'a> Looks<'a> {
                 }
                 // As it is shown, so that no search tells what a key begins with.
                 let text = self.home.clean(&format!("{}\n{}", n.text, n.why)).to_lowercase();
-                if !words.iter().all(|w| text.contains(w.as_str())) {
+                let fits = kind.is_none_or(|k| k == n.kind) && state.is_none_or(|s| s == n.state.name());
+                if !fits || !words.iter().all(|w| text.contains(w.as_str())) {
                     continue;
                 }
                 if !has_head {
@@ -432,7 +442,34 @@ impl<'a> Looks<'a> {
             }
         }
         if is_empty {
-            page.line("Nothing that can be shown has all of these words.");
+            page.line("Nothing that can be shown fits this.");
+        }
+        Ok(())
+    }
+
+    /// By the count that the harness itself goes by. Only numbers, and only of files in the project.
+    fn coverage(&self, goals: &Goals, goal: i64, page: &mut Page) -> Result<(), No> {
+        let s = self.one(goals, goal, page)?;
+        let is_measured = |n: &&Node| matches!(n.proof, Some(Proof::Measure { .. }));
+        let all: Vec<_> = s.graph.nodes.iter().filter(is_measured).filter(|n| page.sees_node(&s, n)).collect();
+        if all.is_empty() {
+            page.line("Nothing that can be shown in this goal is proven by a share of files.");
+        }
+        for n in all {
+            let Some(Proof::Measure { pattern, percent }) = &n.proof else { continue };
+            if page.sight.sees(&of_user(&s.project, pattern)) {
+                let c = s.view.counted(n.id, &self.home.settings)?;
+                page.line(&format!("#{} of goal {goal}, {}: {} of {} files are checked, and {percent}% are needed.", n.id, n.state, c.checked, c.of));
+                if c.first != (c.checked, c.of) {
+                    page.line(&format!("  Of those that were there when it was set: {} of {}.", c.first.0, c.first.1));
+                }
+                if c.closed > 0 {
+                    page.line(&format!("  {} more are not counted, since they are closed to agents.", c.closed));
+                }
+                if c.is_partial {
+                    page.line("  Some could not be looked at, so this says little.");
+                }
+            }
         }
         Ok(())
     }

@@ -4,12 +4,24 @@
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// What can be looked for.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Sort {
+    Goal,
+    Item,
+    Fact,
+    Hint,
+}
+
 /// A call that was understood.
 #[derive(Debug, PartialEq)]
 pub enum Ask {
     List { from: usize },
     Read { goal: i64, number: Option<i64>, call: Option<i64>, from: usize },
-    Search { words: String, goal: Option<i64>, from: usize },
+    Search { words: String, goal: Option<i64>, kind: Option<Sort>, state: Option<String>, from: usize },
+    /// How many of the files are checked that a goal is about.
+    Coverage { goal: i64 },
     Items { goal: Option<i64>, from: usize },
     Hint { goal: i64, text: String },
     Withdraw { goal: i64, item: i64, why: String },
@@ -35,10 +47,19 @@ struct Read {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Search {
+    #[serde(default)]
     words: String,
     goal: Option<i64>,
+    kind: Option<Sort>,
+    state: Option<String>,
     #[serde(default)]
     from: usize,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Coverage {
+    goal: i64,
 }
 
 #[derive(Deserialize)]
@@ -76,7 +97,8 @@ impl Ask {
                 Ask::Read { number: Some(_), call: Some(_), .. } => Err("Give `number` or `call`, not both.".into()),
                 a => Ok(a),
             }),
-            "search_results" => one(input, |a: Search| Ask::Search { words: a.words, goal: a.goal, from: a.from }),
+            "search_results" => one(input, |a: Search| Ask::Search { words: a.words, goal: a.goal, kind: a.kind, state: a.state, from: a.from }),
+            "read_coverage" => one(input, |a: Coverage| Ask::Coverage { goal: a.goal }),
             "list_items" => one(input, |a: Items| Ask::Items { goal: a.goal, from: a.from }),
             "add_hint" => one(input, |a: Hint| Ask::Hint { goal: a.goal, text: a.text }),
             "withdraw_item" => one(input, |a: Withdraw| Ask::Withdraw { goal: a.goal, item: a.item, why: a.why }),
@@ -92,7 +114,7 @@ impl Ask {
     pub fn from(&self) -> usize {
         match self {
             Ask::List { from } | Ask::Read { from, .. } | Ask::Search { from, .. } | Ask::Items { from, .. } => *from,
-            Ask::Hint { .. } | Ask::Withdraw { .. } => 0,
+            Ask::Coverage { .. } | Ask::Hint { .. } | Ask::Withdraw { .. } => 0,
         }
     }
 }
@@ -128,9 +150,25 @@ pub fn list() -> Value {
         tool(
             "search_results",
             "Search results",
-            "Finds facts, work items and hints of all goals, or of one, that have all of these words. It doesn't look into saved calls.",
-            json!({"words": text("The words, or parts of words"), "goal": number("Only in this goal"), "from": from}),
-            json!(["words"])
+            "Lists what the agents found: the facts of all goals, or of one. With `words`, it finds whatever has all of them, also work items and \
+             hints. It doesn't look into saved calls.",
+            json!({
+                "words": text("The words, or parts of words, up to 1,000 bytes"),
+                "goal": number("Only in this goal"),
+                "kind": {"type": "string", "enum": ["fact", "item", "hint", "goal"], "description": "Only of this kind"},
+                "state": {"type": "string", "enum": misan_plugin_goals::State::ALL.iter().map(|s| s.name()).collect::<Vec<_>>(), "description":
+                    "Only in this state. A fact is reported, counts, turned_down or withdrawn"},
+                "from": from
+            }),
+            json!([])
+        ),
+        tool(
+            "read_coverage",
+            "Read the coverage of a goal",
+            "Counts how many files are checked for a goal that is proven by a share of files. It looks at the files as they are now, so one that \
+             changed since it was checked doesn't count.",
+            json!({"goal": number("The number of the goal")}),
+            json!(["goal"])
         ),
         tool(
             "list_items",

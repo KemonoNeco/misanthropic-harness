@@ -30,9 +30,9 @@ fn the_bridge_only_reads() {
     assert!(c.asks("ping", json!({}))["result"].is_object());
     let tools = c.asks("tools/list", json!({}))["result"]["tools"].clone();
     let names: Vec<_> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names, ["list_goals", "read_goal", "search_results", "list_items", "add_hint", "withdraw_item"]);
+    assert_eq!(names, ["list_goals", "read_goal", "search_results", "read_coverage", "list_items", "add_hint", "withdraw_item"]);
     let only_reads = tools.as_array().unwrap().iter().filter(|t| t["annotations"]["readOnlyHint"] == true).count();
-    assert_eq!(only_reads, 4);
+    assert_eq!(only_reads, 5);
 
     let list = c.reads("list_goals", json!({}));
     let before = w.tables();
@@ -49,6 +49,11 @@ fn the_bridge_only_reads() {
     assert!(found.contains(&format!("#{fact} fact, reported")) && !found.contains(&format!("#{item} ")), "{found}");
     assert!(c.reads("search_results", json!({"words": "nowhere"})).contains("Nothing that can be shown"));
     assert!(c.reads("list_items", json!({})).contains(&format!("#{item} item, open")));
+    // Without words, it is what was found, and it can be told by its state.
+    let found = c.reads("search_results", json!({}));
+    assert!(found.contains(&format!("#{fact} ")) && !found.contains(&format!("#{item} ")), "{found}");
+    assert!(c.reads("search_results", json!({"state": "counts"})).contains("Nothing that can be shown"));
+    assert!(c.reads("search_results", json!({"kind": "item", "state": "open"})).contains(&format!("#{item} ")));
 
     let hint = json!({"goal": id, "text": "Look at tax.rs too"});
     let withdraw = json!({"goal": id, "item": item, "why": "It is done elsewhere"});
@@ -165,11 +170,13 @@ fn the_bridge_tells_nothing_that_is_not_cleared() {
         }
         let gone = c.fails("read_goal", json!({ "goal": 999_999 }));
         assert_eq!(c.fails("read_goal", json!({ "goal": secret.id().0 })), gone);
+        assert_eq!(c.fails("read_coverage", json!({ "goal": secret.id().0 })), gone);
         for input in [json!({"goal": secret.id().0, "text": "x"}), json!({"goal": 999_999, "text": "x"})] {
             assert_eq!(c.fails("add_hint", input), gone);
         }
         // A search says no more about what it holds back than about what is nowhere.
         let nowhere = c.reads("search_results", json!({"words": "nowhereatall"}));
+        assert_eq!(c.reads("search_results", json!({"kind": "item", "state": "open"})), nowhere);
         for words in [&MARKER[..4], "notes", "strange"] {
             assert_eq!(c.reads("search_results", json!({ "words": words })), nowhere, "{words}");
         }
@@ -362,7 +369,8 @@ fn broken_huge_and_strange_input_ends_in_an_error() {
     }
     c.reads("search_results", json!({"words": "%' \\ \u{0} \u{202e} _"}));
     c.reads("search_results", json!({"words": "a ".repeat(400)}));
-    c.fails("search_results", json!({"words": " \n"}));
+    c.fails("search_results", json!({"state": "lost"}));
+    c.fails("search_results", json!({"kind": "proof"}));
     assert!(c.reads("list_goals", json!({})).contains("Repair the shop"));
 }
 
@@ -376,7 +384,7 @@ fn newer_clients_need_no_beginning() {
     assert!(found["supportedVersions"] == json!(["2026-07-28"]) && found["resultType"] == "complete" && found["ttlMs"].is_u64(), "{found}");
     assert_eq!(found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "misan");
     let tools = c.asks("tools/list", json!({"_meta": meta("2026-07-28")}))["result"].clone();
-    assert!(tools["cacheScope"] == "private" && tools["tools"].as_array().unwrap().len() == 6, "{tools}");
+    assert!(tools["cacheScope"] == "private" && tools["tools"].as_array().unwrap().len() == 7, "{tools}");
     let old = c.asks("tools/list", json!({"_meta": meta("1900-01-01")}))["error"].clone();
     assert_eq!((&old["code"], &old["data"]["supported"]), (&json!(-32022), &json!(["2026-07-28"])));
     // An older one that names a version that nobody knows gets the newest of its kind.
@@ -385,6 +393,31 @@ fn newer_clients_need_no_beginning() {
     c.write(br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"late"}}"#);
     c.write(br#"{"jsonrpc":"2.0","id":"late","method":"tools/call","params":{"name":"list_goals"}}"#);
     assert!(c.is_quiet() && c.asks("ping", json!({}))["result"].is_object());
+}
+
+/// It is the count of the harness itself: a file that changed since it was read doesn't count any more.
+#[test]
+fn coverage_is_counted_as_the_harness_does_it() {
+    let w = world();
+    let p = w.folder("shop");
+    w.clear(&p);
+    ["a.rs", "b.rs", "c.rs"].iter().for_each(|f| std::fs::write(p.join(f), format!("fn {f}")).unwrap());
+    let project: String = p.to_str().unwrap().into();
+    let goals = vec![("All is looked at".to_string(), Proof::Measure { pattern: "*.rs".into(), percent: 100 })];
+    let new = NewTask { by: "c".into(), project, title: "Look".into(), goals, frozen: vec![], budget: Budget::default(), reads: vec![] };
+    let id = w.goals.add(&new).unwrap().0;
+    // Two of them were read as they are.
+    w.sql(&format!("INSERT INTO goal_calls(task, by, session, tool, input, output, ran, folders, path, hash)
+                    SELECT t.task, t.name, 's1', 'Read', '{{}}', '', TRUE, ARRAY['{}'], t.name, a.hash FROM goal_things t
+                    JOIN goal_about a ON a.task = t.task AND a.thing = t.id WHERE t.task = {id} AND t.name <> 'c.rs'", p.display()));
+    let mut c = w.client("codex");
+    c.fails("read_coverage", json!({ "goal": id }));
+    let mut c = w.client("claude");
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("2 of 3 files are checked, and 100% are needed"));
+    std::fs::write(p.join("a.rs"), "changed").unwrap();
+    assert!(c.reads("read_coverage", json!({ "goal": id })).contains("1 of 3 files"));
+    let other = w.goal(&p, "Another one").id().0;
+    assert!(c.reads("read_coverage", json!({ "goal": other })).contains("Nothing that can be shown"));
 }
 
 /// A long answer comes in parts that together are the whole, and says how to get the next one.
