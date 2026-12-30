@@ -103,6 +103,14 @@ impl Steer {
         })
     }
 
+    /// Takes all back that the user said and the agent has not read yet, the oldest first. What other agents wrote stays.
+    pub fn take_said(&self) -> Vec<String> {
+        let mut s = self.state();
+        let (said, rest) = std::mem::take(&mut s.waiting).into_iter().partition::<Vec<_>, _>(|i| matches!(i.word, Word::Said(_)));
+        s.waiting = rest.into();
+        said.into_iter().filter_map(|i| if let Word::Said(t) = i.word { Some(t) } else { None }).collect()
+    }
+
     /// The numbers of the messages that the agent has not read yet.
     pub fn unread(&self) -> Vec<u64> {
         self.state().waiting.iter().map(|i| i.id).collect()

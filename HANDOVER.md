@@ -30,7 +30,8 @@ name of its model. If the files don't fit into one request, a reviewer gets seve
   about `Tax 2025`.
 - Before you were asked, nothing on another computer is opened to find out where a name leads. That holds for a link too, and on
   Windows for a share (`\\server\share`, `//server/share`).
-- A request that the clearance held back leaves the conversation as it was. It is no longer taken for one that was too long.
+- A request that the clearance held back leaves the conversation as it was. It is no longer taken for one that was too long. The same holds
+  for a request that the budget held back.
 
 ## Models that Ollama passes on (issue 166)
 - A model whose name ends in `:cloud` or `-cloud` runs on ollama.com, although your own Ollama answers. It counts as a service
@@ -68,13 +69,15 @@ name of its model. If the files don't fit into one request, a reviewer gets seve
 
 ## Rules for commands (issues 190, 206, 207, 208, 209, 210, 215)
 - A deny or ask rule for a command can name the program as it is written, such as `Bash(./deploy.sh *)`. It then also holds for `bash ./deploy.sh x` and
-  `X=1 ./deploy.sh`. It doesn't hold for the same file by another path.
-- Such rules also hold for what `find -exec`, `-execdir`, `-ok`, `-okdir`, `fd -x` and `trap` start.
+  `X=1 ./deploy.sh`. `././deploy.sh` and `$PWD/deploy.sh` count as the same;
+  other paths to the file don't, and neither does `bash < ./deploy.sh`.
+- Such rules also hold for what `find -exec`, `-execdir`, `-ok`, `-okdir`, `fd -x`, `trap`, `parallel`, `coproc`, `git submodule foreach` and `git bisect run` start.
 - Letter case never counts for the name of the tool in a deny or ask rule, on any system.
 - These Git commands ask, as they can lose work: `worktree remove --force`, `worktree add -B`, `branch -f`, `-M` and `-C`, `switch -C`, `checkout -B` and `-f`,
-  `reflog expire` and `delete`, `gc --prune`, `prune`, `reset --merge`, `rm -f`, `tag -f`, `submodule ... -f`, `filter-branch`.
+  `reflog expire` and `delete`, `gc --prune`, `prune`, `reset --merge`, `rm -f`, `submodule ... -f`, `filter-branch`, `apply -R`,
+  `update-ref` with a new value, and `fetch` with a `+` for a branch here. `git branch -M main`, with one name, doesn't.
 - `git checkout -b x`, `git stash list` and `git stash show` don't ask any more.
-- An allow rule for `grep`, `egrep`, `fgrep` or `rg` also covers signs such as `|` within single quotes.
+- An allow rule for `grep`, `egrep`, `fgrep` or `rg` also covers signs such as `|` within single quotes. Not in PowerShell.
 - If a wildcard stands for too much to look through and could stand for a file with keys, the user is asked.
 
 ## Commands (issues 189, 191, 206)
@@ -94,10 +97,14 @@ name of its model. If the files don't fit into one request, a reviewer gets seve
 
 ## Discord (issues 173, 197, 198)
 - `!stop` also holds while the files of a message load. The agent hears of that message later, as one that asks for nothing.
-- In auto mode, the judge answers nothing for a background agent that someone else caused. The owner is asked.
-- Questions about moderation show the member, role and channel as mentions.
+- In auto mode, the judge answers nothing for work that someone else caused, also when it reports back later. The owner is asked.
+- `!stop` also holds while a conversation opens for a task or a command. A task that is stopped so is not done later.
+- What the agent had finished before a new message is posted once, also if the model is away after that.
+- Questions about moderation show the member, role and channel as mentions, also those in the address of `DiscordApi`.
 
 ## Judges and MCP servers (issue 206)
 - Who judges a call also sees scripts that a command wrote before.
+- A judge that refuses in plain words beside its verdict allows nothing.
+- With an ask rule of the user, only the user answers, also if the call is asked about for another reason too.
 - Keys that an MCP server gets are hidden in its results.
 - The clearance also asks about the folder of a script that a workflow is read from.

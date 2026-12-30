@@ -632,8 +632,11 @@ impl<F: Front> Host<F> {
     async fn report_text(&self, at: u64, all: &[Report]) -> String {
         let room = self.room(at);
         let mut live = room.live.lock().await;
+        room.stopped.store(false, Ordering::SeqCst);
         let (head, text) = as_notice(all);
         match self.opened(at, &room, &mut live).await {
+            // Stopped while the conversation was opened. The owner gets the report as it is.
+            Ok(_) if room.stopped.load(Ordering::SeqCst) => text,
             Ok(Live { agent, others, stage, beside, .. }) => {
                 others.send_by_others(&head, &text);
                 // Nobody wrote, so auto mode has no word of the owner to go by, and no tool works that is only for a message of theirs.
@@ -745,22 +748,36 @@ impl<F: Front> Host<F> {
         if !is_owed && agent.notice().now_or_never().is_none() {
             return;
         }
-        {
+        let before_it = {
             // It comes from work that someone caused before.
             let mut known = lock(&room.known);
             let cause = if known.others_began { 0 } else { self.setup.owner };
             known.begins(cause);
-        }
+            // Then it is no answer to the owner either, unless they write meanwhile, see `Hears`.
+            (cause == 0).then(|| std::mem::take(&mut known.speaker))
+        };
         let before = agent.messages().len();
         stage.task();
         stage.begins(Show::Steps);
         let mut heard = |t: &str| stage.heard(t);
         let ended = stage.during(agent.go_on(&mut heard)).await;
         *lock(&room.used) = Instant::now();
+        if let Some(before_it) = before_it {
+            let mut known = lock(&room.known);
+            if known.speaker == 0 {
+                known.speaker = before_it;
+            }
+        }
         *lock(&room.quiet) = ended.is_err().then(|| Instant::now() + LATER);
         if let Some(e) = ended.as_ref().err().filter(|e| e.may_pass()) {
             eprintln!("Thread {thread}: there is news, but no model to tell. It is tried again later: {e}");
             *owed = Some(agent.messages().len());
+            // What it had finished before is not told again.
+            let finished = with_finished(agent.take_finished(), "");
+            drop(live);
+            if let Err(e) = if finished.is_empty() { Ok(()) } else { self.front.post(thread, &finished).await } {
+                eprintln!("Could not post in {thread}: {e}");
+            }
             return;
         }
         let text = answer(thread, agent, before, stage.as_ref(), self.front.begins_anew(), beside.as_ref(), ended);
@@ -997,10 +1014,13 @@ impl<F: Front> Host<F> {
         let Some(came) = came else {
             let who = (said.by != self.setup.owner).then(|| format!("{} {}", self.front.person(), said.by));
             place.given_up(|later| {
+                // What reached the agent already is among the later ones too, except behind a message by someone else.
+                let sent: Vec<_> = agent.steer().take_said().into_iter().filter(|t| !later.contains(t)).collect();
                 let mut known = lock(&room.known);
-                later.iter().for_each(|t| known.take_back(t));
-                let all = [said.text.to_string()].into_iter().chain(later).filter(|t| !t.is_empty());
-                lock(&room.unheard).extend(all.map(|t| (who.clone(), t)));
+                later.iter().chain(&sent).for_each(|t| known.take_back(t));
+                let before = (!said.earlier.is_empty()).then(|| (Some("people in the channel".into()), said.earlier.clone()));
+                let mine = [(who, said.text.to_string())].into_iter().chain(later.into_iter().chain(sent).map(|t| (None, t)));
+                lock(&room.unheard).extend(before.into_iter().chain(mine).filter(|(_, t)| !t.is_empty()));
             });
             return ("Stopped. I did not begin with this message.".into(), false);
         };
@@ -1130,6 +1150,7 @@ impl<F: Front> Host<F> {
             *live = None;
             *lock(&room.steer) = None;
             *lock(&room.known) = Known::default();
+            lock(&room.unheard).clear();
             self.change(thread, |t| (t.session, t.speaker) = (to, 0))
         };
         match (name, session) {
@@ -1168,10 +1189,14 @@ impl<F: Front> Host<F> {
             }
             _ => {}
         }
+        room.stopped.store(false, Ordering::SeqCst);
         let Live { agent, stage, beside, .. } = match self.opened(thread, &room, &mut live).await {
             Ok(live) => live,
             Err(e) => return e,
         };
+        if room.stopped.load(Ordering::SeqCst) {
+            return "Stopped.".into();
+        }
         let done = match name {
             "compact" => match agent.compact(rest).await {
                 Compacting::Done => format!("Summed up. The conversation now takes {} of {} tokens.", agent.size(), agent.limit()),
@@ -1248,7 +1273,9 @@ impl<F: Front> Host<F> {
             lock(&self.waiting).remove(&task.id);
             return;
         }
+        room.stopped.store(false, Ordering::SeqCst);
         let opened = self.opened(thread, &room, &mut live).await;
+        let opened = opened.and_then(|l| if room.stopped.load(Ordering::SeqCst) { Err("You stopped it.".into()) } else { Ok(l) });
         if let Err(e) = self.reminders.done(task.id, now) {
             eprintln!("The reminders could not be saved: {e}");
         }

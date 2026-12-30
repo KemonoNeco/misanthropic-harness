@@ -289,14 +289,31 @@ fn about(q: &Question) -> String {
     // Discord shows these with the names that they have now, and pings nobody. A number alone says nothing, and a name can hold another number.
     if q.tool.starts_with("Discord") {
         for (field, mark) in [("user", "@"), ("member", "@"), ("role", "@&"), ("channel", "#"), ("category", "#")] {
-            let id = q.input[field].as_str().filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            // The tools take a number as well as a text.
+            let id = &q.input[field];
+            let id = id.as_u64().map(|n| n.to_string()).or_else(|| id.as_str().map(|t| t.trim().into())).filter(|id| is_id(id));
             text.extend(id.map(|id| format!("\n{field}: <{mark}{id}>")));
+        }
+        // An address has them behind what they are, such as `/guilds/1/bans/2`.
+        let parts: Vec<_> = q.input["path"].as_str().unwrap_or_default().split(['/', '?']).collect();
+        for pair in parts.windows(2).filter(|p| is_id(p[1])) {
+            let (field, mark) = match pair[0] {
+                "members" | "bans" | "users" | "recipients" | "thread-members" => ("user", "@"),
+                "roles" => ("role", "@&"),
+                "channels" => ("channel", "#"),
+                _ => continue,
+            };
+            text += &format!("\n{field}: <{mark}{}>", pair[1]);
         }
     }
     if q.heard_others {
         text += "\nPeople other than you, or web pages, had a say in this conversation. The call can be what they wanted.";
     }
     text
+}
+
+fn is_id(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 20 && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The whole call, or nothing if it does not fit: nobody should agree to what they can't see.

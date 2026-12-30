@@ -839,6 +839,11 @@ fn a_question_about_moderation_shows_who_and_what_it_is_about() {
     let text = crate::ask::plain(&q("DiscordMember", json!({"action": "kick", "user": "1> <@2"}))).unwrap();
     assert!(!text.contains("\nuser: <@"), "{text}");
     assert!(!crate::ask::plain(&q("Bash", json!({"command": "x", "user": "123"}))).unwrap().contains("<@"));
+    // Also as a number, and in an address.
+    let text = crate::ask::plain(&q("DiscordMember", json!({"action": "kick", "user": 123}))).unwrap();
+    assert!(text.contains("user: <@123>"), "{text}");
+    let text = crate::ask::plain(&q("DiscordApi", json!({"method": "PUT", "path": "/guilds/1/members/2/roles/3?x=4"}))).unwrap();
+    assert!(text.contains("user: <@2>") && text.contains("role: <@&3>") && !text.contains("1>"), "{text}");
 }
 
 /// Shows how a real model gets on with the tools. Needs a server: `MISAN_URL=http://127.0.0.1:8080/v1 cargo test -p misan-discord real_model -- --ignored
@@ -1489,4 +1494,41 @@ async fn count2(t: &Test, ms: u64, yes: bool) -> usize {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     n
+}
+
+/// Issue 195: it was posted next to the call, and once more in the answer.
+#[tokio::test]
+async fn what_was_finished_before_a_new_message_is_posted_once() {
+    struct Late(Arc<Scripted>, std::sync::OnceLock<Arc<Rooms>>);
+    impl Model for Late {
+        fn name(&self) -> &str {
+            "late"
+        }
+        fn reply<'a>(&'a self, r: Request<'a>, h: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+            Box::pin(async move {
+                let reply = self.0.reply(r, h).await?;
+                if reply.text == "All of it." {
+                    let host = self.1.get().unwrap();
+                    assert!(host.steer(THREAD, "And look at w", "", &host.line_up(THREAD, OWNER)).await);
+                }
+                Ok(reply)
+            })
+        }
+    }
+    let late = Arc::new(Late(Arc::default(), std::sync::OnceLock::new()));
+    let (model, dir) = (late.clone(), tempfile::tempdir().unwrap());
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("w.txt"), "w").unwrap();
+    let w = work.join("w.txt");
+    let t = open_with(dir, OWNER, move |s, _| (s.model, s.work) = (model, Some(work)));
+    t.rooms.keep(THREAD, 7).unwrap();
+    let Test { rooms, channel, dir: _dir, .. } = t;
+    let rooms = Arc::new(rooms);
+    assert!(late.1.set(rooms.clone()).is_ok());
+    let says = |text: &str| Reply { text: text.into(), ..Reply::default() };
+    lock(&late.0.replies).extend([says("All of it."), call("Read", json!({"file_path": w})), says("It says w.")]);
+    let answer = rooms.hear(THREAD, said(OWNER, "Tell me all")).await.0;
+    let all = format!("{}\n{answer}", lock(&channel.posted).join("\n"));
+    assert_eq!(all.matches("All of it.").count(), 1, "{all}");
 }

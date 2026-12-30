@@ -94,7 +94,7 @@ async fn h4_no_request_goes_out_that_could_pass_the_limit_also_with_several_sess
                 let text = format!("{s} {n} {}", "x".repeat(5_000));
                 // Some requests are given up in the middle.
                 let one = tokio::time::timeout(Duration::from_millis(400), ask(&paid, &text, None));
-                stopped += matches!(one.await, Ok(Err(e)) if e.kind == ErrorKind::Rejected && e.message.contains("left of the $0.50")) as u32;
+                stopped += matches!(one.await, Ok(Err(e)) if e.kind == ErrorKind::NotAllowed && e.message.contains("left of the $0.50")) as u32;
             }
             stopped
         }));
@@ -198,7 +198,7 @@ async fn the_agent_can_not_change_the_count() {
     assert!(run.results[0].error && !run.results[0].text.contains(password_is.trim()), "{:?}", run.results);
     assert_eq!(count.this_month().unwrap(), before);
     let e = ask(&one, "a", None).await.unwrap_err();
-    assert!(e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent"), "{e:?}");
+    assert!(e.kind == ErrorKind::NotAllowed && e.message.contains("Nothing was sent"), "{e:?}");
     assert_eq!(service.asked.load(Ordering::SeqCst), 1);
 }
 
@@ -302,8 +302,8 @@ async fn one_of_the_two_programs() {
     for one in all {
         match one {
             Ok(_) => went += 1,
-            Err(e) if e.kind == ErrorKind::Rejected && e.message.contains("left of the $0.60") => refused += 1,
-            Err(e) if e.kind == ErrorKind::Rejected && e.message.contains("Nothing was sent") => failed += 1,
+            Err(e) if e.kind == ErrorKind::NotAllowed && e.message.contains("left of the $0.60") => refused += 1,
+            Err(e) if e.kind == ErrorKind::NotAllowed && e.message.contains("Nothing was sent") => failed += 1,
             Err(e) => panic!("{e:?}"),
         }
     }
@@ -388,4 +388,28 @@ fn two_programs_share_one_budget_also_if_the_server_is_killed_meanwhile() {
     assert!(went == requests && refused > 0, "{went} went, {refused} refused, {failed} failed, {requests} charged");
     let month = Budget::open(&Database::open(own.place()).unwrap(), home.path(), LIMIT, 0).unwrap().this_month().unwrap();
     assert!(bill <= month.spent() && month.spent() <= LIMIT, "{bill} charged, and the count says {month}");
+}
+
+struct Yes;
+impl Approver for Yes {
+    fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+        Box::pin(async { Answer::Yes })
+    }
+}
+
+/// Issue 184: the conversation was replaced by its summary, since that looked too long.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_used_up_budget_leaves_the_conversation_whole() {
+    let (home, project) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let service = Arc::new(Service { says: Some(Usage { input: 7_000, cached: Some(0), output: 10 }), ..Service::default() });
+    let paid = Paid::new("cloud", "s.example", service.clone(), budget(home.path(), Money::cents(1)), PRICE).holds(8_000).replies(1_000);
+    let settings = misan_harness::settings::Settings::new(project.path()).unwrap();
+    let mut c = misan_harness::session::Config::new(Arc::new(paid), settings, Arc::new(Yes));
+    c.skills.clear();
+    c.layered = false;
+    let mut agent = misan_harness::session::start(c).await.unwrap();
+    let _ = agent.say(&"a long story ".repeat(1_500), &mut |_| {}).await;
+    let before = agent.messages().len();
+    agent.say("go on", &mut |_| {}).await.unwrap_err();
+    assert!(!agent.is_summed_up() && agent.messages().len() > before);
 }

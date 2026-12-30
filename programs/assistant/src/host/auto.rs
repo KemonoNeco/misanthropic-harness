@@ -234,11 +234,18 @@ impl Hooks for Calls {
             }
         }
         // Also a command that runs longer than it may goes on in the background. All of these say so in this way.
-        let number = c.output.split_once(" as task ").map(|(_, rest)| rest.chars().take_while(char::is_ascii_digit).collect::<String>());
+        // What it put out can hold the same words, so each of them counts.
+        let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect::<String>();
+        let begun = c.output.strip_prefix("Task ").filter(|rest| rest.trim_start_matches(|d: char| d.is_ascii_digit()).starts_with(" works in"));
+        let numbers = begun.into_iter().chain(c.output.split(" as task ").skip(1)).map(digits).filter(|n| !n.is_empty());
         let starts = matches!(c.tool, "Agent" | "SendMessage" | "Workflow" | "Bash" | "PowerShell" | "Monitor");
-        if let Some(number) = number.filter(|n| starts && c.ran && !n.is_empty()) {
+        for number in numbers.filter(|_| starts && c.ran) {
             known.others_began |= cause != self.owner;
-            known.tasks.insert(number, cause);
+            // What someone else began stays theirs, whatever an output says.
+            let of = known.tasks.entry(number).or_insert(cause);
+            if cause != self.owner {
+                *of = cause;
+            }
         }
         drop(known);
         Box::pin(async { Then::GoOn })

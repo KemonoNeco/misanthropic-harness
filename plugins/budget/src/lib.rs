@@ -83,8 +83,8 @@ impl Paid {
     }
 
     async fn send(&self, r: Request<'_>, heard: &mut Heard<'_>) -> Result<Reply, ModelError> {
-        // Asking again would not help, so it counts as rejected.
-        let no = |why: String| ModelError::new(ErrorKind::Rejected, format!("Nothing was sent: {why}"));
+        // Asking again would not help, nor would a shorter conversation.
+        let no = |why: String| ModelError::new(ErrorKind::NotAllowed, format!("Nothing was sent: {why}"));
         let most = r.max_output.map_or(self.max_output, |m| m.min(self.max_output));
         let r = Request { max_output: Some(most), ..r };
         let price = self.price.highest(most_tokens(&r).min(self.window), most.into());

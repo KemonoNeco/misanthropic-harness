@@ -534,3 +534,30 @@ async fn a_stop_at_the_question_of_a_sub_agent_ends_the_work_of_both() {
     s.agent.say("you do it", &mut |_| {}).await.unwrap();
     assert_eq!(*user.asked.lock().unwrap(), [Why::NoReviewer, Why::DeclinedBefore]);
 }
+
+/// The report was in the conversation then, and nobody went on with it.
+#[tokio::test]
+async fn news_before_a_message_that_is_kept_back_are_still_to_be_told() {
+    let task = json!({"description": "d", "prompt": "first", "name": "scout", "run_in_background": true});
+    let replies = vec![calls(&[("Agent", task)]), says("x"), says("REPORT"), says("z")];
+    let mut s = set(replies, |c| c.plugins.push(Arc::new(NoPasswords))).await;
+    s.agent.say("go", &mut |_| {}).await.unwrap();
+    s.agent.notice().await;
+    let before = s.agent.messages().len();
+    s.agent.steer().say(When::Later, "my password");
+    assert!(matches!(s.agent.go_on(&mut |_| {}).await.unwrap(), Ended::EndedBy { .. }));
+    assert_eq!(s.agent.messages().len(), before);
+    tokio::time::timeout(std::time::Duration::from_secs(9), s.agent.notice()).await.expect("nobody was told to go on");
+    s.agent.go_on(&mut |_| {}).await.unwrap();
+    let all = format!("{:?}", s.agent.messages());
+    assert_eq!(all.matches("scout (task 1) is done").count(), 1, "{all}");
+}
+
+/// What the user said can be taken back without what another agent wrote, which must never pass for theirs.
+#[test]
+fn only_what_the_user_said_is_taken_back_at_once() {
+    let steer = misan_harness::steer::Steer::default();
+    steer.say(When::Later, "one");
+    steer.say(When::Now, "two");
+    assert_eq!((steer.take_said(), steer.unread().len()), (vec!["one".to_string(), "two".into()], 0));
+}
