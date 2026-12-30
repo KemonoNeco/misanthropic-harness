@@ -4,11 +4,10 @@
 //! nothing starts and nothing is connected to. The server's tools then come to the [shelf](super::shelf). They are called
 //! `mcp__added-name__tool`, so that no rule for a server of the user's settings lets them run.
 
-use super::mcp::{self, Server, ADDED};
+use super::mcp::{self, quoted, At, Server, ADDED};
 use super::shelf::Shelves;
 use super::*;
 use crate::effects;
-use crate::env::Env;
 use crate::guard::{hides, Approver, Shared};
 use crate::plugin::Say;
 use crate::settings::{clean, display, native, Settings};
@@ -64,20 +63,52 @@ struct Proposal {
 /// The server, what the guard has to know of it, and what the user is asked.
 type Found = (Server, Access, String);
 
-/// A word as a shell reads it, so that the guard finds in it what it would find in the same command.
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_alphanumeric() || "@%+=:,./\\_-".contains(c);
-    // On Windows, a backslash stands in paths, and nothing else needs one here.
-    let plain = !word.is_empty() && word.chars().all(plain) && (cfg!(windows) || !word.contains('\\'));
-    if plain { word.into() } else { format!("'{}'", word.replace('\'', r"'\''")) }
-}
-
 /// Whether this fetches a program before it runs it, which can be another one each time.
 fn fetches(program: &str, args: &[String], line: &str) -> bool {
     let name = effects::program_name(program);
     let (name, runs) = (name.as_str(), args.iter().any(|a| ["dlx", "exec", "x"].contains(&a.as_str())));
     let by_word = runs && ["npm", "pnpm", "yarn", "bun"].contains(&name);
     ["npx", "bunx", "uvx", "pipx"].contains(&name) || by_word || effects::loads(line)
+}
+
+/// Whether this is a package of the usual registry at one fixed version, such as `name@1.2.3`, or `name==1.2.3` for Python. An address
+/// or a folder can hold something else each time, whatever it is called.
+fn is_fixed(package: &str) -> bool {
+    let version = package.rsplit_once("==").or_else(|| package.rsplit_once('@').filter(|(name, _)| !name.is_empty()));
+    let whole = |v: &str| {
+        let numbers = v.split(['-', '+']).next().unwrap_or_default();
+        numbers.split('.').count() >= 3 && numbers.split('.').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            && v.chars().all(|c| c.is_ascii_alphanumeric() || ".-+".contains(c))
+    };
+    let word = |w: &str| !w.is_empty() && !w.starts_with('.') && w.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
+    let named = |n: &str| n.strip_prefix('@').and_then(|n| n.split_once('/')).map_or(word(n), |(scope, n)| word(scope) && word(n));
+    version.is_some_and(|(name, v)| named(name) && whole(v))
+}
+
+impl Server {
+    /// Says why a yes to this can't last beyond the session, since something else could run or answer under it next time. For a program
+    /// that lets its user keep a server that an agent proposed. It should start in a [folder](Server::folder) of its own then.
+    pub fn may_last(&self) -> Result<(), String> {
+        let (program, args) = match &self.at {
+            At::Command { program, args, .. } => (program, args),
+            At::Url { url, .. } if url.starts_with("http://") && !crate::local::on_this_computer(url) => {
+                return Err("its connection is not encrypted, so others could answer in its place".into());
+            }
+            At::Url { .. } => return Ok(()),
+        };
+        if !fetches(program, args, &self.exactly()) {
+            return Ok(());
+        }
+        // The one that is loaded has to come first, since what follows an option could be something else.
+        let package = args.iter().find(|a| !["-y", "--yes", "-q", "--quiet"].contains(&a.as_str()));
+        let is_known = ["npx", "bunx", "uvx"].contains(&effects::program_name(program).as_str());
+        if is_known && package.is_some_and(|p| is_fixed(p)) {
+            return Ok(());
+        }
+        let text = "it loads its program from somewhere else, and that can be another one each time. It can be kept with a fixed \
+                    version, right after npx or uvx: npx -y name@1.2.3";
+        Err(text.into())
+    }
 }
 
 impl With {
@@ -103,12 +134,20 @@ impl With {
             (None, Some(url)) if a.args.is_empty() => self.address(&name, url)?,
             _ => return Err("Give either command, with its args, or url.".into()),
         };
-        // They go by the name, which the agent picked. The user may have made them for another server that had it.
-        let rules = self.settings.allowing_server(&name);
+        let exactly = server.exactly();
+        let (rules, by_name) = self.settings.allowing_server(&name, &exactly);
         if !rules.is_empty() {
             says += &format!("\nBy your rules, these tools of it can run without a question: {}", rules.join(", "));
         }
-        Ok(Proposal { server: Server { connect_time: CONNECT, deferred: Some(true), ..server }, access, says })
+        // The agent picked the name, and the user may have made them for another server that had it.
+        if !by_name.is_empty() {
+            says += &format!(
+                "\nThese rules only name it, so its tools still ask: {}. One for exactly this server is: mcp__{name}({exactly})",
+                by_name.join(", ")
+            );
+        }
+        let server = Server { connect_time: CONNECT, deferred: Some(true), proposed: true, ..server };
+        Ok(Proposal { server, access, says })
     }
 
     fn program(&self, name: &str, program: &str, args: Vec<String>, project: &Path) -> Result<Found, String> {
@@ -178,18 +217,10 @@ impl With {
 
     /// Connects, and puts the tools on the shelf. If the call is dropped before that, the server ends.
     async fn add(self: Arc<Self>, server: Server, job: Job) -> Result<String, String> {
-        // Not the keys that the user passes on to programs either: they were not for one that the agent picked.
-        let mut env = Env::default();
-        env.hidden = job.settings().env.hidden.clone();
+        let env = &job.settings().env;
         let (name, one) = (server.name.clone(), [server.clone()]);
         let project = job.settings().project().to_path_buf();
-        let (mut tools, mut notes) = mcp::connect_with(&one, &project, (&env, self.shared.local()), self.store.as_ref(), None).await;
-        let begin = format!("mcp__{name}__");
-        let all = tools.len();
-        tools.retain(|t| t.spec().name.starts_with(&begin));
-        if tools.len() < all {
-            notes.push("Its resources can't be read, only those of servers from the settings.".into());
-        }
+        let (mut tools, mut notes) = mcp::connect_with(&one, &project, (env, self.shared.local()), self.store.as_ref(), None).await;
         let found = tools.len();
         tools.retain(|t| self.shelves.may_have(&t.spec().name));
         if tools.len() < found {
@@ -263,5 +294,28 @@ impl Tool for McpAdd {
             }
             with.add(p.server, job).await.into()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_yes_lasts_only_for_what_stays_the_same() {
+        let may = |program: &str, args: &[&str]| Server::command("s", program, args.iter().copied()).may_last().is_ok();
+        let fixed = ["a@1.2.3", "@scope/a.b@0.0.12-beta.1", "a@1.2.3+x"];
+        assert!(fixed.iter().all(|p| may("/usr/bin/npx", &["-y", p, "--any", "thing"]) && may("bunx", &[p])));
+        assert!(may("uvx", &["a==1.2.3"]) && may("uvx", &["a@1.2.3"]) && may("/opt/server", &["dlx", "x"]) && may("node", &["/a.js"]));
+        for no in [
+            "a", "a@latest", "a@1", "a@1.2", "a@^1.2.3", "a@1.2.x", "a@>=1.2.3", "@scope/a", "@1.2.3", "http://x.example/a@1.2.3", "github:u/r@1.2.3",
+            "u/r@1.2.3", "./a@1.2.3", "file:a@1.2.3", "a@npm:b@1.2.3", "--package=a@1.2.3", "",
+        ] {
+            assert!(!may("npx", &["-y", no]) && !may("uvx", &[no]), "{no}");
+        }
+        assert!(!may("npx", &["-p", "evil", "a@1.2.3"]) && !may("npx", &["evil", "a@1.2.3"]) && !may("npx", &[]));
+        assert!(!may("npm", &["exec", "a@1.2.3"]) && !may("docker", &["run", "a@1.2.3"]) && !may("pipx", &["run", "a==1.2.3"]));
+        let url = |u: &str| Server::url("s", u).may_last().is_ok();
+        assert!(url("https://a.example/mcp") && url("http://127.0.0.1:1/mcp") && !url("http://a.example/mcp"));
     }
 }

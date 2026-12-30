@@ -893,6 +893,8 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let untold: Vec<_> = gone.iter().filter(|n| !told.contains(n)).cloned().collect();
         (worktree_before, agents_before) = (worktree.clone(), gone.clone());
         servers_before = old.state::<Vec<String>>(SERVERS)?.unwrap_or_default();
+        // The user can have kept one, so that it is there from the start now.
+        servers_before.retain(|n| c.mcp.iter().all(|s| s.name != *n));
         if let Some(list) = old.state("tasks")? {
             tasks.restore(&list).map_err(damaged)?;
         }

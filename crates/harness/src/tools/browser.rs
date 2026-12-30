@@ -96,14 +96,19 @@ pub(super) fn needs() -> String {
 /// Makes the folders, and says in which one the server runs. Nobody else on this computer can look into them.
 pub(super) fn prepare(folder: &Path) -> Result<PathBuf, String> {
     let f = Folders::of(folder);
+    for at in [&f.profile, &f.files, &f.start] {
+        make(at).map_err(|e| format!("its folder {} can't be made: {e}", at.display()))?;
+    }
+    Ok(f.files)
+}
+
+/// Makes a folder that nobody else on this computer can look into.
+pub(super) fn make(folder: &Path) -> std::io::Result<()> {
     let mut new = std::fs::DirBuilder::new();
     new.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
-    for at in [&f.profile, &f.files, &f.start] {
-        new.create(at).map_err(|e| format!("its folder {} can't be made: {e}", at.display()))?;
-    }
-    Ok(f.files)
+    new.create(folder)
 }
 
 /// The variables of this program that the server must not get.

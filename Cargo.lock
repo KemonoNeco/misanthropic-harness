@@ -2135,6 +2135,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan"
+version = "0.1.0"
+dependencies = [
+ "anthropic",
+ "futures",
+ "misan-database",
+ "misan-harness",
+ "misan-import",
+ "misan-plugin-keep",
+ "misan-plugin-scripts",
+ "misan-testkit",
+ "misan-tui",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-assistant"
 version = "0.1.0"
 dependencies = [
@@ -2154,7 +2172,9 @@ dependencies = [
  "misan-plugin-habits",
  "misan-plugin-handover",
  "misan-plugin-heartbeat",
+ "misan-plugin-keep",
  "misan-plugin-outcomes",
+ "misan-plugin-scripts",
  "misan-plugin-search",
  "misan-plugin-undo",
  "misan-plugin-upkeep",
@@ -2442,6 +2462,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "misan-plugin-keep"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "misan-harness",
+ "misan-plugin-own-tools",
+ "misan-testkit",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "misan-plugin-keyed-requests"
 version = "0.1.0"
 dependencies = [
@@ -2569,12 +2604,9 @@ dependencies = [
 name = "misan-tui"
 version = "0.1.0"
 dependencies = [
- "anthropic",
  "crossterm",
  "futures",
- "misan-database",
  "misan-harness",
- "misan-import",
  "misan-testkit",
  "ratatui",
  "ratatui-textarea",

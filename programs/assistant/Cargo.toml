@@ -26,7 +26,9 @@ misan-plugin-growth = { path = "../../plugins/growth" }
 misan-plugin-habits = { path = "../../plugins/habits" }
 misan-plugin-handover = { path = "../../plugins/handover" }
 misan-plugin-heartbeat = { path = "../../plugins/heartbeat" }
+misan-plugin-keep = { path = "../../plugins/keep" }
 misan-plugin-outcomes = { path = "../../plugins/outcomes" }
+misan-plugin-scripts = { path = "../../plugins/scripts" }
 misan-plugin-search = { path = "../../plugins/search" }
 misan-plugin-undo = { path = "../../plugins/undo" }
 misan-plugin-upkeep = { path = "../../plugins/upkeep" }

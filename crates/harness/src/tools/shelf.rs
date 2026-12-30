@@ -99,6 +99,25 @@ impl Shelves {
         stock.servers.push(server);
         Ok(())
     }
+
+    /// Takes a server away that was added, with its tools. It ends once no call uses it any more.
+    pub fn end_server(&self, name: &str) -> bool {
+        let mut stock = self.stock();
+        let before = stock.servers.len();
+        stock.servers.retain(|s| s.name != name);
+        if stock.servers.len() == before {
+            return false;
+        }
+        let begin = format!("mcp__{name}__");
+        let is_its = |(owner, t): &(Arc<str>, Arc<dyn Tool>)| &**owner == HARNESS && t.spec().name.starts_with(&begin);
+        let (gone, left) = std::mem::take(&mut stock.tools).into_iter().partition::<Vec<_>, _>(is_its);
+        stock.tools = left;
+        // The program may take a while to end.
+        drop(stock);
+        drop(gone);
+        self.notices.send(format!("The user took the MCP server {name} away. Calls to its tools do nothing now."));
+        true
+    }
 }
 
 impl Stock {
@@ -164,6 +183,21 @@ impl Shelf {
         all.stock().add(&self.owner, vec![tool])?;
         all.notices.send(format!("There is a new tool now: {name}. Load it with ToolSearch before you call it."));
         Ok(())
+    }
+
+    /// The MCP servers that were added while the session runs, as the user agreed to them. For a program that shows them to its user.
+    pub fn servers(&self) -> Vec<mcp::Server> {
+        self.all.upgrade().map(|a| a.servers()).unwrap_or_default()
+    }
+
+    /// Takes such a server away, with its tools. Only for the user, never for the agent. Says whether there was one.
+    pub fn end_server(&self, name: &str) -> bool {
+        self.all.upgrade().is_some_and(|a| a.end_server(name))
+    }
+
+    /// Whether the session is over.
+    pub fn is_over(&self) -> bool {
+        self.all.strong_count() == 0
     }
 
     /// Takes a tool away that this plugin added. Says whether there was one. A call that runs already goes on.

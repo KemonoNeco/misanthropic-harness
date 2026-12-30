@@ -74,6 +74,9 @@ impl Files {
 
     pub fn read(&self, name: &str, version: u64) -> Result<Text, String> {
         let folder = self.of(name);
+        if !folder.is_dir() {
+            return Err(format!("The tool {PREFIX}{name} is not there any more. The user may have taken it away."));
+        }
         let meta = read(&folder.join(format!("{version}.json")), META);
         let script = read(&folder.join(format!("{version}.js")), SCRIPT);
         let text = meta.and_then(|m| Text::read(m, script?, self.acts));

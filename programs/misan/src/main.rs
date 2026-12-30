@@ -1,7 +1,7 @@
 //! `misan`: a session of the harness in the terminal, or without a window for one task.
 
 use futures::future::BoxFuture;
-use misan_tui::Program;
+use misan_tui::{Command, Program};
 use misan_harness::agent::Ended;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{LocalOnly, Reach};
@@ -15,6 +15,8 @@ use misan_harness::settings::{display, Settings};
 use misan_harness::store::{Store, Which};
 use misan_harness::tools::browser;
 use misan_import::Opened;
+use misan_plugin_keep::Keep;
+use misan_plugin_scripts::Scripts;
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -59,7 +61,10 @@ misan --model NAME [options]
                     You are asked about each step, unless a rule allows it. Off without this
   -p, --print TASK  no window: do this task, print the answer and end. Nobody is asked, so what
                     needs a yes does not run
-  -h, --help        this text";
+  -h, --help        this text
+
+The agent can write tools for itself and propose MCP servers. You are asked about each. In the window, /tools and /mcp show
+them, remove them, and keep a yes of yours for later sessions. They lie in .misan in your own folder.";
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -94,11 +99,13 @@ struct Args {
     opened: OnceLock<Opened>,
     /// Where requests are kept, or were before.
     kept: Option<Requests>,
+    /// The tools and MCP servers of agents, once for the whole program. Nothing if the user's own folder is not known.
+    keep: Option<Keep>,
 }
 
 impl Args {
     fn read(mut from: impl Iterator<Item = String>) -> Result<Args, String> {
-        let mut a = Args::default();
+        let mut a = Args { keep: own_folder().map(Keep::new), ..Args::default() };
         while let Some(name) = from.next() {
             let mut value = || from.next().ok_or(format!("{name} needs a value."));
             match name.as_str() {
@@ -282,9 +289,10 @@ impl Args {
         if let (Some(var), Some(key)) = (&self.key_env, &self.key) {
             settings.hide_key(var, key);
         }
-        if let Some(home) = std::env::home_dir().filter(|h| h.is_absolute()) {
-            settings = closed(settings, &home.join(".misan").join("engine"))?;
+        if let Some(own) = own_folder() {
+            settings = closed(settings, &own.join("engine"))?;
         }
+        self.keep.iter().for_each(|k| k.keeps_from(&mut settings));
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
         }
@@ -295,7 +303,7 @@ impl Args {
         config.record = recorder.unwrap_or_else(Recorder::off);
         config.reach = self.reach.clone();
         config.requests = self.kept.clone();
-        match std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("browser")) {
+        match own_folder().map(|f| f.join("browser")) {
             Some(folder) if self.browser => {
                 if let Some(why) = browser::missing() {
                     return Err(why.into());
@@ -307,6 +315,13 @@ impl Args {
             None if self.browser => return Err("There can be no browser, since your own folder is not known.".into()),
             None => {}
         }
+        config.plugins.push(Arc::new(Scripts));
+        // Else the project could bring tools along that count as the user's.
+        let is_inside = own_folder().is_some_and(|own| real(&own).starts_with(real(config.settings.project())));
+        if let Some(keep) = self.keep.as_ref().filter(|_| !is_inside) {
+            config.plugins.push(Arc::new(keep.tools()));
+            keep.serves(&mut config);
+        }
         if let Some(folder) = &self.sessions {
             let store = self.store(folder, config.settings.project())?;
             config.resume = self.which(&store, config.settings.project(), resume, newest)?;
@@ -316,9 +331,19 @@ impl Args {
     }
 }
 
+/// Where this program keeps things of the user, whatever the project is.
+fn own_folder() -> Option<PathBuf> {
+    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan"))
+}
+
+/// Where a path leads, also if its end is not there yet.
+fn real(path: &Path) -> PathBuf {
+    misan_database::real(path).unwrap_or_else(|_| path.into())
+}
+
 /// Where requests to models are kept, if the user wants that.
 fn kept_in() -> Option<PathBuf> {
-    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".misan").join("requests"))
+    own_folder().map(|f| f.join("requests"))
 }
 
 /// Keeps the agent away from the model server, whose settings `misan-engine` has in this folder. It holds whatever the user allows.
@@ -401,6 +426,22 @@ impl Program for Args {
     }
     fn effort(&self) -> Option<String> {
         self.effort.clone()
+    }
+    fn commands(&self) -> &'static [Command] {
+        const OWN: &[Command] = &[misan_tui::own::TOOLS, misan_tui::own::SERVERS];
+        if self.keep.is_some() { OWN } else { &[] }
+    }
+    fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        let (keep, name, rest) = (self.keep.clone(), name.to_string(), rest.to_string());
+        Box::pin(async move {
+            // It reads and writes files.
+            let work = move || match (&keep, name.as_str()) {
+                (Some(k), "tools") => k.for_tools(&rest),
+                (Some(k), "mcp") => k.for_servers(&rest),
+                _ => Err(format!("This program does not offer /{name}.")),
+            };
+            tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
+        })
     }
 }
 
@@ -542,6 +583,24 @@ mod tests {
         std::fs::write(folder.join("until-1000-1-1-1.jsonl"), "old").unwrap();
         assert!(!misan_tui::requests::open(&folder, None).unwrap().unwrap().is_on());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    /// Reading the options makes nothing on the disk, and the browser is only there if the user says so.
+    #[test]
+    fn a_browser_is_there_only_if_the_user_says_so_and_what_agents_bring_has_its_commands() {
+        assert!(!read(&["--model", "m"]).unwrap().browser && read(&["--browser", "on"]).unwrap().browser);
+        assert!(!read(&["--browser", "off"]).unwrap().browser && read(&["--browser", "yes"]).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = read(&["--model", "m", "--window", "9000", "--project", dir.path().to_str().unwrap()]).unwrap();
+        let c = a.config(None, false).unwrap();
+        assert!(c.mcp_add && c.mcp.iter().all(|s| s.name != "browser"));
+        a.keep = Some(Keep::new(dir.path().join("own")));
+        let names: Vec<_> = Program::commands(&a).iter().map(|c| c.name).collect();
+        assert_eq!(names, ["tools", "mcp"]);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let said = |name: &str, rest: &str| runtime.block_on(Program::command(&a, name, rest));
+        assert!(said("tools", "").unwrap().contains("no tool") && said("mcp", "").unwrap().contains("no MCP server"));
+        assert!(said("mcp", "keep x").is_err() && said("other", "").is_err() && !dir.path().join("own").exists());
     }
 
     #[test]

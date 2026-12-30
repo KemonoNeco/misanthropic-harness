@@ -1257,6 +1257,7 @@ impl Guard {
 
         let host = if let Access::Web(url) = &plan.access { hosts(url, true).into_iter().next() } else { None };
         let subject = match &plan.access {
+            _ if plan.server.is_some() => Subject::Server(plan.server.as_deref().unwrap_or_default()),
             Access::Shell(c) => Subject::Command(c),
             Access::Read(p) | Access::Change(p) | Access::Within(p) => Subject::Paths(p),
             Access::Web(_) => Subject::Host(host.as_deref().unwrap_or("")),

@@ -957,6 +957,7 @@ async fn working(off: Vec<Part>) -> Vec<Part> {
         Part::Rules => offered,
         Part::Git => home.path().join("workspace/made/.git").is_dir(),
         Part::Tasks => has("LongTask"),
+        Part::Tools => has("ToolScript"),
         // Only a model that costs nothing does that.
         Part::Initiative => {
             let of = |url: &str| {
@@ -1208,4 +1209,72 @@ async fn it_works_on_a_long_task_when_it_is_due_and_the_next_conversation_tells(
     model.0.lock().unwrap().clear();
     let looked = a.upkeep().unwrap().run_due().await;
     assert!(looked.failed.len() == 1 && looked.failed[0].1.contains("not cleared") && model.0.lock().unwrap().is_empty(), "{looked:?}");
+}
+
+/// The browser can be signed in to the user's accounts, and an MCP server runs with all of their rights.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_window_has_a_browser_and_mcp_servers_that_the_agent_proposes() {
+    let (home, model) = (tempfile::tempdir().unwrap(), Arc::new(Friend::default()));
+    let names = |c: &session::Config| c.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    let a = open(home.path(), Choices { browser: true, ..choices(home.path()) }, &model);
+    let (window, elsewhere) = (a.in_window(None).unwrap(), a.conversation(None).unwrap());
+    assert!(names(&window) == ["browser"] && window.mcp_add && window.mcp[0].exactly().contains("browser/profile"));
+    assert!(names(&elsewhere).is_empty() && !elsewhere.mcp_add);
+    // Both are off by themselves, or with a switch.
+    assert!(!Choices::default().browser);
+    let a = open(home.path(), Choices { off: vec![Part::Tools], ..choices(home.path()) }, &model);
+    let window = a.in_window(None).unwrap();
+    assert!(names(&window).is_empty() && !window.mcp_add && a.keep().is_none());
+}
+
+/// Gives the agent these calls, one after another, and keeps the results.
+struct Does(Mutex<std::vec::IntoIter<Reply>>, Mutex<Vec<misan_harness::model::ToolResult>>);
+
+impl Model for Does {
+    fn name(&self) -> &str {
+        "does"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let of = |m: &Message| if let Message::Results(r) = m { r.clone() } else { vec![] };
+        *self.1.lock().unwrap() = r.messages.iter().flat_map(of).collect();
+        let reply = self.0.lock().unwrap().next().unwrap_or_else(|| says("done"));
+        Box::pin(async { Ok(reply) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_of_its_own_is_kept_by_the_user_in_the_window_and_by_no_agent() {
+    let home = tempfile::tempdir().unwrap();
+    let go = async |list: Vec<Reply>, user: Arc<dyn Approver>| {
+        let does = Arc::new(Does(Mutex::new(list.into_iter()), Mutex::default()));
+        let c = Choices { off: vec![Part::Reviews], ..choices(home.path()) };
+        let a = Assistant::open(&base(home.path()), c, None, does.clone(), None, Reviews::default()).unwrap();
+        let mut c = a.in_window(None).unwrap();
+        c.approver = user;
+        session::start(c).await.unwrap().say("go", &mut |_| {}).await.unwrap();
+        let results = does.1.lock().unwrap().clone();
+        (a, results)
+    };
+    let one = |tool: &str, input: serde_json::Value| calls(&[(tool, input)]);
+    let load = |what: &str| one("ToolSearch", json!({"query": format!("select:{what}")}));
+    let draft = json!({"name": "it", "about": "Gives a word.", "script": "return 'walnut'"});
+    let make = vec![load("ToolDraft,ToolOffer"), one("ToolDraft", draft), one("ToolOffer", json!({"draft": 1}))];
+    let (a, r) = go(make, Arc::new(Agrees::default())).await;
+    assert!(!r[2].error, "{}", r[2].text);
+    let usage = || vec![load("own_it"), one("own_it", json!({}))];
+    struct No;
+    impl Approver for No {
+        fn ask<'a>(&'a self, _: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async { Answer::No })
+        }
+    }
+    assert!(go(usage(), Arc::new(No)).await.1[1].error);
+    let keep = a.keep().unwrap();
+    assert!(keep.for_tools("").unwrap().contains("own_it, version 1, asks once in each session"));
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    assert_eq!(go(usage(), Arc::new(No)).await.1[1].text, "walnut");
+    // No agent gets there, whatever the user says.
+    let write = one("Write", json!({"file_path": home.path().join("kept/tools.txt"), "content": "x"}));
+    let r = go(vec![write], Arc::new(Agrees::default())).await.1;
+    assert!(r[0].error && r[0].text.contains("no agent changes"), "{}", r[0].text);
 }

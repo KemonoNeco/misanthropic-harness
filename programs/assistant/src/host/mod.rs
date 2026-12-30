@@ -460,6 +460,15 @@ impl<F: Front> Host<F> {
         }
     }
 
+    pub fn has_tools(&self) -> bool {
+        self.assistant.as_ref().is_some_and(|a| a.keep().is_some())
+    }
+
+    /// The tools that it wrote for itself. Only to look at: a yes that lasts is made at the computer.
+    pub fn tools(&self) -> String {
+        self.assistant.as_ref().and_then(|a| a.keep()).map_or_else(|| "I write no tools here.".into(), |k| k.list_tools())
+    }
+
     fn heartbeat(&self) -> Option<&Heartbeat> {
         self.assistant.as_ref().and_then(|a| a.heartbeat())
     }

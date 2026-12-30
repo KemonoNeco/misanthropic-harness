@@ -613,7 +613,10 @@ impl Agent {
     /// with the session. A program can offer its user to put one into [`Config::mcp`](crate::session::Config::mcp) from now on. That is
     /// up to the user alone, never to the agent, and a program such as `npx` may load another version of the server each time.
     pub fn added_servers(&self) -> Vec<mcp::Server> {
-        let plain = |s: mcp::Server| mcp::Server { name: s.name.strip_prefix(mcp::ADDED).unwrap_or(&s.name).into(), ..s };
+        // From then on it is the user's own.
+        let plain = |s: mcp::Server| {
+            mcp::Server { name: s.name.strip_prefix(mcp::ADDED).unwrap_or(&s.name).into(), proposed: false, ..s }
+        };
         self.shelves.iter().flat_map(|s| s.servers()).map(plain).collect()
     }
 

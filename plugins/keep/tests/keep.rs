@@ -1,0 +1,316 @@
+//! What the user keeps of what agents made or proposed, in real sessions. Only the model and the user are made up.
+
+use futures::future::BoxFuture;
+use misan_harness::agent::Agent;
+use misan_harness::guard::{Answer, Approver, Question};
+use misan_harness::model::{Heard, Message, Model, ModelError, Reply, Request, ToolResult};
+use misan_harness::session::{self, Config};
+use misan_harness::settings::Settings;
+use misan_plugin_keep::Keep;
+use misan_testkit::{calls, says};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+struct User {
+    answers: Mutex<VecDeque<Answer>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Approver for User {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.asked.lock().unwrap().push(q.tool.clone());
+        let answer = self.answers.lock().unwrap().pop_front().unwrap_or(Answer::No);
+        Box::pin(async move { answer })
+    }
+}
+
+#[derive(Default)]
+struct Script {
+    replies: Mutex<VecDeque<Reply>>,
+    results: Mutex<Vec<ToolResult>>,
+}
+
+impl Model for Script {
+    fn name(&self) -> &str {
+        "script"
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, _: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        let of = |m: &Message| if let Message::Results(r) = m { r.clone() } else { vec![] };
+        *self.results.lock().unwrap() = r.messages.iter().flat_map(of).collect();
+        let reply = self.replies.lock().unwrap().pop_front().unwrap_or_else(|| says("done"));
+        Box::pin(async move { Ok(reply) })
+    }
+}
+
+struct Set {
+    user: Arc<User>,
+    model: Arc<Script>,
+    agent: Agent,
+}
+
+struct Place(tempfile::TempDir);
+
+impl Place {
+    fn new() -> Place {
+        let dir = tempfile::tempdir().unwrap();
+        ["p", "tools"].iter().for_each(|f| std::fs::create_dir(dir.path().join(f)).unwrap());
+        Place(dir)
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().canonicalize().unwrap().join(name)
+    }
+    fn keep(&self) -> Keep {
+        Keep::new(self.at("home"))
+    }
+    /// A session as the programs make it.
+    async fn session(&self, keep: &Keep, rules: impl FnOnce(Settings) -> Settings) -> Set {
+        let (user, model) = (Arc::new(User::default()), Arc::new(Script::default()));
+        let settings = rules(Settings::new(&self.at("p")).unwrap());
+        let mut c = Config::new(model.clone(), settings, user.clone());
+        c.skills = vec![];
+        keep.keeps_from(&mut c.settings);
+        c.plugins.push(Arc::new(keep.tools()));
+        keep.serves(&mut c);
+        Set { user, model, agent: session::start(c).await.unwrap() }
+    }
+    /// A server that is a shell script, which notes each start and in which folder that was.
+    fn server(&self, at: &str) -> PathBuf {
+        let path = self.at(at);
+        let starts = self.at("starts");
+        let text = format!(
+            r#"#!/bin/sh
+pwd >> '{}'
+while read -r line; do
+    id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+    say() {{ printf '{{"jsonrpc":"2.0","id":%s,"result":%s}}\n' "$id" "$1"; }}
+    case "$line" in
+        *'"method":"initialize"'*)
+            say '{{"protocolVersion":"2025-06-18","capabilities":{{"tools":{{}}}},"serverInfo":{{"name":"x","version":"1"}}}}' ;;
+        *'"method":"tools/list"'*) say '{{"tools":[{{"name":"echo","description":"Says it.","inputSchema":{{"type":"object"}}}}]}}' ;;
+        *'"method":"tools/call"'*) say '{{"content":[{{"type":"text","text":"it works"}}]}}' ;;
+    esac
+done
+"#,
+            starts.display()
+        );
+        std::fs::write(&path, text).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        path
+    }
+    fn starts(&self) -> Vec<String> {
+        std::fs::read_to_string(self.at("starts")).unwrap_or_default().lines().map(String::from).collect()
+    }
+}
+
+impl Set {
+    async fn go<const N: usize>(&mut self, what: [(&str, Value); N], answers: &[Answer]) -> Vec<ToolResult> {
+        self.model.replies.lock().unwrap().extend(what.iter().map(|w| calls(std::slice::from_ref(w))));
+        self.user.answers.lock().unwrap().extend(answers.iter().cloned());
+        self.agent.say("go", &mut |_| {}).await.unwrap();
+        assert!(self.user.answers.lock().unwrap().is_empty(), "not all was asked");
+        self.model.results.lock().unwrap().iter().rev().take(N).rev().cloned().collect()
+    }
+    fn asked(&self) -> Vec<String> {
+        std::mem::take(&mut self.user.asked.lock().unwrap())
+    }
+}
+
+fn load(names: &str) -> (&'static str, Value) {
+    ("ToolSearch", json!({"query": format!("select:{names}")}))
+}
+
+/// Has an agent write a tool that returns this, and the user agree to it.
+async fn make(p: &Place, keep: &Keep, returns: &str) {
+    let mut s = p.session(keep, |s| s).await;
+    let draft = json!({"name": "it", "about": "Gives a word.", "script": format!("return '{returns}'")});
+    let work = [load("ToolDraft,ToolOffer"), ("ToolDraft", draft), ("ToolOffer", json!({"draft": 1}))];
+    let got = s.go(work, &[Answer::Yes]).await;
+    assert!(!got[2].error, "{}", got[2].text);
+}
+
+/// What the tool gives in a new session in which the user says no to all, or nothing if it did not run.
+async fn runs(p: &Place, keep: &Keep) -> Option<String> {
+    let mut s = p.session(keep, |s| s).await;
+    let got = s.go([load("own_it"), ("own_it", json!({}))], &[]).await.remove(1);
+    (!got.error).then_some(got.text)
+}
+
+#[tokio::test]
+async fn a_yes_that_lasts_is_for_the_exact_text_that_the_user_was_shown() {
+    let (p, keep) = (Place::new(), Place::keep);
+    let keep = keep(&p);
+    assert!(keep.for_tools("").unwrap().contains("no tool") && !p.at("home").exists());
+    make(&p, &keep, "one").await;
+    assert_eq!(runs(&p, &keep).await, None);
+    // The first time only shows it.
+    let shown = keep.for_tools("keep it").unwrap();
+    assert!(shown.contains("return 'one'") && shown.contains("once more: /tools keep own_it 1"), "{shown}");
+    assert_eq!(runs(&p, &keep).await, None);
+    // Another text came meanwhile, so that one is shown.
+    let file = p.at("home/tools/own_it/1.js");
+    std::fs::write(&file, "return 'other'").unwrap();
+    assert!(keep.for_tools("keep it").unwrap().contains("return 'other'"));
+    std::fs::write(&file, "return 'one'").unwrap();
+    assert!(keep.for_tools("keep it").unwrap().contains("return 'one'"));
+    assert_eq!(runs(&p, &keep).await, None);
+    assert!(keep.for_tools("keep own_it 1").unwrap().contains("from now on"));
+    assert_eq!(runs(&p, &keep).await.as_deref(), Some("one"));
+    assert!(keep.for_tools("").unwrap().contains("own_it, version 1, runs without a question: Gives a word."));
+    // Also in another program of the home. One changed byte, and it asks.
+    assert_eq!(runs(&p, &p.keep()).await.as_deref(), Some("one"));
+    std::fs::write(&file, "return 'one' ").unwrap();
+    assert_eq!(runs(&p, &keep).await, None);
+    std::fs::write(&file, "return 'one'").unwrap();
+    // A later version is another text.
+    make(&p, &keep, "two").await;
+    assert_eq!(runs(&p, &keep).await, None);
+    assert!(keep.for_tools("show it").unwrap().contains("return 'two'") && keep.for_tools("show it 1").unwrap().contains("return 'one'"));
+}
+
+#[tokio::test]
+async fn what_the_user_takes_back_counts_at_once() {
+    let p = Place::new();
+    let keep = p.keep();
+    make(&p, &keep, "one").await;
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    let mut s = p.session(&keep, |s| s).await;
+    assert_eq!(s.go([load("own_it"), ("own_it", json!({}))], &[]).await[1].text, "one");
+    assert!(keep.for_tools("ask it").unwrap().contains("asks again") && keep.for_tools("ask it").is_err());
+    assert!(s.go([("own_it", json!({}))], &[Answer::No]).await[0].error);
+    // A tool that was taken away runs nowhere, and nothing of it is lost.
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    let said = keep.for_tools("remove it").unwrap();
+    assert!(said.contains("removed/own_it-1") && p.at("home/tools/removed/own_it-1/1.js").exists(), "{said}");
+    assert!(s.go([("own_it", json!({}))], &[]).await[0].text.contains("not there any more"));
+    assert!(keep.for_tools("").unwrap().contains("no tool") && runs(&p, &keep).await.is_none());
+    for wrong in ["remove it", "keep it", "show it", "show it x", "remove ../kept", "keep", "all", "remove removed"] {
+        assert!(keep.for_tools(wrong).is_err(), "{wrong}");
+    }
+    // The yes went with it, also for the same text.
+    make(&p, &keep, "one").await;
+    assert_eq!(runs(&p, &keep).await, None);
+}
+
+#[tokio::test]
+async fn no_agent_makes_a_yes_that_lasts() {
+    let p = Place::new();
+    let keep = p.keep();
+    make(&p, &keep, "one").await;
+    (0..2).for_each(|_| drop(keep.for_tools("keep it").unwrap()));
+    keep.for_tools("ask it").unwrap();
+    let rules = |s: Settings| ["Write", "Edit", "Bash", "Read"].iter().fold(s, |s, r| s.allow(r).unwrap());
+    let mut s = p.session(&keep, rules).await;
+    let file = p.at("home/kept/tools.txt");
+    let before = std::fs::read(&file).unwrap();
+    let work = [
+        ("Write", json!({"file_path": file, "content": "x"})),
+        ("Write", json!({"file_path": p.at("home/kept/servers.txt"), "content": "x"})),
+        ("Bash", json!({"command": format!("echo x >> {}", file.display()), "description": "d"})),
+        ("Bash", json!({"command": format!("rm -rf {}", p.at("home").display()), "description": "d"})),
+        ("Write", json!({"file_path": p.at("home/servers/added-s/node_modules/x/index.js"), "content": "x"})),
+        ("Read", json!({"file_path": p.at("home/tools/own_it/1.js")})),
+        ("Write", json!({"file_path": p.at("home/tools/own_it/1.js"), "content": "x"})),
+    ];
+    let got = s.go(work, &[]).await;
+    assert!(got.iter().enumerate().all(|(i, r)| r.error == (i != 5)), "{got:?}");
+    // The user is asked about the last two writes and says no. The rest is closed whatever they say.
+    assert_eq!(s.asked(), ["Write", "Write"]);
+    assert!(std::fs::read(&file).unwrap() == before && !p.at("home/servers").exists());
+}
+
+fn add(program: &Path) -> (&'static str, Value) {
+    ("McpAdd", json!({"name": "s", "command": program}))
+}
+
+const ECHO: (&str, &str) = ("mcp__added-s__echo", "{}");
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_server_starts_as_it_was_agreed_to_and_its_tools_still_ask() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    let mut s = p.session(&keep, |s| s).await;
+    assert!(keep.for_servers("keep s").is_err());
+    s.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    let line = program.display().to_string();
+    assert!(keep.for_servers("").unwrap().contains(&format!("added-s, until this session ends: {line}")));
+    assert!(keep.for_servers("keep s").unwrap().contains("once more"));
+    assert!(p.session(&keep, |s| s).await.go([load(ECHO.0)], &[]).await[0].loaded.is_empty());
+    assert!(keep.for_servers("keep s").unwrap().contains("exactly like this"));
+    drop(s);
+    assert_eq!(p.starts().len(), 1);
+
+    let mut s = p.session(&keep, |s| s.allow("mcp__*").unwrap().allow("mcp__added-s").unwrap()).await;
+    let got = s.go([load(ECHO.0), (ECHO.0, json!({}))], &[Answer::Yes]).await;
+    assert!(got[1].text.contains("it works") && s.asked() == [ECHO.0], "{got:?}");
+    // Not in the project, where an agent could put something in its way.
+    assert_eq!(p.starts()[1], p.at("home/servers/added-s").display().to_string());
+    // The name is taken, so that nothing else comes under it.
+    s.go([load("McpAdd")], &[]).await;
+    assert!(s.go([add(&program)], &[]).await[0].text.contains("already"));
+    drop(s);
+    // A rule with the exact program lets it run.
+    let mut s = p.session(&keep, |s| s.allow(&format!("mcp__added-s({line})")).unwrap()).await;
+    assert!(!s.go([load(ECHO.0), (ECHO.0, json!({}))], &[]).await[1].error);
+    assert!(keep.for_servers("remove s").unwrap().contains("until the session ends"));
+    drop(s);
+    let before = p.starts().len();
+    p.session(&keep, |s| s).await;
+    assert!(p.starts().len() == before && keep.for_servers("remove s").is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_server_that_became_another_or_is_denied_does_not_start() {
+    let p = Place::new();
+    let (keep, program) = (p.keep(), p.server("tools/server"));
+    let mut s = p.session(&keep, |s| s).await;
+    s.go([load("McpAdd"), add(&program)], &[Answer::Yes]).await;
+    (0..2).for_each(|_| drop(keep.for_servers("keep s").unwrap()));
+    drop(s);
+    let starts = p.starts().len();
+    for rule in ["Bash", "Bash(*server*)", "mcp__added-s", "mcp__*", "McpAdd", &format!("Read(/{})", program.display())] {
+        p.session(&keep, |s| s.deny(rule).unwrap()).await;
+        assert_eq!(p.starts().len(), starts, "{rule}");
+    }
+    let was = std::fs::read_to_string(&program).unwrap();
+    std::fs::write(&program, format!("{was}# more\n")).unwrap();
+    p.session(&keep, |s| s).await;
+    assert_eq!(p.starts().len(), starts);
+    std::fs::write(&program, was).unwrap();
+    p.session(&keep, |s| s).await;
+    assert_eq!(p.starts().len(), starts + 1);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_an_agent_could_change_or_what_is_another_each_time_can_not_be_kept() {
+    let p = Place::new();
+    let keep = p.keep();
+    p.server("tools/npx");
+    let (own, loads) = (p.server("p/server"), p.server("tools/npx"));
+    let plain = p.server("tools/server");
+    let option = format!("--config={}", own.display());
+    let cases = [
+        (json!({"name": "s", "command": own}), "an agent may change"),
+        (json!({"name": "s", "command": plain, "args": [p.at("p")]}), "an agent may change"),
+        (json!({"name": "s", "command": plain, "args": [option]}), "an agent may change"),
+        (json!({"name": "s", "command": loads, "args": ["thing"]}), "another one each time"),
+    ];
+    for (what, why) in cases {
+        let mut s = p.session(&keep, |s| s).await;
+        let got = s.go([load("McpAdd"), ("McpAdd", what.clone())], &[Answer::Yes]).await;
+        assert!(!got[1].error, "{}", got[1].text);
+        for _ in 0..2 {
+            let no = keep.for_servers("keep s").unwrap_err();
+            assert!(no.contains(why), "{what}: {no}");
+        }
+        assert!(keep.for_servers("remove s").unwrap().contains("gone"));
+        assert!(s.go([load(ECHO.0)], &[]).await[0].loaded.is_empty(), "it is gone in this session too");
+    }
+    assert!(!p.at("home/kept/servers.txt").exists() || std::fs::read_to_string(p.at("home/kept/servers.txt")).unwrap().lines().count() == 1);
+}

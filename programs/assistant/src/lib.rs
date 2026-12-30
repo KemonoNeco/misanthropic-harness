@@ -36,7 +36,9 @@ use misan_plugin_growth::{Growth, Reviews};
 use misan_plugin_habits::Habits;
 use misan_plugin_handover::Handover;
 use misan_plugin_heartbeat::{Heartbeat, Rhythm};
+use misan_plugin_keep::Keep;
 use misan_plugin_outcomes::{Options, Outcomes};
+use misan_plugin_scripts::Scripts;
 use misan_plugin_undo::Undo;
 use misan_plugin_upkeep::hourly::Hourly;
 use misan_plugin_upkeep::{Limits, LocalModel, Now, ThisComputer, Upkeep};
@@ -77,7 +79,8 @@ pub struct Choices {
     pub off: Vec<Part>,
     /// The installed `claude`, if the assistant may hand tasks to it. The user is asked each time.
     pub handover: Option<PathBuf>,
-    /// Whether it has a browser in conversations, with a profile of its own. Work in the background has none, since nobody could be asked.
+    /// Whether it has a browser in the window, with a profile of its own. Work in the background has none, since nobody could be asked,
+    /// nor has a conversation from elsewhere: what the user signed in to there is for them alone.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub browser: bool,
     /// The hours on the user's clock in which it does not work on long tasks, from the first to before the second. Default: 23 to 8.
@@ -120,10 +123,12 @@ pub enum Part {
     Tasks,
     /// Looking for something useful to do when no long task is due. Only with a model on this computer, since that costs nothing.
     Initiative,
+    /// Writing tools for itself, and proposing MCP servers.
+    Tools,
 }
 
 impl Part {
-    pub const ALL: [(&'static str, Part); 13] = [
+    pub const ALL: [(&'static str, Part); 14] = [
         ("character", Part::Character),
         ("skills", Part::Skills),
         ("kinds", Part::Kinds),
@@ -137,6 +142,7 @@ impl Part {
         ("git", Part::Git),
         ("tasks", Part::Tasks),
         ("initiative", Part::Initiative),
+        ("tools", Part::Tools),
     ];
 }
 
@@ -323,6 +329,8 @@ struct Parts {
     reviews: Reviews,
     clearance: Option<Clearance>,
     folders: Folders,
+    /// The tools and MCP servers of agents.
+    keep: Keep,
     /// Where requests to models are kept, if the user turned that on, or were before.
     requests: Option<Requests>,
     /// Nothing if that is switched off.
@@ -438,7 +446,7 @@ impl Assistant {
         };
         let requests = requests::open(home).map_err(io::Error::other)?;
         let has_jobs = choices.has(Part::Reviews) || heartbeat.is_some();
-        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
+        let parts = Arc::new(Parts { home: home.clone(), shared: db.clone(), choices, key, model, store: base.store.clone(), growth, reviews, clearance, folders, keep: Keep::new(home), requests, heartbeat, project: project.clone(), scripts: OnceLock::new(), cloud: OnceLock::new(), search: OnceLock::new() });
         let upkeep = match has_jobs {
             true => Some(Upkeep::open(db, &home.join("upkeep"), jobs::all(&parts), now, Arc::new(ThisComputer))?),
             false => None,
@@ -591,8 +599,12 @@ impl Assistant {
         if let Some(claude) = &p.choices.handover {
             c.plugins.push(Arc::new(Handover::new(claude, p.home.join("handovers"))));
         }
-        if p.choices.browser {
-            browser::add(&mut c, &p.home.join(BROWSER))?;
+        if p.choices.has(Part::Tools) {
+            c.plugins.push(Arc::new(Scripts));
+            // The agent may have written there what it learned elsewhere.
+            if !self.apart {
+                c.plugins.push(Arc::new(p.keep.tools()));
+            }
         }
         let habits = match p.choices.has(Part::Rules) {
             true => Some(Habits::open(&p.home.join("habits")).map_err(|e| format!("The rules that you agreed to can't be read: {e}. --off rules does without."))?),
@@ -652,6 +664,24 @@ impl Assistant {
         *self.session.lock().unwrap_or_else(PoisonError::into_inner) = session;
         c.model = self.along(false).model(c.model);
         Ok(c)
+    }
+
+    /// The same for the window at this computer, with what only somebody who sits there should have: a browser in which the user can be
+    /// signed in, and MCP servers, which run with all of the user's rights.
+    pub fn in_window(&self, resume: Option<&str>) -> Result<Config, String> {
+        let (p, mut c) = (&self.parts, self.conversation(resume)?);
+        if p.choices.browser {
+            browser::add(&mut c, &p.home.join(BROWSER))?;
+        }
+        if p.choices.has(Part::Tools) {
+            p.keep.serves(&mut c);
+        }
+        Ok(c)
+    }
+
+    /// The tools and MCP servers of agents, for the user. Nothing if that is switched off.
+    pub fn keep(&self) -> Option<&Keep> {
+        Some(&self.parts.keep).filter(|_| self.parts.choices.has(Part::Tools))
     }
 
     /// What goes along with the conversation that was made last. A program that asks the user or changes the model itself puts
@@ -738,6 +768,7 @@ impl Parts {
         settings = requests::keeps_from(settings, &self.home)?;
         // Also work without one could reach its cookies.
         browser::keeps_from(&mut settings, &self.home.join(BROWSER))?;
+        self.keep.keeps_from(&mut settings);
         let mut c = Config::new(self.model.clone(), settings, Arc::new(Nobody));
         c.requests = self.requests.clone();
         cloud::agent(&self.home, self.cloud.get())?;

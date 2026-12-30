@@ -221,14 +221,17 @@ impl Text {
     /// The question to the user, with all of the text. The script stands last, so that nothing in it can pass for words of the
     /// harness.
     pub fn question(&self, head: &[String]) -> String {
-        let a = &self.about;
         let mut says = START.to_string();
         head.iter().for_each(|h| says += &format!("\n{h}"));
-        if a.heard_others {
-            says += "\nThere was text by others in the session before the agent wrote it, such as a web page. That may have \
-                     shaped it.";
-        }
+        self.others().iter().for_each(|o| says += &format!("\n{o}"));
         says + "\n" + &self.shown()
+    }
+
+    /// What the user has to know of how the text came about, if that is anything.
+    pub fn others(&self) -> Option<&'static str> {
+        self.about.heard_others.then_some(
+            "There was text by others in the session before the agent wrote it, such as a web page. That may have shaped it.",
+        )
     }
 
     /// All of the text for a reader.

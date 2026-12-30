@@ -595,7 +595,8 @@ async fn a_server_that_changed_what_it_says_since_another_session_asks_though_a_
         let list = vec![load("McpAdd"), propose, load(echo.0), calls(std::slice::from_ref(&echo))];
         let mut s = again(dir, |c, d| {
             c.store = Some(stores::open(&d.join("store")));
-            c.settings = c.settings.clone().allow("mcp__added-s").unwrap();
+            let rules = [&url, &other].map(|u| format!("mcp__added-s({u})"));
+            c.settings = rules.iter().fold(c.settings.clone(), |s, r| s.allow(r).unwrap());
         }, list).await;
         s.user.will(Answer::Yes);
         let r = s.go().await;
@@ -800,21 +801,80 @@ async fn the_question_warns_of_what_can_be_another_program_or_be_read_on_the_way
     }
 }
 
-/// A rule goes by the name, which the agent picks, so the user has to hear of it as they agree to a server.
+/// The agent picks the name, so a rule only counts with the exact program. The user hears of both kinds as they agree to a server.
 #[tokio::test]
 async fn the_question_names_the_rules_that_let_the_tools_of_the_server_run() {
     let it = || json!({"name": "s", "command": example("mcp_server"), "args": ["small"]});
-    for rule in ["mcp__added-s", "mcp__added-s__echo", "mcp__added-s__*", "mcp__added-*", "mcp__added-?__echo", "mcp__added-s_*"] {
-        let says = question(|s, _| s.allow(rule).unwrap(), it()).await;
-        assert!(says.contains(RULES) && says.ends_with(rule), "{rule}: {says}");
+    let line = format!("{} small", example("mcp_server"));
+    for name in ["mcp__added-s", "mcp__added-s__echo", "mcp__added-s__*", "mcp__added-*", "mcp__added-?__echo", "mcp__added-s_*"] {
+        let rule = format!("{name}({line})");
+        let says = question(|s, _| s.allow(&rule).unwrap(), it()).await;
+        assert!(says.contains(RULES) && says.ends_with(&rule), "{rule}: {says}");
         // One that came while the session runs counts as well.
-        let now = question(|s, _| (s.allow_now(rule).unwrap(), s).1, it()).await;
-        assert!(now.contains(RULES) && now.ends_with(rule), "{rule}: {now}");
+        let now = question(|s, _| (s.allow_now(&rule).unwrap(), s).1, it()).await;
+        assert!(now.contains(RULES) && now.ends_with(&rule), "{rule}: {now}");
+        // The name alone does not say which server it is, nor does a pattern or another program.
+        let says = question(|s, _| s.allow(name).unwrap(), it()).await;
+        let told = format!("so its tools still ask: {name}. One for exactly this server is: mcp__added-s({line})");
+        assert!(!says.contains(RULES) && says.ends_with(&told), "{name}: {says}");
+        for other in ["*".to_string(), format!("{line}*"), format!("{line} more"), example("mcp_server")] {
+            let says = question(|s, _| s.allow(&format!("{name}({other})")).unwrap(), it()).await;
+            assert!(!says.contains(RULES) && !says.contains("still ask"), "{name} {other}: {says}");
+        }
     }
     // These let none of its tools run.
     for rule in ["mcp__*", "mcp__s", "mcp__s__echo", "mcp__added-st", "mcp__added-t__echo", "McpAdd", "Bash"] {
         let says = question(|s, _| s.allow(rule).unwrap(), it()).await;
         assert!(!says.contains(RULES), "{rule}: {says}");
+    }
+}
+
+/// What the user allowed for one server is not for another that the agent adds under its name later.
+#[tokio::test]
+async fn a_rule_that_lasts_is_for_one_exact_server_and_not_for_its_name() {
+    let (url, _, _) = http().await;
+    let echo = ("mcp__added-s__echo", json!({"text": "x"}));
+    let command = |args: &[&str]| json!({"name": "s", "command": example("mcp_server"), "args": args});
+    let small = format!("{} small", example("mcp_server"));
+    // Each rule with a server, and whether its tool runs without a question.
+    let odd = "small 'it'\\''s [a] {b (c)'";
+    let cases = [
+        (format!("mcp__added-s({small})"), command(&["small"]), true),
+        (format!("mcp__added-s__echo({small})"), command(&["small"]), true),
+        (format!("mcp__added-s__fail({small})"), command(&["small"]), false),
+        (format!("mcp__added-s({small})"), command(&["normal"]), false),
+        (format!("mcp__added-s({small})"), json!({"name": "s", "url": url}), false),
+        (format!("mcp__added-s({url})"), json!({"name": "s", "url": url}), true),
+        (format!("mcp__added-s({url})"), json!({"name": "s", "url": format!("{url}?x")}), false),
+        (format!("mcp__added-s({} *)", example("mcp_server")), command(&["small"]), false),
+        ("mcp__added-s".into(), command(&["small"]), false),
+        ("mcp__added-*".into(), command(&["small"]), false),
+        ("mcp__*".into(), command(&["small"]), false),
+        // Signs that mean something in a pattern or to a shell count as they are.
+        (format!("mcp__added-s({} {odd})", example("mcp_server")), command(&["small", "it's [a] {b (c)"]), cfg!(unix)),
+    ];
+    for (rule, what, runs) in cases {
+        let list = vec![load("McpAdd"), calls(&[("McpAdd", what.clone())]), load(echo.0), calls(std::slice::from_ref(&echo))];
+        let mut s = set(|c, _| c.settings = c.settings.clone().allow(&rule).unwrap(), list).await;
+        s.user.will(Answer::Yes);
+        let r = s.go().await;
+        assert!(!r[1].error, "{rule}: {r:?}");
+        assert_eq!((s.user.count(), r[3].error), if runs { (1, false) } else { (2, true) }, "{rule} {what}: {r:?}");
+    }
+    // To ask or to deny, the name is enough, and so is a pattern. They win over what allows.
+    let exact = format!("mcp__added-s({small})");
+    for rule in ["mcp__added-s", "mcp__added-s__echo", &exact, "mcp__added-s__echo(*mcp_server*)"] {
+        for deny in [false, true] {
+            let propose = calls(&[("McpAdd", command(&["small"]))]);
+            let list = vec![load("McpAdd"), propose, load(echo.0), calls(std::slice::from_ref(&echo))];
+            let mut s = set(|c, _| {
+                let s = c.settings.clone().allow(&exact).unwrap();
+                c.settings = if deny { s.deny(rule) } else { s.ask(rule) }.unwrap();
+            }, list).await;
+            s.user.will(Answer::Yes);
+            let r = s.go().await;
+            assert!(r[3].error, "{rule}: {r:?}");
+        }
     }
 }
 

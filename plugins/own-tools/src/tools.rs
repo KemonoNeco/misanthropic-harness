@@ -75,7 +75,7 @@ impl Draft {
                 "name": {"type": "string", "description": "Small letters, digits and _, without own_ before it"},
                 "about": {"type": "string", "description": "One line on what it does and when to use it"},
                 "script": {"type": "string", "description": format!("At most {SCRIPT} bytes, since the user reads all of it")},
-                "args": {"type": "object", "description": 
+                "args": {"type": "object", "description":
                     "Each argument with its schema: {\"word\": {\"type\": \"string\", \"description\": \"...\"}}"},
                 "needs": {"type": "array", "items": {"type": "string"}, "description": "The arguments that must be given"},
                 "calls": {"type": "array", "items": {"type": "string"}, "description":
@@ -485,7 +485,10 @@ impl Tool for Own {
             if has_key(&job, &text) {
                 return Output::error("The text of this tool holds a key or password now, so it did not run. Tell the user.");
             }
-            shared.agree(&text);
+            // Not with a yes that the user keeps in a setting: once they take that back, it counts no longer.
+            if job.says().is_some() {
+                shared.agree(&text);
+            }
             let knows = Arc::new(AtomicBool::new(false));
             shared.now().running.push((name, knows.clone()));
             let _running = Running(shared, knows.clone());

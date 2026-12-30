@@ -6,7 +6,7 @@
 //! is there at once, through ToolSearch, so the start of the prompt stays as it is.
 //!
 //! The yes is for the text and not for the name. The files are read again before each use, and one changed byte asks again. A yes ends
-//! with the session, unless the program passes on that its user keeps it, see [`OwnTools::keeping`]. Each version is kept.
+//! with the session, unless the program passes on that its user keeps it, see [`OwnTools::keeping_by`]. Each version is kept.
 
 mod files;
 mod text;
@@ -34,13 +34,16 @@ const DRAFTS: usize = 20;
 #[derive(Clone)]
 pub struct OwnTools {
     files: Files,
-    kept: HashSet<String>,
+    kept: Arc<Keeps>,
 }
+
+/// Whether the text with this fingerprint needs no yes in a new session.
+type Keeps = dyn Fn(&str) -> bool + Send + Sync;
 
 impl OwnTools {
     /// Keeps the tools in this folder, which must not lie in the project. They can only read, until the program says otherwise.
     pub fn new(folder: impl Into<PathBuf>) -> OwnTools {
-        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: HashSet::new() }
+        OwnTools { files: Files { folder: folder.into(), acts: false }, kept: Arc::new(|_| false) }
     }
 
     /// Lets tools also call those that change files and run commands. Each such call is still asked about as if the agent made it.
@@ -51,9 +54,21 @@ impl OwnTools {
 
     /// The texts that need no yes in a new session, by their [fingerprints](Saved::fingerprint). Take these only from a setting that
     /// the user made, and that no agent can change.
-    pub fn keeping(mut self, fingerprints: impl IntoIterator<Item = String>) -> OwnTools {
-        self.kept.extend(fingerprints);
+    pub fn keeping(self, fingerprints: impl IntoIterator<Item = String>) -> OwnTools {
+        let all: HashSet<String> = fingerprints.into_iter().collect();
+        self.keeping_by(move |print| all.contains(print))
+    }
+
+    /// The same, asked anew at each use of a tool, so that what the user takes back counts at once.
+    pub fn keeping_by(mut self, keeps: impl Fn(&str) -> bool + Send + Sync + 'static) -> OwnTools {
+        self.kept = Arc::new(keeps);
         self
+    }
+
+    /// Asks before each change to the tools. A session with this plugin does so by itself, and all others that could reach the folder
+    /// need it too.
+    pub fn keeps_from(&self, settings: &mut Settings) {
+        settings.guard(&self.files.folder);
     }
 }
 
@@ -64,6 +79,8 @@ pub struct Saved {
     pub version: u64,
     /// Of the exact text. See [`OwnTools::keeping`].
     pub fingerprint: String,
+    /// What the agent says that it does, in one line.
+    pub about: String,
     /// All of it as the user reads it, before they decide to keep their yes.
     pub text: String,
 }
@@ -74,9 +91,27 @@ pub fn saved(folder: &Path) -> Vec<Result<Saved, String>> {
     let all = files.names().into_iter().flat_map(|n| files.versions(&n).into_iter().map(move |v| (n.clone(), v)));
     let read = |(name, version): (String, u64)| {
         let t = files.read(&name, version)?;
-        Ok(Saved { name: format!("{PREFIX}{name}"), version, fingerprint: t.fingerprint(), text: t.question(&[]) })
+        let text = format!("{}{}", t.others().map(|o| o.to_string() + "\n").unwrap_or_default(), t.shown());
+        Ok(Saved { name: format!("{PREFIX}{name}"), version, fingerprint: t.fingerprint(), about: t.about.about, text })
     };
     all.map(read).collect()
+}
+
+/// Takes a tool away with all of its versions, for the user and never for an agent. Nothing is deleted: its files go to a folder in which
+/// no session looks for tools, and that one is given. In a session that runs, the tool fails from then on.
+pub fn remove(folder: &Path, name: &str) -> Result<PathBuf, String> {
+    let base = name.strip_prefix(PREFIX).unwrap_or(name);
+    let from = folder.join(format!("{PREFIX}{base}"));
+    if text::check_name(base).is_err() || !from.is_dir() {
+        return Err(format!("There is no tool {PREFIX}{base}."));
+    }
+    let gone = folder.join("removed");
+    let failed = |e: io::Error| format!("The tool could not be removed: {e}");
+    std::fs::create_dir_all(&gone).map_err(failed)?;
+    let free = (1..).map(|n| gone.join(format!("{PREFIX}{base}-{n}"))).find(|p| !p.exists());
+    let to = free.ok_or("The tool could not be removed.")?;
+    std::fs::rename(&from, &to).map_err(failed)?;
+    Ok(to)
 }
 
 /// A text that was not offered yet, or was declined. Its number always means this text.
@@ -122,7 +157,7 @@ struct Now {
 /// What the tools of one session share.
 struct Shared {
     files: Files,
-    kept: HashSet<String>,
+    kept: Arc<Keeps>,
     now: Mutex<Now>,
     /// Held while the drafts are saved, so that an older state never follows a newer one.
     saving: Mutex<()>,
@@ -138,7 +173,7 @@ impl Shared {
 
     fn has_yes(&self, text: &Text) -> bool {
         let print = text.fingerprint();
-        self.kept.contains(&print) || self.now().agreed.contains(&print)
+        (self.kept)(&print) || self.now().agreed.contains(&print)
     }
 
     fn agree(&self, text: &Text) {

@@ -71,6 +71,14 @@ const SMALL_PART: u64 = 20;
 /// settings, and no rule for one of those lets its tools run.
 pub(crate) const ADDED: &str = "added-";
 
+/// A word as a shell reads it, so that the guard finds in it what it would find in the same command.
+pub(super) fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_alphanumeric() || "@%+=:,./\\_-".contains(c);
+    // On Windows, a backslash stands in paths, and nothing else needs one here.
+    let plain = !word.is_empty() && word.chars().all(plain) && (cfg!(windows) || !word.contains('\\'));
+    if plain { word.into() } else { format!("'{}'", word.replace('\'', r"'\''")) }
+}
+
 /// An MCP server that the user set up, or that they agreed to while the session runs.
 #[derive(Clone)]
 pub struct Server {
@@ -88,6 +96,11 @@ pub struct Server {
     pub deferred: Option<bool>,
     /// The folder of the [browser](super::browser), if this is the server for that, which [`add`](super::browser::add) sets up.
     pub browser: Option<PathBuf>,
+    /// Whether an agent proposed it, and picked its name. Then only rules that also name [exactly](Server::exactly) this program or
+    /// address let its tools run, it gets no keys of the environment, and its resources can't be read. Default: `false`.
+    pub proposed: bool,
+    /// Where the program starts, if not in the project. It is made if it is not there. Default: `None`.
+    pub folder: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -101,7 +114,7 @@ pub enum At {
 impl Server {
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
-        Server { name: name.into(), at, connect_time, call_time, deferred: None, browser: None }
+        Server { name: name.into(), at, connect_time, call_time, deferred: None, browser: None, proposed: false, folder: None }
     }
 
     pub fn command(name: &str, program: &str, args: impl IntoIterator<Item = impl Into<String>>) -> Server {
@@ -118,6 +131,17 @@ impl Server {
         let (At::Command { env: list, .. } | At::Url { headers: list, .. }) = &mut self.at;
         list.push((key.into(), value.into()));
         self
+    }
+
+    /// Which program with which arguments this is, or which address. No two that differ in these have the same text. A program that is
+    /// proposed has its whole path here.
+    pub fn exactly(&self) -> String {
+        match &self.at {
+            At::Command { program, args, .. } => {
+                std::iter::once(program).chain(args).map(|w| quoted(w)).collect::<Vec<_>>().join(" ")
+            }
+            At::Url { url, .. } => url.clone(),
+        }
     }
 
     /// Two underscores separate the server from the tool. A name that has them, or could add to them, would let one
@@ -337,6 +361,8 @@ struct Connection {
     process: Option<Process>,
     /// Whether its tools open web pages, see [`super::browser`].
     browser: bool,
+    /// Which one it is, if the agent proposed it.
+    exactly: Option<String>,
 }
 
 /// What caused an error. The library's error for a failed request shows it but does not say that it is the cause.
@@ -439,8 +465,12 @@ async fn greet(
     let me = wire::ClientConfig::new(wire::ClientCapabilities::default(), me);
     let (service, process) = match s.at.clone() {
         At::Command { program, args, env } => {
-            let (project, inherited, browser) = (project.to_path_buf(), inherited.clone(), s.browser.clone());
+            let (inherited, browser) = (inherited.clone(), s.browser.clone());
+            let (project, own_folder) = (s.folder.clone().unwrap_or_else(|| project.into()), s.folder.is_some());
             let start = move || {
+                if own_folder {
+                    browser::make(&project).map_err(|e| format!("its folder {} can't be made: {e}", project.display()))?;
+                }
                 let Some(folder) = browser else { return Process::start(&program, &args, &env, &project, (&inherited, &[])) };
                 let folder = browser::prepare(&folder)?;
                 let own = env.iter().find(|(k, _)| k == "PATH").map(|(_, v)| v.into()).or_else(|| std::env::var_os("PATH"));
@@ -483,7 +513,8 @@ impl Connection {
             Err(old) if old.refused => greet(s, project, env, new).await.map_err(|_| old.why)?,
             other => other.map_err(|e| e.why)?,
         };
-        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process, browser: s.browser.is_some() };
+        let (browser, exactly) = (s.browser.is_some(), s.proposed.then(|| s.exactly()));
+        let c = Connection { name: s.name.clone(), call_time: s.call_time, private: s.private(), service, process, browser, exactly };
         let has_tools = c.service.peer_info().is_some_and(|i| i.capabilities.tools.is_some());
         let tools = if has_tools { c.service.list_all_tools().await } else { Ok(vec![]) };
         match tools {
@@ -578,12 +609,15 @@ pub(crate) async fn connect_with(
 ) -> (Vec<Arc<dyn Tool>>, Vec<String>) {
     let place = crate::store::project_name(project);
     let project = crate::settings::native(project);
+    // Not the keys that the user passes on to programs either: they were not for one that the agent picked.
+    let bare = env.0.bare();
     let one = |(i, s): (usize, &Server)| {
         let (s, before, project) = (s.clone(), &servers[..i], &project);
+        let own = (if s.proposed { &bare } else { env.0 }, env.1);
         async move {
             s.check(before)?;
             let late = || Err(format!("it did not answer within {} ms", s.connect_time.as_millis()));
-            let open = timeout(s.connect_time, Connection::open(&s, project, env)).await.unwrap_or_else(|_| late());
+            let open = timeout(s.connect_time, Connection::open(&s, project, own)).await.unwrap_or_else(|_| late());
             open.map_err(|e| s.private().clean(e))
         }
     };
@@ -630,7 +664,11 @@ pub(crate) async fn connect_with(
         };
         let list: Vec<Listed> = named(&s.name, list).into_iter().map(one).collect();
         if c.has_resources() {
-            with_resources.push(c.clone());
+            if s.proposed {
+                notes.push(format!("Of {}, the resources can't be read, only those of servers from the settings.", s.name));
+            } else {
+                with_resources.push(c.clone());
+            }
         }
         ready.push((c, list, s.deferred));
     }
@@ -893,7 +931,8 @@ impl Tool for McpTool {
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
         let opens = if self.server.browser { browser::opens(input)? } else { None };
-        Ok(Plan { always_ask: says.is_some(), says, opens, ..outside(input) })
+        let server = self.server.exactly.clone();
+        Ok(Plan { always_ask: says.is_some(), says, opens, server, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred
