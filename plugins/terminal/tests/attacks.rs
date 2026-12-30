@@ -136,12 +136,18 @@ async fn history_with_another_sign_is_not_typed() {
 async fn what_a_program_did_not_read_is_not_for_the_next() {
     let w = World::new();
     let (mut s, id) = w.open(&same).await;
-    s.quick(id, "sleep 3", 0).await;
-    let mut lines = vec!["a".repeat(3900); 6];
+    // It reads nothing, and ends once all was typed, however long that takes.
+    w.file("waits.sh", "while [ ! -e typed ]; do sleep 0.1; done\n");
+    s.quick(id, "bash waits.sh", 0).await;
+    let mut lines = vec!["touch m".to_string()];
+    lines.extend(vec!["a".repeat(3900); 6]);
     lines.push("touch m".into());
+    let mut taken = 0;
     for l in lines {
-        s.quick(id, &l, 0).await;
+        taken += usize::from(!s.quick(id, &l, 0).await.error);
     }
+    assert!(taken > 0, "nothing was typed for the program at all");
+    w.file("typed", "");
     s.call("TerminalRead", json!({"terminal": id, "wait_ms": 6000})).await;
     let r = s.quick(id, "bash --norc", 3000).await;
     println!("{} ... {}", r.text.len(), &r.text[r.text.len().saturating_sub(200)..]);

@@ -1039,9 +1039,16 @@ async fn commands_in_one_folder_run_one_after_another() {
         }
     };
     let (_, seen, apart) = tokio::join!(
-        run(&a, "mkdir sub/.git; touch sub/busy; sleep 6; rm sub/busy"),
+        // It goes on until the other folder had its turn, however slow this computer is, and gives up if that one waits for it.
+        run(&a, "mkdir sub/.git; touch sub/busy; sleep 6; i=0; while [ ! -e free ] && [ $i -lt 60 ]; do sleep 1; i=$((i+1)); done; rm sub/busy"),
         async { begun().await; run(&b, "ls -A; echo done").await },
-        async { begun().await; run(&c, "true").await; top.join("sub/busy").exists() },
+        async {
+            begun().await;
+            run(&c, "true").await;
+            let is_busy = top.join("sub/busy").exists();
+            std::fs::write(top.join("free"), "").unwrap();
+            is_busy
+        },
     );
     // What the first one made and may not is away by then, and is not told to the second one as its own.
     assert!(seen.contains("done") && !seen.contains("busy") && !seen.lines().any(|l| l == ".git") && !seen.contains("another name"), "{seen}");

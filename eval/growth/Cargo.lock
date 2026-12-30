@@ -1301,6 +1301,7 @@ dependencies = [
 name = "misan-harness"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "base64",
  "encoding_rs",
  "flate2",
