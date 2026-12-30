@@ -423,7 +423,7 @@ fn all_agents_of_a_purpose_share_its_money() {
     assert!(bill <= LIMIT, "the service wants {bill}");
     assert_eq!((went, refused, failed, requests), (59, 41, 0, 59), "{bill}");
     let (purpose, month) = counts(place, home.path());
-    assert_eq!((purpose.spent(), purpose.limit, purpose.ran_out), (bill, LIMIT, true));
+    assert_eq!((purpose.spent(), purpose.limit, purpose.ran_out), (bill, Some(LIMIT), true));
     assert_eq!((month.spent(), &month.models), (bill, &purpose.models));
     assert!(month.models.values().all(|u| u.requests > 0 && u.unknown == 0) && month.models.len() == 2, "{month}");
 }

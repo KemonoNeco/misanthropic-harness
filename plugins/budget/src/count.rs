@@ -5,7 +5,7 @@
 //! there later, neither count is whole any more, so nothing goes out until the user has seen to it.
 
 use crate::price::{Money, Price};
-use crate::purpose::{spent, text_name, Purpose, Purse};
+use crate::purpose::{is_stuck, of_month, spent, text_name, News, Purpose, Purse};
 use misan_database::{Database, Error, Shared};
 use misan_harness::layers;
 use misan_harness::model::Usage;
@@ -190,8 +190,8 @@ impl State {
 pub(crate) enum No {
     /// It could cost this much, and only so much is left.
     Limit { price: Money, left: Money },
-    /// Too little is left for its purpose or of the month. `tell` if the user has to hear why.
-    Out { why: String, tell: bool },
+    /// Too little is left for its purpose or of the month.
+    Out { why: String, news: News },
     /// The same, but only until requests end that are under way.
     Busy(String),
     Failed(String),
@@ -257,10 +257,11 @@ impl Budget {
         day
     }
 
-    /// Sets how much may be spent for a purpose, such as a goal. What was spent for it so far stays. The limit of the month holds too.
-    /// This is for the user to say, never for an agent. It waits for the database.
-    pub fn limit_for(&self, purpose: &str, limit: Money) -> Result<(), String> {
-        let name = text_name(purpose)?;
+    /// Sets how much may be spent for a purpose, such as a goal. What was spent for it so far stays. The limit of the month holds too, and
+    /// with `None` it is the only one. As long as nothing was set, nothing goes out for the purpose, so that none is without a limit by
+    /// mistake. This is for the user to say, never for an agent. It waits for the database.
+    pub fn limit_for(&self, purpose: &str, limit: impl Into<Option<Money>>) -> Result<(), String> {
+        let (name, limit) = (text_name(purpose)?, limit.into());
         let set = |before: &str| {
             let mut purse = Purse::read(before)?;
             purse.set(limit);
@@ -279,10 +280,12 @@ impl Budget {
             Err(Error::Other("It has no limit.".into()))
         };
         let purse = self.0.db.shared(&text_name(purpose)?, none).and_then(|c| c.read());
-        if !is_there {
+        // If the line broke, another program can have set it before the second try.
+        if !is_there && purse.is_err() {
             return Ok(None);
         }
-        purse.and_then(|t| Purse::read(&t)).map(|p| Some(p.show(purpose))).map_err(cant)
+        let month = of_month(&self.now(), self.0.limit);
+        purse.and_then(|t| Purse::read(&t)).map(|p| Some(p.show(purpose, &month))).map_err(cant)
     }
 
     /// Takes the highest price of a request. It goes back if the request does not go out after all. Also gives a text for the user
@@ -321,29 +324,32 @@ impl Budget {
             if let Some(name) = purpose {
                 let Some(p) = &mut purse else {
                     let why = format!("no limit is set for {name}, so nothing is sent for it that costs money.");
-                    return (warning, Err(No::Out { why, tell: false }));
+                    return (warning, Err(No::Out { why, news: News::Nothing }));
                 };
                 // Without what is under way, since most of that will cost far less than what was taken for it.
-                let of_month = limit.minus(s.months.get(&month).map(|m| spent(&m.models)).unwrap_or_default());
-                let own = p.limit.minus(spent(&p.models));
-                let open: Money = p.open.values().map(|o| o.price).sum();
-                let out = if p.limit.is_zero() || price > own {
-                    Some((None, own, p.limit, name))
-                } else if price > of_month {
-                    Some((Some(month.as_str()), of_month, limit, month.as_str()))
+                let stuck = |o: &&Open| is_stuck(o.since, now);
+                let of_this = |o: &&Open| o.month == month;
+                let stuck_month: Money = s.open.values().filter(of_this).filter(stuck).map(|o| o.price).sum();
+                let left_month = limit.minus(s.months.get(&month).map(|m| spent(&m.models)).unwrap_or_default()).minus(stuck_month);
+                let own = p.limit.map(|l| (l.minus(spent(&p.models)).minus(p.open.values().filter(stuck).map(|o| o.price).sum()), l));
+                let open: Money = p.open.values().filter(|o| !stuck(o)).map(|o| o.price).sum();
+                let out = if let Some((left, limit)) = own.filter(|(left, limit)| limit.is_zero() || price > *left) {
+                    Some((None, left, limit, name))
+                } else if price > left_month {
+                    Some((Some(of_month(&month, limit)), left_month, limit, month.as_str()))
                 } else {
                     None
                 };
                 if let Some((which, left, limit, of)) = out {
                     let why = format!("the next request for {name} can cost {price}, and {left} are left of the {limit} for {of}.");
-                    return (warning, Err(No::Out { why, tell: p.is_out(which, hears) }));
+                    return (warning, Err(No::Out { why, news: p.is_out(price, which, hears) }));
                 }
-                if price > own.minus(open) || price > left {
+                if own.is_some_and(|(own, _)| price > own.minus(open)) || price > left {
                     let why = format!("this request can cost {price}, and requests that are still under way could use up what is left for {name}.");
                     return (warning, Err(No::Busy(why)));
                 }
-                p.ran_out = false;
-                // In both counts it is the same number, also if one of them was made anew.
+                p.goes_out(price);
+                // In both counts it is the same number, and here none is used again.
                 s.next = s.next.max(p.last);
                 p.last = s.next + 1;
             }
@@ -638,6 +644,46 @@ mod tests {
             assert!(take(&next, 3).is_ok());
             assert_eq!(next.this_month().unwrap().spent(), Money::dollars(7));
         }
+    }
+
+    #[test]
+    fn a_purpose_gets_back_what_did_not_go_out_and_does_not_wait_long_for_a_program_that_died() {
+        let dir = tempfile::tempdir().unwrap();
+        let hour = 60 * 60;
+        let first = at(dir.path(), EVE - 3 * DAY, 0);
+        first.limit_for("g", Money::dollars(5)).unwrap();
+        let take = |b: &Budget| b.reserve_for("g", true, "m", "s", Money::dollars(5)).1;
+        drop(take(&first).ok().unwrap());
+        let mut sent = take(&first).ok().unwrap();
+        sent.sent();
+        assert!(matches!(take(&first), Err(No::Busy(_))));
+        // Nothing of it runs any more, not even what tidies up.
+        std::mem::forget(sent);
+        // Also if its clock was wrong.
+        for later in [EVE - 3 * DAY + 2 * hour, EVE - DAY, EVE - 9 * DAY] {
+            assert!(matches!(take(&at(dir.path(), later, 0)), Err(No::Out { .. })), "{later}");
+        }
+        let next = at(dir.path(), EVE, 0);
+        assert!(take(&next).is_err());
+        assert_eq!(next.purpose("g").unwrap().unwrap().spent(), Money::dollars(5));
+        // It is closed for good.
+        let text = next.0.db.shared("budget for g", || unreachable!()).unwrap().read().unwrap();
+        assert!(Purse::read(&text).unwrap().open.is_empty(), "{text}");
+    }
+
+    #[test]
+    fn a_month_that_ran_out_is_over_in_the_next_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = at(dir.path(), EVE, 0);
+        b.limit_for("g", Money::dollars(100)).unwrap();
+        let take = |b: &Budget, dollars| b.reserve_for("g", true, "m", "s", Money::dollars(dollars)).1;
+        let mut sent = take(&b, 10).ok().unwrap();
+        sent.sent();
+        sent.lost().unwrap();
+        assert!(take(&b, 1).is_err() && b.purpose("g").unwrap().unwrap().ran_out);
+        let next = at(dir.path(), EVE + DAY, 0);
+        assert!(!next.purpose("g").unwrap().unwrap().ran_out);
+        assert!(take(&next, 1).is_ok());
     }
 
     #[test]

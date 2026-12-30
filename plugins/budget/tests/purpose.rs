@@ -133,7 +133,7 @@ async fn each_purpose_has_its_own_money_and_what_is_for_none_only_counts_for_the
     assert_eq!(of(&b).spent(), Money::default());
     for (name, went) in [(GOAL, 2), ("goal 77", 3), ("Goal 7", 1)] {
         assert_eq!(asks(&paid(&b, &service, name), 5).await.0, went, "{name}");
-        assert_eq!(b.purpose(name).unwrap().unwrap().left(), Money::default(), "{name}");
+        assert_eq!(b.purpose(name).unwrap().unwrap().left(), Some(Money::default()), "{name}");
     }
     assert_eq!((service.asked(), b.this_month().unwrap().spent()), (11, Money::cents(11)));
     // Money for none is not kept back by that of a purpose that ran out.
@@ -154,6 +154,19 @@ async fn the_limit_of_the_month_holds_if_it_is_the_lower_one() {
 }
 
 #[tokio::test]
+async fn the_user_can_say_that_only_the_limit_of_the_month_holds() {
+    let (home, service) = (tempfile::tempdir().unwrap(), Arc::<Service>::default());
+    let b = open(testing::place(home.path()), home.path(), Money::cents(4));
+    b.limit_for(GOAL, None).unwrap();
+    let (went, why) = asks(&paid(&b, &service, GOAL), 6).await;
+    assert!(went == 4 && why.contains("left of the $0.04 for 20"), "{why}");
+    assert_eq!((of(&b).spent(), of(&b).left(), b.this_month().unwrap().spent()), (Money::cents(4), None, Money::cents(4)));
+    // What went out before counts once there is a limit.
+    b.limit_for(GOAL, Money::cents(4)).unwrap();
+    assert_eq!(of(&b).left(), Some(Money::default()));
+}
+
+#[tokio::test]
 async fn what_was_spent_stays_over_a_restart_and_when_the_limit_changes() {
     let (home, service) = (tempfile::tempdir().unwrap(), Arc::<Service>::default());
     let mut own = Own::new("purpose-restart");
@@ -164,13 +177,13 @@ async fn what_was_spent_stays_over_a_restart_and_when_the_limit_changes() {
     own.stop();
     own.start();
     let b = open(own.place(), home.path(), MONTH);
-    assert_eq!((of(&b).spent(), of(&b).limit), (Money::cents(2), Money::cents(3)));
+    assert_eq!((of(&b).spent(), of(&b).limit), (Money::cents(2), Some(Money::cents(3))));
     // A program that starts again says the limit once more, and that gives nothing.
     b.limit_for(GOAL, Money::cents(3)).unwrap();
     assert_eq!(asks(&paid(&b, &service, GOAL), 4).await.0, 1);
     assert!(of(&b).ran_out);
     b.limit_for(GOAL, Money::cents(5)).unwrap();
-    assert_eq!((of(&b).ran_out, of(&b).left()), (false, Money::cents(2)));
+    assert_eq!((of(&b).ran_out, of(&b).left()), (false, Some(Money::cents(2))));
     assert_eq!(asks(&paid(&b, &service, GOAL), 4).await.0, 2);
     // Below what is spent, nothing more.
     b.limit_for(GOAL, Money::cents(1)).unwrap();
@@ -220,14 +233,19 @@ async fn a_damaged_count_stops_its_own_purpose_alone() {
     b.limit_for("goal 8", Money::cents(9)).unwrap();
     assert_eq!(asks(&paid(&b, &service, GOAL), 1).await.0, 1);
     // One in which the sum is missing would give the whole limit once more.
-    for text in ["", "{", "{}", r#"{"limit": 90000000000}"#] {
+    for text in ["", "{", "{}", r#"{"limit": 90000000000}"#, r#"{"models": {}, "open": {}, "last": 0, "told": [], "ran_out": false}"#] {
         beside(&testing::place(home.path()), &format!("UPDATE misan.shared SET data = '{text}' WHERE name = 'budget for goal 7'"));
         let (went, why) = asks(&paid(&b, &service, GOAL), 1).await;
         assert!(went == 0 && why.contains("can't be read"), "{why}");
         assert!(b.purpose(GOAL).is_err() && b.limit_for(GOAL, MONTH).is_err());
     }
+    // Also one in which only what a model cost is missing.
+    b.limit_for("goal 9", Money::cents(2)).unwrap();
+    assert_eq!(asks(&paid(&b, &service, "goal 9"), 1).await.0, 1);
+    beside(&testing::place(home.path()), "UPDATE misan.shared SET data = (data::jsonb #- '{models,cloud,cost}')::text WHERE name = 'budget for goal 9'");
+    assert_eq!(asks(&paid(&b, &service, "goal 9"), 1).await.0, 0);
     assert_eq!(asks(&paid(&b, &service, "goal 8"), 1).await.0, 1);
-    assert_eq!((b.this_month().unwrap().spent(), service.asked()), (Money::cents(2), 2));
+    assert_eq!((b.this_month().unwrap().spent(), service.asked()), (Money::cents(3), 3));
 }
 
 /// The model of a session, and what the user hears of it.
@@ -298,4 +316,75 @@ async fn what_is_under_way_holds_its_room_and_that_is_not_called_gone() {
     assert!(e.kind == ErrorKind::RateLimit && e.unread && e.message.contains("under way"), "{e:?}");
     assert!(!of(&b).ran_out && _session.1.lock().unwrap().is_empty());
     assert_eq!(slow.asked(), 1);
+}
+
+/// Of a limit that is too small for one request, others can still go out. So that is told apart from one that is used up.
+#[tokio::test]
+async fn a_request_that_is_too_large_is_told_as_such_and_the_end_is_told_when_it_comes() {
+    let (home, service) = (tempfile::tempdir().unwrap(), Arc::<Service>::default());
+    let b = budget(home.path());
+    b.limit_for(GOAL, Money::cents(3)).unwrap();
+    let small = paid(&b, &service, GOAL);
+    let large = Paid::new("cloud", "s.example", service.clone(), b.clone(), PRICE).holds(50_000).replies(50_000).for_purpose(GOAL);
+    let (one, two) = (in_session(small.clone(), true).await, in_session(large.clone(), true).await);
+    let heard = || [&one, &two].iter().flat_map(|s| std::mem::take(&mut *s.1.lock().unwrap())).collect::<Vec<_>>();
+    assert_eq!(asks(&large, 2).await.0, 0);
+    let told = heard();
+    assert!(told.len() == 1 && told[0].contains("Smaller ones still go out"), "{told:?}");
+    assert_eq!((asks(&small, 1).await.0, asks(&large, 1).await.0, asks(&small, 5).await.0), (1, 0, 2));
+    let told = heard();
+    assert!(told.len() == 1 && told[0].contains("No request goes out for this any more"), "{told:?}");
+    assert_eq!((asks(&large, 2).await.0, asks(&small, 2).await.0, heard().len()), (0, 0, 0));
+}
+
+#[tokio::test]
+async fn the_user_hears_of_it_also_if_the_turn_is_stopped_just_then() {
+    let (home, service) = (tempfile::tempdir().unwrap(), Arc::<Service>::default());
+    let b = budget(home.path());
+    b.limit_for(GOAL, Money::cents(1)).unwrap();
+    let paid = paid(&b, &service, GOAL);
+    let session = in_session(paid.clone(), true).await;
+    assert_eq!(asks(&paid, 1).await.0, 1);
+    assert!(futures::poll!(Box::pin(ask(&paid))).is_pending());
+    let told = async {
+        while session.1.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), told).await.expect("nobody was told");
+    assert_eq!((asks(&paid, 5).await.0, session.1.lock().unwrap().len()), (0, 1));
+}
+
+#[tokio::test]
+async fn a_higher_limit_for_the_month_that_runs_out_too_is_news() {
+    let (home, service) = (tempfile::tempdir().unwrap(), Arc::<Service>::default());
+    for (limit, went) in [(2, 2), (4, 2)] {
+        let b = open(testing::place(home.path()), home.path(), Money::cents(limit));
+        b.limit_for(GOAL, MONTH).unwrap();
+        assert!(!of(&b).ran_out, "the limit is another one now");
+        let paid = paid(&b, &service, GOAL);
+        let session = in_session(paid.clone(), true).await;
+        assert_eq!(asks(&paid, 5).await.0, went);
+        assert_eq!((session.1.lock().unwrap().iter().filter(|t| t.contains("goal 7")).count(), of(&b).ran_out), (1, true));
+    }
+}
+
+/// Such as a turn that the user stops.
+#[tokio::test]
+async fn a_request_that_is_given_up_after_it_went_out_stays_in_both_counts() {
+    let home = tempfile::tempdir().unwrap();
+    let b = budget(home.path());
+    b.limit_for(GOAL, Money::cents(2)).unwrap();
+    let slow = Arc::new(Service { takes: Duration::from_secs(60), ..Service::default() });
+    let paid = paid(&b, &slow, GOAL);
+    tokio::select! {
+        _ = ask(&paid) => panic!("it answers too soon"),
+        () = async {
+            begun(&slow).await;
+            // It counts while it is under way too.
+            assert_eq!((of(&b).spent(), of(&b).models["cloud"].unknown), (Money::cents(1), 1));
+        } => {}
+    }
+    let (purpose, month) = (of(&b), b.this_month().unwrap());
+    assert_eq!((purpose.spent(), month.spent(), purpose.models), (Money::cents(1), Money::cents(1), month.models));
 }

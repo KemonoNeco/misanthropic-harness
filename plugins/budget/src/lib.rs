@@ -27,7 +27,8 @@ pub use count::{Budget, Month, Used};
 pub use price::{Money, Price};
 pub use purpose::Purpose;
 
-use crate::count::No;
+use crate::count::{No, Reserved};
+use crate::purpose::News;
 use futures::future::BoxFuture;
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Events, Plugin, Registry};
@@ -99,36 +100,42 @@ impl Paid {
         }
     }
 
+    fn reserve(&self, price: Money) -> Result<Reserved, No> {
+        let hears = self.events().as_ref().is_some_and(Events::is_heard);
+        let (warning, taken) = match &self.purpose {
+            Some(p) => self.budget.reserve_for(p, hears, &self.name, &self.service, price),
+            None => self.budget.reserve(&self.name, &self.service, price),
+        };
+        self.tell(Ok(warning));
+        if let (Err(No::Out { why, news }), Some(e)) = (&taken, &*self.events()) {
+            let (begin, end, what) = match news {
+                News::Nothing => return taken,
+                News::Gone => ("No request goes out for this any more: ", "", "used up"),
+                News::TooLarge => ("A request did not go out: ", " Smaller ones still go out as long as there is room for them.", "too large"),
+            };
+            e.tell(&format!("{begin}{why}{end}"), json!({"budget": what, "purpose": self.purpose}));
+        }
+        taken
+    }
+
     async fn send(&self, r: Request<'_>, heard: &mut Heard<'_>) -> Result<Reply, ModelError> {
         // Asking again would not help, so it counts as rejected.
         let no = |why: String| ModelError::new(ErrorKind::Rejected, format!("Nothing was sent: {why}"));
         let most = r.max_output.map_or(self.max_output, |m| m.min(self.max_output));
         let r = Request { max_output: Some(most), ..r };
         let price = self.price.highest(most_tokens(&r).min(self.window), most.into());
-        let (budget, name, service) = (self.budget.clone(), self.name.clone(), self.service.clone());
-        let (purpose, hears) = (self.purpose.clone(), self.events().as_ref().is_some_and(Events::is_heard));
-        let taken = blocking(move || match purpose {
-            Some(p) => budget.reserve_for(&p, hears, &name, &service, price),
-            None => budget.reserve(&name, &service, price),
-        });
-        let taken = taken.await;
-        let (warning, taken) = taken.unwrap_or_else(|why| (None, Err(No::Failed(why))));
-        self.tell(Ok(warning));
+        let paid = self.clone();
+        // Tells the user there too. If the turn is stopped meanwhile, that still runs to its end, and what is told once is not lost.
+        let taken = blocking(move || paid.reserve(price)).await.unwrap_or_else(|why| Err(No::Failed(why)));
         let mut taken = match taken {
             Ok(taken) => taken,
             Err(No::Limit { price, left }) => {
                 let limit = self.budget.limit();
                 return Err(no(format!("this request can cost {price}, and {left} are left of the {limit} for this month.")));
             }
-            Err(No::Out { why, tell }) => {
-                if let (true, Some(e)) = (tell, &*self.events()) {
-                    e.tell(&format!("No request goes out for this any more: {why}"), json!({"budget": "used up", "purpose": self.purpose}));
-                }
-                return Err(no(why));
-            }
             // Like a service that is busy, so whoever asks tries again after a while.
             Err(No::Busy(why)) => return Err(ModelError { unread: true, ..ModelError::new(ErrorKind::RateLimit, format!("Nothing was sent: {why}")) }),
-            Err(No::Failed(why)) => return Err(no(why)),
+            Err(No::Out { why, .. } | No::Failed(why)) => return Err(no(why)),
         };
         taken.sent();
         let mut said = false;

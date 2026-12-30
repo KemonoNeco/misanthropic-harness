@@ -582,3 +582,26 @@ fn two_texts_change_together_or_not_at_all() {
     });
     assert_eq!((theirs.read().unwrap().as_str(), its.read().unwrap().as_str()), ("42", "40"));
 }
+
+#[test]
+fn whoever_changes_the_second_of_two_texts_alone_waits_for_the_others() {
+    let (_dir, place) = place();
+    let db = Database::open(place.clone()).unwrap();
+    db.shared("count", zero).unwrap();
+    let its = db.shared("its", zero).unwrap();
+    std::thread::scope(|s| {
+        for n in 0..4 {
+            let db = Database::open(place.clone()).unwrap();
+            s.spawn(move || {
+                let (count, its) = (db.shared("count", zero).unwrap(), db.shared("its", zero).unwrap());
+                for _ in 0..40 {
+                    let both = |_: &str, its: Option<&str>| add(its.unwrap()).map(|(new, said)| (None, new, said));
+                    if n % 2 == 0 { count.change_two("its", both).unwrap() } else { its.change(add).unwrap() };
+                }
+            });
+        }
+    });
+    assert_eq!(its.read().unwrap(), "160");
+    // It can't be both of the two.
+    assert!(its.change_two("its", add_two).is_err());
+}

@@ -104,6 +104,9 @@ impl Shared {
     pub fn change_two(
         &self, other: &str, mut step: impl FnMut(&str, Option<&str>) -> Result<Two, Error>,
     ) -> Result<String, Error> {
+        if other == self.name {
+            return Err(Error::Other(format!("{other:?} can't be both of the two texts.")));
+        }
         self.once(None, |w, data| {
             let its = w.rows(TAKE, &[&other])?.first().map(|r| r.get::<_, String>(0));
             let (new, its_new, answer) = step(data, its.as_deref())?;

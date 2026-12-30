@@ -667,3 +667,35 @@ fn a_link_that_leads_nowhere_does_not_count_as_what_it_lies_in() {
         assert!(w.clearance.session(false).counts(&[w.at("project").join(path)]).is_err(), "{path}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn what_the_harness_keeps_is_known_also_if_it_was_made_later_behind_a_link() {
+    let w = World::new();
+    std::fs::create_dir(w.at("project/home")).unwrap();
+    std::os::unix::fs::symlink(w.at("project/home"), w.at("link")).unwrap();
+    let store = w.at("link").join("store");
+    let db = Database::open(testing::place(w.dir.path())).unwrap();
+    let c = Clearance::open(&db, "clearance", Some(&w.at("lists")), std::slice::from_ref(&store)).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    c.session(false).counts(&[w.at("private")]).unwrap();
+    let session = c.session(false);
+    session.counts(&[store]).unwrap();
+    let cloud = model("cloud", vec![]);
+    let e = say(&mut session::start(session.guards(w.config(&cloud), service)).await.unwrap(), SECRET).await.unwrap_err();
+    assert!(e.contains("private") && cloud.sent().is_empty(), "{e}");
+}
+
+/// Somebody hands over the text all the same.
+#[tokio::test]
+async fn a_folder_counts_also_if_that_could_not_be_saved() {
+    let w = World::new();
+    let session = w.clearance.session(false);
+    let cloud = model("cloud", vec![]);
+    let mut agent = session::start(session.guards(w.config(&cloud), service)).await.unwrap();
+    let before = testing::ask(&testing::place(w.dir.path()), "SELECT data FROM misan.shared WHERE name = 'clearance'").remove(0);
+    damage(&w);
+    assert!(session.counts(&[w.at("private")]).is_err());
+    testing::beside(&testing::place(w.dir.path()), &format!("UPDATE misan.shared SET data = '{before}' WHERE name = 'clearance'"));
+    assert!(say(&mut agent, SECRET).await.is_err() && cloud.sent().is_empty());
+}
