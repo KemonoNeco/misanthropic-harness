@@ -276,7 +276,8 @@ impl Task {
         let can = finished(&graph);
         let digests = graph.nodes.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
         let short = short_for(&graph, &digested, &digests);
-        let mut parts: BTreeMap<(bool, BTreeSet<PathBuf>), Vec<(Node, i64)>> = BTreeMap::new();
+        // By whether it is a digest itself, and by its folders outside of the project.
+        let mut parts = BTreeMap::<_, Vec<(Node, i64)>>::new();
         for n in graph.nodes.into_iter().filter(|n| can.contains(&n.id) && (n.kind != Kind::Digest || short.contains_key(&n.id))) {
             let Some(stamp) = old.get(&n.id) else { continue };
             // All who work on the task may see the project, whatever they read in it.
