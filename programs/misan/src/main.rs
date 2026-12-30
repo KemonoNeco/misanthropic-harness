@@ -323,6 +323,10 @@ impl Args {
         if let Some(folder) = kept_in() {
             settings = misan_tui::requests::keeps_from(settings, &folder)?;
         }
+        if let Some(home) = self.sessions.as_deref().map(std::path::absolute).transpose()?.as_deref().and_then(Path::parent) {
+            // It says whether Claude Code and Codex may change these goals through `misan-bridge`, whose home this is.
+            settings.close(&home.join("bridge").join("settings.json"));
+        }
         let recorder = self.record.as_deref().map(|folder| recorder(folder, &mut settings)).transpose()?;
         let mut config = Config::new(model, settings, Arc::new(Nobody));
         config.record = recorder.unwrap_or_else(Recorder::off);
@@ -751,6 +755,27 @@ mod tests {
             let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
             let call = ToolCall { id: format!("c{i}"), name: name.into(), input };
             assert!(guard.clear(tool, &call, i as u64 + 1).await.is_err(), "{:?}", call.input);
+        }
+    }
+
+    /// Goals lie with the sessions, and so does what lets `misan-bridge` change them.
+    #[tokio::test]
+    async fn no_session_can_allow_changes_through_the_bridge() {
+        let dir = misan_testkit::home();
+        let project = dir.path().join("p");
+        std::fs::create_dir(&project).unwrap();
+        let (sessions, file) = (dir.path().join("sessions"), dir.path().join("bridge/settings.json"));
+        let args = read(&["--model", "m", "--url", "http://127.0.0.1:1/v1", "--project", project.to_str().unwrap(), "--sessions", sessions.to_str().unwrap(),
+                          "--allow", "Bash", "--allow", "Write"]).unwrap();
+        let mut guard = misan_harness::guard::Guard::new(Program::config(&args, None).unwrap().settings, Arc::new(Agrees));
+        guard.new_turn("do the work");
+        let input = |path: &Path| [("Write", serde_json::json!({"file_path": path, "content": "{}"})), ("Bash", serde_json::json!({"command": format!("echo x > {}", path.display())}))];
+        for (path, refused) in [(file, true), (project.join("a"), false)] {
+            for (i, (name, input)) in input(&path).into_iter().enumerate() {
+                let tool = misan_harness::tools::base().into_iter().find(|t| t.spec().name == name).unwrap();
+                let call = ToolCall { id: format!("{refused}{i}"), name: name.into(), input };
+                assert_eq!(guard.clear(tool, &call, i as u64 + 1).await.is_err(), refused, "{:?}", call.input);
+            }
         }
     }
 
