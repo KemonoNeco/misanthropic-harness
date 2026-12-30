@@ -24,6 +24,8 @@ const FILES: usize = 100;
 const FACTS: usize = 50;
 /// The last looks at one goal.
 const TRIES: usize = 5;
+/// Work items that are listed.
+const ITEMS: usize = 40;
 const LINE: usize = 200;
 
 /// How a task stands, for the user. No model gets it, since nothing says where its texts come from.
@@ -39,6 +41,8 @@ pub struct Report {
     pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
+    /// Each of them with its state and the beginning of its text, the oldest first.
+    pub work: Vec<(NodeId, State, String)>,
     /// How far the map was gone through, and how many finds wait outside of what the user allowed.
     pub covered: Vec<Covered>,
     pub outside: usize,
@@ -122,6 +126,7 @@ impl View {
             looks,
             stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
+            work: of(Kind::Item).filter(|n| n.state != State::Dropped).map(|n| (n.id, n.state, short(&in_one_line(n.text.trim()), LINE))).collect(),
             covered: graph.coverage(),
             outside: graph.things.iter().filter(|t| t.outside).count(),
             said: last.remove("said").unwrap_or_default(),
@@ -296,6 +301,17 @@ impl fmt::Display for Report {
         }
         if self.items.1 > 0 {
             writeln!(f, "Work items: {} of {} done.", self.items.0, self.items.1)?;
+            // What is not done yet says more, so of many that are done the first are left out.
+            let skip = self.work.len().saturating_sub(ITEMS).min(self.items.0);
+            let mut done = 0;
+            let is_told = |(_, state, _): &&(NodeId, State, String)| {
+                done += usize::from(*state == State::Done);
+                *state != State::Done || done > skip
+            };
+            self.work.iter().filter(is_told).take(2 * ITEMS).try_for_each(|(id, state, text)| writeln!(f, "- #{id} [{state}] {text}"))?;
+            if skip > 0 {
+                writeln!(f, "- and {skip} more that are done")?;
+            }
         }
         if !self.covered.is_empty() {
             writeln!(f, "What was found: {}.", self.covered.iter().map(Covered::to_string).collect::<Vec<_>>().join("; "))?;

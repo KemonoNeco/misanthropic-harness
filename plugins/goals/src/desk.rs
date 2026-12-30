@@ -312,7 +312,7 @@ impl Order {
     /// What the user can type, with what it does.
     pub const ALL: [(&'static str, &'static str); 16] = [
         ("", "all goals"),
-        ("set TEXT", "a new goal. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
+        ("set TEXT", "a new goal, also without the word set. Lines below it can say more: check: COMMAND, criterion: TEXT, freeze: PATH, rounds: 30"),
         ("suggest TEXT", "the same, but a model first suggests how to tell that it is reached"),
         ("start [1 3]", "begin with what was shown, or with only these of what was suggested. 0 is none of them"),
         ("show [N] [all | #12]", "how a goal stands, or all that was done and found for it, or one part of that by its number"),
@@ -380,6 +380,8 @@ impl Order {
             "hold" => limit(true)?,
             "drop" => limit(false)?,
             "let-run" => Order::LetRun,
+            // A sentence is a goal. One or two words can be a mistake in typing, and that must not begin something.
+            _ if text.split_whitespace().nth(2).is_some() && number(rest.split_whitespace().next().unwrap_or_default()).is_none() => Order::Set(Wanted::read(text)?),
             _ => return Err(format!("There is no {word:?} for goals. A new one begins with set.\n{}", Order::help(""))),
         })
     }
