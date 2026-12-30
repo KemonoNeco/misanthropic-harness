@@ -15,6 +15,8 @@ const SAID: usize = 6_000;
 /// Bytes of what a look said, and of its end by which it is known again in another text.
 const LOOK: usize = 1_500;
 const SAME: usize = 200;
+/// Items that are blocked, of which the last ones are named.
+const STUCK: usize = 5;
 /// Files that are named under each heading.
 const FILES: usize = 100;
 
@@ -31,6 +33,8 @@ pub struct Report {
     pub looks: Vec<(NodeId, String)>,
     /// How many work items are done, and how many there are without those that were dropped.
     pub items: (usize, usize),
+    /// Why items are blocked, in the words of whoever was at them. That can be what a worker needs from the user.
+    pub stuck: Vec<(NodeId, String)>,
     /// What the agent said last. It is its own word: only a goal that is proven is reached.
     pub said: String,
     /// The saved session that works on it, or did last. A program goes on with that one.
@@ -97,6 +101,7 @@ impl View {
             criteria: of(Kind::Goal).flat_map(|g| graph.criteria(g.id).into_iter().map(|c| (g.id, c.clone()))).collect(),
             goals: of(Kind::Goal).cloned().collect(),
             looks,
+            stuck: of(Kind::Item).filter(|n| n.state == State::Blocked && !n.why.trim().is_empty()).map(|n| (n.id, n.why.trim().into())).collect(),
             items: (of(Kind::Item).filter(|n| n.state == State::Done).count(), all),
             said: last.remove("said").unwrap_or_default(),
             session: last.remove("session"),
@@ -177,6 +182,9 @@ impl fmt::Display for Report {
         }
         if self.items.1 > 0 {
             writeln!(f, "Work items: {} of {} done.", self.items.0, self.items.1)?;
+        }
+        for (id, why) in self.stuck.iter().rev().take(STUCK).rev().filter(|_| t.state != TaskState::Done) {
+            writeln!(f, "Item {id} is blocked. The worker said: {}", short(&in_one_line(why), GOAL))?;
         }
         writeln!(f, "Budget: {}.", t.budget)?;
         if t.began.is_some() {

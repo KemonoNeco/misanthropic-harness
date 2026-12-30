@@ -1,6 +1,7 @@
 //! One round of the planner: a fresh session that gets the state of the task in short, with what changed since its last round, and changes the plan.
 
 use crate::care::aside;
+use crate::digest::by_program;
 use crate::engine::{Fault, Hall, Place};
 use crate::frozen::in_one_line;
 use crate::overview::room;
@@ -18,18 +19,24 @@ const STEPS: u32 = 40;
 const CHANGES: usize = 40;
 const WHY: usize = 600;
 /// What it may do: look, and change the plan. The work is for others, who are at one item each.
-const TOOLS: &[&str] = &["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw"];
+const TOOLS: &[&str] = &["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw", "GoalSearch",
+    // It loads the one before.
+    "ToolSearch"];
 
 const TASK: &str = "You plan the work on a task of a user. You don't do the work: workers do, each in a conversation of its own, one item after another. Each \
     round you begin with nothing but the record below, and your to-do list in it.\n\
     - Add items with GoalPlan, each small enough for one worker. A worker only knows the goals and what stands in its item, so say what to do, in which \
     files, and how to tell that it is done. Give the order by the order in which you add them.\n\
     - Look at what the last items brought. If one stopped, change it, open it again with a better text, or drop it. Withdraw a fact that turned out wrong.\n\
+    - What is finished for a while stands in the record in short, as a digest. GoalLook opens each part of it by its number, and GoalSearch, which you \
+    load with ToolSearch, finds words in all that the agents did.\n\
     - Keep what you have in mind for later with the action todo.\n\
     - If nothing is left to do, end your turn without a new item. Then the harness looks at the proofs, and another agent judges whether the work is \
     complete. Only that closes a goal, not what you say. If something is missing, you hear what.\n\
     - If only the user can bring it on, and no item would help, begin your answer with \"NEEDS THE USER:\" and say what you need.\n\
     - You can't change the goals, their proofs or the budget, and the plan allows no call.";
+
+const HIDDEN: &str = "A goal is still open. What is missing is in a text that you may not see. Look at the goals and their criteria, and at what is there.";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Round {
@@ -44,8 +51,8 @@ pub(crate) enum Round {
 }
 
 pub(crate) struct Planned {
-    /// Its last words.
-    pub answer: String,
+    /// Its last words, with where they come from.
+    pub answer: Words,
 }
 
 /// Whether the planner has to hear of this change. What workers find while they are at an item comes with the end of that.
@@ -105,12 +112,15 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         let task = h.task();
         let tools = h.goals.tools(task.id(), Role::Planner, model)?;
         let tools = shows.into_iter().fold(tools, Tools::shows);
+        by_program(task)?;
         let (all, graph) = (task.news()?, task.view().graph()?);
         let overview = tools.overview()?;
         let last = all.last().map(|c| c.id);
-        Ok((tools.clone(), overview, news(&all, &graph, &tools), last))
+        // Who judges can have seen more than this model may.
+        let missing = missing.map(|w| if tools.may_see(&w.folders) { w } else { Words::from(HIDDEN) });
+        Ok((tools.clone(), overview, news(&all, &graph, &tools), last, missing))
     };
-    let (tools, overview, news, last) = aside(look).await.map_err(fault)?;
+    let (tools, overview, news, last, missing) = aside(look).await.map_err(fault)?;
     let place = Place {
         who: format!("The planner ({})", hand.name),
         tools: Some(tools),
@@ -155,7 +165,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
         Round::Last => "The budget for this task is used up. This is your last turn, and only for saving: put where the work stands and what is still open \
                         into your to-do list, then say it to the user in a few sentences.",
     });
-    let ended = hall.turn(&mut seat).await;
+    let ended = hall.turn(&mut seat).await.map_err(|f| f.of(&hand.name));
     let answer = match ended {
         Ok(Ended::Answer(text)) => text,
         Ok(Ended::StepLimit) if round == Round::Quiet => String::new(),
@@ -167,7 +177,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
             return Err(e);
         }
     };
-    let answer = seat.settings.for_saving(answer.trim());
+    let answer = seat.words(seat.settings.for_saving(answer.trim()));
     let h = hall.clone();
     // Kept for after a restart. If it can't be saved, the next round hears of these once more.
     let _ = aside(move || last.map_or(Ok(()), |id| h.task().seen(id))).await;
@@ -177,6 +187,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
 pub(crate) fn fault(e: Error) -> Fault {
     match e {
         e @ (Error::Away(_) | Error::Busy(_)) => Fault::Away(e.to_string()),
+        Error::Taken(_) => Fault::Taken,
         e => Fault::Kept(e.to_string()),
     }
 }

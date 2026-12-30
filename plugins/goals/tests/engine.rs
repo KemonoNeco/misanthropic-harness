@@ -60,7 +60,7 @@ async fn a_planner_and_a_worker_bring_a_task_to_its_end() {
     // Nothing that it heard was the word of the user (R2), and the planner can't do the work itself.
     assert!(sent.iter().chain(planner.sent.lock().unwrap().iter()).all(|(_, _, m)| !m.iter().any(|m| matches!(m, Message::User(_)))));
     let tools: Vec<String> = planner.sent.lock().unwrap()[0].1.iter().map(|t| t.split(' ').next().unwrap().into()).collect();
-    assert_eq!(tools, ["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw"]);
+    assert_eq!(tools, ["Read", "Glob", "Grep", "GoalPlan", "GoalNote", "GoalSuggest", "GoalLook", "GoalWithdraw", "ToolSearch"]);
     // What the worker handed in is there for the planner.
     assert!(format!("{:?}", planner.sent.lock().unwrap().last().unwrap().2).contains("I wrote the file."));
     assert_eq!(r, t.report());
@@ -294,7 +294,7 @@ struct Decides(Mutex<Vec<String>>, fn(&Question) -> Answer, AtomicUsize, AtomicU
 
 impl Approver for Decides {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        self.0.lock().unwrap().push(format!("{} {}", q.says.clone().unwrap_or_default(), q.input["command"].as_str().unwrap_or_default()));
+        self.0.lock().unwrap().push(q.to_string());
         Box::pin(async move {
             let open = self.2.fetch_add(1, SeqCst) + 1;
             self.3.fetch_max(open, SeqCst);
@@ -329,7 +329,7 @@ async fn questions_come_one_at_a_time_with_a_name_and_a_no_holds_for_the_next() 
     assert_eq!(r.task.state, TaskState::Done, "{r}");
     let asked = user.0.lock().unwrap().clone();
     // The session of the third began after the no, and the two before may have asked at the same time. Nothing else was asked.
-    assert!(asked.iter().all(|a| a.starts_with("Worker (item ") && a.contains(" asks.")), "{asked:?}");
+    assert!(asked.iter().all(|a| a.starts_with("Worker (item ") && a.contains(" asks: Bash")), "{asked:?}");
     assert!(asked.iter().filter(|a| a.contains("touch made")).count() == 1 && asked.len() <= 3 && user.3.load(SeqCst) == 1, "{asked:?}");
 
     // Also after a restart, in which nothing of it is in memory.

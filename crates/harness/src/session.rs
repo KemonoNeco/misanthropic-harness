@@ -108,6 +108,9 @@ pub struct Config {
     /// counts as refused here too, also on top of what a session that goes on was saved with. So the user is asked about a call that
     /// they declined there, whatever their rules allow, and it can't be handed to another agent. It only ever restricts.
     pub refused: Refusals,
+    /// Files that agents of other sessions wrote, such as those that worked on the same task. A command that runs one is looked at with what is
+    /// in it, as if this session had written it.
+    pub written: Vec<PathBuf>,
     /// Features beyond the base, in the order in which they register.
     pub plugins: Vec<Arc<dyn Plugin>>,
 }
@@ -164,6 +167,7 @@ impl Config {
             over: None,
             reach: None,
             refused: Refusals::default(),
+            written: vec![],
             plugins: vec![],
         }
     }
@@ -521,6 +525,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     let shared = shared.keeping(c.requests, Counts::of(&record, "reviewer")).only_local(local.clone());
     let shared = Arc::new(if over.is_some() { shared.asking_as(new_id()) } else { shared });
     shared.adopt(&c.refused);
+    shared.knows_written(&c.written);
     let mut settings = Arc::new(c.settings);
     record.hides(&settings.env.hidden);
     let (notices, from) = jobs::Notices::new();

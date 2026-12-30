@@ -457,6 +457,13 @@ impl Meter {
         now.is_used_up || used.rounds >= now.budget.rounds || used.tokens >= now.budget.tokens || used.time >= now.budget.time
     }
 
+    /// Whether only rounds are used up. Then what has begun can come to its end.
+    pub fn lacks_only_rounds(&self) -> bool {
+        let used = self.used();
+        let now = locked(&self.now);
+        !now.is_used_up && used.rounds >= now.budget.rounds && used.tokens < now.budget.tokens && used.time < now.budget.time
+    }
+
     /// Returns once the time is over.
     pub async fn time_is_over(&self) {
         self.clock.reaches(|| {
@@ -558,6 +565,12 @@ impl Meter {
             }
         }
     }
+}
+
+/// Whether this meter sent nothing, and not the model, a limit in money or the switch for local models, which say no in the same way.
+pub(crate) fn is_no_room(e: &ModelError) -> bool {
+    let own = ["The work on this goal is over", "The tokens for this goal are used up", "The goal doesn't run any more", "Nothing was sent. "];
+    e.kind == ErrorKind::NotAllowed && own.iter().any(|t| e.message.starts_with(t))
 }
 
 /// A request that is under way. If it is dropped after it was sent, it counts as read, with what was heard of the reply.
