@@ -262,6 +262,56 @@ async fn the_agent_can_not_reach_what_is_recorded() {
     assert!(misan_harness::session::start(c).await.is_err_and(|e| e.to_string().contains("must not lie in the project")));
 }
 
+/// A company can have certificates of its own, which only the variables of the user name.
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_go_on_trusting_what_the_user_named() {
+    // The variables hold for a whole program, so this runs once more in one of its own.
+    if std::env::var_os("TRAFFIC_COMPANY").is_none() {
+        let (a, dir) = (Authority::new(), tempfile::tempdir().unwrap());
+        let server = Server::tls(a.server("localhost", 2090), hello);
+        let file = dir.path().join("company.pem");
+        std::fs::write(&file, misan_plugin_traffic::proxy::pem(&a.root)).unwrap();
+        for variable in ["REQUESTS_CA_BUNDLE", "NOT_KNOWN"] {
+            let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+            again.args(["commands_go_on_trusting_what_the_user_named", "--exact"]).env("TRAFFIC_COMPANY", server.port().to_string());
+            // Any of them holds for all commands. One that can't be read keeps nothing from starting.
+            again.env_remove("REQUESTS_CA_BUNDLE").env("CURL_CA_BUNDLE", dir.path().join("missing.pem")).env(variable, &file);
+            let done = again.output().unwrap();
+            assert_eq!(done.status.success(), variable == "REQUESTS_CA_BUNDLE", "{}", text(&done.stdout));
+        }
+        return;
+    }
+    let p = place();
+    let kit = kit(&Traffic::new(&p.store).unwrap());
+    let url = format!("https://localhost:{}/", std::env::var("TRAFFIC_COMPANY").unwrap());
+    let run = kit.run([calls(&[("Bash", json!({"command": format!("curl -sS {url}")}))])], [Answer::Yes]).await;
+    assert!(run.results[0].text.contains("hello"), "{:?}", run.results);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_with_the_key_of_the_user_is_recorded_without_it() {
+    use misan_plugin_keyed_requests::{KeyedRequests, Service};
+    const PATH_KEY: &str = "Zebra-77:stripes/and more";
+    let server = Server::plain(|r| answer("text/plain", "", &[b"A plain word\n", r].concat()));
+    let p = place();
+    let t = Traffic::new(&p.store).unwrap();
+    let base = format!("http://127.0.0.1:{}", server.port());
+    let (two, wire) = (t.clone(), t.wire());
+    let services = vec![Service::in_path("bot", &base, "/bot{key}", "NONE").unwrap().key(PATH_KEY), Service::bearer("api", &base, "NONE").unwrap().key(PATH_KEY)];
+    let kit = Kit::with(move || Arc::new(KeyedRequests::new(services.clone())), move |mut c| {
+        c.wire = Some(wire.clone());
+        c.plugins.push(Arc::new(two.clone()));
+        c
+    });
+    let ask = |service: &str| ("ApiRequest", json!({"service": service, "path": "/me"}));
+    let run = kit.run([calls(&[ask("bot"), ask("api")])], [Answer::Yes, Answer::Yes]).await;
+    assert!(run.results.iter().all(|r| !r.error), "{:?}", run.results);
+    let all = p.kept(&t, 2);
+    assert!(all.iter().all(|k| k.by == By::Service && k.status == Some(200) && body(&k.what.got.body).contains("A plain word")), "{all:#?}");
+    let saved = p.everything();
+    forms(PATH_KEY).iter().for_each(|f| assert!(!holds(&saved, f), "{f}"));
+}
+
 /// Neither a model nor a user.
 struct No;
 

@@ -19,6 +19,7 @@ use misan_harness::guard::Job;
 use misan_harness::plugin::{Plugin, Registry};
 use misan_harness::secrets::has_secret;
 use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
+use misan_harness::wire::{self, Part};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, USER_AGENT};
 use serde::Deserialize;
@@ -455,7 +456,8 @@ fn why(e: reqwest::Error) -> String {
 
 /// The key is taken out before anything is cut, since a part of it would not be recognised.
 async fn answer(request: reqwest::RequestBuilder, key: &Forms) -> Result<Answer, String> {
-    let mut r = request.send().await.map_err(why)?;
+    let (client, request) = request.build_split();
+    let mut r = wire::send(Part::Service, &client, request.map_err(why)?).await.map_err(why)?;
     let status = r.status();
     let kind = r.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let moved = r.headers().get(LOCATION).filter(|_| status.is_redirection());

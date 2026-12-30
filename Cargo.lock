@@ -2615,6 +2615,7 @@ dependencies = [
  "hyper-util",
  "misan-database",
  "misan-harness",
+ "misan-plugin-keyed-requests",
  "misan-testkit",
  "percent-encoding",
  "rcgen",

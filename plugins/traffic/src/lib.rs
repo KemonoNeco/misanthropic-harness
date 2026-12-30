@@ -31,6 +31,7 @@ use misan_harness::session::Config;
 use misan_harness::settings::Settings;
 use misan_harness::wire::{Exchange, Part, Wire};
 use proxy::{Ear, Gate, News, Options, Outcome, Passed, Proxy};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
 use serde_json::json;
 use std::collections::HashSet;
@@ -187,6 +188,7 @@ impl Wire for Recorder {
             Part::Model => By::Model,
             Part::Page => By::Page,
             Part::Search => By::Search,
+            Part::Service => By::Service,
             Part::Mcp => By::Mcp,
         };
         let came = e.status.is_some() || (e.part == Part::Mcp && e.got.whole);
@@ -330,10 +332,27 @@ impl Hooks for Runs {
     }
 }
 
-/// The authorities that this computer trusts, and ours, for programs that take only one file.
-fn authorities(own: &str) -> String {
+/// Those that the user named for single programs, such as the one of a company. Their variables get another file while this records, so
+/// all commands trust them then. The computer's own way to look for authorities knows `SSL_CERT_FILE` already.
+///
+/// Also gives what could not be read, for the user.
+fn named() -> (Vec<CertificateDer<'static>>, Vec<String>) {
+    let (mut all, mut wrong) = (vec![], vec![]);
+    for (name, file) in AUTHORITIES[1..].iter().filter_map(|n| Some((n, std::env::var_os(n).filter(|f| !f.is_empty())?))) {
+        match CertificateDer::pem_file_iter(&file).and_then(|some| some.collect::<Result<Vec<_>, _>>()) {
+            Ok(some) => all.extend(some),
+            Err(e) => wrong.push(format!("The certificates that {name} names can't be read, so commands don't trust them while traffic is recorded: {e}.")),
+        }
+    }
+    all.sort_by(|a, b| a[..].cmp(&b[..]));
+    all.dedup();
+    (all, wrong)
+}
+
+/// The authorities that this computer trusts, those that the user named, and ours, for programs that take only one file.
+fn authorities(named: &[CertificateDer], own: &str) -> String {
     let all = rustls_native_certs::load_native_certs().certs;
-    all.iter().map(proxy::pem).chain([own.to_string()]).collect()
+    all.iter().chain(named).map(proxy::pem).chain([own.to_string()]).collect()
 }
 
 impl Plugin for Traffic {
@@ -361,10 +380,13 @@ impl Plugin for Traffic {
         }
         let (recorder, session) = (self.recorder.clone(), to.session().to_string());
         let commands = Arc::new(Commands { recorder, session, refused: Mutex::default(), notes: Mutex::default() });
-        let proxy = Proxy::start(Options { ear: commands.clone(), gate: self.gate.clone(), roots: self.roots.clone() })?;
+        let (named, wrong) = named();
+        wrong.iter().for_each(|w| self.recorder.shared.tell(w, "certificate"));
+        let roots = [&self.roots[..], &named].concat();
+        let proxy = Proxy::start(Options { ear: commands.clone(), gate: self.gate.clone(), roots })?;
         // Curl shows it in this form if it is asked to say much.
         to.settings().hide_key("http_proxy", &proxy.key());
-        let trusted = Trusted::new(store, &authorities(proxy.authority()))?;
+        let trusted = Trusted::new(store, &authorities(&named, proxy.authority()))?;
         let file = trusted.path.to_str().ok_or_else(|| io::Error::other("The folder for recorded requests has a name that is no text."))?;
         PROXIES.iter().for_each(|n| to.command_env(n, &proxy.address()));
         EXCEPT.iter().for_each(|n| to.command_env(n, ""));

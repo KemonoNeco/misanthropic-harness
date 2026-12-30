@@ -49,7 +49,7 @@ const TABLE: &str = "traffic";
 const STEPS: &[&str] = &["
     CREATE TABLE traffic(
         id TEXT PRIMARY KEY, at BIGINT NOT NULL, session TEXT,
-        by TEXT NOT NULL CHECK (by IN ('model', 'page', 'search', 'mcp', 'command')),
+        by TEXT NOT NULL CHECK (by IN ('model', 'page', 'search', 'service', 'mcp', 'command')),
         method TEXT NOT NULL, address TEXT NOT NULL, status INTEGER, took_ms BIGINT NOT NULL,
         outcome TEXT NOT NULL CHECK (outcome IN ('read', 'unreadable', 'refused', 'answered', 'failed')), why TEXT,
         sent_headers TEXT NOT NULL, sent_size BIGINT NOT NULL, sent_body TEXT, sent_file TEXT, sent_none TEXT,
@@ -72,12 +72,14 @@ pub enum By {
     /// WebFetch.
     Page,
     Search,
+    /// A web service that the user set up.
+    Service,
     /// A call to an MCP server.
     Mcp,
     Command,
 }
 
-const NAMES: [(By, &str); 5] = [(By::Model, "model"), (By::Page, "page"), (By::Search, "search"), (By::Mcp, "mcp"), (By::Command, "command")];
+const NAMES: [(By, &str); 6] = [(By::Model, "model"), (By::Page, "page"), (By::Search, "search"), (By::Service, "service"), (By::Mcp, "mcp"), (By::Command, "command")];
 
 impl fmt::Display for By {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {

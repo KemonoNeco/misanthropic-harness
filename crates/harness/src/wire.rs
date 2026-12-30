@@ -31,6 +31,8 @@ pub enum Part {
     Model,
     Page,
     Search,
+    /// A web service that the user set up, asked by a tool.
+    Service,
     /// A call to an MCP server. Its address is `mcp://server/tool`, and its bodies are the arguments and the answer.
     Mcp,
 }
