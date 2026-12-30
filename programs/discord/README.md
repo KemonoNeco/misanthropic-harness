@@ -57,6 +57,8 @@ and is done again later. `!tasks` lists the tasks, `!tasks stop NAME` ends one, 
 cargo run --release -p misan-discord -- --owner YOUR_ID --model your-model --work FOLDER
 ```
 
+The first start fetches PostgreSQL once (about 30 MB) and puts it beside the conversations in `--data`. After that it needs no network.
+
 For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_API_KEY`. `--help` lists all options, among them:
 
 | Option | What for |
@@ -74,8 +76,10 @@ For Claude, build with `--features claude`, pass `--claude`, and set `ANTHROPIC_
 | `--switch FILE` | Lets you write `!off` and `!on` in a channel or thread of the bot, to free the memory of a local model. The file is there while it is off: whatever runs the model has to look at it, and stop or start the model. The bot stays connected |
 | `--gpu-pause FILE` | The model gives way while another program, such as a game, needs the graphics card, see [below](#while-you-play). The file is there meanwhile: whatever runs the model has to look at it, and stop or start the model |
 | `--picked FILE`, `--choice NAME` | Lets you write `!model` to see the models that you named with `--choice`, and `!model NAME` to change. The file holds the name of the one in use. What runs the models has to follow it, and let each answer to the name in `--model` |
+| `--database DIR` | Another folder for the database, if it can't be started beside the conversations. If you moved the database, name the folder where it is now. It is remembered |
+| `--accept-database` | Goes on with a database that is not the one that was there so far, and only does that. Then the service has to be cleared anew for what the assistant knows, with `misan-assistant` |
 | `--web` | Lets it load web pages, and search the web if you set a service. You are asked each time. At work it always can |
-| `--api ollama`, `--local-only`, `--database` | Ollama's own interface, local models only, and a PostgreSQL server of your own: see [settings that all programs share](../../README.md#settings-that-all-programs-share), also for the search |
+| `--api ollama`, `--local-only`, `--database ADDRESS` | Ollama's own interface, local models only, and a PostgreSQL server of your own: see [settings that all programs share](../../README.md#settings-that-all-programs-share), also for the search |
 
 With another `--owner`, `--project` or `--about`, the bot goes on in its old threads, but without what was said there before. In threads
 of a channel that you no longer list, it does not answer.

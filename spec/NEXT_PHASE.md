@@ -104,7 +104,7 @@ come after [Order of work](#order-of-work), with an order of their own. Size and
 | N62 | Traffic recording | N50, N65 | large | plugin | |
 | N63 | Approval history | N44, N65 | small | base | |
 | N64 | Security testing | N55, N62 | large | plugin, normally off | |
-| N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | N65a, N65b and N65d, not yet run on Windows |
+| N65 | PostgreSQL, **comes first** | N01, N15 | large | base, and `crates/database` and `crates/import` | yes, not yet run on Windows and macOS |
 
 ## Base and plugins
 
@@ -162,7 +162,7 @@ together with the first plugin that uses them. None of them can allow a call (R1
 put in the project folder. [record.rs](../crates/harness/src/record.rs) stays as it is, for measuring and training; it leaves out what resuming needs.
 
 **Proposed:** one SQLite database in a folder that the program names, written step by step. It gives crash safety, several
-readers and full-text search for N15. It adds a dependency (`rusqlite`).
+readers and full-text search for N15. It adds a dependency (`rusqlite`). Since N65 it is PostgreSQL.
 
 **Done when:** a session killed at any step resumes with a conversation the service accepts; a call declined before the
 restart is still known as declined; a yes given before it no longer counts; an old file has to be read again before an
@@ -1133,9 +1133,12 @@ archiving of tasks.
 - A session still belongs to one program at a time. The lock belongs to the connection to the database, so it is free once the program is gone. If the
   line drops while the program lives, it gets the lock back before it saves again.
 - Without the database, no paid request goes out and no new task starts, until it is back. What could not be saved is told (R6).
-- **N65c, shared state:** the budget, the clearance, and the locks of `upkeep` and `heartbeat`, which are files today.
+- **N65c, shared state:** the budget, the clearance, and the locks and counts of `upkeep` and `heartbeat`, which were files. **Built** for all programs:
+  misan, the assistant, Discord, `outcomes` and eval/growth. The tasks of `heartbeat`, the limit in `cloud.json` and the choices stay files.
+- A home only goes with its own database. With another one or an old copy nothing starts until the user says `--accept-database`, and then nothing counts
+  as cleared. A program that is open does nothing with a copy that takes its place.
 - **N65d, the old sessions** (`crates/import`): `sessions.db` is taken over once and compared with what arrived. The old file is left for the user to delete.
-- Then SQLite goes, and only the import still knows it.
+- Then SQLite goes completely, as the developer decided, and only the import still knows it. Built.
 
 **Limits**
 - A session that saves nothing still needs no database. Memories, skills, notes and settings stay files that the user can read and change.
@@ -1145,8 +1148,7 @@ archiving of tasks.
 - Several programs on one computer can share the database. Workers on several computers are for later ("not yet - maybe later"): nothing is built or tested
   for them, and nothing should make them impossible.
 
-**Order:** N65a, N65b and N65d first, beside the SQLite store. N65c, the other places that open the store, and the end of SQLite follow once
-pull request [153](https://github.com/KemonoNeco/misanthropic-harness/pull/153) is merged.
+**Order:** N65a, N65b and N65d came first, beside the SQLite store. N65c, the other places that open the store, and the end of SQLite followed.
 
 **Skipped by the developer on 2026-12-29** ("skip windows dependant criterion", and later "validate Non-Windows or model dependant criterion"):
 in this and all later steps, criteria that need Windows or a real model are neither passed nor failed. That is 1.1 as a whole here. What
