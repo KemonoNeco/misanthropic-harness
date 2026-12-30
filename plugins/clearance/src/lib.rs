@@ -316,6 +316,8 @@ fn paths_in(word: &str) -> Vec<String> {
 /// The folders that a command names. Only a guess, since a program can read what does not stand there.
 fn named(command: &str, project: &Path) -> Vec<PathBuf> {
     let home = std::env::home_dir().unwrap_or_default();
+    let command = &misan_harness::named::without_words(command);
+    let unknown = LazyCell::new(|| misan_harness::named::unknown(command, project));
     let words = || command.split(|c: char| c.is_whitespace() || "\"'`;|&<>(){},=".contains(c)).filter(|w| !w.is_empty());
     let is_slash = |w: &str| WITH_SLASHES.iter().any(|p| w.to_ascii_lowercase().trim_end_matches(".exe") == *p);
     let has_slashes = words().any(is_slash);
@@ -339,7 +341,12 @@ fn named(command: &str, project: &Path) -> Vec<PathBuf> {
         } else if let Some(rest) = plain.strip_prefix('~') {
             home.join(rest.trim_start_matches('/'))
         } else if plain.contains('/') && (plain.starts_with('$') || plain.starts_with('%')) {
-            // Most variables with paths lead there.
+            // The look below knows most of them by their value. Others mostly lead there.
+            let name: String = plain[1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            let is_env = plain[1..].starts_with("env:");
+            if plain.starts_with('$') && !name.is_empty() && !is_env && !name.starts_with(|c: char| c.is_ascii_digit()) && !unknown.contains(&name) {
+                continue;
+            }
             home.clone()
         } else if plain.contains('/') && plain.split('/').any(|p| p == "..") || plain.starts_with('/') {
             // Two dots alone can also be a range. The look below tells that apart.

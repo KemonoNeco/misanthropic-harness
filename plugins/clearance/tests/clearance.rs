@@ -365,6 +365,31 @@ async fn a_folder_whose_name_goes_on_after_a_space_is_not_the_cleared_one() {
     }
 }
 
+/// Where a variable leads is known here, so nothing is asked about the home folder of the user.
+#[tokio::test]
+async fn a_variable_with_a_known_value_asks_only_about_that() {
+    let w = World::new();
+    let project = w.config(&model("cloud", vec![])).settings.project().to_path_buf();
+    let shop = display(&project);
+    let asked = async |command: &str| {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        w.asked().into_iter().filter(|a| a.contains("May cloud see")).collect::<Vec<_>>()
+    };
+    for command in [&format!("S={shop}; ls $S/a.txt"), "ls \"$PWD/a.txt\"", "echo $HOME", "echo ~", "echo \"In ${HOME}\" && ls", "D=$PWD; ls $D/x"] {
+        assert_eq!(asked(command).await, [""; 0], "{command}");
+    }
+    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    // One that nobody knows can lead there.
+    for command in ["ls $NOT_SET_HERE/a", "S=$(cat a.txt); ls $S/a", "ls $HOME", "ls \"$HOME\"", "echo $HOME | xargs ls", "ls $(echo ~)"] {
+        let all = asked(command).await;
+        assert!(all.len() == 1 && all[0].lines().any(|l| l == display(&home)), "{command}: {all:?}");
+        w.clearance.take_back("cloud", &home).unwrap();
+    }
+}
+
 /// Whoever says yes to this clears all, so it has to be asked where it is meant.
 #[tokio::test]
 async fn a_command_for_the_whole_disk_still_asks() {
