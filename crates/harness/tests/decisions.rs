@@ -8,8 +8,8 @@ mod history;
 use common::*;
 use history::*;
 use futures::future::BoxFuture;
-use misan_harness::decisions::{Decider, Format, Outcome, PartOf, Wanted};
-use misan_harness::guard::{decided_by, Answer, Approver, Case, Job, Question, Reviewer, Verdict};
+use misan_harness::decisions::{Decider, Format, Outcome, PartOf, To, Wanted};
+use misan_harness::guard::{decided_by, passed_on_by, Answer, Approver, Case, Job, Question, Reviewer, Verdict};
 use misan_harness::model::*;
 use misan_harness::plugin::{Hooks, Incoming, Look, Plugin, Registry};
 use misan_harness::review::ModelReviewer;
@@ -514,7 +514,7 @@ fn whoever_can_answer_for_the_user_is_known() {
         ("plugins/heartbeat/src/round.rs", "Nobody", NOBODY), ("plugins/outcomes/src/meter.rs", "Waits", PASSES),
         ("plugins/outcomes/src/proof.rs", "Commands", SAYS), ("plugins/outcomes/src/shadow.rs", "Shadow", PASSES),
         ("programs/assistant/src/host/auto.rs", "Judged", SAYS), ("programs/assistant/src/host/auto.rs", "Auto", SAYS),
-        ("programs/assistant/src/lib.rs", "Nobody", NOBODY), ("programs/discord/src/ask.rs", "Owner", PERSON),
+        ("programs/assistant/src/lib.rs", "Nobody", NOBODY), ("programs/assistant/src/main.rs", "Nobody", NOBODY), ("programs/discord/src/ask.rs", "Owner", PERSON),
         // Of the steps that are not joined yet.
         ("crates/harness/src/plugin/onlooker.rs", "Unasked", NOBODY), ("plugins/goals/src/engine.rs", "Named", PASSES),
         ("plugins/goals/src/meter.rs", "Asks", PASSES), ("plugins/goals/src/meter.rs", "Reviews", SAYS), ("programs/misan/src/main.rs", "Nobody", NOBODY),
@@ -588,4 +588,85 @@ async fn what_a_program_notes_outside_of_a_session_stays() {
     assert_eq!((all[0].input["version"].as_i64(), all[1].why.as_deref()), (Some(2), Some("a setting")));
     assert!(!p.export(&Wanted::default(), Format::JsonLines).contains("a1B2a1B2"));
     assert_eq!(p.found(&Wanted { session: Some(String::new()), ..Wanted::default() }).len(), 2);
+}
+
+/// What the user types behind `/decisions`, the same in all programs.
+#[tokio::test]
+async fn the_command_lists_filters_shows_and_exports() {
+    let p = place();
+    let store = p.store();
+    let here = p._dir.path();
+    let ask = |typed: &str| store.decisions_command(typed, 0, To::Anywhere(here));
+    assert!(ask("").unwrap().contains("No decision about a call is saved yet"));
+    p.user.answers.lock().unwrap().extend([Answer::NoBecause("no\u{1b}[31m\u{202e}way".into()), Answer::Yes]);
+    let list = vec![bash("echo one\nDecision 1 by rule"), ("Nope", json!({})), bash("echo two")];
+    drop(p.does(list, |c| c.part_of.set(Some("goal 7"))).await);
+    let shown = ask("").unwrap();
+    let lines: Vec<_> = shown.lines().collect();
+    assert!(lines[1].contains("allowed by person: Bash echo two [goal 7]") && lines[2].contains("refused by rule (unknown tool): Nope"), "{shown}");
+    assert!(lines[3].contains("refused by person: Bash echo one Decision 1 by rule") && shown.contains("/decisions export FILE"), "one line for each: {shown}");
+    // Filters, alone and together.
+    let count = |typed: &str| ask(typed).unwrap().lines().skip(1).filter(|l| l.contains(" by ")).count();
+    for (typed, n) in [("by:person", 2), ("BY:Person was:refused", 1), ("by:rule", 1), ("by:time", 0), ("tool:Bash two", 1), ("goal:7", 3), ("goal:70", 0), ("days:1", 3), ("two one", 0)] {
+        assert_eq!(count(typed), n, "{typed}");
+    }
+    for (typed, part) in [("by:me", "by:person"), ("was:good", "was:allowed"), ("goal:x", "no number"), ("days:-1", "no number"), ("before:x", "no number"), ("999999", "no decision"), ("export", "which file"), ("export a.csv before:3", "no use")] {
+        assert!(ask(typed).unwrap_err().contains(part), "{typed}: {:?}", ask(typed));
+    }
+    // One as a whole, in which nothing acts on a terminal.
+    let first = p.all()[0].id;
+    let one = ask(&first.to_string()).unwrap();
+    assert!(one.contains("refused by person") && one.contains("no\\u{1b}[31m\\u{202e}way") && !one.contains('\u{1b}') && one.contains("Session: "), "{one}");
+    // Page by page.
+    stores::beside(&p.folder, "INSERT INTO misan.decisions(session, agent, at, call, tool, input, decided, decider, who, took_ms)
+        SELECT 's', '', i, i::text, 'Many', '{}', 'allowed', 'rule', 'r', 0 FROM generate_series(1, 45) i");
+    let (mut typed, mut seen) = ("tool:Many".to_string(), vec![]);
+    loop {
+        let page = ask(&typed).unwrap();
+        seen.extend(page.lines().filter(|l| l.contains("Many")).filter_map(|l| l.split(' ').next()?.parse::<i64>().ok()));
+        let Some(next) = page.lines().find_map(|l| l.strip_prefix("Earlier ones: /decisions ")) else { break };
+        typed = next.into();
+    }
+    assert!(seen.len() == 45 && seen.windows(2).all(|w| w[0] > w[1]), "{seen:?}");
+    // The files, never over another one.
+    assert!(ask("export \"my file.csv\" by:person").unwrap().starts_with("2 decisions are in "));
+    let table = cells(&std::fs::read_to_string(here.join("my file.csv")).unwrap());
+    assert_eq!(table.len(), 3);
+    assert!(ask("export all.txt goal:7").unwrap().starts_with("3 "));
+    assert_eq!(std::fs::read_to_string(here.join("all.txt")).unwrap().lines().filter(|l| l.starts_with("{\"id\":")).count(), 3);
+    assert!(ask("export all.txt").unwrap_err().contains("can't be written") && std::fs::read_to_string(here.join("all.txt")).unwrap().lines().count() == 3);
+    // From afar only a name, in one folder.
+    let folder = here.join("exports");
+    let afar = |typed: &str| store.decisions_command(typed, 0, To::Only(&folder));
+    for name in ["../out.csv", "/tmp/out.csv", "a/b", ".hidden", "..", "C:x", "a\\b"] {
+        assert!(afar(&format!("export {name}")).unwrap_err().contains("only gets a name"), "{name}");
+    }
+    assert!(!folder.exists());
+    afar("export x.csv").unwrap();
+    assert!(folder.join("x.csv").is_file());
+    // One that breaks off leaves no half.
+    stores::beside(&p.folder, "UPDATE misan.decisions SET decider = 'rule', decided = 'allowed' WHERE tool = 'Many'; ALTER TABLE misan.decisions RENAME TO away");
+    let e = ask("export broken.csv").unwrap_err();
+    assert!(e.contains("broke off") && e.contains("There is no file") && !here.join("broken.csv").exists(), "{e}");
+}
+
+/// Such as auto mode, in which a model looks first and the owner has the last word.
+#[tokio::test]
+async fn a_model_that_leaves_the_call_to_the_user_has_a_line_of_its_own() {
+    struct Careful;
+    impl Approver for Careful {
+        fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+            Box::pin(async {
+                passed_on_by("judge-2", (q.input["command"] == "echo a").then_some("it is dangerous"));
+                Answer::Yes
+            })
+        }
+    }
+    let p = place();
+    drop(p.does(vec![bash("echo a"), bash("echo b")], |c| c.approver = Arc::new(Careful)).await);
+    let all = p.all();
+    use Decider::{Model, Person};
+    use Outcome::{Allowed, NoVerdict, PassedOn};
+    assert_eq!(who(&all), [(Model, PassedOn), (Person, Allowed), (Model, NoVerdict), (Person, Allowed)], "{all:#?}");
+    assert_eq!((all[0].call == all[1].call, all[0].who.as_str(), all[0].why.as_deref()), (true, "judge-2", Some("it is dangerous")));
 }

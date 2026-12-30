@@ -477,6 +477,13 @@ impl<F: Front> Host<F> {
         self.assistant.as_ref().and_then(|a| a.keep())
     }
 
+    /// Who decided about calls, or a file with that in the folder `exports` of the home. Only for the owner, in private. Asks the database.
+    pub fn decisions(&self, rest: &str) -> String {
+        let Some(a) = &self.assistant else { return "I only keep that with a folder for work.".into() };
+        let folder = a.home().join("exports");
+        a.show_decisions(rest, misan_harness::decisions::To::Only(&folder)).unwrap_or_else(|e| e).replace("/decisions", &self.front.command("decisions"))
+    }
+
     fn heartbeat(&self) -> Option<&Heartbeat> {
         self.assistant.as_ref().and_then(|a| a.heartbeat())
     }

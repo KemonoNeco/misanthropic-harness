@@ -657,6 +657,8 @@ struct How {
     saw: String,
     /// Who decided in the place of the one who was asked.
     by: Option<(Decider, String)>,
+    /// What models said before someone else was asked: whether they passed it on, which one, and why.
+    steps: Vec<(Outcome, String, Option<String>)>,
     /// A model that took too long. That only counts if nobody else answered after it.
     late: Option<String>,
 }
@@ -670,6 +672,13 @@ tokio::task_local! {
 /// the place of the user has to, or it counts as the word of a person.
 pub fn decided_by(decider: Decider, who: &str) {
     let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).by = Some((decider, who.into())));
+}
+
+/// Says that this model was asked before the user and left the call to them, such as since it takes it for dangerous, or that it had no
+/// verdict if `why` is missing. That becomes a line of its own before that of the user. Call it in the same task as [`Approver::ask`].
+pub fn passed_on_by(model: &str, why: Option<&str>) {
+    let outcome = if why.is_some() { Outcome::PassedOn } else { Outcome::NoVerdict };
+    let _ = HOW.try_with(|how| how.lock().unwrap_or_else(PoisonError::into_inner).steps.push((outcome, model.into(), why.map(String::from))));
 }
 
 /// Says that this model took too long to judge.
@@ -689,12 +698,12 @@ pub fn judge_saw(text: &str) {
     });
 }
 
-/// Does this, and also gives what models saw meanwhile, who decided if they said so, and which model was too late.
-async fn with_how<T>(decides: impl Future<Output = T>) -> (T, Option<String>, Option<(Decider, String)>, Option<String>) {
+/// Does this, and also gives what is known of how.
+async fn with_how<T>(decides: impl Future<Output = T>) -> (T, How) {
     let how = Arc::new(Mutex::new(How::default()));
     let done = HOW.scope(how.clone(), decides).await;
-    let How { saw, by, late } = std::mem::take(&mut *how.lock().unwrap_or_else(PoisonError::into_inner));
-    (done, Some(saw).filter(|s| !s.is_empty()), by, late)
+    let how = std::mem::take(&mut *how.lock().unwrap_or_else(PoisonError::into_inner));
+    (done, how)
 }
 
 /// Who decided with this answer, and how, for the history.
@@ -901,8 +910,8 @@ pub(crate) async fn hold_back(
     let input = text.input.cloned().unwrap_or_else(|| serde_json::json!({}));
     let q = Question { tool: text.tool.into(), input, effects: vec![], why: Why::TextByOthers, paths, says: Some(says), heard_others: true, by: None };
     let since = Instant::now();
-    let (answer, _, by, _) = with_how(user.ask(&q)).await;
-    decided(answered(&answer, by), since.elapsed());
+    let (answer, how) = with_how(user.ask(&q)).await;
+    decided(answered(&answer, how.by), since.elapsed());
     let no = match answer {
         Answer::Yes => return None,
         Answer::No => "The user said no to showing it.".into(),
@@ -2007,7 +2016,8 @@ impl Guard {
             says: plan.says.clone(),
         };
         let since = Instant::now();
-        let (verdict, saw, by, late) = with_how(reviewer.review(&case)).await;
+        let (verdict, How { saw, by, late, .. }) = with_how(reviewer.review(&case)).await;
+        let saw = Some(saw).filter(|s| !s.is_empty());
         let decision = match &verdict {
             Some(Verdict::Allow) => (Decided::Allowed, None),
             Some(Verdict::Block(why)) => (Decided::Blocked, Some(why.clone())),
@@ -2097,7 +2107,11 @@ impl Guard {
         let since = Instant::now();
         let approver = self.approver.clone();
         // A model that stands before the user can have been too late, and then somebody else answered.
-        let (answer, saw, by, _) = with_how(approver.ask(&q)).await;
+        let (answer, How { saw, by, steps, .. }) = with_how(approver.ask(&q)).await;
+        let saw = Some(saw).filter(|s| !s.is_empty());
+        for (outcome, model, why) in steps {
+            self.note(call, hex(number), outcome, (Decider::Model, model), (why, None), Duration::ZERO);
+        }
         let (outcome, by, said) = answered(&answer, by);
         let noted = self.note(call, hex(number), outcome, by, (said, Some(format!("{why:?}"))), since.elapsed());
         if let (Some(line), Some(says)) = (self.decided.as_mut().and_then(|d| d.last_mut()), &q.says) {

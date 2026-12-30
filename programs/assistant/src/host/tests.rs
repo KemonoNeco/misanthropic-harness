@@ -679,8 +679,10 @@ async fn the_history_says_whether_the_model_or_the_owner_decided() {
     let mut all = t.host.assistant.as_ref().unwrap().store().decisions(&Wanted::default(), None, 100).unwrap();
     all.reverse();
     let who: Vec<_> = all.iter().map(|d| (d.decider, d.decided)).collect();
-    assert_eq!(who, [(Person, Allowed), (Model, Allowed), (Rule, NoVerdict), (Person, Refused)], "{all:#?}");
-    assert_eq!(all[2].who, "auto mode is off");
+    assert_eq!(who, [(Model, PassedOn), (Person, Allowed), (Model, Allowed), (Rule, NoVerdict), (Person, Refused)], "{all:#?}");
+    assert_eq!(all[3].who, "auto mode is off");
+    // The model that took it for dangerous has a line of its own, for the same call.
+    assert!(all[0].call == all[1].call && all[0].why.as_deref().unwrap().contains("dangerous: so"), "{:?}", all[0]);
 }
 
 /// What the owner allowed holds after a restart, too.

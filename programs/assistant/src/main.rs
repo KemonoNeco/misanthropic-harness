@@ -4,6 +4,7 @@ use futures::future::BoxFuture;
 use misan_assistant::bounds::Reviewers;
 use misan_assistant::cloud::{self, Cloud};
 use misan_assistant::{requests, search, Assistant, Base, Choices, Part};
+use misan_harness::decisions::To;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::Reach;
 use misan_harness::model::http::{Api, Http};
@@ -470,18 +471,21 @@ impl Program for Window {
         }
     }
     fn commands(&self) -> &'static [misan_tui::Command] {
-        const OWN: &[misan_tui::Command] = &[
-            misan_tui::own::TOOLS,
-            misan_tui::own::SERVERS,
-            misan_tui::Command::new("learned", "", "what the assistant learned lately"),
-            misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
-            misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+        use misan_tui::{own, Command};
+        const LEARNED: [Command; 2] = [
+            Command::new("learned", "", "what the assistant learned lately"),
+            Command::new("undo-learned", "number", "take back something that it learned"),
         ];
-        const WITHOUT_LEARNED: &[misan_tui::Command] = &[OWN[0], OWN[1], OWN[4]];
-        match (self.0.keep().is_some(), self.0.grows(), self.3.is_some()) {
-            (true, false, true) => WITHOUT_LEARNED,
-            (tools, learns, goals) => &OWN[if tools { 0 } else if learns { 2 } else { 4 }..if goals { 5 } else if learns { 4 } else if tools { 2 } else { 4 }],
-        }
+        const GOAL: Command = Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all");
+        // One list for each of the three that can be missing.
+        static ALL: std::sync::LazyLock<[Vec<Command>; 8]> = std::sync::LazyLock::new(|| {
+            std::array::from_fn(|n| {
+                let some = |bit: usize, all: &[Command]| if n & bit > 0 { all.to_vec() } else { vec![] };
+                [some(1, &[own::TOOLS, own::SERVERS]), some(2, &LEARNED), some(4, &[GOAL]), vec![own::DECISIONS]].concat()
+            })
+        });
+        let has = [self.0.keep().is_some(), self.0.grows(), self.3.is_some()];
+        &ALL[has.iter().enumerate().map(|(i, h)| usize::from(*h) << i).sum::<usize>()]
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
@@ -499,6 +503,10 @@ impl Program for Window {
                 ("mcp", Some(k)) => k.for_servers(&rest),
                 ("learned", _) => Ok(assistant.learned()),
                 ("undo-learned", _) => assistant.undo_learned(&rest),
+                ("decisions", _) => {
+                    let here = std::env::current_dir().map_err(|e| e.to_string())?;
+                    assistant.show_decisions(&rest, To::Anywhere(&here))
+                }
                 _ => Err(format!("This program does not offer /{name}.")),
             };
             tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into()))
@@ -992,7 +1000,7 @@ mod tests {
         let c = Choices { url: Some("http://127.0.0.1:1/v1".into()), model: Some("m".into()), ..Choices::default() };
         let window = |c: &Choices| Window(Assistant::open(&base, c.clone(), None, c.model(None, None).unwrap(), None, Reviews::default()).unwrap(), c.clone(), None, None);
         let w = window(&c);
-        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "learned", "undo-learned"]);
+        assert_eq!(w.commands().iter().map(|c| c.name).collect::<Vec<_>>(), ["tools", "mcp", "learned", "undo-learned", "decisions"]);
         assert_eq!(w.command("learned", "").await.unwrap(), "It has learned nothing yet.");
         let learned = Learned::new(&home.path().join("agents/assistant"), 0);
         let why = Why { by: By::Review, reason: "You like it.".into(), evidence: String::new(), session: "s".into(), others: false, batch: None, draft: None };
@@ -1004,9 +1012,9 @@ mod tests {
         assert_eq!(learned.read(SELF), None);
         // With nothing that it could learn, there is no command for it. The same goes for tools.
         let names = |off| window(&Choices { off, ..c.clone() }).commands().iter().map(|c| c.name).collect::<Vec<_>>();
-        assert!(names(vec![Part::Character, Part::Skills, Part::Tools]).is_empty());
-        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp"]);
-        assert_eq!(names(vec![Part::Tools]), ["learned", "undo-learned"]);
+        assert_eq!(names(vec![Part::Character, Part::Skills, Part::Tools]), ["decisions"]);
+        assert_eq!(names(vec![Part::Character, Part::Skills]), ["tools", "mcp", "decisions"]);
+        assert_eq!(names(vec![Part::Tools]), ["learned", "undo-learned", "decisions"]);
     }
 
     #[test]

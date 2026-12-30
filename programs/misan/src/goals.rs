@@ -3,6 +3,7 @@
 use crate::{shown, Args, Failed, Nobody};
 use futures::future::BoxFuture;
 use misan_database::Database;
+use misan_harness::decisions::To;
 use misan_harness::guard::Approver;
 use misan_harness::local::{LocalOnly, Reach};
 use misan_harness::model::Model;
@@ -18,6 +19,7 @@ use std::time::Duration;
 
 const COMMANDS: &[Command] = &[
     Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
+    misan_tui::own::DECISIONS,
     misan_tui::own::TOOLS,
     misan_tui::own::SERVERS,
 ];
@@ -221,12 +223,22 @@ impl Program for Window {
     fn commands(&self) -> &'static [Command] {
         match (self.args.commands().is_empty(), self.desk.is_some()) {
             (false, true) => COMMANDS,
-            (false, false) => &COMMANDS[1..],
-            (true, true) => &COMMANDS[..1],
+            (false, false) => &COMMANDS[2..],
+            (true, true) => &COMMANDS[..2],
             (true, false) => &[],
         }
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
+        if name == "decisions" {
+            let (args, rest) = (self.args.clone(), rest.to_string());
+            let work = move || {
+                let folder = args.sessions.as_deref().ok_or("Decisions are only kept with --sessions.")?;
+                let store = args.store(folder, args.project()).map_err(|e| e.to_string())?;
+                let here = std::env::current_dir().map_err(|e| e.to_string())?;
+                store.decisions_command(&rest, 0, To::Anywhere(&here))
+            };
+            return Box::pin(async move { tokio::task::spawn_blocking(work).await.unwrap_or_else(|_| Err("It stopped unexpectedly.".into())) });
+        }
         if name != "goal" {
             return Program::command(self.args.as_ref(), name, rest);
         }

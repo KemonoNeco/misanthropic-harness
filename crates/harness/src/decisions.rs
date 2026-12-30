@@ -4,6 +4,10 @@
 //! It is a record. The guard writes it and never reads it, so what stands in it allows nothing. An agent has no tool for it.
 //! Each step of deciding has its line, so a call that a model passed on to the user has two, with the same [`Decision::call`].
 
+mod command;
+
+pub use command::To;
+
 use crate::agent::shorten;
 use crate::guard;
 use crate::layers::utc;

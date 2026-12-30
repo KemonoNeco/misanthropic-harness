@@ -19,6 +19,7 @@ use futures::future::BoxFuture;
 use misan_database::Database;
 use misan_harness::agent::Ended;
 use misan_harness::features::Feature;
+use misan_harness::decisions::To;
 use misan_harness::guard::{Answer, Approver, Question};
 use misan_harness::local::{on_this_computer as is_local, LocalOnly, Reach};
 use misan_harness::model::http::{Api, Http, Sizes};
@@ -481,6 +482,15 @@ impl Assistant {
 
     pub fn store(&self) -> &Store {
         &self.parts.store
+    }
+
+    pub fn home(&self) -> &Path {
+        &self.parts.home
+    }
+
+    /// What the user typed behind `/decisions`, see [`Store::decisions_command`]. It asks the database.
+    pub fn show_decisions(&self, rest: &str, to: To) -> Result<String, String> {
+        self.store().decisions_command(rest, now().utc_offset, to)
     }
 
     /// Lets it send tasks to this model, too.

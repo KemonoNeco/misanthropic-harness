@@ -3,7 +3,7 @@
 use super::lock;
 use futures::future::BoxFuture;
 use misan_harness::decisions::Decider;
-use misan_harness::guard::{decided_by, Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
+use misan_harness::guard::{decided_by, passed_on_by, Answer, Approver, Case, Choice, Question, Reviewer, Secret, SecretAsk, Verdict, Why};
 use misan_harness::model::Model;
 use misan_harness::plugin::{Called, Hooks, Then, Told};
 use misan_harness::review::ModelReviewer;
@@ -243,9 +243,22 @@ impl Approver for Judged {
                     decided_by(Decider::Model, &self.auto.model());
                     Answer::Yes
                 }
-                Some(Verdict::Block(why)) => self.owner.ask(&says(format!("Auto mode takes this for dangerous: {why}"))).await,
-                Some(Verdict::Ask(why)) => self.owner.ask(&says(format!("Auto mode leaves this to you: {why}"))).await,
-                _ => self.owner.ask(q).await,
+                Some(Verdict::Block(why)) => {
+                    let why = format!("Auto mode takes this for dangerous: {why}");
+                    passed_on_by(&self.auto.model(), Some(&why));
+                    self.owner.ask(&says(why)).await
+                }
+                Some(Verdict::Ask(why)) => {
+                    let why = format!("Auto mode leaves this to you: {why}");
+                    passed_on_by(&self.auto.model(), Some(&why));
+                    self.owner.ask(&says(why)).await
+                }
+                _ => {
+                    if case.is_some() {
+                        passed_on_by(&self.auto.model(), None);
+                    }
+                    self.owner.ask(q).await
+                }
             };
             // So that the next calls are judged by it, too.
             if let Answer::NoBecause(why) = &answer {
