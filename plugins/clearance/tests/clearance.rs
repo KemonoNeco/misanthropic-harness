@@ -156,6 +156,25 @@ async fn nothing_goes_out_from_a_project_that_is_not_cleared() {
     assert!(e.contains("not cleared") && cloud.sent().is_empty(), "{e}");
 }
 
+/// Issue 184. The name of the folder reads like a service that found the conversation too long, and that one is replaced by a list of steps.
+#[tokio::test]
+async fn a_request_that_was_held_back_leaves_the_conversation_as_it_was() {
+    let w = World::new();
+    let long = w.at("too long");
+    std::fs::create_dir(&long).unwrap();
+    w.clearance.allow("cloud", &long).unwrap();
+    std::fs::write(long.join("a.txt"), "x".repeat(20_000)).unwrap();
+    let cloud = model("cloud", vec![calls(&[("Read", json!({"file_path": display(&long.join("a.txt"))}))])]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    say(&mut agent, "go").await.unwrap();
+    let before = results(&agent);
+    assert!(before.contains("xxxx"));
+    w.clearance.take_back("cloud", &long).unwrap();
+    let e = say(&mut agent, "go on").await.unwrap_err();
+    assert!(e.contains("Nothing was sent") && e.contains("too long"), "{e}");
+    assert!(!agent.is_summed_up() && results(&agent) == before);
+}
+
 #[tokio::test]
 async fn after_reading_there_no_other_model_elsewhere_gets_anything() {
     let w = World::new();
@@ -326,6 +345,53 @@ async fn commands_count_by_the_folders_that_stand_in_them() {
         say(&mut w.start(c, false).await, "go").await.unwrap();
         let asked = w.asked();
         assert!(asked.len() == 1 && asked[0].contains("May cloud see") && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+}
+
+/// Issue 177. Cut at the space, the first of these named the cleared project alone, and others a folder far above.
+#[tokio::test]
+async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
+    let mut w = World::new();
+    for folder in ["project private", "my private", "project/sub", "far/off"] {
+        std::fs::create_dir_all(w.at(folder)).unwrap();
+        std::fs::write(w.at(folder).join("a.txt"), SECRET).unwrap();
+    }
+    let at = |f: &str| display(&w.at(f));
+    let (own, other, home) = (at("project private"), at("my private"), std::env::home_dir().unwrap());
+    let to_home = "../".repeat(home.components().count());
+    // The folder beside the project through the home folder.
+    let by_home = |home: &str| format!("cat {home}/{to_home}{}/a.txt", at("private").trim_start_matches('/'));
+    let all = [
+        (format!("cat '{own}/a.txt'"), &own),
+        (format!("cat \"{own}/a.txt\""), &own),
+        (format!("cat {}/a.txt", own.replace(' ', "\\ ")), &own),
+        ("cat '../project private/a.txt'".into(), &own),
+        ("cd '../project private' && cat a.txt".into(), &own),
+        (format!("sh -c \"cat '{own}/a.txt'\""), &own),
+        (format!("cat '{other}/a.txt'"), &other),
+        (format!("cat --file='{other}/a.txt'"), &other),
+        (format!("cat '{other}/new.txt'"), &other),
+        (by_home("\"$HOME\""), &at("private")),
+        (by_home("${HOME}"), &at("private")),
+        (by_home("$HOME"), &at("private")),
+        ("cd sub && cat ../../private/a.txt".into(), &at("private")),
+    ];
+    for (command, folder) in &all {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        let folders: Vec<_> = asked.iter().flat_map(|a| a.lines().skip(1)).filter(|l| !l.is_empty()).collect();
+        assert!(asked.len() == 1 && folders == [folder.as_str()] && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+    // What was asked about before still is: what stands in a text, and a name whose start is a folder of its own.
+    std::fs::create_dir(w.at("my")).unwrap();
+    for command in [format!("echo \"see {} for more\"", at("private")), format!("cat {}/a.txt private/a.txt", at("my"))] {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        w.user = Arc::default();
+        say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+        assert!(w.asked()[0].contains("May cloud see"), "{command}");
     }
 }
 

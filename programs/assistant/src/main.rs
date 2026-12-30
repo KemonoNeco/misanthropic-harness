@@ -684,7 +684,7 @@ struct Keys {
 impl Keys {
     fn take(home: &Path, choices: &Choices) -> Result<Keys, Failure> {
         // Without the name, since somebody may have put the key itself there.
-        let variable = |file| move |name: &str| std::env::var(name).map_err(|_| format!("The variable that key_env in {file} names is not set."));
+        let variable = |file| move |name: &str| std::env::var(name).map(|k| k.trim().to_string()).map_err(|_| format!("The variable that key_env in {file} names is not set."));
         let cloud = Cloud::read(home, variable("cloud.json"))?;
         let reviewers = Reviewers::read(home, variable("reviewers.json"))?;
         // Without the key it only can't search, which is no reason not to start.
@@ -694,7 +694,8 @@ impl Keys {
             Some(name) => {
                 let key = std::env::var(name).map_err(|_| format!("The variable {name} is not set."))?;
                 std::env::remove_var(name);
-                Some(key)
+                // Without a line break at its end, so that it is also hidden where it stands without one.
+                Some(key.trim().to_string())
             }
             None => None,
         };

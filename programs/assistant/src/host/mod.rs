@@ -83,6 +83,8 @@ pub struct Setup {
     pub work: Option<PathBuf>,
     /// What the user chose for the assistant that works there: the service of the model, and parts that are off.
     pub choices: Choices,
+    /// The key of the model, if its service wants one. What works by itself asks a server on this computer with it which model is loaded.
+    pub key: Option<String>,
     /// MCP servers for the agent that works.
     pub mcp: Vec<Server>,
     /// What may run there without asking, as rules of the harness.
@@ -172,6 +174,12 @@ impl Plugin for Door {
         let _ = self.others.set(to.notices());
         lock(&self.reminds).drain(..).for_each(|t| to.main_tool(t));
         to.hooks(Calls(self.known.clone()));
+        // Nobody is asked about this tool, and the next round does the step alone, with the rights that the owner gave the task.
+        let (owner, known) = (self.owner, self.known.clone());
+        to.rule(move |call| {
+            let is_theirs = call.tool != "LongTaskUpdate" || lock(&known).speaker == owner;
+            (!is_theirs).then(|| "Only your owner can change a long task, with a message of their own.".into())
+        });
         to.hooks(Hears { owner: self.owner, known: self.known.clone() });
         // At work, the questions to the owner decide, as in the terminal.
         if let Some(posting) = self.only_look {
@@ -328,7 +336,8 @@ impl<F: Front> Host<F> {
                 // The owner chose both for this model.
                 choices.cleared.extend([w.clone(), project.clone()]);
                 let model = Arc::new(Shared { model: setup.model.clone(), free: free.clone(), pause: setup.pause.clone() });
-                let all = Assistant::open(base, choices, None, model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                let all = Assistant::open(base, choices, setup.key.clone(), model, Some(w), Reviews { others: true, with_others: setup.choices.passed, people: vec![new_message(front.person()), EARLIER.into()], reads_people: front.reads_people(), ..Reviews::default() })?;
+                all.within(&setup.data)?;
                 all.clear(&[w.clone(), project.clone()]).map_err(io::Error::other)?;
                 Some(all)
             }
@@ -1179,7 +1188,11 @@ fn said_after<S: Stage>(thread: u64, agent: &Agent, before: usize, stage: &S, an
             eprintln!("Thread {thread}: {e}");
             match e.kind {
                 ErrorKind::Rejected => format!("The service of the model did not take this conversation. {anew}"),
-                ErrorKind::NotAllowed => "I can't ask this model, since only local models may be used here. Only my owner can change that.".into(),
+                ErrorKind::NotAllowed if e.message.contains("only local models") => {
+                    "I can't ask this model, since only local models may be used here. Only my owner can change that.".into()
+                }
+                // Such as what its service may see, or cost.
+                ErrorKind::NotAllowed => "I may not ask this model about this conversation. Only my owner can change that.".into(),
                 _ => "I can't reach the model right now. Try again later.".into(),
             }
         }

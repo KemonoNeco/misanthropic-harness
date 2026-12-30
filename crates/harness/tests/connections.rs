@@ -250,6 +250,45 @@ async fn cut_off_and_refused_replies_say_so() {
     assert!(matches!(ask(&m, &hi).await.0.unwrap().stop, Stop::Refused(_)));
 }
 
+/// Issue 164. Half an answer or half a summary would count as whole.
+#[tokio::test]
+async fn a_reply_that_ended_for_an_unknown_reason_counts_as_cut_off() {
+    let hi = [Message::User("hi".into())];
+    let whole = ["stop", "STOP", "end_turn", "eos_token", "COMPLETE"].map(|r| (r, Stop::Done));
+    for (reason, want) in whole.into_iter().chain(["error", "abort", "model_length", "something_new", ""].map(|r| (r, Stop::MaxTokens))) {
+        // An empty one with each part is no end yet.
+        let all = [chat(json!({"content": "half"}), json!("")), chat(json!({"content": ""}), json!(reason))];
+        let s = server(vec![(200, events(&all))]).await;
+        let r = ask(&Http::new(Api::ChatCompletions, &s.url, "x"), &hi).await.0.unwrap();
+        assert_eq!((r.stop, r.text.as_str()), (want, "half"), "{reason:?}");
+    }
+    let ended = |kind: &str, more: Value| {
+        let mut response = json!({"output": [{"type": "message", "content": [{"type": "output_text", "text": "half"}]}]});
+        response.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        events(&[json!({"type": kind, "response": response})])
+    };
+    for (body, want) in [
+        (ended("response.completed", json!({"status": "completed", "incomplete_details": null})), Stop::Done),
+        (ended("response.incomplete", json!({"incomplete_details": null})), Stop::MaxTokens),
+        (ended("response.completed", json!({"status": "incomplete"})), Stop::MaxTokens),
+    ] {
+        let s = server(vec![(200, body)]).await;
+        assert_eq!(ask(&Http::new(Api::Responses, &s.url, "x"), &hi).await.0.unwrap().stop, want);
+    }
+}
+
+/// Issue 184. Such a key made each request fail, and the error did not say why.
+#[tokio::test]
+async fn a_line_break_at_the_end_of_a_key_does_no_harm_and_one_in_it_is_named() {
+    let hi = [Message::User("hi".into())];
+    let s = server(vec![(200, CHAT_OK.into())]).await;
+    ask(&Http::new(Api::ChatCompletions, &s.url, "x").key("sk-one-two\r\n"), &hi).await.0.unwrap();
+    assert!(s.got.lock().unwrap()[0].0.to_lowercase().contains("bearer sk-one-two\r\n"), "{}", s.got.lock().unwrap()[0].0);
+    let e = ask(&Http::new(Api::ChatCompletions, &s.url, "x").key("sk-one\ntwo"), &hi).await.0.unwrap_err();
+    assert!(e.kind == ErrorKind::Auth && e.message.contains("line break") && !e.message.contains("sk-one"), "{e:?}");
+    assert_eq!(s.got.lock().unwrap().len(), 1);
+}
+
 /// By then the status has said that all is well, so only the error itself tells what is wrong.
 #[tokio::test]
 async fn an_error_inside_the_stream_is_told_apart_like_a_status() {

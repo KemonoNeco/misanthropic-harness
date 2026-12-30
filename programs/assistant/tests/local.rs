@@ -273,3 +273,31 @@ async fn the_agent_can_not_lift_the_switch_in_silence() {
     assert_eq!(*user.0.lock().unwrap(), ["Write"], "{}", here.1.lock().unwrap());
     assert_eq!(Choices::read(&home).unwrap(), c);
 }
+
+/// Issue 166. What the user called it does not say that it is in the cloud, so nobody was asked about that. Only the server knows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_model_that_ollama_passes_on_under_another_name_is_not_asked() {
+    for (about, is_here) in [(json!({"remote_host": "https://ollama.com:443", "remote_model": "big"}), false), (json!({"model_info": {}}), true)] {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (url, got) = (format!("http://{}/v1", l.local_addr().unwrap()), Arc::<Mutex<Vec<String>>>::default());
+        let log = got.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let (mut s, mut part) = (s.unwrap(), [0; 65536]);
+                let n = s.read(&mut part).unwrap();
+                let line = String::from_utf8_lossy(&part[..n]).lines().next().unwrap_or_default().to_string();
+                let event = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]});
+                let body = if line.contains("/api/show") { about.to_string() } else { format!("data: {event}\n\ndata: [DONE]\n\n") };
+                log.lock().unwrap().push(line);
+                let _ = write!(s, "HTTP/1.1 200 X\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+            }
+        });
+        // The user never said anything about local models only.
+        let c = Choices { url: Some(url), model: Some("mine".into()), ..Choices::default() };
+        let messages = [Message::User("PRIVATE".into())];
+        let r = Request { system: "", tools: &[], messages: &messages, max_output: None };
+        let said = c.model(None, None).unwrap().reply(r, &mut |_| {}).await;
+        assert_eq!(got.lock().unwrap().iter().any(|l| l.contains("completions")), is_here, "{said:?}");
+        assert!(is_here || matches!(&said, Err(e) if e.message.contains("ollama.com") && e.message.contains(":cloud")), "{said:?}");
+    }
+}
