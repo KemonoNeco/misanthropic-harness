@@ -23,7 +23,7 @@ pub mod proxy;
 pub mod setting;
 mod store;
 
-pub use store::{By, Kept, Limits, Store, Tidied};
+pub use store::{By, Kept, Limits, Store, Tidied, Which};
 
 pub use setting::Recording;
 

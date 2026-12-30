@@ -310,6 +310,45 @@ fn a_request_is_evidence_by_the_trait_of_the_base() {
     assert!(e.newest("s", 9).unwrap().is_empty() && e.check(&id, "task 1").is_err());
 }
 
+/// The user finds the requests of a goal or a session, also if they are older than the newest few.
+#[test]
+fn the_user_sees_the_requests_of_a_goal_or_a_session_and_older_ones() {
+    let h = Home::new();
+    let store = h.open();
+    let old = page(&store, &h.clock, "first", "short");
+    store.keep(&old, "goal 3").unwrap();
+    for i in 0..45 {
+        // Some at the same moment.
+        h.clock.goes_on(Duration::from_millis(i % 3));
+        page(&store, &h.clock, &format!("page-{i:02}"), "short");
+    }
+    let db = h.db.clone();
+    let r = misan_plugin_traffic::Recording::for_days(&db, store.folder(), None).unwrap();
+    let ids = |t: &str| t.lines().filter(|l| l.contains(" UTC ")).map(|l| l.split(' ').next().unwrap().to_string()).collect::<Vec<_>>();
+    // From list to list by what each says at its end, with none missing and none twice.
+    let (mut all, mut rest) = (vec![], "session s".to_string());
+    for count in [20, 20, 6] {
+        let shown = r.command(&rest, 0).unwrap();
+        assert_eq!(ids(&shown).len(), count, "{shown}");
+        all.extend(ids(&shown));
+        let next = shown.lines().find_map(|l| l.strip_prefix("/traffic ")?.strip_suffix(" goes further back."));
+        assert_eq!(next.is_some(), count == 20, "{shown}");
+        rest = next.unwrap_or_default().into();
+        assert!(rest.is_empty() || rest.starts_with("session s before "), "{rest}");
+    }
+    let expected: Vec<_> = store.newest(None, 100).unwrap().iter().map(|k| k.id[..8].to_string()).collect();
+    assert_eq!(all, expected);
+    assert_eq!(ids(&r.command("goal 3", 0).unwrap()), [&old[..8]]);
+    assert_eq!(ids(&r.command("goal #3", 0).unwrap()), [&old[..8]]);
+    assert!(r.command(&old[..8], 0).unwrap().contains("Got, 5 bytes"));
+    for nothing in ["goal 4", "session other"] {
+        assert!(r.command(nothing, 0).unwrap().contains("No such web request"));
+    }
+    for wrong in ["goal", "since yesterday", "session", "before zz"] {
+        assert!(r.command(wrong, 0).is_err(), "{wrong}");
+    }
+}
+
 /// Another program with a shorter time, or another database for the same folder, takes nothing away.
 #[test]
 fn each_request_keeps_its_own_time_and_each_database_its_own_files() {

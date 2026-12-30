@@ -19,7 +19,7 @@ use std::time::Duration;
 
 const COMMANDS: &[Command] = &[
     Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
-    Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"),
+    Command::new("traffic", "[which]", "the newest web requests, if they are recorded, or one of them"),
 ];
 /// How long the end of the program waits until a goal is paused in order.
 const ENDS: Duration = Duration::from_secs(10);

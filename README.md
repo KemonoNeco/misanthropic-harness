@@ -178,11 +178,13 @@ misan --model NAME --sessions DIR --traffic 7
 misan-assistant traffic on 7     # and later: misan-assistant traffic off
 ```
 
-`/traffic` lists the newest, and `/traffic ID` shows one. The Discord bot shows them to its owner alone, in direct messages. After the set time
+`/traffic` lists the newest, and `/traffic ID` shows one. `/traffic goal 3` lists those that a goal rests on, `/traffic session ID` those of a
+session, and `/traffic before ID` goes further back. The Discord bot shows them to its owner alone, in direct messages. After the set time
 all of it is deleted, except what a goal rests on. The agent can neither read what is recorded nor turn it on or off.
 
 - **It is no protection.** Commands get a proxy on this computer through their environment. A program that ignores that is not recorded, and
-  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers.
+  nothing says so. Nor is what runs in a terminal of the agent, in its browser, in containers, in MCP servers or in language servers, nor
+  what the tools of [discord-server](plugins/discord-server) ask of Discord.
 - **Keys, cookies and passwords** are taken out before anything is saved, but only where a name beside them says what they are. A secret
   that stands alone in a text can be saved.
 - **If your variables name a proxy,** such as that of a company, commands go on using it and are not recorded. You are told.

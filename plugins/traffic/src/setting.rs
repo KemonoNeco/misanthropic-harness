@@ -3,7 +3,7 @@
 use crate::clean::{Body, Side};
 use crate::proxy::Outcome;
 use crate::store::sum;
-use crate::{Kept, Limits, Store, Traffic};
+use crate::{Kept, Limits, Store, Traffic, Which};
 use misan_database::Database;
 use misan_harness::evidence::{Evidence, Shown};
 use misan_harness::layers::clock;
@@ -131,24 +131,59 @@ impl Recording {
         Ok(())
     }
 
-    /// What the user typed behind `/traffic`: nothing for the newest requests, or the start of an id. It asks the database, so async code
+    /// What the user typed behind `/traffic`: nothing for the newest requests, the start of an id for one, or which to list. It asks the database, so async code
     /// needs a thread for it. The text can hold what others wrote.
     pub fn command(&self, rest: &str, utc_offset: i32) -> Result<String, String> {
         let Some(store) = &self.store else { return Err("Web requests are not recorded, and none were before.".into()) };
         let e = |e: misan_database::Error| e.to_string();
         let rest = rest.trim();
-        if !rest.is_empty() {
-            return Ok(whole(&store.find(rest).map_err(e)?, utc_offset));
-        }
-        let all = store.newest(None, SHOWN).map_err(e)?;
+        let which = match rest.split_whitespace().collect::<Vec<_>>()[..] {
+            [id] if !WORDS.contains(&id) => return Ok(whole(&store.find(id).map_err(e)?, utc_offset)),
+            ref all => read(all)?,
+        };
+        let all = store.list(&which, SHOWN).map_err(e)?;
         let lines: Vec<_> = all.iter().map(|k| line(k, utc_offset)).collect();
         let how = if self.is_on { "" } else { "Nothing is recorded now. This is from before.\n" };
         let how = if self.is_on && crate::has_proxy() { format!("{}\n", crate::BESIDE) } else { how.to_string() };
         let trouble = store.trouble().map(|t| format!("\n{t}")).unwrap_or_default();
         Ok(match lines.is_empty() {
-            true => format!("{how}No web request is there yet.{trouble}"),
-            false => format!("{how}The newest web requests. /traffic ID shows one of them. {MISSING}\n{}{trouble}", lines.join("\n")),
+            true if rest.is_empty() => format!("{how}No web request is there yet.{trouble}"),
+            true => format!("{how}No such web request is there, or no more.{trouble}"),
+            false => {
+                let said = Which { before: None, ..which }.to_string();
+                // A full list can have more behind it.
+                let more = all.last().filter(|_| all.len() == SHOWN as usize).map(|k| format!("\n/traffic {said}before {} goes further back.", cut(&k.id, 8)));
+                format!("{how}The newest web requests{}. /traffic ID shows one of them. {HOW} {MISSING}\n{}{}{trouble}", if rest.is_empty() { "" } else { " of these" }, lines.join("\n"), more.unwrap_or_default())
+            }
         })
+    }
+}
+
+const WORDS: [&str; 3] = ["session", "goal", "before"];
+/// What can stand behind `/traffic`, for the user.
+const HOW: &str = "/traffic goal NUMBER lists those that a goal rests on, session ID those of a session, and before ID older ones.";
+
+fn read(words: &[&str]) -> Result<Which, String> {
+    let mut which = Which::default();
+    for pair in words.chunks(2) {
+        let to = match pair[0] {
+            "session" => &mut which.session,
+            "goal" => &mut which.goal,
+            "before" => &mut which.before,
+            _ => return Err(HOW.into()),
+        };
+        let value = pair.get(1).ok_or(HOW)?.trim_start_matches('#');
+        *to = Some(if pair[0] == "goal" { format!("goal {value}") } else { value.into() });
+    }
+    Ok(which)
+}
+
+impl std::fmt::Display for Which {
+    /// As the user types it, with a space behind it.
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.goal.iter().try_for_each(|g| write!(f, "{g} "))?;
+        self.session.iter().try_for_each(|s| write!(f, "session {s} "))?;
+        self.before.iter().try_for_each(|b| write!(f, "before {b} "))
     }
 }
 

@@ -474,7 +474,7 @@ impl Program for Window {
         const OWN: &[misan_tui::Command] = &[
             misan_tui::Command::new("learned", "", "what the assistant learned lately"),
             misan_tui::Command::new("undo-learned", "number", "take back something that it learned"),
-            misan_tui::Command::new("traffic", "[id]", "the newest web requests, if they are recorded, or one of them"),
+            misan_tui::Command::new("traffic", "[which]", "the newest web requests, if they are recorded, or one of them"),
             misan_tui::Command::new("goal", "[what]", "goals that agents work on until they are reached. /goal help shows all"),
         ];
         match (self.0.grows(), self.3.is_some()) {
