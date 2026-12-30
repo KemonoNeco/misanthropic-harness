@@ -144,6 +144,15 @@ impl std::fmt::Debug for Hidden {
 }
 
 impl Hidden {
+    /// The same for a variable or header of an MCP server, if its name or form says that it is a key.
+    pub(crate) fn learn_if_key(&self, name: &str, value: &str) {
+        let low = name.to_lowercase();
+        if ["auth", "cookie"].iter().any(|w| low.contains(w)) || holds_key(name, value) {
+            // As in `Authorization: Bearer x`.
+            self.learn(name, value.split_once(' ').filter(|(kind, _)| kind.chars().all(char::is_alphabetic)).map_or(value, |(_, key)| key));
+        }
+    }
+
     /// Learns what to hide of a variable with a key. Of an address with a password, the rest stays readable.
     fn learn(&self, name: &str, value: &str) {
         match &passwords(value)[..] {

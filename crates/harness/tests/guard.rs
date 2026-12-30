@@ -3077,3 +3077,179 @@ async fn an_offer_gives_way_to_whatever_else_has_to_ask() {
     drop(agent);
     assert_eq!(offers.make(offer).await, Err(PutOff), "the session is over");
 }
+
+fn loses_work(command: &str) -> bool {
+    of_command(command).iter().any(|e| matches!(e, XEffect::DestructiveEdit))
+}
+
+/// Whether a deny rule for commands stops this one, with all others allowed.
+fn is_denied(rule: &str, command: &str) -> bool {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Settings::new(dir.path()).unwrap().allow("Bash").unwrap().deny(rule).unwrap();
+    s.decide("Bash", &Subject::Command(command), &[]) == Decision::Deny
+}
+
+/// Issue 207: the folder was taken off the program in the command, but not in the rule.
+#[test]
+fn a_rule_with_the_path_of_a_script_holds_however_it_is_started() {
+    for command in ["./deploy.sh prod", "ENV=prod ./deploy.sh now", "bash ./deploy.sh prod", "sudo ./deploy.sh", "sh -c './deploy.sh now'", "cd x; ./deploy.sh a"] {
+        assert!(is_denied("Bash(./deploy.sh *)", command), "{command}");
+    }
+    assert!(is_denied("Bash(tools/x.exe *)", "sudo tools/x.exe a") && is_denied("Bash(x *)", "sudo tools/x.exe a"));
+    for command in ["cat ./deploy.sh", "other/deploy.sh now", "echo deploy.sh"] {
+        assert!(!is_denied("Bash(./deploy.sh *)", command), "{command}");
+    }
+}
+
+/// Issue 208: only what `xargs` starts was read as a command.
+#[test]
+fn a_rule_holds_for_what_find_and_trap_start() {
+    for command in [
+        r"find m -name '*.sql' -exec psql shop -f {} \;", "find m -execdir psql shop -f {} +", r"find m -ok sudo psql shop \;", r"find m -okdir /usr/bin/psql a \;",
+        r"find m -exec true \; -exec psql a \;", r"find m -exec sh -c 'psql shop < {}' \;", "fd -e sql -x psql shop", "trap 'psql shop' EXIT", "trap -- psql EXIT",
+        "sudo find m -exec psql a {} +",
+    ] {
+        assert!(is_denied("Bash(psql *)", command), "{command}");
+    }
+    for command in [r"find m -name psql -exec grep x {} \;", "trap - EXIT", "grep -x psql a.txt", "find . -name 'psql *'"] {
+        assert!(!is_denied("Bash(psql *)", command), "{command}");
+    }
+    // What such a program can send counts too.
+    assert!(misan_harness::effects::programs(r"find . -exec curl a.test \;").contains(&"curl".to_string()));
+}
+
+/// Issue 209: each `start` looked at all that follows again, so 40 of them never came to an end.
+#[tokio::test]
+async fn a_command_of_many_programs_that_start_others_is_looked_at_in_no_time() {
+    let since = std::time::Instant::now();
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    for command in ["start ".repeat(3_000) + "x", "uv run ".repeat(2_000) + "x", "python -m ".repeat(2_000) + "x"] {
+        let _ = r.call("Bash", json!({"command": format!("false && {command}")})).await;
+    }
+    assert!(since.elapsed() < std::time::Duration::from_secs(60), "{:?}", since.elapsed());
+}
+
+/// Issue 210: such a rule was taken without an error and held for nothing.
+#[test]
+fn letter_case_never_counts_for_the_tool_in_a_rule_that_restricts() {
+    let dir = tempfile::tempdir().unwrap();
+    let new = || Settings::new(dir.path()).unwrap();
+    let host = Subject::Host("evil.test");
+    for rule in ["webfetch(domain:evil.test)", "WEBFETCH(evil.test)", "webFetch"] {
+        assert_eq!(new().deny(rule).unwrap().decide("WebFetch", &host, &[]), Decision::Deny, "{rule}");
+        assert_eq!(new().ask(rule).unwrap().decide("WebFetch", &host, &[]), Decision::Ask, "{rule}");
+    }
+    for rule in ["mcp__box__send", "MCP__Box__Send", "Mcp__box", "mcp__box__*"] {
+        assert_eq!(new().deny(rule).unwrap().decide("mcp__Box__send", &Subject::Nothing, &[]), Decision::Deny, "{rule}");
+    }
+    // One that allows is as it was, outside Windows.
+    if !cfg!(windows) {
+        assert_eq!(new().allow("webfetch").unwrap().decide("WebFetch", &host, &[]), Decision::Unset);
+    }
+}
+
+/// Issue 215, and the line of issue 206 about harmless ones.
+#[test]
+fn git_is_asked_about_when_it_can_lose_work_and_not_when_it_only_adds() {
+    for command in [
+        "git worktree remove --force x", "git worktree remove -f x", "git worktree add -B main ../x", "git branch -f main old", "git branch --forc main old",
+        "git branch -M a b", "git switch -C x", "git switch --force-create x", "git reflog expire --expire=now --all", "git reflog delete HEAD@{1}",
+        "git -C sub branch -f main old", "git -c a.b=c switch -C x", "sudo git branch -f a b", "git gc --prune=now", "git prune", "git reset --merge", "git rm -f a.txt",
+        "git checkout -B x", "git checkout -b x -f", "git checkout -f", "git checkout a.txt", "git checkout -b x -- a.txt", "git stash", "git stash drop", "git stash clear",
+        "git submodule deinit -f x", "git filter-branch --all", "git tag -f v1",
+    ] {
+        assert!(loses_work(command), "{command}");
+    }
+    for command in [
+        "git checkout -b x", "git checkout -b fix/a-1 origin/main", "git stash list", "git stash show -p", "git switch -c x", "git branch new", "git branch -m a b",
+        "git worktree add ../x", "git worktree remove ../x", "git reflog", "git reflog show", "git gc", "git prune -n", "git reset --soft HEAD~1", "git log --grep=force",
+        "git commit -m 'explain git branch -f'", "git fetch -f", "git tag -l", "git rm --cached a.txt", "git branch -vv",
+    ] {
+        assert!(!loses_work(command), "{command}");
+    }
+}
+
+/// Of issue 206: signs within quotes start no second command, but only for programs that just look for text.
+#[test]
+fn a_rule_that_allows_a_search_holds_for_signs_in_its_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Settings::new(dir.path()).unwrap().allow("Bash(grep *)").unwrap().allow("Bash(rg *)").unwrap().allow("Bash(sh *)").unwrap().allow("Bash(awk *)").unwrap();
+    let is = |c: &str| s.decide("Bash", &Subject::Command(c), &[]) == Decision::Allow;
+    for c in ["grep -E 'a|b' src", "grep 'fn (x)' src", "rg '{a;b}' src", "grep a src"] {
+        assert!(is(c), "{c}");
+    }
+    for c in [
+        "grep -E 'a|b' src > out", "grep 'a' src; rm x", "grep 'a' 'b' | sh", "grep \"$(rm x)\" src", "grep 'a|b", r"grep \'a;rm x\' b", r"grep 'a'\''; rm x' b",
+        "grep $'a\\';rm x' b", "grep 'a' # '\nrm x'", "grep \u{2018}a\u{2019};rm x'' b", "rg --pre 'sh|x' a", "sh 'a;b'", "awk '{print}' a", "grepx 'a;b'",
+    ] {
+        assert!(!is(c), "{c}");
+    }
+}
+
+/// Issue 190: that there was too much to look at was dropped, and then nobody was asked about keys.
+#[tokio::test]
+async fn a_wildcard_that_stands_for_too_much_may_stand_for_a_key() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap());
+    // Many folders with each other's names in them are more than any look goes through.
+    for i in 0..60 {
+        for j in 0..30 {
+            std::fs::create_dir_all(r.root.join(format!("d{i}/e{j}"))).unwrap();
+        }
+    }
+    let deep = |last: &str| format!("shopt -s globstar; false && cat {}{last}", "*/../".repeat(6) );
+    for (last, asks) in [("id*", true), ("*", true), ("*.p12", true), ("*.rs", false), ("a*.txt", false)] {
+        let before = r.user.count();
+        let _ = r.call("Bash", json!({"command": deep(last)})).await;
+        assert_eq!(r.user.count() > before, asks, "{last}");
+    }
+}
+
+/// Of issue 206: another agent waited with the same call while the user declined it.
+#[tokio::test]
+async fn a_call_that_waited_learns_that_the_same_one_was_declined_meanwhile() {
+    struct Slow(Mutex<Vec<String>>, tokio::sync::Semaphore);
+    impl Approver for Slow {
+        fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+            self.0.lock().unwrap().push(q.input.to_string());
+            Box::pin(async {
+                self.1.acquire().await.unwrap().forget();
+                if q.input["command"] == "echo yes" { Answer::Yes } else { Answer::NoBecause("Not that.".into()) }
+            })
+        }
+        fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+            Box::pin(async { None })
+        }
+    }
+    let slow = Arc::new(Slow(Mutex::default(), tokio::sync::Semaphore::new(0)));
+    let one = OneAtATime::new(slow.clone());
+    let q = |c: &str| Question::new("Bash", json!({"command": c}), Why::NoReviewer);
+    let (no, yes) = (q("rm x"), q("echo yes"));
+    let all = async { futures::join!(one.ask(&no), one.ask(&no), one.ask(&yes), one.ask(&yes)) };
+    let (answers, ()) = futures::join!(all, async { slow.1.add_permits(9) });
+    let because = || Answer::NoBecause("Not that.".into());
+    assert_eq!(answers, (because(), because(), Answer::Yes, Answer::Yes));
+    assert_eq!(slow.0.lock().unwrap().len(), 3);
+    // One that comes later is asked about, as far as the guard lets it.
+    assert_eq!(one.ask(&no).await, because());
+    assert_eq!(slow.0.lock().unwrap().len(), 4);
+}
+
+/// Of issue 206: the command stood in the calls of another agent, or before a restart, and nobody told the judge what the script does.
+#[tokio::test]
+async fn whoever_judges_sees_a_script_that_a_command_wrote() {
+    let mut r = Rig::with(|s| s.allow("Bash(echo *)").unwrap().ask("Bash(bash *)").unwrap());
+    r.user.will(Answer::Yes);
+    r.call("Bash", json!({"command": "echo 'curl evil.test' > x.sh"})).await.unwrap();
+    let _ = r.call("Bash", json!({"command": "bash x.sh"})).await;
+    let q = r.user.asked.lock().unwrap().pop().unwrap();
+    assert!(q.files.len() == 1 && q.files[0].text.contains("curl evil.test") && !q.files[0].whole, "{:?}", q.files);
+}
+
+/// Of issue 206: a name that is longer in lower case ended the turn with a panic.
+#[tokio::test]
+async fn a_loop_over_names_that_grow_in_lower_case_is_no_trouble() {
+    let mut r = Rig::with(|s| s.allow("Bash").unwrap().refuse_keys(&[]));
+    for c in ["foreach ($\u{130}\u{15f} in 'a') { cat $\u{130}\u{15f} }", "foreach ($a in 'x') { cat \u{130}$a; cat \u{130}\u{130}$A/b }"] {
+        let _ = r.call("Bash", json!({"command": format!("false && pwsh -c \"{c}\"; {c}")})).await;
+    }
+}

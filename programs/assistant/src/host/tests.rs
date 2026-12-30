@@ -1310,7 +1310,9 @@ async fn the_judge_sees_the_script_beside_a_deletion_and_each_no_of_the_owner() 
     tokio::join!(t.hear(OWNER, "Try it out"), no);
     let judged = lock(&t.model.judged).clone();
     assert_eq!(judged.len(), 2, "{judged:?}");
-    assert!(judged[0].contains("echo from the script") && !judged[0].contains("user declined"), "{}", judged[0]);
+    // Beside the call that wrote it, which can be long ago.
+    let script = judged[0].split("A file that the call may use").nth(1).unwrap_or_default();
+    assert!(script.contains("echo from the script") && !judged[0].contains("user declined"), "{}", judged[0]);
     let (_, declined) = judged[1].split_once("Calls that the user declined").unwrap();
     assert!(declined.contains("bash x.sh && rm -rf build") && declined.contains("after the user's newest message"), "{declined}");
     assert!(lock(&t.front.asked).is_empty());

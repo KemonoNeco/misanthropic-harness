@@ -156,11 +156,16 @@ pub struct OneAtATime {
     /// How many wait for their turn, and a call when one more does. An offer gives way to them.
     waiting: AtomicUsize,
     came: tokio::sync::Notify,
+    /// The calls that the user declined last, each with when that was. Whoever waited with the same one meanwhile gets the same answer.
+    declined: Mutex<VecDeque<(String, Instant, Answer)>>,
 }
 
 /// Something more important than the offer came, or the session ended, so the user did not decide.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PutOff;
+
+/// How many of the last calls that were declined are kept for those that wait.
+const DECLINED: usize = 20;
 
 /// Offers the user something that no work waits for. See [`Registry::offers`](crate::plugin::Registry::offers).
 #[derive(Clone)]
@@ -191,7 +196,7 @@ impl Drop for Waiting<'_> {
 
 impl OneAtATime {
     pub fn new(to: Arc<dyn Approver>) -> OneAtATime {
-        OneAtATime { to, busy: Arc::default(), waiting: AtomicUsize::new(0), came: tokio::sync::Notify::new() }
+        OneAtATime { to, busy: Arc::default(), waiting: AtomicUsize::new(0), came: tokio::sync::Notify::new(), declined: Mutex::default() }
     }
 
     async fn turn(&self) -> tokio::sync::OwnedMutexGuard<()> {
@@ -227,8 +232,22 @@ impl OneAtATime {
 impl Approver for OneAtATime {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
+            let since = Instant::now();
             let _turn = self.turn().await;
-            self.to.ask(q).await
+            let call = format!("{} {}", q.tool, in_order(&q.input));
+            let declined = || self.declined.lock().unwrap_or_else(PoisonError::into_inner);
+            let same = declined().iter().rev().find(|(c, at, _)| *c == call && *at >= since).map(|(.., answer)| answer.clone());
+            if let Some(answer) = same {
+                return answer;
+            }
+            let answer = self.to.ask(q).await;
+            if matches!(answer, Answer::No | Answer::NoBecause(_)) {
+                let mut all = declined();
+                all.push_back((call, Instant::now(), answer.clone()));
+                let over = all.len().saturating_sub(DECLINED);
+                all.drain(..over);
+            }
+            answer
         })
     }
     fn choose<'a>(&'a self, questions: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
@@ -843,8 +862,14 @@ impl Cleared {
 
     pub async fn run(self) -> Finished {
         let (kind, start) = (self.job.permit.tool(), Instant::now());
+        let made = match &self.job.plan.access {
+            // More of them are no scripts that it wrote.
+            Access::Shell(c) => effects::changed_files(c).0.into_iter().filter(|f| !f.contains(['*', '?', '$'])).take(MADE)
+                .map(|f| self.job.settings.project().join(f)).collect(),
+            _ => vec![],
+        };
         let outside = match &self.job.plan.access {
-            Access::Read(p) => p.real().iter().any(|p| is_outside(p)),
+            Access::Read(p) => p.real().iter().any(|p| is_outside(p) || (self.tool.spec().name == "Grep" && self.job.shared.outputs.is_below(p))),
             // Such as the page that curl gets.
             Access::Shell(c) => names_outside(c) || effects::loads(c),
             // It is not known what it read.
@@ -866,7 +891,7 @@ impl Cleared {
         });
         let of_connector = outside
             && match &self.job.plan.access {
-                Access::Read(p) => p.real().iter().any(|p| is_of_connector(p)),
+                Access::Read(p) => p.real().iter().any(|p| is_of_connector(p) || (self.job.shared.outputs.is_below(p) && self.job.shared.outputs.has_connector())),
                 Access::Shell(c) => names_connector(c, &self.job.shared.outputs),
                 _ => false,
             };
@@ -908,7 +933,7 @@ impl Cleared {
                 }
             }
         }
-        Finished { kind, output, seen: true, by, took }
+        Finished { kind, output, seen: true, by, made, took }
     }
 }
 
@@ -919,6 +944,8 @@ pub struct Finished {
     seen: bool,
     /// Whose words the output is, if others wrote it.
     by: Option<XOrigin>,
+    /// What a command seems to have written, for whoever judges one that runs it.
+    made: Vec<PathBuf>,
     pub took: Duration,
 }
 
@@ -1591,8 +1618,11 @@ impl Guard {
                     || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f, taken))
                     || settings.holds_credentials_in(&bases[1..], files)
                     || {
-                        let more = settings.expand_in(files, bases, taken).0;
-                        more.iter().any(|f| settings.holds_credentials(Path::new(f)))
+                        let (more, too_much) = settings.expand_in(files, bases, taken);
+                        // Neither that word nor those after it were looked up.
+                        let unseen = too_much.map_or(&[][..], |w| &files[files.iter().position(|f| *f == w).unwrap_or(0)..]);
+                        unseen.iter().any(|w| w.contains(['*', '?', '[']) && settings.may_be_credentials(w, taken))
+                            || more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                             || settings.links_to_credentials(&[files, &more].concat(), bases, taken)
                     };
                 (reading, opens)
@@ -1968,6 +1998,12 @@ impl Guard {
             written.retain(|(p, _)| p != path);
             written.push((path.clone(), whole.then_some(*s)));
         }
+        for path in done.made {
+            let written = &mut self.shared.book().written;
+            // What an agent wrote before is not all by it any more.
+            written.retain(|(p, _)| *p != path);
+            written.push((path, None));
+        }
         for process in &done.output.started {
             self.monitor.record(XFact::Started { process: *process });
         }
@@ -1992,6 +2028,9 @@ const ROUND: &str = "Don't try to get the same done another way.";
 
 const PLAN: &str = "ExitPlanMode";
 const STILL_ON: &str = "Plan mode is still on, so nothing may be changed yet.";
+
+/// How many files are kept of those that one command wrote.
+const MADE: usize = 20;
 
 /// Counts the agents of the program.
 static AGENTS: AtomicU64 = AtomicU64::new(1);

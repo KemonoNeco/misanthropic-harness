@@ -26,6 +26,8 @@ struct Rule {
     text: String,
     tool: GlobMatcher,
     name: String,
+    /// It asks or denies, so in doubt it holds.
+    strict: bool,
     pattern: Option<GlobSet>,
     /// The same for texts in lower case, for commands and for the files that they name.
     loose: GlobSet,
@@ -389,7 +391,7 @@ fn covers(r: &Rule, tool: &str) -> bool {
 
 /// Whether a rule names this tool. One for the resources of MCP servers also counts for folders of them.
 fn is_named(r: &Rule, tool: &str) -> bool {
-    let folder = tool == "ReadMcpResourceDirTool" && matches!(r.name.as_str(), "ListMcpResourcesTool" | "ReadMcpResourceTool");
+    let folder = tool == "ReadMcpResourceDirTool" && ["ListMcpResourcesTool", "ReadMcpResourceTool"].iter().any(|n| if r.strict { n.eq_ignore_ascii_case(&r.name) } else { *n == r.name });
     folder || r.tool.is_match(tool)
 }
 
@@ -402,11 +404,23 @@ fn server_of(name: &str) -> Option<&str> {
 fn closes_server(r: &Rule, tool: &str, names: &[String]) -> bool {
     let whole = r.pattern.is_none() && matches!(r.name.splitn(3, "__").nth(2), None | Some("*"));
     let server = server_of(&r.name).filter(|_| whole && tool.contains("McpResource"));
-    server.is_some_and(|s| glob(s, false).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
+    server.is_some_and(|s| cased(s, false, r.strict || cfg!(windows)).is_ok_and(|g| names.iter().any(|n| g.is_match(n))))
 }
 
-/// Characters that can start a second command, or send output to a file.
+/// Characters that can start a second command, or send output to a file. For programs that only look for text, they don't count within quotes, as
+/// in `grep -E 'a|b' src`. Others can take such a text for a script.
 fn is_simple(command: &str) -> bool {
+    let looks = ["grep", "egrep", "fgrep", "rg"].iter().any(|n| command.trim_start().strip_prefix(n).is_some_and(|r| r.starts_with(' ')));
+    // With any of these, a quote may not end where it seems to. `rg` can start a program for each file.
+    let unsure = ['\\', '`', '$', '"', '#', '^', '\n', '\r', '\0'];
+    let odd = |c: char| unsure.contains(&c) || matches!(c, '\u{2018}'..='\u{201f}');
+    if looks && !command.contains(odd) && !command.contains("--pre") && command.matches('\'').count() % 2 == 0 {
+        return command.split('\'').step_by(2).all(is_plain);
+    }
+    is_plain(command)
+}
+
+fn is_plain(command: &str) -> bool {
     !command.contains([';', '|', '&', '\n', '\r', '`', '$', '(', ')', '{', '}', '<', '>'])
 }
 
@@ -870,7 +884,10 @@ impl Settings {
             }
         };
         let name = KNOWN.iter().copied().find(|k| k.eq_ignore_ascii_case(name)).unwrap_or(name);
-        let is_path = name != "Bash" && KNOWN.contains(&name);
+        // Letter case never counts for a tool in a rule that restricts. Such a rule would else hold for nothing, without a word.
+        let server = name.get(..5).filter(|m| follow && m.eq_ignore_ascii_case("mcp__")).map(|_| format!("mcp__{}", &name[5..]));
+        let name = server.unwrap_or(name.into());
+        let is_path = name != "Bash" && KNOWN.contains(&name.as_str());
         let (mut fixed, mut roots) = (PathBuf::new(), vec![]);
         let mut set = GlobSetBuilder::new();
         let mut loose = GlobSetBuilder::new();
@@ -890,11 +907,11 @@ impl Settings {
             }
             Some(p) => {
                 // Letter case never counts in the name of a host.
-                let host = p.strip_prefix("domain:").or((name == "WebFetch").then_some(p)).map(str::to_lowercase);
+                let host = p.strip_prefix("domain:").or(name.eq_ignore_ascii_case("WebFetch").then_some(p)).map(str::to_lowercase);
                 let p = host.as_deref().unwrap_or(p);
                 let alone = p.strip_suffix(" *").filter(|a| follow && !a.is_empty() && !a.ends_with('*'));
                 // `-c` and `-C` can be two options of a program, so what allows a command has its letters as they are.
-                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(name));
+                let as_is = !follow && ["Bash", "PowerShell", "Monitor"].iter().any(|n| n.eq_ignore_ascii_case(&name));
                 for g in [Some(p), alone].into_iter().flatten() {
                     set.add(if as_is { cased(g, false, false)? } else { glob(&fold(g), false)? }.glob().clone());
                     loose.add(cased(&g.to_lowercase(), false, true)?.glob().clone());
@@ -903,7 +920,7 @@ impl Settings {
         }
         let pattern = inner.map(|_| set.build().map_err(|e| format!("rule {text:?}: {e}"))).transpose()?;
         let loose = loose.build().map_err(|e| format!("rule {text:?}: {e}"))?;
-        Ok(Rule { text: text.into(), tool: glob(name, false)?, name: name.into(), pattern, loose, fixed, roots, not_in: None })
+        Ok(Rule { text: text.into(), tool: cased(&name, false, follow || cfg!(windows))?, name, strict: follow, pattern, loose, fixed, roots, not_in: None })
     }
 
     /// The patterns for one path in a rule, and the folder they start from. With `follow`, also where that folder leads
@@ -1190,6 +1207,17 @@ impl Settings {
             }
         };
         (from, rest.into())
+    }
+
+    /// Whether a file with keys may be among what this word stands for, when that is too much to look through. Only its last part tells, since most
+    /// files in such a folder are none.
+    pub(crate) fn may_be_credentials(&self, word: &str, taken: Taken) -> bool {
+        let last = word.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(word);
+        let ends = SENSITIVE_ENDS.iter().filter_map(|e| e.last()).copied();
+        let stores = KEY_STORES.iter().map(|end| format!("a.{end}"));
+        let names: Vec<String> = SENSITIVE.iter().copied().chain([".env.local"]).chain(ends).map(String::from).chain(stores).collect();
+        // What can't be read as a pattern stays in doubt.
+        fits(last, Taken { again: true, loose: true, ..taken }).is_none_or(|f| names.iter().any(|n| f(n)))
     }
 
     /// Whether a word with `*`, `?` or `[` could stand for a file with keys, wherever the command looks for it.

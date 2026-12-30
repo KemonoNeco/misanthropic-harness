@@ -426,6 +426,8 @@ pub struct Agent {
     last_summary: String,
     /// What the block in the first message was made from.
     gist: Option<Gist>,
+    /// See [`Agent::take_finished`].
+    finished: Vec<String>,
     /// What the model has to know about its last reply.
     halted: Option<Halted>,
     /// What it was told of that. It stands in the conversation as notices.
@@ -543,6 +545,7 @@ impl Agent {
             summed: false,
             last_summary: String::new(),
             gist: None,
+            finished: vec![],
             blind: false,
             halted: None,
             told: vec![],
@@ -995,6 +998,11 @@ impl Agent {
         (any, None)
     }
 
+    /// What the agent had answered in this turn before a new message made it go on, the oldest first. The end of the turn doesn't have it.
+    pub fn take_finished(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.finished)
+    }
+
     /// Takes the user's last message out of the conversation, if nothing answered it yet. For one that the service
     /// rejects, because it is too long for example: every later request would hold it too. The store loses its text as well.
     pub fn take_back(&mut self) -> Option<String> {
@@ -1065,6 +1073,7 @@ impl Agent {
 
     async fn proceed(&mut self, heard: &mut (dyn FnMut(&str) + Send)) -> Result<Ended, ModelError> {
         self.over.clear();
+        self.finished.clear();
         self.ended_by = None;
         self.looked_at = None;
         self.tries = Tries::default();
@@ -1168,6 +1177,10 @@ impl Agent {
                     // What the user said meanwhile may change what is wanted.
                     if self.steer.has_now() && !matches!(end, Ended::EndedBy { .. }) {
                         self.tell_halt();
+                        // Only the last answer ends the turn, and nobody would hear of this one.
+                        if let Ended::Answer(text) = end {
+                            self.finished.extend(Some(text).filter(|t| !t.trim().is_empty()));
+                        }
                     } else if !self.wraps {
                         break Ok(end);
                     } else if end == Ended::CutOff {

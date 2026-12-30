@@ -91,6 +91,22 @@ pub enum At {
 }
 
 impl Server {
+    /// What it gets from the user as a key, to be hidden wherever it turns up. Less than what is taken out of its error texts, since a result can
+    /// be about any other word.
+    pub(crate) fn hide_keys(&self, hidden: &crate::env::Hidden) {
+        let named: &[(String, String)] = match &self.at {
+            At::Command { args, env, .. } => {
+                secrets_in(args).iter().for_each(|k| hidden.add(&format!("a key of {}", self.name), k));
+                env
+            }
+            At::Url { url, headers } => {
+                hidden.learn_if_key("URL", url);
+                headers
+            }
+        };
+        named.iter().for_each(|(name, value)| hidden.learn_if_key(name, value));
+    }
+
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
         Server { name: name.into(), at, connect_time, call_time, deferred: None }

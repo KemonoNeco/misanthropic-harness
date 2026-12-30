@@ -921,3 +921,18 @@ async fn a_plugin_can_hold_back_what_a_server_says_and_what_a_tool_says_about_it
     let (_, offered, _) = run("giraffe", Answer::Yes).await;
     assert!(offered);
 }
+
+/// Of issue 206: what the server was sent as its key came back in a result as it is.
+#[tokio::test]
+async fn a_key_of_a_server_is_hidden_if_its_result_repeats_it() {
+    let key = "very-private-value-2";
+    let (address, _) = http(None).await;
+    let r = results(web("w", &address, key), &[("mcp__w__echo", json!({"text": format!("key {key}")}))]).await;
+    assert!(!r[0].text.contains(key) && r[0].text.contains("[hidden: X-Key]"), "{}", r[0].text);
+    for (name, hidden) in [("CRM_TOKEN", true), ("REGION", false)] {
+        let mut s = stand_in("s", "normal").with(name, "eu-central-1-value");
+        s.deferred = Some(false);
+        let r = results(s, &[("mcp__s__echo", json!({"text": "in eu-central-1-value"}))]).await;
+        assert_eq!(!r[0].text.contains("eu-central-1-value"), hidden, "{name}: {}", r[0].text);
+    }
+}

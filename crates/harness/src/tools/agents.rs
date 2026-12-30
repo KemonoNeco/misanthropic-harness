@@ -87,6 +87,8 @@ impl Members {
     }
 }
 
+const SINCE: &str = "\n\nIts answer to what you sent it since:\n";
+
 fn is_gone(name: &str) -> String {
     format!("{name} is gone with its conversation: it was stopped, its worktree was removed, the program was started \
              anew, or {IDLE} others became idle after it. Start a new agent.")
@@ -144,6 +146,10 @@ impl Team {
         let mut end = agent.start_on(&text, &mut |_| {}).await;
         let (mut answers, mut failed) = (String::new(), false);
         loop {
+            // What it had finished before a message came while it still worked.
+            for done in agent.take_finished() {
+                answers += &(done + SINCE);
+            }
             let (answer, error) = report(end, &agent);
             let empty = answer.trim().is_empty();
             answers += if empty { "It ended without a report. Ask it with SendMessage." } else { &answer };
@@ -157,7 +163,7 @@ impl Team {
                     return (answers, failed);
                 }
             }
-            answers += "\n\nIts answer to what you sent it since:\n";
+            answers += SINCE;
             end = agent.go_on(&mut |_| {}).await;
         }
     }
