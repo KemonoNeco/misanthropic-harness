@@ -43,12 +43,13 @@ use misan_harness::session::Config;
 use misan_plugin_goals::{Goals, Prepare, TaskId};
 use misan_harness::guard::Approver;
 use misan_harness::plugin::{Look, Plugin, Registry};
-use misan_harness::settings::Decision;
+use misan_harness::settings::{Decision, Settings, Subject};
 use misan_harness::tools::Access;
 use misan_plugin_containers::{by_rules, Room};
 use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
+use url::Url;
 
 /// The tools of the base that a test has beside its own: for files, its task list, and questions to the user. And those of its goal, which only
 /// touch the graph.
@@ -145,12 +146,18 @@ impl Security {
 
     /// Begins a test: freezes the list as it is now, looks up where its names lead, and asks the user in person. `user` has to be the way
     /// to them, never a model that decides for them. The yes is for the sessions that work on this goal, all together: they share one gate, with
-    /// its limits. It ends with the goal and with what this returns, which nobody can save.
+    /// its limits. It ends with the goal. Going on with the goal later calls this again, and asks only if the list, an address or the limit is not
+    /// what they said yes to.
     pub async fn begin(&self, user: &dyn Approver, goals: &Goals, goal: TaskId) -> Result<Test, String> {
         if !self.targets.is_on() {
             return Err("Security testing is off. Only the user can turn it on, in the window.".into());
         }
-        let list = targets::freeze(&self.targets, &*self.resolver, self.most, user).await?;
+        let (of, at) = (goals.clone(), goal);
+        let which = tokio::task::spawn_blocking(move || Ok::<_, misan_database::Error>(of.task(at, "security test")?.map(|t| t.view().info()).transpose()?));
+        let which = which.await.map_err(|e| e.to_string())?.map_err(|e| format!("The goal can't be read: {e}."))?;
+        let which = which.ok_or_else(|| format!("There is no goal {goal}."))?;
+        let which = format!("{goal} {} {:?}", which.title, which.made);
+        let list = targets::freeze(&self.targets, &*self.resolver, self.most, &which, user).await?;
         let gate = Arc::new(Gate::new(list.clone(), self.scan, self.resolver.clone(), self.roots.clone(), self.most, self.pace));
         let (db, kept, goals, by) = (self.db.clone(), list.clone(), goals.clone(), gate.clone());
         let noted = tokio::task::spawn_blocking(move || {
@@ -255,6 +262,16 @@ impl Plugin for Test {
         };
         let own = own(&self.import);
         to.rule(move |look| refuses(look, &own));
+        // The guard asks the rules about the folder for what only looks. Those that name a host still count.
+        let of_host = |settings: &Settings, look: &Look| {
+            let url = [&look.input["url"], &look.input["target"], &look.input["request"]["url"]].into_iter().find_map(|v| v.as_str());
+            let host = Url::parse(url?).ok()?.host_str()?.to_string();
+            Some(settings.decide(look.tool, &Subject::Host(&host), &[]))
+        };
+        let settings = to.settings().clone();
+        to.asks(move |look| (of_host(&settings, look)? == Decision::Ask).then(|| "A rule of yours wants a question before a call to this host.".into()));
+        let settings = to.settings().clone();
+        to.rule(move |look| (of_host(&settings, look)? == Decision::Deny).then(|| "the user's rules don't allow calls to this host".into()));
         let settings = to.settings().clone();
         to.asks(move |look| {
             let command = look.input["command"].as_str().filter(|_| look.tool == tools::RUN)?;

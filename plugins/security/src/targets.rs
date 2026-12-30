@@ -1,6 +1,7 @@
 //! What the user may test. The list lies in a folder of its own in the harness's home, which no agent can change, also not with a yes.
 //! A test works with a frozen copy of it, with the addresses that its names led to when the user said yes.
 
+use crate::findings::hash;
 use crate::resolve::Resolver;
 use misan_harness::guard::{Answer, Approver, Question, Why};
 use misan_harness::plugin::{Plugin, Registry};
@@ -18,6 +19,8 @@ use url::Url;
 
 /// More could not be looked through before a yes.
 const MOST: usize = 100;
+/// Of how many goals the yes is kept. For an older one, the user is asked again.
+const AGREED: usize = 200;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Host {
@@ -240,6 +243,9 @@ struct Listed {
     targets: BTreeSet<Target>,
     #[serde(default)]
     ports: BTreeSet<Ports>,
+    /// What the user said yes to, each as a checksum of the goal with all that they were shown. The newest is the last.
+    #[serde(default)]
+    agreed: Vec<String>,
 }
 
 /// The list in the harness's home. Only what the user does in the window of the program may call what changes it: never a tool, a message
@@ -304,6 +310,24 @@ impl Targets {
     pub fn turn(&self, on: bool) -> Result<(), String> {
         self.change(|l| {
             l.on = on;
+            // Who turns it off takes back what they agreed to.
+            if !on {
+                l.agreed.clear();
+            }
+            Ok(())
+        })
+    }
+
+    fn has_agreed(&self, to: &str) -> bool {
+        self.read().is_ok_and(|l| l.agreed.iter().any(|a| a == to))
+    }
+
+    fn agrees(&self, to: String) -> Result<(), String> {
+        self.change(|l| {
+            l.agreed.retain(|a| *a != to);
+            l.agreed.push(to);
+            let over = l.agreed.len().saturating_sub(AGREED);
+            l.agreed.drain(..over);
             Ok(())
         })
     }
@@ -425,8 +449,8 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Frozen, String> {
-    let (targets, ports) = (targets.list()?, targets.list_ports()?);
+pub(crate) async fn freeze(from: &Targets, resolver: &dyn Resolver, most: Option<u32>, goal: &str, user: &dyn Approver) -> Result<Frozen, String> {
+    let (targets, ports) = (from.list()?, from.list_ports()?);
     if targets.is_empty() && ports.is_empty() {
         return Err("There are no targets on the list, so there is nothing to test. The user adds them in the window.".into());
     }
@@ -439,6 +463,11 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         let addresses = pinned(&ports.host, &ports, resolver).await?;
         list.ports.push(PinnedPorts { ports, addresses });
     }
+    // Anything else than what they saw gives another checksum. The file is closed to all agents, so none can write a yes there.
+    let agreed = hash(&json!([goal, list, most]).to_string());
+    if from.has_agreed(&agreed) {
+        return Ok(list);
+    }
     let raw = if list.ports.is_empty() { "" } else { " To those with tcp://, commands can send anything. Each such command asks you first." };
     // Behind a proxy, that one would look up the names, and nobody could say any more which address a request went to.
     let is_set = |n: &str| [n.to_string(), n.to_uppercase()].iter().any(|n| std::env::var_os(n).is_some_and(|v| !v.is_empty()));
@@ -449,7 +478,7 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
     };
     let says = format!(
         "A security test of these targets begins. Only they can be reached, at these addresses, with {}.{raw}{around} Say yes only if all of them are yours \
-         to test, or their owner allowed it. The yes ends with this session.\n{}",
+         to test, or their owner allowed it. The yes is for this goal, also if you go on with it later, until the list or an address changes.\n{}",
         most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.lines(|a| format!("{a}{}", place(a))).join("\n")
     );
@@ -464,7 +493,7 @@ pub(crate) async fn freeze(targets: &Targets, resolver: &dyn Resolver, most: Opt
         by: None,
     };
     match user.ask(&question).await {
-        Answer::Yes => Ok(list),
+        Answer::Yes => from.agrees(agreed).map(|()| list),
         Answer::No => Err("The user didn't agree to the test, so it did not begin.".into()),
         Answer::NoBecause(why) => Err(format!("The user didn't agree to the test, so it did not begin: {why}")),
         Answer::Nobody => Err("A test needs the user's yes, and nobody is there to give it.".into()),

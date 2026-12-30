@@ -233,9 +233,12 @@ async fn a_command_that_changes_something_always_asks() {
     assert_eq!(site.connections(), 0);
     let run = kit.run(call(true), [Answer::Yes]).await;
     assert!(run.asked.len() == 1 && run.results[0].text.contains("POST x=1"), "{}", run.results[0].text);
-    // Without a rule that allows it, each command asks, and a rule against it holds.
+    // One that says it changes nothing needs no rule that allows it, since the gate holds it to that. A rule against it holds.
     let room = Containers::find_in(&own, &IMAGE).await.unwrap().room("test", false);
-    h.kit_in(Some(room.clone()), |s| s, |c| c).asks_and_respects_no("TargetRun", json!({"command": "touch made"})).await;
+    let plain = h.kit_in(Some(room.clone()), |s| s, |c| c);
+    let run = plain.run([calls(&[("TargetRun", json!({"command": "echo looked"}))])], []).await;
+    assert!(run.asked.is_empty() && run.results[0].text.contains("looked"), "{:?}", run.results);
+    plain.asks_and_respects_no("TargetRun", json!({"command": "touch made", "changes": true})).await;
     let no_curl = h.kit_in(Some(room), |s| s, |mut c| {
         c.settings = c.settings.allow("TargetRun").unwrap().deny("Bash(touch *)").unwrap();
         c

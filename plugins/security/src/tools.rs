@@ -14,7 +14,7 @@ use crate::targets::{address, Frozen, Ports, Target};
 use futures::future::BoxFuture;
 use misan_harness::guard::Job;
 use misan_harness::settings::Settings;
-use misan_harness::tools::{args, cut, Access, Output, Plan, Spec, Tool};
+use misan_harness::tools::{args, cut, Access, Output, Paths, Plan, Spec, Tool};
 use serde::Deserialize;
 use serde_json::{json, Map as Fields, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -381,12 +381,9 @@ pub(crate) fn all(shared: &Arc<Shared>) -> Vec<TestTool> {
     all.into_iter().map(|w| TestTool::new(w, shared)).collect()
 }
 
-impl Tool for TestTool {
-    fn spec(&self) -> &Spec {
-        &self.spec
-    }
-
-    fn plan(&self, input: &Value, _: &Path) -> Result<Plan, String> {
+impl TestTool {
+    /// What the call would do, for a tool that nothing holds.
+    fn wants(&self, input: &Value) -> Result<Plan, String> {
         let gate = &self.shared.gate;
         match self.which {
             Which::Dns => {
@@ -468,6 +465,20 @@ impl Tool for TestTool {
                 Ok(Access::Own.into())
             }
         }
+    }
+}
+
+impl Tool for TestTool {
+    fn spec(&self) -> &Spec {
+        &self.spec
+    }
+
+    fn plan(&self, input: &Value, project: &Path) -> Result<Plan, String> {
+        let plan = self.wants(input)?;
+        // The user agreed to the targets, and the gate lets nothing else be reached nor changed. So what only looks is held by that, as a
+        // command in a container is, and needs no yes of its own. It still counts as something that is sent and that brings the words of others.
+        let looks = !plan.always_ask && matches!(plan.access, Access::Web(_) | Access::Outside);
+        Ok(if looks { Plan { access: Access::Within(Paths::project(project)), ..plan } } else { plan })
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
