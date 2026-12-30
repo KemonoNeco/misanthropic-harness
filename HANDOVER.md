@@ -44,7 +44,54 @@ Nothing is built for it. All of it is in `misan_harness::decisions`, on the `Sto
   part, so show them as the questions are shown, without control characters.
 - Both block, so call them in `spawn_blocking`. It is for the user alone: never make it a tool of an agent.
 - Whoever answers in the user's place, in `Approver::ask` or `Reviewer::review`, calls `guard::decided_by(Decider::Model or Rule, name)` in the same task, or it counts as a person.
-  Auto mode and the commands of `outcomes` do. An approver whose time runs out gives `Answer::Late`; Discord does.
+  Auto mode, the commands of `outcomes` and the reviews of `growth` do. An approver whose time runs out gives `Answer::Late`; Discord does.
+
+## Every place where a decision is made
+The guard has one function for all calls (`Guard::clear`), and what it may return says who decided. **A new way to let a call pass doesn't compile without a decider:** it needs a
+`decisions::Passes`, which is one of
+- `Asked(Noted)`: somebody or a model was asked just now. Only `decisions::note` makes a `Noted`, so the line is there.
+- `Rule(name)`: "allow rule", "change in the project", "kept in by a fence or container" (`Access::Within`), "only reads, or stays in the harness".
+- `Before(what)`: the user agreed to just this before (`Plan::agreed`). It counts as a person, and `who` is "user, before: ...". It allows nothing.
+
+| Where | Who | Test |
+|---|---|---|
+| `Guard::review`: rules, reading, changes in the project, a fence | rule, or person for an earlier yes | `an_earlier_yes_counts_as_the_users_and_allows_nothing` |
+| `Guard::review`: the reviewer | model, rule (`decided_by`) or time limit | `each_step_of_deciding_has_its_line`, `a_model_that_takes_too_long_...` |
+| `Guard::ask_with`: the user, or who stands before them | person, model, rule, time limit, nobody | `who_decided_is_always_known`, `whoever_answers_for_the_user_is_not_taken_for_a_person` |
+| each `Refused` of `Guard::clear` | rule, by its `kind` or the name of the plugin | `each_step_...`, `a_plugin_that_refuses_is_named_...` |
+| `agent.rs`, `clear`: unknown tool, a tool that waits | rule (`Guard::turned_down`) | `each_step_...` |
+| `guard.rs`, `hold_back`: a result that may steer the agent | person | `a_plugin_that_refuses_is_named_and_so_is_a_held_back_text` |
+
+`whoever_can_answer_for_the_user_is_known` reads the source and **fails if something new implements `Approver` or `Reviewer`** and is not in its list, with how it says who
+decided. Those of steps 3 and 5 are in the list already.
+
+`Config::part_of` and `Registry::part_of` name the larger work, such as "goal 7". Each decision has what stood there when it was made, also those of sub-agents.
+`Wanted::part_of` finds them in all sessions.
+
+## Joining with the other steps
+Tried in a local merge with steps 5 and 3 (a238cea, 13d6da5). It builds, and the tests of the history, of the goals' proofs, of kept tools and of own tools pass. By hand it needs:
+- **Conflicts** where both sides added lines: take both. In `agent.rs`, the loop for calls of tools has to be the one from here (a call waits in `cleared_ones` until its
+  decision is saved), with `in_plan_mode` from step 3 in its closure `no`. In `session.rs`, take `mcp::screened` of step 5, whose `hold_back` needs `|_, _| {}` as its last argument.
+- **Step 3, `guard.rs`:** `clear_agreed` becomes the outer function with the notes, and passes `agreed` on to `clear_it`. Where `agreed_before` sets `Decision::Allow`, add
+  `plan.agreed = Some("a check of the goal".into())`.
+- **Step 3, `Proofs::watch`:** `to.part_of().set(Some(&format!("goal {}", self.task.view().id())))`. A session that goes on after its goal has to set it back to `None`.
+- **Step 3, `Reviews` in `plugins/goals/src/meter.rs`:** `decided_by(Decider::Rule, "budget of the goal")` before the verdict when the budget is used up. The test of the list demands it.
+- **Step 5, `Own::plan` in `plugins/own-tools/src/tools.rs`:** without a question, `Plan { agreed: Some(format!("version {v} of {name}")), ..Access::Own.into() }`.
+- **MCP servers:** a proposal always asks, so it has its line. A kept server starts with the session and is no call, and each call of its tools is decided as any other.
+- **Terminal:** nothing to do. One yes to a line with its answers is one line, whose `input` has the answers.
+- **Containers (step 4):** nothing to do if their calls have `Access::Within`. Another way without a question needs a `Passes`.
+- **Security test:** its calls go through the guard. If a call runs since the user agreed to the test, set `Plan::agreed` to the name of the test.
+
+Tests to add once they are joined (the first two passed in the trial):
+1. `plugins/goals/tests/proof.rs`: agree to a check, run with a store, and look for `part_of: "goal <id>"`. Both runs of the check are "person" with "user, before: a check of the goal",
+   and the agent's own command between them is "person" with "user".
+2. `plugins/keep/tests`: keep a tool, run it in a new session. Its line is "person" with "user, before: version 1 of own_it".
+3. `plugins/goals`: a goal with two workers has the decisions of both under one `part_of`, and a second goal none of them.
+4. `plugins/security`: a call within an agreed test, and one beside it.
+
+**Open:** two places decide without the guard, so they have no line.
+- The bridge (N61) refuses changes unless the user allowed them in a setting. Its calls come from another program and belong to no session, so nothing would delete their lines.
+- The onlooker of step 3 judges with an agent that is not saved. It can only read.
 
 ## Changes outside of the new module
 - `agent.rs`: saves the decisions in the same step as the call, before it starts. `guard.rs`: notes who decided (`note`, `made`, `decided_by`, `Answer::Late`).
@@ -57,7 +104,8 @@ Nothing is built for it. All of it is in `misan_harness::decisions`, on the `Sto
 - Sessions that save nothing have no history. So have reviews of `growth` and rounds of `heartbeat`.
 - "The oldest first" goes by the order in which the lines were saved, which can differ from the time if the database was away.
 - The arguments are cut at 100,000 bytes and long texts in them in the middle, which is said there. The saved conversation has them.
-- A search for words reads all lines that the other filters leave: 6 s for 400,000. Sessions go on meanwhile.
+- The search uses the database, tables, steps, pages and deletion of the store. It doesn't use the index of words of the conversation search: that knows whole words
+  only, and here people look for parts of commands, paths and flags. So a search for words reads all lines that the other filters leave: 6 s for 400,000. Sessions go on meanwhile.
 - Not from this work: in saved conversations, a known key stays if it stands in arguments of the exact form of a picture (`media` and `data`).
 - How Excel and Google Sheets take the CSV was not tried, only LibreOffice.
 
