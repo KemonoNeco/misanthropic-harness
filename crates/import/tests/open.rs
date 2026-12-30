@@ -2,7 +2,7 @@
 
 use misan_database::testing;
 use misan_harness::store::{Session, Store, Which, Whole};
-use misan_import::{folders, open, Opened, FILE};
+use misan_import::{locate, open, At, Opened, Wanted, FILE};
 use misan_testkit::home;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -184,14 +184,14 @@ fn after_a_move_nothing_is_said_to_be_taken_over_again() {
 fn the_folders_of_the_sessions_and_the_database_lie_apart() {
     let dir = tempfile::tempdir().unwrap();
     let at = |name: &str| dir.path().canonicalize().unwrap().join(name);
-    let beside = (at("s"), at("s-database"));
-    assert_eq!(folders(&at("s"), None).unwrap(), beside);
+    let beside = (at("s"), At::Folder(at("s-database")));
+    assert_eq!(locate(&at("s"), &Wanted::Last).unwrap(), beside);
     for (sessions, database) in [("s", "s"), ("s", "s/db"), ("db/s", "db"), ("s", "x/../s/db")] {
         std::fs::create_dir_all(at("x")).unwrap();
         let e = opened(&at(sessions), Some(&at(database))).0.err().unwrap();
         assert!(e.kind() == ErrorKind::InvalidInput, "{sessions}, {database}: {e}");
     }
-    assert!(folders(Path::new("/"), None).is_err());
+    assert!(locate(Path::new("/"), &Wanted::Last).is_err());
     let made: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
     assert_eq!(made, ["x"], "nothing was made");
 }

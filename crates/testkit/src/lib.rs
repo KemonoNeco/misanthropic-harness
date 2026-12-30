@@ -14,6 +14,8 @@
 //! # }
 //! ```
 
+pub mod stand_in;
+
 use futures::future::BoxFuture;
 use misan_database::testing;
 use misan_harness::agent::Ended;
@@ -255,4 +257,21 @@ impl Approver for User {
     fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
         Box::pin(async { None })
     }
+}
+
+/// The files below a folder that have this text in them, also in their names.
+pub fn holds(folder: &Path, text: &str) -> Vec<String> {
+    let mut found = vec![];
+    for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+        let is_named = path.to_string_lossy().contains(text);
+        if path.is_dir() {
+            found.extend(holds(&path, text));
+        }
+        // A socket or the like can't be read.
+        let has_it = || path.is_file() && std::fs::read(&path).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes()));
+        if is_named || has_it() {
+            found.push(path.display().to_string());
+        }
+    }
+    found
 }

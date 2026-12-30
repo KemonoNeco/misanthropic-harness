@@ -304,7 +304,7 @@ impl Shared {
     /// How requests to a model are sent.
     pub(crate) fn asker(&self, urgent: bool) -> Asker {
         let (session, requests, counts, local) = (self.asks_as.clone(), self.requests.clone(), self.counts.clone(), self.local.clone());
-        Asker { session, urgent, requests, counts, local }
+        Asker { session, urgent, requests, counts, local, ..Asker::default() }
     }
 
     /// The id of the session.

@@ -1,5 +1,5 @@
 [package]
-name = "misan-plugin-search"
+name = "misan-search"
 version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
@@ -7,14 +7,15 @@ description = "Lets an agent search the web with Brave Search, or with a SearXNG
 
 [dependencies]
 futures = "0.3.34"
-misan-harness = { path = "../../crates/harness" }
+misan-harness = { path = "../harness" }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.55.0", features = ["time"] }
 url = "2.5.9"
 
 [dev-dependencies]
-misan-testkit = { path = "../../crates/testkit" }
+misan-testkit = { path = "../testkit" }
 tempfile = "3.27.0"
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 

@@ -20,6 +20,7 @@ futures = "0.3.34"
 misan-database = { path = "../database" }
 misan-harness = { path = "../harness" }
 misan-import = { path = "../import" }
+misan-search = { path = "../search" }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 ratatui-textarea = "0.9.5"
 serde_json = "1.0.157"

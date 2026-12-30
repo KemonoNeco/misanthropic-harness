@@ -400,7 +400,7 @@ impl Model for Ollama {
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(Note::keeps(&self.model, async move |note| {
             self.runs_it().await?;
-            let _place = self.line.wait(self.parallel, Asker::now().is_some_and(|c| c.urgent)).await;
+            let _place = self.line.wait(self.parallel).await;
             // Only now, since the size may have been found meanwhile.
             let (body, most, mut parts) = (self.body(&r), self.most_of(&r), State::default());
             let (first, _) = self.service.stream(&body, self.silence(most), &mut parts, heard, note).await?;
@@ -412,16 +412,31 @@ impl Model for Ollama {
     }
 }
 
+/// The server that an address leads to, so that two of them can be compared: this computer has several names, and each interface has an
+/// address of its own.
+pub fn place(base: &str) -> String {
+    let base = root(base);
+    let place = |u: Url| {
+        let host = match u.host_str()? {
+            // By whatever name, this computer has one server at a port.
+            "localhost" | "[::1]" => "127.0.0.1",
+            host => host,
+        };
+        Some(format!("{host}:{}{}", u.port_or_known_default()?, u.path()))
+    };
+    Url::parse(base).ok().and_then(place).unwrap_or_else(|| base.into())
+}
+
 /// The line in which the requests of this program wait for one server. Urgent ones go first, each kind in its order.
+/// A program with a limit of its own for requests can use one too.
 #[derive(Default)]
-struct Line(Mutex<Waits>);
+pub struct Line(Mutex<Waits>);
 
 #[derive(Default)]
 struct Waits {
     /// How many are being served.
     served: usize,
-    urgent: VecDeque<Waiting>,
-    others: VecDeque<Waiting>,
+    waiting: VecDeque<Waiting>,
     number: u64,
 }
 
@@ -429,11 +444,13 @@ struct Waiting {
     number: u64,
     /// How many the server may work on, as its connection has it.
     parallel: usize,
+    /// Whether it is urgent can change while it waits.
+    asker: Asker,
     go: oneshot::Sender<()>,
 }
 
-/// A place in the line and then at the server. It is given back when this is dropped, also while it waits.
-struct Place<'a> {
+/// A place in the [`Line`] and then at the server. It is given back when this is dropped, also while it waits.
+pub struct Place<'a> {
     line: &'a Line,
     number: u64,
 }
@@ -442,15 +459,7 @@ impl Line {
     /// The one for this address, whichever connection asks.
     fn to(base: &str) -> Arc<Line> {
         static ALL: Mutex<Vec<(String, Weak<Line>)>> = Mutex::new(vec![]);
-        let place = |u: Url| {
-            let host = match u.host_str()? {
-                // By whatever name, this computer has one server at a port.
-                "localhost" | "[::1]" => "127.0.0.1",
-                host => host,
-            };
-            Some(format!("{host}:{}{}", u.port_or_known_default()?, u.path()))
-        };
-        let place = Url::parse(base).ok().and_then(place).unwrap_or_else(|| base.into());
+        let place = place(base);
         let mut all = ALL.lock().unwrap_or_else(PoisonError::into_inner);
         all.retain(|(_, line)| line.strong_count() > 0);
         if let Some(line) = all.iter().find(|(p, _)| *p == place).and_then(|(_, line)| line.upgrade()) {
@@ -465,14 +474,15 @@ impl Line {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    async fn wait(&self, parallel: usize, urgent: bool) -> Place<'_> {
+    /// Waits for a turn, with at most this many at the same time. The next one has it once the result is dropped. [`Asker::now`]
+    /// says whether it is urgent.
+    pub async fn wait(&self, parallel: usize) -> Place<'_> {
         let (go, turn) = oneshot::channel();
         let place = {
             let mut waits = self.waits();
             waits.number += 1;
             let number = waits.number;
-            let line = if urgent { &mut waits.urgent } else { &mut waits.others };
-            line.push_back(Waiting { number, parallel, go });
+            waits.waiting.push_back(Waiting { number, parallel, asker: Asker::now().unwrap_or_default(), go });
             waits.next();
             Place { line: self, number }
         };
@@ -486,11 +496,11 @@ impl Waits {
     /// Lets in whom there is room for.
     fn next(&mut self) {
         loop {
-            let line = if self.urgent.is_empty() { &mut self.others } else { &mut self.urgent };
-            if line.front().is_none_or(|w| self.served >= w.parallel) {
+            let first = self.waiting.iter().position(|w| w.asker.is_urgent()).unwrap_or(0);
+            if self.waiting.get(first).is_none_or(|w| self.served >= w.parallel) {
                 return;
             }
-            let Some(w) = line.pop_front() else { return };
+            let Some(w) = self.waiting.remove(first) else { return };
             // One that is just being dropped gives its place back itself.
             let _ = w.go.send(());
             self.served += 1;
@@ -501,10 +511,9 @@ impl Waits {
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut waits = self.line.waits();
-        let before = waits.urgent.len() + waits.others.len();
-        waits.urgent.retain(|w| w.number != self.number);
-        waits.others.retain(|w| w.number != self.number);
-        if before == waits.urgent.len() + waits.others.len() {
+        let before = waits.waiting.len();
+        waits.waiting.retain(|w| w.number != self.number);
+        if before == waits.waiting.len() {
             waits.served -= 1;
         }
         waits.next();

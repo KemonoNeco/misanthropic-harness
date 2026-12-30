@@ -1,3 +1,5 @@
+mod own;
+
 use super::*;
 use crate::ask::{Channel, Clicked};
 use crate::media::Emoji;
@@ -146,7 +148,7 @@ fn open_with(dir: tempfile::TempDir, owner: u64, change: impl FnOnce(&mut Setup,
         owner,
         model: model.clone(),
         data: dir.path().join("data"),
-        database: None,
+        database: misan_import::Wanted::Last,
         project: Some(project),
         work: None,
         mcp: vec![],

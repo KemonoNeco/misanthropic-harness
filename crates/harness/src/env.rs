@@ -26,6 +26,12 @@ fn same(a: &str, b: &str) -> bool {
     if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
 }
 
+/// Whether this can be the name of a variable. The standard library panics when one that can't is removed. An error about it should not
+/// repeat it, since somebody may have put the key itself there, such as with `NAME=KEY`.
+pub fn is_variable(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
 /// Whether a variable of this name usually holds a key or password.
 fn named_like_a_key(name: &str) -> bool {
     const WORDS: &[&str] = &[
