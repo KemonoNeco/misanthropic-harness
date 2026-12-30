@@ -23,6 +23,7 @@ use misan_harness::settings::{display, Settings};
 use misan_harness::tools::Access;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::cell::LazyCell;
 use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
