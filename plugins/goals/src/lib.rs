@@ -41,7 +41,7 @@ mod worker;
 
 pub use care::Tells;
 pub use claims::{Claim, Worker};
-pub use desk::{Desk, House, More, Order, Wanted};
+pub use desk::{Desk, House, Limited, More, Order, Wanted};
 pub use measure::Counted;
 pub use proof::{Came, Proofs, Prover, Tried};
 pub use engine::Engine;

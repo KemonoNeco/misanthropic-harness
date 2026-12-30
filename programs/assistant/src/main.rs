@@ -61,6 +61,10 @@ It remembers these, so you give them once:
   --claude          Claude again, after another service
   --key-env NAME    the environment variable that holds the key for the service. Another --url forgets it
   --window TOKENS   how much the model can hold (default: what the service says, which llama.cpp does)
+  --price IN,CACHED,OUT
+                    what a million tokens of the model cost in dollars, such as 0.28,0.03,0.42, with those from its cache in the
+                    middle, or left out. A goal needs it if the model costs money, and a limit such as goal set ... --money 5.
+                    Another model or --url forgets it
   --clear DIR       the service of a model that is not on this computer may see what is in this folder, and go over the
                     conversations there later. For others, you are asked. Can be repeated
   --unclear DIR     takes that back
@@ -141,12 +145,13 @@ struct Changes {
     clearing: Vec<(PathBuf, Option<PathBuf>)>,
     trusts: bool,
     names_key: bool,
+    names_price: bool,
 }
 
 /// Reads the options. Needs neither the choices nor the database, so that this works whatever is wrong with those.
 fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
     let (mut args, mut changes) = (Args::default(), Changes::default());
-    let Changes { remembered, clearing, trusts, names_key } = &mut changes;
+    let Changes { remembered, clearing, trusts, names_key, names_price } = &mut changes;
     let mut from = all.iter().cloned().peekable();
     match from.peek().map(String::as_str) {
         Some("upkeep") => {
@@ -235,6 +240,11 @@ fn read(all: &[String]) -> Result<(Args, PathBuf, Changes), Failure> {
                 let v = value()?.parse().map_err(|_| "--window needs a number of tokens.")?;
                 remembered.push(Box::new(move |c| c.window = Some(v)));
             }
+            "--price" => {
+                let v = misan_plugin_budget::Price::dollars(&value()?)?;
+                *names_price = true;
+                remembered.push(Box::new(move |c| c.price = Some(v)));
+            }
             "--clear" => {
                 // The whole path, since the next start can be in another folder.
                 let v = value()?;
@@ -311,6 +321,9 @@ fn changed(before: &Choices, changes: &Changes) -> Choices {
     // A model that was trusted is not the one that comes after it.
     if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.trusts {
         chosen.passed = false;
+    }
+    if (&chosen.model, &chosen.url) != (&before.model, &before.url) && !changes.names_price {
+        chosen.price = None;
     }
     // The key of one service is not for another.
     if chosen.url != before.url && !changes.names_key {

@@ -63,6 +63,9 @@ pub struct Choices {
     pub url: Option<String>,
     pub key_env: Option<String>,
     pub window: Option<u64>,
+    /// What the model costs, which goals need if it is one that costs money.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub price: Option<misan_plugin_budget::Price>,
     /// Folders that a model on another computer may see, with the conversations in them. The user can clear more for its service in a
     /// conversation, which are in the database: see [`Choices::join`].
     pub cleared: Vec<PathBuf>,

@@ -724,8 +724,8 @@ async fn a_paid_model_needs_a_limit_and_never_passes_it() {
     }
     struct Paid(Arc<dyn Model>, Arc<AtomicU64>);
     impl Money for Purse {
-        fn around(&self, model: Arc<dyn Model>) -> Arc<dyn Model> {
-            Arc::new(Paid(model, self.left.clone()))
+        fn around(&self, model: Arc<dyn Model>) -> (Arc<dyn Model>, Option<Arc<dyn misan_harness::plugin::Plugin>>) {
+            (Arc::new(Paid(model, self.left.clone())), None)
         }
         fn is_used_up(&self) -> bool {
             self.left.load(SeqCst) == 0
