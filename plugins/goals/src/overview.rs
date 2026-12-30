@@ -124,11 +124,18 @@ pub(crate) struct Sight<'a> {
     may: &'a dyn Fn(&[PathBuf]) -> Result<(), String>,
     wrote: &'a dyn Fn(&str) -> bool,
     known: HashMap<Vec<PathBuf>, bool>,
+    /// Nothing stands in short.
+    whole: bool,
 }
 
 impl<'a> Sight<'a> {
     pub fn new(may: &'a dyn Fn(&[PathBuf]) -> Result<(), String>, wrote: &'a dyn Fn(&str) -> bool) -> Sight<'a> {
-        Sight { may, wrote, known: HashMap::new() }
+        Sight { may, wrote, known: HashMap::new(), whole: false }
+    }
+
+    /// For the user, who may see all and gets all of it.
+    pub fn of_user() -> Sight<'static> {
+        Sight { may: &|_| Ok(()), wrote: &|_| true, known: HashMap::new(), whole: true }
     }
 
     fn sees(&mut self, folders: &[PathBuf]) -> bool {
@@ -181,7 +188,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let others = graph.nodes.iter().filter(is_others).count();
     let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().filter(|n| !is_others(n)).partition(|n| sight.sees_node(n));
     // Only a digest that the session gets can stand for others.
-    let digests: HashSet<NodeId> = seen.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
+    let digests: HashSet<NodeId> = seen.iter().filter(|n| n.kind == Kind::Digest && !sight.whole).map(|n| n.id).collect();
     let short = short_for(&graph, &view.digested()?, &digests);
     let shortened: HashSet<NodeId> = short.values().flatten().copied().collect();
     let all_seen = seen.iter().map(|n| n.id).collect::<HashSet<_>>();
@@ -260,7 +267,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
         }
         p.out.from_others = true;
         let has_room = p.line(&format!("\n{title}:"));
-        let shown = all.iter().take(LEADS).take_while(|t| has_room && p.line(&format!("- {}", place(t)))).count();
+        let shown = all.iter().take(if sight.whole { usize::MAX } else { LEADS }).take_while(|t| has_room && p.line(&format!("- {}", place(t)))).count();
         if shown < all.len() {
             p.left_out.push((format!("{} more of what was found and {}", all.len() - shown, if all[0].outside { "waits for the user" } else { "nobody looked at" }), String::new()));
         }

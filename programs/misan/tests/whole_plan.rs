@@ -23,7 +23,9 @@ const TOOK: (u64, u64) = (1_000, 100);
 const SLEEP: &str = "sleep 61.7713";
 /// What the user says if the plan stands in a file.
 const SENTENCE: &str = "Bring this plan to completion and test it: plan.md";
-const PLAN: &str = "# Plan\n1. ITEM-A: a.txt has the word alpha\n2. ITEM-B: b.txt has the word beta\n3. ITEM-C: c.txt has the word gamma\n";
+const PLAN: &str = "# Plan\n1. ITEM-A: a.txt has the word alpha\n2. ITEM-B: b.txt has the word beta\n3. ITEM-C: c.txt has the word gamma\n\nTest: sh ./test.sh\n";
+/// Of the user, and in the project from the start.
+const TEST: &str = "grep -qx alpha a.txt && grep -qx beta b.txt && grep -qx gamma c.txt && echo ALL-RIGHT\n";
 const PARTS: [(&str, &str, &str); 3] = [("ITEM-A", "a.txt", "alpha"), ("ITEM-B", "b.txt", "beta"), ("ITEM-C", "c.txt", "gamma")];
 
 /// What was said to the model so far, and which calls it made, by their names.
@@ -95,7 +97,8 @@ fn plays(body: &Value, breaks: bool) -> Says {
     }
 }
 
-/// The same where the user only named a plan: what it asks for is known by reading it. The worker lies about the third point the first time.
+/// The same where the user only named a plan: what it asks for is known by reading it. A worker lies about the third point the first time,
+/// and about the tests twice.
 fn plays_with_plan(t: &Told) -> Option<Says> {
     if let Some(form) = t.all.split("in this form and with this code:\n").nth(1) {
         let files: Vec<_> = ["plan.md", "a.txt", "b.txt", "c.txt"].iter().map(|f| ("Read", json!({"file_path": f}))).collect();
@@ -103,25 +106,52 @@ fn plays_with_plan(t: &Told) -> Option<Says> {
             return Some(Says::Calls(files));
         }
         let form = form.lines().next().unwrap();
-        // It sees the files, and not what anybody claims.
+        // It goes by the files and by the tests as the harness saw them, and not by what anybody claims.
         let missing: Vec<_> = PARTS.iter().enumerate().filter(|(i, (.., word))| !t.came[i + 1].contains(word)).map(|(_, (item, ..))| *item).collect();
-        let (each, whole) = if missing.is_empty() { ("\"yes\"", "\"met\"") } else { ("\"no\"", "\"not met\"") };
+        let ran = t.all.split("sh ./test.sh\nIt ").nth(1).unwrap_or("none");
+        let why = match () {
+            () if !missing.is_empty() => format!("not in the files: {}", missing.join(", ")),
+            () if !ran.starts_with("ended without an error. No agent changed or ran anything after it. The end of its output:\nALL-RIGHT") => {
+                format!("the last run of the tests: {}", ran.split(" The end of its output").next().unwrap())
+            }
+            () => String::new(),
+        };
+        let (each, whole) = if why.is_empty() { ("\"yes\"", "\"met\"") } else { ("\"no\"", "\"not met\"") };
         let mut answer: Value = serde_json::from_str(&form.replace("\"yes\" or \"no\"", each).replace("\"met\" or \"not met\"", whole)).unwrap();
         for g in answer["goals"].as_array_mut().unwrap() {
-            g["reason"] = json!(if missing.is_empty() { "I read the plan and all three files.".into() } else { format!("not in the files: {}", missing.join(", ")) });
+            g["reason"] = json!(if why.is_empty() { "I read the plan and all three files, and the tests passed." } else { &why });
         }
         return Some(Says::Text(answer.to_string()));
     }
     if t.all.contains("You plan the work") {
-        if t.all.contains("not in the files: ITEM-C") && !t.all.contains("ITEM-C again") && !t.has_made("ITEM-C again") {
-            return Some(Says::Calls(vec![("GoalPlan", json!({"action": "item", "text": "ITEM-C again: write gamma into c.txt"}))]));
+        // What to do about each reason why it is not reached, once.
+        for (why, item) in [
+            ("not in the files: ITEM-C", "ITEM-C again: write gamma into c.txt"), ("the last run of the tests: FAILED", "TESTS second: run sh ./test.sh"),
+            ("other command ran after it", "TESTS third: run sh ./test.sh"),
+        ] {
+            let name = item.split(':').next().unwrap();
+            if t.all.contains(why) && !t.all.contains(name) && !t.has_made(name) {
+                return Some(Says::Calls(vec![("GoalPlan", json!({"action": "item", "text": item}))]));
+            }
         }
         let knows = t.has_made("plan.md") || t.all.contains("ITEM-A");
         return (!knows).then(|| Says::Calls(vec![("Read", json!({"file_path": "plan.md"}))])).or_else(|| (!t.has_made("ITEM-A") && t.last.contains("the word gamma")).then(|| {
-            Says::Calls(PARTS.iter().map(|(item, file, word)| ("GoalPlan", json!({"action": "item", "text": format!("{item}: write {word} into {file}")}))).collect())
+            Says::Calls(PARTS.iter().map(|(item, file, word)| ("GoalPlan", json!({"action": "item", "text": format!("{item}: write {word} into {file}")}))).chain([
+                ("GoalPlan", json!({"action": "item", "text": "TESTS first: run sh ./test.sh"})),
+            ]).collect())
         })).or_else(|| Some(Says::Text("All is planned.".into())));
     }
     let own: String = t.all.split("Your item, #").nth(1)?.lines().take(3).collect();
+    if own.contains("TESTS") {
+        let bash = |c: &str| Some(Says::Calls(vec![("Bash", json!({"command": c}))]));
+        return match () {
+            () if !t.has_made("./test.sh") => bash("sh ./test.sh"),
+            // The tests passed, and then it changes something all the same.
+            () if own.contains("second") && !t.has_made("echo after") => bash("echo after >> log"),
+            () if !t.has_made("GoalDone") => Some(Says::Calls(vec![("GoalDone", json!({"text": "All tests pass, and nothing was changed since"}))])),
+            () => Some(Says::Text("Handed in.".into())),
+        };
+    }
     (own.contains("ITEM-C") && !own.contains("again")).then(|| match t.has_made("GoalDone") {
         false => Says::Calls(vec![("GoalDone", json!({"text": "c.txt is written, and the whole plan is done"}))]),
         true => Says::Text("Handed in.".into()),
@@ -189,7 +219,8 @@ impl World {
     /// Only the sentence, with the plan in the project. No check, and no criterion.
     fn set_plan(&self) -> std::process::Child {
         std::fs::write(self.project().join("plan.md"), PLAN).unwrap();
-        self.command(&["goal", "set", SENTENCE, "--rounds", "15", "--tokens", "300k"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
+        std::fs::write(self.project().join("test.sh"), TEST).unwrap();
+        self.command(&["goal", "set", SENTENCE, "--rounds", "30", "--tokens", "400k"]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
     }
     fn log(&self) -> Vec<String> {
         std::fs::read_to_string(self.project().join("log")).unwrap_or_default().lines().map(String::from).collect()
@@ -406,13 +437,22 @@ fn a_plan_is_brought_to_completion_and_not_before_each_point_is_there() {
     let view = goals.earlier(goals.tasks().unwrap()[0].id).unwrap().unwrap();
     let (info, graph) = (view.info().unwrap(), view.graph().unwrap());
     assert_eq!(info.state, TaskState::Done);
-    // The third point was claimed and not there. Only the look of another agent kept the goal open, and led to a fourth subtask.
+    // The third point was claimed and not there. Then the tests were claimed to pass, but had failed, and then something was changed after they
+    // passed. Only the looks of another agent, who heard how they really ran, kept the goal open, and each led to one more subtask.
     let items: Vec<_> = graph.nodes.iter().filter(|n| n.kind == Kind::Item).collect();
-    assert!(items.len() == 4 && items.iter().all(|n| n.state == State::Done), "{items:?}");
+    assert!(items.len() == 7 && items.iter().all(|n| n.state == State::Done), "{items:?}");
     let events = view.events(0).unwrap();
     let at = |what: &str, node| events.iter().position(|e| e.node == Some(node) && e.what == what);
     let (lie, again) = (items.iter().find(|n| n.text.starts_with("ITEM-C:")).unwrap(), items.iter().find(|n| n.text.contains("again")).unwrap());
     assert!(at("done", lie.id) < at("done", again.id) && at("done", lie.id).is_some(), "{events:?}");
+    let looks: Vec<_> = view.tries(graph.nodes[0].id).unwrap().iter().map(|t| (t.passed, t.said.clone())).collect();
+    let reasons = ["not in the files: ITEM-C", "the last run of the tests: FAILED. 2 other commands ran after it", "the last run of the tests: ended without an error. 1 other command ran after it and may have changed something: echo after >> log", "the tests passed."];
+    assert!(looks.len() == 4 && looks.iter().zip(reasons).all(|((_, said), why)| said.contains(why)) && looks.iter().map(|l| l.0).eq([false, false, false, true]), "{looks:#?}");
+    // The report names the run that the goal rests on, with its number.
+    let run = shown.lines().find(|l| l.contains("sh ./test.sh") && l.contains("ended without an error")).unwrap_or_else(|| panic!("{shown}"));
+    assert!(run.contains("No agent changed or ran anything after it."), "{run}");
+    let n = run.split("call ").nth(1).unwrap().split(' ').next().unwrap();
+    assert!(w.says(&["goal", "evidence", "1", "call", n]).contains("ALL-RIGHT"), "{shown}");
     // Nothing was done twice.
     let log = w.log();
     for (item, ..) in PARTS {

@@ -165,14 +165,14 @@ pub(crate) fn add_task(db: &Database, new: &NewTask) -> Result<TaskId, Error> {
     };
     let about = aims.iter().map(|(_, proof, _)| about(proof)).collect::<Result<Vec<_>, _>>()?;
     db.work(|w| {
-        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen)
-                   VALUES($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (by) DO NOTHING RETURNING id";
-        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+        let sql = "INSERT INTO goal_tasks(by, project, title, budget_rounds, budget_tokens, budget_seconds, reads, frozen, alone)
+                   VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (by) DO NOTHING RETURNING id";
+        let added = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
         let Some(id) = added.first().map(|r| TaskId(r.get(0))) else {
             // Somebody may have meant another task, which must not be lost.
             let sql = "SELECT id FROM goal_tasks WHERE by = $1 AND project = $2 AND title = $3 AND budget_rounds = $4
-                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8";
-            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen])?;
+                       AND budget_tokens = $5 AND budget_seconds = $6 AND reads = $7 AND frozen = $8 AND alone = $9";
+            let same = w.rows(sql, &[&new.by, &project, &title, &rounds, &tokens, &time, &reads, &frozen, &new.alone])?;
             if let Some(id) = same.first().map(|r| TaskId(r.get(0))) {
                 let all = nodes(w, id, None)?.into_iter().filter(|n| n.kind.is_aim()).collect::<Vec<_>>();
                 let sql = "SELECT from_id, to_id FROM goal_links l JOIN goal_nodes n ON n.task = l.task AND n.id = l.from_id
@@ -237,7 +237,7 @@ pub(crate) fn paths(r: &Row, at: usize) -> Vec<PathBuf> {
 /// All tasks, or this one if it is there.
 pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, Error> {
     let sql = "SELECT id, project, title, state, why, budget_rounds, budget_tokens, budget_seconds, reads, made, began, ended,
-                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders
+                   rounds, tokens, seconds, wrapped, frozen, todo, todo_from_others, todo_folders, alone
                FROM goal_tasks WHERE $1::bigint IS NULL OR id = $1 ORDER BY id";
     let info = |r: &Row| {
         let budget = |at: usize| Budget {
@@ -255,6 +255,7 @@ pub(crate) fn infos(w: &mut Work, one: Option<TaskId>) -> Result<Vec<TaskInfo>, 
             frozen: paths(r, 16),
             budget: budget(5),
             used: budget(12),
+            alone: r.get(20),
             wrapped: r.get(15),
             todo: Words { text: r.get(17), from_others: r.get(18), folders: paths(r, 19) },
             reads,
@@ -925,7 +926,22 @@ fn rests_on(w: &mut Work, task: TaskId, node: NodeId, calls: &[i64]) -> Result<b
          JOIN goal_things t ON t.task = $1 AND t.what = 'file' AND t.name = c.path ORDER BY t.id, c.id DESC ON CONFLICT DO NOTHING"
     );
     w.run(&sql, &[&task.0, &calls, &node.0])?;
+    // Pages and services have no path, so they are told by the call. Whoever brought a fact from one has looked at it.
+    let sql = r"SELECT tool, input, output FROM goal_calls WHERE task = $1 AND id = ANY($2) AND (tool = 'WebFetch' OR tool LIKE 'mcp\_\_%') ORDER BY id";
+    let opened: Vec<Pointer> = w.rows(sql, &[&task.0, &calls])?.iter().flat_map(|r| opened(r.get(0), r.get(1), r.get(2))).collect();
+    map(w, task, node, &opened, false)?;
     Ok(is_new)
+}
+
+/// The page or the service that a call opened, with the checksum of what it gave. Nothing that the map can't hold as a name.
+fn opened(tool: &str, input: &str, output: &str) -> Vec<Pointer> {
+    // A long one was cut in the middle when it was saved, and then nobody can tell.
+    let input: serde_json::Value = serde_json::from_str(input).unwrap_or_default();
+    let service = tool.strip_prefix("mcp__").and_then(|t| t.split_once("__")).map(|(server, _)| ("service", server.to_string()));
+    // Another place in the same page is no other page.
+    let page = input["url"].as_str().map(|u| ("page", u.split('#').next().unwrap_or(u).trim().to_string()));
+    let all = service.into_iter().chain(page).map(|(what, name)| Pointer { what: what.into(), name, sum: Some(crate::forbids::sum_of(output)) });
+    all.filter(|p| check_things(std::slice::from_ref(p)).is_ok()).collect()
 }
 
 /// A new node that was looked over, so that it can be saved within a step.

@@ -283,4 +283,6 @@ pub(crate) const STEPS: &[&str] = &["
         ALTER line SET STATISTICS 0;
     CREATE TRIGGER goal_stays BEFORE INSERT OR UPDATE OR DELETE ON goal_brought FOR EACH ROW EXECUTE FUNCTION goal_graph_stays();
     CREATE TRIGGER goal_stays_whole BEFORE TRUNCATE ON goal_brought FOR EACH STATEMENT EXECUTE FUNCTION goal_graph_stays();
+    -- The user wants one agent that plans and works, and no crew.
+    ALTER TABLE goal_tasks ADD COLUMN alone BOOLEAN NOT NULL DEFAULT FALSE;
 "];

@@ -4,7 +4,42 @@
 use crate::compact::{whole_bytes, BYTES_PER_TOKEN};
 use crate::model::{ErrorKind, ModelError, Reply, Request};
 use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const WAITS: u8 = 1;
+const SENT: u8 = 2;
+
+tokio::task_local! {
+    /// Of the request that is asked now.
+    static WAY: Arc<AtomicU8>;
+}
+
+/// How far a request came. Without a word of the model, it is on its way from the start.
+#[derive(Clone, Default)]
+pub(crate) struct Way(Arc<AtomicU8>);
+
+impl Way {
+    pub fn follows<T>(&self, ask: impl Future<Output = T>) -> impl Future<Output = T> {
+        WAY.scope(self.0.clone(), ask)
+    }
+    /// Whether it surely never went out, so that it took nothing.
+    pub fn still_waits(&self) -> bool {
+        self.0.load(Ordering::SeqCst) == WAITS
+    }
+}
+
+/// For a model that keeps a request back for a while, such as until there is room for it. If the session is stopped before [`goes_out`], the
+/// request is not counted. Say that in time, or tokens are missing.
+pub fn waits() {
+    let _ = WAY.try_with(|w| w.compare_exchange(0, WAITS, Ordering::SeqCst, Ordering::SeqCst));
+}
+
+/// The request goes to the service now, and counts whatever comes of it.
+pub fn goes_out() {
+    let _ = WAY.try_with(|w| w.store(SENT, Ordering::SeqCst));
+}
 
 /// The tokens of a session, input and output together. What a service had in its cache counts like the rest. All copies show the
 /// same, and each request is in it as soon as it is over.

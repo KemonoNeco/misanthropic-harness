@@ -19,7 +19,7 @@ use misan_harness::agent::wrap_up_time;
 use misan_harness::guard::{Answer, Approver, Case, Choice, Question, Reviewer, Verdict, Why};
 use misan_harness::model::{ErrorKind, Heard, Message, Model, ModelError, Reply, Request};
 use misan_harness::tools::cut;
-use misan_harness::used::Used;
+use misan_harness::used::{self, Used};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -702,6 +702,8 @@ impl Model for Metered {
     }
     fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
         Box::pin(async move {
+            // Until it goes out, the session has nothing to count.
+            used::waits();
             let (here, mut place, max_output) = loop {
                 let Some((slot, is_here)) = &self.2 else {
                     let (place, max_output) = self.1.take(&r).await?;
@@ -727,6 +729,7 @@ impl Model for Metered {
             };
             // It goes out now.
             place.took = None;
+            used::goes_out();
             let bytes = &place.heard;
             let mut hear = |t: &str| {
                 bytes.fetch_add(t.len(), Ordering::Relaxed);
@@ -866,7 +869,7 @@ mod tests {
     fn task(place: &misan_database::Place, budget: Budget) -> (crate::Goals, TaskId) {
         let goals = crate::Goals::open(&misan_database::Database::open(place.clone()).unwrap()).unwrap();
         let new = NewTask {
-            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![],
+            by: "a".into(), project: "/p".into(), title: "a".into(), goals: vec![("g".into(), Proof::Judged)], criteria: vec![], frozen: vec![], budget, reads: vec![], alone: false,
         };
         (goals.clone(), goals.add(&new).unwrap())
     }

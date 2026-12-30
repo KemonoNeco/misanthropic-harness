@@ -40,6 +40,7 @@ use misan_harness::tools::jobs::Notices;
 use misan_harness::tools::Access;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
@@ -252,7 +253,7 @@ impl Hall {
         let me = self.clone();
         let written = aside(move || me.task().written(me.care.project())).await;
         c.written.extend(written.map_err(crate::planner::fault)?);
-        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: slot.clone() });
+        c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: Some(slot.clone()) });
         (p.change)(&mut c);
         (c.resume, c.counts_as) = (p.resume, p.counts);
         let mut c = metered(c, &self.meter, &self.missed, &slot, here);
@@ -343,24 +344,34 @@ fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<S
 }
 
 /// Puts the questions of a session to the user, one at a time among all sessions, with the name of who asks.
-struct Named {
-    user: Arc<dyn Approver>,
-    who: String,
-    turn: Arc<tokio::sync::Mutex<()>>,
-    slot: Arc<Slot>,
+pub(crate) struct Named {
+    pub user: Arc<dyn Approver>,
+    pub who: String,
+    pub turn: Arc<tokio::sync::Mutex<()>>,
+    /// Nothing for one that shares no places with others.
+    pub slot: Option<Arc<Slot>>,
+}
+
+impl Named {
+    async fn waits<T>(&self, asks: impl Future<Output = T> + Send) -> T {
+        let asks = async {
+            let _turn = self.turn.lock().await;
+            asks.await
+        };
+        match &self.slot {
+            Some(slot) => slot.waits_for(asks).await,
+            None => asks.await,
+        }
+    }
 }
 
 impl Approver for Named {
     fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
-        Box::pin(self.slot.waits_for(async move {
-            let _turn = self.turn.lock().await;
-            self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await
-        }))
+        Box::pin(self.waits(async move { self.user.ask(&Question { by: Some(self.who.clone()), ..q.clone() }).await }))
     }
 
     fn choose<'a>(&'a self, all: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(self.slot.waits_for(async move {
-            let _turn = self.turn.lock().await;
+        Box::pin(self.waits(async move {
             let named: Vec<_> = all.iter().map(|c| Choice { question: format!("{} asks: {}", self.who, c.question), by: Some(self.who.clone()), ..c.clone() }).collect();
             self.user.choose(&named).await
         }))
@@ -631,6 +642,8 @@ struct Now {
     /// What the last look found missing, for the next round of the planner. And whether a round knows it already.
     missing: Option<Words>,
     is_told: bool,
+    /// The items without a decision that the planner heard of last.
+    stuck: Vec<NodeId>,
     /// What the planner said last.
     said: Words,
     brake: Brake,
@@ -733,6 +746,7 @@ impl Engine {
         hall.care.looks_over().await;
         let now = Instant::now();
         let mut now = Now {
+            stuck: vec![],
             missing: None,
             is_told: false,
             said: Words::default(),
@@ -840,6 +854,16 @@ impl Engine {
                         }));
                     }
                 } else if may && is_idle && (now.changed.is_none() || is_last) {
+                    let stuck = if is_last || mode::needs(&now.said.text).is_some() { vec![] } else { at.stuck.clone() };
+                    if stuck != now.stuck {
+                        // Dropped since, or some that nobody decided about: then it is too early for a look.
+                        let all = stuck.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ");
+                        let text = format!("These items came to no end: {all}. Open each again with a better text, put another one in its place, or drop it with the reason. \
+                                            Until then the proofs are not looked at.");
+                        (now.missing, now.is_told) = ((!stuck.is_empty()).then(|| Words::from(text.as_str())), false);
+                        now.stuck = stuck;
+                        continue;
+                    }
                     // The planner has nothing more in mind, so the proofs are looked for.
                     if now.is_told && !is_last && mode::needs(&now.said.text).is_none() {
                         let missing = now.missing.as_ref().map(|w| w.text.clone()).unwrap_or_default();
@@ -957,7 +981,9 @@ impl Engine {
             let items = |state| graph.nodes.iter().filter(|n| n.kind == Kind::Item && n.state == state).map(|n| n.id).collect();
             // Without a manager they count as soon as their worker is gone.
             let reported = if hall.crew.manager { items(State::Reported) } else { vec![] };
-            Ok(At { end, open: items(State::Open), reported, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
+            let is_stuck = |n: &&Node| n.kind == Kind::Item && matches!(n.state, State::Blocked | State::OutOfSteps | State::Stopped);
+            let stuck = graph.nodes.iter().filter(is_stuck).map(|n| n.id).collect();
+            Ok(At { end, open: items(State::Open), reported, stuck, news: crate::planner::has_news(&task.news()?, hall.given.load(Ordering::SeqCst)) })
         });
         match looked.await {
             Ok(at) => Ok(Some(at)),
@@ -1002,6 +1028,7 @@ impl Engine {
                 now.is_unlooked = true;
                 // There is something new to look at.
                 (now.missing, now.is_told) = (None, false);
+                now.stuck.clear();
                 if let Worked::Lost = worked {
                     hall.care.tell(&format!("The worker at item {item} stopped, since the item was opened again, or its time ran out while the database was away. Another one goes on with it."), json!({"item": item.0}));
                 }
@@ -1234,6 +1261,8 @@ struct At {
     open: Vec<NodeId>,
     /// Handed in, and the manager has to look at them.
     reported: Vec<NodeId>,
+    /// Items that came to no end and that nobody decided about.
+    stuck: Vec<NodeId>,
     /// Something changed that the planner has not seen.
     news: bool,
 }

@@ -139,7 +139,7 @@ async fn a_goal_goes_on_once_its_money_was_raised() {
     assert!(report.contains("has used up its budget") && report.contains("/goal go 1 money: 10"), "{report}");
     assert!(model.0.lock().unwrap().is_empty() && desk.command("go 1").await.unwrap_err().contains("has used up its money"));
     desk.command("budget 1 money: 2").await.unwrap();
-    assert_eq!(desk.command("go 1").await.unwrap(), "Goal 1 goes on.");
+    assert!(desk.command("go 1").await.unwrap().starts_with("Goal 1 goes on."));
     tokio::time::timeout(Duration::from_secs(60), desk.rests()).await.unwrap();
     assert!(desk.command("show 1").await.unwrap().contains("is done."));
 }
