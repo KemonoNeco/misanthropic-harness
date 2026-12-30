@@ -73,10 +73,10 @@ pub struct Pass {
 
 /// A server that a program names.
 #[derive(Clone, Debug, PartialEq)]
-struct Target {
+pub(super) struct Target {
     /// In small letters, an IPv6 address in brackets.
     host: String,
-    port: u16,
+    pub(super) port: u16,
     /// The name that the certificate has to be for, if the connection is encrypted.
     name: Option<String>,
     /// The same if the program said it.
@@ -85,18 +85,18 @@ struct Target {
 
 impl Target {
     /// By the rules for addresses, so that each spelling of a host becomes the same one.
-    fn new(host: &str, port: u16) -> Option<Target> {
+    pub(super) fn new(host: &str, port: u16) -> Option<Target> {
         let url = Url::parse(&format!("http://{host}:{port}/")).ok()?;
         let whole = url.path() == "/" && url.username().is_empty() && url.password().is_none();
         let host = url.host_str().filter(|_| whole)?.trim_end_matches('.').to_string();
         (!host.is_empty() && port > 0).then_some(Target { host, port, name: None, sni: None })
     }
 
-    fn plain(&self) -> &str {
+    pub(super) fn plain(&self) -> &str {
         self.host.trim_start_matches('[').trim_end_matches(']')
     }
 
-    fn at(&self) -> String {
+    pub(super) fn at(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
 
@@ -121,7 +121,7 @@ type Last = Arc<tokio::sync::Mutex<Option<Line>>>;
 pub trait Stream: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> Stream for T {}
 
-fn says(status: StatusCode, text: &str) -> Response<Body> {
+pub(super) fn says(status: StatusCode, text: &str) -> Response<Body> {
     let body = Full::new(Bytes::from(format!("{text}\n"))).map_err(|never: Infallible| match never {});
     let mut r = Response::new(body.boxed());
     *r.status_mut() = status;

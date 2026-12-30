@@ -11,11 +11,13 @@
 
 mod certificates;
 mod exchange;
+mod front;
 mod pass;
 mod strangers;
 
 pub use certificates::pem;
 pub use exchange::{Outcome, Passed};
+pub use front::{Answers, Asked, Front, Reply};
 
 use certificates::Certificates;
 use base64::prelude::{Engine, BASE64_STANDARD};

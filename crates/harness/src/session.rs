@@ -115,12 +115,12 @@ pub struct Config {
     /// Whether only models, search services and MCP servers on this computer may be used, or on the list of the user. It is saved with
     /// the session. Without a word here, one that goes on, or that this one goes [over](Config::over), keeps what it was saved with.
     pub reach: Option<Reach>,
-    /// Hears of each web request that the session makes itself, with all that is in it. See [`wire`](crate::wire).
-    pub wire: Option<Arc<dyn Wire>>,
     /// What was declined or blocked in other sessions, from their [`Address::refusals`], such as those that worked on the same task. It
     /// counts as refused here too, also on top of what a session that goes on was saved with. So the user is asked about a call that
     /// they declined there, whatever their rules allow, and it can't be handed to another agent. It only ever restricts.
     pub refused: Refusals,
+    /// Hears of each web request that the session makes itself, with all that is in it. See [`wire`](crate::wire).
+    pub wire: Option<Arc<dyn Wire>>,
     /// Files that agents of other sessions wrote, such as those that worked on the same task. A command that runs one is looked at with what is
     /// in it, as if this session had written it.
     pub written: Vec<PathBuf>,
@@ -181,8 +181,8 @@ impl Config {
             tools: None,
             over: None,
             reach: None,
-            wire: None,
             refused: Refusals::default(),
+            wire: None,
             written: vec![],
             plugins: vec![],
         }

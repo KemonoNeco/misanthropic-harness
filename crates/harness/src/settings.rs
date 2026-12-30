@@ -555,6 +555,10 @@ impl Settings {
             let p = end_of(p);
             self.locked_away.iter().any(|l| l.starts_with(&p) || p.starts_with(l))
         };
+        let locked = |p: &Path, _| holds_locked(p).then_some(());
+        if !self.locked_away.is_empty() && self.links_to(command, taken.any_case, &locked).is_some() {
+            return true;
+        }
         // Files there can have many names, but the one that opens all others is the password.
         if left.iter().any(|(only, p)| takes(only, "password") && holds_locked(p)) {
             return true;
@@ -675,6 +679,11 @@ impl Settings {
         without_keys(self.env.hidden.hide(text.into()))
     }
 
+    /// The text without the keys that this session hides, and without what has the form of a key.
+    pub fn without_keys(&self, text: String) -> String {
+        crate::secrets::without_keys(self.env.hidden.hide(text))
+    }
+
     /// Marks a file or folder that says what the agent may do, such as the settings of hooks. The user is always asked
     /// before an agent changes it.
     pub fn guard(&mut self, path: &Path) {
@@ -717,11 +726,42 @@ impl Settings {
                 // As long as nothing was set up, there is nothing that a command could change unseen.
                 let is_set_up = |file: &&PathBuf| !all_seen && file.parent().is_some_and(Path::exists);
                 let unseen = self.closing.iter().find(is_set_up).map(|f| Hit { file: f.clone(), sure: true });
+                let by_link = || self.links_to(command, tool == "PowerShell", &|p, any_case| {
+                    if any_case { lower.on(p, &Reach::Holds) } else { closed.on(p, &Reach::Holds) }
+                });
                 let (sure, perhaps): (Vec<_>, Vec<_>) = hits.into_iter().partition(|h| h.sure);
-                sure.into_iter().next().or(unseen).or(perhaps.into_iter().next())
+                sure.into_iter().next().or_else(by_link).or(unseen).or(perhaps.into_iter().next())
             }
             _ => None,
         }
+    }
+
+    /// What `on` says about a folder that a command could give a second name by a link. What it then does under that name can't be seen
+    /// before it runs, so the link counts as if it changed or read all that is below. Only for a command that makes links at all.
+    fn links_to<T>(&self, command: &str, powershell: bool, on: &dyn Fn(&Path, bool) -> Option<T>) -> Option<T> {
+        let lower = command.to_lowercase();
+        let is_word = |w: &str| lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).any(|x| x == w);
+        // `cp` makes links by an option, which can stand among others, as in `-rs`. `-S` is another one.
+        let makes = ["ln", "link", "symlink", "mklink", "junction", "symboliclink", "hardlink", "mount"].iter().any(|w| is_word(w))
+            || (is_word("cp")
+                && command.split_whitespace().any(|w| w.starts_with('-') && (w.contains("link") || (!w.starts_with("--") && w.contains(['s', 'l'])))));
+        if !makes {
+            return None;
+        }
+        let taken = Taken::again(command, powershell);
+        let (bases, _) = self.starts_in(&effects::goes_to_by(command).1, taken);
+        let mut folders = Folders::default();
+        let mut words = effects::files_by(command).1;
+        // The folder that it runs in can be named by a variable or a dot. The project itself holds nothing of this kind.
+        words.push(".".into());
+        for base in &bases {
+            for word in &words {
+                if let Some(hit) = self.leads(base, word, &mut folders).iter().find_map(|p| on(Path::new(p), taken.any_case)) {
+                    return Some(hit);
+                }
+            }
+        }
+        None
     }
 
     /// Refuses to read what is in this folder, whatever else is allowed, and asks before a change to it as [`Settings::guard`] does.
