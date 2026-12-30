@@ -16,6 +16,7 @@ use crate::model::{Asker, ErrorKind, Heard, Model, ModelError, Reply, Request};
 use crate::requests::Note;
 use crate::store::{Old, Store};
 use futures::future::BoxFuture;
+use misan_database::Database;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::{redirect, Client, ClientBuilder, Url};
 use serde::{Deserialize, Serialize};
@@ -144,6 +145,19 @@ impl LocalOnly {
     /// What a saved session was saved with, for a program that asks a model before the session is there.
     pub fn of(store: &Store, session: &str) -> io::Result<Option<LocalOnly>> {
         LocalOnly::saved(&store.read(store.get(session)?)?)
+    }
+
+    /// Whether one of these saved sessions was saved with the switch on. For a program that opens no session, but shows what came of them.
+    /// Those that aren't in this database say nothing.
+    pub fn is_on_in(db: &Database, sessions: &[String]) -> Result<bool, misan_database::Error> {
+        db.look(|w| {
+            if w.rows("SELECT 1 WHERE to_regclass('state') IS NOT NULL", &[])?.is_empty() {
+                return Ok(false);
+            }
+            // What can't be read is no reason to take it for off.
+            let found = w.rows("SELECT data FROM state WHERE key = $1 AND session = ANY($2)", &[&KEY, &sessions])?;
+            Ok(found.iter().any(|r| !matches!(serde_json::from_str(r.get(0)), Ok(None::<LocalOnly>))))
+        })
     }
 
     /// If this can't be read, the session does not start, so that nobody gets around the switch by a damaged one.

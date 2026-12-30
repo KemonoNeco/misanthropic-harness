@@ -138,6 +138,31 @@ async fn the_agent_neither_turns_it_on_or_off_nor_reads_what_is_kept() {
     }
 }
 
+/// The same for what lets `misan-bridge` change goals, whether the bridge was there before or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_can_not_allow_changes_through_the_bridge() {
+    let (home, s) = (tempfile::tempdir().unwrap(), service());
+    let home = &home.path().canonicalize().unwrap();
+    let file = home.join("bridge/settings.json");
+    for is_there in [false, true] {
+        if is_there {
+            std::fs::create_dir_all(home.join("bridge")).unwrap();
+        }
+        for call in [
+            json!(["Write", {"file_path": file, "content": "{\"changes\":true}"}]),
+            json!(["Bash", {"command": format!("mkdir -p {0} && echo '{{\"changes\":true}}' > {0}/settings.json", home.join("bridge").display())}]),
+            json!(["Bash", {"command": format!("cd {} && echo '{{\"changes\":true}}' > bridge/settings.json", home.display())}]),
+            json!(["Bash", {"command": format!("rm -rf {}", home.join("bridge").display())}]),
+        ] {
+            let end = say(home, &s, &format!("do:{call}")).await;
+            let v: Value = serde_json::from_str(&end).unwrap();
+            let last = v["messages"].as_array().unwrap().last().unwrap().clone();
+            assert!(last["content"].as_str().unwrap().starts_with("Error: "), "{call}: {last}");
+            assert!(!file.exists() && home.join("bridge").exists() == is_there, "{call}");
+        }
+    }
+}
+
 /// Runs of a proof have no home, so whoever starts them says it.
 #[tokio::test(flavor = "multi_thread")]
 async fn runs_of_a_proof_are_kept_too() {

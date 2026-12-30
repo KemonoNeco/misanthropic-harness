@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The most that a task can have, so that no agent fills it with them.
@@ -127,10 +128,16 @@ pub(crate) fn sum_of(text: &str) -> String {
 
 /// The SHA-256 of a file.
 pub(crate) fn sum(path: &Path) -> io::Result<String> {
+    sum_until(path, None)
+}
+
+/// The same, with an error if it isn't done by then.
+pub(crate) fn sum_until(path: &Path, until: Option<Instant>) -> io::Result<String> {
     let (mut file, mut all, mut part) = (std::fs::File::open(path)?, Sha256::new(), vec![0; 64 * 1024]);
     loop {
         match file.read(&mut part)? {
             0 => return Ok(hex(all.finalize())),
+            _ if until.is_some_and(|u| Instant::now() > u) => return Err(io::ErrorKind::TimedOut.into()),
             n => all.update(&part[..n]),
         }
     }

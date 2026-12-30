@@ -3,13 +3,14 @@
 //! "Read" means that an agent got the whole file, and that it is still the same. It doesn't mean that the agent understood it.
 
 use crate::calls::name_of;
-use crate::forbids::{differences, sum};
+use crate::forbids::{differences, sum, sum_until};
 use crate::frozen::in_one_line;
 use crate::{wrong, Error, NodeId, Proof, View};
 use misan_harness::settings::{display, Settings};
 use misan_harness::tools::{search, Paths};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// The most files that a goal can be about.
 const FILES: usize = 20_000;
@@ -164,6 +165,16 @@ fn in_project(project: &Path, settings: &Settings) -> Result<Option<Settings>, E
 impl View {
     /// Counts for a goal that is proven by a number, with the rules of the session about what may be searched. It reads the files.
     pub fn counted(&self, goal: NodeId, settings: &Settings) -> Result<Counted, Error> {
+        self.count(goal, settings, None)
+    }
+
+    /// The same two numbers for whoever can't wait longer than this. It only looks into files that somebody read, since no other can be
+    /// checked, so `differs` doesn't name all. If the time isn't enough, it is partial.
+    pub fn counted_within(&self, goal: NodeId, settings: &Settings, most: Duration) -> Result<Counted, Error> {
+        self.count(goal, settings, Some(Instant::now() + most))
+    }
+
+    fn count(&self, goal: NodeId, settings: &Settings, until: Option<Instant>) -> Result<Counted, Error> {
         let node = self.node(goal)?;
         let Some(Proof::Measure { pattern, percent }) = node.and_then(|n| n.proof) else {
             return wrong(format!("There is no goal {goal} in this task that is proven by a number."));
@@ -198,7 +209,14 @@ impl View {
         let any: BTreeSet<&String> = read.iter().map(|(p, _)| p).collect();
         let is_read = |name: &String, sum: &str| read.contains(&(name.clone(), sum.into()));
         // The files as they are now, so that each is read only once here.
-        let now: BTreeMap<&String, Option<String>> = all.iter().map(|(n, p)| (n, sum(p).ok())).collect();
+        let mut is_late = false;
+        let mut look = |name: &String, path: &Path| {
+            if until.is_some() && !any.contains(name) {
+                return None;
+            }
+            sum_until(path, until).inspect_err(|e| is_late |= e.kind() == std::io::ErrorKind::TimedOut).ok()
+        };
+        let now: BTreeMap<&String, Option<String>> = all.iter().map(|(n, p)| (n, look(n, p))).collect();
         let is_checked = |name: &String| now[name].as_deref().is_some_and(|s| is_read(name, s));
         let mut differs = vec![];
         for (name, sum) in &now {
@@ -215,7 +233,7 @@ impl View {
         let of_first = |n: &&String| first.contains_key(*n);
         let there = (all.keys().filter(of_first).filter(|n| is_checked(n)).count(), all.keys().filter(of_first).count() + gone.len());
         // The search may have met the same ones.
-        let (of, closed, is_partial) = (all.len() + gone.len(), found.closed.max(hidden), found.cut || found.failed > 0);
+        let (of, closed, is_partial) = (all.len() + gone.len(), found.closed.max(hidden), found.cut || found.failed > 0 || is_late);
         Ok(Counted { checked: of - missing.len(), of, first: there, missing, differs, closed, is_partial, pattern, percent })
     }
 }
