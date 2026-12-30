@@ -15,7 +15,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use std::convert::Infallible;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::time::timeout;
@@ -26,6 +26,9 @@ use tokio_rustls::LazyConfigAcceptor;
 const WAITS: Duration = Duration::from_secs(30);
 /// Between two neighbours only. An `Upgrade` stays, so that whoever answers can refuse it.
 const HOPS: [&str; 6] = ["connection", "keep-alive", "proxy-connection", "proxy-authenticate", "te", "trailer"];
+
+/// A connection that becomes one to this server.
+type Tunnel = (hyper::upgrade::OnUpgrade, Target);
 
 /// One request of a program.
 #[derive(Clone, Debug)]
@@ -84,12 +87,21 @@ impl Front {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        let answer = service_fn(move |q| self.clone().front(q, to.clone()));
+        // What follows a CONNECT is served in here too, not in a task of its own. So nothing goes on once nobody waits for this any more.
+        let tunnel: Arc<Mutex<Option<Tunnel>>> = Arc::default();
+        let (this, last, answers) = (self.clone(), tunnel.clone(), to.clone());
+        let answer = service_fn(move |q| this.clone().front(q, answers.clone(), last.clone()));
         // How it ends is no matter.
         let _ = http1().serve_connection(TokioIo::new(stream), answer).with_upgrades().await;
+        let next = tunnel.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some((program, target)) = next {
+            if let Ok(Ok(program)) = timeout(WAITS, program).await {
+                self.inside(TokioIo::new(program), target, to).await;
+            }
+        }
     }
 
-    async fn front(self: Arc<Self>, q: Request<Incoming>, to: Arc<dyn Answers>) -> Result<Response<Full<Bytes>>, Infallible> {
+    async fn front(self: Arc<Self>, q: Request<Incoming>, to: Arc<dyn Answers>, last: Arc<Mutex<Option<Tunnel>>>) -> Result<Response<Full<Bytes>>, Infallible> {
         let wrong = |text| Ok(plain(StatusCode::BAD_REQUEST, text));
         let (host, port) = (q.uri().host().unwrap_or_default().to_string(), q.uri().port_u16());
         if q.method() == Method::CONNECT {
@@ -98,11 +110,7 @@ impl Front {
             if let Err(why) = to.begins(&format!("https://{host}:{}/", target.port)) {
                 return Ok(plain(StatusCode::FORBIDDEN, &format!("Not allowed: {why}")));
             }
-            tokio::spawn(async move {
-                if let Ok(program) = hyper::upgrade::on(q).await {
-                    self.inside(TokioIo::new(program), target, to).await;
-                }
-            });
+            *last.lock().unwrap_or_else(PoisonError::into_inner) = Some((hyper::upgrade::on(q), target));
             return Ok(Response::new(Full::default()));
         }
         if q.uri().scheme_str() != Some("http") {

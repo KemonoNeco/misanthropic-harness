@@ -80,6 +80,26 @@ async fn no_way_to_write_a_command_opens_what_is_closed() {
 }
 
 /// The settings of the user's own home folder have to be known by their short name too.
+/// A command that gives a folder further up a second name could go through that at once, where nobody sees yet where it leads.
+#[tokio::test]
+async fn no_new_name_opens_what_is_closed() {
+    let mut w = world();
+    let top = w.top.to_str().unwrap().to_string();
+    for command in [
+        "ln -s TOP h; echo x > h/engine/server.json", "ln -s TOP h && ln h/engine/server.json hard", "ln -s .. h; echo x > h/engine/server.json",
+        "cd .. && ln -s . PROJECT/h && echo x > PROJECT/h/engine/server.json", "cp -rs TOP h; cat h/engine/server.json", "cp -rl TOP/engine h",
+        "python3 -c \"import os; os.symlink('TOP', 'h'); open('h/engine/server.json', 'w')\"", "ln TOP/engine/server.json hard",
+    ] {
+        let command = command.replace("PROJECT", w.rig.root.to_str().unwrap()).replace("TOP", &top);
+        assert!(w.refuses("Bash", json!({ "command": command })).await, "{command}");
+    }
+    // Links that lead to nothing of that kind stay possible.
+    std::fs::write(w.rig.root.join("a.txt"), "x").unwrap();
+    for command in ["ln -s a.txt b.txt", "ln a.txt c.txt", "ln -s /etc/hostname d.txt", "cp a.txt e-long-list.txt"] {
+        assert!(!w.refuses("Bash", json!({ "command": command })).await, "{command}");
+    }
+}
+
 #[tokio::test]
 async fn a_folder_at_home_is_closed_by_its_short_name() {
     let name = ".misan-test-that-is-never-made";

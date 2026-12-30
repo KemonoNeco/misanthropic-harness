@@ -170,6 +170,17 @@ pub fn address(text: &str) -> Result<Url, String> {
     }
 }
 
+#[cfg(unix)]
+fn names(m: &std::fs::Metadata) -> u64 {
+    std::os::unix::fs::MetadataExt::nlink(m)
+}
+
+/// Not known without a call of Windows.
+#[cfg(not(unix))]
+fn names(_: &std::fs::Metadata) -> u64 {
+    1
+}
+
 /// What the file holds.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -205,6 +216,10 @@ impl Targets {
 
     fn read(&self) -> Result<Listed, String> {
         let failed = |e: String| format!("The list of targets in {} can't be read: {e}.", display(&self.file));
+        // Under another name, a tool could change it that knows only this one.
+        if std::fs::symlink_metadata(&self.file).is_ok_and(|m| !m.is_file() || names(&m) != 1) {
+            return Err(failed("it is a link or has a second name, by which others could change it. Delete it and make the list anew".into()));
+        }
         match std::fs::read_to_string(&self.file) {
             Ok(text) => serde_json::from_str(&text).map_err(|e| failed(e.to_string())),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Listed::default()),
@@ -212,9 +227,19 @@ impl Targets {
         }
     }
 
+    /// Reads, changes and writes the list, with nobody else in between, such as another window.
+    fn change<T>(&self, change: impl FnOnce(&mut Listed) -> Result<T, String>) -> Result<T, String> {
+        let failed = |e: io::Error| format!("The list of targets can't be locked: {e}.");
+        std::fs::create_dir_all(self.folder()).map_err(failed)?;
+        let lock = std::fs::File::options().create(true).append(true).open(self.file.with_extension("lock")).map_err(failed)?;
+        lock.lock().map_err(failed)?;
+        let mut listed = self.read()?;
+        let done = change(&mut listed)?;
+        self.write(&listed).map(|()| done)
+    }
+
     fn write(&self, listed: &Listed) -> Result<(), String> {
         let failed = |e: io::Error| format!("The list of targets in {} can't be written: {e}.", display(&self.file));
-        std::fs::create_dir_all(self.folder()).map_err(failed)?;
         // A cut in between leaves the old list.
         let new = self.file.with_extension("new");
         std::fs::write(&new, serde_json::to_vec_pretty(listed).unwrap_or_default()).map_err(failed)?;
@@ -227,7 +252,10 @@ impl Targets {
     }
 
     pub fn turn(&self, on: bool) -> Result<(), String> {
-        self.write(&Listed { on, ..self.read()? })
+        self.change(|l| {
+            l.on = on;
+            Ok(())
+        })
     }
 
     pub fn list(&self) -> Result<Vec<Target>, String> {
@@ -236,19 +264,17 @@ impl Targets {
 
     /// Adds one, for the tests that start from now on. False if it was there.
     pub fn add(&self, target: Target) -> Result<bool, String> {
-        let mut listed = self.read()?;
-        if listed.targets.len() >= MOST {
-            return Err(format!("The list is full with {MOST} targets. Take out some first."));
-        }
-        let new = listed.targets.insert(target);
-        self.write(&listed).map(|()| new)
+        self.change(|l| {
+            if l.targets.len() >= MOST {
+                return Err(format!("The list is full with {MOST} targets. Take out some first."));
+            }
+            Ok(l.targets.insert(target))
+        })
     }
 
     /// Takes one out, for the tests that start from now on. False if it was not there.
     pub fn remove(&self, target: &Target) -> Result<bool, String> {
-        let mut listed = self.read()?;
-        let was = listed.targets.remove(target);
-        self.write(&listed).map(|()| was)
+        self.change(|l| Ok(l.targets.remove(target)))
     }
 
     /// For **every** session of the program, also those that test nothing: closes the list, so that no agent of theirs can change it.

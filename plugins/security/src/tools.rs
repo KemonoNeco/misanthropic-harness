@@ -37,6 +37,8 @@ pub const IMPORT: &str = "AssetImport";
 const BODY: usize = 20_000;
 const HEADER: usize = 500;
 const LINES: usize = 200;
+/// The longest name of an asset, which the database finds them by.
+const ASSET: usize = 1_500;
 /// How many files TargetApi loads at most.
 const FILES: usize = 40;
 
@@ -335,7 +337,7 @@ impl TestTool {
     /// The finding as it was proposed, once all is checked that needs no request.
     fn finding(&self, input: &Value) -> Result<(AddArgs, Sending, bool, Plan), String> {
         let mut a: AddArgs = args(ADD, input)?;
-        a.check.is_whole()?;
+        a.check.is_whole(&a.request.method.as_deref().unwrap_or("GET").to_uppercase())?;
         if a.title.trim().is_empty() || a.title.len() > 200 || a.about.len() > 10_000 {
             return Err("The title needs 1 to 200 bytes, and about has room for 10000.".into());
         }
@@ -513,15 +515,21 @@ fn named(gate: &Gate, name: &str, kind: Kind, all: &[String], to: &mut Assets) {
 }
 
 /// How an answer looks, without its body.
-fn head(settings: &Settings, got: &Got) -> String {
+fn head(settings: &Settings, s: &Sending, got: &Got) -> String {
     let mut out = format!("Status: {}\n", got.status);
-    for (n, v) in &got.headers {
-        let _ = writeln!(out, "{n}: {}", cut(&findings::header(settings, n, v), HEADER));
-    }
-    if let Some(to) = got.header("location").filter(|_| (300..400).contains(&got.status)) {
-        let _ = writeln!(out, "[It leads to {}, which was not followed.]", cut(&clean(settings, to), HEADER));
+    for h in findings::cleaned(settings, s, &got.headers, "").2.headers {
+        if h.to_lowercase().starts_with("location: ") && (300..400).contains(&got.status) {
+            let _ = writeln!(out, "[It leads to {}, which was not followed.]", cut(&h[10..], HEADER));
+        }
+        let _ = writeln!(out, "{}", cut(&h, HEADER));
     }
     out
+}
+
+/// A whole body without keys, on a thread of its own, since a long one takes time.
+async fn clean_body(job: &Job, got: &Got) -> Result<String, String> {
+    let (settings, text) = (job.shared_settings(), body(got));
+    tokio::task::spawn_blocking(move || clean(&settings, &text)).await.map_err(|e| format!("The answer could not be read: {e}."))
 }
 
 fn body(got: &Got) -> String {
@@ -535,8 +543,9 @@ fn join(base: &Url, path: &str) -> Result<Url, String> {
 async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: SiteArgs = args(SITE, job.input())?;
     let base = join(&Url::parse(&a.target).map_err(|e| e.to_string())?, "/")?;
-    let got = shared.gate.send(&Sending::get(base.clone()), false).await.map_err(|e| e.to_string())?;
-    let mut out = format!("{}\n{}", a.target, head(job.settings(), &got));
+    let start = Sending::get(base.clone());
+    let got = shared.gate.send(&start, false).await.map_err(|e| e.to_string())?;
+    let mut out = format!("{}\n{}", a.target, head(job.settings(), &start, &got));
     let title = page::page(&body(&got), &base).title;
     let _ = writeln!(out, "Title: {}", title.as_ref().map_or("none".into(), |t| clean(job.settings(), t)));
     // Kept with the service, for the report.
@@ -557,7 +566,7 @@ async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
         let said = match shared.gate.send(&Sending::get(join(&base, path)?), false).await {
             // Many sites answer with a page for whatever is asked.
             Ok(g) if g.status == 200 && g.header("content-type").is_some_and(|t| t.contains("html")) => "a web page instead of the file".into(),
-            Ok(g) if g.status == 200 => format!("{} bytes\n{}", g.body.len(), indented(&clean(job.settings(), &body(&g)))),
+            Ok(g) if g.status == 200 => format!("{} bytes\n{}", g.body.len(), indented(&clean_body(job, &g).await?)),
             Ok(g) => format!("not there (status {})", g.status),
             Err(e) => format!("not known: {e}"),
         };
@@ -582,13 +591,13 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     // What kind of file each is, as far as that is known.
     let mut left: Vec<(Url, &'static str)> = pages(&base, &a.pages)?.into_iter().rev().map(|u| (u, "page")).collect();
     left.extend([(join(&base, "/sitemap.xml")?, "sitemap"), (join(&base, "/robots.txt")?, "robots"), (base.clone(), "page")]);
-    let mut patterns = 0;
+    let (mut patterns, mut foreign) = (0, BTreeSet::new());
     while let Some((url, kind)) = left.pop() {
-        if !loaded.insert(url.clone()) {
+        if !shared.gate.is_target(&url) {
+            foreign.insert(url);
             continue;
         }
-        if !shared.gate.is_target(&url) {
-            notes.push(format!("{url} was not loaded, since it is not on the list of targets"));
+        if !loaded.insert(url.clone()) {
             continue;
         }
         if loaded.len() > FILES {
@@ -645,6 +654,9 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
             notes.push(format!("{url} is no description of an API in JSON. Other forms, such as YAML, can't be read"));
         }
     }
+    if let Some(first) = foreign.first() {
+        notes.push(format!("{} files were not loaded, since they are not on targets, such as {first}", foreign.len()));
+    }
     if patterns > 0 {
         notes.push(format!("robots.txt has {patterns} lines with patterns, which name no single path"));
     }
@@ -687,8 +699,8 @@ fn scripts(all: &[Url], found: &mut Found, left: &mut Vec<(Url, &'static str)>) 
 async fn request(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let (s, changes) = args::<RequestArgs>(REQUEST, job.input())?.sending()?;
     let got = shared.gate.send(&s, changes).await.map_err(|e| e.to_string())?;
-    let mut out = head(job.settings(), &got);
-    let text = clean(job.settings(), &body(&got));
+    let mut out = head(job.settings(), &s, &got);
+    let text = clean_body(job, &got).await?;
     let short = cut(&text, BODY);
     let _ = write!(out, "\n{short}");
     if short.len() < text.len() || got.cut {
@@ -716,10 +728,16 @@ fn verdict(t: &Tried, id: &str) -> String {
     }
 }
 
+/// On a thread of its own, as for [`clean_body`].
+async fn judged(settings: &Arc<Settings>, s: &Sending, check: &Check, got: Result<Got, No>) -> Result<Tried, String> {
+    let (settings, s, check) = (settings.clone(), s.clone(), check.clone());
+    tokio::task::spawn_blocking(move || findings::judge(&settings, &s, &check, got)).await.map_err(|e| format!("The answer could not be read: {e}."))
+}
+
 async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: bool) -> Result<String, String> {
     let settings = job.shared_settings();
     findings::repeatable(&settings, &s, &a.check)?;
-    let tried = findings::judge(&settings, &s, &a.check, shared.gate.send(&s, changes).await);
+    let tried = judged(&settings, &s, &a.check, shared.gate.send(&s, changes).await).await?;
     let (title, about) = (clean(&settings, &a.title), clean(&settings, &a.about));
     let (kept, again) = (tried.clone(), Again { sending: s.clone(), check: a.check.clone(), changes });
     let id = shared
@@ -768,7 +786,7 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     }
     let of = id.clone();
     let f = shared.records(move |s| s.records.finding(&of)).await?.ok_or_else(|| format!("There is no finding {id:?}."))?;
-    let tried = findings::judge(job.settings(), &sending, &check, shared.gate.send(&sending, a.changes).await);
+    let tried = judged(&job.shared_settings(), &sending, &check, shared.gate.send(&sending, a.changes).await).await?;
     let (kept, of) = (tried.clone(), id.clone());
     let note = a.note.map(|n| clean(job.settings(), &n));
     shared.records(move |s| s.records.retest(&s.test, &of, &kept, note.as_deref())).await?;
@@ -808,9 +826,17 @@ async fn import(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let (assets, mut odd) = assets::read(&shared.gate, &gave.text)?;
     // A key can stand where a name should. Then neither it nor what belongs to it is kept.
     let is_clean = |t: &str| job.settings().for_saving(t) == t;
-    let (all, with_key): (Vec<_>, Vec<_>) =
-        assets.all.into_iter().partition(|a| is_clean(&a.name) && a.parent.as_ref().is_none_or(|(_, p)| is_clean(p)));
-    odd += with_key.len();
+    // One without its parent could not be kept, and that would lose all of them. Each comes after its parent.
+    let (mut all, mut gone) = (vec![], std::collections::HashSet::new());
+    for a in assets.all {
+        let is_kept = a.name.len() <= ASSET && is_clean(&a.name) && a.parent.as_ref().is_none_or(|p| !gone.contains(p));
+        if is_kept {
+            all.push(a);
+        } else {
+            gone.insert((a.kind, a.name));
+        }
+    }
+    odd += gone.len();
     let all: Vec<_> = all.into_iter().map(|a| Asset { about: clean(job.settings(), &a.about), ..a }).collect();
     let (count, targets) = (all.len(), all.iter().filter(|a| a.is_target).count());
     // Only what can be nothing but a name or an address, since the words are by others.

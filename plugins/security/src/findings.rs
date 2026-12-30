@@ -2,17 +2,26 @@
 
 use crate::gate::{Got, No, Sending};
 use misan_harness::settings::Settings;
+use misan_harness::wire::Half;
+use misan_plugin_traffic::clean::{Body, Cleaner, HIDDEN};
+use misan_plugin_traffic::proxy::{Outcome, Passed};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use url::Url;
 
 /// What is kept of a body, around what was looked for.
 const KEPT: usize = 4_000;
 /// The answer of a server that is overloaded or broken says nothing about what was found.
-const NO_ANSWER: &[u16] = &[408, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524];
-/// Headers that hold what signs somebody in.
-const SIGN_IN: &[&str] = &["authorization", "cookie", "proxy-authorization", "x-api-key", "x-auth-token"];
+const NO_ANSWER: &[u16] =
+    &[407, 408, 425, 429, 500, 502, 503, 504, 507, 509, 520, 521, 522, 523, 524, 525, 526, 527, 529, 530, 598, 599];
+/// With these, the body is a part or missing, whatever the page holds.
+const NO_BODY: &[u16] = &[204, 206, 304];
+/// More than is kept is cleaned, so that the name of a secret at the edge is still seen.
+const AROUND: usize = 4 * KEPT;
+const LEFT: &str = "[left out]";
 
 /// What has to hold for the answer. All that is given counts.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -37,7 +46,10 @@ fn split(header: &str) -> (&str, Option<&str>) {
 }
 
 impl Check {
-    pub fn is_whole(&self) -> Result<(), String> {
+    pub fn is_whole(&self, method: &str) -> Result<(), String> {
+        if method == "HEAD" && (self.text.is_some() || self.no_text.is_some()) {
+            return Err("The answer to HEAD has no body, so it shows nothing about a text. Use GET.".into());
+        }
         let texts = [&self.text, &self.no_text, &self.header, &self.no_header];
         if self.status.is_none() && texts.iter().all(|t| t.is_none()) {
             return Err("The check is empty. Give at least one of status, text, no_text, header and no_header.".into());
@@ -108,22 +120,86 @@ pub fn clean(settings: &Settings, text: &str) -> String {
     settings.for_saving(text).replace("[hidden: ", "[left out: ")
 }
 
-/// The values of cookies sign somebody in, so only their names and rules are kept.
-pub fn header(settings: &Settings, name: &str, value: &str) -> String {
-    if SIGN_IN.iter().any(|s| name.eq_ignore_ascii_case(s)) {
-        return "[left out]".into();
+/// A cookie without its value, which signs somebody in. Only its name and its rules are kept, as they matter for findings. A server can
+/// also write several into one header, so of the rules nothing is kept that is none.
+fn cookie(value: &str) -> String {
+    let mut parts = value.split(';');
+    let mut out = match parts.next().unwrap_or_default().split_once('=') {
+        Some((name, _)) => format!("{}={LEFT}", name.trim()),
+        None => LEFT.into(),
+    };
+    for part in parts {
+        let (name, value) = part.split_once('=').map_or((part.trim(), None), |(n, v)| (n.trim(), v.split(',').next()));
+        let (name, more) = name.split_once(',').map_or((name, false), |(n, _)| (n.trim(), true));
+        if ["path", "domain", "secure", "httponly", "samesite", "max-age", "expires", "partitioned", "priority"].contains(&&*name.to_lowercase()) {
+            out += &format!("; {name}{}", value.filter(|_| !more).map(|v| format!("={}", v.trim())).unwrap_or_default());
+        }
     }
-    if name.eq_ignore_ascii_case("set-cookie") {
-        let (cookie, rest) = value.split_once(';').map_or((value, String::new()), |(c, r)| (c, format!(";{r}")));
-        return clean(settings, &format!("{}=[left out]{rest}", cookie.split('=').next().unwrap_or_default()));
-    }
-    clean(settings, value)
+    out
+}
+
+/// One direction of an exchange as it may be kept.
+pub struct Side {
+    pub headers: Vec<String>,
+    pub body: String,
+}
+
+/// The address and both directions without keys, passwords and cookies: what has the name of a secret goes, also in an address, a form
+/// or JSON, and what has the form of a key. The bodies must be short, since a page can be made to take long here.
+pub fn cleaned(settings: &Settings, s: &Sending, got: &[(String, String)], body: &str) -> (String, Side, Side) {
+    let half = |headers: &[(String, String)], body: &str| {
+        let mut map = HeaderMap::new();
+        for (n, v) in headers.iter().filter(|(n, _)| !is_apart(n)) {
+            if let (Ok(n), Ok(v)) = (HeaderName::try_from(n), HeaderValue::from_bytes(v.as_bytes())) {
+                map.append(n, v);
+            }
+        }
+        let plain: String = body.chars().map(|c| if c.is_control() && !matches!(c, '\t' | '\n' | '\r') { char::REPLACEMENT_CHARACTER } else { c }).collect();
+        Half { headers: map, size: plain.len() as u64, body: Some(plain.into_bytes()), whole: true }
+    };
+    let sent = String::from_utf8_lossy(&s.body);
+    let passed = Passed {
+        at: SystemTime::now(),
+        took: Duration::ZERO,
+        method: s.method.clone(),
+        address: s.url.to_string(),
+        status: None,
+        outcome: Outcome::Read,
+        sent: half(&s.headers, &sent),
+        got: half(got, body),
+    };
+    let c = Cleaner::default().clean(passed, &|t| clean(settings, &t));
+    let own = |t: &str| t.replace(HIDDEN, LEFT);
+    let side = |side: &misan_plugin_traffic::clean::Side, all: &[(String, String)]| {
+        let mut headers: Vec<_> = side.headers.iter().map(|(n, v)| format!("{n}: {}", own(v))).collect();
+        for (n, v) in all.iter().filter(|(n, _)| is_apart(n)) {
+            let v = if n.eq_ignore_ascii_case("set-cookie") { cookie(v) } else { v.clone() };
+            headers.push(format!("{n}: {}", clean(settings, &v)));
+        }
+        let body = match &side.body {
+            Body::Text(t) => own(t),
+            Body::Not(_) if side.size == 0 => String::new(),
+            Body::Not(why) => format!("[{why}]"),
+        };
+        Side { headers, body }
+    };
+    (own(&c.address), side(&c.sent, &s.headers), side(&c.got, got))
+}
+
+/// Headers that are looked at here: cookies, and how the body is packed, which was not unpacked.
+fn is_apart(name: &str) -> bool {
+    ["set-cookie", "content-encoding"].iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
 /// Why this can't be sent again later from what is saved. Keys are never saved, so it must hold none.
 pub fn repeatable(settings: &Settings, s: &Sending, check: &Check) -> Result<(), String> {
-    if let Some((n, _)) = s.headers.iter().find(|(n, _)| SIGN_IN.iter().any(|h| n.eq_ignore_ascii_case(h))) {
-        return Err(format!("A finding can't have the header {n}, since the harness saves nothing that signs somebody in, and could not repeat it."));
+    let (address, sent, _) = cleaned(settings, s, &[], "");
+    if address.contains(LEFT) || sent.body.contains(LEFT) || sent.headers.iter().any(|h| h.contains(LEFT)) {
+        return Err(
+            "The request of a finding can't have a header or a value that signs somebody in, such as a cookie or a token. The harness saves none of \
+             those, so it could not repeat it."
+                .into(),
+        );
     }
     let texts = [Some(s.url.as_str()), check.text.as_deref(), check.no_text.as_deref(), check.header.as_deref(), check.no_header.as_deref()];
     let body = String::from_utf8_lossy(&s.body);
@@ -135,10 +211,10 @@ pub fn repeatable(settings: &Settings, s: &Sending, check: &Check) -> Result<(),
 }
 
 /// The part of a text around a place, and what is left out.
-fn around(text: &str, at: usize) -> String {
+fn around(text: &str, at: usize, outside: (usize, usize)) -> String {
     let from = text.floor_char_boundary(at.saturating_sub(KEPT / 2));
     let to = text.floor_char_boundary((from + KEPT).min(text.len()));
-    let (before, after) = (from, text.len() - to);
+    let (before, after) = (from + outside.0, text.len() - to + outside.1);
     let mut out = String::new();
     if before > 0 {
         out += &format!("[{before} bytes before this]\n");
@@ -157,22 +233,29 @@ pub fn judge(settings: &Settings, s: &Sending, check: &Check, got: Result<Got, N
     };
     let body = String::from_utf8_lossy(&got.body);
     let fails = check.fails(&got, &body);
+    // A body that is packed was not read, and one that is missing or a part shows nothing about a text.
+    let is_text = check.text.is_some() || check.no_text.is_some();
+    let is_packed = got.header("content-encoding").is_some_and(|e| !matches!(e.trim(), "" | "identity"));
+    let is_unread = is_text && (is_packed || (NO_BODY.contains(&got.status) && check.status != Some(got.status)));
     let is_no_answer = NO_ANSWER.contains(&got.status) && check.status != Some(got.status);
     // What was not loaded can hold the text all the same.
     let is_cut = got.cut && (check.no_text.is_some() || (fails.is_some() && check.text.is_some()));
     let (verdict, why) = match fails {
         _ if is_no_answer => (Verdict::Unclear, format!("the target answered with {}, which says that it doesn't work just now", got.status)),
+        _ if is_unread => (Verdict::Unclear, format!("the body could not be read as text (status {}{})", got.status, if is_packed { ", packed" } else { "" })),
         _ if is_cut => (Verdict::Unclear, "the answer is too long to look through all of it".into()),
         None => (Verdict::There, "all of the check holds".into()),
         Some(why) => (Verdict::Gone, why),
     };
     let kept = clean(settings, &body);
     let at = check.text.as_ref().or(check.no_text.as_ref()).and_then(|t| kept.find(t.as_str())).unwrap_or(0);
-    let headers = |all: &[(String, String)]| all.iter().map(|(n, v)| format!("{n}: {}", header(settings, n, v))).collect::<Vec<_>>();
+    let from = kept.floor_char_boundary(at.saturating_sub(AROUND / 2));
+    let to = kept.floor_char_boundary((from + AROUND).min(kept.len()));
+    let (address, sent, answer) = cleaned(settings, s, &got.headers, &kept[from..to]);
+    let at = check.text.as_ref().or(check.no_text.as_ref()).and_then(|t| answer.body.find(t.as_str())).unwrap_or(0);
     let evidence = json!({
-        "request": {"method": s.method, "url": clean(settings, s.url.as_str()), "headers": headers(&s.headers),
-            "body": clean(settings, &String::from_utf8_lossy(&s.body))},
-        "answer": {"status": got.status, "headers": headers(&got.headers), "body": around(&kept, at), "bytes": got.body.len()},
+        "request": {"method": s.method, "url": address, "headers": sent.headers, "body": sent.body},
+        "answer": {"status": got.status, "headers": answer.headers, "body": around(&answer.body, at, (from, kept.len() - to)), "bytes": got.body.len()},
         "check": check,
         "verdict": verdict.word(),
         "why": why,

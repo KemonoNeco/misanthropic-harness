@@ -34,6 +34,11 @@ const OURS: &[&str] = &[
 /// With these, some servers take a GET for something else.
 const OTHER_METHOD: &[&str] = &["x-http-method-override", "x-http-method", "x-method-override"];
 
+/// Many servers take `_` in the name of a header for `-`.
+fn is_among(name: &str, all: &[&str]) -> bool {
+    all.contains(&&*name.trim().to_ascii_lowercase().replace('_', "-"))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sending {
     pub method: String,
@@ -51,7 +56,7 @@ impl Sending {
     pub fn changes(&self) -> bool {
         !matches!(self.method.as_str(), "GET" | "HEAD" | "OPTIONS")
             || !self.body.is_empty()
-            || self.headers.iter().any(|(n, _)| OTHER_METHOD.iter().any(|o| n.eq_ignore_ascii_case(o)))
+            || self.headers.iter().any(|(n, _)| is_among(n, OTHER_METHOD))
     }
 }
 
@@ -172,7 +177,7 @@ impl Gate {
                     .into(),
             );
         }
-        if let Some((name, _)) = s.headers.iter().find(|(n, _)| OURS.iter().any(|o| n.eq_ignore_ascii_case(o))) {
+        if let Some((name, _)) = s.headers.iter().find(|(n, _)| is_among(n, OURS)) {
             return Err(format!("Nothing was sent: the header {name} is set by the harness, since it says where a request goes or how it is sent."));
         }
         Ok(pinned)
@@ -239,8 +244,9 @@ impl Gate {
         let method = Method::from_bytes(s.method.as_bytes()).map_err(|e| No::Refused(e.to_string()))?;
         self.count().map_err(No::Refused)?;
         let _busy = self.busy.acquire().await.map_err(|e| No::Refused(e.to_string()))?;
-        self.turn().await;
+        // First, since a server of names can take its time, and then several would go out together.
         let addresses = self.addresses(pinned).await?;
+        self.turn().await;
         let failed = |e: reqwest::Error| No::Failed(format!("{} can't be reached: {}.", pinned.target, why(e)));
         // A new one each time, so that no connection outlives the check of its address.
         let places: Vec<_> = addresses.iter().map(|a| SocketAddr::new(*a, pinned.target.port)).collect();

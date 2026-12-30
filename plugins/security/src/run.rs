@@ -59,6 +59,12 @@ impl Way {
         let answers: Arc<dyn Answers> = Arc::new(Commands { gate: gate.clone(), changes });
         let front = self.front.clone();
         let serve: Arc<relay::Serve> = Arc::new(move |line| Box::pin(front.clone().serve(line, answers.clone())));
+        // Another program can have taken it for one that was left, if this session is old.
+        if !self.certificate.exists() {
+            if let Err(e) = std::fs::write(&self.certificate, self.front.authority()) {
+                return Output::error(format!("Nothing was run, since the certificate for the container can't be written: {e}."));
+            }
+        }
         let port = relay::PORT.to_string();
         // Isolated, so that nothing in the project folder is taken for a part of Python.
         let program = ["python3", "-I", "-c", relay::PROGRAM, &port];

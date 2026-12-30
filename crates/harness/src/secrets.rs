@@ -1,5 +1,7 @@
 //! Finds text that is clearly a key or password, by its known form. It can't find private facts in general (A7).
 
+use aho_corasick::{AhoCorasick, MatchKind};
+
 const PREFIXES: &[&str] = &[
     "sk-", "sk_live_", "rk_live_", "whsec_", "ghp_", "gho_", "ghs_", "ghu_", "ghr_", "github_pat_", "glpat-", "xoxb-",
     "xoxp-", "xoxa-", "xoxc-", "xoxd-", "xoxe-", "xoxr-", "xapp-", "hf_", "gsk_", "xai-", "pplx-", "nvapi-", "r8_", "AIza",
@@ -140,9 +142,19 @@ pub(crate) fn without_keys(mut text: String) -> String {
     if has_secret(&text) { LEFT_OUT.into() } else { text }
 }
 
+/// How many blocks with private keys, and how many bytes of keys, are looked for in one text.
+const MOST_BLOCKS: usize = 200;
+const MOST_KEYS: usize = 2 << 20;
+
 /// The text without the keys that stand in it as they are.
 fn replaced(mut text: String) -> String {
+    let mut blocks = 0;
     while let Some((from, to)) = private_block(&text) {
+        // Each one looks through all of the text. Whoever writes a page full of them could else hold everything up.
+        blocks += 1;
+        if blocks > MOST_BLOCKS {
+            return LEFT_OUT.into();
+        }
         text.replace_range(from..to, LEFT_OUT);
     }
     let plain = unescaped(&text);
@@ -153,7 +165,13 @@ fn replaced(mut text: String) -> String {
     // The longest first, since one can be a part of another.
     all.sort_by_key(|k| std::cmp::Reverse(k.len()));
     all.dedup();
-    all.iter().fold(text, |text, key| if text.contains(key.as_str()) { text.replace(key.as_str(), LEFT_OUT) } else { text })
+    if all.is_empty() {
+        return text;
+    }
+    // All in one go, since a page can have a hundred thousand of them. One with even more is left out as a whole.
+    let search = Some(&all).filter(|all| all.iter().map(String::len).sum::<usize>() <= MOST_KEYS);
+    let search = search.and_then(|all| AhoCorasick::builder().match_kind(MatchKind::LeftmostLongest).build(all).ok());
+    search.map_or_else(|| LEFT_OUT.into(), |s| s.replace_all(&text, &vec![LEFT_OUT; all.len()]))
 }
 
 /// Where a private key stands that is written as a block of lines, with these lines if they look like one. Code that only
@@ -202,6 +220,19 @@ fn key_line(line: &str) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A page can be written so that each key in it costs a look at all of it.
+    #[test]
+    fn a_text_full_of_keys_is_cleaned_in_time() {
+        let start = std::time::Instant::now();
+        let some: String = (0..20_000).map(|n| format!("a{n} sk-{n:020} ")).collect();
+        let clean = without_keys(some);
+        assert!(clean.starts_with(&format!("a0 {LEFT_OUT} a1 {LEFT_OUT}")) && clean.contains("a19999 ") && !clean.contains("sk-0"));
+        let many: String = (0..200_000).map(|n| format!("sk-{n:020} ")).collect();
+        assert_eq!(without_keys(many), LEFT_OUT);
+        assert_eq!(without_keys("-----BEGIN PRIVATE KEY-----\nAAAA\nx y\n".repeat(50_000)), LEFT_OUT);
+        assert!(start.elapsed() < std::time::Duration::from_secs(20), "{:?}", start.elapsed());
+    }
 
     #[test]
     fn private_keys_of_every_kind_are_recognised() {

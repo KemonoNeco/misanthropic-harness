@@ -21,13 +21,14 @@ fn line(text: &str) -> String {
 
 /// A block of code around a text, with a longer fence than any in it.
 fn block(text: &str) -> String {
+    // First, since backticks can come together once what stands between them is gone.
+    let text: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
     let (mut longest, mut now) = (0, 0);
     for c in text.chars() {
         now = if c == '`' { now + 1 } else { 0 };
         longest = longest.max(now);
     }
     let fence = "`".repeat(longest.max(2) + 1);
-    let text: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
     format!("{fence}text\n{}\n{fence}\n", text.trim_end())
 }
 
