@@ -243,3 +243,38 @@ async fn a_yes_after_text_by_others_does_not_count() {
     r.run([bash("echo a")]).await;
     assert_eq!(r.offers(), 1);
 }
+
+/// Never answers an offer. Says yes to all else.
+struct Away(Arc<dyn Approver>, Arc<Mutex<usize>>);
+
+impl Approver for Away {
+    fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+        self.0.ask(q)
+    }
+    fn choose<'a>(&'a self, _: &'a [Choice]) -> BoxFuture<'a, Option<Vec<String>>> {
+        *self.1.lock().unwrap() += 1;
+        Box::pin(std::future::pending())
+    }
+}
+
+/// Issue 184: what the user allowed ran only after they had answered the offer, which can take them an hour.
+#[tokio::test]
+async fn an_open_offer_holds_up_no_work_and_comes_again() {
+    let (dir, offers) = (tempfile::tempdir().unwrap(), Arc::<Mutex<usize>>::default());
+    let last: Arc<Mutex<Option<Habits>>> = Arc::default();
+    let (now, seen, folder) = (last.clone(), offers.clone(), dir.path().join("habits"));
+    let make = move || {
+        let habits = Habits::open(&folder).unwrap();
+        *now.lock().unwrap() = Some(habits.clone());
+        Arc::new(habits) as _
+    };
+    let kit = Kit::with(make, move |mut c| {
+        c.approver = last.lock().unwrap().as_ref().unwrap().asks(Arc::new(Away(c.approver, seen.clone())));
+        c
+    });
+    let all = [bash("echo a"), bash("echo a"), bash("echo a"), bash("echo b"), bash("echo a"), bash("echo c")];
+    let run = tokio::time::timeout(std::time::Duration::from_secs(60), kit.run(all, vec![Answer::Yes; 20])).await.expect("the work waited");
+    assert!(run.asked.len() == 6 && run.results.iter().all(|r| !r.error), "{:?}", run.results);
+    // The question about b came before they had decided, so after the next yes to a they are asked once more.
+    assert_eq!(*offers.lock().unwrap(), 2);
+}

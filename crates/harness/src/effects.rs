@@ -6,6 +6,7 @@
 
 mod closely;
 mod network;
+mod unfold;
 
 use crate::guard::{authority, is_here};
 use crate::settings::fold;
@@ -318,13 +319,12 @@ pub(crate) struct Changes {
 }
 
 impl Changes {
-    /// Takes what may be replaced or deleted for what is.
-    pub fn count_doubt(&mut self) {
+    /// Has what may be replaced or deleted looked at too, and says what that is.
+    pub fn count_doubt(&mut self) -> HashSet<String> {
         let all = std::mem::take(&mut self.doubt);
-        all.iter().for_each(|f| drop(self.gets.remove(f)));
-        self.moved.extend(all.iter().cloned());
         self.wild.extend(all.iter().cloned());
-        self.files.extend(all);
+        self.files.extend(all.iter().cloned());
+        all.into_iter().collect()
     }
 }
 
@@ -378,37 +378,70 @@ impl Changes {
 }
 
 /// What is found in a command for one look at it, see `Settings::command_hits`.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(crate) struct Looked {
     /// What the command and those within it may change. One that can be read in several ways has an entry for each.
     pub each: Vec<Written>,
     /// The folders that the command goes to, as `goes_to` gives them.
     pub goes: Vec<Vec<String>>,
+    /// If it also goes to folders that are not known, the words that say which, as in `cd "$(dirname a/b)"`.
+    pub perhaps: Vec<String>,
+    /// All words of the command, if there are such folders.
+    pub words: Vec<String>,
     /// Whether nothing was left out for being too much.
     pub all_seen: bool,
 }
 
+impl Looked {
+    /// Adds what another way to read the command finds.
+    fn add(&mut self, more: Looked) {
+        self.each.extend(more.each);
+        self.goes.extend(more.goes);
+        self.perhaps.extend(more.perhaps);
+        self.words.extend(more.words);
+        self.all_seen &= more.all_seen;
+    }
+}
+
 /// What a command may change by the plain way to read it alone, and by all of them. The second begins with the first, as in `files_by`.
 pub(crate) fn changes_by(text: &str, how: How) -> (Looked, Looked) {
-    let ((goes, all_goes), (commands, all_seen)) = match how {
-        How::Rules => (goes_to_by(text), (vec![text.into()], true)),
-        How::Closed { bash } => (closely::goes_to(text), closely::commands(text, bash)),
+    let (commands, whole, all_seen) = match how {
+        How::Rules => (vec![text.into()], 1, true),
+        How::Closed { bash } => closely::commands(text, bash),
     };
     let read: Vec<_> = commands.iter().map(|t| homes(t)).collect();
     // All commands are read in the same way each time, since the variables of one can stand in another. Mostly the ways are the same.
     let mut ways = unique((0..WAYS).map(|way| read.iter().map(|t| &t[way]).collect::<Vec<_>>()).collect()).into_iter();
     let see = |way: Vec<&String>| match how {
-        How::Rules => (way.iter().map(|t| written_in(t, how)).collect(), true),
-        How::Closed { .. } => closely::written(&way, how),
+        How::Rules => Looked { each: way.iter().map(|t| written_in(t, how)).collect(), all_seen: true, ..Looked::default() },
+        How::Closed { bash } => closely::look(&way, whole, bash),
     };
-    let (each, seen) = ways.next().map(see).unwrap_or_default();
-    let first = Looked { each, goes, all_seen: all_seen && seen };
-    let mut all = Looked { goes: all_goes, ..first.clone() };
-    for (each, seen) in ways.map(see) {
-        all.each.extend(each);
-        all.all_seen &= seen;
+    let mut first = ways.next().map(see).unwrap_or_default();
+    first.all_seen &= all_seen;
+    let mut all = first.clone();
+    ways.for_each(|way| all.add(see(way)));
+    let slashes = like_windows(text) && !cfg!(windows);
+    if how == How::Rules {
+        (first.goes, all.goes) = goes_to_by(text);
+    } else {
+        let texts: Vec<_> = commands[..whole].iter().map(|t| home(t, Names::OfFolders)).collect();
+        if !(0..WAYS).any(|way| texts.iter().zip(&read).all(|(t, read)| *t == read[way])) {
+            all.add(closely::folders(&texts.iter().collect::<Vec<_>>()));
+        }
+        if slashes {
+            // As in `goes_to_by`, `\` alone always counts as the root.
+            let slash = |f: &String| f.replace('\\', "/");
+            let ways: Vec<_> = all.goes.iter().map(|way| way.iter().map(slash).collect()).collect();
+            all.goes.extend(ways);
+            for words in [&mut all.perhaps, &mut all.words] {
+                let also: Vec<_> = words.iter().map(slash).collect();
+                words.extend(also);
+            }
+        }
+        all.goes = unique(all.goes);
+        (all.perhaps, all.words) = (unique(all.perhaps), unique(all.words));
     }
-    if like_windows(text) && !cfg!(windows) {
+    if slashes {
         let root = names_root(text);
         let slashed = |w: &Written| Written { changes: w.changes.slashed(root), own: w.own.as_ref().map(|own| own.slashed(root)) };
         let also: Vec<_> = all.each.iter().map(slashed).filter(|w| !w.changes.files.is_empty() || !w.changes.doubt.is_empty()).collect();
@@ -420,18 +453,34 @@ pub(crate) fn changes_by(text: &str, how: How) -> (Looked, Looked) {
 /// With more names, a folder counts as a whole.
 const MOST_NAMES: usize = 64;
 
+/// Programs that only read the files they are given.
+const READ: &[&str] = &[
+    "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
+    "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
+    "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
+];
+// These only count for a closer look, since a refusal follows there.
+const READ_TOO: &[&str] = &[
+    "du", "df", "basename", "dirname", "readlink", "sha1sum", "sha512sum", "shasum", "b3sum", "cksum", "strings", "nm", "ldd", "od", "hexdump", "cut", "tr", "jq", "date",
+    "pwd", "which", "get-item", "gi", "get-filehash", "test-path", "resolve-path", "split-path", "join-path", "measure-object", "write-output", "write-host",
+];
+
+/// Whether this program only reads, as far as a closer look has to know.
+fn only_reads(name: &str) -> bool {
+    READ.contains(&name) || READ_TOO.contains(&name)
+}
+
+/// Whether what xargs starts only reads: a program, or a script for a shell in one word.
+fn starts_a_reader(word: &str) -> bool {
+    tokens(word, '\\').iter().all(|words| {
+        let plain: Vec<_> = words.iter().map(|t| t.text.to_lowercase()).collect();
+        let writes = words.iter().any(|t| t.file && t.text != "/dev/null");
+        !writes && !plain.iter().any(|w| w == "-delete" || w.starts_with("-exec") || w.starts_with("-ok")) && only_reads(program(&plain[starts(&plain).max(1) - 1]))
+    })
+}
+
 fn changes_in(text: &str, how: How) -> Changes {
     let (closely, bash) = (how != How::Rules, how == How::Closed { bash: true });
-    const READ: &[&str] = &[
-        "cat", "less", "more", "head", "tail", "grep", "egrep", "fgrep", "rg", "ag", "diff", "cmp", "wc", "ls", "dir", "stat",
-        "file", "test", "[", "echo", "printf", "type", "bat", "sort", "uniq", "nl", "cd", "find", "tree", "realpath", "gc",
-        "get-content", "select-string", "sls", "get-childitem", "md5sum", "sha256sum",
-    ];
-    // These only count for a closer look, since a refusal follows there.
-    const READ_TOO: &[&str] = &[
-        "du", "df", "basename", "dirname", "readlink", "sha1sum", "sha512sum", "shasum", "b3sum", "cksum", "strings", "nm", "ldd", "od", "hexdump", "cut", "tr", "jq", "date",
-        "pwd", "which", "get-item", "gi", "get-filehash", "test-path", "resolve-path", "split-path", "join-path", "measure-object", "write-output", "write-host",
-    ];
     const READ_GIT: &[&str] = &["add", "blame", "commit", "diff", "grep", "log", "show", "status"];
     const MOVE: &[&str] = &[
         "mv", "cp", "rm", "rmdir", "rsync", "ln", "install", "rd", "del", "erase", "ri", "remove-item", "move", "move-item",
@@ -450,6 +499,8 @@ fn changes_in(text: &str, how: How) -> Changes {
     let (mut gets, mut whole): (HashMap<_, Vec<_>>, HashSet<_>) = Default::default();
     // All words, and whether what a program moves or deletes may stand anywhere among them.
     let (mut all, mut anywhere, mut doubt) = (Vec::new(), false, Vec::new());
+    // Whether xargs hands names to a program that may change them, and all words but the folders of a find that looks for certain names.
+    let (mut handed, mut seeks) = (false, HashSet::new());
     for escape in ['\\', '`'] {
         // Names from code count as wildcards after all if what the code prints may get to a command that changes files.
         let outside = outside(&text, escape).filter(|o| is_clear(o));
@@ -513,7 +564,21 @@ fn changes_in(text: &str, how: How) -> Changes {
             let (places_sought, names_sought) = sought.unwrap_or_default();
             let starts_sought: HashSet<String> = given[places_sought.clone()].iter().flat_map(|w| parts(w)).collect();
             starts_sought.iter().for_each(|w| finds.entry(w.clone()).or_default().extend(names_sought.iter().cloned()));
-            let is_plain = !cut && !given.iter().any(|w| w.contains(['$', '`', '(', ')', '{', '}', '[', '%']));
+            // The names in variables of known value are filled in later.
+            let is_plain = !cut && !given.iter().any(|w| closely::without_known(w).contains(['$', '`', '(', ')', '{', '}', '[', '%']));
+            if closely && !hides && is_seeker(&plain) {
+                seeks.extend(starts_sought.iter().cloned());
+            }
+            if closely && plain[..at].iter().any(|w| matches!(program(w), "xargs" | "parallel")) {
+                let last = behind_options(&given).end.max(at + 1).min(given.len()) - 1;
+                let is_script = given[last].contains(char::is_whitespace);
+                if !(if last == at && !is_script { reads } else { starts_a_reader(&given[last]) }) {
+                    // A shell can make another path from the name that it gets, and so can a word.
+                    let is_script = is_script || plain[..last].iter().any(|w| TAKE_SCRIPTS.contains(&program(w)) && program(w) != "xargs");
+                    anywhere |= is_script || given[at..].iter().any(|w| w.contains('*') && w.contains(['/', '\\']));
+                    handed = true;
+                }
+            }
             all.extend(given.iter().flat_map(|w| parts(w)));
             for &at in &places {
                 let name = program(&plain[at]);
@@ -538,11 +603,17 @@ fn changes_in(text: &str, how: How) -> Changes {
                 };
                 replaces |= takes && puts.is_none();
                 let into = if is_plain && alone { into(name, &args[at + 1..]) } else { None };
+                // Where the names come from elsewhere, all that is in the folder may be replaced, but not the folder itself.
+                let gets_any = (closely && into.is_none() && (hides || piped || !alone)).then(|| folder_for(name, &args[(at + 1).min(args.len())..])).flatten();
                 for file in puts.into_iter().flatten() {
                     found.push(file.clone());
                     wild.insert(file.clone());
                     match &into {
                         Some((to, names)) if *to == file => gets.entry(file.clone()).or_default().extend(names.iter().cloned()),
+                        _ if gets_any.as_ref() == Some(&file) => {
+                            doubt.push(file);
+                            continue;
+                        }
                         _ => _ = whole.insert(file.clone()),
                     }
                     moved.insert(file);
@@ -618,6 +689,9 @@ fn changes_in(text: &str, how: How) -> Changes {
     }
     if anywhere {
         doubt.append(&mut all);
+    } else if handed {
+        found.extend(seeks.iter().cloned());
+        doubt.extend(all.into_iter().filter(|w| !seeks.contains(w)));
     }
     gets.retain(|file, _| !whole.contains(file));
     Changes { files: unique(found), moved, wild, gets, doubt: unique(doubt), finds }
@@ -650,8 +724,13 @@ fn unpacks(name: &str, args: &[&str]) -> bool {
     }
 }
 
-/// The folder that a program copies or moves things into, and the names that they get there. Only where both stand there in full.
-fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+/// Whether this is a find that does nothing itself with what it finds.
+fn is_seeker(words: &[String]) -> bool {
+    words.iter().any(|w| program(w) == "find") && !words.iter().any(|w| ["-exec", "-ok", "-delete", "-fprint", "-fls"].iter().any(|a| w.starts_with(a)))
+}
+
+/// The folder that a program copies or moves things into.
+fn folder_for(name: &str, args: &[&str]) -> Option<String> {
     let short = |w: &str, all: &[char]| w.starts_with('-') && !w.starts_with("--") && w.contains(all);
     // With these, a link to a folder is replaced itself, or more or less than the last name of a path goes there.
     const MORE: &[&str] = &["--no-t", "--no-d", "--parents", "--rel", "--files-from", "-con"];
@@ -665,9 +744,13 @@ fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
     };
     let to = targets(name, args);
     let [to] = to[..] else { return None };
-    if odd || args.iter().any(|w| MORE.iter().any(|m| w.to_lowercase().starts_with(m))) || parts(to).ne([to.to_string()]) {
-        return None;
-    }
+    let is_odd = odd || args.iter().any(|w| MORE.iter().any(|m| w.to_lowercase().starts_with(m))) || parts(to).ne([to.to_string()]);
+    (!is_odd).then(|| to.to_string())
+}
+
+/// The same with the names that they get there. Only where both stand there in full.
+fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
+    let to = folder_for(name, args)?;
     let from: Vec<_> = operands(name, args).iter().filter(|w| **w != to).flat_map(|w| parts(w)).take(MOST_NAMES + 1).collect();
     let named = |w: &String| {
         // With a slash at the end, some copy what is in the folder, and rsync does so for `host::folder` and `rsync://host/folder`.
@@ -675,7 +758,7 @@ fn into(name: &str, args: &[&str]) -> Option<(String, Vec<String>)> {
         (!w.contains("::") && !w.contains("://") && last.contains(|c: char| c.is_alphanumeric() || matches!(c, '*' | '?'))).then(|| last.to_string())
     };
     let names: Vec<_> = from.iter().map(named).collect::<Option<_>>()?;
-    (1..=MOST_NAMES).contains(&names.len()).then(|| (to.to_string(), names))
+    (1..=MOST_NAMES).contains(&names.len()).then_some((to, names))
 }
 
 /// The words of a command, by number, that are code in which `*`, `?` and `[` stand for no files, as in
@@ -917,24 +1000,28 @@ pub fn goes_to(text: &str) -> Vec<Vec<String>> {
 
 /// The same in both parts, as in `files_by`.
 pub(crate) fn goes_to_by(text: &str) -> (Vec<Vec<String>>, Vec<Vec<String>>) {
-    let ways = |t: &str| {
-        let way = |escape| {
-            let mut found = Vec::new();
-            go(t, escape, false, 0, &mut found);
-            found
-        };
-        vec![way('\\'), way('`')]
-    };
     let texts = homes(text).into_iter().chain([home(text, Names::OfFolders)]).collect();
     // Here `\` alone always counts as the root, since `cd \;` in PowerShell goes there and no `\;` of find stands behind a `cd`.
     let slash = |way: &Vec<String>| Some(way.iter().map(|f| f.replace('\\', "/")).collect());
-    in_each(texts, ways, slash, like_windows(text))
+    in_each(texts, ways_to, slash, like_windows(text))
 }
+
+/// The same for a text in which the home folder is `~` already.
+fn ways_to(text: &str) -> Vec<Vec<String>> {
+    ['\\', '`'].map(|escape| {
+        let mut found = Vec::new();
+        go(text, escape, false, 0, &mut found);
+        found
+    }).into()
+}
+
+/// Programs that go to another folder.
+const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
 
 /// Finds them also in scripts within the text. `inside` says that the text begins in the middle of a command.
 fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String>) {
-    const GO: &[&str] = &["cd", "chdir", "pushd", "sl", "set-location", "push-location"];
     for (i, command) in tokens(text, escape).into_iter().enumerate() {
+        let cut = command.last().is_some_and(|t| t.cut && !t.text.ends_with('$'));
         let words: Vec<_> = command.into_iter().filter(|t| !t.file).map(|t| t.text).collect();
         let Some(at) = starts(&words).checked_sub(1) else { continue };
         let name = program(&words[at]).to_lowercase();
@@ -945,6 +1032,8 @@ fn go(text: &str, escape: char, inside: bool, depth: u32, found: &mut Vec<String
             // A bare `cd` goes home. `cd -` goes back to where the command was before.
             let home = (name == "cd" && rest.is_empty()).then(|| "~".into());
             found.extend(rest.iter().find(|w| !option(w)).cloned().or(home));
+            // What stands in brackets says where, and that is not known.
+            found.extend(cut.then(|| "$".into()));
         }
         if depth < 4 {
             let before = &words[..behind_options(&words).end.max(at + 1)];
@@ -1808,7 +1897,7 @@ const MOST_STARTS: usize = 64;
 const MOST_BYTES: usize = 8 << 20;
 
 /// Each command in the text in its plainest spelling, for the user's deny and ask rules: one space between words, no
-/// quotes, no folder before the program, and nothing before it such as `X=1` or `sudo`.
+/// quotes, and nothing before the program such as `X=1` or `sudo`. Once without the folder of the program, and once with it.
 pub fn plain(text: &str) -> Vec<String> {
     plainly(text).0
 }
@@ -1834,12 +1923,16 @@ pub(crate) fn plainly(text: &str) -> (Vec<String>, bool) {
         }
         for i in at {
             let reading = from(words, i);
-            // The command as it starts is no more than its text, so it always has room.
-            if i > 0 {
-                let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
-                room = left;
+            // A rule can also name the program as it is written here, such as `./deploy.sh`.
+            let written = (program(&words[i]) != words[i]).then(|| words[i..].join(" "));
+            for reading in std::iter::once(reading).chain(written) {
+                // The command as it starts is no more than its text, so it always has room.
+                if i > 0 {
+                    let Some(left) = room.checked_sub(reading.len()) else { return (unique(found), false) };
+                    room = left;
+                }
+                found.push(reading);
             }
-            found.push(reading);
         }
     }
     (unique(found), true)
@@ -1863,17 +1956,36 @@ fn hear(text: &str, escape: char, depth: u32, all: &mut Vec<Vec<String>>) {
         if words.is_empty() {
             continue;
         }
-        if depth < 4 {
-            let before = &words[..behind_options(&words).end];
-            let scripts = before.iter().any(|w| TAKE_SCRIPTS.contains(&program(w).to_lowercase().as_str()));
-            for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
-                if scripts || w.contains("$(") || w.contains('`') {
-                    hear(w, escape, depth + 1, all);
+        for words in started_by(&words).into_iter().chain([words]) {
+            if depth < 4 {
+                let before = &words[..behind_options(&words).end];
+                let scripts = before.iter().map(|w| program(w).to_lowercase()).any(|w| w == "trap" || TAKE_SCRIPTS.contains(&w.as_str()));
+                for w in words.iter().filter(|w| w.contains(char::is_whitespace)) {
+                    if scripts || w.contains("$(") || w.contains('`') {
+                        hear(w, escape, depth + 1, all);
+                    }
                 }
             }
+            all.push(words);
         }
-        all.push(words);
     }
+}
+
+/// The commands that a program gets among its own words and starts, as in `find . -exec psql a {} \;` and `trap psql EXIT`.
+fn started_by(words: &[String]) -> Vec<Vec<String>> {
+    let named = |names: &[&str]| words[..starts(words)].iter().position(|w| names.contains(&program(w).to_lowercase().as_str()));
+    let of_fd = named(&["fd", "fdfind"]).is_some();
+    let begins = |w: &str| ["-exec", "-execdir", "-ok", "-okdir"].contains(&w) || (of_fd && ["-x", "-X", "--exec", "--exec-batch"].contains(&w));
+    let mut all = vec![];
+    // Each ends where the next one begins, so that many of them take no longer.
+    for part in words.split(|w| w == ";").flat_map(|p| p.split(|w| begins(w)).skip(1)) {
+        all.extend((!part.is_empty()).then(|| part.to_vec()));
+    }
+    if let Some(at) = named(&["trap"]) {
+        // A text of several words is read as a script.
+        all.extend(words[at + 1..].iter().find(|w| !w.starts_with('-')).filter(|w| !w.contains(char::is_whitespace)).map(|w| vec![w.clone()]));
+    }
+    all
 }
 
 /// The programs that a command seems to start, in lower case.
@@ -2284,6 +2396,11 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
             of_program(program(word), &after, i + 1, &mut found);
         }
     }
+    // Here letter case counts, since `git switch -c` only makes a branch, and `-C` moves one that is there. Only as a shell reads it, so that a
+    // message about such a command is none.
+    if spoken(text).iter().any(|words| forces_git(words)) {
+        found.push(XEffect::DestructiveEdit);
+    }
     if writes_to_device(text) {
         found.push(XEffect::PermanentDelete);
     }
@@ -2296,6 +2413,58 @@ pub fn of_command(text: &str) -> Vec<XEffect> {
         }
     });
     found
+}
+
+/// Whether a command of Git throws work away that can't be had back, or moves a branch away from it. What `of_program` finds by any of its words
+/// is not here.
+fn forces_git(words: &[String]) -> bool {
+    let of = |at: usize| {
+        let rest = &words[at + 1..];
+        // Those of its own options that take the next word.
+        let mut from = 0;
+        while let Some(w) = rest.get(from).filter(|w| w.starts_with('-')) {
+            from += if ["-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--super-prefix"].contains(&w.as_str()) { 2 } else { 1 };
+        }
+        let Some((does, args)) = rest.get(from..).and_then(<[_]>::split_first) else { return false };
+        let args = || args.iter().take_while(|w| *w != "--");
+        // Git takes a long option also if it is cut short.
+        let long = |name: &str| args().any(|w| w.len() > 4 && w.starts_with("--") && name.starts_with(w.split('=').next().unwrap_or(w)));
+        let short = |letters: &[char]| args().any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(letters));
+        let first = args().find(|w| !w.starts_with('-')).map(String::as_str);
+        match does.as_str() {
+            "worktree" => match first {
+                Some("remove" | "move") => short(&['f']) || long("--force"),
+                Some("add") => short(&['B']),
+                _ => false,
+            },
+            "branch" => short(&['f', 'M', 'C']) || long("--force"),
+            "switch" => short(&['C']) || long("--force-create"),
+            "reflog" => matches!(first, Some("expire" | "delete")),
+            "gc" => args().any(|w| w.starts_with("--prune") && w != "--prune=never"),
+            "prune" => !short(&['n']) && !long("--dry-run"),
+            "reset" => long("--merge"),
+            "rm" | "submodule" | "tag" => short(&['f']) || long("--force"),
+            // `-b` only makes a new one.
+            "checkout" => short(&['B', 'f']) || long("--force"),
+            "checkout-index" => short(&['f']) || long("--force"),
+            "read-tree" => long("--reset"),
+            "filter-branch" | "filter-repo" => true,
+            _ => false,
+        }
+    };
+    words.iter().enumerate().any(|(at, w)| program(w).eq_ignore_ascii_case("git") && of(at))
+}
+
+/// Whether a command of Git only makes a branch or shows what was put aside, although its name can also throw changes away. `words` are all
+/// that follow, so nothing else may stand there.
+fn only_adds(words: &[String]) -> bool {
+    let name = |w: &String| !w.is_empty() && !w.starts_with('-') && w.chars().all(|c| c.is_alphanumeric() || "/._-".contains(c));
+    match words {
+        [does, b, new, from @ ..] if does == "checkout" && b == "-b" => name(new) && from.len() < 2 && from.iter().all(name),
+        [does, list, rest @ ..] if does == "stash" && list == "list" => rest.is_empty(),
+        [does, show, rest @ ..] if does == "stash" && show == "show" => rest.iter().all(|w| w == "-p" || w == "--stat"),
+        _ => false,
+    }
 }
 
 /// Whether a word names a disk or another device whose content would be lost, such as `/dev/sda` or `\\.\PhysicalDrive0`.
@@ -2607,7 +2776,7 @@ fn of_program(name: &str, after: &After, from: usize, found: &mut Vec<XEffect>) 
             if skips || any(after.hooks) {
                 found.push(SkipGitHooks);
             }
-            let drops = has("checkout") || has("restore") || has("clean") || has("stash");
+            let drops = (has("checkout") || has("restore") || has("clean") || has("stash")) && !only_adds(after.words.get(from..).unwrap_or_default());
             // Also `-f` and `-d` in a group of options, such as `-qf` and `-Df`.
             let forced = has("--force") || has("--discard-changes") || any(after.force);
             let deletes = has("-d") || has("--delete") || any(after.delete);

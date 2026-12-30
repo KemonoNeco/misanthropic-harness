@@ -113,15 +113,19 @@ impl Heartbeat {
         let rests = if from <= to { (from..to).contains(&hour) } else { hour >= from || hour < to };
         let (state, every) = (self.files.state()?, r.every.as_secs() as i64);
         *self.seen() = Some(state.round.clone());
-        if rests || at < state.last + every {
+        // A time further off than any wait comes from a clock that was ahead then. It would else count until the clock is there again.
+        let too_soon = at < state.last + every && state.last <= at + every;
+        if rests || too_soon {
             return Ok(vec![]);
         }
         let time = |s: i64| SystemTime::UNIX_EPOCH + Duration::from_secs(s.max(0) as u64);
         let near = state::date(at + NEAR, utc_offset);
-        let since = |t: &Task| t.next_at - if t.due.as_ref().is_some_and(|d| *d <= near) { AHEAD } else { 0 };
-        let open = self.tasks()?.into_iter().filter(|t| t.status == Status::Open && t.next_at <= at);
+        let is_due = |t: &Task| t.next_at <= at || t.next_at > at + i64::from(t.every_hours.max(1)) * HOUR;
+        let since = |t: &Task| t.next_at.min(at) - if t.due.as_ref().is_some_and(|d| *d <= near) { AHEAD } else { 0 };
+        let open = self.tasks()?.into_iter().filter(|t| t.status == Status::Open && is_due(t));
         let mut all: Vec<_> = open.map(|t| (since(&t), t.name)).collect();
-        let own = state.last_own.max(state.began) + every * if all.is_empty() { 1 } else { BETWEEN };
+        let last = state.last_own.max(state.began);
+        let own = if last > at + every { at } else { last + every * if all.is_empty() { 1 } else { BETWEEN } };
         if r.initiative && at >= own {
             all.push((own, OWN.into()));
         }
@@ -151,7 +155,8 @@ impl Heartbeat {
         all.iter().map(|t| t.line(true)).collect::<Vec<_>>().join("\n")
     }
 
-    /// Ends a task for the user. It can only begin again with their yes.
+    /// Ends a task for the user. It can only begin again with their yes. A round that works on it, in whatever program, ends before its
+    /// next request or call.
     pub fn stop(&self, name: &str) -> Result<String, String> {
         self.files.change_task(name, |t| {
             t.status = Status::Stopped;

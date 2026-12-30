@@ -26,6 +26,7 @@ pub(crate) use onlooker::{Unasked, LOOKS, NAME as JUDGE};
 use crate::agent::Listener;
 use crate::local::LocalOnly;
 use crate::memory::Memory;
+use crate::guard::Offers;
 use crate::model::Model;
 use crate::settings::Settings;
 use crate::steer::Address;
@@ -78,7 +79,15 @@ pub type Rule = dyn Fn(&Look) -> Option<String> + Send + Sync;
 
 /// Says why the user has to be asked before a call, for them to read, or `None`. It holds whatever the user's rules allow
 /// and also where a reviewer decides.
-pub type Asks = dyn Fn(&Look) -> Option<String> + Send + Sync;
+pub type Asks = dyn Fn(&Look) -> Option<Asked> + Send + Sync;
+
+/// Why the user has to be asked about a call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    pub why: String,
+    /// What the plugin makes of a yes holds beyond this one call. Then only the user may give it, and no model for them.
+    pub lasts: bool,
+}
 
 /// Gives the yes of the user to just what this tool runs with these arguments, if they gave one in person that still holds.
 pub type YesTo = dyn Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync;
@@ -197,6 +206,7 @@ pub(crate) struct Base {
     pub memory: Option<Arc<Memory>>,
     pub used: Used,
     pub onlooker: Onlooker,
+    pub offers: Offers,
 }
 
 impl Say {
@@ -408,6 +418,11 @@ impl Registry {
     /// Adds a look at calls that can have the user asked first, whatever they allowed for the tool. Several reasons stand in
     /// one question. A yes is for this call alone: what follows from it is up to the plugin, in [`Hooks::before_run`].
     pub fn asks(&mut self, asks: impl Fn(&Look) -> Option<String> + Send + Sync + 'static) {
+        self.asks_more(move |look| asks(look).map(|why| Asked { why, lasts: false }));
+    }
+
+    /// The same for a question whose yes can hold beyond the one call.
+    pub fn asks_more(&mut self, asks: impl Fn(&Look) -> Option<Asked> + Send + Sync + 'static) {
         self.say.asks.push(Box::new(asks));
     }
 
@@ -416,6 +431,12 @@ impl Registry {
     /// always asks, what was declined or what is closed becomes free by it.
     pub fn agreed(&mut self, yes_to: impl Fn(&str, &Value) -> BoxFuture<'static, Option<Agreed>> + Send + Sync + 'static) {
         self.say.agreed.push(Box::new(yes_to));
+    }
+
+    /// The way to offer the user something, such as a rule. It takes turns with the questions of the session, so make an offer in a task
+    /// of its own: one that is awaited in a hook or an [`Approver`](crate::guard::Approver) holds up the work, or waits for itself.
+    pub fn offers(&self) -> Offers {
+        self.base.offers.clone()
     }
 
     /// Adds a look at text by others before an agent gets it. If it finds something, the user is asked whether the agent

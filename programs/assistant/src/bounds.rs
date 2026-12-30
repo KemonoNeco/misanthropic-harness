@@ -14,15 +14,20 @@
 //!
 //! `first` decides about calls that no rule covers. What always asks still does. `second` judges the same calls without any effect, so
 //! that `misan-assistant report` can say how the two differ. `spot` does so for the given share of what the first one allowed. The last
-//! two can be left out, and need the part `outcomes`. An entry is as in `models.json`, with `key_env` for the variable of its key.
+//! two can be left out, and need the part `outcomes`. An entry is as in `models.json`, with `key_env` for the variable of its key, and
+//! `"api": "ollama"` for Ollama's own interface. One at the same Ollama as the model of the assistant is asked by that anyway, so that all
+//! requests to it wait in one line. If it is the same model, it also gets the same `window` unless it has its own, since Ollama would
+//! load it anew for another one.
 //!
 //! One that is on another computer needs `"allowed": true`, so that nobody gets there by a typing mistake. `second` and `spot` then
 //! get calls only from projects that were cleared for their service, with `misan-assistant clear SERVICE DIR`. What they all cost
 //! does not count for the limit of a month. The report shows their tokens, apart from those of the last two that are only told after the end
 //! of a conversation.
 
+use crate::connect::Kind;
 use crate::{Assistant, Choices, Part};
 use misan_harness::guard::Reviewer;
+use misan_harness::model::ollama::place;
 use misan_harness::model::Model;
 use misan_harness::review::ModelReviewer;
 use misan_harness::settings::display;
@@ -52,6 +57,7 @@ struct Entry {
     /// As in [`Choices`]: nothing for Claude through its own API.
     url: Option<String>,
     key_env: Option<String>,
+    api: Option<Kind>,
     window: Option<u64>,
     /// The user wants calls to go to another computer.
     #[serde(default)]
@@ -75,8 +81,15 @@ pub struct Reviewers {
 }
 
 impl Entry {
-    fn judge(self, keys: &mut Vec<(String, String)>, key: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<Judge, String> {
-        let choices = Choices { model: Some(self.model), url: self.url, window: self.window, ..Choices::default() };
+    /// `main` is what the user chose for the model of the assistant.
+    fn judge(mut self, main: &Choices, keys: &mut Vec<(String, String)>, key: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<Judge, String> {
+        let at = |url: &Option<String>| url.as_deref().map(place);
+        let mut sizes = Default::default();
+        if main.api == Some(Kind::Ollama) && self.api.is_none_or(|a| a == Kind::Ollama) && at(&self.url) == at(&main.url) {
+            (self.api, sizes) = (main.api, main.sizes.clone());
+            self.window = self.window.or(main.window.filter(|_| main.model.as_ref() == Some(&self.model)));
+        }
+        let choices = Choices { model: Some(self.model), url: self.url, api: self.api, window: self.window, sizes, ..Choices::default() };
         let service = choices.service();
         if let Some(s) = service.as_ref().filter(|_| !self.allowed) {
             let model = choices.model.unwrap_or_default();
@@ -110,7 +123,12 @@ impl Judge {
 
 impl Reviewers {
     /// Reads what the user set, or nothing if they set none. `key` gives the value of a variable.
-    pub fn read(home: &Path, mut key: impl FnMut(&str) -> Result<String, String>) -> Result<Option<Reviewers>, String> {
+    pub fn read(home: &Path, key: impl FnMut(&str) -> Result<String, String>) -> Result<Option<Reviewers>, String> {
+        Reviewers::beside(home, &Choices::default(), key)
+    }
+
+    /// The same beside the model of these choices, which can be at the same server.
+    pub fn beside(home: &Path, main: &Choices, mut key: impl FnMut(&str) -> Result<String, String>) -> Result<Option<Reviewers>, String> {
         let file: File = match std::fs::read(home.join(FILE)) {
             Ok(t) => serde_json::from_slice(&t).map_err(|e| format!("{FILE} can't be read: {e}"))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -120,7 +138,7 @@ impl Reviewers {
             return Err(format!("spot_share in {FILE} has to be from 0 to 1."));
         }
         let mut keys = vec![];
-        let mut judge = |e: Entry| e.judge(&mut keys, &mut key);
+        let mut judge = |e: Entry| e.judge(main, &mut keys, &mut key);
         let (first, second, spot) = (judge(file.first)?, file.second.map(&mut judge).transpose()?, file.spot.map(&mut judge).transpose()?);
         Ok(Some(Reviewers { first, second, spot, spot_share: file.spot_share, keys }))
     }

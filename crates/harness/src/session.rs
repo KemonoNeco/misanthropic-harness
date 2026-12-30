@@ -2,8 +2,8 @@
 
 use crate::agent::{Agent, Event, Keep, Options, Renew, Slot, Summaries};
 use crate::features::Feature;
-use crate::guard::{self, Approver, Case, Guard, Job, OneAtATime, Refusals, Reviewer, Shared, Verdict};
-use crate::model::{Asker, Heard, Model, ModelError, Reply, Request};
+use crate::guard::{self, Approver, Case, Guard, Job, Offers, OneAtATime, Refusals, Reviewer, Shared, Verdict};
+use crate::model::{Asker, Heard, Model, ModelError, Part, Reply, Request};
 use crate::history::History;
 use crate::layers::{self, Around, Piece, Prompt, Role};
 use crate::local::{self, LocalOnly, Reach};
@@ -295,6 +295,11 @@ fn damaged(e: serde_json::Error) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("The saved session can't be read: {e}"))
 }
 
+/// A named model for what it is to do here.
+fn taking(model: Arc<dyn Model>, part: Part) -> Arc<dyn Model> {
+    model.taking(part).unwrap_or(model)
+}
+
 /// The model of this name, for an agent that names one.
 fn named(models: &HashMap<String, Arc<dyn Model>>, name: Option<&String>) -> io::Result<Option<Arc<dyn Model>>> {
     let find = |n: &String| models.get(n).cloned().ok_or_else(|| wrong(format!("An agent names the model {n:?}, but there is none.")));
@@ -496,12 +501,12 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
     };
     // The limits of this agent are not those of the ones it starts.
     let plain_options = c.options.clone();
-    c.model = named(&c.models, role.model.as_ref())?.unwrap_or(c.model);
+    c.model = named(&c.models, role.model.as_ref())?.map_or(c.model, |m| taking(m, Part::Talks));
     c.summaries = summaries_of(&role, &c.models)?.or(c.summaries);
     c.page_reader = named(&c.models, role.page_reader.as_ref())?.or(c.page_reader);
     c.judge = named(&c.models, role.judge.as_ref())?.or(c.judge);
     if let Some(m) = named(&c.models, role.reviewer.as_ref())? {
-        (c.reviewer, c.review) = (None, Some(Review::By(m)));
+        (c.reviewer, c.review) = (None, Some(Review::By(taking(m, Part::Reviews))));
     }
     with_limits(&mut c.options, &role);
     if let Some(a) = &me {
@@ -581,6 +586,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         memory: memory.clone(),
         used: record.used(),
         onlooker: onlooker.clone(),
+        offers: Offers::of(&questions),
     });
     let tasks = todo::Tasks::default();
     if !off.contains(&Feature::Tasks) {
@@ -630,6 +636,10 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let theirs: Vec<_> = with_skills.into_iter().map(|own| own.map(|o| of(Some(o)))).collect();
         (of(None), theirs)
     });
+    for server in &c.mcp {
+        // A result can repeat what the server was sent.
+        server.hide_keys(&settings.env.hidden);
+    }
     let connecting = mcp::connect_with(&c.mcp, settings.project(), (&settings.env, local.as_ref()), c.store.as_ref(), c.model.window());
     let (found, (mut from_servers, mut failures)) = futures::join!(find_skills, connecting);
     let (skills, their_skills) = found?;
@@ -641,7 +651,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
             words(&t.spec().schema, &mut text);
             let name = t.spec().name.as_str();
             let text = Incoming { tool: name, input: None, text: &text };
-            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden).await {
+            match guard::hold_back(&say, user.as_ref(), text, vec![], &settings.env.hidden, None).await {
                 None => from_servers.push(t),
                 Some(no) => failures.push(format!(
                     "The tool {name} can't be used in this session, since a plugin found something in its description that may \
@@ -714,7 +724,7 @@ pub async fn start(mut c: Config) -> io::Result<Agent> {
         let kind = SubAgent {
             model,
             summaries: summaries_of(&role, &c.models)?.or_else(|| c.summaries.clone()),
-            reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(m))).or_else(|| reviewer.clone()),
+            reviewer: named(&c.models, role.reviewer.as_ref())?.map(|m| by_model(Review::By(taking(m, Part::Reviews)))).or_else(|| reviewer.clone()),
             options,
             prompt,
             look: hold_back(tools.iter().filter(|t| !changes(t)).cloned().collect(), &c.hold_back),

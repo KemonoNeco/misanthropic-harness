@@ -228,12 +228,16 @@ pub(crate) fn passed_on(model: &str, place: &str) -> Result<(), ModelError> {
     LocalOnly::now().map_or(Ok(()), |l| l.check(place)).map_err(refused)
 }
 
-/// The same for one whose name says it, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. It holds whatever interface it is asked by.
-/// Gives whether it is such a one, which the user then allows.
+/// Whether the name of a model says that Ollama passes it on to its maker, as in `kimi-k2:cloud` and `gpt-oss:120b-cloud`. Then what
+/// it is asked leaves this computer, although the server is on it.
+pub fn is_cloud_name(model: &str) -> bool {
+    let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.trim().to_lowercase());
+    tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud"))
+}
+
+/// Refuses such a one, whatever interface it is asked by, unless the user trusts that. Gives whether it is one.
 pub(crate) fn cloud_by_name(model: &str) -> Result<bool, ModelError> {
-    let tag = model.rsplit('/').next().and_then(|last| last.rsplit_once(':')).map(|(_, tag)| tag.to_lowercase());
-    let is_one = tag.is_some_and(|t| t == "cloud" || t.ends_with("-cloud"));
-    if is_one { passed_on(model, OLLAMA).map(|()| true) } else { Ok(false) }
+    if is_cloud_name(model) { passed_on(model, OLLAMA).map(|()| true) } else { Ok(false) }
 }
 
 /// The same by what `/api/show` of Ollama says about the model, whatever the user called it. Gives whether the server runs it itself.
@@ -241,7 +245,10 @@ pub(crate) fn runs_itself(model: &str, about: &Value) -> Result<bool, ModelError
     let said = |field: &str| about[field].as_str().filter(|t| !t.is_empty());
     match (said("remote_host"), said("remote_model")) {
         (None, None) => Ok(true),
-        (at, _) => passed_on(model, at.unwrap_or(OLLAMA)).map(|()| false),
+        (at, _) => passed_on(model, at.unwrap_or(OLLAMA)).map(|()| false).map_err(|e| {
+            // Programs that treat a model here in another way than one elsewhere go by the name.
+            error(format!("{} Its name should say so, by an end such as :cloud", e.message))
+        }),
     }
 }
 
@@ -387,6 +394,17 @@ mod tests {
         assert!(said.contains("api.example.com") && !said.contains("hidden"), "{said}");
     }
 
+    /// A server on this computer that passes the model on makes it none of this computer, with or without the switch.
+    #[test]
+    fn a_model_in_the_cloud_of_ollama_does_not_count_as_local() {
+        use crate::model::ollama::Ollama;
+        for (name, local) in [("m", true), ("m:8b", true), ("cloud", true), ("m:cloud", false), ("me/m:8b-Cloud", false)] {
+            let url = "http://127.0.0.1:11434";
+            assert_eq!(Http::new(Api::ChatCompletions, url, name).is_local(), local, "{name}");
+            assert_eq!(Ollama::new(url, name).is_local(), local, "{name}");
+        }
+    }
+
     #[test]
     fn a_list_that_can_not_be_meant_is_refused() {
         for text in ["", " ", "*", "*.example", "http://box", "box/v1", "box:", "box:99999", "a b", "me@box", "box:80:80", "[::1]:80:80", "fd00::1", "box?x", ":80", "[::1", "b\u{f6}x"] {
@@ -423,7 +441,7 @@ mod tests {
         let s = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
         // Sends nothing.
         let ip = s.connect("192.0.2.1:9").and_then(|()| s.local_addr()).map(|a| a.ip()).ok();
-        ip.filter(|ip| !ip.is_loopback() && !ip.is_unspecified()).expect("this test needs a computer with a network")
+        ip.filter(|ip| !ip.is_loopback()).unwrap_or(std::net::Ipv4Addr::UNSPECIFIED.into())
     }
 
     #[tokio::test]

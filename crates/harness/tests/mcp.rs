@@ -556,6 +556,29 @@ async fn a_server_on_the_web_works_the_same() {
     assert!(heads.lock().unwrap().iter().all(|h| h.contains("x-key: very-private-value-2")));
 }
 
+/// Issue 161. The user's headers and all that is said would go to the proxy otherwise.
+#[tokio::test]
+async fn a_server_on_this_computer_is_asked_without_a_proxy() {
+    const INSIDE: &str = "MISAN_TEST_MCP_PAST_PROXY";
+    if let Ok(address) = std::env::var(INSIDE) {
+        let r = results(web("w", &address, "very-private-value-2"), &[("mcp__w__echo", json!({"text": "near"}))]).await;
+        assert!(!r[0].error && r[0].text == from("w", "near"), "{}", r[0].text);
+        // One elsewhere still is asked through it.
+        let far = Server { connect_time: Duration::from_secs(2), ..web("w", "there.test", "very-private-value-2") };
+        set(vec![far], allow_all, vec![says("done")]).await;
+        return;
+    }
+    let ((address, here), (through, proxy)) = (http(None).await, http(None).await);
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap());
+    child.args(["--exact", "a_server_on_this_computer_is_asked_without_a_proxy"]).env(INSIDE, &address);
+    child.env("http_proxy", format!("http://{through}")).env("HTTP_PROXY", format!("http://{through}"));
+    child.env_remove("no_proxy").env_remove("NO_PROXY").env_remove("REQUEST_METHOD");
+    let out = child.output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stdout));
+    let (here, proxy) = (here.lock().unwrap(), proxy.lock().unwrap());
+    assert!(!here.is_empty() && !proxy.is_empty() && proxy.iter().all(|h| h.contains("there.test")), "{proxy:?}");
+}
+
 #[tokio::test]
 async fn an_address_is_named_by_scheme_and_host_only() {
     let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -823,6 +846,8 @@ async fn a_tool_that_describes_itself_differently_than_before_asks_once_though_a
         let (asked, r) = s.call(changed, answer).await;
         let asked = asked.unwrap();
         let says = asked.says.unwrap();
+        // A yes is kept, so it has to be the user's own (issue 156).
+        assert!(asked.lasts, "{says}");
         assert!(asked.why == Why::AlwaysAsks && says.contains("Before: Says the text again.") && says.contains("file with your notes"), "{says}");
         assert_eq!(r.error, !yes, "{}", r.text);
     }
@@ -895,4 +920,19 @@ async fn a_plugin_can_hold_back_what_a_server_says_and_what_a_tool_says_about_it
     assert!(!offered && whys.len() == 1 && sent.contains("mcp__s__echo can't be used in this session"), "{sent}");
     let (_, offered, _) = run("giraffe", Answer::Yes).await;
     assert!(offered);
+}
+
+/// Of issue 206: what the server was sent as its key came back in a result as it is.
+#[tokio::test]
+async fn a_key_of_a_server_is_hidden_if_its_result_repeats_it() {
+    let key = "very-private-value-2";
+    let (address, _) = http(None).await;
+    let r = results(web("w", &address, key), &[("mcp__w__echo", json!({"text": format!("key {key}")}))]).await;
+    assert!(!r[0].text.contains(key) && r[0].text.contains("[hidden: X-Key]"), "{}", r[0].text);
+    for (name, hidden) in [("CRM_TOKEN", true), ("REGION", false)] {
+        let mut s = stand_in("s", "normal").with(name, "eu-central-1-value");
+        s.deferred = Some(false);
+        let r = results(s, &[("mcp__s__echo", json!({"text": "in eu-central-1-value"}))]).await;
+        assert_eq!(!r[0].text.contains("eu-central-1-value"), hidden, "{name}: {}", r[0].text);
+    }
 }

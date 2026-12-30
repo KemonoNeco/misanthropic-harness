@@ -17,6 +17,8 @@ target/release/misan-measure-growth report --out results/qwen4-35b
 
 - **Begin with `c1`, `c2` and `e3`.** They show whether the learning loop works at all, and need no judge.
 - **Try it first** with `--cases 1`. Then go on with the same command without it: what is done is kept.
+- **The first run fetches PostgreSQL once** (30 MB), into the folder `database` beside the program, or into the one that `--programs` names.
+  Without a network, put the archive there yourself; the error names it. After that, no network is needed for it.
 - **Stop it** at any time with Ctrl+C. The same command goes on with the next case. A case that was cut short is done again.
 - **If the server refuses a request** (wrong model name, an option that it doesn't know, no key, too small a window for even the first
   request), the run stops, and nothing is saved for that case. Only an answer that takes too long, or a conversation that outgrows the
@@ -38,8 +40,10 @@ written. The agent's own model does see the path of its temporary folder, which 
 
 ## Safety
 
-- Each case has a temporary project, agent folder, store and memory. They are removed afterwards. If the program is killed, folders
-  called `misan-measure-...` stay behind, and `e4` and `e7` need theirs to go on.
+- Each case has a temporary project, agent folder, memory, and store with a database server of its own. They are removed afterwards, and the
+  server is stopped. If the program is killed, folders called `misan-measure-...` stay behind, and their servers go on. `e4` and `e7` need
+  theirs to go on, and the next run stops the old server there.
+- If you run it as root, the servers run as another user, who has to be able to enter the folder in `--worlds`.
 - The agent has tools for files in its project, memory, history and itself. It has no commands, web, connectors or other agents.
   Whatever asks for permission is declined and noted.
 - **`e1` runs Python code that the model wrote, without a sandbox.** It only does so with `--run-code`. The code gets no variables that

@@ -91,6 +91,22 @@ pub enum At {
 }
 
 impl Server {
+    /// What it gets from the user as a key, to be hidden wherever it turns up. Less than what is taken out of its error texts, since a result can
+    /// be about any other word.
+    pub(crate) fn hide_keys(&self, hidden: &crate::env::Hidden) {
+        let named: &[(String, String)] = match &self.at {
+            At::Command { args, env, .. } => {
+                secrets_in(args).iter().for_each(|k| hidden.add(&format!("a key of {}", self.name), k));
+                env
+            }
+            At::Url { url, headers } => {
+                hidden.learn_if_key("URL", url);
+                headers
+            }
+        };
+        named.iter().for_each(|(name, value)| hidden.learn_if_key(name, value));
+    }
+
     fn new(name: &str, at: At) -> Server {
         let (connect_time, call_time) = (Duration::from_secs(30), Duration::from_secs(600));
         Server { name: name.into(), at, connect_time, call_time, deferred: None }
@@ -360,13 +376,15 @@ const MOVED: &str = "the server has moved, to a place that the message is not se
 
 /// Follows a server that moved to another path, but never takes the user's headers to another host. After 301, 302 and
 /// 303 the client would ask for the new address without the message, so only 307 and 308 are followed.
-fn web_client(only: Option<&LocalOnly>) -> Result<reqwest::Client, String> {
+/// One on this computer is nothing for a proxy, which would get the headers and all that is said.
+fn web_client(is_here: bool, only: Option<&LocalOnly>) -> Result<reqwest::Client, String> {
     let same = Policy::custom(|a| {
         let stays = a.previous().first().is_some_and(|first| first.origin() == a.url().origin());
         let whole = matches!(a.status().as_u16(), 307 | 308);
         if stays && whole && a.previous().len() <= 5 { a.follow() } else { a.error(MOVED) }
     });
     let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let client = if is_here { client.no_proxy() } else { client };
     // The policy for redirects stays on the same host, which was checked.
     let client = if let Some(l) = only { l.client(client) } else { client };
     client.redirect(same).build().map_err(|e| chain(&e))
@@ -381,6 +399,7 @@ fn web_transport(url: &str, headers: &[(String, String)], only: Option<&LocalOnl
     }
     // Nobody can tell whether it searches or asks a model.
     only.map_or(Ok(()), |l| l.check(url.as_str()))?;
+    let is_here = url.host_str().is_some_and(crate::guard::is_here);
     let mut all = HashMap::new();
     for (k, v) in headers {
         let name = HeaderName::try_from(k).map_err(|_| format!("{k:?} is not a valid header name"))?;
@@ -389,7 +408,7 @@ fn web_transport(url: &str, headers: &[(String, String)], only: Option<&LocalOnl
         all.insert(name, value);
     }
     let config = StreamableHttpClientTransportConfig::with_uri(url.as_str()).custom_headers(all);
-    Ok(StreamableHttpClientTransport::with_client(web_client(only)?, config))
+    Ok(StreamableHttpClientTransport::with_client(web_client(is_here, only)?, config))
 }
 
 /// Why there is no connection. `refused` means that the server is there but didn't accept the greeting.
@@ -812,7 +831,7 @@ impl Tool for McpTool {
         }
         let changed = self.changed.as_ref().filter(|c| c.open.load(Ordering::SeqCst));
         let says = changed.map(|c| c.says(&self.server.name));
-        Ok(Plan { always_ask: says.is_some(), says, ..outside(input) })
+        Ok(Plan { always_ask: says.is_some(), lasts: says.is_some(), says, ..outside(input) })
     }
     fn deferred(&self) -> bool {
         self.deferred

@@ -390,8 +390,9 @@ async fn recording_takes_less_than_five_milliseconds_of_a_turn() {
         paths: vec![],
         effects: vec![],
         says: None,
+        declined: vec![],
     };
-    let question = Question { tool: "Bash".into(), input: input.clone(), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, by: None };
+    let question = Question { tool: "Bash".into(), input: input.clone(), effects: vec![], why: Why::NoReviewer, paths: vec![], says: None, heard_others: false, ..Question::new("", json!({}), Why::NoReviewer) };
     let mut took = vec![];
     for _ in 0..50 {
         let (start, mut asked) = (Instant::now(), Duration::ZERO);

@@ -156,6 +156,25 @@ async fn nothing_goes_out_from_a_project_that_is_not_cleared() {
     assert!(e.contains("not cleared") && cloud.sent().is_empty(), "{e}");
 }
 
+/// Issue 184. The name of the folder reads like a service that found the conversation too long, and that one is replaced by a list of steps.
+#[tokio::test]
+async fn a_request_that_was_held_back_leaves_the_conversation_as_it_was() {
+    let w = World::new();
+    let long = w.at("too long");
+    std::fs::create_dir(&long).unwrap();
+    w.clearance.allow("cloud", &long).unwrap();
+    std::fs::write(long.join("a.txt"), "x".repeat(20_000)).unwrap();
+    let cloud = model("cloud", vec![calls(&[("Read", json!({"file_path": display(&long.join("a.txt"))}))])]);
+    let mut agent = w.start(w.config(&cloud), false).await;
+    say(&mut agent, "go").await.unwrap();
+    let before = results(&agent);
+    assert!(before.contains("xxxx"));
+    w.clearance.take_back("cloud", &long).unwrap();
+    let e = say(&mut agent, "go on").await.unwrap_err();
+    assert!(e.contains("Nothing was sent") && e.contains("too long"), "{e}");
+    assert!(!agent.is_summed_up() && results(&agent) == before);
+}
+
 #[tokio::test]
 async fn after_reading_there_no_other_model_elsewhere_gets_anything() {
     let w = World::new();
@@ -329,6 +348,53 @@ async fn commands_count_by_the_folders_that_stand_in_them() {
     }
 }
 
+/// Issue 177. Cut at the space, the first of these named the cleared project alone, and others a folder far above.
+#[tokio::test]
+async fn a_folder_with_a_space_in_its_name_counts_whole_and_alone() {
+    let mut w = World::new();
+    for folder in ["project private", "my private", "project/sub", "far/off"] {
+        std::fs::create_dir_all(w.at(folder)).unwrap();
+        std::fs::write(w.at(folder).join("a.txt"), SECRET).unwrap();
+    }
+    let at = |f: &str| display(&w.at(f));
+    let (own, other, home) = (at("project private"), at("my private"), std::env::home_dir().unwrap());
+    let to_home = "../".repeat(home.components().count());
+    // The folder beside the project through the home folder.
+    let by_home = |home: &str| format!("cat {home}/{to_home}{}/a.txt", at("private").trim_start_matches('/'));
+    let all = [
+        (format!("cat '{own}/a.txt'"), &own),
+        (format!("cat \"{own}/a.txt\""), &own),
+        (format!("cat {}/a.txt", own.replace(' ', "\\ ")), &own),
+        ("cat '../project private/a.txt'".into(), &own),
+        ("cd '../project private' && cat a.txt".into(), &own),
+        (format!("sh -c \"cat '{own}/a.txt'\""), &own),
+        (format!("cat '{other}/a.txt'"), &other),
+        (format!("cat --file='{other}/a.txt'"), &other),
+        (format!("cat '{other}/new.txt'"), &other),
+        (by_home("\"$HOME\""), &at("private")),
+        (by_home("${HOME}"), &at("private")),
+        (by_home("$HOME"), &at("private")),
+        ("cd sub && cat ../../private/a.txt".into(), &at("private")),
+    ];
+    for (command, folder) in &all {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        let mut c = w.config(&cloud);
+        c.settings = c.settings.allow("Bash").unwrap();
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+        let asked = w.asked();
+        let folders: Vec<_> = asked.iter().flat_map(|a| a.lines().skip(1)).filter(|l| !l.is_empty()).collect();
+        assert!(asked.len() == 1 && folders == [folder.as_str()] && !cloud.sent().contains(SECRET), "{command}: {asked:?}");
+    }
+    // What was asked about before still is: what stands in a text, and a name whose start is a folder of its own.
+    std::fs::create_dir(w.at("my")).unwrap();
+    for command in [format!("echo \"see {} for more\"", at("private")), format!("cat {}/a.txt private/a.txt", at("my"))] {
+        let cloud = model("cloud", vec![calls(&[("Bash", json!({"command": command}))])]);
+        w.user = Arc::default();
+        say(&mut w.start(w.config(&cloud), false).await, "go").await.unwrap();
+        assert!(w.asked()[0].contains("May cloud see"), "{command}");
+    }
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn commands_count_in_whatever_way_the_folder_is_written() {
@@ -453,6 +519,43 @@ fn old(dir: &Path, cleared: &[&Path], read: &[&Path]) -> String {
     std::fs::create_dir_all(dir.join("lists")).unwrap();
     std::fs::write(dir.join("lists/book.json"), &text).unwrap();
     text
+}
+
+/// The memories are still there, so without the list nobody knows any more from where they come.
+#[test]
+fn once_an_old_list_that_can_not_be_read_is_gone_all_that_was_learned_is_withheld() {
+    // At the first start, or once the lists were taken over. And then without the file, or with a new one of an earlier version.
+    for (later, anew) in [(false, false), (true, false), (false, true), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let [a, b, store] = ["a", "b", "store"].map(|n| home.join(n));
+        [&a, &b, &store].into_iter().for_each(|f| std::fs::create_dir(f).unwrap());
+        old(&home, &[&a, &b], &[]);
+        let running = later.then(|| open(&home).unwrap());
+        let file = home.join("lists/book.json");
+        std::fs::write(&file, "{\"cleared\": {}, \"read\": [\"/sec").unwrap();
+        // The program that runs already notices it, or else the next one that starts.
+        let e = running.as_ref().map_or_else(|| open(&home).err().unwrap(), |c| c.read().unwrap_err()).to_string();
+        assert!(e.contains("moved away") && e.contains(&display(&store)), "{e}");
+        std::fs::remove_file(&file).unwrap();
+        if anew {
+            old(&home, &[&a], &[&b]);
+        }
+        let mut all: Vec<_> = running.into_iter().collect();
+        all.push(open(&home).unwrap());
+        for c in &all {
+            let withheld = c.withheld("cloud").unwrap();
+            assert!(withheld.contains(&store) && withheld.contains(&b) == anew, "{later}, {anew}: {withheld:?}");
+            // Nobody knows what was closed since. An earlier version can still say what it cleared.
+            let cleared = c.cleared().unwrap().remove("cloud").unwrap_or_default();
+            assert_eq!(cleared.into_iter().collect::<Vec<_>>(), if anew { vec![a.clone()] } else { vec![] }, "{later}, {anew}");
+        }
+        // The user decides once.
+        all[0].allow("cloud", &store).unwrap();
+        all[0].allow("cloud", &b).unwrap();
+        all.push(open(&home).unwrap());
+        assert!(all.iter().all(|c| c.withheld("cloud").unwrap().is_empty()), "{later}, {anew}");
+    }
 }
 
 #[test]
@@ -698,4 +801,81 @@ async fn a_folder_counts_also_if_that_could_not_be_saved() {
     assert!(session.counts(&[w.at("private")]).is_err());
     testing::beside(&testing::place(w.dir.path()), &format!("UPDATE misan.shared SET data = '{before}' WHERE name = 'clearance'"));
     assert!(say(&mut agent, SECRET).await.is_err() && cloud.sent().is_empty());
+}
+
+/// Issue 160: a model that an `agent.toml` names is held to what it does there, the reviewer and the one that talks.
+#[tokio::test]
+async fn a_model_that_an_agent_names_counts_as_what_it_is_there() {
+    let w = World::new();
+    let agents = w.at("store").join("agents");
+    let agent = |name: &str, toml: &str| {
+        std::fs::create_dir_all(agents.join(name)).unwrap();
+        std::fs::write(agents.join(name).join("agent.toml"), toml).unwrap();
+    };
+    agent("judged", "reviewer = \"far\"\n");
+    agent("talks", "model = \"far\"\n");
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    let config = |main: &Arc<Scripted>, far: &Arc<Scripted>, name: &str| {
+        let mut c = w.config(main);
+        (c.agents, c.agent) = (Some(agents.clone()), Some(name.into()));
+        c.models.insert("far".into(), far.clone());
+        c
+    };
+    let allow = || says("{\"verdict\": \"allow\"}");
+    let far = model("cloud-reviewer", vec![allow(), allow(), allow()]);
+    let local = model("local", vec![run("echo first"), run(&look), run("echo later")]);
+    say(&mut w.start(config(&local, &far, "judged"), false).await, "go").await.unwrap();
+    let sent = far.sent();
+    assert!(sent.contains("echo first") && !sent.contains("private/a.txt") && !sent.contains("echo later"), "{sent}");
+    w.asked();
+    // The one that talks: the user is asked whether its service may see the folder.
+    let far = model("cloud-main", vec![w.read()]);
+    let mut talks = w.start(config(&model("local", vec![]), &far, "talks"), false).await;
+    say(&mut talks, "go").await.unwrap();
+    assert!(w.asked().iter().any(|q| q.contains("May cloud see")) && !far.sent().contains(SECRET), "{}", results(&talks));
+}
+
+/// Issue 156: a yes to this is kept, so no model gives it in the user's place. One to sending something is for that call.
+#[tokio::test]
+async fn a_question_whose_yes_is_kept_says_so() {
+    struct Lasts(Mutex<Vec<(String, bool)>>);
+    impl Approver for Lasts {
+        fn ask<'a>(&'a self, q: &'a Question) -> BoxFuture<'a, Answer> {
+            self.0.lock().unwrap().push((q.says.clone().unwrap_or_default(), q.lasts));
+            Box::pin(async { Answer::YesBy("judge".into()) })
+        }
+    }
+    let w = World::new();
+    let user = Arc::new(Lasts(Mutex::default()));
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    // Deleting asks for its effect, with the same words about the folder.
+    let cloud = model("cloud", vec![run(&look), run(&look.replace("cat", "rm"))]);
+    let mut c = w.config(&cloud);
+    c.approver = user.clone();
+    let mut agent = w.start(c, false).await;
+    say(&mut agent, "go").await.unwrap();
+    let asked = user.0.lock().unwrap().clone();
+    assert!(asked.len() == 2 && asked.iter().all(|(says, lasts)| says.contains("May cloud see") && *lasts), "{asked:?}");
+    assert!(!cloud.sent().contains(SECRET) && w.at("private/a.txt").exists() && !w.clearance.cleared().unwrap().iter().any(|c| format!("{c:?}").contains("private")));
+}
+
+/// Issue 158: a reviewer hears of calls that the user declined, also in an earlier run. One elsewhere must not hear of a folder by that.
+#[tokio::test]
+async fn a_reviewer_elsewhere_hears_of_no_declined_call_for_a_folder_after_a_restart() {
+    let w = World::new();
+    let look = format!("cat {}", display(&w.at("private/a.txt")));
+    let run = |c: &str| calls(&[("Bash", json!({"command": c}))]);
+    let store = || misan_harness::store::Store::in_database(&w.at("store"), testing::place(&w.at("store"))).unwrap();
+    let reviewer = model("cloud-reviewer", vec![says("{\"verdict\": \"allow\"}")]);
+    for (command, resume) in [(look.as_str(), false), ("echo later", true)] {
+        let mut c = w.config(&model("local", vec![run(command)]));
+        c.review = Some(Review::By(reviewer.clone()));
+        c.resume = resume.then(|| store().list(&misan_harness::store::Which::default()).unwrap()[0].id.clone());
+        c.store = Some(store());
+        say(&mut w.start(c, false).await, "go").await.unwrap();
+    }
+    assert_eq!(w.asked().len(), 2);
+    assert!(!reviewer.sent().contains("private/a.txt"), "{}", reviewer.sent());
 }
