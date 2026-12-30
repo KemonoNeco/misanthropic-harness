@@ -1569,8 +1569,11 @@ impl Guard {
                     || files.iter().any(|f| settings.holds_credentials(Path::new(f)) || settings.may_hold_credentials(f, taken))
                     || settings.holds_credentials_in(&bases[1..], files)
                     || {
-                        let more = settings.expand_in(files, bases, taken).0;
-                        more.iter().any(|f| settings.holds_credentials(Path::new(f)))
+                        let (more, too_much) = settings.expand_in(files, bases, taken);
+                        // Neither that word nor those after it were looked up.
+                        let unseen = too_much.map_or(&[][..], |w| &files[files.iter().position(|f| *f == w).unwrap_or(0)..]);
+                        unseen.iter().any(|w| w.contains(['*', '?', '[']) && settings.may_be_credentials(w, taken))
+                            || more.iter().any(|f| settings.holds_credentials(Path::new(f)))
                             || settings.links_to_credentials(&[files, &more].concat(), bases, taken)
                     };
                 (reading, opens)
