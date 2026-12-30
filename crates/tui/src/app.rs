@@ -320,6 +320,8 @@ impl App {
                 self.note(said);
             }
             News::Models(found) => self.choose_model(found),
+            // Nothing is what the program says in another way.
+            News::Said(Ok(text)) if text.is_empty() => {}
             News::Said(Ok(text)) => self.note(text),
             News::Said(Err(why)) => self.add(What::Error(why)),
             News::TookBack(None) => self.note("There is no message without an answer."),

@@ -345,7 +345,23 @@ async fn the_user_hears_of_it_also_if_the_turn_is_stopped_just_then() {
     let paid = paid(&b, &service, GOAL);
     let session = in_session(paid.clone(), true).await;
     assert_eq!(asks(&paid, 1).await.0, 1);
+    // Somebody else has the count, so the answer can't be there before the turn is stopped.
+    let count = Database::open(testing::place(home.path())).unwrap().shared("budget", || unreachable!("it is there")).unwrap();
+    let (has, had) = std::sync::mpsc::channel();
+    let (go, may_go) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let holds = |_: &str| {
+            has.send(()).unwrap();
+            may_go.recv().unwrap();
+            Ok((None, String::new()))
+        };
+        count.change(holds).unwrap();
+    });
+    had.recv().unwrap();
     assert!(futures::poll!(Box::pin(ask(&paid))).is_pending());
+    assert!(session.1.lock().unwrap().is_empty(), "it was told too soon");
+    go.send(()).unwrap();
+    other.join().unwrap();
     let told = async {
         while session.1.lock().unwrap().is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -56,7 +56,7 @@ struct One {
 
 /// Whether someone who reads it sees all that it says.
 fn is_plain(text: &str) -> bool {
-    !text.chars().any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}'))
+    !text.chars().any(|c| c.is_control() || misan_harness::guard::hides(c))
 }
 
 fn read(answer: &str) -> Result<Suggested, String> {

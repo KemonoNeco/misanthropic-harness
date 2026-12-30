@@ -99,7 +99,8 @@ impl House for Rooms {
             (c.agents, c.agent, c.shapes_self) = (None, None, false);
             if parts.choices.has(Part::Undo) {
                 let kept = parts.kept()?;
-                c.plugins.push(Arc::new(kept.undo));
+                // Else its list would name what the user wrote in conversations.
+                c.plugins.push(Arc::new(kept.undo.apart()));
                 c.plugins.extend(kept.fence.ok().map(|f| Arc::new(f) as Arc<dyn Plugin>));
             }
             if parts.choices.has(Part::Rules) {

@@ -203,7 +203,12 @@ impl Program for Window {
     }
     fn command(&self, _: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let rest = rest.to_string();
-        Box::pin(async move { self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await })
+        Box::pin(async move {
+            let text = self.desk.as_ref().ok_or("Goals need --sessions.")?.command(&rest).await?;
+            // To whatever session the window shows by then: the user has to see what they say yes to next.
+            self.apart.say(&text);
+            Ok(String::new())
+        })
     }
     fn news(&self) -> BoxFuture<'_, String> {
         Box::pin(self.apart.next())
@@ -227,6 +232,15 @@ fn says(text: &str) {
     println!("{}", shown(text.into(), std::io::stdout()));
 }
 
+/// The same, but not between a question and its answer: a text of an agent there could look like another question.
+fn says_beside(terminal: &Option<Arc<AtTerminal>>) -> impl Fn(&str) + Send + Sync + Clone + 'static {
+    let terminal = terminal.clone();
+    move |text: &str| match &terminal {
+        Some(t) => t.when_free(text, says),
+        None => says(text),
+    }
+}
+
 /// `misan goal`: does this one thing, and stays until what it began is over.
 pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let (text, parts) = args.goal.take().unwrap_or_default();
@@ -237,7 +251,7 @@ pub async fn alone(mut args: Args) -> Result<ExitCode, Failed> {
     let order = Order::of(&text, &parts)?;
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = Arc::new(args).desk("misan goal ", user, Box::new(says)).await?;
+    let desk = Arc::new(args).desk("misan goal ", user, Box::new(says_beside(&terminal))).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
