@@ -4,11 +4,12 @@
 //! - A text from a folder that this session may not see is left out, and that is said too.
 //! - No budget nor proof is hidden, since the user set them. What is only for the user, such as why a task ended, is not in it.
 
+use crate::digest::{says, short_for};
 use crate::types::*;
 use crate::{Error, View};
 use misan_harness::settings::display;
 use misan_harness::tools::cut;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// As the base counts it.
@@ -166,6 +167,12 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     let is_others = |n: &&Node| n.kind == Kind::Item && own.is_some_and(|own| own != n.id);
     let others = graph.nodes.iter().filter(is_others).count();
     let (seen, hidden): (Vec<&Node>, Vec<&Node>) = graph.nodes.iter().filter(|n| !is_others(n)).partition(|n| sight.sees_node(n));
+    // Only a digest that the session gets can stand for others.
+    let digests: HashSet<NodeId> = seen.iter().filter(|n| n.kind == Kind::Digest).map(|n| n.id).collect();
+    let short = short_for(&graph, &view.digested()?, &digests);
+    let shortened: HashSet<NodeId> = short.values().flatten().copied().collect();
+    let all_seen = seen.iter().map(|n| n.id).collect::<HashSet<_>>();
+    let seen: Vec<&Node> = seen.into_iter().filter(|n| !shortened.contains(&n.id)).collect();
     let of = |kind: Kind, states: &[State]| -> Vec<&Node> {
         seen.iter().copied().filter(|n| n.kind == kind && states.contains(&n.state)).collect()
     };
@@ -230,9 +237,15 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
         }
     }
     p.section("Hints", &of(Kind::Hint, &[State::Open]), false, plain);
+    let digest = |n: &Node| match short.contains_key(&n.id) {
+        true => says(&graph, &short, n),
+        false => plain(n),
+    };
+    // One whose nodes all stand for themselves again says nothing more.
+    let is_empty = |n: &Node| graph.links.iter().any(|l| l.from == n.id && l.what == What::Digests) && !short.contains_key(&n.id);
     let mut later = |title: &str, all: Vec<&Node>| {
         let all = newest(all);
-        p.section(title, &all.iter().collect::<Vec<_>>(), false, plain);
+        p.section(title, &all.iter().filter(|n| !is_empty(n)).collect::<Vec<_>>(), false, digest);
     };
     later("Facts, the newest first", of(Kind::Fact, &[State::Reported, State::Counts]));
     later("Digests, the newest first", of(Kind::Digest, &[State::Kept]));
@@ -243,7 +256,7 @@ pub(crate) fn overview(view: &View, most: usize, own: Option<NodeId>, sight: &mu
     if others > 0 {
         p.line(&format!("\nThere are {others} other items, which are for others."));
     }
-    let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| seen.iter().any(|n| n.id == *id))).count();
+    let things = graph.things.iter().filter(|t| t.by.iter().any(|(id, _)| all_seen.contains(id))).count();
     if things > 0 {
         p.line(&format!("\nThe map has {things} files and other things that these are about. GoalLook of a node names them."));
     }
@@ -322,6 +335,14 @@ pub(crate) fn one(view: &View, id: NodeId, sight: &mut Sight) -> Result<Result<W
     }
     for l in graph.links.iter().filter(|l| l.from == id || l.to == id) {
         text += &format!("\n#{} {} #{}", l.from, l.what, l.to);
+    }
+    if n.kind == Kind::Digest {
+        let same = view.digested()?;
+        let to = graph.links.iter().filter(|l| l.from == id && l.what == What::Digests).map(|l| l.to);
+        let changed: Vec<NodeId> = to.filter(|to| !same.contains(&(id, *to))).collect();
+        if !changed.is_empty() {
+            text += &format!("\nChanged since, so what stands here about them is old: {}", list(&changed));
+        }
     }
     let calls = view.evidence(id)?;
     if !calls.is_empty() {

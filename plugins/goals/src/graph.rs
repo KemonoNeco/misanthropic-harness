@@ -37,6 +37,16 @@ pub(crate) fn folders(all: &[PathBuf]) -> Result<Vec<String>, Error> {
     all.iter().map(|f| folder(f)).collect()
 }
 
+/// The folder that has all others in it.
+pub(crate) const ANYWHERE: &str = if cfg!(windows) { "C:\\" } else { "/" };
+
+/// A text by others of which nobody says where it is from can be from anywhere. So it is only for a model that may see all. Without this it would
+/// look as if it came from where the node does that it is noted with.
+fn known<'a>(text: &str, from_others: bool, folders: &'a [PathBuf]) -> &'a [PathBuf] {
+    static ALL: std::sync::LazyLock<[PathBuf; 1]> = std::sync::LazyLock::new(|| [PathBuf::from(ANYWHERE)]);
+    if from_others && folders.is_empty() && !text.trim().is_empty() { &*ALL } else { folders }
+}
+
 /// Words that were looked over, so that they can be saved within a step.
 pub(crate) struct Said {
     pub text: String,
@@ -46,7 +56,8 @@ pub(crate) struct Said {
 
 impl Said {
     pub(crate) fn new(words: Words) -> Result<Said, Error> {
-        Ok(Said { text: clean(&words.text), from_others: words.from_others, folders: folders(&words.folders)? })
+        let known = known(&words.text, words.from_others, &words.folders);
+        Ok(Said { text: clean(&words.text), from_others: words.from_others, folders: folders(known)? })
     }
 
     /// Words of this program.
@@ -387,6 +398,23 @@ impl View {
     }
 
     /// The last session of its one agent, what that said last, and the tests that it changed, if there are any.
+    /// Where a text about the whole task can come from: why it is in its state, what was said last and what the looks at the goals brought. Nobody
+    /// keeps that for each, so this is all that anyone who worked on it had to do with, also through the earlier tasks that it can read. Whoever
+    /// shows such a text to a model or a service elsewhere asks this first.
+    pub fn origin(&self) -> Result<Words, Error> {
+        let sql = "WITH RECURSIVE all_of(id) AS (
+                       SELECT $1::bigint UNION SELECT unnest(t.reads) FROM goal_tasks t JOIN all_of a ON a.id = t.id),
+                   texts(others, places) AS (
+                       SELECT from_others, folders FROM goal_calls WHERE task IN (SELECT id FROM all_of)
+                       UNION ALL SELECT from_others, folders FROM goal_nodes WHERE task IN (SELECT id FROM all_of)
+                       UNION ALL SELECT from_others, folders FROM goal_results WHERE task IN (SELECT id FROM all_of)
+                       UNION ALL SELECT todo_from_others, todo_folders FROM goal_tasks WHERE id IN (SELECT id FROM all_of)
+                       UNION ALL SELECT FALSE, ARRAY[project] FROM goal_tasks WHERE id IN (SELECT id FROM all_of))
+                   SELECT bool_or(others), ARRAY(SELECT DISTINCT f FROM texts, unnest(places) f ORDER BY f) FROM texts";
+        let rows = self.db.look(|w| w.rows(sql, &[&self.id.0]))?;
+        Ok(Words { text: String::new(), from_others: rows[0].get(0), folders: paths(&rows[0], 1) })
+    }
+
     pub(crate) fn last_words(&self) -> Result<HashMap<String, String>, Error> {
         let sql = "SELECT DISTINCT ON (what) what, words FROM goal_events WHERE task = $1 AND what IN ('session', 'said', 'tests')
                    ORDER BY what, id DESC";
@@ -854,7 +882,7 @@ impl Ready<'_> {
             Kind::Fact => State::Reported,
             Kind::Digest => State::Kept,
         };
-        let (folders, session) = (folders(&new.folders)?, new.session.as_deref().map(clean));
+        let (folders, session) = (folders(known(&new.text, new.from_others, &new.folders))?, new.session.as_deref().map(clean));
         Ok(Ready { new, text: clean(&new.text), session, folders, state })
     }
 

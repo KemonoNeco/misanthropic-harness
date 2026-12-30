@@ -11,6 +11,7 @@
 use crate::claims::may_write;
 use crate::forbids::{parts, place, quote, sum_of, Held, Quote};
 use crate::overview::{self, Sight};
+use crate::search::{Marks, Search};
 use crate::{mark, note, Claim, Claimed, Error, Goals, Kind, Left, LimitState, NewNode, NodeId, Role, Shows, State};
 use crate::{Task, TaskId, View, What, Words};
 use futures::future::BoxFuture;
@@ -28,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most bytes of a text. A longer one is refused as a whole, so nothing of it is lost unseen.
-const TEXT: usize = 10_000;
+pub(crate) const TEXT: usize = 10_000;
 /// How many calls are named to a model that gave none, or a wrong one.
 const CALLS: i64 = 5;
 /// What work and facts can be for.
@@ -104,7 +105,7 @@ impl Tools {
 
     /// The tool that shows the record, for an agent that only judges.
     pub(crate) fn looker(&self) -> Arc<dyn Tool> {
-        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone() })
+        Arc::new(GoalTool { which: Which::Look, spec: Which::Look.spec(self.who), with: self.clone(), marks: None })
     }
 
     /// Whether the session may get a text from these folders. If so, it counts as having read there.
@@ -133,9 +134,14 @@ impl Plugin for Tools {
         self.seen.register(to);
         self.held.register(to)?;
         to.hooks(Watch { seen: self.seen.clone(), held: self.held.clone(), session: to.session().into() });
+        let marks = Marks::new(self.task.clone(), self.seen.clone(), to.session(), to.settings().project());
+        // What the session begins with counts too.
+        marks.save().map_err(io::Error::other)?;
+        to.hooks(marks.clone());
+        to.main_tool(Search::new(self.task.clone(), self.seen.clone(), marks.clone()));
         for which in Which::ALL {
             if which.is_for(self.who) {
-                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone() });
+                to.main_tool(GoalTool { which, spec: which.spec(self.who), with: self.clone(), marks: Some(marks.clone()) });
                 if !matches!(which, Which::Look | Which::Suggest) {
                     to.saves(which.name());
                 }
@@ -147,7 +153,7 @@ impl Plugin for Tools {
 
 /// Which folders a session had to do with, and which it may hear of.
 #[derive(Clone)]
-struct Seen {
+pub(crate) struct Seen {
     model: Arc<dyn Model>,
     shows: Option<Shows>,
     now: Arc<Mutex<Known>>,
@@ -240,12 +246,24 @@ impl Seen {
         self.now().wrote.contains(&sum_of(text))
     }
 
-    fn all(&self) -> Vec<PathBuf> {
+    /// How much its model can hold.
+    pub fn window(&self) -> Option<u64> {
+        self.model.window()
+    }
+
+    /// Whether it had to do with these already or may see all, without asking for it and without a note.
+    pub fn has(&self, folders: &[PathBuf]) -> bool {
+        let now = self.now();
+        let is_free = self.shows.is_none() && self.model.is_local();
+        is_free || folders.iter().all(|f| is_in(&now.open, f) || now.agreed.contains(f))
+    }
+
+    pub fn all(&self) -> Vec<PathBuf> {
         self.now().read.iter().cloned().collect()
     }
 
     /// Whether the session may get a text from these folders. If so, it counts as having read there.
-    fn may(&self, folders: &[PathBuf]) -> Result<(), String> {
+    pub fn may(&self, folders: &[PathBuf]) -> Result<(), String> {
         let new: Vec<PathBuf> = {
             let now = self.now();
             folders.iter().filter(|f| !is_in(&now.open, f) && !now.agreed.contains(*f)).cloned().collect()
@@ -286,7 +304,12 @@ pub(crate) fn named(command: &str, project: &Path) -> Vec<PathBuf> {
             } else if part.starts_with('/') || part.contains("..") || is_drive {
                 project.join(part)
             } else {
-                continue;
+                // A link in the project can lead out of it.
+                let Ok(real) = project.join(part).canonicalize() else { continue };
+                if project.canonicalize().is_ok_and(|p| real.starts_with(p)) {
+                    continue;
+                }
+                real
             };
             // It is in many commands, and nothing comes from there.
             if path == Path::new("/dev/null") {
@@ -611,6 +634,8 @@ struct GoalTool {
     which: Which,
     spec: Spec,
     with: Tools,
+    /// None for an agent that only judges, whose calls aren't kept.
+    marks: Option<Marks>,
 }
 
 impl Tool for GoalTool {
@@ -638,14 +663,14 @@ impl Tool for GoalTool {
     }
 
     fn run(&self, job: Job) -> BoxFuture<'static, Output> {
-        let (ask, with) = (self.which.ask(job.input()), self.with.clone());
+        let (ask, with, marks) = (self.which.ask(job.input()), self.with.clone(), self.marks.clone());
         blocking(move || {
             let done = ask.and_then(|ask| match ask {
                 Ask::Plan(a) => with.plan(a, &job).map(Output::ok),
                 Ask::Note(a) => with.note(a, &job).map(Output::ok),
                 Ask::Done(a) => with.done(a, &job).map(Output::ok),
                 Ask::Suggest(a) => with.suggest(a, &job).map(Output::ok),
-                Ask::Look(a) => with.look(a, &job),
+                Ask::Look(a) => with.look(a, &job).and_then(|out| marks.map_or(Ok(()), |m| m.save()).map(|()| out).map_err(say)),
                 Ask::Withdraw(a) => with.withdraw(a, &job).map(Output::ok),
             });
             done.unwrap_or_else(Output::error)
@@ -654,7 +679,7 @@ impl Tool for GoalTool {
 }
 
 /// What went wrong, for the model.
-fn say(e: Error) -> String {
+pub(crate) fn say(e: Error) -> String {
     match e {
         Error::Taken(_) => {
             "This item is not yours any more: you handed it in, or another worker has it now. Nothing was saved. End your turn.".into()

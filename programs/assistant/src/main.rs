@@ -485,10 +485,13 @@ impl Program for Window {
     }
     fn command(&self, name: &str, rest: &str) -> BoxFuture<'_, Result<String, String>> {
         let (assistant, name, rest) = (self.0.clone(), name.to_string(), rest.to_string());
-        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| g.0.clone());
+        let goals = self.3.as_ref().filter(|_| name == "goal").map(|g| (g.0.clone(), g.1.clone()));
         Box::pin(async move {
-            if let Some(goals) = goals {
-                return goals.command(&rest).await;
+            if let Some((goals, apart)) = goals {
+                let text = goals.command(&rest).await?;
+                // To whatever conversation the window shows by then: the user has to see what they say yes to next.
+                apart.say(&text);
+                return Ok(String::new());
             }
             // A review may hold the lock on the files.
             let work = move || match (name.as_str(), assistant.keep()) {
@@ -557,7 +560,10 @@ async fn goal(assistant: Assistant, order: Order) -> Result<(), Failure> {
     let says = |t: &str| println!("{}", misan_tui::clean(t));
     let terminal = AtTerminal::new().map(Arc::new);
     let user: Arc<dyn Approver> = terminal.clone().map_or_else(|| Arc::new(Nobody) as _, |t| t as _);
-    let desk = assistant.goals("misan-assistant goal ", user, says).await?;
+    let at = terminal.clone();
+    // Not between a question and its answer: a text of an agent there could look like another question.
+    let beside = move |t: &str| at.as_ref().map_or_else(|| says(t), |at| at.when_free(t, says));
+    let desk = assistant.goals("misan-assistant goal ", user, beside).await?;
     let asks = async |text: &str| match &terminal {
         Some(t) => t.line(text).await,
         None => None,
