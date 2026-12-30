@@ -15,6 +15,7 @@ use crate::proof::without_middle;
 use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
+use misan_harness::record::CountsAs;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -250,6 +251,7 @@ async fn does(hall: &Arc<Hall>, post: &Post, hand: &Hand, claim: &Arc<Claim>, re
     let goes_on = resume.is_some();
     let place = Place {
         who: format!("{} (item {item})", hand.name),
+        counts: CountsAs::Named("worker".into()),
         tools: Some(tools),
         resume,
         looks: None,

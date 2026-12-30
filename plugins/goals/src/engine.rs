@@ -32,6 +32,7 @@ use misan_harness::local::Reach;
 use misan_harness::guard::{Answer, Approver, Choice, Question, Refusals};
 use misan_harness::model::{ErrorKind, Heard, Model, ModelError, Reply, Request};
 use misan_harness::plugin::{Called, Ending, Hooks, Look, Plugin, Registry, Then};
+use misan_harness::record::CountsAs;
 use misan_harness::review::Review;
 use misan_harness::session::{self, Config};
 use misan_harness::steer::{Address, Steer};
@@ -166,6 +167,8 @@ pub(crate) struct Ready {
 pub(crate) struct Place<'a> {
     /// For the user, and for the model `Hand::name` stands behind it.
     pub who: String,
+    /// What its tokens count as.
+    pub counts: CountsAs,
     pub tools: Option<Tools>,
     pub resume: Option<String>,
     /// Looks for the proofs when its turn ends.
@@ -251,7 +254,7 @@ impl Hall {
         c.written.extend(written.map_err(crate::planner::fault)?);
         c.approver = Arc::new(Named { user: c.approver, who: p.who.clone(), turn: self.turn.clone(), slot: slot.clone() });
         (p.change)(&mut c);
-        c.resume = p.resume;
+        (c.resume, c.counts_as) = (p.resume, p.counts);
         let mut c = metered(c, &self.meter, &self.missed, &slot, here);
         let given = Arc::new(Mutex::new(None));
         c.plugins.push(Arc::new(Sits { hall: self.clone(), tools: p.tools.clone(), looks: p.looks, given: given.clone(), slot: slot.clone() }));
@@ -319,7 +322,10 @@ impl Hall {
 fn metered(mut c: Config, meter: &Arc<Meter>, missed: &Arc<Missed>, slot: &Arc<Slot>, here: Here) -> Config {
     let placed = |m, here| Arc::new(Metered(m, meter.clone(), Some((slot.clone(), here)))) as Arc<dyn Model>;
     let counts = |m| placed(m, Here::AsItSays);
-    c.model = placed(c.model, here);
+    // Where no model answers, nothing is taken.
+    if !matches!(c.counts_as, CountsAs::Judge(_)) {
+        c.model = placed(c.model, here);
+    }
     c.models = c.models.into_iter().map(|(name, m)| (name, counts(m))).collect();
     c.page_reader = c.page_reader.map(counts);
     c.judge = c.judge.map(counts);
@@ -1287,6 +1293,7 @@ async fn sits(hall: &Arc<Hall>, ready: Ready, who: String, said: &str, looks: &A
     let said = said.to_string();
     let place = Place {
         who,
+        counts: CountsAs::Judge(if looks.item.is_some() { "manager" } else { "judge" }.into()),
         tools: None,
         resume: None,
         looks: Some(looks.clone()),

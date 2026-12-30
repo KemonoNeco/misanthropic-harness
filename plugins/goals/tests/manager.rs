@@ -260,3 +260,71 @@ async fn a_cloud_worker_gets_only_what_is_cleared() {
     let n = t.nodes(Kind::Item).remove(0);
     assert!(n.state == State::Blocked && t.told("rests on folders that the manager may not see") == 1, "{n:?}");
 }
+
+/// 2.11: the record says what each one took: who leads, who works and who judges.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_shows_what_each_role_took() {
+    use misan_harness::record::{Recorder, Summary};
+    for (leads, manages) in [("planner", false), ("manager", true)] {
+        let t = T::new(&[("Write a.txt", check("test -f a.txt"))], Budget::default());
+        // Each has its own size, so that a request can't be counted for another.
+        let book: Arc<Mutex<Vec<(&str, Usage)>>> = Arc::default();
+        let sized = |role: &'static str, input: u64, model: Arc<dyn Model>| -> Arc<dyn Model> {
+            let book = book.clone();
+            Arc::new(Sized { model, tells: Box::new(move |n| {
+                let usage = Usage { input: input + n, cached: None, output: 7 };
+                book.lock().unwrap().push((role, usage));
+                usage
+            }), n: AtomicUsize::new(0) })
+        };
+        let worker = Does::new(|r, _| Ok(match replies(r) {
+            0 => one("Bash", json!({"command": "touch a.txt"})),
+            1 => hand_in("It is there."),
+            _ => says("ok"),
+        }));
+        let mut c = t.crew(sized(leads, 1_000, manager(&["Write a.txt"], |_, _| None)), sized("worker", 100_000, worker), yes());
+        c.judge = Some(Hand::local("Judge", sized("judge", 10_000, Judges::agrees())));
+        c.manager = manages;
+        let (make, place) = (c.make.clone(), t.dir.path().join("record"));
+        c.make = Arc::new(move |model| {
+            let mut c = make(model)?;
+            c.record = Recorder::to(&place).unwrap();
+            Ok(c)
+        });
+        let r = t.engine(c).work().await.unwrap();
+        assert_eq!(r.task.state, TaskState::Done, "{r}");
+        let mut want = std::collections::BTreeMap::<String, (usize, u64, u64)>::new();
+        for (role, u) in book.lock().unwrap().iter() {
+            let w = want.entry(role.to_string()).or_default();
+            *w = (w.0 + 1, w.1 + u.input, w.2 + u.output);
+        }
+        assert_eq!(want.len(), 3, "the models did not do what they should: {want:?}");
+        let sum = Summary::read(&t.dir.path().join("record")).unwrap();
+        let roles: std::collections::BTreeMap<_, _> = sum.roles.iter().map(|(n, t)| (n.clone(), (t.replies, t.input, t.output))).collect();
+        assert_eq!(roles, want);
+        // The budget of the goal is of the same requests.
+        assert_eq!(r.task.used.tokens, want.values().map(|w| w.1 + w.2).sum::<u64>());
+    }
+}
+
+/// A model whose service says that it took so much.
+struct Sized {
+    model: Arc<dyn Model>,
+    tells: Box<dyn Fn(u64) -> Usage + Send + Sync>,
+    n: AtomicUsize,
+}
+
+impl Model for Sized {
+    fn name(&self) -> &str {
+        "sized"
+    }
+    fn is_local(&self) -> bool {
+        true
+    }
+    fn reply<'a>(&'a self, r: Request<'a>, heard: &'a mut Heard<'a>) -> BoxFuture<'a, Result<Reply, ModelError>> {
+        Box::pin(async move {
+            let reply = self.model.reply(r, heard).await?;
+            Ok(Reply { usage: (self.tells)(self.n.fetch_add(1, SeqCst) as u64), ..reply })
+        })
+    }
+}

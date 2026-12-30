@@ -11,6 +11,7 @@ use crate::types::*;
 use crate::{Error, Tools};
 use misan_harness::agent::{Ended, WRAP_UP};
 use misan_harness::features::Feature;
+use misan_harness::record::CountsAs;
 use serde_json::json;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -146,6 +147,7 @@ pub(crate) async fn plans(hall: &Arc<Hall>, round: Round, missing: Option<Words>
     });
     let place = Place {
         who: format!("The planner ({})", hand.name),
+        counts: CountsAs::Named(if hall.crew.manager { "manager" } else { "planner" }.into()),
         tools: Some(tools),
         resume: None,
         looks: None,
