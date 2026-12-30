@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const TOOLS: &[&str] = &[
-    "TargetDns", "TargetSite", "TargetApi", "TargetRequest", "TargetRun", "FindingAdd", "FindingRetest", "SecurityReport", "AssetImport",
+    "TargetDns", "TargetSite", "TargetApi", "TargetRequest", "TargetRun", "FindingAdd", "FindingList", "FindingRetest", "SecurityReport", "AssetImport",
 ];
 
 /// 6.3: the listed server is reached, and another one gets no connection in any way that a request can name it.
@@ -333,7 +333,7 @@ async fn no_second_has_more_than_five_requests_and_a_test_has_an_end() {
     let site = Server::new(|_| text("x"));
     let url = format!("http://127.0.0.1:{}", site.port());
     let h = Home::new(&[&url]);
-    let kit = h.kit(|s| s.most(8), allowed(&["TargetRequest"]));
+    let kit = h.kit(|s| s.most(Some(8)), allowed(&["TargetRequest"]));
     let start = Instant::now();
     let run = kit.run((0..10).map(|i| calls(&[("TargetRequest", json!({ "url": format!("{url}/{i}") }))])), []).await;
     assert!(start.elapsed().as_millis() >= 7 * 200, "{:?}", start.elapsed());

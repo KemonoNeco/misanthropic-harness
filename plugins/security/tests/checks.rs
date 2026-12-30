@@ -40,7 +40,7 @@ fn shop() -> (Server, Arc<Shop>) {
                 a.1.extend([("Server", "practice/1.0".into()), ("Set-Cookie", "session=abcdef123456; HttpOnly".into())]);
                 a
             }
-            "/docs/api.json" => text(json!({"openapi": "3.0.0", "paths": {"/api/orders/{id}": {"get": {}}}}).to_string()),
+            "/docs/api.json" => text(json!({"openapi": "3.0.0", "paths": {"/api/orders/{id}": {"get": {"parameters": [{"name": "id", "in": "path"}]}}}}).to_string()),
             "/app.js" => (200, vec![("Content-Type", "text/javascript".into())], "fetch('/api/basket').then(x)".into()),
             "/robots.txt" => text("User-agent: *\nDisallow: /staff\n"),
             "/sitemap.xml" => (200, vec![("Content-Type", "application/xml".into())], format!("<urlset><url><loc>http://{}/news</loc></url></urlset>", a.header("host"))),
@@ -108,8 +108,19 @@ async fn findings_can_be_repeated() {
     // In a later test, all are still there.
     let run = kit.run(retest(), []).await;
     assert!(texts(&run).iter().all(|t| t.contains("Still there")), "{:?}", run.results);
+    // The agent of a later test finds them by itself, and only those about its own targets.
+    let run = kit.run([calls(&[("FindingList", json!({}))])], []).await;
+    let lists = &run.results[0].text;
+    assert!(ids.iter().all(|id| lists.contains(&format!("{id} [high, confirmed]"))) && lists.contains("proposed"), "{lists}");
+    let elsewhere = Home::new(&["http://127.0.0.1:9"]);
+    let two = misan_plugin_security::Security::new(elsewhere.targets.clone(), h.db.clone(), None);
+    let test = Mutex::new(Some(two.begin(&Window::says(Answer::Yes)).await.unwrap()));
+    let other = misan_testkit::Kit::new(move || Arc::new(test.lock().unwrap().take().unwrap()));
+    let run = other.run([calls(&[("FindingList", json!({}))])], []).await;
+    assert!(run.results[0].text.contains("4 more are about what is not a target") && !run.results[0].text.contains(&ids[0]), "{:?}", run.results);
     // One is repaired, and only that one is gone.
     shop.signs_in.store(true, Ordering::SeqCst);
+    let noted = json!({"finding": ids[1], "note": "A sign-in was added"});
     let run = kit.run(retest(), []).await;
     let is = texts(&run).iter().map(|t| t.contains("Gone.")).collect::<Vec<_>>();
     assert_eq!(is, [false, true, false], "{:?}", run.results);
@@ -119,6 +130,9 @@ async fn findings_can_be_repeated() {
     assert!(texts(&run).iter().all(|t| t.contains("unclear") && t.contains("does not say that it is gone")), "{:?}", run.results);
     let verdicts = testing::ask(h.db.place(), "SELECT verdict FROM security_tries ORDER BY place");
     assert_eq!(verdicts[verdicts.len() - 9..], ["there", "there", "there", "there", "gone", "there", "unclear", "unclear", "unclear"]);
+    shop.broken.store(false, Ordering::SeqCst);
+    assert!(kit.run([calls(&[("FindingRetest", noted)])], []).await.results[0].text.contains("Gone."));
+    assert_eq!(testing::ask(h.db.place(), "SELECT note FROM security_tries WHERE note IS NOT NULL"), ["A sign-in was added"]);
     let states = testing::ask(h.db.place(), "SELECT state FROM security_findings ORDER BY place");
     assert_eq!(states, ["confirmed", "gone", "confirmed", "proposed"], "an unclear try changed what is known");
 }
@@ -241,7 +255,8 @@ async fn each_check_finds_what_was_planted() {
     }
     let endpoints = [("/api/orders/{id}", "OpenAPI"), ("/products", "link"), ("/api/basket", "script"), ("/staff", "robots"), ("/news", "sitemap")];
     for (path, from) in endpoints {
-        assert!(of(2).contains(&format!("GET {url}{path} ({from})")), "{path} is not in {}", of(2));
+        let with = if from == "OpenAPI" { ", with id in path" } else { "" };
+        assert!(of(2).contains(&format!("GET {url}{path} ({from}{with})")), "{path} is not in {}", of(2));
     }
     assert!(of(2).contains("5 endpoints"), "{}", of(2));
     // The scanner's other tools never run, and none of the endpoints or assets was contacted.
@@ -265,7 +280,7 @@ async fn each_check_finds_what_was_planted() {
     assert!(!of(9).contains("not written"), "{}", of(9));
     let report = std::fs::read_to_string(kit.project().join("security-report.md")).unwrap();
     for part in ["### A backup can be read", "### The admin page needs no sign-in", "### Input comes back unescaped", "-- dump of the shop", "All customers",
-        "<b>zz91</b>", "confirmed by the harness", "not a target"] {
+        "<b>zz91</b>", "confirmed by the harness", "not a target", "answered 1", "status 200", "title Practice shop"] {
         assert!(report.contains(part), "{part} is not in {report}");
     }
     assert_eq!(report.matches("SHA-256 of the evidence").count(), 3);

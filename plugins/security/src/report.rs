@@ -62,7 +62,8 @@ fn finding(out: &mut String, f: &Finding, tries: &[Try]) {
     if tries.len() > 1 {
         out.push_str("\nEach time that the harness tried it:\n\n");
         for t in tries {
-            let _ = writeln!(out, "- {}: {} ({})", t.at, t.verdict, line(&t.why));
+            let note = t.note.as_ref().map(|n| format!(". Note: {}", line(n))).unwrap_or_default();
+            let _ = writeln!(out, "- {}: {} ({}){note}", t.at, t.verdict, line(&t.why));
         }
     }
 }
@@ -75,11 +76,20 @@ fn state(f: &Finding) -> &'static str {
     }
 }
 
+/// What was noted of an asset, by the target or another program.
+fn about_it(text: &str) -> String {
+    if text.is_empty() { String::new() } else { format!(". Noted: {}", line(text)) }
+}
+
 /// Blocks, since it reads from the database.
-pub fn write(records: &Records, test: &str, list: &[Pinned]) -> Result<String, Error> {
+pub fn write(records: &Records, test: &str, list: &[Pinned], coverage: &[(String, u32)]) -> Result<String, Error> {
     let mut out = format!("# Security test {test}\n\nOnly these targets were tested. The user agreed to them, at these addresses:\n\n");
     for p in list {
         let _ = writeln!(out, "- {} at {}", p.target, p.addresses.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
+    }
+    out += "\n## What was looked at\n\n";
+    for (target, n) in coverage {
+        let _ = writeln!(out, "- {target}: {}", if *n == 0 { "**not looked at**".into() } else { format!("answered {n} requests") });
     }
     let mut findings = records.findings(test)?;
     let rank = |f: &Finding| ["critical", "high", "medium", "low", "info"].iter().position(|s| *s == f.severity);
@@ -102,9 +112,9 @@ pub fn write(records: &Records, test: &str, list: &[Pinned]) -> Result<String, E
     let assets = records.all_assets(test)?;
     if !assets.is_empty() {
         out += "\n## What was found to exist\n\nWhat is not a target was only named somewhere, and never contacted. The names are by the target or another program.\n\n";
-        for (name, kind, parent, is_target, by, _) in &assets {
+        for (name, kind, parent, is_target, by, about) in &assets {
             let parent = parent.as_ref().map(|p| format!(", part of {}", line(p))).unwrap_or_default();
-            let _ = writeln!(out, "- {kind} {}{parent}, from {}: {}", line(name), line(by), if *is_target { "target" } else { "not a target" });
+            let _ = writeln!(out, "- {kind} {}{parent}, from {}: {}{}", line(name), line(by), if *is_target { "target" } else { "not a target" }, about_it(about));
         }
     }
     Ok(out)

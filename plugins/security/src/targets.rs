@@ -297,7 +297,7 @@ fn place(address: IpAddr) -> &'static str {
 }
 
 /// Looks up where the names lead now, and asks the user whether these may be tested. Only their yes gives a list.
-pub(crate) async fn freeze(targets: Vec<Target>, resolver: &dyn Resolver, most: u32, user: &dyn Approver) -> Result<Vec<Pinned>, String> {
+pub(crate) async fn freeze(targets: Vec<Target>, resolver: &dyn Resolver, most: Option<u32>, user: &dyn Approver) -> Result<Vec<Pinned>, String> {
     if targets.is_empty() {
         return Err("There are no targets on the list, so there is nothing to test. The user adds them in the window.".into());
     }
@@ -319,8 +319,9 @@ pub(crate) async fn freeze(targets: Vec<Target>, resolver: &dyn Resolver, most: 
         format!("- {} at {}", p.target, all.join(", "))
     };
     let says = format!(
-        "A security test of these targets begins. Only they can be reached, at these addresses, with at most {most} requests. Say yes only if \
+        "A security test of these targets begins. Only they can be reached, at these addresses, with {}. Say yes only if \
          all of them are yours to test, or their owner allowed it. The yes ends with this session.\n{}",
+        most.map_or("no limit on the number of requests".into(), |n| format!("at most {n} requests")),
         list.iter().map(line).collect::<Vec<_>>().join("\n")
     );
     let question = Question {

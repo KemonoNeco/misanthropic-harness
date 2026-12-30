@@ -29,6 +29,7 @@ pub const REQUEST: &str = "TargetRequest";
 pub const RUN: &str = "TargetRun";
 pub const ADD: &str = "FindingAdd";
 pub const RETEST: &str = "FindingRetest";
+pub const LIST: &str = "FindingList";
 pub const REPORT: &str = "SecurityReport";
 pub const IMPORT: &str = "AssetImport";
 
@@ -116,6 +117,7 @@ enum Which {
     Request,
     Run,
     Add,
+    List,
     Retest,
     Report,
     Import,
@@ -183,8 +185,13 @@ struct AddArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ListArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RetestArgs {
     finding: String,
+    note: Option<String>,
     #[serde(default)]
     changes: bool,
 }
@@ -282,11 +289,16 @@ impl TestTool {
                     }), &[])
                 }), &["title", "severity", "request", "check"]),
             ),
+            Which::List => Spec::new(
+                LIST,
+                "Lists the findings about the targets of this test, also those of earlier tests, with number, severity, state and request.",
+                schema(json!({}), &[]),
+            ),
             Which::Retest => Spec::new(
                 RETEST,
                 "Lets the harness send the request of a finding again, also one of an earlier test, and says whether it is still there, gone, or unclear, \
                  such as when the target doesn't answer.",
-                schema(json!({"finding": text("Its number"), "changes": changes}), &["finding"]),
+                schema(json!({"finding": text("Its number"), "note": text("What was repaired, or under what conditions this is tried"), "changes": changes}), &["finding"]),
             ),
             Which::Report => Spec::new(
                 REPORT,
@@ -341,7 +353,7 @@ impl TestTool {
 
 /// All tools of a test.
 pub(crate) fn all(shared: &Arc<Shared>) -> Vec<TestTool> {
-    let mut all = vec![Which::Dns, Which::Site, Which::Api, Which::Request, Which::Run, Which::Add, Which::Retest, Which::Report];
+    let mut all = vec![Which::Dns, Which::Site, Which::Api, Which::Request, Which::Run, Which::Add, Which::List, Which::Retest, Which::Report];
     all.extend(shared.import.is_some().then_some(Which::Import));
     all.into_iter().map(|w| TestTool::new(w, shared)).collect()
 }
@@ -392,8 +404,15 @@ impl Tool for TestTool {
                 Ok(Plan { sends: Some(a.command), always_ask: a.changes, timeout_ms: Some(seconds * 1000), says: Some(says), ..Access::Outside.into() })
             }
             Which::Add => Ok(self.finding(input)?.3),
+            Which::List => {
+                args::<ListArgs>(LIST, input)?;
+                Ok(Access::Own.into())
+            }
             Which::Retest => {
                 let a: RetestArgs = args(RETEST, input)?;
+                if a.note.as_ref().is_some_and(|n| n.len() > 2_000) {
+                    return Err("The note is longer than 2000 bytes.".into());
+                }
                 let again = self.shared.known(&a.finding)?;
                 if again.changes && !a.changes {
                     return Err(format!("Nothing was sent: the request of {} can change something on the target. Set changes to true, and the user is asked.", a.finding));
@@ -438,6 +457,7 @@ impl Tool for TestTool {
                 (Which::Run, _) => return run(&shared, &job).await,
                 (Which::Add, Ok(Some((a, s, changes)))) => add(&shared, &job, a, s, changes).await,
                 (Which::Add, _) => Err("The finding is empty.".into()),
+                (Which::List, _) => list(&shared).await,
                 (Which::Retest, _) => retest(&shared, &job).await,
                 (Which::Report, _) => report(&shared, &job).await,
                 (Which::Import, _) => import(&shared, &job).await,
@@ -518,13 +538,18 @@ async fn site(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let got = shared.gate.send(&Sending::get(base.clone()), false).await.map_err(|e| e.to_string())?;
     let mut out = format!("{}\n{}", a.target, head(job.settings(), &got));
     let title = page::page(&body(&got), &base).title;
-    let _ = writeln!(out, "Title: {}", title.map_or("none".into(), |t| clean(job.settings(), &t)));
-    let mut about = String::new();
+    let _ = writeln!(out, "Title: {}", title.as_ref().map_or("none".into(), |t| clean(job.settings(), t)));
+    // Kept with the service, for the report.
+    let mut about = format!("status {}, {} bytes", got.status, got.body.len());
+    for (what, text) in [("title", title.as_deref()), ("server", got.header("server")), ("made with", got.header("x-powered-by"))] {
+        text.into_iter().for_each(|t| about += &format!(", {what} {}", cut(&clean(job.settings(), t), 200)));
+    }
+    let _ = writeln!(out, "Length: {}{} bytes", if got.cut { "more than " } else { "" }, got.body.len());
     match got.certificate.as_deref().map(certificate::about) {
         None => out += "Certificate: none, since the target speaks plain HTTP\n",
         Some(None) => out += "Certificate: valid, but it can't be read\n",
         Some(Some(c)) => {
-            about = format!("certificate by {}, until {}", c.issuer, c.until);
+            about += &format!(", certificate by {}, until {}", c.issuer, c.until);
             let _ = writeln!(out, "Certificate: valid, by {}, from {} until {}, for {}", c.issuer, c.from, c.until, c.names.join(", "));
         }
     }
@@ -591,7 +616,7 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
         let text = body(&got);
         let is_html = got.header("content-type").is_some_and(|t| t.contains("html"));
         if let Some(all) = page::open_api(&text, &url) {
-            all.iter().for_each(|(method, url)| found.add(url, method, "OpenAPI"));
+            all.iter().for_each(|(method, url, with)| found.describe(url, method, with, "OpenAPI"));
         } else if kind == "robots" && !is_html {
             let (paths, maps, more) = page::robots(&text, &url);
             paths.iter().for_each(|u| found.add(u, "GET", "robots"));
@@ -630,13 +655,14 @@ async fn api(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let mut out = format!("{} endpoints that {} names. None of them was called.\n", found.all.len(), a.target);
     for (i, (e, from)) in found.all.iter().enumerate() {
         let url = clean(job.settings(), &e.url);
+        let with = found.parameters.get(e).map(|p| clean(job.settings(), &format!(", with {}", p.join(", ")))).unwrap_or_default();
         if let Ok(u) = Url::parse(&url) {
-            assets.url(&shared.gate, &u, Some(&e.method), None, &from.join(", "));
+            assets.url(&shared.gate, &u, Some(&e.method), None, &format!("{}{with}", from.join(", ")));
         }
         if i < LINES {
             let is_target = Url::parse(&e.url).is_ok_and(|u| shared.gate.is_target(&u));
             let not = if is_target { "" } else { ", not a target" };
-            let _ = writeln!(out, "{} {} ({}{not})", e.method, url.replace("%7B", "{").replace("%7D", "}"), from.join(", "));
+            let _ = writeln!(out, "{} {} ({}{with}{not})", e.method, url.replace("%7B", "{").replace("%7D", "}"), from.join(", "));
         }
     }
     shared.keep(assets.all, API).await?;
@@ -707,6 +733,32 @@ async fn add(shared: &Arc<Shared>, job: &Job, a: AddArgs, s: Sending, changes: b
     }
 }
 
+async fn list(shared: &Arc<Shared>) -> Result<String, String> {
+    let all = shared.records(|s| s.records.all()).await?;
+    let (mut out, mut others, mut left) = (String::new(), 0, 0);
+    for (i, f) in all.iter().rev().enumerate() {
+        let Some(again) = Again::of(f).filter(|a| shared.gate.is_target(&a.sending.url)) else {
+            others += 1;
+            continue;
+        };
+        if i - others >= LINES {
+            left += 1;
+            continue;
+        }
+        let _ = writeln!(out, "{} [{}, {}] {}: {} {}", f.id, f.severity, f.state, f.title.replace(['\n', '\r'], " "), again.sending.method, again.sending.url);
+    }
+    if out.is_empty() {
+        out += "No findings about these targets.\n";
+    }
+    if left > 0 {
+        let _ = writeln!(out, "[{left} older ones were left out.]");
+    }
+    if others > 0 {
+        let _ = writeln!(out, "[{others} more are about what is not a target of this test.]");
+    }
+    Ok(out)
+}
+
 async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: RetestArgs = args(RETEST, job.input())?;
     let id = a.finding.trim().to_string();
@@ -718,7 +770,8 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let f = shared.records(move |s| s.records.finding(&of)).await?.ok_or_else(|| format!("There is no finding {id:?}."))?;
     let tried = findings::judge(job.settings(), &sending, &check, shared.gate.send(&sending, a.changes).await);
     let (kept, of) = (tried.clone(), id.clone());
-    shared.records(move |s| s.records.retest(&s.test, &of, &kept)).await?;
+    let note = a.note.map(|n| clean(job.settings(), &n));
+    shared.records(move |s| s.records.retest(&s.test, &of, &kept, note.as_deref())).await?;
     let was = if f.state == "proposed" { " It was never confirmed before." } else { "" };
     Ok(match tried.verdict {
         Verdict::There => format!("Still there. {}", verdict(&tried, &id)),
@@ -730,7 +783,7 @@ async fn retest(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
 async fn report(shared: &Arc<Shared>, job: &Job) -> Result<String, String> {
     let a: ReportArgs = args(REPORT, job.input())?;
     let caller = job.caller().ok_or("This can't be called by another tool.")?;
-    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list)).await?;
+    let text = shared.records(|s| report::write(&s.records, &s.test, &s.list, &s.gate.coverage())).await?;
     let project = job.settings().project().to_path_buf();
     let file = match a.file_path {
         Some(f) => f,

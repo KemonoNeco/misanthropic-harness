@@ -21,11 +21,24 @@ pub struct Endpoint {
 #[derive(Debug, Default)]
 pub struct Found {
     pub all: BTreeMap<Endpoint, Vec<&'static str>>,
+    /// The parameters that a description names, for those that have any.
+    pub parameters: BTreeMap<Endpoint, Vec<String>>,
     /// How many more there were.
     pub left_out: usize,
 }
 
 impl Found {
+    /// The same, with its parameters.
+    pub fn describe(&mut self, url: &Url, method: &str, parameters: &[String], from: &'static str) {
+        self.add(url, method, from);
+        let mut url = url.clone();
+        url.set_fragment(None);
+        let key = Endpoint { url: url.into(), method: method.to_uppercase() };
+        if !parameters.is_empty() && self.all.contains_key(&key) {
+            self.parameters.insert(key, parameters.to_vec());
+        }
+    }
+
     pub fn add(&mut self, url: &Url, method: &str, from: &'static str) {
         let mut url = url.clone();
         url.set_fragment(None);
@@ -191,7 +204,7 @@ pub fn site_map(text: &str) -> (Vec<Url>, bool) {
 }
 
 /// What a description in the form of OpenAPI or Swagger names. None if it is something else.
-pub fn open_api(text: &str, at: &Url) -> Option<Vec<(String, Url)>> {
+pub fn open_api(text: &str, at: &Url) -> Option<Vec<(String, Url, Vec<String>)>> {
     let all: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
     let paths = all["paths"].as_object().filter(|_| all["openapi"].is_string() || all["swagger"].is_string())?;
     let base = match all["servers"][0]["url"].as_str() {
@@ -207,7 +220,9 @@ pub fn open_api(text: &str, at: &Url) -> Option<Vec<(String, Url)>> {
         let Ok(url) = Url::parse(&format!("{}{path}", base.as_str().trim_end_matches('/'))) else { continue };
         for method in ["get", "put", "post", "delete", "options", "head", "patch"] {
             if item[method].is_object() {
-                found.push((method.to_string(), url.clone()));
+                let both = [&item["parameters"], &item[method]["parameters"]].into_iter().filter_map(Value::as_array).flatten();
+                let one = |p: &Value| Some(format!("{} in {}", p["name"].as_str()?, p["in"].as_str()?));
+                found.push((method.to_string(), url.clone(), both.filter_map(one).take(50).collect()));
             }
         }
     }
@@ -261,9 +276,9 @@ mod tests {
         let (all, index) = site_map("<?xml version='1.0'?><urlset><url><loc> https://a.example/x?a=1&amp;b=2 </loc></url></urlset>");
         assert_eq!((texts(&all), index), (vec!["https://a.example/x?a=1&b=2"], false));
         assert!(site_map("<sitemapindex><sitemap><loc>https://a.example/2.xml</loc></sitemap></sitemapindex>").1);
-        let found = open_api(r#"{"openapi":"3.0.0","servers":[{"url":"/v1"}],"paths":{"/users/{id}":{"get":{},"delete":{},"parameters":[]}}}"#, &at()).unwrap();
+        let found = open_api(r#"{"openapi":"3.0.0","servers":[{"url":"/v1"}],"paths":{"/users/{id}":{"get":{"parameters":[{"name":"full","in":"query"}]},"delete":{},"parameters":[{"name":"id","in":"path"}]}}}"#, &at()).unwrap();
         let id = Url::parse("https://a.example/v1/users/%7Bid%7D").unwrap();
-        assert_eq!(found, [("get".into(), id.clone()), ("delete".into(), id)]);
+        assert_eq!(found, [("get".into(), id.clone(), vec!["id in path".to_string(), "full in query".into()]), ("delete".into(), id, vec!["id in path".to_string()])]);
         assert!(open_api("{\"paths\":{}}", &at()).is_none());
     }
 }

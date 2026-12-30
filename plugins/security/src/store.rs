@@ -49,6 +49,7 @@ const STEPS: &[&str] = &["
         at timestamptz NOT NULL DEFAULT now(),
         verdict text NOT NULL CHECK (verdict IN ('there', 'gone', 'unclear')),
         why text NOT NULL,
+        note text,
         evidence text,
         hash text,
         UNIQUE (id, finding, verdict),
@@ -84,6 +85,8 @@ pub struct Try {
     pub at: String,
     pub verdict: String,
     pub why: String,
+    /// What was said about this retest, such as what was repaired.
+    pub note: Option<String>,
     pub evidence: Option<String>,
     pub hash: Option<String>,
 }
@@ -152,15 +155,15 @@ impl Records {
             let sql = "INSERT INTO security_findings (id, test, title, severity, about, request, looks_for, changes, state) \
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'proposed') ON CONFLICT DO NOTHING";
             w.run(sql, &[&id, &test, &plain(title), &severity, &plain(about), &request, &check, &changes])?;
-            tried_it(w, &number, &id, test, tried)
+            tried_it(w, &number, &id, test, tried, None)
         })?;
         Ok(id)
     }
 
     /// Keeps what came of another try of the same request.
-    pub fn retest(&self, test: &str, finding: &str, tried: &Tried) -> Result<(), Error> {
+    pub fn retest(&self, test: &str, finding: &str, tried: &Tried, note: Option<&str>) -> Result<(), Error> {
         let number = random();
-        self.db.work(|w| tried_it(w, &number, finding, test, tried))
+        self.db.work(|w| tried_it(w, &number, finding, test, tried, note))
     }
 
     pub fn finding(&self, id: &str) -> Result<Option<Finding>, Error> {
@@ -184,10 +187,10 @@ impl Records {
 
     /// All tries of a finding, the first one first.
     pub fn tries(&self, finding: &str) -> Result<Vec<Try>, Error> {
-        let sql = "SELECT finding, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC', verdict, why, evidence, hash \
+        let sql = "SELECT finding, to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC', verdict, why, evidence, hash, note \
                    FROM security_tries WHERE finding = $1 ORDER BY place";
         let rows = self.db.look(|w| w.rows(sql, &[&finding]))?;
-        Ok(rows.iter().map(|r| Try { finding: r.get(0), at: r.get(1), verdict: r.get(2), why: r.get(3), evidence: r.get(4), hash: r.get(5) }).collect())
+        Ok(rows.iter().map(|r| Try { finding: r.get(0), at: r.get(1), verdict: r.get(2), why: r.get(3), evidence: r.get(4), hash: r.get(5), note: r.get(6) }).collect())
     }
 }
 
@@ -205,10 +208,10 @@ fn finding(r: &misan_database::Row) -> Finding {
 }
 
 /// Doing it twice with the same number is the same as once.
-fn tried_it(w: &mut misan_database::Work, number: &str, finding: &str, test: &str, tried: &Tried) -> Result<(), Error> {
+fn tried_it(w: &mut misan_database::Work, number: &str, finding: &str, test: &str, tried: &Tried, note: Option<&str>) -> Result<(), Error> {
     let hash = tried.evidence.as_deref().map(hash);
-    let sql = "INSERT INTO security_tries (id, finding, test, verdict, why, evidence, hash) VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING";
-    w.run(sql, &[&number, &finding, &test, &tried.verdict.word(), &plain(&tried.why), &tried.evidence, &hash])?;
+    let sql = "INSERT INTO security_tries (id, finding, test, verdict, why, evidence, hash, note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING";
+    w.run(sql, &[&number, &finding, &test, &tried.verdict.word(), &plain(&tried.why), &tried.evidence, &hash, &note.map(plain)])?;
     match tried.verdict {
         Verdict::There => {
             let sql = "UPDATE security_findings SET state = 'confirmed', proof = $2, proof_verdict = 'there' WHERE id = $1";

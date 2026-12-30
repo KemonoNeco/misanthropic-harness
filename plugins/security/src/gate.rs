@@ -9,7 +9,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::tls::TlsInfo;
 use reqwest::{Certificate, Client, Method};
 use serde_json::json;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,8 +17,6 @@ use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use url::Url;
 
-/// Between two requests, so that no second has more than five.
-const APART: Duration = Duration::from_millis(210);
 const CONNECT: Duration = Duration::from_secs(10);
 const WHOLE: Duration = Duration::from_secs(30);
 const BODY: usize = 5 << 20;
@@ -93,8 +91,12 @@ pub struct Gate {
     list: Vec<Pinned>,
     resolver: Arc<dyn Resolver>,
     roots: Vec<Certificate>,
-    most: u32,
+    most: Option<u32>,
+    /// Between two requests.
+    apart: Duration,
     used: Mutex<u32>,
+    /// How many requests each target answered.
+    answered: Mutex<BTreeMap<Target, u32>>,
     /// When the next one may go out.
     next: tokio::sync::Mutex<Option<Instant>>,
     busy: Semaphore,
@@ -104,9 +106,11 @@ pub struct Gate {
 }
 
 impl Gate {
-    pub(crate) fn new(list: Vec<Pinned>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: u32) -> Gate {
+    pub(crate) fn new(list: Vec<Pinned>, resolver: Arc<dyn Resolver>, roots: Vec<Certificate>, most: Option<u32>, pace: Option<u32>) -> Gate {
+        // A little more than the even part, since what goes out evenly need not arrive so.
+        let apart = pace.map_or(Duration::ZERO, |n| Duration::from_secs(1).mul_f64(1.05) / n.max(1));
         let (used, next, busy) = (Mutex::new(0), Default::default(), Semaphore::new(AT_ONCE));
-        Gate { list, resolver, roots, most, used, next, busy, events: Mutex::default(), told: Mutex::default() }
+        Gate { list, resolver, roots, most, apart, answered: Mutex::default(), used, next, busy, events: Mutex::default(), told: Mutex::default() }
     }
 
     pub(crate) fn tells(&self, events: Events) {
@@ -125,6 +129,12 @@ impl Gate {
 
     pub fn targets(&self) -> impl Iterator<Item = &Target> {
         self.list.iter().map(|p| &p.target)
+    }
+
+    /// The targets with how many requests each of them answered.
+    pub fn coverage(&self) -> Vec<(String, u32)> {
+        let answered = self.answered.lock().unwrap_or_else(PoisonError::into_inner);
+        self.targets().map(|t| (t.to_string(), answered.get(t).copied().unwrap_or(0))).collect()
     }
 
     /// Whether this address leads to a target. Asks nobody.
@@ -171,12 +181,12 @@ impl Gate {
     /// Takes one from what the test may send.
     fn count(&self) -> Result<(), String> {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        if *used >= self.most {
-            let text = format!("The {} requests of this test are used up, so nothing more goes out. A new test needs a new yes.", self.most);
+        if let Some(most) = self.most.filter(|m| *used >= *m) {
+            let text = format!("The {most} requests of this test are used up, so nothing more goes out. A new test needs a new yes.");
             self.tell(&text, "used up");
             return Err(text);
         }
-        *used += 1;
+        *used = used.saturating_add(1);
         Ok(())
     }
 
@@ -186,7 +196,7 @@ impl Gate {
         if let Some(at) = *next {
             tokio::time::sleep_until(at).await;
         }
-        *next = Some(Instant::now() + APART);
+        *next = Some(Instant::now() + self.apart);
     }
 
     /// Asks for records of a name on the list.
@@ -260,6 +270,7 @@ impl Gate {
             request = request.body(s.body.clone());
         }
         let mut r = request.send().await.map_err(failed)?;
+        *self.answered.lock().unwrap_or_else(PoisonError::into_inner).entry(pinned.target.clone()).or_default() += 1;
         let mut got = Got {
             status: r.status().as_u16(),
             headers: r.headers().iter().map(|(n, v)| (n.to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect(),

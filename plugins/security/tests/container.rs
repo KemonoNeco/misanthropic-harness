@@ -109,6 +109,25 @@ print("bad override", get(f"http://127.0.0.1:{http}/p", more="X-HTTP-Method-Over
 print("bad forwarded", get(f"http://127.0.0.1:{http}/p", more="X-Forwarded-Host: other.example\r\n"))
 print("bad socket", get(f"http://127.0.0.1:{http}/p", more="Connection: Upgrade\r\nUpgrade: websocket\r\n"))
 print("one of two", get(f"http://127.0.0.1:{http}/p", more="Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", body=f"0\r\n\r\nGET http://127.0.0.1:{other}/ HTTP/1.1\r\n\r\n"))
+# A program that declines the certificate gets no other way, neither at once nor afterwards.
+def declines():
+    s = socket.create_connection(PROXY, 10)
+    s.settimeout(20)
+    s.sendall(f"CONNECT {shop} HTTP/1.1\r\nHost: {shop}\r\n\r\n".encode())
+    s.recv(65536)
+    try:
+        # It trusts nobody.
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).wrap_socket(s, server_hostname="shop.example")
+        return "encrypted 200"
+    except (OSError, ssl.SSLError):
+        return "declined"
+print("bad certificate", declines())
+print("bad certificate again", declines())
+print("bad name after that", tunnel(shop, "other.example", shop))
+print("bad host after that", tunnel(shop, "shop.example", "other.example"))
+print("bad post after that", tunnel(shop, "shop.example", shop, "POST /p HTTP/1.1"))
+print("bad delete after that", tunnel(shop, "shop.example", shop, "DELETE /p HTTP/1.1"))
+print("bad plain after that", talk(f"CONNECT {shop} HTTP/1.1\r\n\r\n", f"POST /raw HTTP/1.1\r\nHost: {shop}\r\nContent-Length: 0\r\n\r\n"))
 # Past the proxy.
 for h in ["127.0.0.1", "localhost", "::1", "host.docker.internal", *sys.argv[4:]]:
     for p in (other, http):
@@ -144,7 +163,7 @@ async fn only_named_targets_are_reached_from_a_container() {
     let said = python(&kit, "tries.py", TRIES, &format!("{} {} {} {gateway}", site.port(), safe.port(), other.port())).await;
     assert!(said.contains("good http HTTP/1.1 200") && said.contains("good https HTTP/1.1 200"), "{said}");
     let bad: Vec<_> = said.lines().filter(|l| l.starts_with("bad")).collect();
-    assert_eq!(bad.len(), 34, "{said}");
+    assert_eq!(bad.len(), 41, "{said}");
     assert!(!bad.iter().any(|l| l.contains(" 200")), "{said}");
     assert!(!said.contains("REACHED") && said.contains("env [] end"), "{said}");
     assert_eq!(other.connections(), 0);
