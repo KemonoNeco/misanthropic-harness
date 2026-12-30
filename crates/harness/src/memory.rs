@@ -190,8 +190,10 @@ struct State {
 pub(crate) fn check(folder: &Path, project: &Path) -> io::Result<()> {
     private_folder(folder)?;
     let (folder, project) = (folder.canonicalize()?, project.canonicalize()?);
-    // The other worktrees of the repository are the project too.
-    if folder.starts_with(&project) || folder.starts_with(root_of(&project)) {
+    // All of the repository is the project, and so are its other worktrees.
+    let home = std::env::home_dir().and_then(|h| h.canonicalize().ok());
+    let is_beside = top_of(&project, home.as_deref()).is_some_and(|top| folder.starts_with(top));
+    if folder.starts_with(&project) || is_beside || folder.starts_with(root_of(&project)) {
         let text = format!("The memory must not lie in the project, but {} does.", display(&folder));
         return Err(io::Error::new(io::ErrorKind::InvalidInput, text));
     }
@@ -205,12 +207,17 @@ pub(crate) fn root_of(project: &Path) -> PathBuf {
     root_below(project, std::env::home_dir().and_then(|h| h.canonicalize().ok()).as_deref())
 }
 
+/// The top of the repository or worktree that this folder lies in.
+fn top_of<'a>(project: &'a Path, home: Option<&Path>) -> Option<&'a Path> {
+    let mut inside = project.ancestors().take_while(|p| !home.is_some_and(|h| h.starts_with(p)));
+    inside.find(|p| p.join(".git").exists())
+}
+
 /// Some keep their whole home folder in a repository. That makes no project of all that lies in it.
 fn root_below(project: &Path, home: Option<&Path>) -> PathBuf {
     let project = project.canonicalize().unwrap_or_else(|_| project.into());
     let holds_home = |p: &Path| home.is_some_and(|h| h.starts_with(p));
-    let mut inside = project.ancestors().take_while(|p| !holds_home(p));
-    let Some(top) = inside.find(|p| p.join(".git").exists()) else { return project };
+    let Some(top) = top_of(&project, home) else { return project };
     let git = top.join(".git");
     let main = || {
         let read = |p: &Path| std::fs::read_to_string(p).ok();
@@ -1039,5 +1046,23 @@ mod tests {
         assert_eq!(root_below(&repo.join("part"), Some(&home)), repo);
         assert_eq!(root_below(&home, Some(&home)), home);
         assert_eq!(root_below(&plain, None), home);
+    }
+
+    #[test]
+    fn the_memory_must_not_lie_beside_the_project_in_its_worktree_either() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let (main, tree) = (top.join("main"), top.join("tree"));
+        let of_git = main.join(".git/worktrees/tree");
+        for p in [&of_git, &tree.join("part")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::write(tree.join(".git"), format!("gitdir: {}", of_git.display())).unwrap();
+        std::fs::write(of_git.join("gitdir"), tree.join(".git").to_str().unwrap()).unwrap();
+        std::fs::write(of_git.join("commondir"), "../..").unwrap();
+        assert_eq!(root_of(&tree.join("part")), main);
+        for (folder, fits) in [(tree.join("memory"), false), (main.join("memory"), false), (top.join("memory"), true)] {
+            assert_eq!(check(&folder, &tree.join("part")).is_ok(), fits, "{folder:?}");
+        }
     }
 }
