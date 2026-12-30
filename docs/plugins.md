@@ -36,11 +36,14 @@ project.
 | `main_tool` | A tool for the main agent alone |
 | `rule` | A check of every call by every agent, which can refuse it with a reason |
 | `asks` | A check of every call that can have the user asked first, whatever they allowed. `Look::leaves` says whether something may go to another computer |
+| `asks_more` | Like `asks`, for a question whose yes can hold beyond the one call. `Asked::lasts` says so, and then only the user can give it, no model |
 | `settings().folders()` | Folders besides the project in which files are changed without a question. Take them only from the user, and check them with `may_grant`. `settings().keys_below` looks for files with keys further down |
 | `settings().allow_now(rule)` | A rule that allows calls from now on, until the session ends. Only for one that the user agreed to in person, never for what an agent or a text says. What always asks still does |
 | `screen` | A look at text by others, such as web pages and results of MCP servers. The user decides whether the agent gets a text that it has something against |
 | `hooks` | Work before a call runs, after it, and when a turn ends |
 | `instructions` | Text at the end of the system prompt |
+| `saves(tool)` | Names a tool of the plugin that also runs when a turn is at its [limit](architecture.md#at-a-limit), since it saves what the agent has. The guard decides about it as always |
+| `offers()` | A way to offer the user something, such as a rule. It takes turns with the questions of the session and goes away for any other |
 | `notices()` | A way to tell the main agent something later, also with text by others, which is marked as such |
 | `jobs()` | Background tasks that stop with the session |
 | `settings()` | The session's settings, to read |
@@ -59,7 +62,8 @@ project.
 
 A plugin can also hear what the user answers, if the program puts it around its `Approver`. `Question::why` says why they were asked, and
 `Question::heard_others` whether text by others was there before, which the call may come from. See [again.rs](../plugins/example/src/again.rs).
-It can put a question of its own to them with `Approver::choose`. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
+To offer them something, take `Registry::offers` and make the offer in a task of its own, so that no work waits for it. It gives `PutOff` if
+something else had to ask first. An answer can also be `Answer::YesBy`: a model said yes in the user's place. That is not the user's word. `Choice::may_skip` is for one that nobody has to answer: Esc then closes it,
 and does not stop the turn.
 
 A tool can also call other tools while it runs, with `Job::caller`.
